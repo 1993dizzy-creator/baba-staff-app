@@ -27,6 +27,8 @@ type InventoryStatusTiming = (
 ) => void;
 
 const SALE_DEDUCTION_ACTIVE_LOOKBACK_DAYS = 60;
+// Match the existing Data API cap so the observed 823-row case stays one page.
+const SALE_DEDUCTION_PAGE_SIZE = 1000;
 
 const chunkArray = <T,>(values: T[], size: number) => {
   const chunks: T[][] = [];
@@ -62,20 +64,28 @@ async function fetchRecentSaleDeductionItemIds(params: {
   );
 
   for (const itemIdChunk of chunkArray(params.itemIds, 500)) {
-    const { data, error } = await params.supabase
-      .from("inventory_logs")
-      .select("item_id")
-      .in("item_id", itemIdChunk)
-      .eq("reason", "sale_deduction")
-      .eq("source", "pos_sales")
-      .gte("business_date", fromBusinessDate)
-      .lte("business_date", params.currentBusinessDate);
+    for (let from = 0; ; from += SALE_DEDUCTION_PAGE_SIZE) {
+      const { data, error } = await params.supabase
+        .from("inventory_logs")
+        .select("item_id")
+        .in("item_id", itemIdChunk)
+        .eq("reason", "sale_deduction")
+        .eq("source", "pos_sales")
+        .gte("business_date", fromBusinessDate)
+        .lte("business_date", params.currentBusinessDate)
+        .order("id", { ascending: true })
+        .range(from, from + SALE_DEDUCTION_PAGE_SIZE - 1);
 
-    if (error) throw error;
+      if (error) throw error;
 
-    for (const log of (data || []) as SaleDeductionLogRow[]) {
-      const itemId = Number(log.item_id);
-      if (Number.isFinite(itemId) && itemId > 0) activeItemIds.add(itemId);
+      const page = (data || []) as SaleDeductionLogRow[];
+      for (const log of page) {
+        const itemId = Number(log.item_id);
+        if (Number.isFinite(itemId) && itemId > 0) activeItemIds.add(itemId);
+      }
+      // This query proves existence, not a sum. Once every requested item in
+      // the batch is proved, more duplicate deductions cannot change status.
+      if (page.length < SALE_DEDUCTION_PAGE_SIZE || itemIdChunk.every(id => activeItemIds.has(id))) break;
     }
   }
 
