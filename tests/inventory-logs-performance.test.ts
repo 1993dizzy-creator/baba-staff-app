@@ -9,7 +9,8 @@ const route = read("app/api/inventory/logs/route.ts");
 
 test("inventory logs initial load uses one page request while delete refresh stays logs-only", () => {
   const effect = page.slice(page.indexOf("// Fetch initial log data once"), page.indexOf("const currentUser"));
-  assert.match(page, /fetch\("\/api\/inventory\/logs\?mode=page"/);
+  assert.match(page, /fetch\("\/api\/inventory\/logs\?mode=page&compactNames=true"/);
+  assert.match(page, /setLogs\(unpackInventoryLogNames<InventoryLog>\(result\.logsResult\)\)/);
   assert.match(effect, /fetchPageData\(\);/);
   assert.doesNotMatch(effect, /fetchLogs\(\)|mode=logs|mode=notes/);
   assert.match(page, /alert\(c\.deleteSuccess\);\s*await fetchLogs\(\);/);

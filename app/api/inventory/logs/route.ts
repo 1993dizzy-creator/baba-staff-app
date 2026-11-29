@@ -245,6 +245,10 @@ export async function GET(req: Request) {
         asPageResult(loadInventoryNotes()),
       ]);
 
+      if (searchParams.get("compactNames") === "true" && logsResult.ok) {
+        const { packInventoryLogNames } = await import("@/lib/inventory/log-page-transport");
+        return NextResponse.json({ ok: true, logsResult: { ...logsResult, ...packInventoryLogNames(logsResult.data) }, notesResult });
+      }
       return NextResponse.json({ ok: true, logsResult, notesResult });
     }
 
