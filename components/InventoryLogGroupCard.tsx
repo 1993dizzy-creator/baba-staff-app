@@ -49,6 +49,7 @@ type Props = {
     formatDateTime: (value: string) => string;
     getLogChanges: (log: InventoryLogCardLog, lang: string) => ChangeItem[];
     getReasonBadge?: (log: InventoryLogCardLog) => ReasonBadgeMeta | null;
+    historyFooter?: ReactNode;
     renderLogDetails?: (log: InventoryLogCardLog) => ReactNode;
 };
 
@@ -76,6 +77,7 @@ export default function InventoryLogGroupCard({
     getLogChanges,
     getReasonBadge,
     renderLogDetails,
+    historyFooter,
 }: Props) {
     const log = group.latest;
 
@@ -355,6 +357,7 @@ export default function InventoryLogGroupCard({
                             </div>
                         );
                     })}
+                    {historyFooter}
                 </div>
             )}
         </div>

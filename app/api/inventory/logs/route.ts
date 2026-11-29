@@ -239,6 +239,36 @@ export async function GET(req: Request) {
     const reason = searchParams.get("reason");
     const itemId = searchParams.get("itemId");
 
+    if (mode === "groups" || mode === "groupHistory") {
+      const { parseHistoryRequest, readInventoryHistory } = await import("@/lib/inventory/log-history-server");
+      try { parseHistoryRequest(searchParams); } catch {
+        return NextResponse.json({ ok: false, error: "invalid_history_query" }, { status: 400 });
+      }
+      const history = await readInventoryHistory(supabaseServer, searchParams);
+      if (!history.unavailable) {
+        const notesResult = mode === "groups" && !searchParams.has("cursor") ? await asPageResult(loadInventoryNotes()) : undefined;
+        return NextResponse.json({ ok: true, ...history, ...(notesResult ? { notesResult } : {}) });
+      }
+      // Only a missing named RPC permits this read. Timeouts and permission
+      // failures propagate without repeating the complete history query.
+      const logsResult = await asPageResult(loadInventoryLogs({ includeKegSalesBreakdown: false }));
+      if (mode === "groupHistory") {
+        if (!logsResult.ok) return NextResponse.json(logsResult, { status: 500 });
+        const { filterHistoryLogs, inventoryHistoryGroupKey, compareHistoryLogs } = await import("@/lib/inventory/log-history-model");
+        const args = parseHistoryRequest(searchParams);
+        const rows = filterHistoryLogs(logsResult.data, { search: args.p_keyword, lang: args.p_lang, part: args.p_part, action: args.p_action })
+          .filter(row => inventoryHistoryGroupKey(row) === args.p_group_key)
+          .filter(row => !args.p_before_at || compareHistoryLogs(row, { id: args.p_before_id!, created_at: args.p_before_at }) > 0);
+        const data = rows.slice(0, args.p_limit), last = data.at(-1);
+        return NextResponse.json({ ok: true, mode: "legacy-detail", data, hasMore: rows.length > args.p_limit,
+          nextCursor: last ? { at: last.created_at ?? "1970-01-01T00:00:00Z", id: last.id } : null });
+      }
+      const { packInventoryLogNames } = await import("@/lib/inventory/log-page-transport");
+      return NextResponse.json({ ok: true, mode: "legacy", fallbackReason: "rpc_missing",
+        logsResult: logsResult.ok ? { ...logsResult, ...packInventoryLogNames(logsResult.data) } : logsResult,
+        notesResult: await asPageResult(loadInventoryNotes()) });
+    }
+
     if (mode === "page") {
       const [logsResult, notesResult] = await Promise.all([
         asPageResult(loadInventoryLogs({ includeKegSalesBreakdown: false })),
