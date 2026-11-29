@@ -106,6 +106,7 @@ function harness(db) {
     '@/lib/auth/server-auth': h.auth, '@/lib/notifications/push/config': config, '@/lib/notifications/push/endpoint': endpoint,
     '@/lib/notifications/push/request': request, '@/lib/notifications/push/server': push, '@/lib/auth/server-session': sessionMod,
     '@/lib/notifications/push/device': deviceMod, 'next/server': { NextResponse },
+    '@/lib/common/roles': loadTs('lib/common/roles.ts'),
   };
   const routes = {
     push: loadTs('app/api/notifications/push/route.ts', mocks),
@@ -257,12 +258,67 @@ test('compatibility: push DB missing, VAPID missing, global switch OFF; 01-A rou
         a.login(U.staffBar, 'staff');
         const g = await a.send('push', 'GET');
         assert.deepEqual([g.body.available, g.body.reason, g.body.publicKey], [false, reason, null]);
+        assert.equal('diagnostics' in g.body, false, 'staff never sees config diagnostics');
         assert.deepEqual((await a.register(device())).body, { ok: true, available: false, reason });
         assert.deepEqual(await a.push.dispatchPushDeliveries({ notificationId: null }), { status: 'disabled', reason });
         assert.equal(a.sent.length, 0);
       });
     }
   } finally { await db2.close(); }
+});
+
+test('config diagnostics (01B-CONFIG): owner/master only, per-item codes, never a value', async () => {
+  const { diagnosePushConfig } = loadTs('lib/notifications/push/config.ts', { 'server-only': {} });
+  const other = realWebpush.generateVAPIDKeys();
+  const std = s => Buffer.from(s, 'base64url').toString('base64'); // standard base64 with padding
+  const d = env => diagnosePushConfig(env);
+  assert.deepEqual(d({ ...PUSH_ON, VERCEL_ENV: 'production', VERCEL_GIT_COMMIT_SHA: 'abcdef0123456789' }), {
+    publicKey: 'ok', privateKey: 'ok', pair: 'match', subject: 'ok', enabled: 'ok', nameMismatch: [],
+    deployment: { env: 'production', commit: 'abcdef01' } });
+  assert.deepEqual(d({}), { publicKey: 'missing', privateKey: 'missing', pair: 'unchecked', subject: 'missing', enabled: 'missing',
+    nameMismatch: [], deployment: { env: null, commit: null } });
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: other.privateKey }).pair, 'mismatch');
+  assert.equal(d({ ...PUSH_ON, VAPID_PUBLIC_KEY: `"${VAPID.publicKey}"` }).publicKey, 'quoted');
+  assert.equal(d({ ...PUSH_ON, VAPID_PUBLIC_KEY: std(VAPID.publicKey) }).publicKey, std(VAPID.publicKey).includes('=') ? 'padding' : 'base64_std');
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: `${VAPID.privateKey}=` }).privateKey, 'padding');
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: 'ab cd' }).privateKey, 'whitespace');
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----' }).privateKey, 'pem');
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: 'short' }).privateKey, 'wrong_length');
+  assert.equal(d({ ...PUSH_ON, VAPID_PRIVATE_KEY: 'a.b' }).privateKey, 'invalid_chars');
+  assert.equal(d({ ...PUSH_ON, VAPID_PUBLIC_KEY: Buffer.alloc(65, 1).toString('base64url') }).publicKey, 'not_uncompressed_point');
+  assert.equal(d({ ...PUSH_ON, VAPID_PUBLIC_KEY: `  ${VAPID.publicKey}\n` }).publicKey, 'ok', 'trimmed like getPushConfig');
+  assert.equal(d({ ...PUSH_ON, VAPID_SUBJECT: 'ops@example.invalid' }).subject, 'bad_scheme');
+  assert.equal(d({ ...PUSH_ON, VAPID_SUBJECT: 'mailto:ops' }).subject, 'bad_format');
+  assert.equal(d({ ...PUSH_ON, VAPID_SUBJECT: "'mailto:ops@example.invalid'" }).subject, 'quoted');
+  assert.equal(d({ ...PUSH_ON, VAPID_SUBJECT: `https://x.invalid/${'a'.repeat(200)}` }).subject, 'too_long');
+  for (const flag of ['True', 'true ', '1', 'yes']) assert.equal(d({ ...PUSH_ON, WEB_PUSH_ENABLED: flag }).enabled, 'not_exact_true');
+  assert.deepEqual(d({ ...PUSH_ON, vapid_subject: 'x', 'VAPID_PUBLIC_KEY ': 'x' }).nameMismatch, ['vapid_subject', 'VAPID_PUBLIC_KEY ']);
+  assert.equal(d({ ...PUSH_ON, VERCEL_GIT_COMMIT_SHA: 'not-a-sha' }).deployment.commit, null);
+
+  const db = await database();
+  try {
+    const broken = { ...PUSH_ON, VAPID_PRIVATE_KEY: other.privateKey };
+    for (const [role, sees] of [['owner', true], ['master', true], ['manager', false], ['staff', false]]) {
+      await withEnv(broken, async () => {
+        const a = harness(db);
+        a.login(U.owner, role);
+        const g = await a.send('push', 'GET');
+        assert.equal(g.status, 200, role);
+        assert.equal('diagnostics' in g.body, sees, role);
+        if (sees) {
+          assert.equal(g.body.diagnostics.pair, 'mismatch');
+          const text = JSON.stringify(g.body);
+          for (const secret of [VAPID.privateKey, other.privateKey]) assert.equal(text.includes(secret), false, 'no private key in response');
+        }
+      });
+    }
+    await withEnv({ ...PUSH_ON, VAPID_SUBJECT: 'ops' }, async () => {
+      const a = harness(db); a.login(U.owner, 'owner');
+      const g = await a.send('push', 'GET');
+      assert.deepEqual([g.body.available, g.body.reason, g.body.publicKey, g.body.diagnostics.subject], [false, 'not_configured', null, 'bad_scheme']);
+      assert.equal(JSON.stringify(g.body).includes(VAPID.publicKey), false, 'unavailable: no key echoed even to owner');
+    });
+  } finally { await db.close(); }
 });
 
 test('sender: event -> after() -> encrypted generic payload; TTL/Topic/Urgency; business result independent of push', () => withEnv(PUSH_ON, async () => {

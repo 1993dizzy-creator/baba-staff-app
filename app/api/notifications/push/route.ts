@@ -1,6 +1,7 @@
 import { getAuthenticatedActor } from "@/lib/auth/server-auth";
 import { notificationJson } from "@/lib/notifications/server";
-import { getPushConfig } from "@/lib/notifications/push/config";
+import { diagnosePushConfig, getPushConfig } from "@/lib/notifications/push/config";
+import { isOwnerOrMasterRole } from "@/lib/common/roles";
 import {
   isAllowedPushEndpoint, parsePushSubscription, PUSH_ENDPOINT_MAX_LENGTH, type PushSubscriptionInput,
 } from "@/lib/notifications/push/endpoint";
@@ -41,6 +42,8 @@ export async function GET() {
       reason: config.ok ? null : config.reason,
       publicKey: config.ok ? config.publicKey : null,
       activeDevices: Number(status.data.activeDevices) || 0,
+      // Owner/master only: per-item status codes, never values (BABA-NOTIFICATION-01B-CONFIG).
+      ...(isOwnerOrMasterRole(auth.actor.role) ? { diagnostics: diagnosePushConfig() } : {}),
     });
   } catch (error) {
     console.error("[PUSH_STATUS_FAILED]", (error as Error)?.name);
