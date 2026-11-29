@@ -7,6 +7,7 @@ import ts from 'typescript';
 import {PGlite} from '@electric-sql/pglite';
 import * as core from '../lib/inventory/stock-check-status-core.ts';
 import {addStoreDays} from '../lib/store-settings/business-time-core.ts';
+const evidenceDir=process.env.BABA_INVENTORY_EVIDENCE_DIR || '.local/db-perf-03b';
 const baseline='00ab492b42e5f099e759442141697858d7724d9a',path='lib/inventory/stock-check-status-server.ts',day='2026-11-28';
 const oldSource=execFileSync('git',['show',`${baseline}:${path}`],{encoding:'utf8'});
 function load(source,deps){const m={exports:{}};const code=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;new Function('require','module','exports',code)(name=>{if(name==='server-only')return {};assert.ok(name in deps,name);return deps[name]},m,m.exports);return m.exports}
@@ -25,8 +26,8 @@ function app(data,{before=false,failPage=null,failStockChecks=false,denied=false
       else{const rows=table==='inventory_logs'?data.logs:[];result={data:rows.filter(r=>filters.every(f=>f(r))).sort((a,b)=>a.id-b.id).slice(from,to+1).map(row=>Object.fromEntries(columns.split(',').map(k=>[k.trim(),row[k.trim()]]))),error:null};}
       return record(table,result,{from,to,columns,criteria});
     }).then(ok,bad)}};return q;
-  },rpc(name,args){assert.equal(name,'inventory_latest_stock_checks_v1');return Promise.resolve(record(name,failStockChecks?{data:null,error:{code:'TEST_STOCK_CHECK_FAILED'}}:{data:data.checks.filter(row=>args.p_item_ids.includes(Number(row.item_id))),error:null},args));}};
-  const helper=load(before?oldSource:readFileSync(path,'utf8'),{'@/lib/inventory/inventory-business-time':{resolveInventoryBusinessDate:async()=>{record('business_date',{data:currentDay,error:null},{});return {businessDate:currentDay,source:'configured'}}},'@/lib/inventory/stock-check-status-core':core,'@/lib/store-settings/business-time-core':{addStoreDays}});
+  },rpc(name,args){if(name==='inventory_recent_sale_deduction_item_ids_v1')return Promise.resolve(record(name,{data:null,error:{code:'PGRST202',message:'Could not find the function public.inventory_recent_sale_deduction_item_ids_v1(p_item_ids) in the schema cache'}},args));assert.equal(name,'inventory_latest_stock_checks_v1');return Promise.resolve(record(name,failStockChecks?{data:null,error:{code:'TEST_STOCK_CHECK_FAILED'}}:{data:data.checks.filter(row=>args.p_item_ids.includes(Number(row.item_id))),error:null},args));}};
+  const helper=load(before?oldSource:readFileSync(path,'utf8'),{'@/lib/inventory/rpc-availability':load(readFileSync('lib/inventory/rpc-availability.ts','utf8'),{}),'@/lib/inventory/inventory-business-time':{resolveInventoryBusinessDate:async()=>{record('business_date',{data:currentDay,error:null},{});return {businessDate:currentDay,source:'configured'}}},'@/lib/inventory/stock-check-status-core':core,'@/lib/store-settings/business-time-core':{addStoreDays}});
   const deps={'next/server':{NextResponse:{json:Response.json}},'@supabase/supabase-js':{createClient:()=>db},'@/lib/auth/server-auth':{getAuthenticatedActor:async()=>denied?{ok:false,code:'UNAUTHENTICATED',status:401}:{ok:true,actor:{id:1,role:'owner'}}},'@/lib/inventory/stock-check-status-server':helper};
   const route=load(readFileSync('app/api/inventory/items/status/route.ts','utf8'),deps);
   const bootstrap=load(readFileSync('lib/inventory/bootstrap-server.ts','utf8'),{...deps,'@/lib/inventory/items-server':{fetchInventoryItems:async()=>data.ids.map(id=>({id,is_active:true})),buildInventoryItemsResponse:({items})=>items,getInventoryKegCandidateIds:()=>[],fetchActiveKegTrackingMappings:async()=>[]},'@/lib/inventory/keg-progress':{fetchKegProgressByItemId:async()=>new Map()},'@/lib/partners/select-options':{PARTNER_OPTION_COLUMNS:'id,name',PARTNER_SUBTYPE_EMOJI_COLUMNS:'id,emoji',partnerSelectOptions:()=>[]}});
@@ -52,7 +53,7 @@ test('all requested items already proved: stop without downloading further dupli
   assert.deepEqual(next.body,old.body);assert.equal(b.summary().salePages,1);
   assert.equal(b.calls.find(c=>c.name==='inventory_logs').rows,1000);assert.equal(b.calls.find(c=>c.name==='inventory_logs').args.criteria.find(r=>r[0]==='item_id')[2].length,47);
   assert.equal(a.calls.find(c=>c.name==='inventory_logs').rows,1000);
-  mkdirSync('.local/db-perf-03b',{recursive:true});writeFileSync('.local/db-perf-03b/status-existence-stop.json',JSON.stringify({kind:'memory transport; all 47 requested IDs proved, not a DISTINCT query',matchingLogs:15000,requestedItems:47,before:a.summary(),after:b.summary(),equivalent:true},null,2));
+  mkdirSync(evidenceDir,{recursive:true});writeFileSync(evidenceDir+'/status-existence-stop.json',JSON.stringify({kind:'memory transport; all 47 requested IDs proved, not a DISTINCT query',matchingLogs:15000,requestedItems:47,before:a.summary(),after:b.summary(),equivalent:true},null,2));
 });
 
 test('inclusive 60-day range, next-day refresh, 7-day stock check, null/legacy checks and source filters stay unchanged',async()=>{
@@ -95,7 +96,7 @@ test('823-row / 47-active-item fixture: honest request/row/byte tradeoff and ide
   const x=app(data,{before:true}),y=app(data);await x.run();await y.run();
   const results={baseline,kind:'memory Data API transport, cap=1000; NOT PostgreSQL/production timing',matchingLogs:823,uniqueActiveItems:47,requestedItems:554,samples:9,before:{...x.summary(),medianMs:times[0].sort((a,b)=>a-b)[4]},after:{...y.summary(),medianMs:times[1].sort((a,b)=>a-b)[4]},responseBytes:Buffer.byteLength(JSON.stringify(next.body)),equivalent:true};
   assert.equal(results.after.salePages,2);assert.equal(results.before.salePages,2);
-  mkdirSync('.local/db-perf-03b',{recursive:true});writeFileSync('.local/db-perf-03b/status-measurements.json',JSON.stringify(results,null,2));console.log(JSON.stringify(results));
+  mkdirSync(evidenceDir,{recursive:true});writeFileSync(evidenceDir+'/status-measurements.json',JSON.stringify(results,null,2));console.log(JSON.stringify(results));
 });
 
 test('isolated PGlite validates complete paging and candidate DISTINCT payload; no production RPC/migration added',async()=>{
@@ -121,8 +122,8 @@ test('isolated PGlite validates complete paging and candidate DISTINCT payload; 
     }
     assert.equal(raw.length,823);assert.equal(unique.length,47);
     const candidate={kind:'candidate SELECT only, PGlite fixture; NOT shipped RPC or production timing',samples:9,before:{rows:raw.length,bytes:Buffer.byteLength(JSON.stringify(raw)),medianMs:times[0].sort((a,b)=>a-b)[4]},candidate:{rows:unique.length,bytes:Buffer.byteLength(JSON.stringify(unique)),medianMs:times[1].sort((a,b)=>a-b)[4]}};
-    writeFileSync('.local/db-perf-03b/status-candidate-sql-measurements.json',JSON.stringify(candidate,null,2));
+    writeFileSync(evidenceDir+'/status-candidate-sql-measurements.json',JSON.stringify(candidate,null,2));
     const afterHash=(await db.query("select md5(string_agg(row_to_json(r)::text,',' order by id)) h from inventory_logs r")).rows[0].h;assert.equal(afterHash,beforeHash);
-    writeFileSync('.local/db-perf-03b/status-sql-evidence.json',JSON.stringify({engine:'PGlite',matchingRows:1501,uniqueIds:proposal.length,legacyCapMissesItem:500,pagedResultComplete:true,candidateDistinctComplete:true,rowsUnchanged:beforeHash===afterHash,kind:'fixture SQL; no hosted performance claim'},null,2));
+    writeFileSync(evidenceDir+'/status-sql-evidence.json',JSON.stringify({engine:'PGlite',matchingRows:1501,uniqueIds:proposal.length,legacyCapMissesItem:500,pagedResultComplete:true,candidateDistinctComplete:true,rowsUnchanged:beforeHash===afterHash,kind:'fixture SQL; no hosted performance claim'},null,2));
   }finally{await db.close()}
 });

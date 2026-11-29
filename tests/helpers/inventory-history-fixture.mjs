@@ -42,7 +42,9 @@ export function pgDataApi(client,{missing=false,error=null,failTable=null,failNa
     async rpc(name,args){
       if(missing)return {data:null,error:{code:'PGRST202',message:`Could not find the function public.${name}(${Object.keys(args).join(',')}) in the schema cache`}};
       if(error)return {data:null,error};
-      return run(name,`select public.${ident(name)}(${Object.keys(args).map((k,i)=>ident(k)+' => $'+(i+1)).join(',')}) data`,Object.values(args),'');
+      const call=`public.${ident(name)}(${Object.keys(args).map((k,i)=>ident(k)+' => $'+(i+1)).join(',')})`;
+      const tableResult=['inventory_recent_sale_deduction_item_ids_v1','inventory_latest_stock_checks_v1'].includes(name);
+      return run(name,tableResult?`select coalesce(jsonb_agg(to_jsonb(r)),'[]') data from (select * from ${call}) r`:`select ${call} data`,Object.values(args),'');
     },
     from(table){
       let columns='*',limit=1000,offset=0;const where=[],order=[],args=[];
