@@ -7,13 +7,12 @@ const read = (path: string) => readFileSync(join(process.cwd(), path), "utf8");
 const page = read("app/(protected)/inventory/logs/page.tsx");
 const route = read("app/api/inventory/logs/route.ts");
 
-test("inventory logs initial load uses one page request while delete refresh stays logs-only", () => {
-  const effect = page.slice(page.indexOf("// Fetch initial log data once"), page.indexOf("const currentUser"));
-  assert.match(page, /fetch\("\/api\/inventory\/logs\?mode=page&compactNames=true"/);
-  assert.match(page, /setLogs\(unpackInventoryLogNames<InventoryLog>\(result\.logsResult\)\)/);
-  assert.match(effect, /fetchPageData\(\);/);
-  assert.doesNotMatch(effect, /fetchLogs\(\)|mode=logs|mode=notes/);
-  assert.match(page, /alert\(c\.deleteSuccess\);\s*await fetchLogs\(\);/);
+test("inventory logs uses the bounded group path and refreshes confirmed deletes", () => {
+  const client = read("lib/inventory/log-history-client.ts");
+  assert.match(client, /this.read\("groups", query\)/);
+  assert.match(client, /unpackInventoryLogNames<HistoryLog>/);
+  assert.match(page, /historyClient.refresh\(query\)/);
+  assert.match(page, /alert\(c.deleteSuccess\);\s*await historyClient.afterDelete\(logId\);/);
 });
 
 test("existing logs, notes, and recent modes remain available", () => {
@@ -40,8 +39,9 @@ test("page mode runs logs and notes together after authentication", () => {
 test("page mode preserves independent partial results", () => {
   assert.match(route, /return NextResponse\.json\(\{ ok: true, logsResult, notesResult \}\);/);
   assert.match(route, /const asPageResult = async[\s\S]*?catch \(error\)[\s\S]*?ok: false as const/);
-  assert.match(page, /if \(result\.logsResult\?\.ok\)[\s\S]*?else \{\s*console\.error\(result\.logsResult\);/);
-  assert.match(page, /if \(result\.notesResult\?\.ok\)[\s\S]*?else \{\s*console\.error\(result\.notesResult\);/);
+  const client = read("lib/inventory/log-history-client.ts");
+  assert.match(client, /if \(!body\.logsResult\?\.ok\)/);
+  assert.match(client, /body\.notesResult\?\.ok/);
 });
 
 test("logs retain Keg enrichment and notes retain their exact projection", () => {

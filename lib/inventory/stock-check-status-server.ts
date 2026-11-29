@@ -8,6 +8,7 @@ import {
   type LatestStockCheckRow,
 } from "@/lib/inventory/stock-check-status-core";
 import { addStoreDays } from "@/lib/store-settings/business-time-core";
+import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 
 type SupabaseClientLike = Pick<SupabaseClient, "from" | "rpc">;
 
@@ -45,7 +46,7 @@ export const parseInventoryItemIds = (value: unknown) => {
     new Set(
       value
         .map((item) => Number(item))
-        .filter((id) => Number.isInteger(id) && id > 0)
+        .filter((id) => Number.isSafeInteger(id) && id > 0)
     )
   );
 };
@@ -63,7 +64,33 @@ async function fetchRecentSaleDeductionItemIds(params: {
     -SALE_DEDUCTION_ACTIVE_LOOKBACK_DAYS
   );
 
+  let rpcAvailable = true;
   for (const itemIdChunk of chunkArray(params.itemIds, 500)) {
+    if (rpcAvailable) {
+      const name = "inventory_recent_sale_deduction_item_ids_v1";
+      const { data, error } = await params.supabase.rpc(name, {
+        p_item_ids: itemIdChunk,
+        p_from_business_date: fromBusinessDate,
+        p_through_business_date: params.currentBusinessDate,
+      });
+      if (!error) {
+        if (!Array.isArray(data) || data.length > itemIdChunk.length) throw new Error("invalid_recent_sale_rpc_response");
+        const requested = new Set(itemIdChunk), returned = new Set<number>();
+        for (const row of data as SaleDeductionLogRow[]) {
+          const id = Number(row.item_id);
+          if (!Number.isSafeInteger(id) || !requested.has(id) || returned.has(id)) throw new Error("invalid_recent_sale_rpc_response");
+          returned.add(id); activeItemIds.add(id);
+        }
+        continue;
+      }
+      if (!isInventoryRpcMissing(error, name)) {
+        console.error("[INVENTORY_RECENT_SALE_RPC_ERROR]", { code: error.code });
+        throw error;
+      }
+      // One capability probe per status request; later chunks reuse the legacy
+      // path. Do not cache absence across requests/DB migration installation.
+      rpcAvailable = false;
+    }
     for (let from = 0; ; from += SALE_DEDUCTION_PAGE_SIZE) {
       const { data, error } = await params.supabase
         .from("inventory_logs")
@@ -89,6 +116,7 @@ async function fetchRecentSaleDeductionItemIds(params: {
     }
   }
 
+  console.info("[INVENTORY_RECENT_SALE_PATH]", { mode: rpcAvailable ? "rpc" : "legacy", ...(rpcAvailable ? {} : { reason: "rpc_missing" }) });
   return activeItemIds;
 }
 
