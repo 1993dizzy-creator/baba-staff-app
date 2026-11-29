@@ -16,6 +16,8 @@
 
 const OPEN_URL = /^\/notifications\/open\?id=[1-9][0-9]{0,15}$/;
 const TAG = /^baba-n-[1-9][0-9]{0,15}$/;
+const TEST_TAG = "baba-test";
+const TEST_ID = /^[A-Za-z0-9_-]{22}$/;
 const FALLBACK = {
   title: "BABA",
   body: "새 업무 알림이 있습니다. / Có thông báo công việc mới.",
@@ -57,15 +59,28 @@ self.addEventListener("push", (event) => {
     const body = data ? data.body.slice(0, 160) : FALLBACK.body;
     const url = data && typeof data.url === "string" && OPEN_URL.test(data.url) ? data.url : "/notifications";
     const tag = data && typeof data.tag === "string" && TAG.test(data.tag) ? data.tag : "baba-notification";
+    // Owner/master device test (01B-TEST): fixed tag; after it is shown, open app windows of this
+    // origin are told the test id so the panel can confirm real receipt on this device.
+    const testId = data && typeof data.test === "string" && TEST_ID.test(data.test) ? data.test : null;
     if (data && Number.isInteger(data.badge)) await updateBadge(data.badge);
     await self.registration.showNotification(title, {
       body,
-      tag,
+      tag: testId ? TEST_TAG : tag,
       renotify: false,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
       data: { url },
     });
+    if (testId) {
+      try {
+        const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        for (const client of windows) {
+          if (new URL(client.url).origin === self.location.origin) client.postMessage({ type: "baba-push-test", id: testId });
+        }
+      } catch {
+        // receipt confirmation is optional; the notification itself was shown
+      }
+    }
   })());
 });
 

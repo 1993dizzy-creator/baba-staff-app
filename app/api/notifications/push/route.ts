@@ -6,8 +6,9 @@ import {
   isAllowedPushEndpoint, parsePushSubscription, PUSH_ENDPOINT_MAX_LENGTH, type PushSubscriptionInput,
 } from "@/lib/notifications/push/endpoint";
 import { isJsonRequest, isSameOriginRequest } from "@/lib/notifications/push/request";
-import { pushDeviceMatchesSession, readPushDevice } from "@/lib/notifications/push/device";
-import { pushRpc } from "@/lib/notifications/push/server";
+import { pushDeviceMatchesSession, readPushDevice, type PushDevice } from "@/lib/notifications/push/device";
+import { pushRpc, reservePushTestSlot, sendTestPush } from "@/lib/notifications/push/server";
+import { randomBytes } from "node:crypto";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +43,8 @@ export async function GET() {
       reason: config.ok ? null : config.reason,
       publicKey: config.ok ? config.publicKey : null,
       activeDevices: Number(status.data.activeDevices) || 0,
+      // Owner/master may send a test push to their own current device (01B-TEST).
+      canTest: isOwnerOrMasterRole(auth.actor.role),
       // Owner/master only: per-item status codes, never values (BABA-NOTIFICATION-01B-CONFIG).
       ...(isOwnerOrMasterRole(auth.actor.role) ? { diagnostics: diagnosePushConfig() } : {}),
     });
@@ -54,7 +57,8 @@ export async function GET() {
 type Action =
   | { action: "subscribe"; subscription: PushSubscriptionInput; lang: "ko" | "vi" | null; oldEndpoint: string | null; expectUserId: number | null }
   | { action: "unsubscribe"; endpoint: string; expectUserId: number }
-  | { action: "sync"; endpoint: string; lang: "ko" | "vi" | null; expectUserId: number };
+  | { action: "sync"; endpoint: string; lang: "ko" | "vi" | null; expectUserId: number }
+  | { action: "test"; subscription: PushSubscriptionInput; lang: "ko" | "vi" | null; expectUserId: number };
 
 function parseAction(body: unknown): Action | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
@@ -74,6 +78,16 @@ function parseAction(body: unknown): Action | null {
     return { action: "subscribe", subscription, lang: lang as "ko" | "vi" | null, oldEndpoint: oldEndpoint as string | null,
       expectUserId: expectUserId as number | null };
   }
+  if (record.action === "test") {
+    // Owner/master device test: this browser's own subscription and the account that clicked.
+    if (keys.some((key) => !["action", "subscription", "lang", "expectUserId"].includes(key))) return null;
+    const subscription = parsePushSubscription(record.subscription);
+    const lang = record.lang === undefined || record.lang === null ? null : record.lang;
+    const expectUserId = record.expectUserId;
+    if (!subscription || (lang !== null && lang !== "ko" && lang !== "vi")
+      || !Number.isSafeInteger(expectUserId) || (expectUserId as number) < 1) return null;
+    return { action: "test", subscription, lang: lang as "ko" | "vi" | null, expectUserId: expectUserId as number };
+  }
   if (record.action === "unsubscribe" || record.action === "sync") {
     // Both name the account the client acted for (checked against the session below).
     const allowed = record.action === "sync" ? ["action", "endpoint", "lang", "expectUserId"] : ["action", "endpoint", "expectUserId"];
@@ -89,6 +103,30 @@ function parseAction(body: unknown): Action | null {
     return { action: "sync", endpoint: record.endpoint, lang: lang as "ko" | "vi" | null, expectUserId: expectUserId as number };
   }
   return null;
+}
+
+// Test push (01B-TEST). Only to the caller's OWN current device: the sync RPC must answer
+// "registered" for this endpoint, i.e. an active row of this user, bound to this browser identity
+// and not revoked for this session (another staff member's endpoint is never "registered" for the
+// caller). The browser's own keys encrypt the message; no event, delivery row or policy is written.
+// "accepted" only means the push service took it; the device confirms receipt via the worker.
+async function runTest(actorId: number, sessionRef: { iat: number; exp: number },
+  input: Extract<Action, { action: "test" }>, device: PushDevice) {
+  const slot = reservePushTestSlot(actorId);
+  if (!slot.ok) return notificationJson({ ok: false, code: "PUSH_TEST_RATE_LIMITED", retryAfterSeconds: slot.retryAfterSeconds }, 429);
+  const owned = await pushRpc.sync(actorId, sessionRef, input.subscription.endpoint, null, device);
+  if (owned.kind === "missing") return notificationJson({ ok: true, available: false, reason: "db_pending" });
+  if (owned.kind === "failed") return notificationJson({ ok: false, code: "NOTIFICATIONS_UNAVAILABLE" }, 503);
+  if (owned.data.status === "session_revoked") return notificationJson({ ok: false, code: "PUSH_SESSION_REVOKED" }, 409);
+  if (owned.data.status !== "ok") return notificationJson({ ok: false, code: owned.data.status === "forbidden" ? "FORBIDDEN" : "INVALID_INPUT" },
+    owned.data.status === "forbidden" ? 403 : 400);
+  if (owned.data.device !== "registered") return notificationJson({ ok: false, code: "PUSH_TEST_NOT_REGISTERED" }, 409);
+  const testId = randomBytes(16).toString("base64url");
+  const result = await sendTestPush(input.subscription, input.lang ?? "ko", testId);
+  return notificationJson({
+    ok: true, available: true,
+    test: { id: testId, accepted: result.outcome === "accepted", outcome: result.outcome, httpStatus: result.httpStatus, errorCode: result.errorCode },
+  });
 }
 
 // POST {action:"subscribe", subscription, lang?, oldEndpoint?} | {action:"unsubscribe", endpoint} | {action:"sync", endpoint}
@@ -111,7 +149,10 @@ export async function POST(request: Request) {
     if (session.v !== 2) return notificationJson({ ok: false, code: "SESSION_REFRESH_REQUIRED" }, 409);
     const sessionRef = { iat: session.iat, exp: session.exp };
 
-    if (input.action === "subscribe") {
+    if (input.action === "test" && !isOwnerOrMasterRole(auth.actor.role)) {
+      return notificationJson({ ok: false, code: "FORBIDDEN" }, 403);
+    }
+    if (input.action === "subscribe" || input.action === "test") {
       const config = getPushConfig();
       if (!config.ok) return notificationJson({ ok: true, available: false, reason: config.reason });
     }
@@ -126,6 +167,7 @@ export async function POST(request: Request) {
     if (input.expectUserId !== null && input.expectUserId !== auth.actor.id) {
       return notificationJson({ ok: false, code: "PUSH_USER_CHANGED" }, 409);
     }
+    if (input.action === "test") return await runTest(auth.actor.id, sessionRef, input, device);
     const outcome = input.action === "subscribe"
       ? await pushRpc.subscribe(auth.actor.id, sessionRef, input.subscription, input.lang, input.oldEndpoint, device)
       : input.action === "unsubscribe"

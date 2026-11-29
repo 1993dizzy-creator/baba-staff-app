@@ -4,7 +4,7 @@ import webpush from "web-push";
 import { supabaseServer } from "@/lib/supabase/server";
 import { getPushConfig } from "./config.ts";
 import { isAllowedPushEndpoint } from "./endpoint.ts";
-import { buildPushPayload, pushTopic } from "./messages.ts";
+import { buildPushPayload, buildTestPushPayload, PUSH_TEST_TOPIC, pushTopic } from "./messages.ts";
 import { pushDeviceArgs, pushDeviceHash, type PushDevice } from "./device.ts";
 
 // Web Push sender + device storage access (01-B).
@@ -200,17 +200,26 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
     return { outcome: "expired", httpStatus: null, retryAfterSeconds: null, errorCode: "ttl_expired" };
   }
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
+  return sendBounded(item, payload, {
+    ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
+  }, config);
+}
+
+/** One bounded Web Push request (VAPID, TTL, Topic, socket timeout + hard deadline) mapped to a report. */
+async function sendBounded(target: { endpoint: string; p256dh: string; auth: string }, payload: unknown,
+  options: { ttlSeconds: number; topic: string; urgency: "high" | "normal" },
+  config: Extract<ReturnType<typeof getPushConfig>, { ok: true }>): Promise<PushReport> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const response = await Promise.race([
       webpush.sendNotification(
-        { endpoint: item.endpoint, keys: { p256dh: item.p256dh, auth: item.auth } },
+        { endpoint: target.endpoint, keys: { p256dh: target.p256dh, auth: target.auth } },
         JSON.stringify(payload),
         {
           vapidDetails: { subject: config.subject, publicKey: config.publicKey, privateKey: config.privateKey },
-          TTL: Math.max(1, Math.min(3600, Math.floor(remainingMs / 1000))),
-          topic: pushTopic(item.notificationId),
-          urgency: item.severity === "urgent" ? "high" : "normal",
+          TTL: Math.max(1, Math.min(3600, options.ttlSeconds)),
+          topic: options.topic,
+          urgency: options.urgency,
           timeout: PUSH_LIMITS.sendTimeoutMs,
         },
       ),
@@ -224,6 +233,43 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Owner/master test push (01B-TEST): one fixed test message to the caller's OWN current device.
+// The route proves the endpoint is this user's active row for this session and browser (sync RPC)
+// before calling this. No notification event, delivery row or business data is created or changed.
+// ---------------------------------------------------------------------------------------------
+
+export const PUSH_TEST_LIMITS = {
+  /** One test per user per instance within this window (in-memory, best effort across instances). */
+  cooldownMs: 30_000,
+  /** A test message is useless later: short TTL so a late delivery never surprises anyone. */
+  ttlSeconds: 120,
+} as const;
+
+const testLastAt = new Map<number, number>();
+/** Reserves this user's test slot; returns the seconds to wait when still cooling down. */
+export function reservePushTestSlot(userId: number, now = Date.now()): { ok: true } | { ok: false; retryAfterSeconds: number } {
+  const last = testLastAt.get(userId);
+  if (last !== undefined && now - last < PUSH_TEST_LIMITS.cooldownMs) {
+    return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((PUSH_TEST_LIMITS.cooldownMs - (now - last)) / 1000)) };
+  }
+  if (testLastAt.size > 1000) testLastAt.clear();
+  testLastAt.set(userId, now);
+  return { ok: true };
+}
+
+export async function sendTestPush(target: { endpoint: string; p256dh: string; auth: string }, lang: "ko" | "vi", testId: string): Promise<PushReport> {
+  const config = getPushConfig();
+  if (!config.ok) return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: config.reason };
+  if (!isAllowedPushEndpoint(target.endpoint)) {
+    return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
+  }
+  const result = await sendBounded(target, buildTestPushPayload(lang, testId),
+    { ttlSeconds: PUSH_TEST_LIMITS.ttlSeconds, topic: PUSH_TEST_TOPIC, urgency: "normal" }, config);
+  console.info("[PUSH_TEST]", { outcome: result.outcome, httpStatus: result.httpStatus, errorCode: result.errorCode });
+  return result;
 }
 
 export type DispatchSummary =

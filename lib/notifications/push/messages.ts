@@ -40,5 +40,25 @@ export function buildPushPayload(input: {
   };
 }
 
+/** Owner/master device test (01B-TEST): fixed test-only text, no event, no business data. */
+export const PUSH_TEST_TAG = "baba-test";
+export const PUSH_TEST_TOPIC = "baba-test";
+export const PUSH_TEST_ID = /^[A-Za-z0-9_-]{22}$/;
+
+export function buildTestPushPayload(lang: "ko" | "vi" | string, testId: string): PushPayload & { test: string } {
+  const vi = lang === "vi";
+  return {
+    v: PUSH_PAYLOAD_VERSION,
+    tag: PUSH_TEST_TAG,
+    title: vi ? "Thông báo thử BABA" : "BABA 테스트 알림",
+    body: vi
+      ? "Đây là thông báo đẩy thử. Nếu thấy thông báo này, thiết bị nhận bình thường."
+      : "푸시 알림 테스트입니다. 이 알림이 보이면 이 기기 수신이 정상입니다.",
+    url: "/notifications",
+    badge: null,
+    test: testId,
+  };
+}
+
 /** Push service Topic (<= 32 URL-safe chars): a newer message for the same event replaces a queued one. */
 export const pushTopic = (notificationId: number) => `n${notificationId}`;

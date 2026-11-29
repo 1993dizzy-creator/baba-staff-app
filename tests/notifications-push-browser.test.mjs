@@ -205,6 +205,16 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       assert.match(sw.headers.get('cache-control') ?? '', /no-cache/); assert.match(sw.headers.get('content-type') ?? '', /javascript/);
       await fits(s.page, 'on ko'); await s.page.screenshot({ path: path.join(shots, 'push-on-ko-390.png') });
       await s.page.waitForFunction(() => window.__push.badge.includes(2));
+      // 01B-TEST: owner sees the test button; one click sends once, then the button cools down. Offline,
+      // the push service is unreachable, so the server reports "not accepted" (never a false success).
+      const testButton = panel(s.page).getByTestId('push-test-button');
+      assert.equal(await testButton.textContent(), notificationText.ko.push.test.button);
+      await testButton.click();
+      await s.page.locator('[data-testid="push-test-status"]').waitFor({ timeout: 20000 });
+      assert.notEqual(await s.page.locator('[data-testid="push-test-status"]').getAttribute('data-status'), 'received');
+      assert.equal(await testButton.isDisabled(), true, 'cooldown after a send');
+      assert.equal(await active(U.owner), 1, 'test send changes no device row');
+      await fits(s.page, 'test ko'); await s.page.screenshot({ path: path.join(shots, 'push-test-ko-390.png') });
       // Reload: sync keeps it on (no prompt).
       await s.page.reload(); await waitState(s.page, 'on');
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOff }).click();
@@ -230,6 +240,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await panel(s.page).getByRole('button', { name: notificationText.vi.push.turnOn }).click();
       await waitState(s.page, 'on');
       await fits(s.page, 'on vi'); await s.page.screenshot({ path: path.join(shots, 'push-on-vi-390.png') });
+      assert.equal(await panel(s.page).getByTestId('push-test-button').count(), 0, 'leader: no test button');
       assert.equal(await active(U.leaderBar), 1);
       // Offline-style switch: no logout request; a different user simply appears on the device.
       await s.context.addCookies([{ name: 'baba_session', value: createServerSessionToken(U.owner), url: origin }]);

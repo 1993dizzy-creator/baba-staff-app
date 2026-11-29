@@ -13,7 +13,7 @@
 import { readCachedUserKey } from "./client.ts";
 
 export type PushSupport = "supported" | "unsupported" | "needs_install";
-export type PushServerState = { available: boolean; reason: string | null; publicKey: string | null; activeDevices: number };
+export type PushServerState = { available: boolean; reason: string | null; publicKey: string | null; activeDevices: number; canTest: boolean };
 
 const OPT_IN_KEY = "baba_push_opt_in";
 const SW_URL = "/sw.js";
@@ -111,6 +111,7 @@ export async function fetchPushServerState(signal?: AbortSignal): Promise<PushSe
       reason: typeof json.reason === "string" ? json.reason : null,
       publicKey: typeof json.publicKey === "string" ? json.publicKey : null,
       activeDevices: Number(json.activeDevices) || 0,
+      canTest: json.canTest === true,
     };
   } catch {
     return "error";
@@ -210,6 +211,51 @@ export async function disablePushOnThisDevice(): Promise<"off" | "error"> {
   if (readCachedUserKey() !== userKey || currentOpStamp() !== op) return ok ? "off" : "error";
   const unsubscribed = await subscription.unsubscribe().catch(() => false);
   return ok || unsubscribed ? "off" : "error";
+}
+
+export type TestPushResult =
+  | { kind: "accepted"; id: string }
+  | { kind: "rejected"; code: string | null }
+  | { kind: "rate_limited"; retryAfterSeconds: number }
+  | { kind: "not_registered" | "forbidden" | "unavailable" | "user_changed" | "error" };
+
+/**
+ * Owner/master: asks the server to send one test push to THIS browser's own subscription. The
+ * server only sends when the endpoint is this account's active row for this session and browser.
+ * "accepted" = the push service took it; real receipt is reported by the worker (baba-push-test).
+ */
+export async function sendTestPushToThisDevice(lang: "ko" | "vi"): Promise<TestPushResult> {
+  const userKey = readCachedUserKey();
+  const expectUserId = Number(userKey);
+  if (!userKey || !Number.isSafeInteger(expectUserId) || expectUserId < 1) return { kind: "error" };
+  const subscription = await existingSubscription();
+  if (!subscription) return { kind: "not_registered" };
+  try {
+    const stillMine = () => readCachedUserKey() === userKey;
+    const { status, json, skipped } = await postDevice({ action: "test", subscription: subscription.toJSON(), lang, expectUserId }, stillMine);
+    if (skipped || readCachedUserKey() !== userKey || json?.code === "PUSH_USER_CHANGED") return { kind: "user_changed" };
+    if (status === 429) return { kind: "rate_limited", retryAfterSeconds: Math.max(1, Number(json?.retryAfterSeconds) || 30) };
+    if (status === 403) return { kind: "forbidden" };
+    if (status === 409 && json?.code === "PUSH_TEST_NOT_REGISTERED") return { kind: "not_registered" };
+    if (status === 200 && json?.ok === true && json.available === false) return { kind: "unavailable" };
+    const test = json?.test as { id?: unknown; accepted?: unknown; errorCode?: unknown } | undefined;
+    if (status !== 200 || json?.ok !== true || !test || typeof test.id !== "string") return { kind: "error" };
+    if (test.accepted === true) return { kind: "accepted", id: test.id };
+    return { kind: "rejected", code: typeof test.errorCode === "string" ? test.errorCode : null };
+  } catch {
+    return { kind: "error" };
+  }
+}
+
+/** Calls onReceived(id) when this browser's worker shows a test push. Returns the unsubscribe. */
+export function listenForTestPush(onReceived: (id: string) => void): () => void {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return () => undefined;
+  const handler = (event: MessageEvent) => {
+    const data = event.data as { type?: unknown; id?: unknown } | null;
+    if (data && data.type === "baba-push-test" && typeof data.id === "string") onReceived(data.id);
+  };
+  navigator.serviceWorker.addEventListener("message", handler);
+  return () => navigator.serviceWorker.removeEventListener("message", handler);
 }
 
 export type DeviceState = "on" | "off";

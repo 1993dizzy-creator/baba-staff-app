@@ -182,7 +182,7 @@ test('device routes: auth, CSRF/origin, JSON only, size, SSRF endpoint and key v
     assert.equal((await a.register(dev)).status, 401, 'logged out');
     a.login(U.staffBar, 'staff');
     const status = await a.send('push', 'GET');
-    assert.deepEqual(status.body, { ok: true, available: true, reason: null, publicKey: VAPID.publicKey, activeDevices: 0 });
+    assert.deepEqual(status.body, { ok: true, available: true, reason: null, publicKey: VAPID.publicKey, activeDevices: 0, canTest: false });
     // Cross-site / missing origin / form posts are refused before auth or DB.
     const before = a.calls.length;
     for (const headers of [{ origin: 'https://evil.example' }, { origin: 'null' }, { origin: '' , 'sec-fetch-site': 'cross-site' }, { 'content-type': 'text/plain' },
@@ -318,6 +318,83 @@ test('config diagnostics (01B-CONFIG): owner/master only, per-item codes, never 
       assert.deepEqual([g.body.available, g.body.reason, g.body.publicKey, g.body.diagnostics.subject], [false, 'not_configured', null, 'bad_scheme']);
       assert.equal(JSON.stringify(g.body).includes(VAPID.publicKey), false, 'unavailable: no key echoed even to owner');
     });
+  } finally { await db.close(); }
+});
+
+test('01B-TEST: owner/master test push only to their own current device; fixed text; limited; no event or business data', () => withEnv(PUSH_ON, async () => {
+  const db = await database();
+  const counts = async () => (await db.query(`select (select count(*) from notification_private.notifications)::int n,
+    (select count(*) from notification_private.recipients)::int r, (select count(*) from notification_private.push_deliveries)::int d,
+    (select count(*) from notification_private.policies)::int p, (select count(*) from notification_private.push_subscriptions where status = 'active')::int s`)).rows[0];
+  try {
+    const owner = harness(db); const mine = device();
+    owner.login(U.owner, 'owner');
+    assert.equal((await owner.send('push', 'GET')).body.canTest, true);
+    assert.equal((await owner.register(mine)).status, 200);
+    const staff = harness(db); const theirs = device();
+    staff.login(U.staffBar, 'staff');
+    assert.equal((await staff.register(theirs)).status, 200);
+    const before = await counts();
+    const test = (a, dev, userId, extra = {}) => a.send('push', 'POST', { body: { action: 'test', subscription: dev.json, lang: 'ko', expectUserId: userId, ...extra } });
+
+    // Staff: forbidden, nothing sent.
+    assert.deepEqual([(await test(staff, theirs, U.staffBar)).status, staff.sent.length], [403, 0]);
+    // Malformed input / extra keys / no expectUserId.
+    for (const body of [{ action: 'test', subscription: mine.json }, { action: 'test', subscription: mine.json, expectUserId: U.owner, x: 1 },
+      { action: 'test', subscription: { ...mine.json, endpoint: 'https://localhost/x' }, expectUserId: U.owner }]) {
+      assert.equal((await owner.send('push', 'POST', { body })).status, 400, JSON.stringify(Object.keys(body)));
+    }
+    // Account changed since the click.
+    assert.equal((await test(owner, mine, U.staffBar)).body.code, 'PUSH_USER_CHANGED');
+
+    // Own device: accepted, fixed test text, test tag/topic, short TTL, decrypts with the device's keys.
+    const ok = await test(owner, mine, U.owner);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.test.accepted, true); assert.equal(ok.body.test.outcome, 'accepted'); assert.match(ok.body.test.id, /^[A-Za-z0-9_-]{22}$/);
+    assert.equal(JSON.stringify(ok.body).includes(mine.json.endpoint), false, 'endpoint never echoed');
+    assert.equal(owner.sent.length, 1);
+    const s = owner.sent[0];
+    assert.equal(s.endpoint, mine.json.endpoint);
+    assert.deepEqual(s.plain, { v: 1, tag: 'baba-test', title: 'BABA 테스트 알림', body: '푸시 알림 테스트입니다. 이 알림이 보이면 이 기기 수신이 정상입니다.',
+      url: '/notifications', badge: null, test: ok.body.test.id });
+    assert.equal(s.headers.Topic, 'baba-test'); assert.ok(s.headers.TTL <= 120); assert.equal(s.headers.Urgency, 'normal');
+    // Double click / repeat within the cooldown: refused before any RPC or send.
+    const rpcBefore = owner.calls.length;
+    const again = await test(owner, mine, U.owner);
+    assert.deepEqual([again.status, again.body.code, again.body.retryAfterSeconds > 0, owner.sent.length, owner.calls.length], [429, 'PUSH_TEST_RATE_LIMITED', true, 1, rpcBefore]);
+
+    // Master: another staff member's endpoint is never sent to (not this account's row).
+    const master = harness(db); const masterDev = device();
+    master.login(U.master, 'master');
+    assert.equal((await master.register(masterDev)).status, 200);
+    const foreign = await test(master, theirs, U.master);
+    assert.deepEqual([foreign.status, foreign.body.code, master.sent.length], [409, 'PUSH_TEST_NOT_REGISTERED', 0]);
+    // A subscription that was never registered: refused.
+    const unknown = harness(db); unknown.login(U.owner, 'owner');
+    assert.deepEqual([(await test(unknown, device(), U.owner)).body.code, unknown.sent.length], ['PUSH_TEST_NOT_REGISTERED', 0]);
+    // Push service rejects: server accepted the request but reports "not accepted" (no false success).
+    const gone = harness(db); const goneDev = device(); gone.login(U.owner, 'owner');
+    assert.equal((await gone.register(goneDev)).status, 200);
+    gone.respond(() => ({ statusCode: 410 }));
+    const rejected = await test(gone, goneDev, U.owner);
+    assert.deepEqual([rejected.status, rejected.body.test.accepted, rejected.body.test.outcome, rejected.body.test.errorCode], [200, false, 'gone', 'subscription_gone']);
+
+    // No notification event, recipient, delivery row or policy was created or changed by tests.
+    const after = await counts();
+    assert.deepEqual([after.n, after.r, after.d, after.p], [before.n, before.r, before.d, before.p]);
+  } finally { await db.close(); }
+}));
+
+test('01B-TEST: push off / not configured -> no test send', async () => {
+  const db = await database();
+  try {
+    for (const env of [{ ...PUSH_ON, WEB_PUSH_ENABLED: 'false' }, {}]) {
+      await withEnv(env, async () => {
+        const a = harness(db); a.login(U.owner, 'owner');
+        const r = await a.send('push', 'POST', { body: { action: 'test', subscription: device().json, expectUserId: U.owner } });
+        assert.deepEqual([r.status, r.body.available, a.sent.length], [200, false, 0]);
+      });
+    }
   } finally { await db.close(); }
 });
 
@@ -507,6 +584,24 @@ test('service worker: no fetch handler, generic fallback, tag dedupe, internal c
   assert.deepEqual(opened, ['https://app.invalid/notifications/open?id=7', 'https://app.invalid/notifications', 'https://app.invalid/notifications', 'https://app.invalid/notifications']);
   await run('pushsubscriptionchange', { oldSubscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/old', options: { applicationServerKey: new Uint8Array(65) } } });
   assert.deepEqual(posted.map(p => [p[0], p[1].action, p[1].oldEndpoint, p[2]]), [['/api/notifications/push', 'subscribe', 'https://fcm.googleapis.com/fcm/send/old', 'same-origin']]);
+});
+
+test('01B-TEST service worker: test push uses the test tag and tells same-origin windows its id (receipt)', async () => {
+  const source = readFileSync('public/sw.js', 'utf8');
+  const listeners = {}; const shown = []; const messages = [];
+  const win = (url) => ({ url, postMessage: m => messages.push([url, m]) });
+  const self = {
+    addEventListener: (type, fn) => { listeners[type] = fn; }, skipWaiting() {}, location: { origin: 'https://app.invalid' }, navigator: {},
+    registration: { showNotification: async (title, options) => shown.push({ title, options }) },
+    clients: { claim: async () => {}, matchAll: async () => [win('https://app.invalid/notifications'), win('https://evil.example/')] },
+  };
+  vm.runInNewContext(source, { self, URL, fetch: async () => new Response('{}'), JSON, Number, Math });
+  const run = async (event) => { let p; listeners.push({ ...event, waitUntil: x => { p = x; } }); await p; };
+  const id = 'A'.repeat(22);
+  await run({ data: { json: () => ({ v: 1, title: 'BABA 테스트 알림', body: 't', tag: 'baba-test', url: '/notifications', badge: null, test: id }) } });
+  await run({ data: { json: () => ({ v: 1, title: 'x', body: 'y', tag: 'baba-n-7', url: '/notifications/open?id=7', test: '<bad>' }) } });
+  assert.deepEqual(shown.map(s => [s.options.tag, s.options.data.url]), [['baba-test', '/notifications'], ['baba-n-7', '/notifications/open?id=7']]);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages)), [['https://app.invalid/notifications', { type: 'baba-push-test', id }]],'only same-origin windows, only valid test ids');
 });
 
 test('static contracts: sw.js headers, worker registered only from the click path, logout cleanup, no cron', () => {

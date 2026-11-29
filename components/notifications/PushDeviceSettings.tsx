@@ -10,10 +10,16 @@ import {
   disablePushOnThisDevice,
   enablePushOnThisDevice,
   fetchPushServerState,
+  listenForTestPush,
+  sendTestPushToThisDevice,
   syncPushDevice,
 } from "@/lib/notifications/push-client";
 
-type PanelState = "checking" | "on" | "off" | "unsupported" | "needs_install" | "denied" | "unavailable" | "paused" | "error";
+type TestStatus = "accepted" | "received" | "noReceipt" | "rejected" | "rateLimited" | "notRegistered" | "failed";
+const TEST_COOLDOWN_MS = 30_000;
+const TEST_RECEIPT_WAIT_MS = 20_000;
+
+type PanelState ="checking" | "on" | "off" | "unsupported" | "needs_install" | "denied" | "unavailable" | "paused" | "error";
 
 // Compact per-device push switch shown at the top of the notification center (every staff member
 // manages only their own device). Permission is requested only from the "turn on" click.
@@ -25,6 +31,52 @@ function Panel() {
   const [failed, setFailed] = useState(false);
   const publicKeyRef = useRef<string | null>(null);
   const generationRef = useRef(0);
+  // Owner/master device test (01B-TEST).
+  const [canTest, setCanTest] = useState(false);
+  const [testBusy, setTestBusy] = useState(false);
+  const [testCooling, setTestCooling] = useState(false);
+  const [testStatus, setTestStatus] = useState<TestStatus | null>(null);
+  const pendingTestRef = useRef<string | null>(null);
+  const receivedTestsRef = useRef(new Set<string>());
+  const testTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    const stop = listenForTestPush((id) => {
+      receivedTestsRef.current.add(id);
+      if (pendingTestRef.current === id) { pendingTestRef.current = null; setTestStatus("received"); }
+    });
+    const timers = testTimersRef.current;
+    return () => { stop(); timers.forEach(clearTimeout); };
+  }, []);
+
+  async function sendTest() {
+    if (testBusy || testCooling) return;
+    setTestBusy(true);
+    setTestCooling(true);
+    setTestStatus(null);
+    pendingTestRef.current = null;
+    let coolMs = TEST_COOLDOWN_MS;
+    try {
+      const result = await sendTestPushToThisDevice(lang);
+      if (result.kind === "accepted") {
+        if (receivedTestsRef.current.has(result.id)) { setTestStatus("received"); return; }
+        pendingTestRef.current = result.id;
+        setTestStatus("accepted");
+        testTimersRef.current.push(setTimeout(() => {
+          if (pendingTestRef.current === result.id) { pendingTestRef.current = null; setTestStatus("noReceipt"); }
+        }, TEST_RECEIPT_WAIT_MS));
+      } else if (result.kind === "rate_limited") {
+        coolMs = result.retryAfterSeconds * 1000;
+        setTestStatus("rateLimited");
+      } else if (result.kind === "rejected") setTestStatus("rejected");
+      else if (result.kind === "not_registered") setTestStatus("notRegistered");
+      else if (result.kind === "user_changed") setTestStatus(null);
+      else setTestStatus("failed");
+    } finally {
+      setTestBusy(false);
+      testTimersRef.current.push(setTimeout(() => setTestCooling(false), coolMs));
+    }
+  }
 
   const check = useCallback(async () => {
     const generation = ++generationRef.current;
@@ -35,6 +87,7 @@ function Panel() {
     if (!current()) return;
     if (server === "denied" || server === "error") { setState("error"); return; }
     publicKeyRef.current = server.publicKey;
+    setCanTest(server.canTest);
     const device = await syncPushDevice(lang);
     if (!current()) return;
     // Service switched off / not configured: never shown as "on", even if this device is registered.
@@ -100,6 +153,12 @@ function Panel() {
             {busy ? t.working : t.turnOn}
           </button>
         ) : null}
+        {state === "on" && canTest ? (
+          <button type="button" style={styles.secondaryButton} disabled={busy || testBusy || testCooling}
+            data-testid="push-test-button" onClick={() => void sendTest()}>
+            {testBusy ? t.test.sending : t.test.button}
+          </button>
+        ) : null}
         {state === "on" || state === "paused" ? (
           <button type="button" style={styles.secondaryButton} disabled={busy} onClick={() => void turnOff()}>
             {busy ? t.working : t.turnOff}
@@ -107,6 +166,12 @@ function Panel() {
         ) : null}
       </div>
       <p style={styles.hint}>{failed ? t.hint.error : t.hint[state]}</p>
+      {state === "on" && canTest && testStatus ? (
+        <p style={{ ...styles.hint, ...(testStatus === "received" ? styles.testOk : testStatus === "accepted" ? null : styles.testWarn) }}
+          data-testid="push-test-status" data-status={testStatus}>
+          {t.test[testStatus]}
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -139,6 +204,8 @@ const styles = {
   pillWarn: { background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a" },
   spacer: { flex: 1 },
   hint: { margin: "6px 0 0", fontSize: 12, color: "#6b7280", lineHeight: 1.5, wordBreak: "break-word" },
+  testOk: { color: "#047857", fontWeight: 700 },
+  testWarn: { color: "#b45309" },
   primaryButton: {
     border: 0, borderRadius: 10, padding: "7px 12px", background: "#111827", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer",
   },
