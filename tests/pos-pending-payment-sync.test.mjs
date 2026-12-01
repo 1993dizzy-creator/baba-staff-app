@@ -1,3 +1,4 @@
+import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 // Real saveReceipts against an in-memory Supabase mock (no network, no database).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -41,6 +42,7 @@ function harness(existing, resolvedReceiptIds = []) {
     },
   };
   const sync = load('lib/pos/cukcuk/sales-receipt-sync.ts', {
+    '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     '@/lib/supabase/server': { supabaseServer: supabase },
     '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange,
     '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,

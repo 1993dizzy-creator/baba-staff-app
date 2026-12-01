@@ -1,3 +1,4 @@
+import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -17,6 +18,7 @@ const payment=load('lib/pos/cukcuk/payment-snapshot.ts');
 const collection=load('lib/pos/cukcuk/reliable-collection.ts',{'node:crypto':{createHash},'./sales-receipt-sync-compare':compare,'./payment-snapshot':payment});
 const ingestion=load('lib/pos/cukcuk/reliable-ingestion.ts',{'node:crypto':{randomUUID},'./reliable-collection':collection});
 const adapter=load('lib/pos/cukcuk/sales-receipt-sync.ts',{
+    '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
  '@/lib/supabase/server':{supabaseServer:{}},'@/lib/pos/cukcuk/sales-receipt-inventory-change':{},
  '@/lib/pos/cukcuk/sales-receipt-sync-compare':compare,'@/lib/pos/cukcuk/payment-snapshot':payment,
 });
@@ -98,8 +100,9 @@ test('admin resolution API uses authenticated actor, stays disabled by default, 
  }finally{if(previous===undefined)delete process.env.POS_CUKCUK_RELIABLE_INGESTION;else process.env.POS_CUKCUK_RELIABLE_INGESTION=previous;}
 });
 test('server adapter resolves configured business date, serial recovery dates, and actual paging/detail contract',async()=>{
- const runs=[],http=[];let fail=false;
+ const runs=[],http=[],vatCalls=[];let fail=false,uncertainCount=0;
  const server=load('lib/pos/cukcuk/reliable-ingestion-server.ts',{
+  '@/lib/pos/cukcuk/product-vat-observation':{observeProductVat:async(_client,lines)=>{vatCalls.push(lines);return 'recorded';}},
   'server-only':{},'node:crypto':{createHash},'next/server':{NextResponse:{json:(body,options)=>Response.json(body,options)}},
   '@/lib/pos/cukcuk/auth':{loginCukcuk:async()=>({accessToken:'synthetic-noncredential',companyCode:'synthetic-company'})},
   '@/lib/supabase/server':{supabaseServer:{rpc:async()=>({data:{}})}},
@@ -109,7 +112,7 @@ test('server adapter resolves configured business date, serial recovery dates, a
    await deps.page(2,50,input.window.collectionFrom);await deps.detail('ref-ID');
    const row=sample(),encoded=deps.encode({refId:row.RefID,invoice:row,detail:row,hash:'b'.repeat(64)},input.window,'2026-10-12T12:00:00Z');
    assert.equal(encoded.receipt.ref_id,row.RefID);assert.equal(encoded.sourceMetadata.providerSequenceVerified,false);
-   return {status:'committed',syncRunId:123,businessDate:input.window.businessDate};
+   return {status:'committed',uncertainCount,syncRunId:123,businessDate:input.window.businessDate};
   }},
  });
  const resolve=async date=>({...window,businessDate:date||'2026-11-02'});
@@ -117,6 +120,8 @@ test('server adapter resolves configured business date, serial recovery dates, a
  const normal=await call({branchId:branch});assert.equal(normal.status,200);assert.equal((await normal.json()).ok,true);assert.equal(runs[0].window.businessDate,'2026-11-02');
  assert.equal(JSON.parse(http[0].init.body).Page,2);assert.equal(JSON.parse(http[0].init.body).Limit,50);assert.match(http[1].url,/\/api\/v1\/sainvoices\/detail\/ref-ID$/);
  runs.length=0;await call({branchId:branch,recover:true,recentDays:2,gapDates:['2026-10-09']});assert.deepEqual(runs.map(r=>r.window.businessDate),['2026-10-09','2026-11-01','2026-11-02']);
+ assert.equal(vatCalls.length,4);assert.equal(vatCalls[0][0].source,'cukcuk');
+ uncertainCount=1;await call({branchId:branch});assert.equal(vatCalls.length,4,'uncertain snapshots are never VAT evidence');
  fail=true;const response=await call({branchId:branch});assert.equal(response.status,502);assert.equal((await response.json()).code,'page_total_changed');
 });
 test('existing sync entry point checks POS secret before dispatching the enabled engine',async()=>{

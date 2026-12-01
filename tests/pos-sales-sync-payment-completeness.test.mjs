@@ -1,3 +1,4 @@
+import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 ﻿import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -91,6 +92,7 @@ async function harness(invoices, options, work) {
   };
   const serverDependency = { '@/lib/supabase/server': { supabaseServer: supabase } };
   const receiptSync = load('lib/pos/cukcuk/sales-receipt-sync.ts', {
+    '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     ...serverDependency, '@/lib/pos/cukcuk/payment-snapshot': snapshots,
     '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange, '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
   });
