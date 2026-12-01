@@ -1,6 +1,7 @@
 import "server-only";
 
 import { supabaseServer } from "@/lib/supabase/server";
+import { extractProductChildren, type PosProductRow } from "@/lib/pos/mapping-catalog";
 import {
   buildMenuSales,
   MENU_SALES_RAW_JSON_SELECT,
@@ -12,6 +13,7 @@ import {
   calculateQuyenMenuSalesIncentive,
   collectQuyenIncentivePriceObservations,
   QUYEN_MENU_SALES_INCENTIVE_POLICY,
+  type QuyenComboCatalogEntry,
   syncQuyenMenuSalesIncentive,
   type QuyenMenuSalesIncentiveRepository,
   type SalesMenuIncentiveAdjustmentInput,
@@ -62,9 +64,35 @@ async function loadMonthlyMenuSales(month: string) {
   };
 }
 
+/**
+ * Current POS combo catalog (pos_products Children, same reader the inventory
+ * combo mapping uses). Combos are item_type 4. Read only when the monthly job
+ * or the on-demand check runs; nothing is stored.
+ */
+async function loadComboCatalog(): Promise<QuyenComboCatalogEntry[]> {
+  const { data, error } = await supabaseServer
+    .from("pos_products")
+    .select("id,source,branch_id,pos_item_id,item_code,item_name,item_name_vi,category_name,unit_name,is_active,is_sold,raw_json")
+    .eq("source", "cukcuk")
+    .eq("item_type", 4);
+  if (error) throw new Error(`QUYEN_MENU_INCENTIVE_COMBO_CATALOG_READ_FAILED:${error.message}`);
+  return ((data || []) as PosProductRow[])
+    .filter((product) => Boolean(product.item_code?.trim()))
+    .map((product) => ({
+      itemCode: product.item_code!.trim().toUpperCase(),
+      isActive: product.is_active === true,
+      children: extractProductChildren(product).map((child) => ({
+        code: child.code,
+        quantity: child.quantity,
+        unitPrice: child.unitPrice,
+        isActive: child.isActive,
+      })),
+    }));
+}
+
 async function calculateMonth(month: string) {
-  const { menuSales, priceObservations } = await loadMonthlyMenuSales(month);
-  return calculateQuyenMenuSalesIncentive(month, menuSales.items, { priceObservations });
+  const [{ menuSales, priceObservations }, comboCatalog] = await Promise.all([loadMonthlyMenuSales(month), loadComboCatalog()]);
+  return calculateQuyenMenuSalesIncentive(month, menuSales.items, { priceObservations, comboCatalog });
 }
 
 function adjustmentValues(input: SalesMenuIncentiveAdjustmentInput) {
@@ -151,6 +179,9 @@ const repository: QuyenMenuSalesIncentiveRepository = {
 
 export async function runQuyenMenuSalesIncentive(month: string) {
   const calculation = await calculateMonth(month);
+  if (calculation.reviewIssues.length > 0) {
+    console.warn("[PAYROLL_QUYEN_MENU_INCENTIVE_REVIEW_REQUIRED]", month, calculation.reviewIssues.join(","));
+  }
   try {
     return await syncQuyenMenuSalesIncentive({ calculation, repository });
   } catch (error) {

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { buildMenuSales, MENU_SALES_RAW_JSON_SELECT, restoreMenuSalesRawJson } from "../lib/sales/menu-sales.ts";
-import { QUYEN_MENU_SALES_INCENTIVE_POLICY, QUYEN_INCENTIVE_RULE_VERSIONS, allocateRoundedTotal, calculateQuyenMenuSalesIncentive, collectQuyenIncentivePriceObservations, resolveQuyenIncentiveRuleVersion, resolveQuyenMenuSalesIncentiveCronTarget, syncQuyenMenuSalesIncentive } from "../lib/payroll/quyen-menu-sales-incentive.ts";
+import { QUYEN_MENU_SALES_INCENTIVE_POLICY, QUYEN_INCENTIVE_RULE_VERSIONS, allocateRoundedTotal, calculateQuyenMenuSalesIncentive, collectQuyenIncentivePriceObservations, findQuyenComboCatalogIssues, resolveQuyenIncentiveRuleVersion, resolveQuyenMenuSalesIncentiveCronTarget, syncQuyenMenuSalesIncentive } from "../lib/payroll/quyen-menu-sales-incentive.ts";
 import { buildSalesIncentiveDisplay, salesIncentiveSummary, salesIncentiveTitle } from "../lib/payroll/sales-incentive-display.ts";
 import { calculateManualAdjustmentTotals, calculatePayrollPayoutAmounts, calculateSalesMenuIncentiveTotals } from "../lib/payroll/adjustments.ts";
 
@@ -465,4 +465,97 @@ test("incentive UI keeps the modal contract and adds a read-only latest-sales ch
   assert.match(checkRoute, /requirePayrollActor/);
   assert.doesNotMatch(checkRoute, /\.(insert|update|delete|upsert)\(/);
   assert.doesNotMatch(read("lib/payroll/quyen-menu-sales-incentive-server.ts").split("export async function previewQuyenMenuSalesIncentive")[1], /createAdjustment|updateAdjustment/);
+});
+
+// ---- BABA-PAYROLL-INCENTIVE-02-FINAL: POS catalog Children composition check ----
+
+const child = (code: string, unitPrice: number, quantity = 1, isActive = true) => ({ code, quantity, unitPrice, isActive });
+/** Production pos_products Children as of 2026-12-01 (item_type 4, cukcuk). */
+function currentCatalog() {
+  return [
+    { itemCode: "CB1", isActive: true, children: [child("A5", 280_000), child("B1", 190_000), child("F5", 90_000)] },
+    { itemCode: "CB2", isActive: true, children: [child("E3", 270_000), child("J8", 270_000), child("A4", 250_000)] },
+    { itemCode: "CB3", isActive: true, children: [child("F4", 160_000), child("E4", 270_000), child("J9", 350_000)] },
+    { itemCode: "CB4", isActive: true, children: [child("J7", 270_000), child("E2", 270_000), child("D6", 110_000)] },
+    { itemCode: "CB2-OLD", isActive: false, children: [child("J3", 400_000), child("J5", 300_000)] },
+    { itemCode: "CB5", isActive: false, children: [child("B2", 200_000), child("A4", 250_000)] },
+  ];
+}
+function novemberWithCatalog(catalog: ReturnType<typeof currentCatalog>) {
+  const { receipts, lines } = novemberFixture();
+  return calculateQuyenMenuSalesIncentive("2026-11", buildMenuSales(receipts, lines, [], []).items, { priceObservations: collectQuyenIncentivePriceObservations(receipts, lines), comboCatalog: catalog });
+}
+
+test("current POS catalog matches the 2026-11 rule; #56 amounts and note stay unchanged", async () => {
+  const calculation = novemberWithCatalog(currentCatalog());
+  assert.deepEqual(calculation.reviewIssues, []);
+  assert.equal(calculation.incentiveAmount, 584_983);
+  assert.ok(NOV_56_NOTE.startsWith(calculation.note));
+  const repository = new MemoryRepository();
+  repository.rows.set("sales_menu_incentive:quyen-menu-sales-incentive:2026-11:v1", { id: 56, amount: 584_983, businessDate: "2026-11-30", reason: calculation.reason, note: NOV_56_NOTE, cancelledAt: null });
+  assert.equal((await syncQuyenMenuSalesIncentive({ calculation, repository })).status, "unchanged");
+  assert.equal(repository.creates + repository.updates, 0);
+  // Rule snapshot is internally consistent with its allocation basis.
+  for (const combo of resolveQuyenIncentiveRuleVersion("2026-11").combos) {
+    assert.equal(combo.children.reduce((sum, c) => sum + c.unitPrice * c.quantity, 0), combo.normalTotalPrice);
+  }
+});
+
+test("same selling price but changed composition, child quantity or child price -> review_required, nothing written", async () => {
+  const swapped = currentCatalog();
+  swapped[1].children[2] = child("A5", 250_000); // A4 -> A5, CB2 price unchanged
+  const qty = currentCatalog();
+  qty[3].children[0] = child("J7", 270_000, 2);
+  const price = currentCatalog();
+  price[1].children[1] = child("J8", 290_000); // allocation basis price changed
+  const added = currentCatalog();
+  added[3].children.push(child("O2", 30_000));
+  const deactivated = currentCatalog();
+  deactivated[3].children[2] = child("D6", 110_000, 1, false);
+  for (const [catalog, issue] of [[swapped, "COMBO_COMPOSITION_CHANGED:CB2"], [qty, "COMBO_COMPOSITION_CHANGED:CB4"], [price, "COMBO_COMPOSITION_CHANGED:CB2"], [added, "COMBO_COMPOSITION_CHANGED:CB4"], [deactivated, "COMBO_COMPOSITION_CHANGED:CB4"]] as const) {
+    const calculation = novemberWithCatalog(catalog as ReturnType<typeof currentCatalog>);
+    assert.deepEqual(calculation.reviewIssues, [issue]);
+    const repository = new MemoryRepository();
+    assert.equal((await syncQuyenMenuSalesIncentive({ calculation, repository })).status, "review_required");
+    assert.equal(repository.creates + repository.updates, 0);
+  }
+});
+
+test("a combo with an incentive menu that is not in the policy is flagged instead of settling without it", () => {
+  const withNew = currentCatalog();
+  withNew.push({ itemCode: "CB6", isActive: true, children: [child("E5", 160_000), child("O2", 30_000)] });
+  assert.deepEqual(novemberWithCatalog(withNew).reviewIssues, ["COMBO_NOT_IN_POLICY:CB6"]);
+  // Inactive and unsold: ignored. Inactive but sold this month: flagged.
+  const inactive = currentCatalog();
+  inactive.push({ itemCode: "CB7", isActive: false, children: [child("J8", 270_000)] });
+  assert.deepEqual(novemberWithCatalog(inactive).reviewIssues, []);
+  const version = resolveQuyenIncentiveRuleVersion("2026-11");
+  assert.deepEqual(findQuyenComboCatalogIssues(version, inactive, new Set(["CB7"])), ["COMBO_NOT_IN_POLICY:CB7"]);
+  // Rule combo removed from the active catalog: flagged only when it was sold.
+  const missing = currentCatalog().filter((entry) => entry.itemCode !== "CB4");
+  assert.deepEqual(findQuyenComboCatalogIssues(version, missing, new Set()), []);
+  assert.deepEqual(findQuyenComboCatalogIssues(version, missing, new Set(["CB4"])), ["COMBO_CATALOG_MISSING:CB4"]);
+  const duplicated = [...currentCatalog(), { itemCode: "CB2", isActive: true, children: [child("E3", 270_000), child("J8", 270_000), child("A4", 250_000)] }];
+  assert.deepEqual(findQuyenComboCatalogIssues(version, duplicated, new Set()), ["COMBO_CATALOG_AMBIGUOUS:CB2"]);
+});
+
+test("today's catalog never re-judges a month governed by an older rule (no retroactive change)", () => {
+  const changed = currentCatalog();
+  changed[3].children[0] = child("J7", 300_000);
+  changed.push({ itemCode: "CB6", isActive: true, children: [child("C5", 150_000)] });
+  const sep = calculateQuyenMenuSalesIncentive("2026-09", [menuItem("C5", 10, 1_500_000), menuItem("J7", 15, 4_450_000), menuItem("J8", 9, 2_430_000)], { comboCatalog: changed });
+  assert.deepEqual(sep.reviewIssues, []);
+  assert.equal(sep.incentiveAmount, 251_400);
+  // The rule snapshot itself is not refreshed from the catalog.
+  assert.equal(resolveQuyenIncentiveRuleVersion("2026-11").combos.find((c) => c.comboCode === "CB4")!.children[0].unitPrice, 270_000);
+});
+
+test("server reads combo Children with the shared catalog reader only inside the existing job/check paths", () => {
+  const server = read("lib/payroll/quyen-menu-sales-incentive-server.ts");
+  assert.match(server, /import \{ extractProductChildren, type PosProductRow \} from "@\/lib\/pos\/mapping-catalog"/);
+  assert.match(server, /\.from\("pos_products"\)[\s\S]*?\.eq\("item_type", 4\)/);
+  assert.match(server, /calculateQuyenMenuSalesIncentive\(month, menuSales\.items, \{ priceObservations, comboCatalog \}\)/);
+  assert.doesNotMatch(server.split("async function loadComboCatalog")[1].split("async function calculateMonth")[0], /\.(insert|update|upsert|delete)\(/);
+  const crons = JSON.parse(read("vercel.json")).crons as Array<{ path: string }>;
+  assert.equal(crons.filter((cron) => cron.path.includes("quyen")).length, 1);
 });

@@ -39,6 +39,19 @@ export type QuyenIncentiveComboRule = {
   normalTotalPrice: number;
   /** Incentive menus inside the combo (non-incentive components only count in normalTotalPrice). */
   components: ReadonlyArray<{ itemCode: string; quantity: number; normalUnitPrice: number }>;
+  /**
+   * Full POS catalog composition (Children) the allocation was approved for.
+   * The current catalog must match it exactly; it is never refreshed from the
+   * catalog. A different composition needs a new rule version.
+   */
+  children: ReadonlyArray<{ code: string; quantity: number; unitPrice: number }>;
+};
+
+/** A combo product as the POS catalog currently describes it (pos_products Children). */
+export type QuyenComboCatalogEntry = {
+  itemCode: string;
+  isActive: boolean;
+  children: ReadonlyArray<{ code: string | null; quantity: number; unitPrice: number; isActive: boolean }>;
 };
 
 export type QuyenIncentiveRuleVersion = {
@@ -87,8 +100,16 @@ export const QUYEN_INCENTIVE_RULE_VERSIONS: readonly QuyenIncentiveRuleVersion[]
       { itemCode: "E5", nameVi: "Salad trái cây" },
     ],
     combos: [
-      { comboCode: "CB2", listUnitPrice: 750_000, normalTotalPrice: 790_000, components: [{ itemCode: "J8", quantity: 1, normalUnitPrice: 270_000 }] },
-      { comboCode: "CB4", listUnitPrice: 600_000, normalTotalPrice: 650_000, components: [{ itemCode: "J7", quantity: 1, normalUnitPrice: 270_000 }] },
+      {
+        comboCode: "CB2", listUnitPrice: 750_000, normalTotalPrice: 790_000,
+        components: [{ itemCode: "J8", quantity: 1, normalUnitPrice: 270_000 }],
+        children: [{ code: "E3", quantity: 1, unitPrice: 270_000 }, { code: "J8", quantity: 1, unitPrice: 270_000 }, { code: "A4", quantity: 1, unitPrice: 250_000 }],
+      },
+      {
+        comboCode: "CB4", listUnitPrice: 600_000, normalTotalPrice: 650_000,
+        components: [{ itemCode: "J7", quantity: 1, normalUnitPrice: 270_000 }],
+        children: [{ code: "J7", quantity: 1, unitPrice: 270_000 }, { code: "E2", quantity: 1, unitPrice: 270_000 }, { code: "D6", quantity: 1, unitPrice: 110_000 }],
+      },
     ],
   },
 ];
@@ -271,6 +292,55 @@ function findPriceIssues(version: QuyenIncentiveRuleVersion, observations: reado
   return Array.from(issues).sort();
 }
 
+function childKey(child: { code: string | null; quantity: number; unitPrice: number }) {
+  return `${(child.code ?? "").trim().toUpperCase()}×${child.quantity}@${child.unitPrice}`;
+}
+
+/**
+ * Compares the current POS catalog (combo Children) with the rule snapshot.
+ * - A rule combo whose active composition, quantities or child prices differ
+ *   (even with the same selling price) -> COMBO_COMPOSITION_CHANGED.
+ * - A rule combo missing from the active catalog while sold this month, or
+ *   listed more than once -> COMBO_CATALOG_MISSING / COMBO_CATALOG_AMBIGUOUS.
+ * - Any other combo containing an incentive menu that is active or sold this
+ *   month -> COMBO_NOT_IN_POLICY, so its J7/J8/... share is not silently lost.
+ * Only the latest rule version is checked: the catalog describes today, so it
+ * must never re-judge a month already governed by an older rule.
+ */
+export function findQuyenComboCatalogIssues(
+  version: QuyenIncentiveRuleVersion,
+  catalog: readonly QuyenComboCatalogEntry[],
+  soldItemCodes: ReadonlySet<string>
+) {
+  const issues = new Set<string>();
+  const incentiveCodes = new Set(version.items.map((item) => item.itemCode));
+  const ruleCodes = new Set(version.combos.map((combo) => combo.comboCode));
+  const normalized = catalog.map((entry) => ({ ...entry, itemCode: entry.itemCode.trim().toUpperCase() }));
+  for (const combo of version.combos) {
+    const active = normalized.filter((entry) => entry.itemCode === combo.comboCode && entry.isActive);
+    if (active.length === 0) {
+      if (soldItemCodes.has(combo.comboCode)) issues.add(`COMBO_CATALOG_MISSING:${combo.comboCode}`);
+      continue;
+    }
+    if (active.length > 1) {
+      issues.add(`COMBO_CATALOG_AMBIGUOUS:${combo.comboCode}`);
+      continue;
+    }
+    const actual = active[0].children.filter((child) => child.isActive).map(childKey).sort();
+    const expected = combo.children.map(childKey).sort();
+    if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) {
+      issues.add(`COMBO_COMPOSITION_CHANGED:${combo.comboCode}`);
+    }
+  }
+  for (const entry of normalized) {
+    if (ruleCodes.has(entry.itemCode)) continue;
+    if (!entry.isActive && !soldItemCodes.has(entry.itemCode)) continue;
+    const included = entry.children.some((child) => child.isActive && incentiveCodes.has((child.code ?? "").trim().toUpperCase()));
+    if (included) issues.add(`COMBO_NOT_IN_POLICY:${entry.itemCode}`);
+  }
+  return Array.from(issues).sort();
+}
+
 function calculateLegacy(month: string, version: QuyenIncentiveRuleVersion, menuSalesItems: readonly MenuSalesItem[]): QuyenMenuSalesIncentiveCalculation {
   const itemCodes = version.items.map((item) => item.itemCode);
   const sums = new Map(version.items.map((item) => [item.itemCode, { ...item, quantity: 0, amount: 0 }]));
@@ -332,7 +402,8 @@ function calculateWithCombos(
   month: string,
   version: QuyenIncentiveRuleVersion,
   menuSalesItems: readonly MenuSalesItem[],
-  priceObservations: readonly QuyenIncentivePriceObservation[] | undefined
+  priceObservations: readonly QuyenIncentivePriceObservation[] | undefined,
+  comboCatalog: readonly QuyenComboCatalogEntry[] | undefined
 ): QuyenMenuSalesIncentiveCalculation {
   const rate = QUYEN_MENU_SALES_INCENTIVE_POLICY.rateBasisPoints / 10_000;
   const ratePercent = QUYEN_MENU_SALES_INCENTIVE_POLICY.rateBasisPoints / 100;
@@ -342,8 +413,16 @@ function calculateWithCombos(
     if (!(combo.normalTotalPrice > 0) || componentTotal > combo.normalTotalPrice) {
       reviewIssues.push(`COMBO_RULE_INVALID:${combo.comboCode}`);
     }
+    const childTotal = combo.children.reduce((sum, child) => sum + child.unitPrice * child.quantity, 0);
+    const componentsListed = combo.components.every((component) => combo.children.some((child) => child.code === component.itemCode && child.quantity === component.quantity && child.unitPrice === component.normalUnitPrice));
+    if (childTotal !== combo.normalTotalPrice || !componentsListed) reviewIssues.push(`COMBO_RULE_INVALID:${combo.comboCode}`);
   }
   if (priceObservations) reviewIssues.push(...findPriceIssues(version, priceObservations));
+  const latestVersion = QUYEN_INCENTIVE_RULE_VERSIONS[QUYEN_INCENTIVE_RULE_VERSIONS.length - 1];
+  if (comboCatalog && version.id === latestVersion.id) {
+    const sold = new Set(menuSalesItems.map((item) => item.itemCode?.trim().toUpperCase()).filter((code): code is string => Boolean(code)));
+    reviewIssues.push(...findQuyenComboCatalogIssues(version, comboCatalog, sold));
+  }
 
   const rows = new Map<string, QuyenIncentiveItemCalculation>(
     version.items.map((item) => [item.itemCode, {
@@ -436,7 +515,7 @@ function calculateWithCombos(
     incentiveAmount,
     singleIncentiveAmount,
     comboIncentiveAmount,
-    reviewIssues,
+    reviewIssues: Array.from(new Set(reviewIssues)),
     reason: `Thưởng doanh số tháng ${monthNumber}/${year} (${ratePercent}%)`,
     note: [
       ...itemNotes,
@@ -454,12 +533,16 @@ function calculateWithCombos(
 export function calculateQuyenMenuSalesIncentive(
   month: string,
   menuSalesItems: readonly MenuSalesItem[],
-  options: { priceObservations?: readonly QuyenIncentivePriceObservation[] } = {}
+  options: {
+    priceObservations?: readonly QuyenIncentivePriceObservation[];
+    /** Current POS combo catalog; checked only for the latest rule version. */
+    comboCatalog?: readonly QuyenComboCatalogEntry[];
+  } = {}
 ): QuyenMenuSalesIncentiveCalculation {
   const version = resolveQuyenIncentiveRuleVersion(month);
   return version.noteFormat === "legacy_ko"
     ? calculateLegacy(month, version, menuSalesItems)
-    : calculateWithCombos(month, version, menuSalesItems, options.priceObservations);
+    : calculateWithCombos(month, version, menuSalesItems, options.priceObservations, options.comboCatalog);
 }
 
 export function resolveQuyenMenuSalesIncentiveCronTarget(now: Date) {
