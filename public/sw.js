@@ -18,6 +18,11 @@ const OPEN_URL = /^\/notifications\/open\?id=[1-9][0-9]{0,15}$/;
 const TAG = /^baba-n-[1-9][0-9]{0,15}$/;
 const TEST_TAG = "baba-test";
 const TEST_ID = /^[A-Za-z0-9_-]{22}$/;
+// Card/large icon keeps the full-color BABA logo. Android draws the status-bar small icon from the
+// badge image's alpha channel only, so the badge must be a white-on-transparent silhouette (a full
+// opaque icon renders as a white square). Same assets for test and business pushes.
+const NOTIFICATION_ICON = "/icons/icon-192.png";
+const NOTIFICATION_BADGE = "/icons/badge-96.png";
 const FALLBACK = {
   title: "BABA",
   body: "새 업무 알림이 있습니다. / Có thông báo công việc mới.",
@@ -67,8 +72,8 @@ self.addEventListener("push", (event) => {
       body,
       tag: testId ? TEST_TAG : tag,
       renotify: false,
-      icon: "/icons/icon-192.png",
-      badge: "/icons/icon-192.png",
+      icon: NOTIFICATION_ICON,
+      badge: NOTIFICATION_BADGE,
       data: { url },
     });
     if (testId) {
