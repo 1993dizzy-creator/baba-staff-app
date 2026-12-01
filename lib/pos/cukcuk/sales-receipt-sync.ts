@@ -1,4 +1,5 @@
 import { supabaseServer } from "@/lib/supabase/server";
+import { observeProductVat } from "@/lib/pos/cukcuk/product-vat-observation";
 import { hasInventoryAffectingSalesLineChanged } from "@/lib/pos/cukcuk/sales-receipt-inventory-change";
 import { stripVolatilePosSyncFields } from "@/lib/pos/cukcuk/sales-receipt-sync-compare";
 import { getPaymentSnapshotFromInvoicePayload } from "@/lib/pos/cukcuk/payment-snapshot";
@@ -1632,11 +1633,15 @@ export async function saveLines(rows: LineRow[], options: SyncSaveOptions = {}) 
   );
   const excludeStaleLinesMs = Date.now() - excludeStaleLinesStartedAt;
 
+  // Reuse the native fetched payload, never the APP-edited persisted lines.
+  const vatObservation = await observeProductVat(supabaseServer, editableRows);
+
   return {
     createdCount: inserts.length,
     updatedCount: updates.length,
     statusChangedCount,
     taxLineChangedCount,
+    vatObservation,
     fallbackMatchedCount,
     fallbackSkippedCount,
     staleCandidateCount: staleLineResult.candidateCount,
