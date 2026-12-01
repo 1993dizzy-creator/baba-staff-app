@@ -10,6 +10,8 @@ import {
 } from "@/lib/sales/menu-sales";
 import {
   calculateQuyenMenuSalesIncentive,
+  collectQuyenIncentivePriceObservations,
+  QUYEN_MENU_SALES_INCENTIVE_POLICY,
   syncQuyenMenuSalesIncentive,
   type QuyenMenuSalesIncentiveRepository,
   type SalesMenuIncentiveAdjustmentInput,
@@ -30,18 +32,18 @@ async function loadMonthlyMenuSales(month: string) {
     .select("id,ref_no,business_date,ref_date,payment_status,is_canceled")
     .gte("business_date", fromDate)
     .lte("business_date", toDate);
-  const lines: MenuSalesLineRow[] = [];
+  const lines: Array<MenuSalesLineRow & { unit_price: number | string | null }> = [];
   for (let offset = 0; ; offset += PAGE_SIZE) {
     const { data, error } = await supabaseServer
       .from("pos_sales_receipt_lines")
-      .select(`id,receipt_id,ref_detail_id,parent_ref_detail_id,business_date,payment_status,is_canceled,item_id,item_code,item_name,quantity,final_amount,is_option,ref_detail_type,mapping_status,is_excluded,${MENU_SALES_RAW_JSON_SELECT}`)
+      .select(`id,receipt_id,ref_detail_id,parent_ref_detail_id,business_date,payment_status,is_canceled,item_id,item_code,item_name,quantity,final_amount,is_option,ref_detail_type,mapping_status,unit_price,is_excluded,${MENU_SALES_RAW_JSON_SELECT}`)
       .gte("business_date", fromDate)
       .lte("business_date", toDate)
       .order("business_date", { ascending: true })
       .order("id", { ascending: true })
       .range(offset, offset + PAGE_SIZE - 1);
     if (error) throw new Error(`QUYEN_MENU_INCENTIVE_LINES_READ_FAILED:${error.message}`);
-    const page = (data || []).map(restoreMenuSalesRawJson) as MenuSalesLineRow[];
+    const page = (data || []).map(restoreMenuSalesRawJson) as Array<MenuSalesLineRow & { unit_price: number | string | null }>;
     lines.push(...page);
     if (page.length < PAGE_SIZE) break;
   }
@@ -51,7 +53,18 @@ async function loadMonthlyMenuSales(month: string) {
   // Category metadata does not change item quantity/amount. Empty category
   // inputs intentionally reuse the exact monthly menu-sales eligibility and
   // option-parent calculation without issuing unrelated category queries.
-  return buildMenuSales((receipts || []) as MenuSalesReceiptRow[], lines, [], []);
+  const receiptRows = (receipts || []) as MenuSalesReceiptRow[];
+  return {
+    menuSales: buildMenuSales(receiptRows, lines, [], []),
+    // Combo list prices and component regular prices of the same month are the
+    // evidence that the rule's composition/price snapshot still applies.
+    priceObservations: collectQuyenIncentivePriceObservations(receiptRows, lines),
+  };
+}
+
+async function calculateMonth(month: string) {
+  const { menuSales, priceObservations } = await loadMonthlyMenuSales(month);
+  return calculateQuyenMenuSalesIncentive(month, menuSales.items, { priceObservations });
 }
 
 function adjustmentValues(input: SalesMenuIncentiveAdjustmentInput) {
@@ -137,8 +150,7 @@ const repository: QuyenMenuSalesIncentiveRepository = {
 };
 
 export async function runQuyenMenuSalesIncentive(month: string) {
-  const menuSales = await loadMonthlyMenuSales(month);
-  const calculation = calculateQuyenMenuSalesIncentive(month, menuSales.items);
+  const calculation = await calculateMonth(month);
   try {
     return await syncQuyenMenuSalesIncentive({ calculation, repository });
   } catch (error) {
@@ -147,4 +159,32 @@ export async function runQuyenMenuSalesIncentive(month: string) {
     }
     throw error;
   }
+}
+
+/**
+ * Read-only pre-payment check: recalculates the month from the latest POS
+ * sales and compares it with the registered automatic adjustment. It never
+ * writes, never creates the row, and is only called on demand from the
+ * payroll incentive modal (no cron, no polling).
+ */
+export async function previewQuyenMenuSalesIncentive(month: string) {
+  const calculation = await calculateMonth(month);
+  const [existing, userId] = await Promise.all([
+    repository.findAdjustment(calculation.sourceType, calculation.sourceKey),
+    repository.resolveUserId(QUYEN_MENU_SALES_INCENTIVE_POLICY.username, false),
+  ]);
+  const registered = existing && existing.cancelledAt === null ? existing : null;
+  return {
+    month,
+    ruleVersion: calculation.ruleVersion,
+    calculatedAmount: calculation.incentiveAmount,
+    totalSalesAmount: Math.round(calculation.totalSalesAmount),
+    singleQuantity: calculation.singleQuantity,
+    comboQuantity: calculation.comboQuantity,
+    registeredId: registered?.id ?? null,
+    registeredAmount: registered?.amount ?? null,
+    difference: registered ? calculation.incentiveAmount - registered.amount : null,
+    paid: userId ? await repository.isPayrollPaid(month, userId) : false,
+    reviewIssues: calculation.reviewIssues,
+  };
 }
