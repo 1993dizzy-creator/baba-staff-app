@@ -27,6 +27,7 @@ import AttendancePerfectScoreBadge from "@/components/attendance/AttendancePerfe
 import PartTimeExtraWorkSection from "@/components/payroll/PartTimeExtraWorkSection";
 import { lookupEmployeePaymentStatus } from "@/lib/payroll/payment-result-check";
 import { employeePayrollSettingsHref } from "@/lib/payroll/employee-settings-href";
+import { buildSalesIncentiveDisplay, salesIncentiveSummary, salesIncentiveTitle, type SalesIncentiveDisplay } from "@/lib/payroll/sales-incentive-display";
 import { getPayrollReviewReasons, payrollReviewCategoryHref, payrollReviewCategoryLabel, type PayrollReviewCategory, type PayrollReviewReasons } from "@/lib/payroll/review-reasons";
 // /admin/users의 🍚 배지와 동일한 문구를 쓴다 — 식대는 회사 부담 비용이며 net pay에 추가
 // 지급되는 항목이 아니므로, "지급"이 아니라 "대상"이라는 중립적 표현으로 통일한다.
@@ -566,6 +567,20 @@ function AdjustmentModal({
           const automaticSales = item.sourceType === "sales_menu_incentive";
           // Ledger-created advances are paired with a cash payment; not cancellable here.
           const ledgerAdvance = item.sourceKey?.startsWith("ledger-payroll-advance:") ?? false;
+          // Automatic sales incentives and designated retro incentives use the
+          // compact collapsible card. Other manual adjustments keep the plain row.
+          const salesDisplay = kind === "incentive" ? buildSalesIncentiveDisplay(item) : null;
+          if (salesDisplay) return (
+            <SalesIncentiveItem key={item.id} item={item} display={salesDisplay} lang={lang} month={month}>
+              {!automaticSales && !ledgerAdvance && <button
+                style={s.cancel}
+                disabled={busy}
+                onClick={() => setCancelTarget(item)}
+              >
+                {t.cancel}
+              </button>}
+            </SalesIncentiveItem>
+          );
           return (
             <article key={item.id} style={s.item}>
               <span style={s.itemText}>
@@ -663,6 +678,52 @@ function AdjustmentModal({
       )}
     </PayrollModal>
   );
+}
+type SalesIncentiveCheck={calculatedAmount:number;registeredAmount:number|null;difference:number|null;paid:boolean;reviewIssues:string[]};
+// 자동 판매 인센티브·지정 소급 인센티브의 컴팩트 카드. 기본 접힘이며 표시 전용이다(금액·취소 계약은 기존 그대로).
+function SalesIncentiveItem({item,display,lang,month,children}:{item:PayrollMonthlyAdjustment;display:SalesIncentiveDisplay;lang:"ko"|"vi";month:string;children?:ReactNode}){
+  const vi=lang==="vi";const [open,setOpen]=useState(false);const detailId=useId();
+  const [check,setCheck]=useState<SalesIncentiveCheck|null>(null);const [checking,setChecking]=useState(false);const [checkError,setCheckError]=useState("");
+  const automatic=item.sourceType==="sales_menu_incentive";
+  const qtyText=(row:SalesIncentiveDisplay["rows"][number])=>{const combos=row.combos.map(combo=>`${vi?"combo":"콤보"} ${combo.quantity}${combo.comboCode?` (${combo.comboCode})`:""}`);return [`${vi?"bán lẻ":"단품"} ${row.singleQuantity}`,...combos].join(" + ")};
+  async function runCheck(){if(checking)return;setChecking(true);setCheckError("");try{const response=await fetch(`/api/admin/payroll/sales-incentive-check?month=${encodeURIComponent(month)}`);const data=await response.json().catch(()=>null);if(!response.ok||!data?.ok)throw new Error();setCheck(data.check as SalesIncentiveCheck)}catch{setCheckError(vi?"Không thể đối chiếu doanh số mới nhất.":"최신 판매 검산에 실패했습니다.")}finally{setChecking(false)}}
+  return <article style={s.salesIncentive} data-sales-incentive={display.kind}>
+    <button type="button" style={s.salesIncentiveToggle} aria-expanded={open} aria-controls={detailId} onClick={()=>setOpen(value=>!value)}>
+      <span style={s.salesIncentiveTitle}>{salesIncentiveTitle(display,lang)}</span>
+      <b style={s.itemAmount}>{formatSignedVnd(item.amount,"+")}</b>
+      <span style={s.salesIncentiveSummary}>{salesIncentiveSummary(display,lang)}</span>
+      <span aria-hidden="true" style={{...s.salesIncentiveChevron,...(open?s.salesIncentiveChevronOpen:{})}}>▾</span>
+    </button>
+    {open&&<div id={detailId} style={s.salesIncentiveDetail}>
+      {display.kind==="sales"&&display.rows.map(row=><div key={row.code} style={s.salesIncentiveRow}>
+        <span style={s.salesIncentiveRowName}><b>{row.code}</b>{row.name?` · ${row.name}`:""}</span>
+        <b style={s.salesIncentiveRowAmount}>{row.incentiveAmount===null?"—":formatVnd(row.incentiveAmount)}</b>
+        <span style={s.salesIncentiveRowMeta}>{qtyText(row)}{row.salesAmount!==null?` · ${vi?"DS":"매출"} ${formatVnd(row.salesAmount)}`:""}</span>
+      </div>)}
+      {display.kind==="sales"&&display.rows.length>0&&<div style={s.salesIncentiveTotal}>
+        <span>{vi?"Doanh số tính thưởng (sau giảm giá)":"할인 반영 대상 매출"}</span><b>{display.totalSalesAmount===null?"—":formatVnd(display.totalSalesAmount)}</b>
+        <span>{vi?"Tỷ lệ":"지급률"} {display.ratePercent===null?"—":`${display.ratePercent}%`}</span><b>{formatVnd(item.amount)}</b>
+      </div>}
+      {display.kind==="retro"&&display.retroMonths.map(month=><div key={month.month} style={s.salesIncentiveRow}>
+        <span style={s.salesIncentiveRowName}><b>{vi?`Tháng ${month.month}`:`${month.month}월`}</b></span>
+        <b style={s.salesIncentiveRowAmount}>{month.totalAmount===null?"—":formatVnd(month.totalAmount)}</b>
+        {month.segments.map((segment,index)=><span key={index} style={s.salesIncentiveSegment}><span>{segment.label}</span>{segment.amount!==null&&<span style={s.salesIncentiveSegmentAmount}>{formatVnd(segment.amount)}</span>}</span>)}
+      </div>)}
+      {display.kind==="retro"&&<div style={s.salesIncentiveTotal}><span>{vi?"Tổng truy lĩnh":"소급 합계"}{display.ratePercent!==null?` (${display.ratePercent}%)`:""}</span><b>{formatVnd(item.amount)}</b></div>}
+      <p style={s.salesIncentiveNote}>{[item.reason,...display.extraLines].join("\n")}</p>
+      {automatic&&<div style={s.salesIncentiveCheck}>
+        <button type="button" style={s.salesIncentiveCheckButton} disabled={checking} onClick={()=>void runCheck()}>{checking?(vi?"Đang đối chiếu…":"검산 중…"):(vi?"Đối chiếu doanh số mới nhất":"최신 판매 검산")}</button>
+        {check&&<span style={check.reviewIssues.length>0||check.difference?s.salesIncentiveCheckWarn:s.salesIncentiveCheckOk}>
+          {check.reviewIssues.length>0
+            ?`${vi?"Cần kiểm tra giá/combo":"가격·콤보 구성 확인 필요"}: ${check.reviewIssues.join(", ")}`
+            :`${vi?"Mới nhất":"최신"} ${formatVnd(check.calculatedAmount)} · ${vi?"Đã ghi":"등록"} ${check.registeredAmount===null?"—":formatVnd(check.registeredAmount)} · ${vi?"Chênh lệch":"차이"} ${check.difference===null?"—":formatSignedVnd(Math.abs(check.difference),check.difference<0?"-":"+")}${check.paid?(vi?" · đã chi trả (khóa)":" · 지급 완료(잠금)"):""}`}
+        </span>}
+        {checkError&&<span role="alert" style={s.salesIncentiveCheckWarn}>{checkError}</span>}
+      </div>}
+      <small style={s.itemMeta}>{new Date(item.createdAt).toLocaleString(vi?"vi-VN":"ko-KR")}</small>
+      {children}
+    </div>}
+  </article>;
 }
 type PaymentOutcome={kind:"checking"}|{kind:"unknown"}|{kind:"paid";confirmed:boolean;refreshed:boolean}|{kind:"alreadyPaid";refreshed:boolean};
 function paymentOutcomeMessage(outcome:PaymentOutcome,vi:boolean){
@@ -1214,4 +1275,23 @@ const s = {
   itemDetail: { gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere", color: "#334155" },
   automaticAdjustmentDetail: { whiteSpace: "pre-line", lineHeight: 1.45 },
   itemMeta: { minWidth: 0, color: "#64748b", fontSize: 10 },
+  salesIncentive: { minWidth: 0, border: "1px solid #e5e7eb", borderRadius: 9, fontSize: 11, lineHeight: 1.35, overflow: "hidden" },
+  salesIncentiveToggle: { width: "100%", minWidth: 0, boxSizing: "border-box", display: "grid", gridTemplateColumns: "minmax(0,1fr) auto", alignItems: "center", gap: "2px 7px", padding: "7px 8px", border: 0, background: "#fff", textAlign: "left", font: "inherit", color: "inherit", cursor: "pointer" },
+  salesIncentiveTitle: { minWidth: 0, fontWeight: 800, color: "#1e293b", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  salesIncentiveSummary: { minWidth: 0, color: "#64748b", fontSize: 10.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  salesIncentiveChevron: { justifySelf: "end", width: 16, textAlign: "center", color: "#64748b", fontSize: 12, transition: "transform .15s" },
+  salesIncentiveChevronOpen: { transform: "rotate(180deg)" },
+  salesIncentiveDetail: { display: "grid", gap: 5, padding: "7px 8px 8px", borderTop: "1px solid #eef2f7", background: "#f8fafc", minWidth: 0 },
+  salesIncentiveRow: { display: "grid", gridTemplateColumns: "minmax(0,1fr) auto", gap: "1px 7px", minWidth: 0 },
+  salesIncentiveRowName: { minWidth: 0, overflowWrap: "anywhere", color: "#334155" },
+  salesIncentiveRowAmount: { whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", color: "#0f172a" },
+  salesIncentiveRowMeta: { gridColumn: "1 / -1", minWidth: 0, overflowWrap: "anywhere", color: "#64748b", fontSize: 10.5, fontVariantNumeric: "tabular-nums" },
+  salesIncentiveSegment: { gridColumn: "1 / -1", minWidth: 0, display: "flex", justifyContent: "space-between", gap: 7, color: "#64748b", fontSize: 10.5, overflowWrap: "anywhere" },
+  salesIncentiveSegmentAmount: { whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
+  salesIncentiveTotal: { display: "grid", gridTemplateColumns: "minmax(0,1fr) auto", gap: "2px 7px", paddingTop: 5, borderTop: "1px dashed #cbd5e1", color: "#334155", fontVariantNumeric: "tabular-nums", minWidth: 0 },
+  salesIncentiveNote: { margin: 0, minWidth: 0, whiteSpace: "pre-line", overflowWrap: "anywhere", color: "#64748b", fontSize: 10, lineHeight: 1.45 },
+  salesIncentiveCheck: { display: "grid", gap: 4, minWidth: 0 },
+  salesIncentiveCheckButton: { justifySelf: "start", minHeight: 30, padding: "4px 10px", border: "1px solid #cbd5e1", borderRadius: 8, background: "#fff", color: "#334155", fontSize: 11, fontWeight: 700 },
+  salesIncentiveCheckOk: { minWidth: 0, overflowWrap: "anywhere", color: "#15803d", fontSize: 10.5 },
+  salesIncentiveCheckWarn: { minWidth: 0, overflowWrap: "anywhere", color: "#b45309", fontSize: 10.5 },
 } satisfies Record<string, CSSProperties>;
