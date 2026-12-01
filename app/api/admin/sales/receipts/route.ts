@@ -1,3 +1,4 @@
+import { isPositiveReceiptQuantity } from "@/lib/sales/receipt-quantity";
 import { requireRole } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
 import {
@@ -541,9 +542,9 @@ export async function POST(req: Request) {
       }
 
       const quantity = Number(raw.quantity);
-      if (!Number.isFinite(quantity) || quantity <= 0) {
+      if (!isPositiveReceiptQuantity(raw.quantity)) {
         return NextResponse.json(
-          { ok: false, error: "quantity must be a positive number." },
+          { ok: false, error: "quantity must be a positive integer." },
           { status: 400 }
         );
       }

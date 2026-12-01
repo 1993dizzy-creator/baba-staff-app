@@ -3,6 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import VndAmountInput from "@/components/sales/VndAmountInput";
+import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import Container from "@/components/Container";
 import SubNav from "@/components/SubNav";
 import { useLanguage } from "@/lib/language-context";
@@ -4420,12 +4422,9 @@ function PendingPaymentStatusForm({
           {paymentMethod === "cash" ? (
             <label style={cashInputLabelStyle}>
               <span style={reviewCurrentStatusStyle}>{text.receivedAmount}</span>
-              <input
-                type="number"
-                min={receipt.finalAmount}
-                step="1000"
+              <VndAmountInput
                 value={cashReceivedAmount}
-                onChange={(event) => { setCashReceivedAmount(Number(event.target.value)); setInputError(""); }}
+                onValueChange={(value) => { setCashReceivedAmount(value === "" ? Number.NaN : Number(value)); setInputError(""); }}
                 style={editNameInputStyle}
                 disabled={isSaving}
               />
@@ -4691,12 +4690,15 @@ function ReceiptEditPanel({
       : 0;
   const cashPaymentInvalid =
     paymentMethod === "cash" &&
-    (!Number.isFinite(cashReceivedAmount) ||
+    (!Number.isSafeInteger(cashReceivedAmount) ||
       cashReceivedAmount < draftPaymentTotal);
   const splitPayment = paymentMethod === "split"
     ? splitReceiptPayment(draftPaymentTotal, splitCashAmount) : null;
   const splitPaymentInvalid = paymentMethod === "split" && !splitPayment;
-  const saveDisabled = isSaving || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid;
+  const quantityInvalid = draftLines.some(line => line.mode !== "delete" &&
+    !isReceiptQuantityUpdateAllowed(line.quantity, lines.find(original => original.id === line.id)?.quantity)) ||
+    newLines.some(line => !isPositiveReceiptQuantity(line.quantity));
+  const saveDisabled = isSaving || quantityInvalid || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid;
 
   useEffect(() => {
     if (!finalAmountTouched) setFinalAmountInput(String(draftCalculatedTotal));
@@ -4723,7 +4725,7 @@ function ReceiptEditPanel({
   }
 
   function addSelectedProduct() {
-    if (!selectedProduct || newProductQuantity <= 0) return;
+    if (!selectedProduct || !isPositiveReceiptQuantity(newProductQuantity)) return;
 
     const clientId = `manual-${Date.now()}-${Math.random()
       .toString(36)
@@ -4943,8 +4945,8 @@ function ReceiptEditPanel({
                       <span style={editLineNameStyle}>{line.itemName}</span>
                       <input
                         type="number"
-                        min="0.01"
-                        step="0.01"
+                        min="1"
+                        step="1"
                         value={line.quantity}
                         onChange={(event) =>
                           updateLine(index, {
@@ -5080,8 +5082,8 @@ function ReceiptEditPanel({
                     </span>
                     <input
                       type="number"
-                      min="0.01"
-                      step="0.01"
+                      min="1"
+                      step="1"
                       value={newProductQuantity}
                       onChange={(event) =>
                         setNewProductQuantity(Math.max(0, Number(event.target.value)))
@@ -5092,7 +5094,7 @@ function ReceiptEditPanel({
                     <button
                       type="button"
                       onClick={addSelectedProduct}
-                      disabled={isSaving || newProductQuantity <= 0}
+                      disabled={isSaving || !isPositiveReceiptQuantity(newProductQuantity)}
                       style={secondaryButtonStyle}
                     >
                       {text.add}
@@ -5258,13 +5260,10 @@ function ReceiptEditPanel({
                 <div style={cashPaymentEditStyle}>
                   <label style={cashInputLabelStyle}>
                     <span style={reviewCurrentStatusStyle}>{text.receivedAmount}</span>
-                    <input
-                      type="number"
-                      min={draftPaymentTotal}
-                      step="1000"
+                    <VndAmountInput
                       value={cashReceivedAmount}
-                      onChange={(event) =>
-                        setCashReceivedAmount(Number(event.target.value))
+                      onValueChange={(value) =>
+                        setCashReceivedAmount(value === "" ? Number.NaN : Number(value))
                       }
                       style={editNameInputStyle}
                       disabled={isSaving}
@@ -5308,15 +5307,11 @@ function ReceiptEditPanel({
               </div>
               <label style={cashInputLabelStyle}>
                 <span style={reviewCurrentStatusStyle}>{text.finalPaymentAmount}</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={999999999999}
-                  step={1}
+                <VndAmountInput
                   value={finalAmountInput}
-                  onChange={(event) => {
+                  onValueChange={(value) => {
                     setFinalAmountTouched(true);
-                    setFinalAmountInput(event.target.value);
+                    setFinalAmountInput(value);
                   }}
                   style={editNameInputStyle}
                   disabled={isSaving}
@@ -5546,7 +5541,7 @@ function ManualReceiptCreateModal({
 
   function addProductLine(product: PosProduct) {
     const qty = Number(productQty);
-    if (!Number.isFinite(qty) || qty <= 0) {
+    if (!isPositiveReceiptQuantity(productQty)) {
       setFormError(text.manualReceiptQuantityRequired);
       return;
     }
@@ -5607,7 +5602,7 @@ function ManualReceiptCreateModal({
       setFormError(text.manualReceiptSaleTimeRequired);
       return;
     }
-    if (!vatEnabled && (!Number.isFinite(manualFinalAmount) || manualFinalAmount < 0)) {
+    if (!vatEnabled && (manualFinalAmountInput.trim() === "" || !Number.isSafeInteger(parsedManualFinalAmount) || manualFinalAmount < 0 || manualFinalAmount > 999999999999)) {
       setFormError(text.manualReceiptFinalAmountInvalid);
       return;
     }
@@ -5882,8 +5877,8 @@ function ManualReceiptCreateModal({
                       type="number"
                       value={productQty}
                       onChange={(e) => setProductQty(e.target.value)}
-                      min={0.01}
-                      step={0.01}
+                      min={1}
+                      step={1}
                       style={modalQtyInputStyle}
                       disabled={isSaving}
                     />
@@ -5987,15 +5982,12 @@ function ManualReceiptCreateModal({
                 <span style={modalTotalLabelStyle}>
                   {text.manualReceiptFinalAmountLabel}
                 </span>
-                <input
-                  type="number"
+                <VndAmountInput
                   value={manualFinalAmountInput}
-                  onChange={(event) => {
+                  onValueChange={(value) => {
                     setManualFinalAmountTouched(true);
-                    setManualFinalAmountInput(event.target.value);
+                    setManualFinalAmountInput(value);
                   }}
-                  min={0}
-                  step={1000}
                   style={modalAdjustmentInputStyle}
                   disabled={isSaving}
                 />

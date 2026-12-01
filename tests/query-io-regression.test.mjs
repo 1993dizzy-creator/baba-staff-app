@@ -1,3 +1,4 @@
+import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -90,6 +91,7 @@ function inventory(db, authenticated = true) {
 
 function sales(db) {
   return load('lib/pos/cukcuk/sales-receipt-sync.ts', {
+    '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     '@/lib/supabase/server': { supabaseServer: db },
     '@/lib/pos/cukcuk/sales-receipt-inventory-change': load('lib/pos/cukcuk/sales-receipt-inventory-change.ts'),
     '@/lib/pos/cukcuk/sales-receipt-sync-compare': load('lib/pos/cukcuk/sales-receipt-sync-compare.ts'),

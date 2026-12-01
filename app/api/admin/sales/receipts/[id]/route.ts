@@ -1,3 +1,4 @@
+import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import { requireRole, type AuthenticatedActor } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
 import { calculateModifiedReceiptTaxSaving } from "@/lib/sales/tax-saving";
@@ -338,7 +339,9 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
 
     if (mode === "update") {
       if (!Number.isInteger(id) || id <= 0) return null;
-      if (!Number.isFinite(quantity) || quantity <= 0) return null;
+      if ((typeof item.quantity !== "number" && typeof item.quantity !== "string") ||
+        (typeof item.quantity === "string" && !/^\d+(?:\.\d+)?$/.test(item.quantity.trim())) ||
+        !Number.isFinite(quantity) || quantity <= 0) return null;
       normalized.push({ mode, id, quantity });
       continue;
     }
@@ -380,7 +383,7 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
         : null;
     const taxRateValue = Number(item.taxRate);
 
-    if (!Number.isFinite(quantity) || quantity <= 0) return null;
+    if (!isPositiveReceiptQuantity(item.quantity)) return null;
     if (!clientId) return null;
     if (isOption && (!parentClientId || !additionId)) return null;
     if (!isOption && parentClientId) return null;
@@ -865,6 +868,10 @@ export async function PATCH(
     const currentLineById = new Map(
       activeCurrentLineRows.map((line) => [line.id, line])
     );
+    if (nextLines.some(line => line.mode === "update" &&
+      !isReceiptQuantityUpdateAllowed(line.quantity, currentLineById.get(line.id)?.quantity))) {
+      return NextResponse.json({ ok: false, error: "quantity must be a positive integer." }, { status: 400 });
+    }
     const currentLineByRefDetailId = new Map(
       activeCurrentLineRows
         .filter((line) => Boolean(line.ref_detail_id))
@@ -1542,6 +1549,10 @@ async function handleAtomicReceiptPatch(
     const active = ((current || []) as (LineRow & { item_id?: string | null })[])
       .filter((line) => line.is_excluded !== true);
     const byId = new Map(active.map((line) => [line.id, line]));
+    if (inputs.some(line => line.mode === "update" &&
+      !isReceiptQuantityUpdateAllowed(line.quantity, byId.get(line.id)?.quantity))) {
+      return NextResponse.json({ ok: false, error: "quantity must be a positive integer." }, { status: 400 });
+    }
     const requested = new Map(inputs.filter((line) => line.mode !== "create").map((line) => [line.id, line]));
     if ([...requested.keys()].some((lineId) => !byId.has(lineId))) {
       return NextResponse.json({ ok: false, error: "Receipt line changed. Reload the receipt." }, { status: 409 });
