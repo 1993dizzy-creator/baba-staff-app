@@ -1,7 +1,7 @@
 import { after, NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
 import {
-  manualDeductionClearances,
+  manualAppliedReceiptIds,
   syncPosDeductionShortageNotifications,
 } from "@/lib/notifications/pos-deduction-shortage";
 import {
@@ -116,19 +116,25 @@ export async function POST(req: Request) {
       );
     }
 
-    const confirmedAt = new Date().toISOString();
     const result = await executeUnifiedInventoryDeductions({
       actorUsername: auth.actor.username,
       items: parsed.items,
     });
 
-    // 02-A: close an open stock-shortage notification of a receipt this request actually deducted.
-    // Runs after the response; it never changes the execution result.
-    const cleared = manualDeductionClearances(result.results, confirmedAt);
-    if (cleared.length > 0) {
+    // 02-A: close an open stock-shortage notification of a receipt this request actually deducted
+    // (re-verified from the receipt's current deduction state). Runs after the response and never
+    // changes the execution result; if it does not run, the cron's terminal write or its open-event
+    // sweep resolves it later.
+    const clearedReceiptIds = manualAppliedReceiptIds(result.results);
+    if (clearedReceiptIds.length > 0) {
       try {
         after(async () => {
-          await syncPosDeductionShortageNotifications({ detected: [], cleared });
+          await syncPosDeductionShortageNotifications({
+            shortages: [],
+            clearedReceiptIds,
+            handledReceiptIds: [],
+            sweep: false,
+          });
         });
       } catch {
         // outside a request scope: the next deduction cron run confirms the same receipts

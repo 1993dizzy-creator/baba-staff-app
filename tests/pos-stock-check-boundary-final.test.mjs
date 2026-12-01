@@ -78,5 +78,5 @@ test('final verification: cron excludes review conflicts across ticks and admits
  assert.equal(classify(rows[0]).operationType,'reprocess_modified');assert.equal(classify(rows[0]).canExecute,true);
  await runSalesDeductionCron({businessDate:'2026-11-02',actor:{id:1,username:'owner'}});
  assert.deepEqual(executions,[1]);assert.equal(rows[1].inventory_deduction_processing_error,REASON);
- assert.ok(notified.length>0&&notified.every(f=>f.detected.length===0&&f.cleared.length===0));
+ assert.ok(notified.length>0&&notified.every(f=>f.shortages.length===0&&f.clearedReceiptIds.length===0));
 });

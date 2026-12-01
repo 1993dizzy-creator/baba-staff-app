@@ -111,3 +111,94 @@ test('recipients: rank/part/person rules within the owner/master/manager/leader 
   assert.ok(!users2.includes(U.staffKitchenInactive) && !users2.includes(U.staffHallNoLogin));
   assert.ok(users2.every(id => ![U.staffBar, U.staffHall, U.staffNullPart].includes(id)), 'staff are above the ceiling');
 });
+
+// ---------------------------------------------------------------------------------------------
+// 02-A-FINAL: recovery marker column + notification_occurrence_state_v1
+// ---------------------------------------------------------------------------------------------
+import { RECOVERY_MIGRATION_FILE, posReceiptsSql } from './helpers/notification-fixture.mjs';
+
+async function recoveryFixture() {
+  const db = await fixture();
+  await db.exec(posReceiptsSql);
+  await db.exec(readFileSync(RECOVERY_MIGRATION_FILE, 'utf8'));
+  return db;
+}
+const state = async (db, items, exclude = [], limit = 0, type = TYPE) => (await asRole(db, 'service_role',
+  'select public.notification_occurrence_state_v1($1, $2::jsonb, $3::text[], $4) r', [type, JSON.stringify(items), exclude, limit]))[0].r;
+const audit = (db, enabledBefore, enabledAfter, at) => db.query(
+  `insert into notification_private.policy_audit (type_code, revision, before_policy, after_policy, actor_user_id, changed_at)
+   values ($1, 2, jsonb_build_object('enabled', $2::boolean), jsonb_build_object('enabled', $3::boolean), 1, $4::timestamptz)`,
+  [TYPE, enabledBefore, enabledAfter, at]);
+const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+
+test('recovery migration: nullable marker column without default or index; state RPC is service_role only', async () => {
+  const db = await recoveryFixture();
+  const [col] = await rows(db, `select is_nullable, column_default, data_type from information_schema.columns
+    where table_name = 'pos_sales_receipts' and column_name = 'inventory_deduction_shortage_detected_at'`);
+  assert.deepEqual(col, { is_nullable: 'YES', column_default: null, data_type: 'timestamp with time zone' });
+  assert.deepEqual(await rows(db, `select indexname from pg_indexes where tablename = 'pos_sales_receipts' and indexdef like '%shortage%'`), []);
+  for (const role of ['anon', 'authenticated']) {
+    await assert.rejects(asRole(db, role, `select public.notification_occurrence_state_v1('${TYPE}', '[]'::jsonb, array[]::text[], 0)`), /permission denied/);
+  }
+  await assert.rejects(asRole(db, 'service_role', `select notification_private.policy_enabled_throughout('${TYPE}', now(), now())`), /permission denied/);
+  assert.deepEqual(await state(db, []), { status: 'ok', items: [], sweep: [] });
+});
+
+test('state RPC: input validation', async () => {
+  const db = await recoveryFixture();
+  assert.equal((await state(db, [{ key: 'bad key' }])).status, 'invalid_input');
+  assert.equal((await state(db, [{ key: 'receipt:1:stock', since: 'not-a-time' }])).status, 'invalid_input');
+  assert.equal((await state(db, [{ key: 'receipt:1:stock', since: 5 }])).status, 'invalid_input');
+  assert.equal((await state(db, [], ['bad key'])).status, 'invalid_input');
+  assert.equal((await state(db, [], [], 101)).status, 'invalid_input');
+  assert.equal((await state(db, Array.from({ length: 201 }, (_, i) => ({ key: `receipt:${i}:stock` })))).status, 'invalid_input');
+  assert.equal((await state(db, [], [], 0, 'unknown.type')).status, 'invalid_input');
+});
+
+test('state RPC: open / newest occurrence per key, read-only', async () => {
+  const db = await recoveryFixture();
+  await enable(db);
+  const a = await upsert(db, 'receipt:1:stock');
+  await resolve(db, a.id, 'receipt:1:stock');
+  const b = await upsert(db, 'receipt:2:stock');
+  const before = await rows(db, 'select * from notification_private.notifications order by id');
+  const r = await state(db, [{ key: 'receipt:1:stock', since: null }, { key: 'receipt:2:stock' }, { key: 'receipt:3:stock', since: null }]);
+  assert.equal(r.status, 'ok');
+  assert.deepEqual(r.items.map(i => [i.key, i.openId, i.latestFirstObservedAt !== null, i.enabledAtSince]), [
+    ['receipt:1:stock', null, true, null], ['receipt:2:stock', b.id, true, null], ['receipt:3:stock', null, false, null]]);
+  assert.deepEqual(await rows(db, 'select * from notification_private.notifications order by id'), before);
+});
+
+test('state RPC: policy enabled throughout the margin window around the detection (audit history)', async () => {
+  // no audit at all: the current row decides
+  const db = await recoveryFixture();
+  assert.equal((await state(db, [{ key: 'receipt:1:stock', since: ago(30) }])).items[0].enabledAtSince, false, 'seed OFF');
+  await enable(db);
+  assert.equal((await state(db, [{ key: 'receipt:1:stock', since: ago(30) }])).items[0].enabledAtSince, true);
+
+  // OFF until 60 min ago, ON since then
+  const db2 = await recoveryFixture();
+  await enable(db2); await audit(db2, false, true, ago(60));
+  const at = async since => (await state(db2, [{ key: 'receipt:1:stock', since }])).items[0].enabledAtSince;
+  assert.equal(await at(ago(90)), false, 'detected while OFF -> never sent later');
+  assert.equal(await at(ago(61)), false, 'inside the margin of the ON switch -> conservative');
+  assert.equal(await at(ago(30)), true);
+  // switched OFF 10 min ago: detections before stay eligible, detections after do not
+  await audit(db2, true, false, ago(10));
+  await db2.query(`update notification_private.policies set enabled = false where type_code = $1`, [TYPE]);
+  assert.equal(await at(ago(30)), true);
+  assert.equal(await at(ago(11)), false, 'OFF switch inside the margin');
+  assert.equal(await at(ago(5)), false);
+});
+
+test('state RPC: sweep returns open occurrences outside the run, bounded', async () => {
+  const db = await recoveryFixture();
+  await enable(db);
+  const ids = [];
+  for (let i = 1; i <= 6; i++) ids.push((await upsert(db, `receipt:${i}:stock`)).id);
+  await resolve(db, ids[5], 'receipt:6:stock');
+  const r = await state(db, [{ key: 'receipt:1:stock' }], ['receipt:2:stock'], 10);
+  assert.deepEqual(r.sweep.map(s => s.key).sort(), ['receipt:3:stock', 'receipt:4:stock', 'receipt:5:stock']);
+  assert.equal((await state(db, [], [], 2)).sweep.length, 2);
+  assert.equal((await state(db, [], [], 0)).sweep.length, 0);
+});

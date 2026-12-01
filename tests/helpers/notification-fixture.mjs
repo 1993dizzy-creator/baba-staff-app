@@ -4,6 +4,9 @@ import { readFileSync } from 'node:fs';
 export const MIGRATION_FILE = 'supabase/migrations/20261126124217_notification_center_foundation.sql';
 export const PUSH_MIGRATION_FILE = 'supabase/migrations/20261128073109_notification_web_push_foundation.sql';
 export const LOOKUP_MIGRATION_FILE = 'supabase/migrations/20261201163831_notification_open_occurrences_v1.sql';
+export const RECOVERY_MIGRATION_FILE = 'supabase/migrations/20261201170428_notification_pos_shortage_recovery_v1.sql';
+// Stand-in for the POS receipt table the 02-A-FINAL migration adds its marker column to.
+export const posReceiptsSql = `create table if not exists public.pos_sales_receipts(id bigint primary key, updated_at timestamptz);`;
 export const pushMigration = readFileSync(PUSH_MIGRATION_FILE, 'utf8');
 // BABA_NOTIFICATION_WITH_PUSH=1 re-runs the 01-A suites on 01-A + 01-B (old contracts after the push migration).
 export const pushMigrationIncluded = process.env.BABA_NOTIFICATION_WITH_PUSH === '1';

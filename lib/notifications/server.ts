@@ -27,9 +27,10 @@ export function isNotificationDbMissing(error: RpcError) {
   return ["PGRST202", "42883", "3F000", "42P01"].includes(error?.code ?? "");
 }
 
-async function callRpc(fn: string, args: Record<string, unknown>): Promise<RpcOutcome> {
+async function callRpc(fn: string, args: Record<string, unknown>, timeoutMs = RPC_TIMEOUT_MS): Promise<RpcOutcome> {
   try {
-    const { data, error } = await supabaseServer.rpc(fn, args).abortSignal(AbortSignal.timeout(RPC_TIMEOUT_MS));
+    const ms = Math.max(1, Math.min(RPC_TIMEOUT_MS, Math.floor(timeoutMs)));
+    const { data, error } = await supabaseServer.rpc(fn, args).abortSignal(AbortSignal.timeout(ms));
     if (error) {
       if (isNotificationDbMissing(error)) return { kind: "missing" };
       console.error("[NOTIFICATION_RPC_ERROR]", { fn, code: error.code });
@@ -118,7 +119,7 @@ export type NotificationWriteResult =
  * never changes this result.
  */
 export async function upsertNotification(
-  input: NotificationWriteInput, options: { push?: "after" | "none" } = {},
+  input: NotificationWriteInput, options: { push?: "after" | "none"; timeoutMs?: number } = {},
 ): Promise<NotificationWriteResult> {
   if (!isNotificationTypeCode(input.typeCode) || !isNotificationDedupeKey(input.dedupeKey)
     || (input.severity !== undefined && !NOTIFICATION_SEVERITIES.includes(input.severity))
@@ -127,7 +128,7 @@ export async function upsertNotification(
   for (const key of ["severity", "bodyKo", "bodyVi", "subjectType", "subjectId", "href"] as const) {
     if (input[key] !== undefined) payload[key] = input[key];
   }
-  const outcome = await callRpc("notification_upsert_v1", { p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload });
+  const outcome = await callRpc("notification_upsert_v1", { p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" };
   if (outcome.kind === "failed") return { status: "failed" };
   const result = outcome.data as NotificationWriteResult;
@@ -144,14 +145,14 @@ export async function upsertNotification(
  */
 export async function resolveNotification(input: {
   notificationId: number; typeCode: string; dedupeKey: string; reason: string; evidence?: Record<string, unknown> | null;
-}) {
+}, options: { timeoutMs?: number } = {}) {
   if (!isNotificationId(input.notificationId) || !isNotificationTypeCode(input.typeCode)
     || !isNotificationDedupeKey(input.dedupeKey) || !/^[a-z][a-z0-9_]{0,59}$/.test(input.reason)) {
     return { status: "invalid_input" as const };
   }
   const outcome = await callRpc("notification_resolve_v1", {
     p_notification_id: input.notificationId, p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_reason: input.reason, p_evidence: input.evidence ?? null,
-  });
+  }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" as const };
   if (outcome.kind === "failed") return { status: "failed" as const };
   return outcome.data as
@@ -160,31 +161,58 @@ export async function resolveNotification(input: {
     | { status: "not_found" | "invalid_input" };
 }
 
-export type OpenNotificationOccurrence = { id: number; dedupeKey: string; firstObservedAt: string };
+export type NotificationOccurrenceItem = {
+  key: string;
+  openId: number | null;
+  openFirstObservedAt: string | null;
+  latestFirstObservedAt: string | null;
+  enabledAtSince: boolean | null;
+};
 
 /**
- * Read-only (02-A): the OPEN occurrence of each (typeCode, dedupe key), so a writer that later
- * confirms the source fact can name the occurrence for resolveNotification. Writes nothing.
- * not_installed = the lookup migration is not applied yet.
+ * Read-only (02-A-FINAL), one call per business writer run: per key the open occurrence, the newest
+ * occurrence and whether the type's policy was enabled around `since`; plus a bounded random sample
+ * of open occurrences outside `excludeKeys`. not_installed = the migration is not applied yet.
  */
-export async function findOpenNotifications(typeCode: string, dedupeKeys: string[]): Promise<
-  { status: "ok"; items: OpenNotificationOccurrence[] } | { status: "not_installed" | "failed" | "invalid_input" }
+export async function getNotificationOccurrenceState(
+  typeCode: string,
+  items: Array<{ key: string; since: string | null }>,
+  excludeKeys: string[],
+  sweepLimit: number,
+  options: { timeoutMs?: number } = {},
+): Promise<
+  | { status: "ok"; items: NotificationOccurrenceItem[]; sweep: Array<{ id: number; key: string; firstObservedAt: string }> }
+  | { status: "not_installed" | "failed" | "invalid_input" }
 > {
-  const keys = Array.from(new Set(dedupeKeys));
-  if (!isNotificationTypeCode(typeCode) || keys.length > 200 || !keys.every(isNotificationDedupeKey)) {
+  if (!isNotificationTypeCode(typeCode) || items.length > 200 || excludeKeys.length > 400
+    || !items.every((item) => isNotificationDedupeKey(item.key)) || !excludeKeys.every(isNotificationDedupeKey)
+    || !Number.isInteger(sweepLimit) || sweepLimit < 0 || sweepLimit > 100) {
     return { status: "invalid_input" };
   }
-  if (keys.length === 0) return { status: "ok", items: [] };
-  const outcome = await callRpc("notification_open_occurrences_v1", { p_type_code: typeCode, p_dedupe_keys: keys });
+  const outcome = await callRpc("notification_occurrence_state_v1", {
+    p_type_code: typeCode, p_items: items, p_exclude_keys: excludeKeys, p_sweep_limit: sweepLimit,
+  }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" };
   if (outcome.kind === "failed") return { status: "failed" };
-  if (outcome.data.status !== "ok" || !Array.isArray(outcome.data.items)) {
-    return { status: outcome.data.status === "invalid_input" ? "invalid_input" : "failed" };
+  const data = outcome.data;
+  if (data.status !== "ok" || !Array.isArray(data.items) || !Array.isArray(data.sweep)) {
+    return { status: data.status === "invalid_input" ? "invalid_input" : "failed" };
   }
-  const items = (outcome.data.items as Array<Record<string, unknown>>).flatMap((item) => {
-    const id = Number(item.id);
-    return isNotificationId(id) && typeof item.dedupeKey === "string" && typeof item.firstObservedAt === "string"
-      ? [{ id, dedupeKey: item.dedupeKey, firstObservedAt: item.firstObservedAt }] : [];
-  });
-  return { status: "ok", items };
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  const id = (value: unknown) => { const n = Number(value); return value != null && isNotificationId(n) ? n : null; };
+  return {
+    status: "ok",
+    items: (data.items as Array<Record<string, unknown>>).flatMap((item) => typeof item.key === "string" ? [{
+      key: item.key,
+      openId: id(item.openId),
+      openFirstObservedAt: text(item.openFirstObservedAt),
+      latestFirstObservedAt: text(item.latestFirstObservedAt),
+      enabledAtSince: typeof item.enabledAtSince === "boolean" ? item.enabledAtSince : null,
+    }] : []),
+    sweep: (data.sweep as Array<Record<string, unknown>>).flatMap((item) => {
+      const sweepId = id(item.id);
+      return sweepId && typeof item.key === "string" && typeof item.firstObservedAt === "string"
+        ? [{ id: sweepId, key: item.key, firstObservedAt: item.firstObservedAt }] : [];
+    }),
+  };
 }
