@@ -602,7 +602,7 @@ test('01B-TEST service worker: test push uses the test tag and tells same-origin
   await run({ data: { json: () => ({ v: 1, title: 'x', body: 'y', tag: 'baba-n-7', url: '/notifications/open?id=7', test: '<bad>' }) } });
   assert.deepEqual(shown.map(s => [s.options.tag, s.options.data.url]), [['baba-test', '/notifications'], ['baba-n-7', '/notifications/open?id=7']]);
   // 01B-ICON: test and business pushes share the card icon and the monochrome status-bar badge.
-  assert.deepEqual(shown.map(s => [s.options.icon, s.options.badge]), [['/icons/icon-192.png', '/icons/badge-96.png?v=3'], ['/icons/icon-192.png', '/icons/badge-96.png?v=3']]);
+  assert.deepEqual(shown.map(s => [s.options.icon, s.options.badge]), [['/icons/icon-192.png', '/icons/badge-96.png?v=4'], ['/icons/icon-192.png', '/icons/badge-96.png?v=4']]);
   for (const f of ['public/icons/icon-192.png', 'public/icons/badge-96.png']) assert.ok(existsSync(f), f);
   assert.deepEqual(JSON.parse(JSON.stringify(messages)), [['https://app.invalid/notifications', { type: 'baba-push-test', id }]],'only same-origin windows, only valid test ids');
 });

@@ -22,7 +22,7 @@ const TEST_ID = /^[A-Za-z0-9_-]{22}$/;
 // badge image's alpha channel only, so the badge must be a white-on-transparent silhouette (a full
 // opaque icon renders as a white square). Same assets for test and business pushes.
 const NOTIFICATION_ICON = "/icons/icon-192.png";
-const NOTIFICATION_BADGE = "/icons/badge-96.png?v=3"; // bump v when the badge image changes (cache)
+const NOTIFICATION_BADGE = "/icons/badge-96.png?v=4"; // bump v when the badge image changes (cache)
 const FALLBACK = {
   title: "BABA",
   body: "새 업무 알림이 있습니다. / Có thông báo công việc mới.",
