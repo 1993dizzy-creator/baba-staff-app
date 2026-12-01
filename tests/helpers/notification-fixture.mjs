@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 
 export const MIGRATION_FILE = 'supabase/migrations/20261126124217_notification_center_foundation.sql';
 export const PUSH_MIGRATION_FILE = 'supabase/migrations/20261128073109_notification_web_push_foundation.sql';
+export const LOOKUP_MIGRATION_FILE = 'supabase/migrations/20261201163831_notification_open_occurrences_v1.sql';
 export const pushMigration = readFileSync(PUSH_MIGRATION_FILE, 'utf8');
 // BABA_NOTIFICATION_WITH_PUSH=1 re-runs the 01-A suites on 01-A + 01-B (old contracts after the push migration).
 export const pushMigrationIncluded = process.env.BABA_NOTIFICATION_WITH_PUSH === '1';

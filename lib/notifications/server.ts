@@ -159,3 +159,32 @@ export async function resolveNotification(input: {
     | { status: "already_resolved"; id: number; resolvedAt: string }
     | { status: "not_found" | "invalid_input" };
 }
+
+export type OpenNotificationOccurrence = { id: number; dedupeKey: string; firstObservedAt: string };
+
+/**
+ * Read-only (02-A): the OPEN occurrence of each (typeCode, dedupe key), so a writer that later
+ * confirms the source fact can name the occurrence for resolveNotification. Writes nothing.
+ * not_installed = the lookup migration is not applied yet.
+ */
+export async function findOpenNotifications(typeCode: string, dedupeKeys: string[]): Promise<
+  { status: "ok"; items: OpenNotificationOccurrence[] } | { status: "not_installed" | "failed" | "invalid_input" }
+> {
+  const keys = Array.from(new Set(dedupeKeys));
+  if (!isNotificationTypeCode(typeCode) || keys.length > 200 || !keys.every(isNotificationDedupeKey)) {
+    return { status: "invalid_input" };
+  }
+  if (keys.length === 0) return { status: "ok", items: [] };
+  const outcome = await callRpc("notification_open_occurrences_v1", { p_type_code: typeCode, p_dedupe_keys: keys });
+  if (outcome.kind === "missing") return { status: "not_installed" };
+  if (outcome.kind === "failed") return { status: "failed" };
+  if (outcome.data.status !== "ok" || !Array.isArray(outcome.data.items)) {
+    return { status: outcome.data.status === "invalid_input" ? "invalid_input" : "failed" };
+  }
+  const items = (outcome.data.items as Array<Record<string, unknown>>).flatMap((item) => {
+    const id = Number(item.id);
+    return isNotificationId(id) && typeof item.dedupeKey === "string" && typeof item.firstObservedAt === "string"
+      ? [{ id, dedupeKey: item.dedupeKey, firstObservedAt: item.firstObservedAt }] : [];
+  });
+  return { status: "ok", items };
+}

@@ -3,6 +3,12 @@ import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { buildUnifiedInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-unified-preview";
 import { executeUnifiedInventoryDeductions } from "@/lib/sales/inventory-deduction-unified-execute";
+import {
+  isShortagePendingStatus,
+  syncPosDeductionShortageNotifications,
+  type DeductionClearance,
+  type ShortageDetection,
+} from "@/lib/notifications/pos-deduction-shortage";
 
 type SkippedReceipt = { receiptId: number; reason: string };
 type FailedReceipt = { receiptId: number; error: string };
@@ -96,7 +102,9 @@ async function getDeductionCandidateReceiptIds() {
   const retryBefore = new Date(Date.now() - 15 * 60 * 1000).toISOString();
   const { data, error } = await supabaseServer
     .from("pos_sales_receipts")
-    .select("id")
+    // The previous pending status (same query, no extra call) tells a first stock-shortage
+    // detection apart from a repeat observation of the same hold (02-A notifications).
+    .select("id, inventory_deduction_pending_status")
     .not("inventory_deduction_auto_eligible_at", "is", null)
     .eq("inventory_deduction_processing_paused", false)
     // A physical-count conflict waits for administrator review, not a timed retry.
@@ -113,7 +121,13 @@ async function getDeductionCandidateReceiptIds() {
     throw new Error(`Failed to fetch sales deduction candidates: ${error.message}`);
   }
 
-  return ((data || []) as { id: number }[]).map((row) => Number(row.id));
+  const rows = (data || []) as { id: number; inventory_deduction_pending_status?: string | null }[];
+  return {
+    ids: rows.map((row) => Number(row.id)),
+    previousPendingStatus: new Map(
+      rows.map((row) => [Number(row.id), row.inventory_deduction_pending_status ?? null])
+    ),
+  };
 }
 
 async function recoverStaleReceiptEditPauses() {
@@ -155,17 +169,28 @@ async function finalizeDeductionCandidate(params: {
         inventory_deduction_pending_fingerprint: params.fingerprint,
         inventory_deduction_pending_status: params.pendingStatus,
       };
-  const { error } = await supabaseServer
+  // Same single request; the returned row confirms the conditional write actually happened and
+  // carries the receipt's own business date and its new updated_at (DB time, set by trigger).
+  const { data, error } = await supabaseServer
     .from("pos_sales_receipts")
     .update(update)
     .eq("id", params.receiptId)
     .eq("updated_at", params.expectedUpdatedAt)
-    .eq("inventory_deduction_processing_paused", false);
+    .eq("inventory_deduction_processing_paused", false)
+    .select("id, business_date, updated_at");
 
   if (error) {
     throw new Error(`Failed to finalize deduction candidate: ${error.message}`);
   }
+
+  const row = Array.isArray(data) ? (data[0] as { business_date?: string | null; updated_at?: string | null } | undefined) : undefined;
+  return row ? { businessDate: row.business_date ?? null, updatedAt: row.updated_at ?? null } : null;
 }
+
+const EXECUTE_SHORTAGE_REASONS = new Set([
+  "insufficient_stock_after_reversal",
+  "not_ready:insufficient_stock",
+]);
 
 async function applyReceiptDeduction(params: {
   receiptId: number;
@@ -179,6 +204,13 @@ async function applyReceiptDeduction(params: {
   });
 
   const receiptPreview = preview.receipts[0];
+  const previewFacts = {
+    refNo: receiptPreview?.refNo ?? null,
+    operationType: receiptPreview?.operationType ?? null,
+    activeDeductionCount: receiptPreview?.activeDeductionCount ?? 0,
+    stockShortage: false,
+    shortageItems: [] as ShortageDetection["items"],
+  };
 
   if (!receiptPreview) {
     return {
@@ -187,6 +219,7 @@ async function applyReceiptDeduction(params: {
       terminal: false,
       expectedUpdatedAt: null,
       fingerprint: null,
+      ...NO_SHORTAGE,
     };
   }
 
@@ -203,6 +236,9 @@ async function applyReceiptDeduction(params: {
       ]
         .filter(Boolean)
         .join(":"),
+      ...previewFacts,
+      stockShortage: receiptPreview.stockShortage === true,
+      shortageItems: receiptPreview.stockShortageItems ?? [],
     };
   }
 
@@ -231,6 +267,7 @@ async function applyReceiptDeduction(params: {
       terminal: false,
       expectedUpdatedAt: receiptPreview.updatedAt,
       fingerprint: receiptPreview.currentFingerprint,
+      ...previewFacts,
     };
   }
 
@@ -241,6 +278,7 @@ async function applyReceiptDeduction(params: {
       terminal: true,
       expectedUpdatedAt: receiptPreview.updatedAt,
       fingerprint: receiptPreview.currentFingerprint,
+      ...previewFacts,
     };
   }
 
@@ -255,6 +293,11 @@ async function applyReceiptDeduction(params: {
       expectedUpdatedAt: receiptPreview.updatedAt,
       fingerprint: receiptPreview.currentFingerprint,
       reason: `${result.result}:${result.failureReason || "no_reason"}`,
+      ...previewFacts,
+      // Execute-time shortage (reprocess reversal, or stock moved after the preview).
+      stockShortage:
+        result.result === "needs_check" &&
+        EXECUTE_SHORTAGE_REASONS.has(result.failureReason || ""),
     };
   }
 
@@ -266,8 +309,17 @@ async function applyReceiptDeduction(params: {
     terminal: false,
     expectedUpdatedAt: receiptPreview.updatedAt,
     fingerprint: receiptPreview.currentFingerprint,
+    ...previewFacts,
   };
 }
+
+const NO_SHORTAGE = {
+  refNo: null,
+  operationType: null,
+  activeDeductionCount: 0,
+  stockShortage: false,
+  shortageItems: [] as ShortageDetection["items"],
+};
 
 // Core loop shared by the normal and final sales-deductions crons. businessDate
 // is only used for logging and for the (currently unused-for-filtering)
@@ -287,7 +339,11 @@ export async function runSalesDeductionCron(params: {
 
   try {
     await recoverStaleReceiptEditPauses();
-    const candidateReceiptIds = await getDeductionCandidateReceiptIds();
+    const candidates = await getDeductionCandidateReceiptIds();
+    const candidateReceiptIds = candidates.ids;
+    // 02-A notification facts, reported after the loop; never part of the deduction decision.
+    const shortageDetected: ShortageDetection[] = [];
+    const deductionCleared: DeductionClearance[] = [];
 
     const appliedReceiptIds: number[] = [];
     const skipped: SkippedReceipt[] = [];
@@ -301,7 +357,7 @@ export async function runSalesDeductionCron(params: {
           actorUsername: params.actor.username,
         });
         if (result.expectedUpdatedAt) {
-          await finalizeDeductionCandidate({
+          const written = await finalizeDeductionCandidate({
             receiptId,
             terminal: result.terminal === true,
             expectedUpdatedAt: result.expectedUpdatedAt,
@@ -311,6 +367,33 @@ export async function runSalesDeductionCron(params: {
                 ? result.reason
                 : result.outcome,
           });
+          // Only a confirmed write (this run won the updated_at check) reports a fact.
+          if (written) {
+            if (result.terminal === true && written.updatedAt) {
+              deductionCleared.push({
+                receiptId,
+                confirmedAt: written.updatedAt,
+                // A cancel rollback or a receipt with nothing to move ends the need to deduct;
+                // otherwise the stock movement exists (applied now or already).
+                reason:
+                  result.operationType !== "rollback_canceled" &&
+                  (result.outcome === "applied" || result.activeDeductionCount > 0)
+                    ? "deduction_applied"
+                    : "deduction_not_required",
+                outcome: `${result.outcome}:${result.operationType ?? "unknown"}`,
+              });
+            } else if (
+              result.stockShortage &&
+              !isShortagePendingStatus(candidates.previousPendingStatus.get(receiptId))
+            ) {
+              shortageDetected.push({
+                receiptId,
+                businessDate: written.businessDate,
+                refNo: result.refNo,
+                items: result.shortageItems,
+              });
+            }
+          }
         }
 
         if (result.outcome === "applied") {
@@ -338,6 +421,26 @@ export async function runSalesDeductionCron(params: {
           JSON.stringify({ receiptId, error: message })
         );
       }
+    }
+
+    // After every receipt is settled: notification work can neither delay nor change a deduction.
+    const notificationStartedAt = Date.now();
+    try {
+      const notification = await syncPosDeductionShortageNotifications({
+        detected: shortageDetected,
+        cleared: deductionCleared,
+      });
+      if (notification.rpcCalls > 0) {
+        console.log(
+          "[SALES_DEDUCTION_NOTIFICATION_RESULT]",
+          JSON.stringify({ ...notification, elapsedMs: Date.now() - notificationStartedAt })
+        );
+      }
+    } catch (error) {
+      console.error(
+        "[SALES_DEDUCTION_NOTIFICATION_RESULT]",
+        JSON.stringify({ ok: false, name: error instanceof Error ? error.name : "unknown" })
+      );
     }
 
     const responseBody = {

@@ -94,10 +94,27 @@ export type UnifiedInventoryDeductionPreviewReceipt = {
   neutralLineCount: number;
   blockingReasons: string[];
   rawPreviewStatus: string | null;
+  /**
+   * True only when the receipt is held back because stock is short (raw preview status
+   * insufficient_stock) and no receipt-level gate (paused / processing error) is the reason.
+   * Recipe, mapping and reprocess-gate holds are never reported as a shortage.
+   */
+  stockShortage: boolean;
+  stockShortageItems: StockShortageItem[];
   canExecute: boolean;
   isLegacyApplied: boolean;
   inventoryAffectingHash: string | null;
   updatedAt: string | null;
+};
+
+export type StockShortageItem = {
+  inventoryItemId: number;
+  inventoryItemName: string;
+  inventoryUnit: string | null;
+  posItemNames: string[];
+  requiredQuantity: number;
+  currentQuantity: number;
+  shortageQuantity: number;
 };
 
 export type UnifiedInventoryDeductionPreview = {
@@ -283,6 +300,47 @@ function getLineClassification(receipt: PreviewReceipt, sourceReceipt: ReceiptRo
     neutralLineCount,
     blockingReasons: Array.from(blockingReasons),
   };
+}
+
+const roundQuantity = (value: number) => Number(value.toFixed(6));
+
+/** Per inventory item, from the deduction components the raw preview marked insufficient_stock. */
+export function getStockShortageItems(receipt: PreviewReceipt | null): StockShortageItem[] {
+  if (!receipt || receipt.status !== "insufficient_stock") return [];
+  const byItem = new Map<number, StockShortageItem & { names: Set<string> }>();
+  for (const line of receipt.lines) {
+    for (const deduction of line.deductions) {
+      if (deduction.status !== "insufficient_stock") continue;
+      const current = byItem.get(deduction.inventoryItemId) ?? {
+        inventoryItemId: deduction.inventoryItemId,
+        inventoryItemName: deduction.inventoryItemName,
+        inventoryUnit: deduction.inventoryUnit,
+        posItemNames: [],
+        requiredQuantity: 0,
+        currentQuantity: Number(deduction.currentQuantity) || 0,
+        shortageQuantity: 0,
+        names: new Set<string>(),
+      };
+      current.requiredQuantity = roundQuantity(current.requiredQuantity + (Number(deduction.deductQuantity) || 0));
+      if (line.itemName) current.names.add(line.itemName);
+      byItem.set(deduction.inventoryItemId, current);
+    }
+  }
+  return Array.from(byItem.values())
+    .map(({ names, ...item }) => ({
+      ...item,
+      posItemNames: Array.from(names),
+      shortageQuantity: roundQuantity(Math.max(0, item.requiredQuantity - item.currentQuantity)),
+    }))
+    .sort((left, right) => left.inventoryItemId - right.inventoryItemId);
+}
+
+/** Receipt-level gates (paused / processing error) outrank the raw preview status. */
+export function isStockShortageHold(receipt: ReceiptRow, previewReceipt: PreviewReceipt | null, canExecute: boolean) {
+  return !canExecute
+    && receipt.inventory_deduction_processing_paused !== true
+    && !receipt.inventory_deduction_processing_error
+    && previewReceipt?.status === "insufficient_stock";
 }
 
 function getEmptyLineClassification() {
@@ -594,6 +652,7 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
       currentFingerprint,
       history,
     });
+    const stockShortage = isStockShortageHold(receipt, previewReceipt, classified.canExecute);
     const actionableSalesLines = Array.from(
       new Map(
         (previewReceipt?.lines ?? [])
@@ -624,6 +683,8 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
       neutralLineCount: classified.neutralLineCount,
       blockingReasons: classified.blockingReasons,
       rawPreviewStatus: previewReceipt?.status ?? null,
+      stockShortage,
+      stockShortageItems: stockShortage ? getStockShortageItems(previewReceipt) : [],
       canExecute: classified.canExecute,
       isLegacyApplied: history.isLegacyApplied,
       inventoryAffectingHash: previewReceipt?.inventoryAffectingHash ?? null,

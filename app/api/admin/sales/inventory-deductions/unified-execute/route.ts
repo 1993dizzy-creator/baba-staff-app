@@ -1,5 +1,9 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
+import {
+  manualDeductionClearances,
+  syncPosDeductionShortageNotifications,
+} from "@/lib/notifications/pos-deduction-shortage";
 import {
   executeUnifiedInventoryDeductions,
   MAX_UNIFIED_EXECUTE_ITEMS,
@@ -112,10 +116,24 @@ export async function POST(req: Request) {
       );
     }
 
+    const confirmedAt = new Date().toISOString();
     const result = await executeUnifiedInventoryDeductions({
       actorUsername: auth.actor.username,
       items: parsed.items,
     });
+
+    // 02-A: close an open stock-shortage notification of a receipt this request actually deducted.
+    // Runs after the response; it never changes the execution result.
+    const cleared = manualDeductionClearances(result.results, confirmedAt);
+    if (cleared.length > 0) {
+      try {
+        after(async () => {
+          await syncPosDeductionShortageNotifications({ detected: [], cleared });
+        });
+      } catch {
+        // outside a request scope: the next deduction cron run confirms the same receipts
+      }
+    }
 
     return NextResponse.json(result);
   } catch (error) {

@@ -51,7 +51,7 @@ function receiptQueue(rows){
 
 test('final verification: cron excludes review conflicts across ticks and admits reviewed receipts again',async()=>{
  const rows=[1,2,3].map(id=>({id,payment_status:3,is_canceled:id===2,updated_at:'2026-10-12T12:00:00Z',inventory_deduction_auto_eligible_at:'2026-10-12T12:00:00Z',inventory_deduction_last_checked_at:null,inventory_deduction_processing_paused:false,inventory_deduction_processing_error:id<=2?REASON:'admin_edit_failed'}));
- const db=receiptQueue(rows),previews=[],executions=[];
+ const db=receiptQueue(rows),previews=[],executions=[],notified=[];
  const policy=load(read('lib/sales/inventory-deduction-workflow-policy.ts'),{});
  const {classifyReceipt}=load(read('lib/sales/inventory-deduction-unified-preview.ts')+'\nexport {classifyReceipt};',{
   'server-only':{},'@/lib/supabase/server':{},'@/lib/sales/inventory-deduction-preview':{},'@/lib/sales/inventory-deduction-fingerprint':{},'@/lib/sales/inventory-deduction-workflow-policy':policy,'@/lib/sales/inventory-deduction-recipe-policy':{},
@@ -63,6 +63,8 @@ test('final verification: cron excludes review conflicts across ticks and admits
   crypto,'next/server':{NextResponse:{json:Response.json}},'@/lib/supabase/server':{supabaseServer:db},
   '@/lib/sales/inventory-deduction-unified-preview':{buildUnifiedInventoryDeductionPreview:async({receiptIds})=>{previews.push(...receiptIds);return {receipts:receiptIds.map(id=>classify(rows.find(r=>r.id===id)))};}},
   '@/lib/sales/inventory-deduction-unified-execute':{executeUnifiedInventoryDeductions:async({items})=>{executions.push(...items.map(i=>i.receiptId));return {results:[{result:'applied',batchId:1}]};}},
+  // 02-A: the queue emulation returns no updated row, so no notification fact may be reported.
+  '@/lib/notifications/pos-deduction-shortage':{isShortagePendingStatus:()=>false,syncPosDeductionShortageNotifications:async(facts)=>{notified.push(facts);return {rpcCalls:0};}},
  });
  const original=JSON.stringify(rows.slice(0,2));const now=Date.now;
  try{
@@ -76,4 +78,5 @@ test('final verification: cron excludes review conflicts across ticks and admits
  assert.equal(classify(rows[0]).operationType,'reprocess_modified');assert.equal(classify(rows[0]).canExecute,true);
  await runSalesDeductionCron({businessDate:'2026-11-02',actor:{id:1,username:'owner'}});
  assert.deepEqual(executions,[1]);assert.equal(rows[1].inventory_deduction_processing_error,REASON);
+ assert.ok(notified.length>0&&notified.every(f=>f.detected.length===0&&f.cleared.length===0));
 });
