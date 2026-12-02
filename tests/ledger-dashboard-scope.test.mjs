@@ -8,7 +8,7 @@ import {buildDashboardDetailEmoji} from '../lib/ledger/dashboard-detail-emoji.ts
 import {buildProvisionalOperatingProfit} from '../lib/ledger/provisional-operating-profit.ts';
 const body=async(api,month,scope='')=>{const response=await api.get(month,scope);assert.equal(response.status,200);return response.json();};
 
-test('November dashboard and entries use the same revenue classification without changing the registered funds', async () => {
+test('November dashboard and entries reconcile the actual source types before, after and after reversal', async t => {
  const tables = dashboardTables();
  const month = '2026-11';
  const cash = tables.ledger_fund_accounts[0];
@@ -32,40 +32,51 @@ test('November dashboard and entries use the same revenue classification without
  }
  add(5390, 13, 'balance_adjustment', 376800, cash, -376800);
  add(5391, 13, 'balance_adjustment', 624800, cho, 624800);
- add(5392, 18, 'income', 396000, cash, 396000);
+ add(5392, 18, 'balance_adjustment', 396000, cash, 396000);
  add(5393, 20, 'balance_adjustment', 582400, cash, 582400);
  add(5396, 23, 'balance_adjustment', 748100, cash, -748100);
  add(5397, 23, 'balance_adjustment', 2156200, cho, 2156200);
- add(5426, 24, 'balance_adjustment', 13000000, cho, 13000000);
- add(5465, 27, 'balance_adjustment', 627000, cho, 627000);
+ add(5426, 24, 'income', 13000000, cho, 13000000);
+ add(5465, 27, 'income', 627000, cho, 627000);
  const cardGross = 8_520_829;
  add(1, 21, 'sales', 770_062_420 - cardGross, cash, 770_062_420 - cardGross, 'pos_sales_daily_payment', 'pos:2026-11-21:cash');
  add(2, 21, 'sales', cardGross, card, cardGross, 'pos_sales_daily_payment', 'pos:2026-11-21:card');
  add(3, 21, 'income', 294_711, cash, 294_711);
  add(4, 21, 'expense', 443_975_716, cash, -443_975_716);
- const recordedBusinessFlow = tables.ledger_movements.filter(row => row.fund_account_id !== card.id).reduce((sum, row) => sum + row.amount, 0);
- add(5, '01', 'opening', 489_055_940 - recordedBusinessFlow, cash, 489_055_940 - recordedBusinessFlow, 'opening');
-
- const allocation = (transactionId, day, salesAmount, originalType = 'balance_adjustment', extra = {}) => ({
-  id: transactionId, transactionId, businessDate: `${month}-${day}`, recognitionMonth: '2026-11-01',
-  originalType, originalRecognitionMonth: originalType === 'income' ? '2026-11-01' : null,
-  salesAmount, paymentSwitchAmount: 0, remainingAmount: 0, reconciliationDifference: 0, evidence: `Fixture ${day}`, ...extra,
- });
+ const allocation = (transactionId, salesAmount, extra = {}) => {
+  const source = tables.ledger_transactions.find(row => row.id === transactionId);
+  return {
+   id: transactionId, transactionId, businessDate: source.business_date, recognitionMonth: '2026-11-01',
+   originalType: source.type, originalRecognitionMonth: source.recognition_month,
+   salesAmount, paymentSwitchAmount: 0, remainingAmount: 0, reconciliationDifference: 0, evidence: `Fixture ${transactionId}`, ...extra,
+  };
+ };
  const projection = [
-  allocation(5391, 13, 242000, 'balance_adjustment', { paymentSwitchAmount: 382800, reconciliationDifference: 6000, linked: [{ transactionId: 5390, salesAmount: 0 }] }),
-  allocation(5392, 18, 396000, 'income'),
-  allocation(5393, 20, 572400, 'balance_adjustment', { remainingAmount: 10000, reconciliationDifference: 10000 }),
-  allocation(5397, 23, 1408100, 'balance_adjustment', { paymentSwitchAmount: 847100, linked: [{ transactionId: 5396, salesAmount: 99000 }] }),
-  allocation(5426, 24, 13000000),
-  allocation(5465, 27, 627000),
+  allocation(5391, 242000, { paymentSwitchAmount: 382800, reconciliationDifference: 6000, linked: [{ transactionId: 5390, salesAmount: 0 }] }),
+  allocation(5392, 396000),
+  allocation(5393, 572400, { remainingAmount: 10000, reconciliationDifference: 10000 }),
+  allocation(5397, 1408100, { paymentSwitchAmount: 847100, linked: [{ transactionId: 5396, salesAmount: 99000 }] }),
+  allocation(5426, 13000000),
+  allocation(5465, 627000),
  ];
  const original = JSON.stringify(tables);
- const previous = dashboardApi(tables, { businessDate: '2026-12-02' });
- const current = dashboardApi(tables, { businessDate: '2026-12-02', revenueProjection: projection });
- const [beforeEntries, entries, dashboard] = await Promise.all([
-  body(previous, month, '&scope=entries'), body(current, month, '&scope=entries'), body(current, month, '&scope=dashboard'),
- ]);
- assert.equal(beforeEntries.summary.salesIncome, 770_062_420);
+ const activeProjection = [];
+ const api = dashboardApi(tables, { businessDate: '2026-12-02', revenueProjection: activeProjection });
+ const read = () => Promise.all([body(api, month, '&scope=entries'), body(api, month, '&scope=dashboard')]);
+ const [beforeEntries, beforeDashboard] = await read();
+ activeProjection.push(...projection);
+ const [entries, dashboard] = await read();
+ activeProjection.length = 0;
+ const [reversedEntries, reversedDashboard] = await read();
+ const operating = ({ summary }) => ({
+  sales: summary.salesIncome ?? summary.income - summary.otherIncome,
+  otherIncome: summary.otherIncome, income: summary.income, expense: summary.expense, incomeInclusiveProfit: summary.operatingProfit,
+ });
+ const before = operating(beforeEntries);
+ assert.deepEqual(before, { sales: 770_062_420, otherIncome: 13_921_711, income: 783_984_131, expense: 443_975_716, incomeInclusiveProfit: 340_008_415 });
+ assert.deepEqual(operating(beforeDashboard), before);
+ assert.deepEqual(reversedEntries, beforeEntries);
+ assert.deepEqual(reversedDashboard, beforeDashboard);
  for (const view of [entries, dashboard]) {
   assert.equal(view.summary.posSales, 770_062_420);
   assert.equal(view.summary.salesIncome, 786_307_920);
@@ -77,15 +88,15 @@ test('November dashboard and entries use the same revenue classification without
   assert.equal(view.summary.balanceAdjustmentRemainder, 16000);
  }
  assert.deepEqual(entries.accounts, beforeEntries.accounts);
- assert.equal(entries.accounts.filter(account => account.is_business_fund).reduce((sum, account) => sum + account.balance, 0), 489_055_940);
  assert.equal(entries.summary.unsettledCardGross, cardGross);
  assert.equal(beforeEntries.summary.unsettledCardGross, cardGross);
  assert.equal(entries.entries.find(entry => entry.transactionId === 5396)?.reclassifiedSalesAmount, 99000);
  assert.equal(entries.entries.find(entry => entry.transactionId === 5397)?.reclassifiedSalesAmount, 1309100);
  assert.equal(entries.entries.find(entry => entry.transactionId === 5397)?.amount, 2156200);
- assert.deepEqual(dashboard.cashReport.reclassifiedFundMovements, { incoming: 16_990_400, outgoing: 1_124_900 });
+ assert.deepEqual(dashboard.cashReport.reclassifiedFundMovements, { incoming: 3_759_400, outgoing: 1_124_900 });
  assert.equal(JSON.stringify(tables), original);
- assert.deepEqual(current.rpcCalls.map(call => call.args), Array(2).fill({ p_from: '2026-11-01', p_to: '2026-11-30' }));
+ assert.deepEqual(api.rpcCalls.map(call => call.args), Array(6).fill({ p_from: '2026-11-01', p_to: '2026-11-30' }));
+ t.diagnostic(JSON.stringify({ before, applied: operating(entries), reversed: operating(reversedEntries) }));
 });
 
 test('July cash reconstruction changes historical views only, including live November and every ledger API scope', async () => {

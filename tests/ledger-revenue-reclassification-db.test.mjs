@@ -5,6 +5,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { initializePosCloseDatabase } from './helpers/pos-business-day-close-fixture.mjs';
 import { nativeInventoryPostgres } from './helpers/inventory-native-postgres.mjs';
+import { aggregateEffectiveRevenue } from '../lib/ledger/effective-revenue.ts';
+import { calculateMonthCloseOperatingSummary } from '../lib/ledger/month-close-operating.ts';
 
 const read = name => readFileSync(`supabase/migrations/${name}`, 'utf8').replace(/^\uFEFF/, '');
 const formal = readFileSync('supabase/migrations/20261202125159_ledger_revenue_reclassification.sql', 'utf8');
@@ -72,10 +74,13 @@ async function seed(db, { id, amount, date = '2026-11-23', type = 'balance_adjus
   sourceType = 'manual', sourceKey = null, sourceSnapshot = {}, displaySnapshot = { titleOverride: 'Bank statement receipt' },
   status = 'confirmed' }) {
   await db.query(`insert into ledger_transactions(id, operation_id, type, occurred_at, business_date, recognition_month,
-    amount, category_id, status, source_type, source_key, source_snapshot, display_snapshot, memo, created_by, confirmed_by)
-    values ($1, gen_random_uuid(), $2, $3::date + time '12:00', $3, case when $2 in ('income','sales') then $4::date end,
-    abs($5::numeric), case when $2 in ('income','sales') then (select id from ledger_categories where name=$6) end,
-    $7, $8, $9, $10, $11, $12, 1, 1)`, [id, type, date, recognition, amount, category, status, sourceType,
+    amount, category_id, status, source_type, source_key, source_snapshot, display_snapshot, memo, created_by, confirmed_by,
+    source_fingerprint, source_synced_at)
+    values ($1, gen_random_uuid(), $2, $3::date + time '12:00', $3, case when $2 in ('income','sales','expense') then $4::date end,
+    abs($5::numeric), case when $2 in ('income','sales','expense') then (select id from ledger_categories where name=$6) end,
+    $7, $8, $9, $10, $11, $12, 1, 1,
+    case when $8 <> 'manual' then md5($1::bigint::text) end, case when $8 <> 'manual' then now() end)`,
+    [id, type, date, recognition, amount, category, status, sourceType,
     sourceKey, sourceSnapshot, displaySnapshot, memo]);
   await db.query('insert into ledger_movements(transaction_id, fund_account_id, amount) values ($1,$2,$3)', [id, account, amount]);
   return id;
@@ -111,10 +116,10 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     { id: 5397, amount: 2_156_200 },
     { id: 5390, amount: -376_800, date: '2026-11-13', account: 1 },
     { id: 5391, amount: 624_800, date: '2026-11-13' },
-    { id: 5392, amount: 396_000, date: '2026-11-18', account: 1, type: 'income' },
+    { id: 5392, amount: 396_000, date: '2026-11-18', account: 1 },
     { id: 5393, amount: 582_400, date: '2026-11-20', account: 1 },
-    { id: 5426, amount: 13_000_000, date: '2026-11-24' },
-    { id: 5465, amount: 627_000, date: '2026-11-27' },
+    { id: 5426, amount: 13_000_000, date: '2026-11-24', type: 'income' },
+    { id: 5465, amount: 627_000, date: '2026-11-27', type: 'income' },
   ]) await seed(db, row);
   const before = await facts(db);
   const legacyHash = (await preflight(db, '2026-11-01')).preflightHash;
@@ -191,24 +196,61 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     assert.equal((await one(db, "select count(*)::int n from ledger_audit_logs where entity_type='revenue_reclassification'")).n, 4);
   });
 
-  await t.test('standalone November receipts preserve the original income and balance facts', async () => {
-    const state = await facts(db);
-    const archived = await preflight(db, '2026-11-01');
-    const originalIncome = await apply(db, await payload(db, 5392, { salesAmount: 396_000 }));
-    assert.equal(originalIncome.status, 'applied');
-    assert.equal(originalIncome.sourceRecognitionMonth, '2026-11-01');
+  await t.test('November close reconciles the same original sales, income and expense before, after and after reversal', async st => {
+    for (const row of [
+      { id: 6001, amount: 770_062_420, type: 'sales', date: '2026-11-21', category: 'POS 매출',
+        account: 1, sourceType: 'pos_sales_daily_payment', sourceKey: 'pos:2026-11-21:cash' },
+      { id: 6002, amount: 294_711, type: 'income', date: '2026-11-21', account: 1 },
+      { id: 6003, amount: -443_975_716, type: 'expense', date: '2026-11-21', category: '기타 비용', account: 1 },
+    ]) await seed(db, row);
     await db.exec(`insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
       values (20,'SEPARATE-BAR-20','2026-11-20',3,false,572400)`);
+    const state = await facts(db);
+    const archived = await preflight(db, '2026-11-01');
+    async function readOperating() {
+      const recognized = (await db.query(`select t.type, t.amount, t.economic_effect_sign,
+        t.source_type, t.source_key, jsonb_build_object('name', c.name) category
+        from ledger_transactions t join ledger_categories c on c.id = t.category_id
+        where t.recognition_month = '2026-11-01' and t.status = 'confirmed' order by t.id`)).rows;
+      const effective = aggregateEffectiveRevenue('2026-11', await projection(db));
+      const { operatingResult } = calculateMonthCloseOperatingSummary('2026-11', recognized, [], effective);
+      return {
+        ...operatingResult, totalIncome: operatingResult.revenue + operatingResult.otherIncome,
+        otherIncomeReclassified: effective.otherIncomeReduction, balanceReceiptsReclassified: effective.reclassifiedFundSales,
+      };
+    }
+    const baseline = await readOperating();
+    assert.deepEqual(baseline, {
+      revenue: 770_062_420, otherIncome: 13_921_711, totalIncome: 783_984_131, expense: 443_975_716,
+      operatingProfit: 326_086_704, incomeInclusiveProfit: 340_008_415, otherIncomeReclassified: 0, balanceReceiptsReclassified: 0,
+    });
+    assert.equal((await apply(db, await payload(db, 5393, { salesAmount: -1 }))).status, 'invalid_input');
     const bar = await apply(db, await payload(db, 5393, { salesAmount: 572_400, evidence: 'Separate BAR3 evidence' }));
     assert.equal(bar.status, 'applied');
     assert.deepEqual([bar.salesAmount, bar.paymentSwitchAmount, bar.remainingAmount, bar.reconciliationDifference],
       [572_400, 0, 10_000, 10_000]);
     assert.deepEqual((await detail(db, 5393)).possiblePosDuplicates.map(row => row.receiptId), [20]);
-    const receipts = [originalIncome, bar,
+    const receipts = [bar,
+      await apply(db, await payload(db, 5391, { salesAmount: 242_000, paymentSwitchAmount: 382_800, linked: [await linked(db, 5390)] })),
+      await apply(db, await payload(db, 5392, { salesAmount: 396_000 })),
+      await apply(db, await payload(db, 5397, { salesAmount: 1_408_100, paymentSwitchAmount: 847_100,
+        linked: [await linked(db, 5396, { salesAmount: 99_000, salesEvidence: 'Signed cash sale slip 23-A' })] })),
       await apply(db, await payload(db, 5426, { salesAmount: 13_000_000 })),
       await apply(db, await payload(db, 5465, { salesAmount: 627_000 }))];
-    assert.deepEqual((await projection(db)).map(row => [row.transactionId, row.salesAmount]),
-      [[5392, 396_000], [5393, 572_400], [5426, 13_000_000], [5465, 627_000]]);
+    assert.ok(receipts.every(row => row.status === 'applied'));
+    assert.deepEqual((await projection(db)).filter(row => row.originalType === 'income')
+      .map(row => [row.transactionId, row.salesAmount, row.sourceRecognitionMonth]),
+      [[5426, 13_000_000, '2026-11-01'], [5465, 627_000, '2026-11-01']]);
+    const applied = await readOperating();
+    assert.deepEqual(applied, {
+      revenue: 786_307_920, otherIncome: 294_711, totalIncome: 786_602_631, expense: 443_975_716,
+      operatingProfit: 342_332_204, incomeInclusiveProfit: 342_626_915,
+      otherIncomeReclassified: 13_627_000, balanceReceiptsReclassified: 2_618_500,
+    });
+    assert.equal(applied.revenue - baseline.revenue, 16_245_500);
+    assert.equal(applied.totalIncome - baseline.totalIncome, 2_618_500);
+    assert.equal(applied.incomeInclusiveProfit - baseline.incomeInclusiveProfit, 2_618_500);
+    assert.deepEqual(await facts(db), state);
     for (const row of receipts) {
       assert.equal((await reverse(db, row.transactionId, row.reclassificationId)).status, 'reversed');
     }
@@ -216,6 +258,9 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     assert.equal(reverted.revenueReclassDigest, archived.revenueReclassDigest);
     assert.notEqual(reverted.preflightHash, archived.preflightHash);
     assert.deepEqual(await facts(db), state);
+    const reversed = await readOperating();
+    assert.deepEqual(reversed, baseline);
+    st.diagnostic(JSON.stringify({ baseline, applied, reversed }));
   });
 
   await t.test('permissions, sources, same-month settlement dates, stale movement versions and evidence claims', async () => {

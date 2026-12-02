@@ -18,6 +18,7 @@ function fixture(revenue){
      closeCalls.push(args);
      return {data:{status:'closed'},error:null};
    }
+   if(name==='ledger_owner_financial_capacity_v1')return {data:null,error:null};
    return {data:{status:'ok',canClose:true,blockers:[],warnings:[],preflightHash:'expected',...revenue?.preflight},error:null};
  }};
  const deps={'server-only':{},'node:crypto':require('node:crypto'),'@/lib/supabase/server':{supabaseServer:db},'@/lib/ledger/server':{requireLedgerActor:async()=>({actor:{id:1}}),ledgerJson:(body,status=200)=>Response.json(body,{status})}};
@@ -88,4 +89,41 @@ test('migrated empty months show both profit figures while a legacy closed snaps
  assert.equal(closed.snapshotDrift,false);
  assert.equal(closed.closure.snapshot_hash,hash);
  assert.deepEqual(closed.closure.summary_snapshot,JSON.parse(JSON.stringify(archived)));
+});
+
+test('November month-close snapshot preserves the audited investment basis through reclassification and reversal', async () => {
+ const month = '2026-11';
+ const recognitionMonth = `${month}-01`;
+ const revenue = { projection: [], preflight: { revenueReclassDigest: '' } };
+ const f = fixture(revenue);
+ // The supplied cumulative total is one synthetic signed investment input.
+ f.tables.ledger_owner_investments = [{ id: 1, participant_id: 1, signed_amount: 2_554_689_000 }];
+ const pending = [[5426, '2026-11-24', 13_000_000], [5465, '2026-11-27', 627_000]].map(([id, date, amount]) => {
+   f.tables.ledger_transactions.push({ id, type: 'income', business_date: date, recognition_month: recognitionMonth,
+     amount, status: 'confirmed', economic_effect_sign: 1, source_type: 'manual', movements: [{ fund_account_id: 2, amount }] });
+   return { id, transactionId: id, originalType: 'income', originalRecognitionMonth: recognitionMonth,
+     businessDate: date, recognitionMonth, salesAmount: amount, paymentSwitchAmount: 0, remainingAmount: 0, evidence: `Fixture ${id}` };
+ });
+ const original = structuredClone(f.tables);
+ const read = async () => {
+   const response = await f.route.GET(new Request(`http://localhost/?month=${month}`));
+   assert.equal(response.status, 200);
+   const body = await response.json();
+   assert.equal(body.preflight.canClose, true);
+   return body.summary;
+ };
+ const before = await read();
+ revenue.projection.push(...pending);
+ revenue.preflight.revenueReclassDigest = '5426,5465';
+ const applied = await read();
+ revenue.projection.length = 0;
+ revenue.preflight.revenueReclassDigest = '';
+ const reversed = await read();
+ assert.equal(before.owners.investmentBasis, 2_554_689_000);
+ assert.equal(before.operatingResult.otherIncome - applied.operatingResult.otherIncome, 13_627_000);
+ assert.equal(applied.operatingResult.revenue - before.operatingResult.revenue, 13_627_000);
+ assert.deepEqual(applied.owners, before.owners);
+ assert.deepEqual(applied.funds, before.funds);
+ assert.deepEqual(reversed, before);
+ assert.deepEqual(f.tables, original);
 });
