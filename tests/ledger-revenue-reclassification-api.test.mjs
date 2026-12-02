@@ -115,3 +115,29 @@ test('manual edit and cancel give an explicit conflict if a reclassification pro
     assert.equal((await response.json()).code, 'ACTIVE_REVENUE_RECLASSIFICATION');
   }
 });
+
+test('normal manual creation cannot mint a reserved POS sheet reconciliation key', async () => {
+  const calls = [];
+  const { POST } = loadTs('app/api/admin/ledger/route.ts', {
+    '@/lib/ledger/server': {
+      ledgerJson: (json, status = 200) => Response.json(json, { status }),
+      requireLedgerActor: async () => ({ response: null, actor: { id: 41 } }),
+    },
+    '@/lib/ledger/manual-entry-policy': { isPayrollAdvanceManualAction: () => false },
+    '@/lib/supabase/server': { supabaseServer: {
+      async rpc(name, args) {
+        calls.push([name, args.p_source_key]);
+        return { data: { status: 'created' }, error: null };
+      },
+    } },
+  });
+  const create = sourceKey => POST(new Request('http://fixture', {
+    method: 'POST', body: JSON.stringify({ type: 'balance_adjustment', amount: 100, sourceKey }),
+  }));
+  const reserved = await create('  sheet-recon:2026-11:pos-1123-cho:v1  ');
+  assert.equal(reserved.status, 400);
+  assert.equal((await reserved.json()).code, 'RESERVED_SOURCE_KEY');
+  assert.deepEqual(calls, []);
+  assert.equal((await create(requestId)).status, 201);
+  assert.deepEqual(calls, [['ledger_create_manual_transaction_v1', requestId]]);
+});

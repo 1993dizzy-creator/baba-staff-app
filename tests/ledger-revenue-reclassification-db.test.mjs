@@ -10,6 +10,7 @@ import { calculateMonthCloseOperatingSummary } from '../lib/ledger/month-close-o
 
 const read = name => readFileSync(`supabase/migrations/${name}`, 'utf8').replace(/^\uFEFF/, '');
 const formal = readFileSync('supabase/migrations/20261202125159_ledger_revenue_reclassification.sql', 'utf8');
+const sheetEligibility = read('20261202150447_ledger_revenue_sheet_pos_reconciliation_eligibility.sql');
 const one = async (db, sql, args = []) => (await db.query(sql, args)).rows[0];
 const call = async (db, name, args) => (await one(db,
   `select public.${name}(${args.map((_, i) => `$${i + 1}`).join(',')}) result`, args)).result;
@@ -25,6 +26,24 @@ const close = (db, month, hash) => call(db, 'ledger_close_month_v1', [month, has
 const facts = (db) => one(db, `select
   (select jsonb_agg(to_jsonb(t) order by id) from ledger_transactions t) transactions,
   (select jsonb_agg(to_jsonb(m) order by id) from ledger_movements m) movements`);
+
+const novemberSources = [
+  { id: 5390, amount: -376_800, date: '2026-11-13', account: 1, sourceKey: 'sheet-recon:2026-11:pos-1113-cash:v1',
+    memo: '11/13 POS 현금 차액 — BAR3 및 8번 테이블' },
+  { id: 5391, amount: 624_800, date: '2026-11-13', account: 3, sourceKey: 'sheet-recon:2026-11:pos-1113-cho:v1',
+    memo: '11/13 BAR3 Cho 결제 차액' },
+  { id: 5392, amount: 396_000, date: '2026-11-18', account: 1, sourceKey: 'sheet-recon:2026-11:pos-1118-cash:v1',
+    memo: '11/18 1번 테이블 현금 추가 수납 — 시트 301행' },
+  { id: 5393, amount: 582_400, date: '2026-11-20', account: 1, sourceKey: 'sheet-recon:2026-11:pos-1120-cash:v1',
+    memo: '11/20 마감 POS 현금 차액' },
+  { id: 5396, amount: -748_100, date: '2026-11-23', account: 1, sourceKey: 'sheet-recon:2026-11:pos-1123-cash:v1',
+    memo: '11/23 POS 현금 차액 — 시트 402~404행' },
+  { id: 5397, amount: 2_156_200, date: '2026-11-23', account: 3, sourceKey: 'sheet-recon:2026-11:pos-1123-cho:v1',
+    memo: '11/23 Cho 수납 차액 — 시트 403~405행' },
+  { id: 5426, amount: 13_000_000, date: '2026-11-24', type: 'income', account: 3, memo: 'blue label và balentine 21 5tr+8tr' },
+  { id: 5465, amount: 627_000, date: '2026-11-27', type: 'income', account: 1,
+    memo: '11/27 영업분 14번 테이블 별도 현금 추가금 · 11월 장부 G456 · 실제 수납 시각 미확인(23:59 장부 기입 시각)' },
+];
 
 async function install(db) {
   await initializePosCloseDatabase(db);
@@ -86,6 +105,12 @@ async function seed(db, { id, amount, date = '2026-11-23', type = 'balance_adjus
   return id;
 }
 
+function recordSheetCreation(db, id) {
+  return db.query(`insert into ledger_audit_logs(actor_user_id, action, entity_type, entity_id, after_snapshot, reason)
+    select created_by, 'created', 'transaction', id, to_jsonb(t), 'Verified sheet reconciliation'
+    from ledger_transactions t where id = $1`, [id]);
+}
+
 async function payload(db, id, options = {}) {
   const source = await detail(db, id);
   return { transactionId: id, expectedVersion: source.version, businessDate: source.businessDate,
@@ -111,22 +136,41 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
   t.diagnostic(runtime.version);
   const db = new runtime.Database();
   await install(db);
-  for (const row of [
-    { id: 5396, amount: -748_100, account: 1 },
-    { id: 5397, amount: 2_156_200 },
-    { id: 5390, amount: -376_800, date: '2026-11-13', account: 1 },
-    { id: 5391, amount: 624_800, date: '2026-11-13' },
-    { id: 5392, amount: 396_000, date: '2026-11-18', account: 1 },
-    { id: 5393, amount: 582_400, date: '2026-11-20', account: 1 },
-    { id: 5426, amount: 13_000_000, date: '2026-11-24', type: 'income' },
-    { id: 5465, amount: 627_000, date: '2026-11-27', type: 'income' },
-  ]) await seed(db, row);
+  for (const row of novemberSources) {
+    await seed(db, { displaySnapshot: {}, ...row });
+    if (row.sourceKey) await recordSheetCreation(db, row.id);
+  }
+  await db.exec(`insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
+    values (8850,'2601007510','2026-11-13',3,false,null), (8867,'2601007527','2026-11-13',3,false,null),
+      (9009,'2601007667','2026-11-20',3,false,null), (9069,'2601007727','2026-11-23',3,false,null),
+      (9070,'2601007728','2026-11-23',3,false,null)`);
   const before = await facts(db);
   const legacyHash = (await preflight(db, '2026-11-01')).preflightHash;
   await db.exec(formal);
   assert.deepEqual(await facts(db), before);
   assert.equal((await preflight(db, '2026-11-01')).preflightHash, legacyHash);
   assert.equal((await preflight(db, '2026-11-01')).revenueReclassDigest, '');
+
+  await t.test('formal follow-up enables only matching sheet settlement anchors and debit legs', async () => {
+    for (const row of novemberSources.filter(row => row.sourceKey)) {
+      const rejected = await detail(db, row.id);
+      assert.equal(rejected.eligible, false, `old anchor #${row.id}`);
+      assert.equal(rejected.linkedEligible, false, `old linked leg #${row.id}`);
+    }
+    const privateGrants = async () => (await db.query(`select oid, proacl::text
+      from pg_proc where pronamespace = 'ledger_revenue_private'::regnamespace
+      and proname in ('known_pos_reference','source_blocker','valid_evidence') order by proname`)).rows;
+    const originalGrants = await privateGrants();
+    await db.exec(sheetEligibility);
+    assert.deepEqual(await privateGrants(), originalGrants);
+    for (const row of novemberSources) {
+      const accepted = await detail(db, row.id);
+      assert.equal(accepted.eligible, row.amount > 0, `anchor #${row.id}`);
+      assert.equal(accepted.linkedEligible, row.amount < 0, `linked leg #${row.id}`);
+    }
+    assert.deepEqual(await facts(db), before);
+    assert.equal((await preflight(db, '2026-11-01')).preflightHash, legacyHash);
+  });
 
   let applied23;
   let applied13;
@@ -140,7 +184,13 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     assert.equal((await apply(db, { ...raw, linked: [{ ...debit, salesAmount: 99_000 }] })).status, 'linked_evidence_required');
     assert.equal((await apply(db, { ...raw, linked: [debit, debit] })).status, 'duplicate_transaction');
 
-    const exact = { ...raw, linked: [{ ...debit, salesAmount: 99_000, salesEvidence: 'Signed cash sale slip 23-A' }] };
+    const exact = { ...raw, evidence: '11월 장부 I403–I405 Cho 별도 판매수납 1,309,100₫',
+      linked: [{ ...debit, salesAmount: 99_000, salesEvidence: '11월 장부 G402 2번 테이블 별도 현금 판매 99,000₫' }] };
+    assert.equal((await apply(db, { ...exact, evidence: '#9070' })).status, 'known_pos_reference');
+    assert.equal((await apply(db, { ...exact, evidence: '2601007728' })).status, 'known_pos_reference');
+    assert.equal((await apply(db, { ...exact, evidence: 'sheet-recon:2026-11:pos-1123-cho:v1' })).status, 'invalid_input');
+    assert.equal((await apply(db, { ...exact, linked: [{ ...exact.linked[0], salesEvidence: 'Existing receipt #9069' }] })).status,
+      'known_pos_reference');
     const id = randomUUID();
     applied23 = await apply(db, exact, id);
     assert.equal(applied23.status, 'applied');
@@ -232,9 +282,10 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     assert.deepEqual((await detail(db, 5393)).possiblePosDuplicates.map(row => row.receiptId), [20]);
     const receipts = [bar,
       await apply(db, await payload(db, 5391, { salesAmount: 242_000, paymentSwitchAmount: 382_800, linked: [await linked(db, 5390)] })),
-      await apply(db, await payload(db, 5392, { salesAmount: 396_000 })),
+      await apply(db, await payload(db, 5392, { salesAmount: 396_000, evidence: '11월 장부 301행 1번 테이블 현금 추가수납 396,000₫' })),
       await apply(db, await payload(db, 5397, { salesAmount: 1_408_100, paymentSwitchAmount: 847_100,
-        linked: [await linked(db, 5396, { salesAmount: 99_000, salesEvidence: 'Signed cash sale slip 23-A' })] })),
+        evidence: '11월 장부 I403–I405 Cho 별도 판매수납 1,309,100₫',
+        linked: [await linked(db, 5396, { salesAmount: 99_000, salesEvidence: '11월 장부 G402 2번 테이블 별도 현금 판매 99,000₫' })] })),
       await apply(db, await payload(db, 5426, { salesAmount: 13_000_000 })),
       await apply(db, await payload(db, 5465, { salesAmount: 627_000 }))];
     assert.ok(receipts.every(row => row.status === 'applied'));
@@ -325,6 +376,67 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
       assert.equal((await projection(db)).length, 1);
       await assert.rejects(db.query('select * from ledger_revenue_private.events'), /permission denied/);
     } finally { await db.exec('reset role'); }
+  });
+
+  await t.test('unrelated sheet rows, mismatched provenance and protected transactions remain ineligible', async () => {
+    const blocked = [
+      { id: 4871, amount: 1_917_600, date: '2026-11-06', account: 3, sourceKey: 'sheet:2026-11:row106:cho-net-adjustment:1917600',
+        memo: '2026-11-06 시트 I106 Cho +3,300,000₫ 중 현금→Cho 계좌 경로 정정 1,382,400₫ 제외한 순증가 1,917,600₫. 테이블13 정산 수정 건. 원 POS 영수증 2601007389의 현금 1,382,400₫ 유지. 별도 추가 POS 영수증/수입 증빙 미확인.',
+        alternativeBlocker: 'known_pos_reference' },
+      { id: 5615, amount: 2_000, date: '2026-11-26', type: 'income', account: 1,
+        sourceKey: 'sheet-audit:2026-11-26:phuong:5428:settlement-discount:2000:v1',
+        memo: 'Phương · giảm trừ khi thanh toán 2.000₫ (#5428), không thu tiền mới' },
+      // Synthetic negative controls for the other excluded source families.
+      { id: 6110, amount: -100_000, type: 'payroll_payment', account: 1, sourceKey: 'payroll-advance:control' },
+      { id: 6111, amount: 300_000, type: 'investment' },
+      { id: 6112, amount: 300_000, type: 'card_settlement_deposit' },
+      { id: 6113, amount: -100_000, type: 'payable_payment', account: 1 },
+      { id: 6114, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:gas-1123-cash:v1' },
+      { id: 6115, amount: 100_000, account: 1, sourceKey: 'anything-else' },
+      { id: 6116, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1122-cash:v1' },
+      { id: 6117, amount: 100_000, account: 3, sourceKey: 'sheet-recon:2026-11:pos-1121-cash:v1', date: '2026-11-21', blocker: 'invalid_movements' },
+      { id: 6118, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1123-cash:v2' },
+      { id: 6119, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1125-cash:v1', date: '2026-11-25',
+        sourceSnapshot: { importedExpense: true } },
+      { id: 6120, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1126-cash:v1', date: '2026-11-26',
+        displaySnapshot: { titleOverride: 'Expense' } },
+      { id: 6121, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1127-cash:v1', date: '2026-11-27', blocker: 'linked_transaction' },
+      { id: 6122, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1128-cash:v1', date: '2026-11-28', type: 'income' },
+      { id: 6123, amount: 100_000, account: 1, sourceKey: 'pos:2026-11-25:cash', date: '2026-11-25',
+        type: 'sales', category: 'POS 매출', sourceType: 'pos_sales_daily_payment', blocker: 'known_pos_reference' },
+      { id: 6125, amount: 100_000, account: 1, sourceKey: 'sheet-recon:2026-11:pos-1130-cash:v1', date: '2026-11-30' },
+    ];
+    for (const row of blocked) await seed(db, { displaySnapshot: {}, ...row });
+    await db.exec("insert into ledger_payables(id,original_amount,status,expense_transaction_id) values (2,100000,'unpaid',6121)");
+    await db.exec(`insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
+      values (9014,'2601007389','2026-11-06',3,false,1382400)`);
+    const existing = await projection(db);
+    const original = await facts(db);
+    for (const row of blocked) {
+      const expected = row.blocker ?? 'unsupported_transaction';
+      const checked = await detail(db, row.id);
+      assert.equal(checked.eligible, false, `anchor #${row.id}`);
+      assert.equal(checked.linkedEligible, false, `linked leg #${row.id}`);
+      assert.ok([expected, row.alternativeBlocker].includes(checked.blocker), `detail #${row.id}: ${checked.blocker}`);
+      assert.equal((await apply(db, await payload(db, row.id))).status, checked.blocker, `apply #${row.id}`);
+    }
+    assert.deepEqual(await projection(db), existing);
+    assert.deepEqual(await facts(db), original);
+  });
+
+  await t.test('a POS reference in the settlement memo cannot be reused as separate sale evidence', async () => {
+    const date = '2026-11-29';
+    await db.exec(`insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
+      values (9015,'EXISTING-RECEIPT-29','2026-11-29',3,false,75000)`);
+    await seed(db, { id: 6124, amount: 100_000, date, account: 1, displaySnapshot: {},
+      sourceKey: 'sheet-recon:2026-11:pos-1129-cash:v1', memo: 'Payment route was reconciled for EXISTING-RECEIPT-29' });
+    await recordSheetCreation(db, 6124);
+    assert.equal((await detail(db, 6124)).eligible, true);
+    const request = await payload(db, 6124, { salesAmount: 25_000 });
+    assert.equal((await apply(db, { ...request, evidence: 'EXISTING-RECEIPT-29' })).status, 'known_pos_reference');
+    const applied = await apply(db, { ...request, evidence: 'Independent cash sale receipt on reconciliation sheet row 901' });
+    assert.equal(applied.status, 'applied');
+    assert.equal((await reverse(db, 6124, applied.reclassificationId)).status, 'reversed');
   });
 
   await t.test('native concurrent apply, legacy writer and close share the required gates', async () => {
