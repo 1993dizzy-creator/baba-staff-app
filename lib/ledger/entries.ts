@@ -79,6 +79,7 @@ export type LedgerEntry = {
   memo?: string | null;
   amount: number;
   fundFlow?: "inflow" | "outflow" | "none";
+  reclassifiedSalesAmount?: number;
   // Signed multiplier (+1/-1) for netting corrections/reversals into visible
   // date-group subtotals without changing the displayed row amount.
   economicEffectSign: number;

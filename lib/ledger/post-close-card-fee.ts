@@ -4,7 +4,7 @@ import { cardMoney } from "./card-settlements.ts";
 type Snapshot = {
   card?: { feeClosure?: { autoConfirmed?: boolean; feeAmount: number } | null; feeStatus?: string; finalConfirmedFee?: number };
   expense?: { byCategory: Record<string, number>; total: number };
-  operatingResult?: { expense: number; operatingProfit: number };
+  operatingResult?: { expense: number; operatingProfit: number; incomeInclusiveProfit?: number };
 };
 export function normalizePostCloseCardFeeSnapshot<T extends Snapshot>(current: T, stored: Snapshot): T {
   const normalized = structuredClone(current);
@@ -25,6 +25,9 @@ export function normalizePostCloseCardFeeSnapshot<T extends Snapshot>(current: T
   if (!(key in (stored.expense?.byCategory ?? {})) && normalized.expense!.byCategory[key] === 0) delete normalized.expense!.byCategory[key];
   normalized.operatingResult!.expense = cardMoney(normalized.operatingResult!.expense - amount);
   normalized.operatingResult!.operatingProfit = cardMoney(normalized.operatingResult!.operatingProfit + amount);
+  if (normalized.operatingResult!.incomeInclusiveProfit !== undefined) {
+    normalized.operatingResult!.incomeInclusiveProfit = cardMoney(normalized.operatingResult!.incomeInclusiveProfit + amount);
+  }
   for (const field of ["feeClosure", "feeStatus", "finalConfirmedFee"] as const) {
     if (stored.card && field in stored.card) Object.assign(normalized.card!, { [field]: stored.card[field] });
     else delete normalized.card![field];

@@ -210,6 +210,7 @@ test("ledger route exposes cash outflow alongside unchanged accounting summary f
   const route = readFileSync("app/api/admin/ledger/route.ts", "utf8");
   assert.match(route, /const actualCashOutflow = computeActualCashOutflow\(transactions, businessFundAccountIds, month\)/);
   assert.match(route, /const displayedExpense = computeDisplayedExpense\(paidExpense, transactions\)/);
-  assert.match(route, /operatingProfit: recognizedIncome - expense, paidExpense, displayedExpense, actualCashOutflow, cardSettlementDifference/);
-  assert.match(route, /const receivedIncome = computeReceivedIncome\(recognizedIncome, cardGrossSales, actualCardDeposits\)/);
+  assert.match(route, /operatingProfit: recognizedIncome - expense/);
+  assert.match(route, /paidExpense, displayedExpense, actualCashOutflow, cardSettlementDifference/);
+  assert.match(route, /const receivedIncome = computeReceivedIncome\(originalSales \+ originalOtherIncome, cardGrossSales, actualCardDeposits\)/);
 });

@@ -36,6 +36,7 @@ export type DashboardCashReport = {
   otherFundAdjustment: number;
   operatingIncomeMovement: number;
   actualCashOutflowMovement?: number;
+  reclassifiedFundMovements?: { incoming: number; outgoing: number };
 };
 
 const FALLBACK = {
@@ -176,6 +177,7 @@ export function computeDashboardFundFlows(
   transactions: readonly CashReportTransaction[],
   businessFundAccountIds: ReadonlySet<number>,
   month: string,
+  reclassifiedFundTransactionIds: ReadonlySet<string> = new Set(),
 ) {
   const start = `${month}-01`;
   const end = monthEnd(month);
@@ -184,9 +186,19 @@ export function computeDashboardFundFlows(
   let investmentCashFlow = 0;
   let otherFundAdjustment = 0;
   let operatingIncomeMovement = 0;
+  let reclassifiedIncoming = 0;
+  let reclassifiedOutgoing = 0;
   for (const transaction of transactions) {
     if (transaction.business_date < start || transaction.business_date >= end ||
       (transaction.status != null && transaction.status !== "confirmed")) continue;
+    if (reclassifiedFundTransactionIds.has(String(transaction.id))) {
+      for (const movement of transaction.movements ?? []) {
+        const amount = businessFundMovementNet({ ...transaction, movements: [movement] }, businessFundAccountIds);
+        if (amount > 0) reclassifiedIncoming += amount;
+        else reclassifiedOutgoing -= amount;
+      }
+      continue;
+    }
     const net = businessFundMovementNet(transaction, businessFundAccountIds);
     if (net === 0 || outflowTransactions.has(transaction)) continue;
     if (isInvestmentCashMovement(transaction)) {
@@ -198,10 +210,11 @@ export function computeDashboardFundFlows(
     }
   }
   return {
-    actualCashOutflowMovement: roundLedgerMoney(outflows.reduce((sum, item) => sum + item.amount, 0)),
+    actualCashOutflowMovement: roundLedgerMoney(outflows.reduce((sum, item) => reclassifiedFundTransactionIds.has(String(item.transaction.id)) ? sum : sum + item.amount, 0)),
     investmentCashFlow: roundLedgerMoney(investmentCashFlow),
     otherFundAdjustment: roundLedgerMoney(otherFundAdjustment),
     operatingIncomeMovement: roundLedgerMoney(operatingIncomeMovement),
+    ...(reclassifiedFundTransactionIds.size ? { reclassifiedFundMovements: { incoming: roundLedgerMoney(reclassifiedIncoming), outgoing: roundLedgerMoney(reclassifiedOutgoing) } } : {}),
   };
 }
 
@@ -212,9 +225,10 @@ export function buildDashboardCashReport(
   businessFundAccountIds: ReadonlySet<number>,
   month: string,
   balanceAccountIds: ReadonlySet<number> = businessFundAccountIds,
+  reclassifiedFundTransactionIds: ReadonlySet<string> = new Set(),
 ): DashboardCashReport {
   return {
     expenseBreakdown: buildActualCashExpenseBreakdown(transactions, categories, allocations, businessFundAccountIds, month),
-    ...computeDashboardFundFlows(transactions, balanceAccountIds, month),
+    ...computeDashboardFundFlows(transactions, balanceAccountIds, month, reclassifiedFundTransactionIds),
   };
 }

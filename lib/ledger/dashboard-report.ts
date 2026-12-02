@@ -42,6 +42,13 @@ export type DashboardSummary = {
   receivedIncome: number;
   actualCashOutflow: number;
   otherIncome: number;
+  salesIncome?: number;
+  salesOperatingProfit?: number;
+  salesReceipts?: number;
+  netReceipts?: number;
+  paymentSwitchReceipts?: number;
+  reclassifiedFundSales?: number;
+  balanceAdjustmentRemainder?: number;
 };
 
 export type DashboardLedgerData = {
@@ -62,6 +69,7 @@ export type DashboardLedgerData = {
     otherFundAdjustment: number;
     operatingIncomeMovement: number;
     actualCashOutflowMovement?: number;
+    reclassifiedFundMovements?: { incoming: number; outgoing: number };
   };
 };
 
@@ -283,9 +291,9 @@ function buildReceivedIncomeRows(data: DashboardLedgerData): IncomeBreakdownRow[
     data.categories,
     data.profitTransactions.filter((transaction) => transaction.type === "income"),
     data.transactions ?? [],
-    data.month,
+    data.summary.netReceipts === undefined ? data.month : undefined,
   );
-  const actualSalesReceipts = numberValue(data.summary.receivedIncome) - numberValue(data.summary.otherIncome);
+  const actualSalesReceipts = data.summary.salesReceipts ?? (numberValue(data.summary.receivedIncome) - numberValue(data.summary.otherIncome));
   return [
     { id: -1, name: "실제 매출입금", amount: actualSalesReceipts, details: [] },
     ...otherIncomeRows,
@@ -299,16 +307,21 @@ export function buildDashboardReport(
 ) {
   const income = withMonthChange(buildReceivedIncomeRows(current), buildReceivedIncomeRows(previous));
   const expenses = withMonthChange(current.cashReport.expenseBreakdown, previous.cashReport.expenseBreakdown);
-  const cashDifference = current.summary.receivedIncome - current.summary.actualCashOutflow;
+  const netReceipts = current.summary.netReceipts ?? current.summary.receivedIncome;
+  const previousNetReceipts = previous.summary.netReceipts ?? previous.summary.receivedIncome;
+  const cashDifference = netReceipts - current.summary.actualCashOutflow;
   const cashFlowOutflow = current.cashReport.actualCashOutflowMovement ?? current.summary.actualCashOutflow;
-  const previousCashDifference = previous.summary.receivedIncome - previous.summary.actualCashOutflow;
+  const previousCashDifference = previousNetReceipts - previous.summary.actualCashOutflow;
+  const receivedIncome = current.summary.netReceipts === undefined ? current.summary.receivedIncome : current.cashReport.operatingIncomeMovement;
+  const reclassifiedMovements = current.cashReport.reclassifiedFundMovements;
+  const reclassifiedNet = reclassifiedMovements ? reclassifiedMovements.incoming - reclassifiedMovements.outgoing : 0;
   return {
     kpis: {
-      income: current.summary.receivedIncome,
+      income: netReceipts,
       expense: current.summary.actualCashOutflow,
       cashDifference,
       operatingProfit: current.summary.operatingProfit,
-      incomeChange: percentageChange(current.summary.receivedIncome, previous.summary.receivedIncome),
+      incomeChange: percentageChange(netReceipts, previousNetReceipts),
       expenseChange: percentageChange(current.summary.actualCashOutflow, previous.summary.actualCashOutflow),
       cashDifferenceChange: cashDifferenceChange(cashDifference, previousCashDifference),
       operatingProfitChange: cashDifferenceChange(current.summary.operatingProfit, previous.summary.operatingProfit),
@@ -317,19 +330,26 @@ export function buildDashboardReport(
       income: current.summary.income,
       expense: current.summary.expense,
       operatingProfit: current.summary.operatingProfit,
+      ...(current.summary.salesOperatingProfit === undefined ? {} : { salesOperatingProfit: current.summary.salesOperatingProfit }),
     },
     income,
     expenses,
     cashFlow: {
       openingBalance: sumBusinessFundBalances(current.accounts, "openingBalance"),
-      receivedIncome: current.summary.receivedIncome,
+      receivedIncome,
+      ...(reclassifiedMovements ? {
+        reclassifiedMovements,
+        paymentSwitchReceipts: current.summary.paymentSwitchReceipts,
+        reclassifiedFundSales: current.summary.reclassifiedFundSales,
+        balanceAdjustmentRemainder: current.summary.balanceAdjustmentRemainder,
+      } : {}),
       investmentCashFlow: numberValue(current.cashReport.investmentCashFlow),
       otherFundAdjustment: numberValue(current.cashReport.otherFundAdjustment),
       actualCashOutflow: cashFlowOutflow,
       closingBalance: sumBusinessFundBalances(current.accounts, "balance"),
       reconciliationDifference: numberValue(sumBusinessFundBalances(current.accounts, "balance")) -
         (numberValue(sumBusinessFundBalances(current.accounts, "openingBalance")) +
-          current.summary.receivedIncome - cashFlowOutflow +
+          receivedIncome - cashFlowOutflow + reclassifiedNet +
           numberValue(current.cashReport.investmentCashFlow) + numberValue(current.cashReport.otherFundAdjustment)),
     },
   };

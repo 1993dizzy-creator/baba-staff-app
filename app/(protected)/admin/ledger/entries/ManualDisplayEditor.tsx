@@ -7,6 +7,7 @@ import {
   primaryButtonStyle,
 } from "@/components/bar/keeping/KeepingUi";
 import { formatLedgerAmountInput, sanitizeLedgerAmountInput } from "@/lib/ledger/manual-entry-amount";
+import { manualFormMessage } from "@/lib/ledger/manual-transaction-form";
 import styles from "./entries.module.css";
 
 type ManualDisplayDraft = { title: string; amount: string; memo: string; reason: string };
@@ -117,6 +118,10 @@ export default function ManualDisplayEditor({
       if (mountedRef.current) onClose();
     } catch (cause) {
       if (!mountedRef.current) return;
+      if ((cause as Error).message === "ACTIVE_REVENUE_RECLASSIFICATION") {
+        setError(manualFormMessage("ACTIVE_REVENUE_RECLASSIFICATION", lang));
+        return;
+      }
       if ((cause as Error).message === "LEDGER_REFRESH_FAILED") {
         setError(vi ? "Đã lưu nhưng không thể tải lại màn hình. Vui lòng tải lại trang." : "저장했지만 화면을 갱신하지 못했습니다. 새로고침해 주세요.");
         return;

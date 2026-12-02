@@ -75,6 +75,8 @@ export type AccrualCloseComparison = {
   drift: boolean;
 };
 
+type AccrualSummary = { income: number; salesIncome?: number; otherIncome: number; expense: number; operatingProfit: number };
+
 export type AccrualReport = {
   expenses: AccrualExpenseRow[];
   operatingExpense: number;
@@ -197,11 +199,11 @@ export function buildRevenueAdjustments(rows: readonly AccrualCorrectionRow[]): 
 export function buildCloseComparison(
   snapshot: AccrualCloseSnapshot,
   revision: number | null,
-  summary: { income: number; otherIncome: number; expense: number; operatingProfit: number },
+  summary: AccrualSummary,
 ): AccrualCloseComparison | null {
   if (!snapshot?.operatingResult || !snapshot.revenue || !snapshot.expense) return null;
   const cardAttribution = num(snapshot.expense.cardAttributionAdjustment);
-  const salesIncome = num(summary.income) - num(summary.otherIncome);
+  const salesIncome = summary.salesIncome ?? (num(summary.income) - num(summary.otherIncome));
   const revenueChange = money(salesIncome - num(snapshot.revenue.total));
   // The close total includes the sale-month card attribution, which no ledger row carries.
   const expenseChange = money(num(summary.expense) - (num(snapshot.expense.total) - cardAttribution));
@@ -226,7 +228,7 @@ export function buildAccrualReport(input: {
   prepaidRows: readonly AccrualPrepaidRow[];
   businessFundAccountIds: ReadonlySet<number>;
   reserveEntries: readonly AccrualReserveEntry[];
-  summary: { income: number; otherIncome: number; expense: number; operatingProfit: number };
+  summary: AccrualSummary;
   closeSnapshot?: AccrualCloseSnapshot;
   closeRevision?: number | null;
 }): AccrualReport {

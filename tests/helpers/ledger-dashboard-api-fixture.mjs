@@ -14,7 +14,8 @@ const cardCode = compile('lib/ledger/card-settlement-data.ts');
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if (columns === 'type,amount,economic_effect_sign,category_id') return is('type', 'expense_recognition') ? 'recognition' : 'profit';
+    if (columns === 'type,amount,economic_effect_sign,category_id' || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+      return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
   }
@@ -27,11 +28,12 @@ function queryKind(table, columns, filters) {
 
 // Read-only Supabase double. The default cap, inclusive ranges, filters and
 // multi-column ordering are enforced; shuffled input cannot accidentally pass.
-export function dashboardApi(tables, { failKind, source = readFileSync('app/api/admin/ledger/route.ts','utf8'), denied = false, businessDate = '2026-10-19', movementRelationShape = 'object' } = {}) {
+export function dashboardApi(tables, { failKind, source = readFileSync('app/api/admin/ledger/route.ts','utf8'), denied = false, businessDate = '2026-10-19', movementRelationShape = 'object', revenueProjection } = {}) {
   const routeCode = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
   const spies = { inventoryDisplay:0, inventoryIssues:0, entries:0, reserveEntries:0 };
   const entriesModule = require('../../lib/ledger/entries.ts');
   const calls = [];
+  const rpcCalls = [];
   const db = {
     from(table) {
       const filters = [], orders = [];
@@ -82,7 +84,13 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
       }
       return query;
     },
-    rpc() { throw Error('RPC forbidden in this read-only test'); },
+    async rpc(name, args) {
+      assert.equal(name, 'ledger_revenue_reclass_projection_v1', 'Only the read-only revenue projection is allowed');
+      rpcCalls.push({ name, args });
+      return revenueProjection === undefined
+        ? { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.ledger_revenue_reclass_projection_v1(p_from, p_to) in the schema cache' } }
+        : { data: revenueProjection, error: null };
+    },
   };
   const cardModule = { exports: {} };
   const cardFunctions = require('../../lib/ledger/card-settlements.ts');
@@ -109,7 +117,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
       },
     },
   };
-  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'accrual-report', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
+  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'accrual-report', 'effective-revenue', 'effective-revenue-read', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
     dependencies['@/lib/ledger/' + name] = require('../../lib/ledger/' + name + '.ts');
   }
   dependencies['@/lib/partners/emoji'] = require('../../lib/partners/emoji.ts');
@@ -119,7 +127,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
     return dependencies[name];
   }, routeModule, routeModule.exports, { error() {} }, class extends Date { constructor(...args){super(...(args.length?args:['2026-10-19T06:00:00Z']));} });
   return {
-    calls, spies,
+    calls, rpcCalls, spies,
     get: (month = '2026-09', scope = '') => routeModule.exports.GET(new Request('http://local/api/admin/ledger?month=' + month + scope)),
   };
 }

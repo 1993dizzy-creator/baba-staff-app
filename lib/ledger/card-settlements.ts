@@ -186,6 +186,7 @@ export type PriorMonthCardDepositAllocation = {
 };
 export type SalesReceiptExplanation = {
   posSales: number;
+  otherSalesReceipts?: number;
   priorMonthCardDeposits: number;
   monthEndUnsettledCardSales: number;
   actualSalesReceipts: number;
@@ -194,8 +195,8 @@ export type SalesReceiptExplanation = {
 
 // Display-only bridge. Cash totals and the settlement/FIFO/fee policies stay unchanged.
 // Attribute real deposits to earlier sales by their recorded allocation share.
-export function calculateSalesReceiptExplanation({ posSales, actualSalesReceipts, monthEndUnsettledCardSales, allocations, start, end }: {
-  posSales: number; actualSalesReceipts: number; monthEndUnsettledCardSales: number;
+export function calculateSalesReceiptExplanation({ posSales, otherSalesReceipts, actualSalesReceipts, monthEndUnsettledCardSales, allocations, start, end }: {
+  posSales: number; otherSalesReceipts?: number; actualSalesReceipts: number; monthEndUnsettledCardSales: number;
   allocations: readonly PriorMonthCardDepositAllocation[]; start: string; end: string;
 }): SalesReceiptExplanation {
   const priorByReconciliation = new Map<number, { gross: number; reconciliation: NonNullable<PriorMonthCardDepositAllocation["reconciliation"]> }>();
@@ -215,6 +216,6 @@ export function calculateSalesReceiptExplanation({ posSales, actualSalesReceipts
     const cashShare = matchedGross > 0 ? Math.min(1, Number(reconciliation.deposit_amount) / matchedGross) : 0;
     return cardMoney(gross * cashShare);
   }));
-  return { posSales, priorMonthCardDeposits, monthEndUnsettledCardSales, actualSalesReceipts,
-    allocationDifference: cardMoney(actualSalesReceipts - (posSales + priorMonthCardDeposits - monthEndUnsettledCardSales)) };
+  return { posSales, ...(otherSalesReceipts ? { otherSalesReceipts } : {}), priorMonthCardDeposits, monthEndUnsettledCardSales, actualSalesReceipts,
+    allocationDifference: cardMoney(actualSalesReceipts - (posSales + (otherSalesReceipts ?? 0) + priorMonthCardDeposits - monthEndUnsettledCardSales)) };
 }

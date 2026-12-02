@@ -15,7 +15,8 @@ const { buildProvisionalOperatingProfit } = require('../lib/ledger/provisional-o
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if (columns === 'type,amount,economic_effect_sign,category_id') return is('type', 'expense_recognition') ? 'recognition' : 'profit';
+    if (columns === 'type,amount,economic_effect_sign,category_id' || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+      return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
   }
@@ -76,7 +77,10 @@ function api(tables, failKind, entriesModule) {
       }
       return query;
     },
-    rpc() { throw Error('RPC forbidden in this read-only test'); },
+    async rpc(name) {
+      assert.equal(name, 'ledger_revenue_reclass_projection_v1', 'Only the read-only revenue projection is allowed');
+      return { data: null, error: { code: 'PGRST202', message: 'Could not find the function public.ledger_revenue_reclass_projection_v1(p_from, p_to) in the schema cache' } };
+    },
   };
   const cardModule = { exports: {} };
   const cardFunctions = require('../lib/ledger/card-settlements.ts');
@@ -103,7 +107,7 @@ function api(tables, failKind, entriesModule) {
       },
     },
   };
-  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'accrual-report', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
+  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'accrual-report', 'effective-revenue', 'effective-revenue-read', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
     dependencies['@/lib/ledger/' + name] = require('../lib/ledger/' + name + '.ts');
   }
   dependencies['@/lib/partners/emoji'] = require('../lib/partners/emoji.ts');

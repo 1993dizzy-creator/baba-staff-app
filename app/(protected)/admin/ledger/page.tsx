@@ -46,6 +46,7 @@ const text = {
     operatingIncome: "당월 영업수익",
     operatingExpense: "당월 영업비용",
     operatingProfit: "영업이익",
+    salesOperatingProfit: "매출 기준 영업이익",
     provisionalOperatingProfit: "잠정 영업이익",
     provisionalNote: "현재까지 발생 기준 · 미확정 급여와 카드수수료 예상분 포함",
     cardFeePendingNote: "카드수수료 미확정 · 익월 카드입금 처리 중 자동 확정됩니다.",
@@ -66,6 +67,11 @@ const text = {
     estimateUnavailable: "예상 불가",
     openingBalance: "월초 보유금",
     receivedIncome: "실제 유입",
+    reclassifiedIncoming: "매출 재분류 거래의 실제 입금",
+    reclassifiedOutgoing: "매출 재분류 거래의 실제 출금",
+    reclassifiedSalesNote: (amount: string) => `재분류 거래 중 매출 ${amount}`,
+    paymentSwitchNote: (amount: string) => `결제수단 변경 배분 ${amount}`,
+    balanceAdjustmentNote: (amount: string) => `잔액 조정으로 남은 금액 ${amount}`,
     investment: "투자금 입·출금",
     otherAdjustment: "기타 자금조정",
     deficitToSurplus: "적자 → 흑자",
@@ -122,6 +128,7 @@ const text = {
     operatingIncome: "Doanh thu kinh doanh tháng",
     operatingExpense: "Chi phí kinh doanh tháng",
     operatingProfit: "Lợi nhuận hoạt động",
+    salesOperatingProfit: "Lợi nhuận tính theo doanh thu",
     provisionalOperatingProfit: "Lợi nhuận tạm tính",
     provisionalNote: "Tính đến hiện tại · gồm lương chưa chốt và phí thẻ ước tính",
     cardFeePendingNote: "Phí thẻ chưa chốt · Tự động xác nhận khi xử lý tiền về tháng sau.",
@@ -142,6 +149,11 @@ const text = {
     estimateUnavailable: "Chưa ước tính được",
     openingBalance: "Tiền đầu tháng",
     receivedIncome: "Tiền thực thu",
+    reclassifiedIncoming: "Tiền vào thực tế của các giao dịch phân loại lại",
+    reclassifiedOutgoing: "Tiền ra thực tế của các giao dịch phân loại lại",
+    reclassifiedSalesNote: (amount: string) => `Doanh thu từ giao dịch phân loại lại ${amount}`,
+    paymentSwitchNote: (amount: string) => `Phân bổ đổi phương thức thanh toán ${amount}`,
+    balanceAdjustmentNote: (amount: string) => `Phần còn lại trong điều chỉnh số dư ${amount}`,
     investment: "Tiền đầu tư vào·ra",
     otherAdjustment: "Điều chỉnh vốn khác",
     deficitToSurplus: "Lỗ → lãi",
@@ -442,6 +454,15 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
         <div className={styles.cashBalance}><span>{copy.openingBalance}</span><strong>{money(report.cashFlow.openingBalance)}</strong></div>
         <div className={styles.cashArrow}>↓</div>
         <CashLine sign="+" label={copy.receivedIncome} amount={report.cashFlow.receivedIncome} positive />
+        {report.cashFlow.reclassifiedMovements ? <>
+          <CashLine sign="+" label={copy.reclassifiedIncoming} amount={report.cashFlow.reclassifiedMovements.incoming} positive />
+          {report.cashFlow.reclassifiedMovements.outgoing > 0 ? <CashLine sign="−" label={copy.reclassifiedOutgoing} amount={report.cashFlow.reclassifiedMovements.outgoing} /> : null}
+          <p className={styles.sectionNote}>{[
+            copy.reclassifiedSalesNote(money(report.cashFlow.reclassifiedFundSales ?? 0)),
+            report.cashFlow.paymentSwitchReceipts ? copy.paymentSwitchNote(money(report.cashFlow.paymentSwitchReceipts)) : null,
+            report.cashFlow.balanceAdjustmentRemainder ? copy.balanceAdjustmentNote(money(report.cashFlow.balanceAdjustmentRemainder)) : null,
+          ].filter(Boolean).join(" · ")}</p>
+        </> : null}
         <CashLine sign="−" label={copy.cashExpense} amount={report.cashFlow.actualCashOutflow} />
         <CashLine sign={report.cashFlow.investmentCashFlow < 0 ? "−" : "+"} label={copy.investment} amount={Math.abs(report.cashFlow.investmentCashFlow)} positive={report.cashFlow.investmentCashFlow >= 0} />
         <CashLine sign={report.cashFlow.otherFundAdjustment < 0 ? "−" : "+"} label={copy.otherAdjustment} amount={Math.abs(report.cashFlow.otherFundAdjustment)} positive={report.cashFlow.otherFundAdjustment >= 0} />
@@ -492,6 +513,7 @@ function OperatingProfitSheet({ copy, report, operatingResult, cardsLoading, ret
         <ReportValue label={copy.operatingExpense} amount={report.profitAndLoss.expense} expense />
         <ReportValue label={copy.operatingProfit} amount={report.profitAndLoss.operatingProfit} total emphasis />
       </div>
+      {report.profitAndLoss.salesOperatingProfit !== undefined ? <p className={styles.sectionNote}>{copy.salesOperatingProfit} {money(report.profitAndLoss.salesOperatingProfit)}</p> : null}
       {operatingResult.payroll?.status === "finalized" && operatingResult.payroll.amount !== null
         ? <p className={styles.sectionNote}>{copy.payrollCost} {money(operatingResult.payroll.amount)} · <span className={styles.payrollBadge}>{copy.payrollFinalized}</span></p>
         : null}

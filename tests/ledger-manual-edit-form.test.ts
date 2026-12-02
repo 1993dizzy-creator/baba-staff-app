@@ -80,7 +80,7 @@ test("UI wiring: shared form, 삭제 needs reason + confirmation, cancelled rows
   const form = readFileSync("app/(protected)/admin/ledger/entries/ManualTransactionForm.tsx", "utf8");
   assert.match(page, /import \{ AccountField, ManualTransactionDelete, ManualTransactionEditor, manualCategoryOptions \} from "\.\/ManualTransactionForm";/);
   assert.doesNotMatch(page, /^function AccountField\(/m, "one shared AccountField");
-  assert.match(page, /const categories = manualCategoryOptions\(type, data\.categories\),/);
+  assert.match(page, /const categories = manualCategoryOptions\(type, data\.categories\)/);
   assert.match(page, /data-manual-action="delete"/);
   assert.match(page, /\{manualEdit \? <div className=\{styles\.manualActions\}>/, "수정·삭제 share one row");
   const css = readFileSync("app/(protected)/admin/ledger/entries/entries.module.css", "utf8");

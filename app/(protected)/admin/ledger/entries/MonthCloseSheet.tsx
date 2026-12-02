@@ -6,7 +6,13 @@ import styles from "./entries.module.css";
 
 type Issue = { code: string; count?: number; amount?: number };
 type Preflight = { canClose: boolean; blockers: Issue[]; warnings: Issue[]; preflightHash: string };
-type Check = { month?: string; state: "open" | "closed" | "reopened"; preflight?: Preflight };
+type CloseReport = {
+  operatingResult: { revenue: number; expense: number; operatingProfit: number; otherIncome?: number; incomeInclusiveProfit?: number };
+  revenue?: { cash: number; transfer: number; card: number; other: number; adjustment: number };
+  expense?: { cardAttributionAdjustment: number };
+  revenueReclassification?: { salesAmount: number; paymentSwitchAmount: number; balanceAdjustmentRemainder?: number; netReceipts: number };
+};
+type Check = { month?: string; state: "open" | "closed" | "reopened"; preflight?: Preflight; summary?: CloseReport; currentSummary?: CloseReport };
 
 const issueNames: Record<string, [string, string]> = {
   PAYMENT_VERIFICATION_UNRESOLVED: ["결제 미확인 입고", "Hàng nhập chưa xác minh thanh toán"],
@@ -15,6 +21,8 @@ const issueNames: Record<string, [string, string]> = {
   BALANCE_ADJUSTMENT: ["잔액 조정 기록", "Điều chỉnh số dư"],
   RESERVE_SHORTFALL: ["임대료 준비금 미충족", "Chưa đủ quỹ dự phòng tiền thuê"],
   EARLIER_MONTH_REOPENED: ["이전 월의 재검토가 진행 중", "Tháng trước đang được kiểm tra lại"],
+  LEDGER_CLOSE_PREFLIGHT_STALE: ["매출 분류 변경 · 다시 점검 필요", "Phân loại doanh thu đã thay đổi · Cần kiểm tra lại"],
+  REVENUE_RECLASS_POSSIBLE_POS_DUPLICATE: ["수동 매출과 일치하는 POS 거래 확인", "Kiểm tra giao dịch POS có thể trùng với doanh thu ghi tay"],
   CURRENT_MONTH: ["이번 달은 아직 마감할 수 없음", "Chưa thể chốt tháng hiện tại"],
   FUTURE_MONTH: ["미래 월은 마감할 수 없음", "Chưa thể chốt tháng tương lai"],
   ALREADY_CLOSED: ["이미 마감된 장부", "Sổ đã được chốt"],
@@ -132,6 +140,25 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
   const blockers = preflight?.blockers ?? [];
   const warnings = preflight?.warnings ?? [];
   const blocked = Boolean(preflight && (blockers.length > 0 || preflight.canClose !== true));
+  const report = check?.currentSummary ?? check?.summary;
+  const revenue = report?.revenueReclassification;
+  const result = report?.operatingResult;
+  const pos = report?.revenue;
+  const cardAttribution = report?.expense?.cardAttributionAdjustment;
+  const reportRows = result && revenue ? [
+    ...(pos ? [[vi ? "Doanh thu POS" : "POS 판매매출", pos.cash + pos.transfer + pos.card + pos.other] as const] : []),
+    ...(pos?.adjustment ? [[vi ? "Điều chỉnh doanh thu hiện có" : "기존 매출 조정", pos.adjustment] as const] : []),
+    ...(revenue.salesAmount ? [[vi ? "Doanh thu đã phân loại lại" : "매출 재분류 반영액", revenue.salesAmount] as const] : []),
+    [vi ? "Tổng doanh thu sổ cái" : "전체 장부 판매매출", result.revenue],
+    [vi ? "Thu nhập khác" : "기타 수입", result.otherIncome],
+    [vi ? "Chi phí" : "비용", result.expense],
+    ...(cardAttribution ? [[vi ? "Điều chỉnh phí thẻ theo tháng doanh thu (trong chi phí)" : "카드수수료 매출월 귀속 조정 (비용에 포함)", cardAttribution] as const] : []),
+    [vi ? "Lợi nhuận từ doanh thu" : "매출 기준 영업이익", result.operatingProfit],
+    [vi ? "Lợi nhuận gồm thu nhập khác" : "기타 수입 포함 이익", result.incomeInclusiveProfit],
+    [vi ? "Thực thu thuần" : "순수입금", revenue.netReceipts],
+    ...(revenue.balanceAdjustmentRemainder ? [[vi ? "Phần còn lại trong điều chỉnh số dư" : "잔액 조정으로 남은 금액", revenue.balanceAdjustmentRemainder] as const] : []),
+    ...(revenue.paymentSwitchAmount ? [[vi ? "Chuyển phương thức thanh toán" : "결제수단 변경", revenue.paymentSwitchAmount] as const] : []),
+  ] as const : [];
   return <BarSheet kind="bottom" topAligned comfortableTop
     title={vi ? `${reclose ? "Chốt lại" : "Chốt"} sổ tháng ${monthNumber}` : `${monthNumber}월 ${reclose ? "재마감" : "월마감"}`}
     closeLabel={vi ? "Đóng" : "닫기"} saving={busy} onClose={onClose} returnFocusRef={returnFocusRef}
@@ -167,6 +194,16 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
           </div>)}
         </div>
       </section>
+      {blockers.some(issue => issue.code === "LEDGER_CLOSE_PREFLIGHT_STALE") ?
+        <button type="button" className={styles.monthCloseAction} onClick={() => void refresh()}>{vi ? "Kiểm tra lại" : "다시 점검"}</button> : null}
+      {reportRows.length > 0 ? <section className={styles.closeCheckCard}>
+        <h3 className={styles.closeCheckHeading}>{vi ? "Kết quả tháng" : "당월 결산"}</h3>
+        <div className={styles.closeCheckRows}>
+          {reportRows.map(([label, amount]) => amount === undefined ? null : <div key={label} className={styles.closeCheckRow}>
+            <span>{label}</span><strong>{new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(amount)} ₫</strong>
+          </div>)}
+        </div>
+      </section> : null}
       {blockers.some(issue => issue.code === "RECURRING_NOT_SYNCED") ? <div className={styles.closeNoticeCard}>
         <p>{vi ? "Chi phí định kỳ (ví dụ tiền thuê) của tháng này chưa được ghi nhận. Ghi nhận chỉ tạo chi phí phát sinh, không tạo dòng tiền, tiền trả trước hay quỹ dự phòng." : "이번 달 정기비용(예: 임대료)이 아직 비용으로 반영되지 않았습니다. 반영은 발생 비용만 기록하며 자금 이동·선납금·준비금은 바뀌지 않습니다."}</p>
         <button type="button" className={styles.monthCloseAction} disabled={busy} onClick={() => void syncRecurring()}>{vi ? "Ghi nhận chi phí định kỳ" : "정기비용 반영"}</button>

@@ -5,6 +5,7 @@ import styles from "@/app/(protected)/admin/ledger/ledger-dashboard.module.css";
 const text = {
   ko: {
     pos: "POS 결제매출",
+    otherSales: "기타 매출입금",
     carry: "+ 이전 월 카드매출 이월 입금",
     unsettled: "− 당월 카드매출 월말 미정산",
     difference: "입금 배분·정산 차이",
@@ -14,6 +15,7 @@ const text = {
   },
   vi: {
     pos: "Doanh thu thanh toán POS",
+    otherSales: "Tiền thu từ doanh thu khác",
     carry: "+ Tiền thẻ về từ các tháng trước",
     unsettled: "− Thẻ tháng này chưa quyết toán cuối tháng",
     difference: "Chênh lệch phân bổ·quyết toán",
@@ -33,6 +35,7 @@ export default function SalesReceiptDetails({ month, data, lang }: {
   return <>
     {data ? <div className={styles.detailRows}>
       <DashboardDetailRow emoji="🧾" name={`${monthLabel} ${copy.pos}`} amount={money(data.posSales)} />
+      {data.otherSalesReceipts ? <DashboardDetailRow emoji="🧾" name={copy.otherSales} amount={money(data.otherSalesReceipts)} /> : null}
       <DashboardDetailRow emoji="💳" name={copy.carry} amount={`+${money(data.priorMonthCardDeposits)}`} />
       <DashboardDetailRow emoji="⏳" name={copy.unsettled} amount={`−${money(data.monthEndUnsettledCardSales)}`} />
       {Math.abs(data.allocationDifference) >= 0.5 ? <DashboardDetailRow emoji="⚖️" name={copy.difference} amount={`${data.allocationDifference < 0 ? "−" : "+"}${money(Math.abs(data.allocationDifference))}`} /> : null}

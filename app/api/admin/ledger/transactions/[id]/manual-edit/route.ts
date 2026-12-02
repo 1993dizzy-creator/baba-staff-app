@@ -32,6 +32,9 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       p_reason: (body.reason as string).trim(),
       p_actor_user_id: auth.actor.id,
     });
+    if (error?.code === "23514" && error.message === "LEDGER_REVENUE_RECLASS_ACTIVE_SOURCE") {
+      return ledgerJson({ ok: false, code: "ACTIVE_REVENUE_RECLASSIFICATION" }, 409);
+    }
     if (error) throw error;
     const result = data as { status?: string };
     if (result.status !== "updated") {

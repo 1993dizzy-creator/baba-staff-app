@@ -1,9 +1,16 @@
 import { normalizePostCloseCardFeeSnapshot } from "@/lib/ledger/post-close-card-fee";
 import { buildMonthCloseSnapshot, snapshotHash, validCloseMonth } from "@/lib/ledger/month-close";
+import { getBusinessMonthEndBoundary } from "@/lib/common/business-time";
+import { projectionMatchesPreflight, readRevenueReclassification } from "@/lib/ledger/effective-revenue-read";
+import { normalizeLegacyCloseRevenue } from "@/lib/ledger/month-close-operating";
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
+
+function readMonthRevenueProjection(month: string) {
+  return readRevenueReclassification(supabaseServer, `${month}-01`, getBusinessMonthEndBoundary(month).businessDateExclusive);
+}
 
 export async function GET(request: Request) {
   const auth = await requireLedgerActor();
@@ -29,27 +36,34 @@ export async function GET(request: Request) {
 
   try {
     const [{ data: closure, error: closureError }, { data: preflight, error: preflightError },
-      { data: earlierReopened, error: earlierError }] = await Promise.all([
+      { data: earlierReopened, error: earlierError }, revenueProjection] = await Promise.all([
       supabaseServer.from("ledger_month_closures")
         .select("id,month,status,revision,closed_at,closed_by,reopened_at,reopened_by,reopen_reason,preflight_snapshot,summary_snapshot,snapshot_hash,warning_snapshot")
         .eq("month", `${month}-01`).maybeSingle(),
       supabaseServer.rpc("ledger_close_preflight_v1", { p_month: `${month}-01`, p_actor_user_id: auth.actor.id }),
       supabaseServer.from("ledger_month_closures").select("id")
         .lt("month", `${month}-01`).eq("status", "reopened").limit(1),
+      readMonthRevenueProjection(month),
     ]);
     if (closureError || preflightError || earlierError) throw closureError ?? preflightError ?? earlierError;
-    const checkedPreflight = earlierReopened?.length
+    const staleProjection = preflight?.status === "ok" && !projectionMatchesPreflight(revenueProjection, preflight.revenueReclassDigest);
+    const additionalBlockers = [
+      ...(earlierReopened?.length ? [{ code: "EARLIER_MONTH_REOPENED" }] : []),
+      ...(staleProjection ? [{ code: "LEDGER_CLOSE_PREFLIGHT_STALE" }] : []),
+    ];
+    const checkedPreflight = additionalBlockers.length
       ? { ...preflight, canClose: false,
-        blockers: [...(preflight?.blockers ?? []), { code: "EARLIER_MONTH_REOPENED" }] }
+        blockers: [...(preflight?.blockers ?? []), ...additionalBlockers] }
       : preflight;
 
-    const currentSummary = await buildMonthCloseSnapshot(month);
+    const currentSummary = await buildMonthCloseSnapshot(month, revenueProjection);
     const currentSnapshotHash = snapshotHash(currentSummary);
     if (closure?.status === "closed") {
+      const normalized = normalizeLegacyCloseRevenue(normalizePostCloseCardFeeSnapshot(currentSummary, closure.summary_snapshot), closure.summary_snapshot);
       return ledgerJson({ ok: true, month, state: "closed", closure,
         currentRecalculation: currentSummary, currentHash: currentSnapshotHash,
         finalizedOperatingResult: currentSummary.operatingResult, cardFeeStatus: currentSummary.card.feeStatus,
-        snapshotDrift: snapshotHash(normalizePostCloseCardFeeSnapshot(currentSummary,closure.summary_snapshot)) !== closure.snapshot_hash });
+        snapshotDrift: snapshotHash(normalized) !== closure.snapshot_hash });
     }
     if (closure?.status === "reopened") {
       return ledgerJson({ ok: true, month, state: "reopened",
@@ -113,7 +127,11 @@ export async function POST(request: Request) {
       return ledgerJson({ ok: false, code: "LEDGER_CLOSE_PREFLIGHT_STALE" }, 409);
     }
     if (!check.canClose) return ledgerJson({ ok: false, code: "MONTH_CLOSE_BLOCKED", blockers: check.blockers }, 409);
-    const summary = await buildMonthCloseSnapshot(body.month);
+    const revenueProjection = await readMonthRevenueProjection(body.month);
+    if (!projectionMatchesPreflight(revenueProjection, check.revenueReclassDigest)) {
+      return ledgerJson({ ok: false, code: "LEDGER_CLOSE_PREFLIGHT_STALE" }, 409);
+    }
+    const summary = await buildMonthCloseSnapshot(body.month, revenueProjection);
     const hash = snapshotHash(summary);
     const { data, error } = await supabaseServer.rpc("ledger_close_month_v1", {
       p_month: `${body.month}-01`, p_expected_preflight_hash: body.expectedPreflightHash,

@@ -72,6 +72,13 @@ function fixture(transactionCount, extraTables = {}) {
     "@/lib/ledger/fund-account-view": require("../lib/ledger/fund-account-view.ts"),
     "@/lib/ledger/card-settlement-data": { loadCardRows },
     "@/lib/ledger/card-settlements": cardSettlements,
+    "@/lib/ledger/payables": require("../lib/ledger/payables.ts"),
+    "@/lib/ledger/payable-balance-anchor-data": loadTs("lib/ledger/payable-balance-anchor-data.ts", {
+      "@/lib/supabase/server": { supabaseServer },
+    }),
+    "./effective-revenue": require("../lib/ledger/effective-revenue.ts"),
+    "./summary": require("../lib/ledger/summary.ts"),
+    "./month-close-revenue": require("../lib/ledger/month-close-revenue.ts"),
     "@/lib/supabase/server": { supabaseServer },
   });
   return { buildMonthCloseSnapshot, pages, allPages };
@@ -80,7 +87,7 @@ function fixture(transactionCount, extraTables = {}) {
 test("snapshot pages payables and candidates beyond the Supabase 1000-row cap", async () => {
   const payables = Array.from({ length: 1001 }, (_, index) => ({
     id: index + 1, party_id: 10, original_amount: 1, status: "unpaid",
-    expense: { business_date: "2026-08-15", source_snapshot: {} }, party: { name: "Supplier" },
+    expense: { business_date: "2026-08-15", status: "confirmed", source_snapshot: {} }, party: { name: "Supplier" },
   }));
   const candidates = Array.from({ length: 1013 }, (_, index) => ({ id: index + 1, candidate_type: "inventory_purchase", status: "confirmed" }));
   const { buildMonthCloseSnapshot, allPages } = fixture(0, { ledger_payables: payables, ledger_candidates: candidates });

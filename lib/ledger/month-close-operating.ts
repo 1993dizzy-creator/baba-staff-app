@@ -1,6 +1,7 @@
 import { allocateCardDifferenceBySaleMonth, type CardDifferenceLine } from "./card-difference-attribution.ts";
 import { cardMoney } from "./card-settlements.ts";
 import { calculateMonthCloseRevenue } from "./month-close-revenue.ts";
+import type { aggregateEffectiveRevenue } from "./effective-revenue.ts";
 
 type RecognizedTransaction = {
   type: string;
@@ -11,8 +12,10 @@ type RecognizedTransaction = {
   category: { name: string } | null;
 };
 
-export function calculateMonthCloseOperatingSummary(month: string, recognized: RecognizedTransaction[], cardFeeLines: CardDifferenceLine[]) {
+export function calculateMonthCloseOperatingSummary(month: string, recognized: RecognizedTransaction[], cardFeeLines: CardDifferenceLine[], effective?: ReturnType<typeof aggregateEffectiveRevenue>) {
   const revenue = calculateMonthCloseRevenue(recognized);
+  const reclassifiedSales = effective?.reclassifiedSales ?? 0;
+  const totalRevenue = reclassifiedSales ? cardMoney(revenue.total + reclassifiedSales) : revenue.total;
   const expenseRows = recognized.filter(tx => tx.type === "expense" || tx.type === "expense_recognition");
   const signed = (tx: RecognizedTransaction) => Number(tx.amount) * Number(tx.economic_effect_sign ?? 1);
   const byCategory: Record<string, number> = {};
@@ -25,9 +28,27 @@ export function calculateMonthCloseOperatingSummary(month: string, recognized: R
   const cardAttributionAdjustment = cardMoney(attributedCardDifference - depositMonthRecognizedDifference);
   if (cardAttributionAdjustment) byCategory["카드 정산 차액 · 매출월 귀속"] = cardMoney((byCategory["카드 정산 차액 · 매출월 귀속"] ?? 0) + cardAttributionAdjustment);
   const totalExpense = cardMoney(Object.values(byCategory).reduce((sum, value) => sum + value, 0));
+  const operatingProfit = cardMoney(totalRevenue - totalExpense);
+  const otherIncome = effective && cardMoney(recognized.reduce((sum, tx) => tx.type === "income" ? sum + signed(tx) : sum, 0) - effective.otherIncomeReduction);
   return {
-    revenue,
+    revenue: effective ? { ...revenue, reclassifiedSales, total: totalRevenue } : revenue,
     expense: { byCategory, total: totalExpense, attributedCardDifference, depositMonthRecognizedDifference, cardAttributionAdjustment },
-    operatingResult: { revenue: revenue.total, expense: totalExpense, operatingProfit: cardMoney(revenue.total - totalExpense) },
+    operatingResult: { revenue: totalRevenue, expense: totalExpense, operatingProfit,
+      ...(otherIncome === undefined ? {} : { otherIncome, incomeInclusiveProfit: cardMoney(operatingProfit + otherIncome) }) },
   };
+}
+
+type RevenueSnapshot = {
+  revenue?: { total?: number; reclassifiedSales?: number };
+  operatingResult?: { otherIncome?: number; incomeInclusiveProfit?: number };
+  revenueReclassification?: unknown;
+};
+
+export function normalizeLegacyCloseRevenue<T extends RevenueSnapshot>(current: T, stored: RevenueSnapshot): T {
+  const normalized = structuredClone(current);
+  if (!stored?.revenueReclassification) delete normalized.revenueReclassification;
+  if (normalized.revenue && stored?.revenue?.reclassifiedSales === undefined) delete normalized.revenue.reclassifiedSales;
+  if (normalized.operatingResult && stored?.operatingResult?.otherIncome === undefined) delete normalized.operatingResult.otherIncome;
+  if (normalized.operatingResult && stored?.operatingResult?.incomeInclusiveProfit === undefined) delete normalized.operatingResult.incomeInclusiveProfit;
+  return normalized;
 }

@@ -22,6 +22,7 @@ import Link from "next/link";
 import type { PayablePeriodSummary } from "@/lib/ledger/payables";
 import { formatCardSettlementRate } from "@/lib/ledger/card-settlements";
 import { useLanguage } from "@/lib/language-context";
+import { isAdmin } from "@/lib/supabase/auth";
 import { ui } from "@/lib/styles/ui";
 import {
   BarField,
@@ -88,6 +89,7 @@ import { AccountField, ManualTransactionDelete, ManualTransactionEditor, manualC
 import { CardDepositFields, cardDepositText, useCardDepositDraft, useCardDepositSources } from "../card-settlements/CardDepositForm";
 import CancelledManualTransactions from "./CancelledManualTransactions";
 import ManualDisplayHistory from "./ManualDisplayHistory";
+import RevenueReclassification from "./RevenueReclassification";
 import PaymentVerificationSection, { type Verification } from "./PaymentVerificationSection";
 import { InventoryPurchaseStatus, PrepaidExpenseStatus, inventoryEntryIssues } from "./EntryStatusSections";
 import InventoryPurchaseCaseDetails from "@/components/ledger/InventoryPurchaseCaseDetails";
@@ -141,6 +143,8 @@ type LedgerSummary = {
   salesIncome: number;
   otherIncome: number;
   receivedIncome: number;
+  salesReceipts?: number;
+  otherCashIncome?: number;
   expense: number;
   operatingProfit: number;
   paidExpense: number;
@@ -1072,8 +1076,8 @@ function LedgerEntriesContent() {
                   {vi ? "Thu" : "수입"}
                 </span>
                 <div className={styles.summarySubRows}>
-                  <span><span className={styles.summarySubLabel}>{vi ? "Thực thu bán hàng" : "실제 매출입금"}</span><b>{money(data.summary.receivedIncome - data.summary.otherIncome)}</b></span>
-                  <span><span className={styles.summarySubLabel}>{vi ? "Thu nhập khác" : "기타수입"}</span><b>{money(data.summary.otherIncome)}</b></span>
+                  <span><span className={styles.summarySubLabel}>{vi ? "Thực thu bán hàng" : "실제 매출입금"}</span><b>{money(data.summary.salesReceipts ?? data.summary.receivedIncome - data.summary.otherIncome)}</b></span>
+                  <span><span className={styles.summarySubLabel}>{vi ? "Thu nhập khác" : "기타수입"}</span><b>{money(data.summary.otherCashIncome ?? data.summary.otherIncome)}</b></span>
                 </div>
               </article>
               <article className={`${styles.summaryCard} ${styles.expenseCard}`}>
@@ -1621,6 +1625,7 @@ function EntryDetailSheet({
   const [advanceCancelReason,setAdvanceCancelReason]=useState<string|null>(null),[advanceCancelError,setAdvanceCancelError]=useState(""),[advanceCancelling,setAdvanceCancelling]=useState(false);
   const [manualDisplayOpen, setManualDisplayOpen] = useState(false);
   const [manualDisplaySaving, setManualDisplaySaving] = useState(false);
+  const [revenueSaving, setRevenueSaving] = useState(false);
   // Plain manual income/expense/transfer: full edit and "삭제" (audited cancel).
   const manualEdit = entry.manualEdit && entry.transactionId != null ? entry.manualEdit : null;
   const [manualPanel, setManualPanel] = useState<"edit" | "delete" | null>(null);
@@ -1730,7 +1735,7 @@ function EntryDetailSheet({
       title={vi ? "Chi tiết giao dịch" : "거래 상세"}
       titleAside={formatDate(entry.businessDate, lang)}
       closeLabel={vi ? "Đóng" : "닫기"}
-      saving={saving||editSaving||advanceCancelling||manualDisplaySaving}
+      saving={saving||editSaving||advanceCancelling||manualDisplaySaving||revenueSaving}
       onClose={onClose}
       footer={
         <div className={styles.detailFooter}>
@@ -1743,7 +1748,7 @@ function EntryDetailSheet({
           {confirmedMeal ? <button type="button" disabled={saving||editSaving||closed} onClick={()=>{setMealDraft(value=>value?null:{finalAmount:String(entry.effectiveAmount??entry.amount),reason:""});setMealError("");setMealNotice("")}} style={{...primaryButtonStyle,width:"100%"}}>{mealDraft?(vi?"Đóng chỉnh sửa":"수정 닫기"):(vi?"Sửa":"수정")}</button>:null}
           <button
             type="button"
-            disabled={saving||editSaving||advanceCancelling||manualDisplaySaving}
+            disabled={saving||editSaving||advanceCancelling||manualDisplaySaving||revenueSaving}
             onClick={onClose}
             style={{ ...secondaryButtonStyle, width: "100%" }}
           >
@@ -1775,6 +1780,16 @@ function EntryDetailSheet({
         </span>
       </div>
       {statusReason ? <p className={styles.entryStatusReason}>{statusReason}</p> : null}
+      {entry.transactionId != null && entry.drilldown === "generic" && isAdmin() ? (
+        <RevenueReclassification
+          key={entry.transactionId}
+          transactionId={entry.transactionId}
+          lang={lang}
+          blocked={saving || editSaving || advanceCancelling || manualDisplaySaving || manualPanel !== null || manualDisplayOpen || advanceCancelReason !== null}
+          onSavingChange={setRevenueSaving}
+          onSaved={message => onConfirmedEdited(entry.transactionId!, message, false)}
+        />
+      ) : null}
       <InventoryPurchaseStatus entry={entry} issues={projectionIssues} lang={lang} onOpenPayableParty={onOpenPayableParty} onShowPayables={onShowPayables} onShowIssue={onShowIssue} />
       <PrepaidExpenseStatus entry={entry} lang={lang} />
       {manualEdit && manualPanel === "edit" ? (
@@ -2814,6 +2829,9 @@ function entryDisplayEmoji(entry: LedgerEntry, partnersByParty: ReadonlyMap<numb
 }
 
 function entryMeta(entry: LedgerEntry, lang: "ko" | "vi" = "ko") {
+  if (entry.reclassifiedSalesAmount) {
+    return `${lang === "vi" ? "Doanh thu phân loại lại" : "재분류 판매매출"} ${money(entry.reclassifiedSalesAmount)}`;
+  }
   const settlement = entry.settlementStatus === "partial"
     ? `${lang === "vi" ? "Còn nợ" : "일부 미지급"} ${money(entry.remainingAmount ?? 0)}` : "";
   if (entry.systemDisplay?.kind === "pos") {

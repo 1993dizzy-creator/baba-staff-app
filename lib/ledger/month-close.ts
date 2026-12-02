@@ -11,6 +11,9 @@ import { cardFeeRowsAsAllocationLines, cardMoney, type CardFeeAllocationRow } fr
 import { supabaseServer } from "@/lib/supabase/server";
 import { calculatePayableBalances, type PayableBalanceSource, type DatedPayableAllocation } from "@/lib/ledger/payables";
 import { loadPayableBalanceAnchors } from "@/lib/ledger/payable-balance-anchor-data";
+import { aggregateEffectiveRevenue, calculateEffectiveReceipts, type RevenueReclassProjection } from "./effective-revenue";
+import { computeReceivedIncome } from "./summary";
+import { calculateMonthCloseRevenue } from "./month-close-revenue";
 
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 export const validCloseMonth = (value: unknown): value is string => typeof value === "string" && MONTH.test(value);
@@ -31,7 +34,7 @@ async function loadSnapshotRows<T>(query: (from: number, to: number) => PromiseL
   return { data: await loadCardRows(query), error: null };
 }
 
-export async function buildMonthCloseSnapshot(month: string) {
+export async function buildMonthCloseSnapshot(month: string, projections: readonly RevenueReclassProjection[] | null = null) {
   const monthStart = `${month}-01`, { businessDateExclusive: endExclusive, cutoffAt: endAt } = getBusinessMonthEndBoundary(month);
   const [transactionsResult, accountsResult, payableResult, allocationResult, cardResult, cardLineResult, cardFeeLineResult, reserveResult, reserveEntryResult, payrollResult, recurringResult, candidateResult,ownerCapacityResult,ownerInvestmentResult,ownerAllocationResult,anchorResult] = await Promise.all([
     loadSnapshotRows((from,to)=>supabaseServer.from("ledger_transactions").select("id,type,business_date,recognition_month,amount,economic_effect_sign,source_type,source_key,category:ledger_categories(name),movements:ledger_movements(fund_account_id,amount)").eq("status","confirmed").or(`recognition_month.eq.${monthStart},business_date.lt.${endExclusive}`).order("id").range(from,to)),
@@ -70,7 +73,10 @@ export async function buildMonthCloseSnapshot(month: string) {
     const reconciliation = line.reconciliation as unknown as {matched_gross_amount:number|string;difference_amount:number|string};
     return {reconciliationId:Number(line.reconciliation_id),businessDate:sale.business_date,allocatedGrossAmount:line.allocated_gross_amount,matchedGrossAmount:reconciliation.matched_gross_amount,differenceAmount:reconciliation.difference_amount};
   });
-  const { revenue, expense, operatingResult } = calculateMonthCloseOperatingSummary(month, recognized, cardFeeLines);
+  const effective = projections === null ? undefined : aggregateEffectiveRevenue(month, projections);
+  const { revenue, expense, operatingResult } = effective
+    ? calculateMonthCloseOperatingSummary(month, recognized, cardFeeLines, effective)
+    : calculateMonthCloseOperatingSummary(month, recognized, cardFeeLines);
   const signed=(tx:Tx)=>Number(tx.amount)*Number(tx.economic_effect_sign??1);
   const accountCodes = new Map((accountsResult.data ?? []).map(account => [Number(account.id), account.code]));
   const fundBalances = new Map<number, number>();
@@ -100,6 +106,21 @@ export async function buildMonthCloseSnapshot(month: string) {
   const cards=cardResult.data??[],cardLines:MonthCloseCardLine[]=[...(cardLineResult.data??[]) as unknown as MonthCloseCardLine[],...cardFeeRowsAsAllocationLines((monthEndFeeLineResult.data??[]) as unknown as CardFeeAllocationRow[]) as MonthCloseCardLine[]];
   const feeClosure=feeClosureResult.data as {id:number;fee_amount:number|string;confirmed_at:string;confirmed_by:number;expense_transaction_id:number|null;finalization_business_date?:string|null}|null;
   const cardSales=txs.filter(tx=>tx.source_type==="pos_sales_daily_payment"&&tx.source_key?.endsWith(":card")&&tx.business_date<endExclusive);
+  let revenueReclassification;
+  if (effective) {
+    const businessRows = txs.filter(tx => tx.business_date >= monthStart && tx.business_date < endExclusive);
+    const businessRevenue = calculateMonthCloseRevenue(businessRows);
+    const deposits = cards.filter(row => row.status !== "cancelled" && row.deposit_date >= monthStart).reduce((sum, row) => sum + Number(row.deposit_amount), 0);
+    const baseIncome = businessRows.reduce((sum, tx) => tx.type === "income" ? sum + signed(tx) : sum, 0);
+    const receipts = calculateEffectiveReceipts(computeReceivedIncome(businessRevenue.total, businessRevenue.card, deposits), baseIncome, effective);
+    revenueReclassification = {
+      salesAmount: effective.reclassifiedSales,
+      paymentSwitchAmount: effective.paymentSwitchReceipts,
+      balanceAdjustmentRemainder: effective.balanceAdjustmentRemainder,
+      otherIncomeReduction: effective.otherIncomeReduction,
+      ...receipts,
+    };
+  }
   const candidateCounts=(candidateResult.data??[]).reduce<Record<string,number>>((counts,row)=>{const key=`${row.candidate_type}:${row.status}`;counts[key]=(counts[key]??0)+1;return counts},{});
   // finalConfirmedFee = historical matched differences attributed to this sale month + this month's closure.
   const monthEndFee=feeClosure?cardMoney(Number(feeClosure.fee_amount)):0;
@@ -107,5 +128,5 @@ export async function buildMonthCloseSnapshot(month: string) {
     feeClosure:feeClosure?{id:Number(feeClosure.id),feeAmount:monthEndFee,...(feeClosure.finalization_business_date?{autoConfirmed:true}:{}),confirmedAt:feeClosure.confirmed_at,confirmedBy:Number(feeClosure.confirmed_by),expenseTransactionId:feeClosure.expense_transaction_id===null?null:Number(feeClosure.expense_transaction_id)}:null,
     historicalConfirmedFee:expense.attributedCardDifference,
     finalConfirmedFee:cardMoney(expense.attributedCardDifference+monthEndFee)};
-  return {month,revenue,expense,operatingResult,funds:{accounts,liquidFunds,cardClearing:accounts.find(account=>account.code==="card_clearing")?.balance??0},payables:{byParty:payableParties,totalOutstanding:payableBalances.totalOutstanding,...(payableBalances.balanceAnchors?.length?{balanceAnchors:payableBalances.balanceAnchors}:{})},...(verificationPayables.length ? {paymentVerification:{count:verificationOutstanding.filter(amount=>amount>0).length,totalOutstanding:verificationOutstanding.reduce((sum,amount)=>sum+amount,0)}} : {}),card,reserve:{plans:reserves,totalProtectedReserve:protectedReserve,freeCash:liquidFunds-protectedReserve},payroll:payrollResult.data,recurring:(recurringResult.data??[]).map(plan=>({...plan,recognizedAmount:recognized.filter(tx=>tx.source_key===`recurring:${plan.id}:${month}`).reduce((sum,tx)=>sum+signed(tx),0)})),candidate:{counts:candidateCounts},owners:{capacity:ownerCapacityResult.data,investmentBasis:(ownerInvestmentResult.data??[]).reduce((sum,row)=>sum+Number(row.signed_amount),0),recoveryAllocated:(ownerAllocationResult.data??[]).reduce((sum,row)=>sum+Number(row.recovery_amount),0),recoveryPaid:(ownerAllocationResult.data??[]).reduce((sum,row)=>sum+Number(row.assigned_amount)-Number(row.paid_amount),0)}};
+  return {month,revenue,expense,operatingResult,funds:{accounts,liquidFunds,cardClearing:accounts.find(account=>account.code==="card_clearing")?.balance??0},...(revenueReclassification ? {revenueReclassification} : {}),payables:{byParty:payableParties,totalOutstanding:payableBalances.totalOutstanding,...(payableBalances.balanceAnchors?.length?{balanceAnchors:payableBalances.balanceAnchors}:{})},...(verificationPayables.length ? {paymentVerification:{count:verificationOutstanding.filter(amount=>amount>0).length,totalOutstanding:verificationOutstanding.reduce((sum,amount)=>sum+amount,0)}} : {}),card,reserve:{plans:reserves,totalProtectedReserve:protectedReserve,freeCash:liquidFunds-protectedReserve},payroll:payrollResult.data,recurring:(recurringResult.data??[]).map(plan=>({...plan,recognizedAmount:recognized.filter(tx=>tx.source_key===`recurring:${plan.id}:${month}`).reduce((sum,tx)=>sum+signed(tx),0)})),candidate:{counts:candidateCounts},owners:{capacity:ownerCapacityResult.data,investmentBasis:(ownerInvestmentResult.data??[]).reduce((sum,row)=>sum+Number(row.signed_amount),0),recoveryAllocated:(ownerAllocationResult.data??[]).reduce((sum,row)=>sum+Number(row.recovery_amount),0),recoveryPaid:(ownerAllocationResult.data??[]).reduce((sum,row)=>sum+Number(row.assigned_amount)-Number(row.paid_amount),0)}};
 }

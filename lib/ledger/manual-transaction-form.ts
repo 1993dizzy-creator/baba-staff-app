@@ -113,6 +113,7 @@ const MESSAGES: Record<string, [string, string]> = {
   MONTH_CLOSED: ["마감된 월의 거래이거나 마감된 월로 옮기려고 합니다. 마감을 다시 열기 전에는 바꿀 수 없습니다.", "Giao dịch thuộc tháng đã chốt hoặc chuyển sang tháng đã chốt."],
   STALE: ["다른 곳에서 먼저 수정되었습니다. 최신 내용을 불러온 뒤 다시 시도해주세요.", "Giao dịch vừa được sửa ở nơi khác. Hãy tải lại rồi thử lại."],
   ALREADY_CANCELLED: ["이미 삭제된 거래입니다.", "Giao dịch đã bị xóa."],
+  ACTIVE_REVENUE_RECLASSIFICATION: ["판매매출 재분류가 적용된 거래입니다. 재분류 이력에서 철회한 후 수정하거나 삭제할 수 있습니다.", "Giao dịch đang được phân loại lại thành doanh thu. Hãy hủy phân loại trong lịch sử trước khi sửa hoặc xóa."],
   LINKED_TRANSACTION: ["지급·미납·카드정산·투자금 등과 연결된 거래라 여기서 바꿀 수 없습니다. 연결된 화면의 정정 절차를 이용하세요.", "Giao dịch đã liên kết (thanh toán, công nợ, thẻ, vốn…). Hãy sửa ở màn hình liên quan."],
   SPECIAL_TRANSACTION: ["자동 연동 정보가 있는 거래라 여기서 바꿀 수 없습니다.", "Giao dịch có dữ liệu liên kết tự động nên không thể sửa tại đây."],
   ALREADY_CORRECTED: ["정정 거래가 이미 있는 거래입니다.", "Giao dịch đã có bút toán điều chỉnh."],
