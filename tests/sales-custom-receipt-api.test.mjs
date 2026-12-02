@@ -49,7 +49,7 @@ test('custom create/edit persists canonical identity and marker through atomic R
  assert.equal(f.rpcs[0][0],'admin_update_paid_sales_receipt');
 });
 test('custom validation and invalid product IDs reject before writes/RPC, including legacy free text',async()=>{
- for(const change of [{productId:'abc'},{productId:0},{productId:true},{productId:999},{salesCategory:null},{taxRate:null},{taxRate:7},{taxRate:'8'},{unitPrice:0.5},{unitPrice:-1},{quantity:1.5},{isOption:true},{parentClientId:'p'},{additionId:'a'}]){
+ for(const change of [{productId:'abc'},{productId:0},{productId:true},{productId:999},{salesCategory:null},{salesCategory:['food']},{salesCategory:'drink'},{unitPrice:0.5},{unitPrice:-1},{quantity:1.5},{isOption:true},{parentClientId:'p'},{additionId:'a'}]){
   const f=fixture(),line={...custom,...change};
   assert.equal((await f.create.POST(request('POST',createBody(1,{lines:[line]})))).status,400,JSON.stringify(change));
   assert.equal((await patch(f,body({lines:[{...line,mode:'create',clientId:'c'}]}))).status,400,JSON.stringify(change));
@@ -58,24 +58,42 @@ test('custom validation and invalid product IDs reject before writes/RPC, includ
  const f=fixture();const legacy={...custom};delete legacy.custom;
  assert.equal((await patch(f,body({lines:[{...legacy,mode:'create',clientId:'legacy'}]}))).status,200);
 });
-test('history is authenticated, bounded, normalized and retains latest price/category',async()=>{
+test('history blocks short queries before DB reads and returns five ranked normalized candidates',async()=>{
  const calls=[];
- const rows=[{id:3,item_name:'  Custom   Dish ',unit_price:15000,tax_rate:10,business_date:'2026-12-01',raw_json:{appCustomItem:{source:'app',salesCategory:'food'}}},
- {id:2,item_name:'custom dish',unit_price:12000,tax_rate:8,business_date:'2026-11-30',raw_json:{}},
- {id:1,item_name:'Legacy',unit_price:1000,tax_rate:null,business_date:'2026-11-29',raw_json:{}}];
- rows.forEach(row=>Object.assign(row,{ref_detail_type:3,inventory_item_type:9,is_option:false,item_id:null,item_code:null,parent_ref_detail_id:null}));
+ const item=(id,item_name,unit_price,tax_rate,sales_category=null,option_1=null)=>({
+  id,item_name,unit_price,tax_rate,sales_category,option_1,ref_detail_type:3,inventory_item_type:9,
+  is_option:false,item_id:null,item_code:null,parent_ref_detail_id:null,
+  ref_date:null,business_date:'2026-12-01',
+ });
+ const rows=[
+  item(21,'C\u00e0 ph\u00ea v\u00f9ng cao',19000,8),item(20,'  CA\u0300   PHE\u0302 ',15000,10,'food'),
+  item(18,'c\u00e0 ph\u00ea',12000,8),item(22,'Tr\u00e0',1000,null),item(23,'C\u00e0 ph\u00ea',99999,10,'beverage','unusual-option'),
+  item(17,'C\u00e0 ph\u00ea s\u1eefa',30000,5),item(16,'C\u00e0 ph\u00ea mu\u1ed1i',25000,8),item(15,'B\u00e1nh c\u00e0 ph\u00ea',22000,0),
+  item(14,'B\u00e1nh v\u1ecb c\u00e0 ph\u00ea',20000,null),
+ ];
  const db={from(table){calls.push(['from',table]);const q={then(resolve){return Promise.resolve({data:rows,error:null}).then(resolve)}};
- for(const method of ['select','gte','lte','eq','is','order','limit','ilike'])q[method]=(...args)=>{calls.push([method,...args]);return q};return q}};
+ for(const method of ['select','gte','lte','eq','is','order','limit'])q[method]=(...args)=>{calls.push([method,...args]);return q};return q}};
  const load=(a)=>loadTs('app/api/admin/sales/receipts/custom-items/route.ts',{'next/server':nextMock,'@/lib/auth/server-auth':a,'@/lib/supabase/server':{supabaseServer:db}});
  const denied=load({requireRole:async()=>({ok:false,status:403,code:'forbidden'})});
- assert.equal((await denied.GET(new Request('http://fixture/custom-items'))).status,403);assert.equal(calls.length,0);
- const response=await load(auth).GET(new Request('http://fixture/custom-items'));
- assert.deepEqual((await response.json()).items,[{itemName:'  Custom   Dish ',unitPrice:15000,taxRate:10,salesCategory:'food'},{itemName:'Legacy',unitPrice:1000,taxRate:null,salesCategory:null}]);
+ const get=(route,q)=>route.GET(new Request('http://fixture/custom-items'+(q===undefined?'':'?q='+encodeURIComponent(q))));
+ assert.equal((await get(denied,'C\u00e0')).status,403);
+ const route=load(auth);
+ for(const q of [undefined,'','   ',' C ']){
+  const response=await get(route,q);
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{ok:true,items:[]});
+ }
+ assert.equal(calls.length,0);
+ assert.equal((await get(route,'x'.repeat(101))).status,400);
+ assert.equal(calls.length,0);
+ const result=await (await get(route,'  c\u00e0   ph\u00ea ')).json();
+ assert.deepEqual(result.items.map(row=>row.itemName),['  CA\u0300   PHE\u0302 ','C\u00e0 ph\u00ea v\u00f9ng cao','C\u00e0 ph\u00ea s\u1eefa','C\u00e0 ph\u00ea mu\u1ed1i','B\u00e1nh c\u00e0 ph\u00ea']);
+ assert.deepEqual(result.items[0],{itemName:'  CA\u0300   PHE\u0302 ',unitPrice:15000,taxRate:10,salesCategory:'food'});
  assert.ok(calls.some(c=>c[0]==='limit'&&c[1]===500));assert.ok(calls.some(c=>c[0]==='gte'&&c[1]==='business_date'));
  assert.ok(calls.some(c=>c[0]==='eq'&&c[1]==='payment_status'&&c[2]===3));
- assert.ok(calls.every(c=>c[0]!=='from'||c[1]==='pos_sales_receipt_lines'));
- await load(auth).GET(new Request('http://fixture/custom-items?q=Custom'));
- assert.ok(calls.some(c=>c[0]==='ilike'&&c[2]==='%Custom%'));
+ assert.equal(calls.filter(c=>c[0]==='from').length,1);
+ assert.ok((await (await get(route,'ca phe')).json()).items.some(row=>row.itemName==='C\u00e0 ph\u00ea s\u1eefa'));
+ assert.deepEqual((await (await get(route,'nonexistent')).json()).items,[]);
 });
 
 test('custom VND cap covers price, extended amount, VAT and accumulated totals',async()=>{
@@ -86,17 +104,35 @@ test('custom VND cap covers price, extended amount, VAT and accumulated totals',
   assert.equal(f.writes.length,0);assert.equal(f.rpcs.length,0);
  }
 });
-test('saving explicit zero VAT is returned as known zero by history',async()=>{
- const f=fixture();
- assert.equal((await f.create.POST(request('POST',createBody(1,{lines:[{...custom,taxRate:0}]})))).status,200);
- const saved=f.writes.find(([table])=>table==='pos_sales_receipt_lines')[1];
- const db={from(){const q={then(resolve){return Promise.resolve({data:saved,error:null}).then(resolve)}};
- for(const method of ['select','gte','lte','eq','is','order','limit','ilike'])q[method]=()=>q;return q}};
- const history=loadTs('app/api/admin/sales/receipts/custom-items/route.ts',{'next/server':nextMock,'@/lib/auth/server-auth':auth,'@/lib/supabase/server':{supabaseServer:db}});
- const response=await history.GET(new Request('http://fixture/custom-items?q=Custom'));
- assert.deepEqual((await response.json()).items,[{itemName:'Custom dish',unitPrice:12000,taxRate:0,salesCategory:'food'}]);
- assert.equal((await patch(f,body({lines:[{...custom,taxRate:0,mode:'create',clientId:'zero'}]}))).status,200);
- assert.equal(f.rpcs[0][1].p_lines.at(-1).tax_rate,0);
+test('new custom VAT derives from sales category in both writers, preserving VAT-off and zero-price contracts',async()=>{
+ for(const [salesCategory,rate] of [['food',8],['beverage',10]]){
+  for(const [unitPrice,vatEnabled] of [[12000,true],[12000,false],[0,true]]){
+   const f=fixture();
+   const input={...custom,unitPrice,salesCategory,taxRate:vatEnabled?(rate===8?10:0):{valueOf:0,toString:0}};
+   const preTax=unitPrice*input.quantity;
+   const computedTax=Math.round(preTax*rate/100);
+   const appliedTax=vatEnabled?computedTax:0;
+   assert.equal((await f.create.POST(request('POST',createBody(1,{lines:[input],vatEnabled})))).status,200);
+   const saved=f.writes.find(([table])=>table==='pos_sales_receipt_lines')[1][0];
+   assert.equal(saved.tax_rate,rate);
+   assert.equal(saved.tax_amount,appliedTax);
+   assert.equal(f.writes.find(([table])=>table==='pos_sales_receipt_payments')[1].amount,preTax+appliedTax);
+
+   const taxOverrideMode=vatEnabled?'apply':'exclude_all';
+   assert.equal((await patch(f,body({taxOverrideMode,lines:[
+    {mode:'delete',id:10},{...input,mode:'create',clientId:'new'},
+   ]}))).status,200);
+   const rpc=f.rpcs[0][1];
+   assert.equal(rpc.p_lines[0].tax_rate,rate);
+   assert.equal(rpc.p_lines[0].tax_amount,computedTax);
+   assert.equal(rpc.p_tax_override_mode,taxOverrideMode);
+   assert.equal(rpc.p_cash_received_amount,preTax+appliedTax);
+  }
+ }
+ const f=fixture(), {taxRate,...withoutRate}=custom;
+ assert.equal((await f.create.POST(request('POST',createBody(1,{lines:[withoutRate]})))).status,200);
+ assert.equal((await patch(f,body({lines:[{...withoutRate,mode:'create',clientId:'derived'}]}))).status,200);
+ assert.equal(f.rpcs[0][1].p_lines.at(-1).tax_rate,8);
 });
 test('custom auth denial and atomic revision/idempotency forwarding remain unchanged',async()=>{
  const denied=fixture(1,{auth:{requireRole:async()=>({ok:false,status:403,code:'forbidden'})}});
@@ -114,8 +150,12 @@ test('custom auth denial and atomic revision/idempotency forwarding remain uncha
 
 test('exact custom rows can change quantity with VAT zero retained; options remain protected',async()=>{
  const saved={ref_detail_type:3,inventory_item_type:9,item_id:null,item_code:null,parent_ref_detail_id:null,tax_rate:0,raw_json:{appCustomItem:{source:'app',salesCategory:'food'}}};
- const f=fixture(1,{current:saved});assert.equal((await patch(f,body({lines:[{mode:'update',id:10,quantity:3}]}))).status,200);
- assert.equal(f.rpcs[0][1].p_lines[0].tax_rate,0);assert.equal(f.rpcs[0][1].p_lines[0].quantity,3);
+ for(const tax_rate of [0,5,10,null]){
+  const f=fixture(1,{current:{...saved,tax_rate}});
+  assert.equal((await patch(f,body({lines:[{mode:'update',id:10,quantity:3}]}))).status,200);
+  assert.equal(f.rpcs[0][1].p_lines[0].tax_rate,tax_rate);
+  assert.equal(f.rpcs[0][1].p_lines[0].quantity,3);
+ }
  for(const bad of [{is_option:true},{parent_ref_detail_id:'parent'},{item_code:'catalog'},{inventory_item_type:6},{raw_json:{ParentID:'parent'}}]){
   const option=fixture(1,{current:{...saved,...bad}});
   assert.equal((await patch(option,body())).status,400);assert.equal(option.rpcs.length,0);
@@ -220,16 +260,16 @@ test('mixed catalog parent, real addition and custom POST/PATCH preserve quantit
   assert.equal(c.item_id,null);assert.equal(c.item_code,null);assert.equal(c.parent_ref_detail_id,null);assert.equal(c.is_option,false);
   assert.deepEqual(c.raw_json.appCustomItem,{source:'app',salesCategory:'beverage'});
   assert.deepEqual(rows.map(row=>row.amount),[300000,3000,24000]);
-  assert.deepEqual(rows.map(row=>row.tax_amount),[24000,240,1920]);
-  assert.equal(rows.reduce((sum,row)=>sum+row.final_amount+row.tax_amount,0),353160);
+  assert.deepEqual(rows.map(row=>row.tax_amount),[24000,240,2400]);
+  assert.equal(rows.reduce((sum,row)=>sum+row.final_amount+row.tax_amount,0),353640);
  };
  assertMixed(saved);
  const receipt=f.writes.find(([table])=>table==='pos_sales_receipts')[1];
- assert.equal(receipt.total_amount,327000);assert.equal(receipt.vat_amount,26160);assert.equal(receipt.final_amount,353160);
- assert.equal(f.writes.find(([table])=>table==='pos_sales_receipt_payments')[1].amount,353160);
+ assert.equal(receipt.total_amount,327000);assert.equal(receipt.vat_amount,26640);assert.equal(receipt.final_amount,353640);
+ assert.equal(f.writes.find(([table])=>table==='pos_sales_receipt_payments')[1].amount,353640);
  const edited=await patch(f,body({lines:[{mode:'delete',id:10},...lines.map(line=>({...line,mode:'create'}))]}));
  assert.equal(edited.status,200);assertMixed(f.rpcs[0][1].p_lines);
- assert.equal(f.rpcs[0][1].p_cash_received_amount,353160);assert.equal(f.probes.length,2);
+ assert.equal(f.rpcs[0][1].p_cash_received_amount,353640);assert.equal(f.probes.length,2);
  const invalid=[special,{...option,parentClientId:'custom'}];
  const rejected=fixture(1,options);
  assert.equal((await rejected.create.POST(request('POST',createBody(1,{lines:invalid})))).status,400);

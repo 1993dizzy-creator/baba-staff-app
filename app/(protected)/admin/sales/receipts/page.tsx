@@ -5,7 +5,7 @@ import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import VndAmountInput from "@/components/sales/VndAmountInput";
 import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
-import { normalizeCustomItemName } from "@/lib/sales/custom-receipt-line";
+import { getCustomReceiptTaxRate, normalizeCustomItemName } from "@/lib/sales/custom-receipt-line";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import Container from "@/components/Container";
 import SubNav from "@/components/SubNav";
@@ -5424,7 +5424,6 @@ function EmptyState({ title, text }: { title: string; text: string }) {
 type CustomItemSuggestion = {
   itemName: string;
   unitPrice: number;
-  taxRate: number | null;
   salesCategory: "food" | "beverage" | null;
 };
 
@@ -5439,118 +5438,148 @@ function ReceiptItemInput({ children, disabled, vatEnabled, existingNames, onAdd
   const vi = lang === "vi";
   const [mode, setMode] = useState<"product" | "custom">("product");
   const [name, setName] = useState("");
+  const [selected, setSelected] = useState(false);
   const [price, setPrice] = useState("");
   const [quantity, setQuantity] = useState("1");
-  const [rate, setRate] = useState("");
   const [category, setCategory] = useState<"" | "food" | "beverage">("");
-  const [items, setItems] = useState<CustomItemSuggestion[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [history, setHistory] = useState<{ items: CustomItemSuggestion[]; failed: boolean } | null>(null);
   const [matchingProducts, setMatchingProducts] = useState<{ itemName: string }[]>([]);
-  const rates = [0, 5, 8, 10];
-  const normalizeName = (value: string) => normalizeCustomItemName(value).toLocaleLowerCase("vi");
-  const duplicate = name.trim() && existingNames.some(value => normalizeName(value) === normalizeName(name));
+  const normalizedName = normalizeCustomItemName(name);
+  const historyQuery = !selected && [...normalizedName].length >= 2 ? normalizedName : "";
+  const duplicate = normalizedName && existingNames.some(value => normalizeCustomItemName(value) === normalizedName);
+  const catalogMatch = normalizedName && matchingProducts.some(product => normalizeCustomItemName(product.itemName) === normalizedName);
+  const rate = getCustomReceiptTaxRate(category);
   const amount = Number(price) * Number(quantity);
-  const tax = vatEnabled ? calculateLineTaxAmount(amount, Number(rate)) : 0;
-  const valid = name.trim().length > 0 && price !== "" && Number.isSafeInteger(Number(price)) && Number(price) >= 0 && Number(price) <= MAX_VND_RECEIPT_AMOUNT &&
+  const tax = vatEnabled ? calculateLineTaxAmount(amount, rate) : 0;
+  const valid = normalizedName.length > 0 && price !== "" && Number.isSafeInteger(Number(price)) && Number(price) >= 0 && Number(price) <= MAX_VND_RECEIPT_AMOUNT &&
     /^\d+$/.test(quantity) && Number.isSafeInteger(Number(quantity)) && Number(quantity) > 0 &&
-    rate !== "" && rates.includes(Number(rate)) && category !== "" && Number.isSafeInteger(amount + tax) && amount + tax <= MAX_VND_RECEIPT_AMOUNT;
+    rate !== null && category !== "" && Number.isSafeInteger(amount + tax) && amount + tax <= MAX_VND_RECEIPT_AMOUNT;
 
   useEffect(() => {
-    if (mode !== "custom") return;
+    if (mode !== "custom" || !historyQuery) return;
     const controller = new AbortController();
-    setItems([]);
-    setMatchingProducts([]);
-    setFailed(false);
-    setLoading(true);
     const timer = setTimeout(async () => {
       try {
-        const response = await fetchSalesApi(`/api/admin/sales/receipts/custom-items?q=${encodeURIComponent(name.trim())}`, {
+        const response = await fetchSalesApi(`/api/admin/sales/receipts/custom-items?q=${encodeURIComponent(historyQuery)}`, {
           cache: "no-store", signal: controller.signal,
         });
-        const data = await response.json() as { ok: boolean; items?: CustomItemSuggestion[]; products?: { itemName: string }[] };
+        const data = await response.json() as { ok: boolean; items?: CustomItemSuggestion[] };
         if (!response.ok || !data.ok || !Array.isArray(data.items)) throw new Error("history");
-        if (!controller.signal.aborted) {
-          setItems(data.items);
-          setMatchingProducts(data.products ?? []);
-        }
+        if (!controller.signal.aborted) setHistory({ items: data.items, failed: false });
       } catch {
-        if (!controller.signal.aborted) setFailed(true);
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) setHistory({ items: [], failed: true });
       }
     }, 250);
-    // Product guidance is optional and must not change successful history status.
-    const productTimer = setTimeout(async () => {
-      if (!name.trim()) return;
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [mode, historyQuery]);
+
+  useEffect(() => {
+    if (mode !== "custom" || [...normalizedName].length < 2) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
       try {
-        const response = await fetchSalesApi(`/api/pos/products?query=${encodeURIComponent(name.trim())}`, { cache: "no-store", signal: controller.signal });
+        const response = await fetchSalesApi(`/api/pos/products?query=${encodeURIComponent(normalizedName)}`, {
+          cache: "no-store", signal: controller.signal,
+        });
         const data = await response.json() as PosProductsResponse;
         if (!controller.signal.aborted && response.ok && data.ok && data.products) setMatchingProducts(data.products);
-      } catch { /* History and direct entry remain available without catalog guidance. */ }
+      } catch { /* Catalog guidance is optional. */ }
     }, 250);
-    return () => { clearTimeout(timer); clearTimeout(productTimer); controller.abort(); };
-  }, [mode, name]);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [mode, normalizedName]);
+
+  function changeName(value: string) {
+    const nextName = normalizeCustomItemName(value);
+    if (selected || nextName !== normalizedName) {
+      setHistory(null);
+    }
+    if (nextName !== normalizedName) {
+      setMatchingProducts([]);
+    }
+    if (!nextName) {
+      setPrice("");
+      setQuantity("1");
+      setCategory("");
+    }
+    setName(value);
+    setSelected(false);
+  }
+
+  function selectItem(item: CustomItemSuggestion) {
+    if (normalizeCustomItemName(item.itemName) !== normalizedName) setMatchingProducts([]);
+    setName(item.itemName);
+    setSelected(true);
+    setPrice(String(item.unitPrice));
+    setCategory(item.salesCategory ?? "");
+  }
+
+  function changeMode(value: typeof mode) {
+    if (value === mode) return;
+    setHistory(null);
+    setMode(value);
+  }
 
   function add() {
     if (!valid || disabled) return;
     onAdd({ mode: "create", custom: true, clientId: `custom-${crypto.randomUUID()}`,
       parentClientId: null, productId: null, itemCode: null, itemName: name.trim(), unitName: null,
-      quantity: Number(quantity), unitPrice: Number(price), taxRate: Number(rate), salesCategory: category,
+      quantity: Number(quantity), unitPrice: Number(price), taxRate: rate, salesCategory: category,
       taxRateSource: null, isOption: false, refDetailType: 3, inventoryItemType: 9,
       additionId: null, optionGroupName: null, rawJson: null });
-    setName(""); setPrice(""); setQuantity("1"); setRate(""); setCategory("");
+    changeName("");
   }
 
   return <div style={{ display: "grid", gap: 8, minWidth: 0 }}>
     <div style={paymentMethodButtonsStyle}>
       {(["product", "custom"] as const).map(value => <button key={value} type="button" disabled={disabled}
-        aria-pressed={mode === value} onClick={() => setMode(value)}
+        aria-pressed={mode === value} onClick={() => changeMode(value)}
         style={{ ...secondaryButtonStyle, ...(mode === value ? activeSegmentStyle : {}) }}>
         {value === "product" ? (vi ? "Sản phẩm" : "상품 선택") : (vi ? "Nhập trực tiếp" : "직접 입력")}
       </button>)}
     </div>
     {mode === "product" ? children : <fieldset disabled={disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: "grid", gap: 8 }}>
-      <label style={modalFieldGroupStyle}>{vi ? "Tên mặt hàng" : "품목명"}
-        <input value={name} onChange={event => setName(event.target.value)} style={modalInputStyle} />
+      <label style={modalFieldGroupStyle}>
+        <span style={modalFieldLabelStyle}>{vi ? "Tên mặt hàng" : "품목명"}</span>
+        <input value={name} onChange={event => changeName(event.target.value)} style={modalInputStyle} />
       </label>
-      {loading ? <p role="status" style={modalMutedTextStyle}>{vi ? "Đang tìm lịch sử…" : "입력 이력 검색 중…"}</p> : null}
-      {failed ? <p role="status" style={modalMutedTextStyle}>{vi ? "Không tải được lịch sử. Bạn vẫn có thể nhập trực tiếp." : "이력을 불러오지 못했습니다. 직접 입력은 가능합니다."}</p> : null}
-      {items.length > 0 ? <div style={modalProductResultsStyle} aria-label={vi ? "Lịch sử nhập" : "직접 입력 이력"}>
-        {items.map((item, index) => <button type="button" key={index} style={{ ...secondaryButtonStyle, whiteSpace: "normal", overflowWrap: "anywhere" }}
-          onClick={() => { setName(item.itemName); setPrice(String(item.unitPrice)); setRate(item.taxRate == null ? "" : String(item.taxRate)); setCategory(item.salesCategory === "food" || item.salesCategory === "beverage" ? item.salesCategory : ""); }}>
-          <span>{item.itemName}</span> · {formatVnd(item.unitPrice)} · VAT {item.taxRate == null ? "—" : `${item.taxRate}%`}
+      {historyQuery && !history ? <p role="status" style={modalMutedTextStyle}>{vi ? "Đang tìm lịch sử…" : "입력 이력 검색 중…"}</p> : null}
+      {historyQuery && history?.failed ? <p role="status" style={modalMutedTextStyle}>{vi ? "Không tải được lịch sử. Bạn vẫn có thể nhập trực tiếp." : "이력을 불러오지 못했습니다. 직접 입력은 가능합니다."}</p> : null}
+      {historyQuery && history && history.items.length > 0 ? <div role="group" style={productResultListStyle} aria-label={vi ? "Lịch sử nhập" : "직접 입력 이력"}>
+        {history.items.map(item => <button type="button" key={normalizeCustomItemName(item.itemName)} style={modalProductResultItemStyle}
+          onClick={() => selectItem(item)}>
+          <span style={{ ...modalProductResultNameStyle, whiteSpace: "normal", overflowWrap: "anywhere" }}>{item.itemName}</span>
+          <span style={modalProductResultPriceStyle}>{formatVnd(item.unitPrice)}</span>
         </button>)}
       </div> : null}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
-        <label style={modalFieldGroupStyle}>{vi ? "Đơn giá (VND)" : "단가 (VND)"}
-          <VndAmountInput value={price} onValueChange={setPrice} style={{ ...modalInputStyle, width: "100%", minWidth: 0 }} />
-        </label>
-        <label style={modalFieldGroupStyle}>{vi ? "Số lượng" : "수량"}
-          <input type="text" inputMode="numeric" value={quantity} onChange={event => setQuantity(event.target.value)} style={{ ...modalInputStyle, minWidth: 0 }} />
-        </label>
-        <label style={modalFieldGroupStyle}>VAT
-          <select aria-label="VAT" value={rate} onChange={event => setRate(event.target.value)} style={modalInputStyle}>
-            <option value="">{vi ? "Chọn thuế suất" : "세율 선택"}</option>
-            {rates.map(value => <option key={value} value={value}>{value}%</option>)}
-          </select>
-        </label>
-        <label style={modalFieldGroupStyle}>{vi ? "Phân loại" : "매출 분류"}
-          <select aria-label={vi ? "Phân loại" : "매출 분류"} value={category} onChange={event => setCategory(event.target.value as typeof category)} style={modalInputStyle}>
-            <option value="">{vi ? "Chọn phân loại" : "분류 선택"}</option>
-            <option value="food">{vi ? "Đồ ăn" : "음식"}</option>
-            <option value="beverage">{vi ? "Rượu / Đồ uống" : "주류·음료"}</option>
-          </select>
-        </label>
-      </div>
-      {duplicate ? <p role="status" style={{ ...modalMutedTextStyle, color: "#b45309" }}>{vi ? "Đã có dòng cùng tên. Sẽ thêm dòng riêng, không gộp." : "같은 이름의 행이 있습니다. 합치지 않고 별도 행으로 추가합니다."}</p> : null}
-      {name.trim() && matchingProducts.some(product => normalizeName(product.itemName) === normalizeName(name)) ?
-        <p role="status" style={modalMutedTextStyle}>{vi ? "Có sản phẩm cùng tên. Chọn Sản phẩm để dùng sản phẩm đã đăng ký; nhập trực tiếp sẽ tạo dòng riêng." : "같은 이름의 등록 상품이 있습니다. 등록 상품을 사용하려면 상품 선택으로 전환하세요. 직접 입력은 별도 행으로 추가합니다."}</p> : null}
-      <output aria-live="polite" style={modalMutedTextStyle}>
-        {vi ? "Tổng" : "합계"}: {formatVnd(valid ? amount + tax : 0)} · VAT: {formatVnd(valid ? tax : 0)}
-      </output>
-      <button type="button" disabled={disabled || !valid} onClick={add}
-        style={{ ...modalAddLineButtonStyle, ...(!valid ? reviewSaveButtonDisabledStyle : {}) }}>{vi ? "Thêm" : "추가"}</button>
+      {normalizedName ? <>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+          <label style={modalFieldGroupStyle}>
+            <span style={modalFieldLabelStyle}>{vi ? "Đơn giá (VND)" : "단가 (VND)"}</span>
+            <VndAmountInput value={price} onValueChange={setPrice} style={{ ...modalInputStyle, width: "100%", minWidth: 0 }} />
+          </label>
+          <label style={modalFieldGroupStyle}>
+            <span style={modalFieldLabelStyle}>{vi ? "Số lượng" : "수량"}</span>
+            <input type="text" inputMode="numeric" value={quantity} onChange={event => setQuantity(event.target.value)} style={{ ...modalInputStyle, minWidth: 0 }} />
+          </label>
+          <label style={{ ...modalFieldGroupStyle, gridColumn: "1 / -1" }}>
+            <span style={modalFieldLabelStyle}>{vi ? "Phân loại" : "매출 분류"}</span>
+            <select aria-label={vi ? "Phân loại" : "매출 분류"} value={category}
+              onChange={event => setCategory(event.target.value as typeof category)} style={modalInputStyle}>
+              <option value="">{vi ? "Chọn phân loại" : "분류 선택"}</option>
+              <option value="food">{vi ? "Đồ ăn" : "음식"} · VAT {getCustomReceiptTaxRate("food")}%</option>
+              <option value="beverage">{vi ? "Rượu / Đồ uống" : "주류·음료"} · VAT {getCustomReceiptTaxRate("beverage")}%</option>
+            </select>
+          </label>
+        </div>
+        {duplicate ? <p role="status" style={{ ...modalMutedTextStyle, color: "#b45309" }}>{vi ? "Đã có dòng cùng tên. Sẽ thêm dòng riêng, không gộp." : "같은 이름의 행이 있습니다. 합치지 않고 별도 행으로 추가합니다."}</p> : null}
+        {catalogMatch ?
+          <p role="status" style={modalMutedTextStyle}>{vi ? "Có sản phẩm cùng tên. Chọn Sản phẩm để dùng sản phẩm đã đăng ký; nhập trực tiếp sẽ tạo dòng riêng." : "같은 이름의 등록 상품이 있습니다. 등록 상품을 사용하려면 상품 선택으로 전환하세요. 직접 입력은 별도 행으로 추가합니다."}</p> : null}
+        <output aria-live="polite" style={modalMutedTextStyle}>
+          {vi ? "Tổng" : "합계"}: {formatVnd(valid ? amount + tax : 0)} · VAT: {formatVnd(valid ? tax : 0)}
+        </output>
+        <button type="button" disabled={disabled || !valid} onClick={add}
+          style={{ ...modalAddLineButtonStyle, ...(!valid ? reviewSaveButtonDisabledStyle : {}) }}>{vi ? "Thêm" : "추가"}</button>
+      </> : null}
     </fieldset>}
   </div>;
 }
