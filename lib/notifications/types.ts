@@ -50,6 +50,44 @@ export type NotificationTypePolicy = {
   matchedUserIds: number[];
 };
 
+/**
+ * 04A fixed business areas (Notion function areas; NOT the technical types.domain). "ALL" is the
+ * store-wide business push switch. The DB (push_scopes / type_push_areas) is the source of truth for
+ * enforcement; NOTIFICATION_TYPE_AREAS mirrors the migration seed only to group the settings screen
+ * while the 04A DB is not applied.
+ */
+export const NOTIFICATION_PUSH_AREAS = [
+  "SALES", "LEDGER", "INV", "PARTNER", "PAYROLL", "ATT", "STAFF", "BAR", "STORE", "AUTH",
+] as const;
+export type NotificationPushArea = (typeof NOTIFICATION_PUSH_AREAS)[number];
+export type NotificationPushScopeCode = "ALL" | NotificationPushArea;
+export const isNotificationPushScopeCode = (value: unknown): value is NotificationPushScopeCode =>
+  value === "ALL" || NOTIFICATION_PUSH_AREAS.includes(value as NotificationPushArea);
+export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
+  "attendance.leave_request_pending": "ATT",
+  "inventory.pos_deduction_pending": "INV",
+};
+
+export type NotificationPushScope = {
+  code: NotificationPushScopeCode;
+  pushEnabled: boolean;
+  revision: number;
+  updatedAt: string;
+  updatedByName: string | null;
+};
+export type NotificationPushScopeAudit = {
+  id: number;
+  scopeCode: NotificationPushScopeCode;
+  revision: number;
+  pushEnabled: boolean;
+  changedAt: string;
+  actorName: string | null;
+};
+/** Settings payload for the upper push switches; available=false while the 04A DB is not applied. */
+export type NotificationPushScopes =
+  | { available: true; scopes: NotificationPushScope[]; typeAreas: Array<{ typeCode: string; areaCode: NotificationPushArea | null }>; audit: NotificationPushScopeAudit[] }
+  | { available: false; reason: "not_installed" | "failed" };
+
 export type NotificationStaff = {
   id: number;
   name: string;

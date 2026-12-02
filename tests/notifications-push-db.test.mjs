@@ -7,11 +7,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import { baseSql, testTypesSql, U, payload, MIGRATION_FILE, PUSH_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
+import { baseSql, testTypesSql, U, payload, MIGRATION_FILE, PUSH_MIGRATION_FILE, SCOPE_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
 import { readFileSync } from 'node:fs';
 
 const base = readFileSync(MIGRATION_FILE, 'utf8');
 const push = readFileSync(PUSH_MIGRATION_FILE, 'utf8');
+// BABA_NOTIFICATION_WITH_04A=1 re-runs this 01-B suite with the 04A push-scope migration on top (every
+// upper switch ON, test types mapped to an area): the 01-B contracts must hold unchanged.
+const with04A = process.env.BABA_NOTIFICATION_WITH_04A === '1';
+const scope04A = with04A ? readFileSync(SCOPE_MIGRATION_FILE, 'utf8') + `
+insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES');` : '';
 export const KEY = 'B' + 'A'.repeat(86); // 87 chars base64url (shape only; DB checks the shape)
 export const AUTH = 'C'.repeat(22);
 const ep = (n, host = 'fcm.googleapis.com') => `https://${host}/fcm/send/device-${n}:APA91b_test`;
@@ -19,6 +24,7 @@ const ep = (n, host = 'fcm.googleapis.com') => `https://${host}/fcm/send/device-
 async function fixture() {
   const db = new PGlite();
   await db.exec(baseSql); await db.exec(base); await db.exec(testTypesSql); await db.exec(push);
+  if (with04A) await db.exec(scope04A);
   return db;
 }
 const rows = async (db, sql, args = []) => (await db.query(sql, args)).rows;
@@ -99,7 +105,7 @@ test('privileges: new tables closed, new RPCs service_role only, definer functio
     for (const fn of rpcs) await asRole(db, 'service_role', `select public.${fn}`);
     const rls = await rows(db, `select relname, relrowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace
       where nspname='notification_private' and relkind='r' order by relname`);
-    assert.equal(rls.length, 10); assert.ok(rls.every(r => r.relrowsecurity));
+    assert.equal(rls.length, with04A ? 13 : 10); assert.ok(rls.every(r => r.relrowsecurity));
     const definers = await rows(db, `select p.proname, p.proconfig from pg_proc p join pg_namespace n on n.oid=p.pronamespace
       where (nspname='notification_private' or proname like 'notification\\_%') and prosecdef`);
     assert.ok(definers.length >= 20);

@@ -86,6 +86,12 @@ export const notificationRpc = {
   policyUpdate: (actorId: number, typeCode: string, expectedRevision: number, policy: unknown) => callRpc("notification_policy_update_v1", {
     p_actor_user_id: actorId, p_type_code: typeCode, p_expected_revision: expectedRevision, p_policy: policy,
   }),
+  // 04A store-wide / per-area business push switches (missing until the 04A migration is applied).
+  pushScopeList: (actorId: number) => callRpc("notification_push_scope_list_v1", { p_actor_user_id: actorId }),
+  pushScopeUpdate: (actorId: number, scopeCode: string, expectedRevision: number, pushEnabled: boolean) =>
+    callRpc("notification_push_scope_update_v1", {
+      p_actor_user_id: actorId, p_scope_code: scopeCode, p_expected_revision: expectedRevision, p_push_enabled: pushEnabled,
+    }),
 };
 
 // ---------------------------------------------------------------------------------------------

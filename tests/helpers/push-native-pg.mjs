@@ -6,11 +6,13 @@ import { mkdirSync, mkdtempSync, existsSync, writeFileSync, rmSync, readFileSync
 import path from 'node:path';
 import net from 'node:net';
 import pg from 'pg';
-import { baseSql, testTypesSql, MIGRATION_FILE, PUSH_MIGRATION_FILE } from './notification-fixture.mjs';
+import { baseSql, testTypesSql, MIGRATION_FILE, PUSH_MIGRATION_FILE, SCOPE_MIGRATION_FILE } from './notification-fixture.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export async function startPushCluster(name) {
+// with04A (or BABA_NOTIFICATION_WITH_04A=1): also apply the 04A push-scope migration (every upper switch
+// ON) and map the two test types to an area, so the 01-B suites re-run unchanged on top of it.
+export async function startPushCluster(name, { with04A = process.env.BABA_NOTIFICATION_WITH_04A === '1' } = {}) {
   const platform = process.platform === 'win32' ? 'windows' : process.platform;
   const bin = path.resolve(process.env.BABA_RESERVATION_PG_BIN || `.local/pg-tools/node_modules/@embedded-postgres/${platform}-${process.arch}/native/bin`);
   const exe = file => path.join(bin, file + (process.platform === 'win32' ? '.exe' : ''));
@@ -34,6 +36,10 @@ export async function startPushCluster(name) {
   clients.push(admin);
   await admin.query(baseSql); await admin.query(readFileSync(MIGRATION_FILE, 'utf8')); await admin.query(testTypesSql);
   await admin.query(readFileSync(PUSH_MIGRATION_FILE, 'utf8'));
+  if (with04A) {
+    await admin.query(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+    await admin.query(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES')`);
+  }
   const connect = async (role = 'service_role') => {
     const c = new pg.Client(config); await c.connect(); clients.push(c);
     if (role) await c.query(`set role ${role}`);

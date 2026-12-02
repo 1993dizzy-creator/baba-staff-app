@@ -11,8 +11,11 @@ import {
   NOTIFICATION_RULE_ROLES,
   previewRecipients,
 } from "@/lib/notifications/rules";
+import { NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
+  NotificationPushScope,
+  NotificationPushScopes,
   NotificationStaff,
   NotificationTypePolicy,
 } from "@/lib/notifications/types";
@@ -35,6 +38,11 @@ const TYPE_ICONS: Record<string, string> = {
 };
 const DOMAIN_ICONS: Record<string, string> = { attendance: "🗓️", inventory: "📦", payroll: "💵", ledger: "📒", pos: "🧾" };
 const typeIcon = (code: string) => TYPE_ICONS[code] ?? DOMAIN_ICONS[code.split(".")[0]] ?? "🔔";
+// 04A fixed business areas (store-wide switch first).
+const AREA_ICONS: Record<string, string> = {
+  ALL: "📣", SALES: "🧾", LEDGER: "📒", INV: "📦", PARTNER: "🤝", PAYROLL: "💵", ATT: "🗓️", STAFF: "👥", BAR: "🍸", STORE: "🏪", AUTH: "🔐",
+};
+const NOT_INSTALLED: NotificationPushScopes = { available: false, reason: "not_installed" };
 
 const toDraft = (type: NotificationTypePolicy): Draft => ({
   enabled: type.enabled,
@@ -76,6 +84,11 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   // The people search only filters what is listed; it never touches draft.userIds.
   const [search, setSearch] = useState<Record<string, string>>({});
   const [historyOpen, setHistoryOpen] = useState(false);
+  // 04A upper push switches: always the SAVED server state (no optimistic toggle).
+  const [pushScopes, setPushScopes] = useState<NotificationPushScopes>(NOT_INSTALLED);
+  const [openAreas, setOpenAreas] = useState<Set<string>>(() => new Set());
+  const [scopeSaving, setScopeSaving] = useState<string | null>(null);
+  const [scopeMessage, setScopeMessage] = useState<{ code: string; ok: boolean; text: string } | null>(null);
   // Saved state as of the previous load: a draft that still differs from it is unsaved work and
   // survives the reload (e.g. after saving another type); an untouched draft follows the server.
   const savedRef = useRef<Record<string, Draft>>({});
@@ -97,6 +110,9 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
       setTypes(nextTypes);
       setStaff(Array.isArray(json.staff) ? json.staff : []);
       setAudit(Array.isArray(json.audit) ? json.audit : []);
+      const scopes = json.pushScopes as NotificationPushScopes | undefined;
+      setPushScopes(scopes && (scopes.available === false || (Array.isArray(scopes.scopes) && Array.isArray(scopes.typeAreas)))
+        ? scopes : NOT_INSTALLED);
       setSaved(nextSaved);
       setDrafts((current) => Object.fromEntries(nextTypes.map((type) => {
         const draft = current[type.code];
@@ -153,6 +169,33 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
     }
   }
 
+  async function saveScope(scope: NotificationPushScope, pushEnabled: boolean) {
+    if (scopeSaving) return;
+    setScopeSaving(scope.code);
+    setScopeMessage(null);
+    try {
+      const response = await fetch("/api/admin/notification-settings/push-scope", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({ scope: scope.code, expectedRevision: scope.revision, pushEnabled }),
+      });
+      const json = await response.json().catch(() => null);
+      const ok = response.ok && json?.ok === true;
+      // Success or not, the switch shows what the server holds afterwards.
+      await load();
+      setScopeMessage({
+        code: scope.code, ok,
+        text: ok ? t.scopeSaved : json?.code === "VERSION_CONFLICT" ? t.scopeConflict
+          : json?.code === "FORBIDDEN" ? t.forbidden : json?.code === "NOTIFICATIONS_DB_PENDING" ? t.scopePending : t.scopeFailedSave,
+      });
+    } catch {
+      setScopeMessage({ code: scope.code, ok: false, text: t.scopeFailedSave });
+    } finally {
+      setScopeSaving(null);
+    }
+  }
+
   function discard(code: string) {
     if (!saved[code] || savingRef.current) return;
     setDrafts((current) => ({ ...current, [code]: saved[code] }));
@@ -179,11 +222,24 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   const listSummary = (values: string[], display: (value: string) => string) =>
     values.length ? values.map(display).join(", ") : t.any;
 
-  return (
-    <section>
-      <p style={styles.intro}>{t.intro}</p>
-      {types.length === 0 ? <p style={styles.status}>{t.noTypes}</p> : null}
-      {types.map((type) => {
+  // 04A: what stops this type's business push above its own setting (null = nothing).
+  const scopeList = pushScopes.available ? pushScopes.scopes : [];
+  const scopeOf = (code: string) => scopeList.find((scope) => scope.code === code);
+  const allScope = scopeOf("ALL");
+  const areaOfType = (code: string): string | null => (pushScopes.available
+    ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
+    : NOTIFICATION_TYPE_AREAS[code] ?? null);
+  const pushPausedBy = (code: string): "all" | "area" | "unmapped" | null => {
+    if (!pushScopes.available) return null;
+    if (allScope?.pushEnabled !== true) return "all";
+    const area = areaOfType(code);
+    if (!area) return "unmapped";
+    return scopeOf(area)?.pushEnabled === true ? null : "area";
+  };
+  const pausedText = (by: "all" | "area" | "unmapped") =>
+    by === "all" ? t.pushPausedByAll : by === "area" ? t.pushPausedByArea : t.unmappedNote;
+
+  const renderType = (type: NotificationTypePolicy) => {
         const draft = drafts[type.code];
         if (!draft) return null;
         const rules = { groups: draft.groups, userIds: draft.userIds };
@@ -195,6 +251,8 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
         const open = openTypes.has(type.code);
         const peopleOpen = openPeople.has(type.code);
         const helpOpen = openHelp.has(type.code);
+        // Upper switch OFF pauses this type's push without changing its own saved value.
+        const pausedBy = draft.enabled && draft.pushEnabled === true ? pushPausedBy(type.code) : null;
         const conditions = [
           ...draft.groups.map(groupSummary),
           ...(draft.userIds.length ? [t.peopleCount.replace("{n}", String(draft.userIds.length))] : []),
@@ -233,6 +291,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                       <>
                         {conditionText}
                         <span style={styles.summaryCount}> · {t.recipientsCount.replace("{n}", String(recipientCount))}</span>
+                        {pausedBy ? <span style={styles.pausedText} data-testid="notification-push-paused"> · {pausedText(pausedBy)}</span> : null}
                       </>
                     ) : (
                       <>
@@ -289,6 +348,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                     )}
                   </div>
                   {typeof draft.pushEnabled === "boolean" ? <p style={styles.mutedNote}>{t.pushNote}</p> : null}
+                  {pausedBy ? <p style={styles.pausedNote}>{pausedText(pausedBy)} — {t.pushPausedNote}</p> : null}
                 </Section>
 
                 <Section
@@ -483,9 +543,119 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
             ) : null}
           </div>
         );
-      })}
+  };
 
-      {audit.length > 0 ? (
+  const scopeSwitch = (code: string, label: string) => {
+    const scope = scopeOf(code);
+    const on = scope?.pushEnabled === true;
+    const busy = scopeSaving === code;
+    return (
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label={label}
+        aria-busy={busy}
+        title={!scope ? (pushScopes.available ? t.scopeFailed : t.scopePending) : on ? t.pushOn : t.pushOff}
+        disabled={!scope || scopeSaving !== null}
+        data-testid={`push-scope-switch-${code}`}
+        style={{ ...styles.switchButton, ...(!scope ? styles.switchDisabled : null) }}
+        onClick={() => { if (scope) void saveScope(scope, !on); }}
+      >
+        <span aria-hidden="true" style={{ ...styles.switchTrack, ...(on ? styles.switchTrackOn : null), ...(busy ? styles.switchBusy : null) }}>
+          <span style={{ ...styles.switchKnob, ...(on ? styles.switchKnobOn : null) }} />
+        </span>
+      </button>
+    );
+  };
+  const scopeNote = (code: string) => (scopeMessage?.code === code && scopeMessage.text ? (
+    <p role={scopeMessage.ok ? "status" : "alert"} style={{ ...styles.message, color: scopeMessage.ok ? "#047857" : "#b91c1c" }}>
+      {scopeMessage.ok ? "✓ " : ""}{scopeMessage.text}
+    </p>
+  ) : null);
+  const unmapped = types.filter((type) => !areaOfType(type.code));
+  const scopeAudit = pushScopes.available ? pushScopes.audit : [];
+  const history = [
+    ...audit.map((entry) => ({ key: `t${entry.id}`, at: entry.changedAt, icon: typeIcon(entry.typeCode),
+      label: `${t.typeNames[entry.typeCode] ?? entry.typeCode} · ${t.revision} ${entry.revision}`, actor: entry.actorName })),
+    ...scopeAudit.map((entry) => ({ key: `s${entry.id}`, at: entry.changedAt, icon: AREA_ICONS[entry.scopeCode] ?? "📣",
+      label: `${entry.scopeCode === "ALL" ? t.allPushTitle : `${t.areaNames[entry.scopeCode] ?? entry.scopeCode} ${t.pushHistory}`} · ${entry.pushEnabled ? t.on : t.off} · ${t.revision} ${entry.revision}`,
+      actor: entry.actorName })),
+  ].sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+
+  return (
+    <section>
+      <p style={styles.intro}>{t.intro}</p>
+      <div style={styles.card} data-testid="notification-push-all" data-push={allScope ? String(allScope.pushEnabled) : "unknown"}>
+        <div style={styles.cardHeader}>
+          <div style={styles.headerStatic}>
+            <span style={{ ...styles.typeIcon, ...(allScope?.pushEnabled === false ? styles.typeIconOff : null) }} aria-hidden="true">{AREA_ICONS.ALL}</span>
+            <span style={styles.headerText}>
+              <span style={styles.cardTitle}>{t.allPushTitle}</span>
+              <span style={styles.summary}>{t.allPushHelp}</span>
+            </span>
+          </div>
+          {scopeSwitch("ALL", t.allPushTitle)}
+        </div>
+        {!pushScopes.available ? (
+          <p style={styles.scopeNotice} data-testid="push-scope-unavailable">
+            {pushScopes.reason === "failed" ? t.scopeFailed : t.scopePending}
+          </p>
+        ) : null}
+        {scopeNote("ALL")}
+      </div>
+
+      {types.length === 0 ? <p style={styles.status}>{t.noTypes}</p> : null}
+      {NOTIFICATION_PUSH_AREAS.map((area) => {
+        const areaTypes = types.filter((type) => areaOfType(type.code) === area);
+        const open = openAreas.has(area);
+        const scope = scopeOf(area);
+        const status = !scope ? null : allScope?.pushEnabled !== true ? t.pushPausedShort : scope.pushEnabled ? t.pushOn : t.pushOff;
+        return (
+          <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scope ? String(scope.pushEnabled) : "unknown"}>
+            <div style={styles.cardHeader}>
+              <button
+                type="button"
+                style={styles.headerButton}
+                aria-expanded={open}
+                data-testid="notification-area-toggle"
+                onClick={() => setOpenAreas((current) => toggleKey(current, area))}
+              >
+                <span style={{ ...styles.typeIcon, ...(areaTypes.length === 0 ? styles.typeIconOff : null) }} aria-hidden="true">{AREA_ICONS[area]}</span>
+                <span style={styles.headerText}>
+                  <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
+                  <span style={styles.summary} data-testid="notification-area-summary">
+                    {areaTypes.length ? t.areaTypes.replace("{n}", String(areaTypes.length)) : t.areaEmpty}
+                    {status ? <span style={scope?.pushEnabled && allScope?.pushEnabled ? styles.summaryCount : styles.pausedText}> · {status}</span> : null}
+                  </span>
+                </span>
+                <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
+              </button>
+              {scopeSwitch(area, `${t.areaNames[area] ?? area} ${t.areaPush}`)}
+            </div>
+            {scopeNote(area)}
+            {open ? (
+              <div style={styles.areaBody} data-testid="notification-area-body">
+                {areaTypes.length ? areaTypes.map(renderType) : <p style={styles.help}>{t.areaEmptyDetail}</p>}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+      {unmapped.length > 0 ? (
+        <div style={styles.card} data-testid="notification-area-unmapped">
+          <div style={styles.headerStatic}>
+            <span style={styles.typeIcon} aria-hidden="true">🔔</span>
+            <span style={styles.headerText}>
+              <span style={styles.cardTitle}>{t.unmappedTitle}</span>
+              {pushScopes.available ? <span style={styles.summary}>{t.unmappedNote}</span> : null}
+            </span>
+          </div>
+          <div style={styles.areaBody}>{unmapped.map(renderType)}</div>
+        </div>
+      ) : null}
+
+      {history.length > 0 ? (
         <div style={styles.card}>
           <button
             type="button"
@@ -496,20 +666,20 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
           >
             <span style={styles.historyTitle}><span aria-hidden="true">🗂️</span> {t.history}</span>
             <span style={styles.subDisclosureRight}>
-              <span style={styles.countPill}>{audit.length}</span>
+              <span style={styles.countPill}>{history.length}</span>
               <ChevronIcon open={historyOpen} />
             </span>
           </button>
           {historyOpen ? (
             <ul style={styles.audit} data-testid="notification-history-list">
-              {audit.map((entry) => (
-                <li key={entry.id} style={styles.auditRow}>
+              {history.map((entry) => (
+                <li key={entry.key} style={styles.auditRow}>
                   <span style={styles.auditMain}>
-                    <span aria-hidden="true">{typeIcon(entry.typeCode)}</span>
-                    {t.typeNames[entry.typeCode] ?? entry.typeCode} · {t.revision} {entry.revision}
+                    <span aria-hidden="true">{entry.icon}</span>
+                    {entry.label}
                   </span>
                   <span style={styles.meta}>
-                    {entry.actorName ?? "-"} · {new Date(entry.changedAt).toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR", { timeZone: "Asia/Ho_Chi_Minh" })}
+                    {entry.actor ?? "-"} · {new Date(entry.at).toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR", { timeZone: "Asia/Ho_Chi_Minh" })}
                   </span>
                 </li>
               ))}
@@ -595,6 +765,18 @@ const styles = {
     boxShadow: "0 1px 3px rgba(0,0,0,.3)", transition: "transform 0.18s ease",
   },
   switchKnobOn: { transform: "translateX(18px)" },
+  switchDisabled: { cursor: "not-allowed", opacity: 0.5 },
+  switchBusy: { opacity: 0.6 },
+  headerStatic: {
+    flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr)", alignItems: "center", gap: 10, padding: "2px 0",
+  },
+  areaBody: { display: "grid", gap: 0, margin: "10px 0 0", paddingTop: 10, borderTop: "1px solid #f1f2f4", minWidth: 0 },
+  scopeNotice: {
+    margin: "8px 0 0", padding: "8px 10px", borderRadius: 8, background: "#f9fafb", border: "1px solid #e5e7eb",
+    color: "#4b5563", fontSize: 12, lineHeight: 1.45,
+  },
+  pausedText: { color: "#b45309", fontWeight: 700 },
+  pausedNote: { fontSize: 11.5, color: "#b45309", lineHeight: 1.45, margin: 0 },
   body: {
     margin: "10px 0 0", padding: 0, borderWidth: "1px 0 0", borderStyle: "solid", borderColor: "#f1f2f4", minWidth: 0, display: "grid", gap: 0,
   },

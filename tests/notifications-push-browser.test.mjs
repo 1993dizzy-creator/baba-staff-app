@@ -270,6 +270,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
         await tabs.first().waitFor();
         assert.equal(await tabs.count(), 4, 'still 4 tabs');
         await page.locator('nav button', { hasText: copy.tab }).click();
+        await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
         const pos = page.getByTestId('notification-type-inventory.pos_deduction_pending');
         await pos.waitFor();
         await pos.getByTestId('notification-details-toggle').click();

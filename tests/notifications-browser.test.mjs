@@ -250,6 +250,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         const { page, context } = await open(U.master, { lang, width, path: '/admin/settings/store' });
         const copy = notificationSettingsText[lang];
         await page.getByRole('button', { name: copy.tab, exact: true }).click();
+        await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
         await page.getByText(copy.typeNames['inventory.pos_deduction_pending'], { exact: true }).waitFor();
         await fits(page, `settings-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `settings-${lang}-${width}.png`), fullPage: true });
@@ -258,6 +259,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       const { page, context } = await open(U.owner, { path: '/admin/settings/store' });
       const copy = notificationSettingsText.ko;
       await page.getByRole('button', { name: copy.tab, exact: true }).click();
+      await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
       const card = page.getByTestId('notification-type-inventory.pos_deduction_pending');
       await card.getByLabel(copy.enabled).check();
       await card.getByTestId('notification-details-toggle').click();
@@ -305,6 +307,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         const label = `${lang}-${width}`; const copy = notificationSettingsText[lang];
         const { page, context } = await open(U.master, { lang, width, path: '/admin/settings/store' });
         await page.getByRole('button', { name: copy.tab, exact: true }).click();
+        await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
         await page.getByText(copy.typeNames['inventory.pos_deduction_pending'], { exact: true }).waitFor();
         const tabs = await navTabs(page);
         checkTabs(tabs, 4, label);
@@ -325,6 +328,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       const { page, context } = await open(U.master, { path: '/admin/settings/store' });
       const copy = notificationSettingsText.ko;
       await page.getByRole('button', { name: copy.tab, exact: true }).click();
+      await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
       const card = page.getByTestId('notification-type-inventory.pos_deduction_pending');
       await card.getByTestId('notification-details-toggle').click();
       await card.getByTestId('notification-people-toggle').click();
