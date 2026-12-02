@@ -373,3 +373,86 @@ test('load: the claim adds three primary-key lookups per row on tiny tables; an 
     assert.match(plan, /notifications_pkey/);
   } finally { await db.close(); }
 });
+
+// ---------------------------------------------------------------------------------------------
+// 04A-FINAL: delayed business events (occurred_at from the writer's source evidence).
+// ---------------------------------------------------------------------------------------------
+const upsertAt = (db, type, key, at) => call(db, 'notification_upsert_v2', [type, key, j(payload()), ts(at)]);
+const backdatedChange = (db, scope, minutesAgo) => db.query(`insert into notification_private.push_scope_audit
+  (scope_code, revision, before_state, after_state, actor_user_id, changed_at)
+  values ($1, 99, '{"pushEnabled":true}', '{"pushEnabled":false}', 1, now() - make_interval(mins => $2))`, [scope, minutesAgo]);
+const minutesAgo = m => new Date(Date.now() - m * 60000).toISOString();
+
+test('04A-FINAL upsert v2: occurred_at stored (clamped), v1 / re-observation / first_observed_at unchanged, service_role only', async () => {
+  const db = await fixture();
+  try {
+    await setPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } });
+    for (const role of ['anon', 'authenticated']) {
+      await assert.rejects(asRole(db, role, `select public.notification_upsert_v2('system.test_all','k','{}'::jsonb,now())`), /permission denied/);
+    }
+    const past = await upsertAt(db, 'system.test_all', 'v2:past', minutesAgo(90));
+    const future = await upsertAt(db, 'system.test_all', 'v2:future', new Date(Date.now() + 3600e3).toISOString());
+    const none = await call(db, 'notification_upsert_v2', ['system.test_all', 'v2:none', j(payload()), null]);
+    const v1 = await upsert(db, 'system.test_all', 'v1:plain');
+    const got = Object.fromEntries((await rows(db, `select dedupe_key k, occurred_at, first_observed_at f from notification_private.notifications`)).map(r => [r.k, r]));
+    assert.ok(Math.abs(got['v2:past'].occurred_at - (Date.now() - 90 * 60000)) < 5000);
+    assert.ok(got['v2:past'].f > got['v2:past'].occurred_at, 'first_observed_at = creation');
+    assert.equal(got['v2:future'].occurred_at.getTime(), got['v2:future'].f.getTime(), 'a future time is clamped to now');
+    assert.equal(got['v2:none'].occurred_at, null);
+    assert.equal(got['v1:plain'].occurred_at, null, 'v1 contract unchanged');
+    for (const r of [past, future, none, v1]) assert.equal(r.status, 'created');
+    // Re-observation: same event, occurred_at untouched.
+    const again = await upsertAt(db, 'system.test_all', 'v2:past', minutesAgo(1));
+    assert.deepEqual([again.status, again.id], ['observed', past.id]);
+    assert.equal((await rows(db, `select occurred_at from notification_private.notifications where id=$1`, [past.id]))[0].occurred_at.getTime(), got['v2:past'].occurred_at.getTime());
+    for (const bad of ['infinity', '-infinity']) assert.equal((await upsertAt(db, 'system.test_all', 'v2:bad', bad)).status, 'invalid_input');
+    await assert.rejects(upsertAt(db, 'system.test_all', 'v2:bad', 'not a time'), /invalid input syntax/);
+    assert.equal((await call(db, 'notification_upsert_v2', ['system.test_all', 'v2:x', j({ titleKo: 'a', titleVi: 'b', occurredAt: 'x' }), null])).status, 'invalid_input', 'payload keys unchanged');
+    // Business policy OFF: disabled, as v1.
+    await setPolicy(db, 'system.test_all', { enabled: false });
+    assert.equal((await upsertAt(db, 'system.test_all', 'v2:off', minutesAgo(1))).status, 'disabled');
+  } finally { await db.close(); }
+});
+
+test('04A-FINAL delayed events: any ALL / area change since the fact (2-minute margin) blocks the push row; in-app unaffected', async () => {
+  const db = await fixture();
+  try {
+    await setPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } }); // area STORE
+    await subscribe(db, U.owner, ep('late'));
+    const queued = async id => (await deliveries(db, `notification_id = ${id}`)).length;
+    // No change at all: a fact from 2 hours ago is pushed.
+    assert.equal(await queued((await upsertAt(db, 'system.test_all', 'late:steady', minutesAgo(120))).id), 1);
+    // ALL OFF -> ON after the fact (live RPCs): event created and listed, no push row.
+    const factAll = minutesAgo(10);
+    await setScope(db, 'ALL', false); await setScope(db, 'ALL', true);
+    const all = await upsertAt(db, 'system.test_all', 'late:all', factAll);
+    assert.equal(all.status, 'created');
+    assert.equal(await queued(all.id), 0);
+    assert.ok((await call(db, 'notification_list_v1', [U.owner, 'all', null, 50])).items.some(i => i.id === all.id), 'in-app listed');
+    assert.equal((await call(db, 'notification_mark_read_v1', [U.owner, all.id])).status, 'ok');
+    assert.equal((await resolve(db, all.id, 'system.test_all', 'late:all')).status, 'resolved');
+    // Same for the type's own area, and for another area: an unrelated area never blocks.
+    await setScope(db, 'STORE', false); await setScope(db, 'STORE', true);
+    assert.equal(await queued((await upsertAt(db, 'system.test_all', 'late:area', minutesAgo(5))).id), 0);
+    await setScope(db, 'SALES', false); await setScope(db, 'SALES', true);
+    // A fact AFTER the last change (beyond the margin) is pushed; v1 events (no fact time) are not
+    // checked against history (generations already protect queued rows).
+    const db2 = await fixture();
+    try {
+      await setPolicy(db2, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } });
+      await subscribe(db2, U.owner, ep('late2'));
+      await backdatedChange(db2, 'STORE', 30);
+      const q2 = async id => (await rows(db2, `select count(*)::int n from notification_private.push_deliveries where notification_id=$1`, [id]))[0].n;
+      assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:after', j(payload()), ts(minutesAgo(27))])).id), 1, '3 min after the change: pushed');
+      assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:inside', j(payload()), ts(minutesAgo(29))])).id), 0, '1 min after (inside the margin): blocked');
+      assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:before', j(payload()), ts(minutesAgo(45))])).id), 0, 'before the change: blocked');
+      assert.equal(await q2((await call(db2, 'notification_upsert_v1', ['system.test_all', 'm:v1', j(payload())])).id), 1, 'v1: no history check');
+    } finally { await db2.close(); }
+    // Recurrence after resolution with a new fact time after the changes: pushed again.
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(await queued((await upsertAt(db, 'system.test_all', 'late:all', new Date().toISOString())).id), 0,
+      'a fact within 2 minutes of a change is conservatively not pushed');
+    // The business occurrence history is never read or written by the push checks.
+    assert.equal((await rows(db, `select count(*)::int n from notification_private.policy_audit where after_policy ? 'pushScope'`))[0].n, 0);
+  } finally { await db.close(); }
+});

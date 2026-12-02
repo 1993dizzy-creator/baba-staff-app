@@ -3,7 +3,7 @@
 // the old generation and commits AFTER an OFF, a claim transaction holding its row locks while a
 // switch is saved (no blocking, no long lock), parallel saves of one switch (one wins, the rest
 // conflict, one audit row each), and claims racing OFF / ON toggles (nothing queued before an OFF is
-// ever sent afterwards).
+// ever sent afterwards); 04A-FINAL: delayed creates (fact before a change) racing switch changes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { U, payload } from './helpers/notification-fixture.mjs';
@@ -119,6 +119,57 @@ test('real PostgreSQL 04A push-scope races', { timeout: 120000 }, async t => {
       const recovered = await rpc(pool[5], 'notification_push_claim_v1', [null, 20, 90]);
       assert.equal(recovered.items.length, 0, JSON.stringify(recovered));
       assert.equal(offAt.length, 6);
+    });
+  } finally {
+    await cluster.stop();
+  }
+});
+
+// Own cluster: the scopes need a clean history (no change in the last 10 minutes) for the fact time.
+test('real PostgreSQL 04A-FINAL delayed creates racing switch changes', { timeout: 120000 }, async t => {
+  const cluster = await startPushCluster('pg-scope-late', { with04A: true });
+  const { admin } = cluster;
+  try {
+    await admin.query(`update notification_private.policies set push_enabled = true, enabled = true,
+      rules = '{"groups":[],"userIds":[1,2]}'::jsonb where type_code = 'system.test_all'`);
+    const pool = []; for (let i = 0; i < 6; i++) pool.push(await cluster.connect());
+    for (const [user, n] of [[U.owner, 1], [U.master, 2]]) {
+      assert.equal((await rpc(pool[0], 'notification_push_subscribe_v1', [user, 1790000000, exp(),
+        `https://fcm.googleapis.com/fcm/send/late-${n}`, KEY, AUTH, 'ko', null, ...dev(browser(`late-${n}`), 1), 1])).status, 'ok');
+    }
+    const scope = async code => (await admin.query('select revision from notification_private.push_scopes where code=$1', [code])).rows[0];
+    const setScope = async (client, code, on) => rpc(client, 'notification_push_scope_update_v1', [U.owner, code, (await scope(code)).revision, on]);
+    const rowsOf = async id => (await admin.query('select status from notification_private.push_deliveries where notification_id=$1', [id])).rows;
+    await t.test('04A-FINAL delayed creates racing OFF/ON toggles: no fact from before a change is ever sent', async () => {
+      const upsertAt = (client, key, at) => rpc(client, 'notification_upsert_v2', ['system.test_all', key, JSON.stringify(payload()), at]);
+      const fact = new Date(Date.now() - 10 * 60000).toISOString();
+      // (a) the delayed create's transaction read no change and queued; a full OFF -> ON commits before
+      //     it does: the generation stops the row at the claim.
+      const ev = pool[1];
+      await ev.query('begin');
+      const held = await upsertAt(ev, 'late:held', fact);
+      assert.equal(held.status, 'created');
+      assert.equal((await setScope(pool[2], 'INV', false)).status, 'ok'); // unrelated area: no effect
+      assert.equal((await setScope(pool[2], 'STORE', false)).status, 'ok');
+      assert.equal((await setScope(pool[2], 'STORE', true)).status, 'ok');
+      await ev.query('commit');
+      assert.equal((await rowsOf(held.id)).length, 2, 'queued before the change was visible');
+      const c1 = await rpc(pool[3], 'notification_push_claim_v1', [held.id, 20, 90]);
+      assert.deepEqual([c1.items.length, c1.skipped], [0, 2]);
+      // (b) the change committed first: the delayed create queues nothing at all, the event exists.
+      const after = await upsertAt(pool[3], 'late:after', fact);
+      assert.deepEqual([after.status, (await rowsOf(after.id)).length], ['created', 0]);
+      // (c) 24 delayed creates in parallel with OFF/ON toggles of ALL: none is ever handed to a sender.
+      const toggles = (async () => { for (let i = 0; i < 4; i++) { await setScope(pool[0], 'ALL', false); await setScope(pool[0], 'ALL', true); } })();
+      const created = await Promise.all(Array.from({ length: 24 }, (_, i) => upsertAt(pool[1 + (i % 5)], `late:par-${i}`, fact)));
+      await toggles;
+      assert.ok(created.every(r => r.status === 'created'));
+      let sent = 0;
+      for (const r of created) sent += (await rpc(pool[(r.id % 5) + 1], 'notification_push_claim_v1', [r.id, 20, 90])).items.length;
+      assert.equal(sent, 0);
+      // (d) a fresh fact after the last change (beyond the margin) is pushed normally.
+      const fresh = await rpc(pool[1], 'notification_upsert_v1', ['system.test_all', 'late:fresh-v1', JSON.stringify(payload())]);
+      assert.equal((await rpc(pool[2], 'notification_push_claim_v1', [fresh.id, 20, 90])).items.length, 2, 'real-time event (no fact time) after ON: pushed');
     });
   } finally {
     await cluster.stop();

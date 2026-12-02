@@ -369,9 +369,14 @@ export async function syncPosDeductionShortageNotifications(input: {
           if (remaining() < limits.minCallMs) { summary.deferred += creates.length - index; break; }
           // Applied / edited / re-finalized / paused since the hold was recorded: not this run.
           if (!isUnchangedHold(rows.get(entry.receiptId), entry)) { summary.staleDetection += 1; continue; }
-          const notification = buildShortageNotification({
-            receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,
-          });
+          // occurredAt = the persisted first-detection marker this run just re-read unchanged (04A-FINAL):
+          // a create delayed past a store-wide / INV push OFF period queues no push.
+          const notification = {
+            ...buildShortageNotification({
+              receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,
+            }),
+            occurredAt: entry.detectedAt,
+          };
           let result = await upsertNotification(notification, { timeoutMs: remaining() });
           summary.rpcCalls += 1;
           // One immediate retry; the open-event unique key turns a duplicate into an observation.

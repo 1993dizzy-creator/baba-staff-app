@@ -33,6 +33,23 @@
 --   affected.
 -- * No cron, no new index on the queue, no back-fill. Existing deliveries (none in production at
 --   authoring time) keep NULL generations, read as generation 0 = the initial generation.
+--
+-- 04A-FINAL (same file, still unapplied in production when amended): delayed business events.
+-- * A writer may create an event long after the business fact happened (02-A recovers a missed or
+--   deferred create from its persisted first-detection marker). Generations only protect rows
+--   queued BEFORE an OFF; a create made after an OFF -> ON cycle would be queued under the new
+--   generation and send a push for a fact that happened while push was OFF.
+-- * Minimal common contract: notifications.occurred_at = the business fact's time taken from the
+--   writer's persisted source evidence (02-A: pos_sales_receipts.inventory_deduction_shortage_detected_at),
+--   passed through notification_upsert_v2 (service_role only; clamped to now). first_observed_at
+--   keeps its meaning (event creation), as do TTL, dedupe and resolution. NULL = the fact is the
+--   creation itself (every 01-A writer, notification_upsert_v1 unchanged).
+-- * Enqueue (atomic, in the event's transaction): when occurred_at is set, ALL and the type's area
+--   must have had NO switch change since occurred_at - 2 minutes (the 02-A app/DB clock margin).
+--   With both ON now, any change in that window means an OFF period inside it (a no-op save writes no
+--   audit row). The event itself and its in-app visibility follow the business policy as before.
+--   Changes committed after the enqueue's snapshot are still covered by the generations at claim.
+-- * Reads only push_scope_audit (push history), never policy_audit (business occurrence history).
 
 -- ---------------------------------------------------------------------------------------------
 -- Schema
@@ -68,12 +85,18 @@ create table notification_private.push_scope_audit (
   changed_at timestamptz not null default now()
 );
 create index push_scope_audit_id_idx on notification_private.push_scope_audit (id desc);
+-- Delayed-event check: changes of one scope after a time.
+create index push_scope_audit_scope_time_idx on notification_private.push_scope_audit (scope_code, changed_at);
 
 -- Scope generations a delivery was enqueued under (NULL = before 04A = generation 0).
 alter table notification_private.push_deliveries
   add column scope_all_generation bigint,
   add column scope_area_code text,
   add column scope_area_generation bigint;
+
+-- 04A-FINAL: business fact time from the writer's source evidence (NULL = the creation itself).
+alter table notification_private.notifications add column occurred_at timestamptz,
+  add constraint notifications_occurred_order check (occurred_at is null or occurred_at <= first_observed_at);
 
 alter table notification_private.push_scopes enable row level security;
 alter table notification_private.type_push_areas enable row level security;
@@ -96,6 +119,15 @@ insert into notification_private.push_scopes (code, sort_order) values
 insert into notification_private.type_push_areas (type_code, area_code) values
   ('attendance.leave_request_pending', 'ATT'),
   ('inventory.pos_deduction_pending', 'INV');
+
+-- True when neither ALL nor p_area changed since p_since (minus the 2-minute clock margin). With both
+-- ON now, that means push stayed ON for the whole period. p_since NULL = nothing to check.
+create function notification_private.push_scopes_steady_since(p_area text, p_since timestamptz) returns boolean
+language sql stable security definer set search_path = pg_catalog, public as $$
+  select p_since is null or not exists (
+    select 1 from notification_private.push_scope_audit a
+    where a.scope_code in ('ALL', p_area) and a.changed_at > p_since - interval '2 minutes')
+$$;
 
 -- ---------------------------------------------------------------------------------------------
 -- Enqueue (replaced): same contract + ALL and area switches ON; stores their generations.
@@ -120,6 +152,8 @@ begin
     on s.user_id = r.user_id and s.status = 'active' and s.expires_at > now()
   cross join lateral notification_private.actor(r.user_id) a
   where notification_private.can_push(t.access_roles, p.enabled, p.push_enabled, p.rules, a.id, a.role, a.part)
+    -- 04A-FINAL: a delayed event whose business fact predates an OFF period is never pushed.
+    and notification_private.push_scopes_steady_since(ta.area_code, n.occurred_at)
   on conflict on constraint push_deliveries_unique do nothing;
   return null;
 end $$;
@@ -245,6 +279,75 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------------------------------
+-- 04A-FINAL writer contract: notification_upsert_v1 + p_occurred_at (business fact time from the
+-- writer's persisted source evidence; NULL = now). Same statuses, dedupe, advisory lock, recipients
+-- and atomic enqueue as v1 (v1 is unchanged). Re-observing an open event never changes occurred_at.
+-- ---------------------------------------------------------------------------------------------
+
+create function public.notification_upsert_v2(p_type_code text, p_dedupe_key text, p_payload jsonb, p_occurred_at timestamptz)
+returns jsonb language plpgsql security definer set search_path = pg_catalog, public as $$
+declare
+  v_type notification_private.types; v_policy notification_private.policies;
+  v_severity text; v_id bigint; v_inserted boolean; v_count integer;
+begin
+  select * into v_type from notification_private.types where code = p_type_code;
+  if not found then return jsonb_build_object('status', 'unknown_type'); end if;
+  if p_payload is null or jsonb_typeof(p_payload) <> 'object'
+    or exists (select 1 from jsonb_object_keys(p_payload) k where k not in
+      ('severity', 'titleKo', 'titleVi', 'bodyKo', 'bodyVi', 'subjectType', 'subjectId', 'href')) then
+    return jsonb_build_object('status', 'invalid_input');
+  end if;
+  if exists (select 1 from jsonb_each(p_payload) e where jsonb_typeof(e.value) not in ('string', 'null')) then
+    return jsonb_build_object('status', 'invalid_input');
+  end if;
+  if p_occurred_at is not null and not isfinite(p_occurred_at) then return jsonb_build_object('status', 'invalid_input'); end if;
+  v_severity := coalesce(p_payload ->> 'severity', v_type.default_severity);
+
+  begin
+    -- 1) Re-observation of the open event: never touches recipients/read state or occurred_at.
+    update notification_private.notifications n set
+      last_observed_at = greatest(n.last_observed_at, now()),
+      observation_count = n.observation_count + 1,
+      severity = v_severity,
+      body_ko = case when p_payload ? 'bodyKo' then p_payload ->> 'bodyKo' else n.body_ko end,
+      body_vi = case when p_payload ? 'bodyVi' then p_payload ->> 'bodyVi' else n.body_vi end
+    where n.type_code = p_type_code and n.dedupe_key = p_dedupe_key and n.status = 'open'
+    returning n.id into v_id;
+    if v_id is not null then return jsonb_build_object('status', 'observed', 'id', v_id); end if;
+
+    select * into v_policy from notification_private.policies where type_code = p_type_code;
+    if not found or not v_policy.enabled then return jsonb_build_object('status', 'disabled'); end if;
+
+    -- 2) Atomic first observation; a concurrent winner turns this into an observation.
+    --    The advisory lock (held until commit) serializes id allocation with commit order.
+    perform pg_advisory_xact_lock(20261126, 1);
+    insert into notification_private.notifications as n (type_code, domain, dedupe_key, severity, title_ko, title_vi,
+      body_ko, body_vi, subject_type, subject_id, href, policy_revision, occurred_at)
+    values (p_type_code, v_type.domain, p_dedupe_key, v_severity, p_payload ->> 'titleKo', p_payload ->> 'titleVi',
+      p_payload ->> 'bodyKo', p_payload ->> 'bodyVi', p_payload ->> 'subjectType', p_payload ->> 'subjectId',
+      p_payload ->> 'href', v_policy.revision, case when p_occurred_at is not null then least(p_occurred_at, now()) end)
+    on conflict (type_code, dedupe_key) where status = 'open' do update set
+      last_observed_at = greatest(n.last_observed_at, now()),
+      observation_count = n.observation_count + 1,
+      severity = excluded.severity
+    returning n.id, (n.xmax = 0) into v_id, v_inserted;
+  exception
+    when check_violation or not_null_violation or string_data_right_truncation then
+      return jsonb_build_object('status', 'invalid_input');
+  end;
+  if not v_inserted then return jsonb_build_object('status', 'observed', 'id', v_id); end if;
+
+  insert into notification_private.recipients (notification_id, user_id)
+  select v_id, a.id from public.users u
+  cross join lateral notification_private.actor(u.id) a
+  where notification_private.can_see(v_type.access_roles, true, true, v_policy.rules,
+    a.id, a.role, a.part);
+  get diagnostics v_count = row_count;
+  update notification_private.notifications set recipient_count = v_count where id = v_id;
+  return jsonb_build_object('status', 'created', 'id', v_id, 'recipientCount', v_count);
+end $$;
+
+-- ---------------------------------------------------------------------------------------------
 -- Policy administration (owner/master)
 -- ---------------------------------------------------------------------------------------------
 
@@ -310,7 +413,9 @@ revoke all on all functions in schema notification_private from public, anon, au
 revoke all on function public.notification_push_claim_v1(bigint, integer, integer) from public, anon, authenticated;
 revoke all on function public.notification_push_scope_list_v1(bigint) from public, anon, authenticated;
 revoke all on function public.notification_push_scope_update_v1(bigint, text, integer, boolean) from public, anon, authenticated;
+revoke all on function public.notification_upsert_v2(text, text, jsonb, timestamptz) from public, anon, authenticated;
 
 grant execute on function public.notification_push_claim_v1(bigint, integer, integer) to service_role;
 grant execute on function public.notification_push_scope_list_v1(bigint) to service_role;
 grant execute on function public.notification_push_scope_update_v1(bigint, text, integer, boolean) to service_role;
+grant execute on function public.notification_upsert_v2(text, text, jsonb, timestamptz) to service_role;

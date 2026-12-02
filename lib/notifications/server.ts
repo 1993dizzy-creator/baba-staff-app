@@ -112,11 +112,21 @@ export type NotificationWriteInput = {
   subjectId?: string | null;
   /** Internal app path only (validated here and by the DB). */
   href?: string | null;
+  /**
+   * 04A-FINAL: when the business fact happened, from the writer's PERSISTED source evidence (e.g. 02-A
+   * pos_sales_receipts.inventory_deduction_shortage_detected_at), for events created later than the
+   * fact (recovery / deferred create). The DB then queues no push if the store-wide or area push
+   * switch changed since then. Omit for events created when the fact is observed.
+   */
+  occurredAt?: string | null;
 };
 export type NotificationWriteResult =
   | { status: "created"; id: number; recipientCount: number }
   | { status: "observed"; id: number }
   | { status: "disabled" | "unknown_type" | "invalid_input" | "not_installed" | "failed" };
+
+const UPSERT_V2_RETRY_MS = 30 * 60 * 1000;
+let upsertV2MissingUntil = 0;
 
 /**
  * push (01-B): "after" (default) sends the new event's Web Push deliveries with Next.js after(),
@@ -134,7 +144,17 @@ export async function upsertNotification(
   for (const key of ["severity", "bodyKo", "bodyVi", "subjectType", "subjectId", "href"] as const) {
     if (input[key] !== undefined) payload[key] = input[key];
   }
-  const outcome = await callRpc("notification_upsert_v1", { p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload }, options.timeoutMs);
+  const occurredAt = input.occurredAt ?? null;
+  if (occurredAt !== null && (typeof occurredAt !== "string" || !Number.isFinite(Date.parse(occurredAt)))) return { status: "invalid_input" };
+  const args = { p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload };
+  let outcome: RpcOutcome | null = null;
+  if (occurredAt !== null && Date.now() >= upsertV2MissingUntil) {
+    outcome = await callRpc("notification_upsert_v2", { ...args, p_occurred_at: occurredAt }, options.timeoutMs);
+    // 04A not applied: there are no store-wide / area switches (nothing to guard), so the 01-A
+    // contract is used. Remembered per process for 30 min (one failed call, then v1 directly).
+    if (outcome.kind === "missing") { upsertV2MissingUntil = Date.now() + UPSERT_V2_RETRY_MS; outcome = null; }
+  }
+  outcome ??= await callRpc("notification_upsert_v1", args, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" };
   if (outcome.kind === "failed") return { status: "failed" };
   const result = outcome.data as NotificationWriteResult;

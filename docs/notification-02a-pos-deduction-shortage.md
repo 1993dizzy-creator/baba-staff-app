@@ -55,6 +55,9 @@ receipt write, no index, no default (catalog-only ALTER). Receipts held before t
    - the receipt has no applied workflow row that the cron's own preview did not see (ids from the rows that preview
      already fetched; set comparison, no clock, no reliance on row id order).
    Two indexed reads in parallel (receipt PK; `pos_inventory_deduction_receipts_receipt_idx`) before the creates.
+   04A-FINAL: the create passes the marker as the business fact time (`notification_upsert_v2` `occurredAt`), so a
+   create recovered after a store-wide / INV push OFF period makes the in-app event but queues no push
+   (docs/notification-04a-push-scope.md).
    Not current → not created this run (`staleDetection`); the marker keeps it, the next run's preview decides from the
    deduction history (a deducted receipt becomes terminal and the marker is cleared). Display data comes from the same
    run's preview.

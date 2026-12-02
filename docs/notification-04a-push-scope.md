@@ -1,4 +1,4 @@
-# BABA-NOTIFICATION-04A — store-wide and per-area business push switches
+# BABA-NOTIFICATION-04A(-FINAL) — store-wide and per-area business push switches
 
 Status: code on main. **Production DB not applied** (GPT review of the GitHub SQL + Owner approval → GPT applies):
 
@@ -56,6 +56,30 @@ Limit (inherent, reported): a row already claimed (`sending`) before the OFF com
 may still be sent (claim age ≤ 20 s, send ≤ 12 s); a message already accepted by the push service cannot be recalled.
 No lock is held across the network call; saving a switch locks only its own scope row and never waits for a claim.
 
+## Delayed business events (04A-FINAL)
+
+Generations protect rows queued **before** an OFF. A writer may also create an event long **after** the business fact
+(02-A recovers a failed / deferred create from its persisted marker): queued after an OFF → ON cycle, it would get the
+new generation and push a fact that happened while push was OFF. FINAL closes this inside the same (still unapplied)
+migration file, so 04A can never be applied without it:
+
+- Common contract: `notifications.occurred_at` = business fact time from the writer's **persisted source evidence**,
+  passed via `notification_upsert_v2(type, key, payload, occurredAt)` (service_role only; a future value is clamped to
+  now; `infinity` refused). NULL = the fact is the creation itself (`notification_upsert_v1` unchanged; every 01-A
+  writer). `first_observed_at` keeps its meaning (creation); TTL (1 h from creation), dedupe, re-observation (never
+  changes `occurred_at`) and resolution are unchanged.
+- 02-A passes `occurredAt = pos_sales_receipts.inventory_deduction_shortage_detected_at` (the marker the run re-read
+  unchanged just before the create). Future writers pass their own persisted evidence (e.g. a request's created time).
+- Enqueue (atomic, the event's transaction): with `occurred_at` set, `push_scopes_steady_since(area, occurred_at)`
+  requires no `push_scope_audit` row for `ALL` or the area after `occurred_at − 2 min` (the 02-A app/DB clock
+  margin; index `push_scope_audit_scope_time_idx`). Both ON now + any change in the window ⇒ an OFF period existed. The
+  event, its recipients, in-app list / read / resolve follow the business policy as before.
+  A change committed after the enqueue's snapshot is still stopped at the claim by the generations.
+- Conservative edge: a fact within 2 minutes of a switch change is not pushed (in-app only).
+- Reads only the push history (`push_scope_audit`), never the business occurrence history (`policy_audit`).
+- App before 04A is applied: `notification_upsert_v2` is missing → the writer falls back to v1 (one failed call per
+  process per 30 min). Without 04A there are no upper switches, so there is nothing to guard.
+
 Per-type `push_enabled` keeps its 01-B behavior (current-value gate at claim); it is not changed here.
 
 ## Administration and audit
@@ -96,5 +120,7 @@ screen/API (`/admin/sales/receipts`) allows owner/master/manager only. A leader 
 the event and could not open it. 02-B must resolve this (Owner decision: narrow the recipients or open the screen)
 before the type is enabled. The type policy stays OFF.
 
-Tests: `tests/notifications-push-scope-db.test.mjs`, `-api`, `-browser`, `-concurrency`;
+Tests: `tests/notifications-push-scope-db.test.mjs`, `-api`, `-browser`, `-concurrency` (FINAL: delayed creates racing
+switch changes on real PostgreSQL), `tests/notifications-pos-shortage-cron.test.mjs` (02-A recovery after ALL / INV
+OFF → ON: in-app event, no push row);
 `BABA_NOTIFICATION_WITH_04A=1` re-runs `notifications-push-db`, `-push-concurrency`, `-push-plan` on top of 04A.

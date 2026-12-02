@@ -12,7 +12,7 @@ import { posix } from 'node:path';
 import ts from 'typescript';
 import { PGlite } from '@electric-sql/pglite';
 import {
-  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, posReceiptsSql,
+  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, SCOPE_MIGRATION_FILE, posReceiptsSql,
 } from './helpers/notification-fixture.mjs';
 
 const TYPE = 'inventory.pos_deduction_pending';
@@ -27,13 +27,19 @@ function load(path, deps) {
   return m.exports;
 }
 
-async function notificationDb({ recovery = true, enabled = true } = {}) {
+async function notificationDb({ recovery = true, enabled = true, scope = false } = {}) {
   const pg = new PGlite();
   await pg.exec(baseSql);
   for (const file of [MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
   if (recovery) {
     await pg.exec(posReceiptsSql);
     for (const file of [RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
+  }
+  if (scope) {
+    // 04A (+ FINAL): store-wide / area push switches; the owner has one active device.
+    await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+    await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
+      values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
   }
   if (enabled) {
     // enabled long ago (no audit row = the current state is the history)
@@ -45,6 +51,7 @@ async function notificationDb({ recovery = true, enabled = true } = {}) {
 
 const SIG = {
   notification_upsert_v1: [['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_payload', 'jsonb']],
+  notification_upsert_v2: [['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_payload', 'jsonb'], ['p_occurred_at', 'timestamptz']],
   notification_resolve_v1: [['p_notification_id', 'bigint'], ['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_reason', 'text'], ['p_evidence', 'jsonb']],
   notification_occurrence_state_v2: [['p_type_code', 'text'], ['p_items', 'jsonb'], ['p_exclude_keys', 'text[]'], ['p_sweep_limit', 'integer']],
 };
@@ -898,4 +905,80 @@ test('FINAL-3 load: freshness = 2 parallel indexed reads before and after create
   } finally {
     Object.assign(writer.SHORTAGE_SYNC_LIMITS, saved);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// 04A-FINAL: a create delayed past a store-wide / INV push OFF period queues no push.
+// ---------------------------------------------------------------------------------------------
+const deliveriesOf = pg => pg.query('select d.notification_id::int n, d.status from notification_private.push_deliveries d order by d.id').then(r => r.rows);
+const toggleScope = async (pg, code) => {
+  for (const on of [false, true]) {
+    const [{ revision }] = (await pg.query('select revision from notification_private.push_scopes where code=$1', [code])).rows;
+    const [{ r }] = (await pg.query('select public.notification_push_scope_update_v1($1, $2, $3, $4) r', [U.owner, code, revision, on])).rows;
+    assert.equal(r.status, 'ok');
+  }
+};
+const occurred = pg => pg.query('select occurred_at, first_observed_at from notification_private.notifications order by id').then(r => r.rows);
+
+for (const code of ['ALL', 'INV']) {
+  test(`04A-FINAL ${code} push OFF -> ON after the detection, create recovered later: in-app event, no push row`, async () => {
+    const pg = await notificationDb({ scope: true });
+    const rows = [receipt(1)];
+    const states = { 1: { kind: 'shortage' } };
+    let failCreates = true;
+    const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v2' && failCreates ? 'throw' : null });
+    const pushed = [];
+    const { cron } = loadCron(h.db, engine(rows, states), pushed);
+    await run(cron);
+    assert.deepEqual(await events(pg), []);
+    const marker = rows[0][MARKER];
+    assert.ok(marker, 'first detection persisted');
+    await toggleScope(pg, code); // push OFF period after the detection, ON again before the recovery
+    failCreates = false; later(rows);
+    await run(cron);
+    const [e] = await events(pg);
+    assert.equal(e.status, 'open', 'the business event is created (business policy enabled throughout)');
+    assert.equal(e.recipient_count, 4, 'in-app recipients as before');
+    assert.deepEqual(await deliveriesOf(pg), [], 'no push for a fact from before the OFF period');
+    const [o] = await occurred(pg);
+    assert.equal(o.occurred_at.toISOString(), new Date(marker).toISOString(), 'occurred_at = the persisted marker');
+    assert.ok(o.first_observed_at > o.occurred_at, 'first_observed_at keeps its meaning (creation)');
+    // Re-observations never queue later; a real recurrence after resolution is a new fact.
+    later(rows); await run(cron);
+    assert.deepEqual(await deliveriesOf(pg), []);
+  });
+}
+
+test('04A-FINAL control: recovered create with no switch change since the detection is pushed; fresh detection is pushed', async () => {
+  const pg = await notificationDb({ scope: true });
+  // A switch change long before the detection does not matter (backdated history rows).
+  await pg.query(`insert into notification_private.push_scope_audit (scope_code, revision, before_state, after_state, actor_user_id, changed_at)
+    values ('INV', 2, '{"pushEnabled":true}', '{"pushEnabled":false}', 1, now() - interval '2 hours'),
+           ('INV', 3, '{"pushEnabled":false}', '{"pushEnabled":true}', 1, now() - interval '1 hour')`);
+  const rows = [receipt(1), receipt(2)];
+  const states = { 1: { kind: 'shortage' }, 2: { kind: 'ok' } };
+  let failCreates = true;
+  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v2' && failCreates ? 'throw' : null });
+  const { cron } = loadCron(h.db, engine(rows, states), []);
+  await run(cron);
+  failCreates = false; later(rows);
+  await run(cron);
+  assert.equal((await deliveriesOf(pg)).length, 1, 'recovered create, push stayed ON: pushed');
+  // receipt 2 runs into a shortage now: real-time first detection, pushed once.
+  states[2] = { kind: 'shortage' }; rows[1].inventory_deduction_auto_eligible_at = new Date().toISOString(); later(rows);
+  await run(cron);
+  const ds = await deliveriesOf(pg);
+  assert.equal(ds.length, 2, JSON.stringify(ds));
+  assert.equal(new Set(ds.map(d => d.n)).size, 2, 'one row per event and device');
+});
+
+test('04A-FINAL without the 04A DB: one failed v2 call, then the 01-A upsert; events created as before', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1), receipt(2)];
+  const states = { 1: { kind: 'shortage' }, 2: { kind: 'shortage' } };
+  const h = harness(pg, rows);
+  const { cron } = loadCron(h.db, engine(rows, states), []);
+  await run(cron);
+  assert.equal((await events(pg)).length, 2);
+  assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v1', 'notification_upsert_v1']);
 });
