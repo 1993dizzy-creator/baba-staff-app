@@ -587,6 +587,8 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
   receiptIds?: number[];
 }, options?: {
   rawPreview?: InventoryDeductionPreview | Promise<InventoryDeductionPreview>;
+  /** Optional: once aborted, no further query is issued (checked between phases and pages). */
+  signal?: AbortSignal;
 }) {
   if (!isBusinessDate(input.businessDateFrom) || !isBusinessDate(input.businessDateTo)) {
     throw new Error("businessDateFrom and businessDateTo must use YYYY-MM-DD format.");
@@ -602,6 +604,7 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
     receiptIds,
   });
   const fetchedReceiptIds = receipts.map((receipt) => Number(receipt.id));
+  options?.signal?.throwIfAborted();
   const previewPromise =
     options?.rawPreview
       ? Promise.resolve(options.rawPreview)
@@ -610,7 +613,7 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
           businessDateFrom: input.businessDateFrom,
           businessDateTo: input.businessDateTo,
           receiptIds: fetchedReceiptIds,
-        })
+        }, options?.signal ? { signal: options.signal } : undefined)
       : Promise.resolve({ receipts: [] } as unknown as InventoryDeductionPreview);
   const [lines, preview, deductions, deductionReceipts] = await Promise.all([
     fetchLines(fetchedReceiptIds),

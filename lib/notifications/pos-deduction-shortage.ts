@@ -1,4 +1,5 @@
 import "server-only";
+import { supabaseServer } from "@/lib/supabase/server";
 import {
   buildUnifiedInventoryDeductionPreview,
   type StockShortageItem,
@@ -10,7 +11,7 @@ import {
   type NotificationWriteInput,
 } from "./server.ts";
 
-// BABA-NOTIFICATION-02A(-FINAL): POS receipt held back by an actual stock shortage.
+// BABA-NOTIFICATION-02A(-FINAL, -FINAL-2): POS receipt held back by an actual stock shortage.
 //
 // Event identity: one POS receipt (stable id) -> dedupe key "receipt:<id>:stock". Shortage amounts
 // and the receipt fingerprint are display data only, so they never create a second event.
@@ -20,17 +21,28 @@ import {
 // by the same UPDATE once the hold is no longer a shortage). Receipts held before that column existed
 // have no marker and are never back-filled.
 //
+// Occurrence rule (FINAL-2, no clock tolerance): an event is created when no occurrence is OPEN.
+// Only this writer resolves, and only on evidence that the receipt needs no further deduction, so a
+// resolved occurrence means its hold ended: a hold seen after that is a real recurrence, however
+// soon it comes. A lost create (response lost) left an OPEN occurrence, so it is never duplicated.
+//
+// Freshness without locks: the receipt's updated_at (DB trigger, now()) changes on every receipt
+// write, including a manual deduction, a POS edit and every later cron finalize. The finalize that
+// recorded the hold returns it; a create needs the row to still carry exactly that updated_at, the
+// same marker and a shortage status (ONE indexed read just before the creates). A change in between
+// = not created now; the marker keeps it recoverable on the next run. After the creates, ONE more
+// read: a receipt written meanwhile has its new occurrence re-verified (existing preview) and
+// resolved when nothing is left to deduct. No row lock is taken and nothing waits on Web Push.
+//
 // Per run, after every receipt is settled, within a time budget:
-//  1. ONE read (notification_occurrence_state_v1): open occurrence / newest occurrence / policy
-//     enabled at the detection time for every involved key, plus a bounded sample of open events
-//     whose receipt left the candidate list (lost resolutions).
-//  2. ONE verification read of the receipts' CURRENT deduction state (existing unified preview),
-//     taken after step 1, so an occurrence id from step 1 is always older than the evidence.
-//  3. Create only when the receipt is still in a shortage hold, has a marker, no open event, no event
-//     created for this detection, and the policy was enabled when it was detected. Resolve only an
-//     occurrence id from step 1 whose receipt now needs no deduction (no_op: applied / canceled /
-//     nothing to move). Lookup or verification failure, a timeout, or a receipt missing from the
-//     candidate list never resolves anything.
+//  1. ONE read (notification_occurrence_state_v2): open occurrence per key + policy enabled from the
+//     detection up to now, and a bounded sample of open events whose receipt left the candidate list.
+//  2. Resolve an open occurrence of a receipt the cron itself just finalized as terminal when the
+//     occurrence is older than that write (both DB clock) - no extra read. Anything else (sweep,
+//     manual apply, an occurrence not provably older) is resolved only after ONE verification read of
+//     the receipts' current deduction state (existing unified preview), taken after step 1, and only
+//     when that state needs no deduction. The verification is skipped when nothing needs it and is
+//     aborted at the budget (no further query is issued).
 // Anything not reached within the budget stays recoverable: the marker keeps a lost create pending
 // for the next run, and the open event keeps a lost resolution in the next sweep.
 
@@ -51,24 +63,43 @@ export type ShortageMarker = {
   detectedAt: string;
   /** The receipt's own business date (from the receipt row), never the cron argument. */
   businessDate: string | null;
+  /** updated_at returned by the finalize write that recorded this hold (DB trigger clock). */
+  observedUpdatedAt: string;
+  /** Display data from the same run's preview (execute-time shortages have no item list). */
+  refNo: string | null;
+  items: StockShortageItem[];
+};
+
+/** A terminal finalize write of this cron run (applied / no-op / cancel rollback). */
+export type TerminalWrite = {
+  receiptId: number;
+  /** updated_at returned by that write (DB trigger clock). */
+  writtenAt: string;
+  /** An active stock movement exists after that write (otherwise nothing was needed / rolled back). */
+  applied: boolean;
 };
 
 export type ShortageSyncSummary = {
   state: "skipped" | "ok" | "not_installed" | "failed" | "invalid_input" | "error";
+  /** Receipt row read before / after the creates. */
+  rowCheck: "skipped" | "ok" | "failed";
   verify: "skipped" | "ok" | "failed" | "timeout";
   created: number;
   alreadyOpen: number;
-  alreadyNotified: number;
-  policyOffAtDetection: number;
+  policyOffSinceDetection: number;
   staleDetection: number;
   disabled: number;
   createFailed: number;
+  racedAfterCreate: number;
   resolved: number;
   alreadyResolved: number;
   stillPending: number;
   resolveFailed: number;
   deferred: number;
   rpcCalls: number;
+  /** Receipt row reads (PostgREST) and preview verification reads issued by this phase. */
+  rowReads: number;
+  previewReads: number;
 };
 
 export const SHORTAGE_SYNC_LIMITS = {
@@ -79,8 +110,6 @@ export const SHORTAGE_SYNC_LIMITS = {
   maxVerify: 100,
   /** A call is only started with at least this much budget left. */
   minCallMs: 500,
-  /** Same margin as the DB function: a small app/DB clock difference never flips a decision. */
-  marginMs: 2 * 60 * 1000,
 } as const;
 
 const BUSINESS_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -148,53 +177,81 @@ export function buildShortageNotification(detection: {
 }
 
 type VerifiedReceipt = {
-  stockShortage: boolean;
-  /** Still waiting to be (re)applied: an execute-time shortage (reprocess) is only visible there. */
-  canExecute: boolean;
   noDeductionNeeded: boolean;
   activeDeductionCount: number;
-  refNo: string | null;
-  items: StockShortageItem[];
 };
 
 /** Current deduction state from the existing unified preview (receipt, lines, deduction history). */
-async function verifyReceipts(receiptIds: number[]) {
+async function verifyReceipts(receiptIds: number[], signal: AbortSignal) {
   const preview = await buildUnifiedInventoryDeductionPreview({
     businessDateFrom: "1970-01-01",
     businessDateTo: "2999-12-31",
     receiptIds,
-  });
+  }, { signal });
   return new Map<number, VerifiedReceipt>(preview.receipts.map((receipt) => [receipt.receiptId, {
-    stockShortage: receipt.stockShortage === true,
-    canExecute: receipt.canExecute === true,
     noDeductionNeeded: receipt.operationType === "no_op" && receipt.stockShortage !== true,
     activeDeductionCount: receipt.activeDeductionCount ?? 0,
-    refNo: receipt.refNo ?? null,
-    items: receipt.stockShortageItems ?? [],
   }]));
 }
 
-function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | typeof TIMEOUT> {
-  if (ms <= 0) return Promise.resolve(TIMEOUT);
+type ReceiptRowState = { updatedAt: string | null; pendingStatus: string | null; marker: string | null };
+
+/** One primary-key read of the receipts' current queue state (no lock, bounded by the budget). */
+async function readReceiptRows(receiptIds: number[], timeoutMs: number) {
+  if (timeoutMs <= 0) return null;
+  try {
+    const { data, error } = await supabaseServer
+      .from("pos_sales_receipts")
+      .select("id, updated_at, inventory_deduction_pending_status, inventory_deduction_shortage_detected_at")
+      .in("id", receiptIds)
+      .abortSignal(AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
+    if (error || !Array.isArray(data)) return null;
+    return new Map<number, ReceiptRowState>((data as Array<Record<string, unknown>>).map((row) => [Number(row.id), {
+      updatedAt: typeof row.updated_at === "string" ? row.updated_at : null,
+      pendingStatus: typeof row.inventory_deduction_pending_status === "string" ? row.inventory_deduction_pending_status : null,
+      marker: typeof row.inventory_deduction_shortage_detected_at === "string" ? row.inventory_deduction_shortage_detected_at : null,
+    }]));
+  } catch {
+    return null;
+  }
+}
+
+const sameInstant = (left: string | null, right: string | null) =>
+  left !== null && right !== null && Number.isFinite(Date.parse(left)) && Date.parse(left) === Date.parse(right);
+
+/** The receipt row still records exactly the hold this run's finalize wrote (nothing written since). */
+function isUnchangedHold(row: ReceiptRowState | undefined, entry: ShortageMarker) {
+  return row !== undefined
+    && row.updatedAt === entry.observedUpdatedAt
+    && sameInstant(row.marker, entry.detectedAt)
+    && isShortagePendingStatus(row.pendingStatus);
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T | typeof TIMEOUT> {
+  if (ms <= 0) { onTimeout(); return Promise.resolve(TIMEOUT); }
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     promise.finally(() => clearTimeout(timer)),
-    new Promise<typeof TIMEOUT>((resolve) => { timer = setTimeout(() => resolve(TIMEOUT), ms); }),
+    new Promise<typeof TIMEOUT>((resolve) => { timer = setTimeout(() => { onTimeout(); resolve(TIMEOUT); }, ms); }),
   ]);
 }
 const TIMEOUT = Symbol("timeout");
 
 const emptySummary = (): ShortageSyncSummary => ({
-  state: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, alreadyNotified: 0, policyOffAtDetection: 0,
-  staleDetection: 0, disabled: 0, createFailed: 0, resolved: 0, alreadyResolved: 0, stillPending: 0,
-  resolveFailed: 0, deferred: 0, rpcCalls: 0,
+  state: "skipped", rowCheck: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, policyOffSinceDetection: 0,
+  staleDetection: 0, disabled: 0, createFailed: 0, racedAfterCreate: 0, resolved: 0, alreadyResolved: 0,
+  stillPending: 0, resolveFailed: 0, deferred: 0, rpcCalls: 0, rowReads: 0, previewReads: 0,
 });
+
+type ResolveEntry = { id: number; key: string; receiptId: number; evidence: "verify" | { terminal: TerminalWrite } };
 
 export async function syncPosDeductionShortageNotifications(input: {
   /** Receipts whose finalize this run confirmed a shortage hold with a marker (first or repeat). */
   shortages: ShortageMarker[];
-  /** Receipts this run (or a manual apply) confirmed as needing no further deduction. */
+  /** Receipts reported as needing no further deduction WITHOUT a confirmed cron write (manual apply). */
   clearedReceiptIds: number[];
+  /** Terminal finalize writes confirmed by this cron run. */
+  terminalWrites?: TerminalWrite[];
   /** Every receipt the caller handles itself this run (excluded from the open-event sweep). */
   handledReceiptIds: number[];
   sweep?: boolean;
@@ -206,9 +263,14 @@ export async function syncPosDeductionShortageNotifications(input: {
   const summary = emptySummary();
   try {
     const shortageByKey = new Map(input.shortages.map((entry) => [shortageDedupeKey(entry.receiptId), entry]));
-    const clearedKeys = Array.from(new Set(input.clearedReceiptIds.map(shortageDedupeKey))).filter((key) => !shortageByKey.has(key));
+    const terminalByKey = new Map((input.terminalWrites ?? [])
+      .map((entry) => [shortageDedupeKey(entry.receiptId), entry] as const)
+      .filter(([key]) => !shortageByKey.has(key)));
+    const clearedKeys = Array.from(new Set(input.clearedReceiptIds.map(shortageDedupeKey)))
+      .filter((key) => !shortageByKey.has(key) && !terminalByKey.has(key));
     const items = [
       ...Array.from(shortageByKey.entries()).map(([key, entry]) => ({ key, since: entry.detectedAt })),
+      ...Array.from(terminalByKey.keys()).map((key) => ({ key, since: null })),
       ...clearedKeys.map((key) => ({ key, since: null })),
     ].slice(0, 200);
     const sweepLimit = input.sweep === false ? 0 : limits.sweepLimit;
@@ -223,88 +285,114 @@ export async function syncPosDeductionShortageNotifications(input: {
     if (state.status !== "ok") return summary;
 
     const toCreate: ShortageMarker[] = [];
+    const toResolve: ResolveEntry[] = [];
     for (const item of state.items) {
+      const receiptId = Number(item.key.match(KEY_PATTERN)?.[1]);
       const shortage = shortageByKey.get(item.key);
-      if (!shortage) continue;
-      if (item.openId) { summary.alreadyOpen += 1; continue; }
-      const detectedAt = Date.parse(shortage.detectedAt);
-      const latest = item.latestFirstObservedAt ? Date.parse(item.latestFirstObservedAt) : null;
-      if (!Number.isFinite(detectedAt) || (latest !== null && latest >= detectedAt - limits.marginMs)) {
-        summary.alreadyNotified += 1;
+      if (shortage) {
+        if (item.openId) { summary.alreadyOpen += 1; continue; }
+        if (item.enabledSinceDetection !== true) { summary.policyOffSinceDetection += 1; continue; }
+        toCreate.push(shortage);
         continue;
       }
-      if (item.enabledAtSince !== true) { summary.policyOffAtDetection += 1; continue; }
-      toCreate.push(shortage);
-    }
-    const toResolve: Array<{ id: number; key: string; receiptId: number }> = [];
-    for (const item of state.items) {
-      if (item.openId && clearedKeys.includes(item.key)) {
-        toResolve.push({ id: item.openId, key: item.key, receiptId: Number(item.key.match(KEY_PATTERN)?.[1]) });
-      }
+      if (!item.openId || !(receiptId > 0)) continue;
+      const terminal = terminalByKey.get(item.key);
+      const openedAt = item.openFirstObservedAt ? Date.parse(item.openFirstObservedAt) : NaN;
+      const writtenAt = terminal ? Date.parse(terminal.writtenAt) : NaN;
+      // Strictly older than this run's terminal write (same DB clock): that write is the evidence.
+      // Equal or unknown -> re-verified like every other resolution.
+      const evidence = terminal && Number.isFinite(openedAt) && Number.isFinite(writtenAt) && openedAt < writtenAt
+        ? { terminal } : "verify" as const;
+      toResolve.push({ id: item.openId, key: item.key, receiptId, evidence });
     }
     for (const open of state.sweep) {
       const receiptId = Number(open.key.match(KEY_PATTERN)?.[1]);
-      if (receiptId > 0) toResolve.push({ id: open.id, key: open.key, receiptId });
+      if (receiptId > 0) toResolve.push({ id: open.id, key: open.key, receiptId, evidence: "verify" });
     }
 
+    // --- creates: freshness of the recorded hold, then the create, then one race re-check ---------
     const creates = toCreate.slice(0, limits.maxCreates);
-    const resolves = toResolve.slice(0, limits.maxResolves);
-    summary.deferred += toCreate.length - creates.length + toResolve.length - resolves.length;
-    const verifyIds = Array.from(new Set([...creates, ...resolves].map((entry) => entry.receiptId))).slice(0, limits.maxVerify);
-    if (verifyIds.length === 0) return summary;
-
-    let verified: Map<number, VerifiedReceipt>;
-    try {
-      const result = await withDeadline(verifyReceipts(verifyIds), remaining());
-      if (result === TIMEOUT) {
-        summary.verify = "timeout";
-        summary.deferred += creates.length + resolves.length;
-        return summary;
+    summary.deferred += toCreate.length - creates.length;
+    const created: Array<{ id: number; entry: ShortageMarker }> = [];
+    if (creates.length > 0) {
+      let rows: Map<number, ReceiptRowState> | null = null;
+      if (remaining() >= limits.minCallMs) {
+        summary.rowReads += 1;
+        rows = await readReceiptRows(creates.map((entry) => entry.receiptId), remaining());
       }
-      verified = result;
-      summary.verify = "ok";
-    } catch {
-      summary.verify = "failed";
-      summary.deferred += creates.length + resolves.length;
-      return summary;
+      if (!rows) {
+        summary.rowCheck = "failed";
+        summary.deferred += creates.length;
+      } else {
+        summary.rowCheck = "ok";
+        for (const [index, entry] of creates.entries()) {
+          if (remaining() < limits.minCallMs) { summary.deferred += creates.length - index; break; }
+          // Applied / edited / re-finalized / paused since the hold was recorded: not this run.
+          if (!isUnchangedHold(rows.get(entry.receiptId), entry)) { summary.staleDetection += 1; continue; }
+          const notification = buildShortageNotification({
+            receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,
+          });
+          let result = await upsertNotification(notification, { timeoutMs: remaining() });
+          summary.rpcCalls += 1;
+          // One immediate retry; the open-event unique key turns a duplicate into an observation.
+          if (result.status === "failed" && remaining() >= limits.minCallMs) {
+            result = await upsertNotification(notification, { timeoutMs: remaining() });
+            summary.rpcCalls += 1;
+          }
+          if (result.status === "created") { summary.created += 1; created.push({ id: result.id, entry }); }
+          else if (result.status === "observed") summary.alreadyOpen += 1;
+          else if (result.status === "disabled") summary.disabled += 1;
+          else summary.createFailed += 1;
+        }
+      }
+    }
+    if (created.length > 0 && remaining() >= limits.minCallMs) {
+      // A receipt written between the freshness read and the create (e.g. a manual deduction whose
+      // after() looked before this event existed): re-verify that occurrence like any resolution.
+      const after = await readReceiptRows(created.map((item) => item.entry.receiptId), remaining());
+      summary.rowReads += 1;
+      for (const item of created) {
+        const row = after?.get(item.entry.receiptId);
+        if (after && row && row.updatedAt === item.entry.observedUpdatedAt) continue;
+        summary.racedAfterCreate += 1;
+        toResolve.unshift({ id: item.id, key: shortageDedupeKey(item.entry.receiptId), receiptId: item.entry.receiptId, evidence: "verify" });
+      }
     }
 
-    for (const [index, entry] of creates.entries()) {
-      if (remaining() < limits.minCallMs) { summary.deferred += creates.length - index; break; }
-      const current = verified.get(entry.receiptId);
-      // The shortage hold this run confirmed must still be current: a shortage hold, or a receipt still
-      // waiting for the (re)apply whose execute-time shortage this run recorded. Applied / canceled /
-      // nothing to move / paused / another hold since the detection: no event (stale detection).
-      if (!current || current.noDeductionNeeded || !(current.stockShortage || current.canExecute)) {
-        summary.staleDetection += 1;
-        continue;
+    // --- resolves ------------------------------------------------------------------------------
+    const resolves = toResolve.slice(0, limits.maxResolves);
+    summary.deferred += toResolve.length - resolves.length;
+    const verifyIds = Array.from(new Set(resolves.filter((entry) => entry.evidence === "verify").map((entry) => entry.receiptId)))
+      .slice(0, limits.maxVerify);
+    let verified: Map<number, VerifiedReceipt> | null = null;
+    if (verifyIds.length > 0) {
+      const controller = new AbortController();
+      summary.previewReads += 1;
+      try {
+        const result = await withDeadline(verifyReceipts(verifyIds, controller.signal), remaining(), () => controller.abort());
+        if (result === TIMEOUT) summary.verify = "timeout";
+        else { verified = result; summary.verify = "ok"; }
+      } catch {
+        summary.verify = "failed";
       }
-      const notification = buildShortageNotification({
-        receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: current.refNo, items: current.items,
-      });
-      let result = await upsertNotification(notification, { timeoutMs: remaining() });
-      summary.rpcCalls += 1;
-      // One immediate retry; the open-event unique key turns a duplicate into an observation.
-      if (result.status === "failed" && remaining() >= limits.minCallMs) {
-        result = await upsertNotification(notification, { timeoutMs: remaining() });
-        summary.rpcCalls += 1;
-      }
-      if (result.status === "created") summary.created += 1;
-      else if (result.status === "observed") summary.alreadyOpen += 1;
-      else if (result.status === "disabled") summary.disabled += 1;
-      else summary.createFailed += 1;
     }
 
     for (const [index, entry] of resolves.entries()) {
       if (remaining() < limits.minCallMs) { summary.deferred += resolves.length - index; break; }
-      const current = verified.get(entry.receiptId);
-      if (!current?.noDeductionNeeded) { summary.stillPending += 1; continue; }
+      let reason: string;
+      let evidence: Record<string, unknown>;
+      if (entry.evidence !== "verify") {
+        reason = entry.evidence.terminal.applied ? "deduction_applied" : "deduction_not_required";
+        evidence = { receiptId: entry.receiptId, source: "cron_terminal_write", writtenAt: entry.evidence.terminal.writtenAt };
+      } else {
+        if (!verified) { summary.deferred += 1; continue; }
+        const current = verified.get(entry.receiptId);
+        if (!current?.noDeductionNeeded) { summary.stillPending += 1; continue; }
+        reason = current.activeDeductionCount > 0 ? "deduction_applied" : "deduction_not_required";
+        evidence = { receiptId: entry.receiptId, operationType: "no_op", activeDeductionCount: current.activeDeductionCount };
+      }
       const result = await resolveNotification({
-        notificationId: entry.id,
-        typeCode: POS_DEDUCTION_TYPE,
-        dedupeKey: entry.key,
-        reason: current.activeDeductionCount > 0 ? "deduction_applied" : "deduction_not_required",
-        evidence: { receiptId: entry.receiptId, operationType: "no_op", activeDeductionCount: current.activeDeductionCount },
+        notificationId: entry.id, typeCode: POS_DEDUCTION_TYPE, dedupeKey: entry.key, reason, evidence,
       }, { timeoutMs: remaining() });
       summary.rpcCalls += 1;
       if (result.status === "resolved") summary.resolved += 1;

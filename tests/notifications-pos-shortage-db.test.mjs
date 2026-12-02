@@ -202,3 +202,111 @@ test('state RPC: sweep returns open occurrences outside the run, bounded', async
   assert.equal((await state(db, [], [], 2)).sweep.length, 2);
   assert.equal((await state(db, [], [], 0)).sweep.length, 0);
 });
+
+// ---------------------------------------------------------------------------------------------
+// 02-A-FINAL-2: notification_occurrence_state_v2 (replaces v1; open lookup only, policy since detection)
+// ---------------------------------------------------------------------------------------------
+import { STATE_V2_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
+
+async function v2Fixture() {
+  const db = await recoveryFixture();
+  await db.exec(readFileSync(STATE_V2_MIGRATION_FILE, 'utf8'));
+  return db;
+}
+const state2 = async (db, items, exclude = [], limit = 0, type = TYPE) => (await asRole(db, 'service_role',
+  'select public.notification_occurrence_state_v2($1, $2::jsonb, $3::text[], $4) r', [type, JSON.stringify(items), exclude, limit]))[0].r;
+
+test('v2 migration: service_role only, v1 dropped, the two earlier migrations stay untouched in history', async () => {
+  const db = await v2Fixture();
+  for (const role of ['anon', 'authenticated']) {
+    await assert.rejects(asRole(db, role, `select public.notification_occurrence_state_v2('${TYPE}', '[]'::jsonb, array[]::text[], 0)`), /permission denied/);
+  }
+  assert.deepEqual(await rows(db, `select proname from pg_proc where proname like 'notification_occurrence_state_v%' order by 1`), [{ proname: 'notification_occurrence_state_v2' }]);
+  const [{ definer }] = await rows(db, `select prosecdef definer from pg_proc where proname = 'notification_occurrence_state_v2'`);
+  assert.equal(definer, true);
+  assert.deepEqual(await state2(db, []), { status: 'ok', items: [], sweep: [] });
+  // input validation is the v1 contract
+  assert.equal((await state2(db, [{ key: 'bad key' }])).status, 'invalid_input');
+  assert.equal((await state2(db, [{ key: 'receipt:1:stock', since: 'not-a-time' }])).status, 'invalid_input');
+  assert.equal((await state2(db, [], [], 101)).status, 'invalid_input');
+  assert.equal((await state2(db, Array.from({ length: 201 }, (_, i) => ({ key: `receipt:${i}:stock` })))).status, 'invalid_input');
+  assert.equal((await state2(db, [], [], 0, 'unknown.type')).status, 'invalid_input');
+});
+
+test('v2: open occurrence only (no history field), read-only, recurrence visible as a new open id', async () => {
+  const db = await v2Fixture();
+  await enable(db);
+  const a = await upsert(db, 'receipt:1:stock');
+  await resolve(db, a.id, 'receipt:1:stock');
+  const b = await upsert(db, 'receipt:2:stock');
+  const before = await rows(db, 'select * from notification_private.notifications order by id');
+  const r = await state2(db, [{ key: 'receipt:1:stock', since: null }, { key: 'receipt:2:stock' }, { key: 'receipt:3:stock', since: null }]);
+  assert.deepEqual(r.items.map(i => Object.keys(i).sort()), Array(3).fill(['enabledSinceDetection', 'key', 'openFirstObservedAt', 'openId']));
+  assert.deepEqual(r.items.map(i => [i.key, i.openId, i.enabledSinceDetection]), [
+    ['receipt:1:stock', null, null], ['receipt:2:stock', b.id, null], ['receipt:3:stock', null, null]]);
+  assert.deepEqual(await rows(db, 'select * from notification_private.notifications order by id'), before, 'read-only');
+  // recurrence seconds after the resolution: a new open occurrence, reported as such
+  const again = await upsert(db, 'receipt:1:stock');
+  assert.equal((await state2(db, [{ key: 'receipt:1:stock' }])).items[0].openId, again.id);
+});
+
+test('v2: policy enabled from the detection up to now (an OFF period after the detection blocks a late send)', async () => {
+  const db = await v2Fixture();
+  assert.equal((await state2(db, [{ key: 'receipt:1:stock', since: ago(30) }])).items[0].enabledSinceDetection, false, 'seed OFF');
+  await enable(db);
+  assert.equal((await state2(db, [{ key: 'receipt:1:stock', since: ago(30) }])).items[0].enabledSinceDetection, true);
+  // OFF 20 min ago, ON 10 min ago
+  await audit(db, true, false, ago(20)); await audit(db, false, true, ago(10));
+  const at = async since => (await state2(db, [{ key: 'receipt:1:stock', since }])).items[0].enabledSinceDetection;
+  assert.equal(await at(ago(30)), false, 'held through the OFF period -> never sent later');
+  assert.equal(await at(ago(15)), false, 'detected while OFF');
+  assert.equal(await at(ago(11)), false, 'inside the margin of the ON switch');
+  assert.equal(await at(ago(5)), true, 'detected after it was back ON');
+  // app clock slightly ahead of the DB: still answered over the margin window
+  assert.equal(await at(new Date(Date.now() + 60000).toISOString()), true);
+});
+
+test('v2: sweep returns open occurrences outside the run, bounded', async () => {
+  const db = await v2Fixture();
+  await enable(db);
+  const ids = [];
+  for (let i = 1; i <= 6; i++) ids.push((await upsert(db, `receipt:${i}:stock`)).id);
+  await resolve(db, ids[5], 'receipt:6:stock');
+  const r = await state2(db, [{ key: 'receipt:1:stock' }], ['receipt:2:stock'], 10);
+  assert.deepEqual(r.sweep.map(s => s.key).sort(), ['receipt:3:stock', 'receipt:4:stock', 'receipt:5:stock']);
+  assert.equal((await state2(db, [], [], 2)).sweep.length, 2);
+});
+
+test('execution plan: v1 newest-occurrence lookup scans the history per key; v2 uses the open-event index only', async () => {
+  const db = await v2Fixture();
+  // synthetic history: 30,000 resolved occurrences of several types + 50 open shortage events
+  await db.exec(`
+    insert into notification_private.notifications (type_code, domain, dedupe_key, severity, title_ko, title_vi, status,
+      resolved_at, resolution_reason, policy_revision)
+    select case when g % 3 = 0 then '${TYPE}' else (select code from notification_private.types where code <> '${TYPE}' order by code limit 1) end,
+      'inventory', 'receipt:' || g || ':stock', 'warning', 't', 't', 'resolved', now(), 'deduction_applied', 1
+    from generate_series(1, 30000) g;
+    insert into notification_private.notifications (type_code, domain, dedupe_key, severity, title_ko, title_vi, policy_revision)
+    select '${TYPE}', 'inventory', 'receipt:' || (100000 + g) || ':stock', 'warning', 't', 't', 1 from generate_series(1, 50) g;
+    analyze notification_private.notifications;`);
+  const key = 'receipt:999999:stock'; // a receipt without any history (the common "cleared" key)
+  const plan = async sql => (await rows(db, `explain (analyze, costs off, timing off, summary off) ${sql}`)).map(r => r['QUERY PLAN']).join('\n');
+  const latest = await plan(`select n.first_observed_at from notification_private.notifications n
+    where n.type_code = '${TYPE}' and n.dedupe_key = '${key}' order by n.id desc limit 1`);
+  const open = await plan(`select n.id, n.first_observed_at from notification_private.notifications n
+    where n.type_code = '${TYPE}' and n.dedupe_key = '${key}' and n.status = 'open'`);
+  const sweep = await plan(`select n.id from notification_private.notifications n
+    where n.type_code = '${TYPE}' and n.status = 'open' order by random() limit 30`);
+  const removed = Number(latest.match(/Rows Removed by Filter: (\d+)/)?.[1] ?? 0);
+  console.log(`[02A_FINAL2_PLAN] v1-latest-per-key:\n${latest}\n[02A_FINAL2_PLAN] v2-open-per-key:\n${open}\n[02A_FINAL2_PLAN] sweep:\n${sweep}`);
+  assert.ok(removed >= 30000, `v1 newest lookup reads the whole history for a key without events (${removed} rows filtered)`);
+  assert.match(open, /Index (Only )?Scan using notifications_open_event_unique/);
+  assert.doesNotMatch(open, /Seq Scan|Rows Removed by Filter/);
+  assert.match(sweep, /notifications_open_event_unique/);
+  // the v2 function itself, 200 keys, against that history
+  const t0 = performance.now();
+  const r = await state2(db, Array.from({ length: 200 }, (_, i) => ({ key: `receipt:${900000 + i}:stock`, since: null })), [], 30);
+  const ms = performance.now() - t0;
+  assert.equal(r.status, 'ok'); assert.equal(r.sweep.length, 30);
+  console.log(`[02A_FINAL2_PLAN] v2 200 keys + sweep 30 over ${30050} rows: ${ms.toFixed(1)} ms`);
+});

@@ -1,11 +1,14 @@
-# BABA-NOTIFICATION-02A(-FINAL) — POS stock-shortage (재고 미차감) notifications
+# BABA-NOTIFICATION-02A(-FINAL, -FINAL-2) — POS stock-shortage (재고 미차감) notifications
 
 Status: code on main. **Production DB not applied** (GPT review + Owner approval → GPT applies, in order):
 
 1. `supabase/migrations/20261201163831_notification_open_occurrences_v1.sql` (02-A; kept unchanged, no longer called by the app)
-2. `supabase/migrations/20261201170428_notification_pos_shortage_recovery_v1.sql` (02-A-FINAL; required)
+2. `supabase/migrations/20261201170428_notification_pos_shortage_recovery_v1.sql` (02-A-FINAL; required, unchanged)
+3. `supabase/migrations/20261202092131_notification_occurrence_state_v2.sql` (02-A-FINAL-2; required: adds
+   `notification_occurrence_state_v2`, drops the v1 function created by (2), which nothing calls any more)
 
-Until (2) is applied the deduction cron runs exactly as before and the writer creates/resolves nothing.
+Until (2) is applied the deduction cron runs exactly as before and the writer creates/resolves nothing; until (3) is
+applied the writer's state read reports `not_installed` and it creates/resolves nothing (markers keep everything due).
 The type policy (`inventory.pos_deduction_pending`) stays OFF; this stage does not enable it.
 
 ## Scope
@@ -37,20 +40,34 @@ receipt write, no index, no default (catalog-only ALTER). Receipts held before t
 
 ## Per cron run (after every receipt is settled; budget 8 s, ≤20 creates, ≤30 resolves, sweep ≤30, verify ≤100)
 
-1. **State read** (1 RPC, read-only) `notification_occurrence_state_v1`: for each marker / cleared receipt the open
-   occurrence, the newest occurrence and whether the policy was enabled during [detected − 2 min, detected + 2 min]
-   (policy_audit history, DB side); plus a random sample of open events whose receipt is not a candidate this run.
-2. **Verification read** (existing unified preview, one batch, only when something is due) of the receipts' CURRENT
-   deduction state, taken after step 1 — so every occurrence id from step 1 is older than the evidence (no clock involved).
-3. **Create** when: marker present, no open event, no occurrence since the detection (− margin), policy enabled at the
-   detection, and the receipt is still in that hold (shortage hold, or still waiting to be re-applied for an execute-time
-   shortage). Applied / canceled / nothing to move / paused / other hold → stale detection, nothing created.
-4. **Resolve** an occurrence id from step 1 only when the verification shows `no_op` (applied or nothing to move):
-   reason `deduction_applied` (stock movement exists) or `deduction_not_required`. `notification_resolve_v1` id contract
-   unchanged (an earlier occurrence returns `already_resolved`, a recurrence is never touched).
+1. **State read** (1 RPC, read-only) `notification_occurrence_state_v2`: for each marker / terminal / cleared receipt the
+   OPEN occurrence (index `notifications_open_event_unique`), and whether the policy stayed enabled from
+   [detected − 2 min] up to now (policy_audit history, DB side); plus a random sample of open events whose receipt is not a
+   candidate this run.
+2. **Create** when: marker present, no open occurrence, policy enabled since the detection, and the receipt row still
+   carries exactly what the cron's finalize wrote — same `updated_at` (DB trigger `now()`, bumped by every receipt write
+   incl. manual deduction RPCs and POS edits), same marker, shortage status. One primary-key read before the creates.
+   Changed → not created this run (`staleDetection`); the marker keeps it for the next run, which re-decides from the
+   receipt itself. Display data (ref no, items) comes from the same run's preview.
+3. **Race re-check**: one more primary-key read after the creates. A receipt written in between (e.g. a manual deduction
+   whose `after()` looked before the event existed) has its new occurrence re-verified (step 5) and resolved when nothing is
+   left to deduct. No row lock, no transaction spans a notification call, nothing waits on Web Push.
+4. **Resolve without a read**: an open occurrence of a receipt the cron itself finalized as terminal this run, when the
+   occurrence's `first_observed_at` is strictly older than that write's `updated_at` (same DB clock). Reason
+   `deduction_applied` (active stock movement) or `deduction_not_required`.
+5. **Verification read** (existing unified preview, one batch) only for sweep / manual-apply / raced / not-provably-older
+   occurrences, taken after step 1; resolve only on `no_op`. Aborted at the budget: the preview checks the abort signal
+   between its phases and pages, so no further query is issued after the timeout.
+
+**Occurrence rule (FINAL-2, no clock tolerance).** Only this writer resolves, and only on evidence that the receipt needs
+no further deduction, so a resolved occurrence means its hold ended: a hold recorded after that is a real recurrence and
+is notified, however soon it comes (FINAL's "newest occurrence ≥ detected − 2 min" rule blocked recurrences within 2
+minutes and is removed). The same hold never creates twice: its occurrence stays OPEN until such evidence, and concurrent
+writers converge on the open-event unique key. Holds detected while the policy was OFF, or that existed during any OFF
+period since their detection, are never sent later; unmarked (pre-02-A) holds are never back-filled.
 
 Not reached within the budget/caps → still recoverable: the marker keeps the create due, the open event stays in the sweep.
-State/verification failure or timeout → nothing created or resolved this run.
+State failure / freshness-read failure / verification failure or timeout → nothing created or resolved on that basis.
 
 Manual apply (admin unified execute): `after()` runs the same writer for applied / already-processed receipts (verified,
 no sweep). If it never runs: the receipt is still a cron candidate (terminal next run) or the sweep resolves it.
@@ -62,6 +79,14 @@ no sweep). If it never runs: the receipt is still a cron candidate (terminal nex
 - Receipt queue: same calls as before (candidate read adds 2 columns; finalize returns its row and may carry the marker).
   Before migration (2): one failed candidate read per process per 30 min, then the old column list.
 - Notification RPCs per run: 1 state read always (sweep), + 1 upsert per due create, + 1 resolve per due resolve.
-  Verification read only when a create/resolve is due. Notification DB writes only on create / resolve.
+  Receipt row reads: 0 without a create, else 2 primary-key reads (before / after the creates).
+  Verification preview: 0 for creates and for the cron's own terminal resolutions; 1 batch only for sweep / manual /
+  raced occurrences. One preview ≈ 18 PostgREST requests at current catalog size (mapping validation 4, raw preview ~10,
+  unified 4; products 351, active mappings 223, recipes 6, keg mappings 10, inventory 587 → single pages), the same cost
+  as one receipt of the cron loop, which already runs one preview per candidate (≤200 per run).
+- State RPC plan (PGlite, 30,050 history rows): v1 newest-occurrence lookup = backward `notifications_pkey` scan,
+  30,050 rows filtered for a key without history, per key (200 keys: 1,241 ms); v2 = index scan on
+  `notifications_open_event_unique` per key, sweep = same index + sort of the open rows (200 keys + sweep 30: ~10 ms).
+  No new index.
 
 Tests: `tests/notifications-pos-shortage-db.test.mjs`, `tests/notifications-pos-shortage-cron.test.mjs`.

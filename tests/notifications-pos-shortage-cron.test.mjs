@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { PGlite } from '@electric-sql/pglite';
 import {
-  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, posReceiptsSql,
+  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, posReceiptsSql,
 } from './helpers/notification-fixture.mjs';
 
 const TYPE = 'inventory.pos_deduction_pending';
@@ -30,7 +30,10 @@ async function notificationDb({ recovery = true, enabled = true } = {}) {
   const pg = new PGlite();
   await pg.exec(baseSql);
   for (const file of [MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
-  if (recovery) { await pg.exec(posReceiptsSql); await pg.exec(readFileSync(RECOVERY_MIGRATION_FILE, 'utf8')); }
+  if (recovery) {
+    await pg.exec(posReceiptsSql);
+    for (const file of [RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
+  }
   if (enabled) {
     // enabled long ago (no audit row = the current state is the history)
     await pg.query(`update notification_private.policies set enabled = true, push_enabled = true,
@@ -42,7 +45,7 @@ async function notificationDb({ recovery = true, enabled = true } = {}) {
 const SIG = {
   notification_upsert_v1: [['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_payload', 'jsonb']],
   notification_resolve_v1: [['p_notification_id', 'bigint'], ['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_reason', 'text'], ['p_evidence', 'jsonb']],
-  notification_occurrence_state_v1: [['p_type_code', 'text'], ['p_items', 'jsonb'], ['p_exclude_keys', 'text[]'], ['p_sweep_limit', 'integer']],
+  notification_occurrence_state_v2: [['p_type_code', 'text'], ['p_items', 'jsonb'], ['p_exclude_keys', 'text[]'], ['p_sweep_limit', 'integer']],
 };
 
 /** Receipt queue (existing protocol) + RPCs on PGlite + call/write accounting. */
@@ -61,6 +64,7 @@ function harness(pg, rows, options = {}) {
       const q = {
         select(c) { columns = c; return q; }, update(v) { update = v; return q; },
         eq(k, v) { filters.push(r => r[k] === v); return q; }, lt(k, v) { filters.push(r => r[k] != null && r[k] < v); return q; },
+        in(k, values) { filters.push(r => values.includes(r[k])); return q; }, abortSignal() { return q; },
         not(k) { filters.push(r => r[k] != null); return q; },
         or(s) { filters.push(r => s.split(',').some(part => { const [k, op, ...v] = part.split('.'); return match(r, k, op, v.join('.')); })); return q; },
         order() { return q; }, limit() { return q; },
@@ -76,6 +80,8 @@ function harness(pg, rows, options = {}) {
               return resolve({ data: selected.map(pick), error: null });
             }
             calls.select += 1;
+            if (columns.includes('updated_at')) calls.rowRead = (calls.rowRead ?? 0) + 1;
+            if (options.rowReadFailure && columns.includes('updated_at')) return resolve({ data: null, error: { code: '57014', message: 'timeout' } });
             return resolve({ data: selected.map(pick), error: null });
           } catch (e) { return reject(e); }
         },
@@ -88,6 +94,7 @@ function harness(pg, rows, options = {}) {
         abortSignal: (signal) => new Promise((resolve, reject) => {
           signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
           (async () => {
+            if (options.beforeRpc) await options.beforeRpc(fn);
             if (options.rpcDelay) await sleep(options.rpcDelay(fn));
             if (options.rpcFailure) { const f = options.rpcFailure(fn); if (f === 'throw') throw new Error('network down'); if (f) return { data: null, error: f }; }
             const sig = SIG[fn]; assert.ok(sig, fn);
@@ -147,6 +154,7 @@ function loadCron(db, eng, pushed, notificationModule) {
   const previewModule = { buildUnifiedInventoryDeductionPreview: eng.preview };
   const writer = notificationModule ?? load('lib/notifications/pos-deduction-shortage.ts', {
     'server-only': {}, './server.ts': server, '@/lib/sales/inventory-deduction-unified-preview': previewModule,
+    '@/lib/supabase/server': { supabaseServer: db },
   });
   const cron = load('lib/sales/sales-deduction-cron-shared.ts', {
     crypto, 'next/server': { NextResponse: { json: Response.json } }, '@/lib/supabase/server': { supabaseServer: db },
@@ -167,6 +175,10 @@ const ACTOR = { id: 1, username: 'cron' };
 const run = (cron, businessDate = '2026-11-30') => cron.runSalesDeductionCron({ businessDate, actor: ACTOR });
 const events = pg => pg.query(`select id, dedupe_key, status, observation_count, resolution_reason, body_ko, body_vi, href, subject_id, recipient_count
   from notification_private.notifications order by id`).then(r => r.rows);
+/** Another writer (manual deduction RPC, POS edit) writes the receipt right after the cron's finalize
+ * response: the DB trigger moves updated_at, exactly as in production. */
+const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+const writeLater = (r, change = {}) => queueMicrotask(() => Object.assign(r, change, { updated_at: new Date(Date.parse(r.updated_at) + 7).toISOString() }));
 /** The cron retries a receipt only after 15 minutes: open the window between runs. */
 const later = rows => { for (const r of rows) if (r.inventory_deduction_last_checked_at) r.inventory_deduction_last_checked_at = '2000-01-01T00:00:00.000Z'; };
 
@@ -212,7 +224,7 @@ test('create failure (both attempts) is recovered by the next existing cron run;
     states[1].more = more; later(rows);
     const before = h.calls.rpc.length;
     await run(cron);
-    assert.deepEqual(h.calls.rpc.slice(before), ['notification_occurrence_state_v1']);
+    assert.deepEqual(h.calls.rpc.slice(before), ['notification_occurrence_state_v2']);
   }
   assert.deepEqual((await events(pg)).map(e => [e.status, e.observation_count]), [['open', 1]]);
   assert.equal(pushed.length, 1);
@@ -301,7 +313,7 @@ test('race: the hold is cleared between the saved detection and the create -> no
   const rows = [receipt(1)];
   const states = { 1: { kind: 'shortage' } };
   // a manual apply lands right after the cron saved the detection (before the notification phase)
-  const h = harness(pg, rows, { afterUpdate: (r, update) => { if (update.inventory_deduction_pending_status?.includes('insufficient_stock')) states[1] = { kind: 'noop', active: 1 }; } });
+  const h = harness(pg, rows, { afterUpdate: (r, update) => { if (update.inventory_deduction_pending_status?.includes('insufficient_stock')) { states[1] = { kind: 'noop', active: 1 }; writeLater(r); } } });
   const pushed = [];
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   await run(cron);
@@ -339,12 +351,15 @@ test('concurrent runs on the same receipt: one write wins, one event, one push',
   const { cron, writer } = loadCron(h.db, engine(rows, states), pushed);
   await Promise.all([1, 2, 3].map(() => run(cron)));
   assert.equal((await events(pg)).length, 1); assert.equal(pushed.length, 1);
-  const marker = { receiptId: 1, detectedAt: rows[0][MARKER], businessDate: '2026-11-30' };
-  await pg.query(`update notification_private.notifications set status = 'resolved', resolved_at = now(), resolution_reason = 'x'`);
-  // writers that both believe the event is missing converge (open-event unique key) — but the
-  // occurrence for this detection exists (resolved), so nothing is re-created at all
-  await Promise.all(Array.from({ length: 6 }, () => writer.syncPosDeductionShortageNotifications({ shortages: [marker], clearedReceiptIds: [], handledReceiptIds: [1] })));
-  assert.equal((await events(pg)).length, 1);
+  // writers that all see no open occurrence for the same unchanged hold converge on ONE new occurrence
+  // (open-event unique key); the others observe it. A verified resolution means the hold ended, so a
+  // hold still recorded afterwards is a recurrence (FINAL-2), never blocked by a clock margin.
+  const marker = { receiptId: 1, detectedAt: rows[0][MARKER], businessDate: '2026-11-30', observedUpdatedAt: rows[0].updated_at, refNo: 'R-1', items: [] };
+  await pg.query(`update notification_private.notifications set status = 'resolved', resolved_at = now(), resolution_reason = 'deduction_applied'`);
+  const results = await Promise.all(Array.from({ length: 6 }, () => writer.syncPosDeductionShortageNotifications({ shortages: [marker], clearedReceiptIds: [], handledReceiptIds: [1], sweep: false })));
+  assert.equal(results.reduce((n, r) => n + r.created, 0), 1);
+  assert.deepEqual((await events(pg)).map(e => e.status), ['resolved', 'open']);
+  assert.equal(pushed.length, 2);
 });
 
 test('not a shortage: reprocess gate, recipe hold never notify; execute-time shortage does; a different hold is stale', async () => {
@@ -352,7 +367,7 @@ test('not a shortage: reprocess gate, recipe hold never notify; execute-time sho
   const rows = [receipt(1), receipt(2), receipt(3), receipt(4)];
   const states = { 1: { kind: 'gate' }, 2: { kind: 'recipe' }, 3: { kind: 'reversal_shortage', op: 'reprocess_modified' }, 4: { kind: 'shortage' } };
   // receipt 4 is edited into a recipe hold right after the cron saved its shortage detection
-  const h = harness(pg, rows, { afterUpdate: (r) => { if (r.id === 4) states[4] = { kind: 'recipe' }; } });
+  const h = harness(pg, rows, { afterUpdate: (r) => { if (r.id === 4) { states[4] = { kind: 'recipe' }; writeLater(r); } } });
   const pushed = [];
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   await run(cron);
@@ -393,7 +408,7 @@ test('time budget and caps: a mass shortage and a slow DB are bounded; nothing i
     console.log(`[02A_FINAL_BUDGET] receipts=${N} runs=${counts.length} eventsAfterEachRun=${counts.map(c => c[0]).join('/')} runMs=${counts.map(c => c[1]).join('/')}`);
 
     // a hanging state read is cut at the budget; deductions are unaffected
-    const slow = harness(pg, [receipt(99)], { rpcDelay: fn => fn === 'notification_occurrence_state_v1' ? 10_000 : 0 });
+    const slow = harness(pg, [receipt(99)], { rpcDelay: fn => fn === 'notification_occurrence_state_v2' ? 10_000 : 0 });
     const slowStates = { 99: { kind: 'shortage' } };
     const { cron: slowCron, writer: slowWriter } = loadCron(slow.db, engine([], slowStates), []);
     Object.assign(slowWriter.SHORTAGE_SYNC_LIMITS, { budgetMs: 600, minCallMs: 50 });
@@ -438,7 +453,7 @@ test('before the recovery migration: the cron falls back to the old columns once
   await run(cron);
   assert.equal(h.calls.failedSelect, 1, 'the missing column is detected once, then the old column list is used');
   assert.deepEqual(await events(pg), []); assert.deepEqual(pushed, []);
-  assert.ok(h.calls.rpc.every(f => f === 'notification_occurrence_state_v1'), 'only the (missing) state read');
+  assert.ok(h.calls.rpc.every(f => f === 'notification_occurrence_state_v2'), 'only the (missing) state read');
 });
 
 test('schema cache lag: the marker column reads but cannot be written -> finalize retries without it once', async () => {
@@ -473,11 +488,11 @@ test('load: per run one state read; normal receipts add no per-receipt notificat
   const elapsed = performance.now() - started;
   assert.equal(r.body.appliedCount, N);
   assert.deepEqual({ select: h.calls.select, update: h.calls.update }, { select: 1, update: 1 + N }, 'receipt queue calls are the existing ones');
-  assert.deepEqual(h.calls.rpc, ['notification_occurrence_state_v1'], 'one read-only state call for the whole run');
+  assert.deepEqual(h.calls.rpc, ['notification_occurrence_state_v2'], 'one read-only state call for the whole run');
   assert.equal(eng.previewCalls, N, 'no verification read when no event is open or due');
   const empty = await run(cron);
   assert.equal(empty.body.candidateCount, 0);
-  assert.deepEqual(h.calls.rpc, ['notification_occurrence_state_v1', 'notification_occurrence_state_v1']);
+  assert.deepEqual(h.calls.rpc, ['notification_occurrence_state_v2', 'notification_occurrence_state_v2']);
   console.log(`[02A_FINAL_LOAD] receipts=${N} receiptQueueCalls=${2 + N} notificationRpcPerRun=1 extraPreviewReads=0 elapsedMs=${elapsed.toFixed(1)}`);
 });
 
@@ -531,4 +546,203 @@ test('writer text and link: bounded KO/VI body, no unconditional retry promise, 
   // lock-screen push text stays the generic 01-B wording (built from the type code only)
   const messages = load('lib/notifications/push/messages.ts', {});
   assert.equal(messages.buildPushPayload({ notificationId: 5, typeCode: n.typeCode, lang: 'ko' }).body, '새 업무 알림이 있습니다: POS 재고 미차감');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 02-A-FINAL-2: exact recurrence, freshness of the recorded hold, verification load
+// ---------------------------------------------------------------------------------------------
+
+test('FINAL-2 recurrence: a real recurrence right after the resolution notifies again (no 2-minute block)', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  const h = harness(pg, rows); const pushed = [];
+  const eng = engine(rows, states);
+  const { cron } = loadCron(h.db, eng, pushed);
+  await run(cron);                                   // E1
+  states[1] = { kind: 'ready' }; later(rows);
+  await run(cron);                                   // applied -> terminal write -> E1 resolved (no preview)
+  assert.equal(rows[0][MARKER], null);
+  // the POS edits the receipt seconds later: reprocess needs more stock than there is
+  states[1] = { kind: 'shortage', more: 2 };
+  Object.assign(rows[0], { inventory_deduction_auto_eligible_at: new Date().toISOString(), inventory_deduction_last_checked_at: null });
+  await run(cron);                                   // new hold, new marker, seconds after the resolution
+  const all = await events(pg);
+  assert.deepEqual(all.map(e => [e.status, e.resolution_reason]), [['resolved', 'deduction_applied'], ['open', null]]);
+  assert.match(all[1].body_ko, /필요 8 can/);
+  assert.equal(pushed.length, 2);
+  // repeat observations of the recurrence: still one open occurrence, no extra push
+  later(rows); await run(cron);
+  assert.equal((await events(pg)).length, 2); assert.equal(pushed.length, 2);
+});
+
+test('FINAL-2 recurrence with the SAME marker: manual apply resolved it, then a reprocess shortage -> notified once', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  const h = harness(pg, rows); const pushed = [];
+  const eng = engine(rows, states);
+  const { cron, writer } = loadCron(h.db, eng, pushed);
+  await run(cron);
+  const marker = rows[0][MARKER];
+  // manual apply (RPC writes the receipt) + after() resolves E1 on verified no-op
+  states[1] = { kind: 'noop', active: 1 }; rows[0].updated_at = new Date(Date.parse(rows[0].updated_at) + 5).toISOString();
+  assert.equal((await writer.syncPosDeductionShortageNotifications({ shortages: [], clearedReceiptIds: [1], handledReceiptIds: [], sweep: false })).resolved, 1);
+  // the receipt is edited before the cron looked again: execute-time shortage, previous status still a shortage
+  states[1] = { kind: 'reversal_shortage', op: 'reprocess_modified' }; later(rows);
+  await run(cron);
+  assert.equal(Date.parse(rows[0][MARKER]), Date.parse(marker), 'the cron never saw the hold end: marker kept');
+  assert.deepEqual((await events(pg)).map(e => e.status), ['resolved', 'open'], 'verified resolution, then a recurrence');
+  later(rows); await run(cron);
+  assert.equal((await events(pg)).length, 2); assert.equal(pushed.length, 2);
+});
+
+test('FINAL-2 policy: OFF at any point since the detection -> the lost create is never sent later', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  let fail = true;
+  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v1' && fail ? 'throw' : null }); const pushed = [];
+  const { cron } = loadCron(h.db, engine(rows, states), pushed);
+  await run(cron);                                   // detected while ON, both creates lost
+  assert.deepEqual(await events(pg), []);
+  rows[0][MARKER] = ago(30);                         // detected 30 min ago
+  // the Owner switched it OFF 20 min ago and back ON 10 min ago (append-only audit history)
+  for (const [before, after, minutes] of [[true, false, 20], [false, true, 10]]) {
+    await pg.query(`insert into notification_private.policy_audit (type_code, revision, before_policy, after_policy, actor_user_id, changed_at)
+      values ($1, 2, jsonb_build_object('enabled', $2::boolean), jsonb_build_object('enabled', $3::boolean), 1, $4::timestamptz)`, [TYPE, before, after, ago(minutes)]);
+  }
+  fail = false;
+  for (let i = 0; i < 2; i++) { later(rows); await run(cron); }
+  assert.deepEqual(await events(pg), [], 'the hold existed while OFF: no retroactive send');
+  // a new hold after the policy is back ON notifies normally
+  states[1] = { kind: 'ready' }; later(rows); await run(cron);
+  assert.equal(rows[0][MARKER], null, 'the old hold ended');
+  states[1] = { kind: 'shortage' };
+  Object.assign(rows[0], { inventory_deduction_auto_eligible_at: new Date().toISOString(), inventory_deduction_last_checked_at: null });
+  await run(cron);
+  assert.equal((await events(pg)).length, 1); assert.equal(pushed.length, 1);
+});
+
+test('FINAL-2 freshness: execute-time shortage is trusted only while the receipt row is unchanged', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1), receipt(2), receipt(3)];
+  const states = { 1: { kind: 'reversal_shortage', op: 'reprocess_modified' }, 2: { kind: 'reversal_shortage', op: 'reprocess_modified' }, 3: { kind: 'shortage' } };
+  // 2: restocked + applied manually right after the cron recorded the hold; 3: re-finalized/edited
+  const h = harness(pg, rows, { afterUpdate: (r) => {
+    if (r.id === 2) { states[2] = { kind: 'noop', active: 1 }; writeLater(r); }
+    if (r.id === 3) writeLater(r, { inventory_deduction_pending_status: 'needs_check:incomplete_recipe' });
+  } });
+  const pushed = [];
+  const { cron } = loadCron(h.db, engine(rows, states), pushed);
+  const before = h.calls.select;
+  await run(cron);
+  assert.deepEqual((await events(pg)).map(e => e.dedupe_key), ['receipt:1:stock'], 'only the unchanged hold');
+  assert.equal(h.calls.select - before, 1 + 2, 'candidate read + ONE freshness read + ONE post-create read');
+  assert.ok(rows[1][MARKER] && rows[2][MARKER], 'markers kept: a later run re-decides from the receipt itself');
+});
+
+test('FINAL-2 race: a manual deduction between the freshness read and the create -> the new occurrence is re-verified and resolved', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  let raced = false;
+  const h = harness(pg, rows, { beforeRpc: async fn => {
+    if (fn !== 'notification_upsert_v1' || raced) return;
+    raced = true;
+    // manual apply lands now; its after() runs before the event exists and finds nothing to resolve
+    states[1] = { kind: 'noop', active: 1 }; rows[0].updated_at = new Date(Date.parse(rows[0].updated_at) + 9).toISOString();
+    const s = await writer.syncPosDeductionShortageNotifications({ shortages: [], clearedReceiptIds: [1], handledReceiptIds: [], sweep: false });
+    assert.equal(s.resolved, 0);
+  } });
+  const pushed = [];
+  const eng = engine(rows, states);
+  const { cron, writer } = loadCron(h.db, eng, pushed);
+  const previews = eng.previewCalls;
+  await run(cron);
+  const [e] = await events(pg);
+  assert.deepEqual([e.status, e.resolution_reason], ['resolved', 'deduction_applied'], 'closed in the same run');
+  assert.equal(eng.previewCalls - previews, 1 + 1, 'loop preview + ONE verification read for the raced occurrence');
+});
+
+test('FINAL-2 freshness read failure: nothing is created, the marker keeps it for the next run', async () => {
+  const pg = await notificationDb();
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  const h = harness(pg, rows, { rowReadFailure: true }); const pushed = [];
+  const { cron } = loadCron(h.db, engine(rows, states), pushed);
+  await run(cron);
+  assert.deepEqual(await events(pg), []);
+  const ok = harness(pg, rows);
+  const { cron: cron2 } = loadCron(ok.db, engine(rows, states), pushed);
+  later(rows); await run(cron2);
+  assert.equal((await events(pg)).length, 1);
+});
+
+test('FINAL-2 load: terminal writes resolve without a verification read; verification runs only for sweep/manual/raced', async () => {
+  const pg = await notificationDb();
+  const N = 12;
+  const rows = Array.from({ length: N }, (_, i) => receipt(i + 1));
+  const states = Object.fromEntries(rows.map(r => [r.id, { kind: 'shortage' }]));
+  const h = harness(pg, rows); const pushed = [];
+  const eng = engine(rows, states);
+  const { cron } = loadCron(h.db, eng, pushed);
+  await run(cron);
+  assert.equal((await events(pg)).length, N);
+  for (const r of rows) states[r.id] = { kind: 'ready' };
+  later(rows);
+  const previews = eng.previewCalls; const rpc = h.calls.rpc.length; const selects = h.calls.select;
+  const r = await run(cron);
+  assert.equal(r.body.appliedCount, N);
+  assert.equal(eng.previewCalls - previews, N, 'only the loop previews: no verification read for the terminal resolves');
+  assert.equal(h.calls.select - selects, 1, 'only the candidate read: no receipt row read without a create');
+  assert.deepEqual(h.calls.rpc.slice(rpc).reduce((m, f) => ({ ...m, [f]: (m[f] ?? 0) + 1 }), {}),
+    { notification_occurrence_state_v2: 1, notification_resolve_v1: N });
+  assert.ok((await events(pg)).every(e => e.status === 'resolved' && e.resolution_reason === 'deduction_applied'));
+  console.log(`[02A_FINAL2_LOAD] resolvedByTerminalWrite=${N} verificationPreviews=0 rowReads=0 stateRpc=1`);
+});
+
+test('FINAL-2 terminal evidence is only used for an occurrence strictly older than that write', async () => {
+  const pg = await notificationDb();
+  const h = harness(pg, []);
+  const eng = engine([], { 5: { kind: 'shortage' } });
+  const { writer } = loadCron(h.db, eng, []);
+  const [{ id }] = (await pg.query(`select (public.notification_upsert_v1($1, 'receipt:5:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb) ->> 'id')::bigint id`, [TYPE])).rows;
+  const [{ at }] = (await pg.query(`select first_observed_at::text at from notification_private.notifications where id = $1`, [id])).rows;
+  // a terminal write that is not provably later (same instant) -> verified instead; still a shortage -> kept open
+  const s = await writer.syncPosDeductionShortageNotifications({ shortages: [], clearedReceiptIds: [],
+    terminalWrites: [{ receiptId: 5, writtenAt: new Date(Date.parse(at)).toISOString(), applied: true }], handledReceiptIds: [5], sweep: false });
+  assert.deepEqual([s.resolved, s.stillPending, s.previewReads], [0, 1, 1]);
+  assert.equal((await events(pg))[0].status, 'open');
+});
+
+test('FINAL-2 verification timeout aborts the preview: no further query is issued after the budget', async () => {
+  // the REAL unified + raw preview modules on a scripted, slow query layer
+  let issued = 0; const issuedAfterAbort = []; let aborted = false;
+  const rowsFor = (table) => table === 'pos_sales_receipts' ? [{ id: 1, ref_id: 'r1', payment_status: 3, is_canceled: false, updated_at: 'x' }] : [];
+  const query = (table) => {
+    const q = new Proxy({}, { get: (_, prop) => prop === 'then'
+      ? (res, rej) => { issued += 1; if (aborted) issuedAfterAbort.push(table); setTimeout(() => res({ data: rowsFor(table), error: null }), 60); }
+      : () => q });
+    return q;
+  };
+  const db = { from: query, rpc: () => query('rpc') };
+  // real modules all the way down, except the query layer and the (separately bounded) mapping validation
+  const cache = {};
+  const real = (path) => cache[path] ??= load(path, new Proxy({
+    'server-only': {}, 'node:crypto': crypto, crypto, '@/lib/supabase/server': { supabaseServer: db },
+    '@/lib/pos/mapping-validation': { validatePosMappings: async () => { await sleep(60); return { issues: [], summary: {} }; } },
+  }, { has: () => true, get: (t, k) => k in t ? t[k] : real(`${String(k).replace(/^@\//, '')}.ts`) }));
+  const unified = real('lib/sales/inventory-deduction-unified-preview.ts');
+  const controller = new AbortController();
+  setTimeout(() => { aborted = true; controller.abort(); }, 90);
+  await assert.rejects(unified.buildUnifiedInventoryDeductionPreview({ businessDateFrom: '1970-01-01', businessDateTo: '2999-12-31', receiptIds: [1] }, { signal: controller.signal }), /abort/i);
+  await sleep(400);
+  const beforeAbort = issued;
+  assert.deepEqual(issuedAfterAbort, [], `no query after the abort (issued before: ${beforeAbort})`);
+  // without a signal the same engine runs to completion (existing callers unchanged)
+  aborted = false;
+  const full = await unified.buildUnifiedInventoryDeductionPreview({ businessDateFrom: '1970-01-01', businessDateTo: '2999-12-31', receiptIds: [1] });
+  assert.equal(full.receipts.length, 1);
+  console.log(`[02A_FINAL2_ABORT] queriesBeforeAbort=${beforeAbort} queriesAfterAbort=0 fullPreviewQueries=${issued - beforeAbort}`);
 });

@@ -292,14 +292,16 @@ function getKegLineReferenceTime(line: LineRow, receipt: ReceiptRow | undefined)
   return null;
 }
 
-async function fetchAll<T>(
-  buildQuery: (from: number, to: number) => PromiseLike<{
-    data: T[] | null;
-    error: { message: string } | null;
-  }>
-) {
+type PageQuery<T> = (from: number, to: number) => PromiseLike<{
+  data: T[] | null;
+  error: { message: string } | null;
+}>;
+
+async function fetchAllPages<T>(buildQuery: PageQuery<T>, signal?: AbortSignal) {
   const rows: T[] = [];
   for (let from = 0; ; from += PAGE_SIZE) {
+    // An abandoned caller (time budget) issues no further page.
+    signal?.throwIfAborted();
     const { data, error } = await buildQuery(from, from + PAGE_SIZE - 1);
     if (error) throw new Error(error.message);
     rows.push(...(data || []));
@@ -361,8 +363,15 @@ export async function buildInventoryDeductionPreview(input: {
   businessDateFrom: string;
   businessDateTo: string;
   receiptIds?: number[];
+}, options?: {
+  /** Optional: once aborted, no further query is issued (checked between phases and pages). */
+  signal?: AbortSignal;
 }) {
+  const signal = options?.signal;
+  const fetchAll = <T,>(buildQuery: PageQuery<T>) => fetchAllPages<T>(buildQuery, signal);
+  signal?.throwIfAborted();
   const validation = await validatePosMappings();
+  signal?.throwIfAborted();
   let receiptQuery = supabaseServer
     .from("pos_sales_receipts")
     .select(RECEIPT_SELECT)
@@ -385,6 +394,7 @@ export async function buildInventoryDeductionPreview(input: {
   const { data: receiptData, error: receiptError } = await receiptQuery;
   if (receiptError) throw new Error(receiptError.message);
   const receipts = (receiptData || []) as ReceiptRow[];
+  signal?.throwIfAborted();
   const receiptIds = receipts.map((receipt) => Number(receipt.id));
   const receiptRefIds = receipts.map((receipt) => receipt.ref_id);
 
@@ -428,6 +438,7 @@ export async function buildInventoryDeductionPreview(input: {
   ]);
 
   const mappingIds = mappings.map((mapping) => Number(mapping.id));
+  signal?.throwIfAborted();
   const [recipes, payments, appliedDeductions] = await Promise.all([
     mappingIds.length
       ? fetchAll<PosItemMappingRecipeRow>((from, to) =>
@@ -466,6 +477,7 @@ export async function buildInventoryDeductionPreview(input: {
   if (appliedDeductions.error) {
     throw new Error(appliedDeductions.error.message);
   }
+  signal?.throwIfAborted();
 
   const kegTrackingInventoryIds = Array.from(
     new Set(

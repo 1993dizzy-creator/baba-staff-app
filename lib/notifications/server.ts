@@ -165,14 +165,15 @@ export type NotificationOccurrenceItem = {
   key: string;
   openId: number | null;
   openFirstObservedAt: string | null;
-  latestFirstObservedAt: string | null;
-  enabledAtSince: boolean | null;
+  /** Policy enabled from the detection (`since`) up to now (audit history); null when no `since`. */
+  enabledSinceDetection: boolean | null;
 };
 
 /**
- * Read-only (02-A-FINAL), one call per business writer run: per key the open occurrence, the newest
- * occurrence and whether the type's policy was enabled around `since`; plus a bounded random sample
- * of open occurrences outside `excludeKeys`. not_installed = the migration is not applied yet.
+ * Read-only (02-A-FINAL-2, notification_occurrence_state_v2), one call per business writer run: per
+ * key the open occurrence and whether the type's policy stayed enabled from `since` up to now; plus
+ * a bounded random sample of open occurrences outside `excludeKeys`. Index-only per key (no history
+ * scan). not_installed = the migration is not applied yet.
  */
 export async function getNotificationOccurrenceState(
   typeCode: string,
@@ -189,7 +190,7 @@ export async function getNotificationOccurrenceState(
     || !Number.isInteger(sweepLimit) || sweepLimit < 0 || sweepLimit > 100) {
     return { status: "invalid_input" };
   }
-  const outcome = await callRpc("notification_occurrence_state_v1", {
+  const outcome = await callRpc("notification_occurrence_state_v2", {
     p_type_code: typeCode, p_items: items, p_exclude_keys: excludeKeys, p_sweep_limit: sweepLimit,
   }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" };
@@ -206,8 +207,7 @@ export async function getNotificationOccurrenceState(
       key: item.key,
       openId: id(item.openId),
       openFirstObservedAt: text(item.openFirstObservedAt),
-      latestFirstObservedAt: text(item.latestFirstObservedAt),
-      enabledAtSince: typeof item.enabledAtSince === "boolean" ? item.enabledAtSince : null,
+      enabledSinceDetection: typeof item.enabledSinceDetection === "boolean" ? item.enabledSinceDetection : null,
     }] : []),
     sweep: (data.sweep as Array<Record<string, unknown>>).flatMap((item) => {
       const sweepId = id(item.id);
