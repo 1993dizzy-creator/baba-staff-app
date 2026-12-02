@@ -56,19 +56,19 @@ test("November sales total uses the verified two-leg sale once and excludes swit
   const single = { ...november20, paymentSwitchAmount: 0, remainingAmount: 0, reconciliationDifference: 0 };
   const november18: RevenueReclassProjection = {
     ...single, id: 4, transactionId: 5392, businessDate: "2026-11-18", salesAmount: 396_000,
-    originalType: "income", originalRecognitionMonth: "2026-11-01",
   };
-  const november24 = { ...single, id: 5, transactionId: 5426, businessDate: "2026-11-24", salesAmount: 13_000_000 };
-  const november27 = { ...single, id: 10, transactionId: 5465, businessDate: "2026-11-27", salesAmount: 627_000 };
+  const incomeSource = { ...single, originalType: "income", originalRecognitionMonth: "2026-11-01" };
+  const november24 = { ...incomeSource, id: 5, transactionId: 5426, businessDate: "2026-11-24", salesAmount: 13_000_000 };
+  const november27 = { ...incomeSource, id: 10, transactionId: 5465, businessDate: "2026-11-27", salesAmount: 627_000 };
   const projections = [november27, november13, novemberSwitch, november20, november18, november24];
   const effective = aggregateEffectiveRevenue(november, projections);
   assert.equal(effective.reclassifiedSales, 16_245_500);
   assert.equal(effective.salesReceipts, 16_245_500);
   assert.equal(effective.paymentSwitchReceipts, 1_229_900);
-  assert.equal(effective.reclassifiedFundSales, 15_849_500);
+  assert.equal(effective.reclassifiedFundSales, 2_618_500);
   assert.equal(effective.balanceAdjustmentRemainder, 16_000);
-  assert.equal(effective.otherIncomeReduction, 396_000);
-  assert.deepEqual([...effective.reclassifiedFundTransactionIds], ["5465", "5391", "5390", "5397", "5396", "5393", "5426"]);
+  assert.equal(effective.otherIncomeReduction, 13_627_000);
+  assert.deepEqual([...effective.reclassifiedFundTransactionIds], ["5391", "5390", "5397", "5396", "5393", "5392"]);
   assert.equal(projectionMatchesPreflight(projections, "1,2,3,4,5,10"), true);
   assert.equal(projectionMatchesPreflight([novemberSwitch], "1,2,3,4,5,10"), false);
 
@@ -82,29 +82,30 @@ test("November sales total uses the verified two-leg sale once and excludes swit
     { id: 5426, amount: 13_000_000, account: 2, date: november24.businessDate },
     { id: 5465, amount: 627_000, account: 2, date: november27.businessDate },
   ].map(({ id, amount, account, date }) => ({
-    id, type: id === 5392 ? "income" : "balance_adjustment", business_date: date, source_type: "manual",
+    id, type: projections.find(row => row.transactionId === id)?.originalType ?? "balance_adjustment",
+    business_date: date, source_type: "manual",
     movements: [{ amount, fund_account: { id: account } }],
   }));
   const fundIds = new Set([1, 2]);
   const asIs = computeDashboardFundFlows(movements, fundIds, november);
   const actual = computeDashboardFundFlows(movements, fundIds, november, effective.reclassifiedFundTransactionIds);
-  assert.deepEqual(actual.reclassifiedFundMovements, { incoming: 16_990_400, outgoing: 1_124_900 });
+  assert.deepEqual(actual.reclassifiedFundMovements, { incoming: 3_759_400, outgoing: 1_124_900 });
   assert.equal(actual.otherFundAdjustment, 0);
-  assert.equal(asIs.otherFundAdjustment, 15_865_500);
+  assert.equal(asIs.otherFundAdjustment, 2_634_500);
 
   const data: DashboardLedgerData = {
     month: november, fundsView: { mode: "provisional" }, accounts: [{ type: "cash", is_business_fund: true, openingBalance: 0, balance: 16_261_500 }],
     summary: {
       income: effective.reclassifiedSales, expense: 0, operatingProfit: effective.reclassifiedSales,
-      actualCashOutflow: 0, receivedIncome: 396_000, otherIncome: 0,
-      ...calculateEffectiveReceipts(0, 396_000, effective), paymentSwitchReceipts: effective.paymentSwitchReceipts,
+      actualCashOutflow: 0, receivedIncome: asIs.operatingIncomeMovement, otherIncome: 0,
+      ...calculateEffectiveReceipts(0, asIs.operatingIncomeMovement, effective), paymentSwitchReceipts: effective.paymentSwitchReceipts,
       reclassifiedFundSales: effective.reclassifiedFundSales, balanceAdjustmentRemainder: effective.balanceAdjustmentRemainder,
     },
     categories: [], profitTransactions: [], cashReport: { expenseBreakdown: [], ...actual },
   };
   const dashboard = buildDashboardReport(data, data);
   assert.equal(dashboard.kpis.income, 16_245_500);
-  assert.equal(dashboard.cashFlow.receivedIncome, 396_000);
+  assert.equal(dashboard.cashFlow.receivedIncome, 13_627_000);
   assert.equal(dashboard.cashFlow.balanceAdjustmentRemainder, 16_000);
   assert.equal(dashboard.cashFlow.reconciliationDifference, 0);
 });
