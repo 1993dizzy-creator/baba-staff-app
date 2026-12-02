@@ -456,3 +456,40 @@ test('04A-FINAL delayed events: any ALL / area change since the fact (2-minute m
     assert.equal((await rows(db, `select count(*)::int n from notification_private.policy_audit where after_policy ? 'pushScope'`))[0].n, 0);
   } finally { await db.close(); }
 });
+
+// ---------------------------------------------------------------------------------------------
+// 04A-FINAL-2: a delayed-event type is pushed only with occurred_at, whichever RPC created it.
+// ---------------------------------------------------------------------------------------------
+test('04A-FINAL-2 POS shortage (requires_occurred_at): v1 create = in-app only, v2 with the fact time = pushed; real-time types unchanged', async () => {
+  const db = await fixture();
+  try {
+    const POS = 'inventory.pos_deduction_pending';
+    assert.deepEqual(await rows(db, `select type_code, area_code, requires_occurred_at r from notification_private.type_push_areas order by type_code`), [
+      { type_code: 'attendance.leave_request_pending', area_code: 'ATT', r: false },
+      { type_code: POS, area_code: 'INV', r: true },
+      { type_code: 'sales.test_manager', area_code: 'SALES', r: false },
+      { type_code: 'system.test_all', area_code: 'STORE', r: false },
+    ], 'only the delayed POS type requires the fact time; new rows default to false');
+    await setPolicy(db, POS, { rules: { groups: [], userIds: [U.owner] } });
+    await setPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } });
+    await subscribe(db, U.owner, ep('f2'));
+    const queued = async id => (await rows(db, `select count(*)::int n from notification_private.push_deliveries where notification_id=$1`, [id]))[0].n;
+    // v1 (e.g. a process that cached "v2 missing" before the migration): event + recipients, no push row.
+    const v1 = await upsert(db, POS, 'receipt:1:stock');
+    assert.equal(v1.status, 'created'); assert.equal(v1.recipientCount, 1);
+    assert.equal(await queued(v1.id), 0);
+    assert.ok((await call(db, 'notification_list_v1', [U.owner, 'all', null, 50])).items.some(i => i.id === v1.id), 'in-app listed');
+    assert.equal((await call(db, 'notification_mark_read_v1', [U.owner, v1.id])).status, 'ok');
+    assert.equal((await upsert(db, POS, 'receipt:1:stock')).status, 'observed', 'dedupe unchanged');
+    assert.equal((await resolve(db, v1.id, POS, 'receipt:1:stock')).status, 'resolved');
+    // v2 with the persisted fact time and no switch change since: pushed per the existing policy.
+    const v2 = await call(db, 'notification_upsert_v2', [POS, 'receipt:2:stock', j(payload()), ts(new Date(Date.now() - 60000).toISOString())]);
+    assert.equal(v2.status, 'created'); assert.equal(await queued(v2.id), 1);
+    // v2 without a fact time for this type: in-app only as well.
+    const v2null = await call(db, 'notification_upsert_v2', [POS, 'receipt:3:stock', j(payload()), null]);
+    assert.equal(await queued(v2null.id), 0);
+    // Real-time type: v1 and v2 without a fact time keep the existing push.
+    assert.equal(await queued((await upsert(db, 'system.test_all', 'rt:v1')).id), 1);
+    assert.equal(await queued((await call(db, 'notification_upsert_v2', ['system.test_all', 'rt:v2', j(payload()), null])).id), 1);
+  } finally { await db.close(); }
+});

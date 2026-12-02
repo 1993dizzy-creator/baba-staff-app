@@ -54,7 +54,7 @@ test('final verification: cron excludes review conflicts across ticks and admits
  const db=receiptQueue(rows),previews=[],executions=[],notified=[];
  const policy=load(read('lib/sales/inventory-deduction-workflow-policy.ts'),{});
  const {classifyReceipt}=load(read('lib/sales/inventory-deduction-unified-preview.ts')+'\nexport {classifyReceipt};',{
-  'server-only':{},'@/lib/supabase/server':{},'@/lib/sales/inventory-deduction-preview':{},'@/lib/sales/inventory-deduction-fingerprint':{},'@/lib/sales/inventory-deduction-workflow-policy':policy,'@/lib/sales/inventory-deduction-recipe-policy':{},
+  'server-only':{},'@/lib/supabase/server':{},'@/lib/sales/inventory-deduction-preview':{},'@/lib/sales/inventory-deduction-fingerprint':{},'@/lib/sales/inventory-deduction-workflow-policy':policy,'@/lib/sales/inventory-deduction-recipe-policy':{},'@/lib/sales/custom-inventory-baseline':{resolveCustomInventoryBaseline:()=>null},
  });
  const history={activeAppliedDeductionCount:1,hasSuccessfulInventoryProcessingHistory:true,lastProcessedFingerprint:'old',hasSuccessfulCurrentFingerprint:false};
  const classify=row=>({...classifyReceipt({receipt:row,previewReceipt:null,currentFingerprint:'changed',history}),receiptId:row.id,updatedAt:row.updated_at,currentFingerprint:'changed'});

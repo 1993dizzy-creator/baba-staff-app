@@ -5,9 +5,9 @@ Status: code on main. **Production DB not applied** (GPT review of the GitHub SQ
 - `supabase/migrations/20261202114632_notification_push_scope_policy_v1.sql`
 
 Depends only on 01-A `20261126124217` and 01-B `20261128073109` (both applied). Independent of the 02-A
-migrations (applied) and of the two receipt custom-item migrations `20261202100205` / `20261202104547`
-(not applied): it touches only `notification_private` plus the push enqueue trigger function and
-`notification_push_claim_v1`, so it can be applied before or after them.
+migrations and of the two receipt custom-item migrations `20261202100205` / `20261202104547` (all applied in
+production; schema_migrations checked 2026-12-02): it touches only `notification_private` plus the push enqueue
+trigger function and `notification_push_claim_v1`, and adds `notification_upsert_v2`.
 
 File name: the Supabase CLI `migration new` was refused by the local policy hook in this session; the file was
 created by hand with the CLI's format (UTC `YYYYMMDDHHMMSS_name.sql`) in the formal path.
@@ -79,6 +79,21 @@ migration file, so 04A can never be applied without it:
 - Reads only the push history (`push_scope_audit`), never the business occurrence history (`policy_audit`).
 - App before 04A is applied: `notification_upsert_v2` is missing → the writer falls back to v1 (one failed call per
   process per 30 min). Without 04A there are no upper switches, so there is nothing to guard.
+
+### Fact time required per type (04A-FINAL-2)
+
+The guard must not depend on which RPC the app calls: a process that cached "v2 missing" before the migration (or
+any other v1 caller) creates events with `occurred_at = NULL`, which `push_scopes_steady_since` accepts.
+
+- `type_push_areas.requires_occurred_at` (default `false`): `true` = the type's events may be created after the fact,
+  so the enqueue queues a push **only** with `occurred_at` set. Seeded `true` for `inventory.pos_deduction_pending`;
+  `false` for `attendance.leave_request_pending` and every real-time type (unchanged behavior).
+- Such an event created via v1 (or v2 with a NULL time) is created, deduped, listed, read and resolved exactly as
+  before; it only queues no push (fail closed). A follow-up delayed type sets the flag in the migration that maps it.
+- The 30-minute "v2 missing" cache therefore costs at most push delivery for the delayed type during the first
+  ≤ 30 min after the migration (policy OFF today); safety never depends on its expiry. Kept for now by Owner
+  decision; removed in 04A-CLEANUP (all callers on v2, real-time with `occurredAt = NULL`, then a migration drops
+  v1) after v2 is applied and verified in production.
 
 Per-type `push_enabled` keeps its 01-B behavior (current-value gate at claim); it is not changed here.
 

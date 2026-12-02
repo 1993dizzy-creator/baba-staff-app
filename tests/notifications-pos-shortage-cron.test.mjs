@@ -982,3 +982,30 @@ test('04A-FINAL without the 04A DB: one failed v2 call, then the 01-A upsert; ev
   assert.equal((await events(pg)).length, 2);
   assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v1', 'notification_upsert_v1']);
 });
+
+test('04A-FINAL-2 same process: v2 missing -> v1 fallback cached, 04A applied, INV OFF -> ON, delayed create via v1: in-app, no push', async () => {
+  const pg = await notificationDb(); // DB without 04A
+  const rows = [receipt(1)];
+  const states = { 1: { kind: 'shortage' } };
+  let failCreates = true;
+  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v1' && failCreates ? 'throw' : null });
+  const pushed = [];
+  const { cron } = loadCron(h.db, engine(rows, states), pushed); // one server module = one process
+  await run(cron);
+  assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v1', 'notification_upsert_v1'],
+    'v2 missing (cached), v1 create failed twice');
+  assert.deepEqual(await events(pg), []);
+  // GPT applies 04A while the process keeps its cache; the owner has a device; INV OFF -> ON.
+  await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+  await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
+    values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
+  await toggleScope(pg, 'INV');
+  failCreates = false; later(rows);
+  const before = h.calls.rpc.length;
+  await run(cron);
+  assert.deepEqual(h.calls.rpc.slice(before).filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v1'], 'cached: v1 directly');
+  const [e] = await events(pg);
+  assert.equal(e.status, 'open'); assert.equal(e.recipient_count, 4, 'in-app event as before');
+  assert.equal((await occurred(pg))[0].occurred_at, null, 'v1 stores no fact time');
+  assert.deepEqual(await deliveriesOf(pg), [], 'the DB refuses the push without the fact time');
+});

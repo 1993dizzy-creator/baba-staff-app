@@ -50,6 +50,14 @@
 --   audit row). The event itself and its in-app visibility follow the business policy as before.
 --   Changes committed after the enqueue's snapshot are still covered by the generations at claim.
 -- * Reads only push_scope_audit (push history), never policy_audit (business occurrence history).
+--
+-- 04A-FINAL-2 (same file, still unapplied): the guard must not depend on the writer's RPC choice.
+-- * type_push_areas.requires_occurred_at: a type whose events may be created after the fact (02-A
+--   inventory.pos_deduction_pending) is pushed only with occurred_at set. An event of such a type
+--   created through notification_upsert_v1 (an app process that cached "v2 missing" before the
+--   migration, or any other v1 caller) is created, listed, read and resolved as before, but queues
+--   no push. Real-time types keep the default false (unchanged). Future delayed types set it true
+--   in the migration that maps them.
 
 -- ---------------------------------------------------------------------------------------------
 -- Schema
@@ -71,7 +79,9 @@ create table notification_private.push_scopes (
 create table notification_private.type_push_areas (
   type_code text primary key references notification_private.types(code),
   area_code text not null references notification_private.push_scopes(code)
-    constraint type_push_areas_area_check check (area_code <> 'ALL')
+    constraint type_push_areas_area_check check (area_code <> 'ALL'),
+  -- 04A-FINAL-2: events may be created after the fact; push only with occurred_at (source evidence).
+  requires_occurred_at boolean not null default false
 );
 
 -- Append-only audit of every upper push switch change.
@@ -116,9 +126,9 @@ insert into notification_private.push_scopes (code, sort_order) values
   ('ALL', 0), ('SALES', 1), ('LEDGER', 2), ('INV', 3), ('PARTNER', 4), ('PAYROLL', 5),
   ('ATT', 6), ('STAFF', 7), ('BAR', 8), ('STORE', 9), ('AUTH', 10);
 
-insert into notification_private.type_push_areas (type_code, area_code) values
-  ('attendance.leave_request_pending', 'ATT'),
-  ('inventory.pos_deduction_pending', 'INV');
+insert into notification_private.type_push_areas (type_code, area_code, requires_occurred_at) values
+  ('attendance.leave_request_pending', 'ATT', false),
+  ('inventory.pos_deduction_pending', 'INV', true);
 
 -- True when neither ALL nor p_area changed since p_since (minus the 2-minute clock margin). With both
 -- ON now, that means push stayed ON for the whole period. p_since NULL = nothing to check.
@@ -154,6 +164,8 @@ begin
   where notification_private.can_push(t.access_roles, p.enabled, p.push_enabled, p.rules, a.id, a.role, a.part)
     -- 04A-FINAL: a delayed event whose business fact predates an OFF period is never pushed.
     and notification_private.push_scopes_steady_since(ta.area_code, n.occurred_at)
+    -- 04A-FINAL-2: a delayed-event type without its fact time (v1 caller) is never pushed.
+    and (n.occurred_at is not null or not ta.requires_occurred_at)
   on conflict on constraint push_deliveries_unique do nothing;
   return null;
 end $$;
