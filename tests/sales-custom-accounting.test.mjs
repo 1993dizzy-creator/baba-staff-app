@@ -30,10 +30,10 @@ test('custom-only and mixed receipt amounts flow once into existing day-close an
   const custom={custom:true,productId:null,itemName:'Original  CUSTOM',quantity:1,unitPrice:100000,taxRate:8,salesCategory:'beverage'};
   const generated=await createReceipt([custom]);
   const mixed=await createReceipt([{productId:1,quantity:1},{...custom,unitPrice:50000,taxRate:10,salesCategory:'food'}]);
-  assert.equal(mixed.receipt.final_amount,163000);
+  assert.equal(mixed.receipt.final_amount,162000);
   assert.equal(mixed.lines.reduce((s,l)=>s+l.final_amount+l.tax_amount,0),mixed.receipt.final_amount);
   assert.equal(mixed.payments.reduce((s,p)=>s+p.amount,0),mixed.receipt.final_amount);
-  assert.equal(generated.receipt.final_amount,108000);
+  assert.equal(generated.receipt.final_amount,110000);
   assert.equal(generated.lines[0].item_name,'Original  CUSTOM');
   const financials=calculateReceiptFinancials({lines:[{finalAmount:200000,taxRate:8},{finalAmount:50000,taxRate:10}],taxMode:'apply',originalTaxAmount:8000,finalAmountOverride:260000});
   assert.equal(financials.calculatedVatAmount,21000);
@@ -48,11 +48,11 @@ test('custom-only and mixed receipt amounts flow once into existing day-close an
   await db.query('update pos_sales_receipts set final_amount=$1 where id=4',[generated.receipt.final_amount]);
   await db.query('update pos_sales_receipt_payments set amount=$1 where id=4',[generated.payments[0].amount]);
   const source=await daySource(db);
-  assert.equal(source.receiptTotal,368000);
-  assert.equal(source.cash,100000);assert.equal(source.other,268000);
+  assert.equal(source.receiptTotal,370000);
+  assert.equal(source.cash,100000);assert.equal(source.other,270000);
   assert.equal((await closeDay(db,source)).status,'closed');
   const before=await ledgerState(db);
-  assert.equal(before.transactions.reduce((s,r)=>s+Number(r.amount),0),368000);
+  assert.equal(before.transactions.reduce((s,r)=>s+Number(r.amount),0),370000);
   assert.equal((await closeDay(db,source)).status,'already_closed');
   assert.deepEqual(await ledgerState(db),before);
   assert.equal(calculateReceiptFinancials({lines:[{finalAmount:250000,taxRate:8}],taxMode:'exclude_all',originalTaxAmount:8000}).calculatedFinalAmount,250000);

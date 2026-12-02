@@ -39,3 +39,9 @@ export function getCustomSalesCategory(raw: unknown): "food" | "beverage" | null
   const category = object(object(raw)?.appCustomItem)?.salesCategory;
   return category === "food" || category === "beverage" ? category : null;
 }
+
+export function getCustomReceiptTaxRate(category: unknown): 8 | 10 | null {
+  if (category === "food") return 8;
+  if (category === "beverage") return 10;
+  return null;
+}

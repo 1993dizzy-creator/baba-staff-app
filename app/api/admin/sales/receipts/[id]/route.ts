@@ -1,4 +1,4 @@
-import { isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
+import { getCustomReceiptTaxRate, isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import { requireRole, type AuthenticatedActor } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
@@ -354,10 +354,10 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
     const hasProductId = item.productId !== null && item.productId !== undefined;
     if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof item.productId))) return null;
     const custom = item.custom === true || (!hasProductId && item.isOption !== true);
+    const customRate = custom ? getCustomReceiptTaxRate(item.salesCategory) : null;
     if (custom && (hasProductId || item.isOption === true || item.parentClientId || item.additionId ||
-        !["food", "beverage"].includes(String(item.salesCategory)) ||
-        typeof item.unitPrice !== "number" || !Number.isSafeInteger(item.unitPrice) || item.unitPrice < 0 || item.unitPrice > MAX_VND_RECEIPT_AMOUNT ||
-        typeof item.taxRate !== "number" || ![0, 5, 8, 10].includes(item.taxRate))) return null;
+        customRate === null || typeof item.unitPrice !== "number" || !Number.isSafeInteger(item.unitPrice) ||
+        item.unitPrice < 0 || item.unitPrice > MAX_VND_RECEIPT_AMOUNT)) return null;
     const itemCode =
       typeof item.itemCode === "string" && item.itemCode.trim()
         ? item.itemCode.trim()
@@ -391,7 +391,7 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
       !Array.isArray(item.rawJson)
         ? (item.rawJson as Record<string, unknown>)
         : null;
-    const taxRateValue = Number(item.taxRate);
+    const taxRateValue = custom ? customRate : Number(item.taxRate);
 
     if (!isPositiveReceiptQuantity(item.quantity)) return null;
     if (!clientId) return null;
@@ -1616,7 +1616,7 @@ async function handleAtomicReceiptPatch(
         parent_ref_detail_id: getParentRefDetailId(line), item_id: line.item_id ?? null,
         item_code: line.item_code, item_name: line.item_name || "", unit_name: line.unit_name,
         quantity, unit_price: unitPrice, amount, discount_amount: discount,
-        final_amount: finalAmount, tax_rate: isCustomReceiptLine(line) ? rate : rate || null, tax_amount: tax,
+        final_amount: finalAmount, tax_rate: isCustomReceiptLine(line) && line.tax_rate != null ? rate : rate || null, tax_amount: tax,
         pre_tax_amount: calculatePreTaxAmount(finalAmount, tax),
         tax_reduction_amount: toNumber(line.tax_reduction_amount),
         ref_detail_type: line.ref_detail_type ?? 1, inventory_item_type: line.inventory_item_type,

@@ -1,3 +1,4 @@
+import { getCustomReceiptTaxRate } from "@/lib/sales/custom-receipt-line";
 import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
 import { isPositiveReceiptQuantity } from "@/lib/sales/receipt-quantity";
 import { requireRole } from "@/lib/auth/server-auth";
@@ -469,11 +470,11 @@ export async function POST(req: Request) {
       if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof raw.productId)))
         return NextResponse.json({ ok: false, error: "Invalid productId." }, { status: 400 });
       const custom = raw.custom === true || (!hasProductId && raw.isOption !== true);
+      const customRate = custom ? getCustomReceiptTaxRate(raw.salesCategory) : null;
       if (custom && (hasProductId || raw.isOption === true || raw.parentClientId || raw.additionId ||
-          !["food", "beverage"].includes(String(raw.salesCategory)) ||
-          typeof raw.unitPrice !== "number" || !Number.isSafeInteger(raw.unitPrice) || raw.unitPrice < 0 || raw.unitPrice > MAX_VND_RECEIPT_AMOUNT ||
-          typeof raw.taxRate !== "number" || ![0, 5, 8, 10].includes(raw.taxRate)))
-        return NextResponse.json({ ok: false, error: "Custom lines require null productId, category, integer VND price and explicit VAT (0, 5, 8, 10)." }, { status: 400 });
+          customRate === null || typeof raw.unitPrice !== "number" || !Number.isSafeInteger(raw.unitPrice) ||
+          raw.unitPrice < 0 || raw.unitPrice > MAX_VND_RECEIPT_AMOUNT))
+        return NextResponse.json({ ok: false, error: "Custom lines require null productId, a sales category and an integer VND price." }, { status: 400 });
       const isProductLine = Number.isInteger(productId) && productId > 0;
       const clientId =
         typeof raw.clientId === "string" && raw.clientId.trim()
@@ -561,8 +562,8 @@ export async function POST(req: Request) {
           );
         }
         unitPrice = rawPrice;
-        const rawTax = Number(raw.taxRate);
-        taxRate = custom ? rawTax : vatEnabled && Number.isFinite(rawTax) && rawTax > 0 ? rawTax : null;
+        const rawTax = custom ? 0 : Number(raw.taxRate);
+        taxRate = custom ? customRate : vatEnabled && Number.isFinite(rawTax) && rawTax > 0 ? rawTax : null;
       }
 
       const quantity = Number(raw.quantity);
