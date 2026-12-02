@@ -66,6 +66,7 @@ type DeductionReceiptRow = {
 
 type AppliedReceiptHistory = {
   activeAppliedDeductionIds: number[];
+  successfulWorkflowReceiptIds: number[];
   activeAppliedDeductionCount: number;
   lastAppliedAt: string | null;
   lastProcessedAt: string | null;
@@ -84,6 +85,12 @@ export type UnifiedInventoryDeductionPreviewReceipt = {
   lastProcessedFingerprint: string | null;
   activeDeductionCount: number;
   activeDeductionIds: number[];
+  /**
+   * Ids of this receipt's pos_inventory_deduction_receipts rows in status "applied" (every successful
+   * initial apply / reprocess / cancel rollback RPC sets one). Read-only fact from the rows this
+   * preview already fetched; a new id later means a deduction succeeded after this preview.
+   */
+  successfulWorkflowReceiptIds: number[];
   actionableLineCount: number;
   actionableSalesLines: Array<{
     receiptLineId: number;
@@ -410,6 +417,9 @@ function resolveAppliedHistory(
     activeAppliedDeductionIds: activeAppliedDeductions.map((row) =>
       Number(row.id)
     ),
+    successfulWorkflowReceiptIds: successfulReceiptRows
+      .map((row) => Number(row.id))
+      .sort((left, right) => left - right),
     activeAppliedDeductionCount: activeAppliedDeductions.length,
     lastAppliedAt: lastDeductionAt,
     lastProcessedAt: compareIso(lastReceiptAt, lastDeductionAt) > 0
@@ -681,6 +691,7 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
       lastProcessedFingerprint: history.lastProcessedFingerprint,
       activeDeductionCount: history.activeAppliedDeductionCount,
       activeDeductionIds: history.activeAppliedDeductionIds,
+      successfulWorkflowReceiptIds: history.successfulWorkflowReceiptIds,
       actionableLineCount: classified.actionableLineCount,
       actionableSalesLines,
       neutralLineCount: classified.neutralLineCount,

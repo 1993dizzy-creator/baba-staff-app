@@ -26,13 +26,19 @@ import {
 // resolved occurrence means its hold ended: a hold seen after that is a real recurrence, however
 // soon it comes. A lost create (response lost) left an OPEN occurrence, so it is never duplicated.
 //
-// Freshness without locks: the receipt's updated_at (DB trigger, now()) changes on every receipt
-// write, including a manual deduction, a POS edit and every later cron finalize. The finalize that
-// recorded the hold returns it; a create needs the row to still carry exactly that updated_at, the
-// same marker and a shortage status (ONE indexed read just before the creates). A change in between
-// = not created now; the marker keeps it recoverable on the next run. After the creates, ONE more
-// read: a receipt written meanwhile has its new occurrence re-verified (existing preview) and
-// resolved when nothing is left to deduct. No row lock is taken and nothing waits on Web Push.
+// Freshness without locks (FINAL-3, production RPC contract): a successful manual deduction - the
+// apply_sales_inventory_deduction_batch / reprocess_modified_... / rollback_canceled_... RPCs - does
+// NOT write pos_sales_receipts (only the P0 stock-check conflict path does); it sets a
+// pos_inventory_deduction_receipts row to status 'applied'. So a recorded hold is still current only
+// when BOTH hold:
+//  - the receipt row carries exactly the updated_at the cron's finalize returned (DB trigger now();
+//    moves on POS edits and later cron finalizes), the same marker and a shortage status, and
+//  - the receipt has no applied deduction workflow row that the cron's own preview did not see.
+// Checked with two indexed reads (in parallel) just before the creates; a change = not created now
+// (the marker keeps it recoverable; the next run's preview decides from the deduction history). The
+// same two reads after the creates catch a deduction that succeeded in between: that occurrence is
+// re-verified (existing preview) and resolved when nothing is left to deduct. No row lock is taken
+// and nothing waits on Web Push.
 //
 // Per run, after every receipt is settled, within a time budget:
 //  1. ONE read (notification_occurrence_state_v2): open occurrence per key + policy enabled from the
@@ -68,6 +74,8 @@ export type ShortageMarker = {
   /** Display data from the same run's preview (execute-time shortages have no item list). */
   refNo: string | null;
   items: StockShortageItem[];
+  /** Applied deduction workflow row ids (pos_inventory_deduction_receipts) the same preview saw. */
+  observedAppliedWorkflowIds: number[];
 };
 
 /** A terminal finalize write of this cron run (applied / no-op / cancel rollback). */
@@ -81,7 +89,7 @@ export type TerminalWrite = {
 
 export type ShortageSyncSummary = {
   state: "skipped" | "ok" | "not_installed" | "failed" | "invalid_input" | "error";
-  /** Receipt row read before / after the creates. */
+  /** Freshness read (receipt row + applied deduction workflows) before / after the creates. */
   rowCheck: "skipped" | "ok" | "failed";
   verify: "skipped" | "ok" | "failed" | "timeout";
   created: number;
@@ -97,7 +105,7 @@ export type ShortageSyncSummary = {
   resolveFailed: number;
   deferred: number;
   rpcCalls: number;
-  /** Receipt row reads (PostgREST) and preview verification reads issued by this phase. */
+  /** Freshness reads (each = 2 parallel PostgREST requests) and preview verification reads. */
   rowReads: number;
   previewReads: number;
 };
@@ -194,37 +202,69 @@ async function verifyReceipts(receiptIds: number[], signal: AbortSignal) {
   }]));
 }
 
-type ReceiptRowState = { updatedAt: string | null; pendingStatus: string | null; marker: string | null };
+type ReceiptRowState = {
+  updatedAt: string | null;
+  pendingStatus: string | null;
+  marker: string | null;
+  appliedWorkflowIds: number[];
+};
 
-/** One primary-key read of the receipts' current queue state (no lock, bounded by the budget). */
-async function readReceiptRows(receiptIds: number[], timeoutMs: number) {
+/**
+ * Current queue state + successful deduction workflows of the receipts: two indexed reads in
+ * parallel (pos_sales_receipts primary key; pos_inventory_deduction_receipts (receipt_id, ...)),
+ * no lock, bounded by the budget. null = unknown (nothing is decided on it).
+ */
+async function readReceiptStates(receiptIds: number[], timeoutMs: number) {
   if (timeoutMs <= 0) return null;
   try {
-    const { data, error } = await supabaseServer
-      .from("pos_sales_receipts")
-      .select("id, updated_at, inventory_deduction_pending_status, inventory_deduction_shortage_detected_at")
-      .in("id", receiptIds)
-      .abortSignal(AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs))));
-    if (error || !Array.isArray(data)) return null;
-    return new Map<number, ReceiptRowState>((data as Array<Record<string, unknown>>).map((row) => [Number(row.id), {
+    const signal = AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)));
+    const [receipts, workflows] = await Promise.all([
+      supabaseServer
+        .from("pos_sales_receipts")
+        .select("id, updated_at, inventory_deduction_pending_status, inventory_deduction_shortage_detected_at")
+        .in("id", receiptIds)
+        .abortSignal(signal),
+      supabaseServer
+        .from("pos_inventory_deduction_receipts")
+        .select("id, receipt_id")
+        .in("receipt_id", receiptIds)
+        .eq("status", "applied")
+        .abortSignal(signal),
+    ]);
+    if (receipts.error || !Array.isArray(receipts.data) || workflows.error || !Array.isArray(workflows.data)) return null;
+    const applied = new Map<number, number[]>();
+    for (const row of workflows.data as Array<Record<string, unknown>>) {
+      const ids = applied.get(Number(row.receipt_id)) ?? [];
+      ids.push(Number(row.id));
+      applied.set(Number(row.receipt_id), ids);
+    }
+    return new Map<number, ReceiptRowState>((receipts.data as Array<Record<string, unknown>>).map((row) => [Number(row.id), {
       updatedAt: typeof row.updated_at === "string" ? row.updated_at : null,
       pendingStatus: typeof row.inventory_deduction_pending_status === "string" ? row.inventory_deduction_pending_status : null,
       marker: typeof row.inventory_deduction_shortage_detected_at === "string" ? row.inventory_deduction_shortage_detected_at : null,
+      appliedWorkflowIds: applied.get(Number(row.id)) ?? [],
     }]));
   } catch {
     return null;
   }
 }
 
+/** No deduction succeeded for the receipt after the cron's preview observed it. */
+function noDeductionSince(row: ReceiptRowState, entry: ShortageMarker) {
+  const seen = new Set(entry.observedAppliedWorkflowIds);
+  return row.appliedWorkflowIds.every((id) => seen.has(id));
+}
+
 const sameInstant = (left: string | null, right: string | null) =>
   left !== null && right !== null && Number.isFinite(Date.parse(left)) && Date.parse(left) === Date.parse(right);
 
-/** The receipt row still records exactly the hold this run's finalize wrote (nothing written since). */
+/** The hold this run's finalize recorded is still the receipt's current state. */
 function isUnchangedHold(row: ReceiptRowState | undefined, entry: ShortageMarker) {
   return row !== undefined
     && row.updatedAt === entry.observedUpdatedAt
     && sameInstant(row.marker, entry.detectedAt)
-    && isShortagePendingStatus(row.pendingStatus);
+    && isShortagePendingStatus(row.pendingStatus)
+    && noDeductionSince(row, entry);
 }
 
 function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => void): Promise<T | typeof TIMEOUT> {
@@ -318,7 +358,7 @@ export async function syncPosDeductionShortageNotifications(input: {
       let rows: Map<number, ReceiptRowState> | null = null;
       if (remaining() >= limits.minCallMs) {
         summary.rowReads += 1;
-        rows = await readReceiptRows(creates.map((entry) => entry.receiptId), remaining());
+        rows = await readReceiptStates(creates.map((entry) => entry.receiptId), remaining());
       }
       if (!rows) {
         summary.rowCheck = "failed";
@@ -347,13 +387,14 @@ export async function syncPosDeductionShortageNotifications(input: {
       }
     }
     if (created.length > 0 && remaining() >= limits.minCallMs) {
-      // A receipt written between the freshness read and the create (e.g. a manual deduction whose
-      // after() looked before this event existed): re-verify that occurrence like any resolution.
-      const after = await readReceiptRows(created.map((item) => item.entry.receiptId), remaining());
+      // A deduction that succeeded (or a receipt write) between the freshness read and the create,
+      // e.g. a manual deduction whose after() looked before this event existed: re-verify that
+      // occurrence like any resolution.
+      const after = await readReceiptStates(created.map((item) => item.entry.receiptId), remaining());
       summary.rowReads += 1;
       for (const item of created) {
         const row = after?.get(item.entry.receiptId);
-        if (after && row && row.updatedAt === item.entry.observedUpdatedAt) continue;
+        if (after && row && row.updatedAt === item.entry.observedUpdatedAt && noDeductionSince(row, item.entry)) continue;
         summary.racedAfterCreate += 1;
         toResolve.unshift({ id: item.id, key: shortageDedupeKey(item.entry.receiptId), receiptId: item.entry.receiptId, evidence: "verify" });
       }

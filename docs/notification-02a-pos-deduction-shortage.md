@@ -1,4 +1,4 @@
-# BABA-NOTIFICATION-02A(-FINAL, -FINAL-2) — POS stock-shortage (재고 미차감) notifications
+# BABA-NOTIFICATION-02A(-FINAL, -FINAL-2, -FINAL-3) — POS stock-shortage (재고 미차감) notifications
 
 Status: code on main. **Production DB not applied** (GPT review + Owner approval → GPT applies, in order):
 
@@ -44,14 +44,24 @@ receipt write, no index, no default (catalog-only ALTER). Receipts held before t
    OPEN occurrence (index `notifications_open_event_unique`), and whether the policy stayed enabled from
    [detected − 2 min] up to now (policy_audit history, DB side); plus a random sample of open events whose receipt is not a
    candidate this run.
-2. **Create** when: marker present, no open occurrence, policy enabled since the detection, and the receipt row still
-   carries exactly what the cron's finalize wrote — same `updated_at` (DB trigger `now()`, bumped by every receipt write
-   incl. manual deduction RPCs and POS edits), same marker, shortage status. One primary-key read before the creates.
-   Changed → not created this run (`staleDetection`); the marker keeps it for the next run, which re-decides from the
-   receipt itself. Display data (ref no, items) comes from the same run's preview.
-3. **Race re-check**: one more primary-key read after the creates. A receipt written in between (e.g. a manual deduction
-   whose `after()` looked before the event existed) has its new occurrence re-verified (step 5) and resolved when nothing is
-   left to deduct. No row lock, no transaction spans a notification call, nothing waits on Web Push.
+2. **Create** when: marker present, no open occurrence, policy enabled since the detection, and the recorded hold is
+   still current (FINAL-3, production RPC contract). A successful manual deduction —
+   `apply_sales_inventory_deduction_batch`, `reprocess_modified_sales_inventory_deduction_receipt`,
+   `rollback_canceled_sales_inventory_deduction_receipt` — does **not** write `pos_sales_receipts` (their only receipt
+   UPDATE is the P0 `stock_check_boundary_requires_review` conflict path); it sets a `pos_inventory_deduction_receipts`
+   row to `status = 'applied'` (a preview-batch row may exist earlier as `ready`). So "still current" =
+   - the receipt row carries exactly the `updated_at` the cron's finalize returned (trigger `now()`; moves on POS edits
+     and later cron finalizes), the same marker and a shortage status, **and**
+   - the receipt has no applied workflow row that the cron's own preview did not see (ids from the rows that preview
+     already fetched; set comparison, no clock, no reliance on row id order).
+   Two indexed reads in parallel (receipt PK; `pos_inventory_deduction_receipts_receipt_idx`) before the creates.
+   Not current → not created this run (`staleDetection`); the marker keeps it, the next run's preview decides from the
+   deduction history (a deducted receipt becomes terminal and the marker is cleared). Display data comes from the same
+   run's preview.
+3. **Race re-check**: the same two reads after the creates. A deduction that succeeded (or a receipt write) in between —
+   e.g. a manual deduction whose `after()` looked before the event existed — has its new occurrence re-verified (step 5)
+   and resolved when nothing is left to deduct. No row lock, no transaction spans a notification call, nothing waits on
+   Web Push.
 4. **Resolve without a read**: an open occurrence of a receipt the cron itself finalized as terminal this run, when the
    occurrence's `first_observed_at` is strictly older than that write's `updated_at` (same DB clock). Reason
    `deduction_applied` (active stock movement) or `deduction_not_required`.
@@ -79,7 +89,8 @@ no sweep). If it never runs: the receipt is still a cron candidate (terminal nex
 - Receipt queue: same calls as before (candidate read adds 2 columns; finalize returns its row and may carry the marker).
   Before migration (2): one failed candidate read per process per 30 min, then the old column list.
 - Notification RPCs per run: 1 state read always (sweep), + 1 upsert per due create, + 1 resolve per due resolve.
-  Receipt row reads: 0 without a create, else 2 primary-key reads (before / after the creates).
+  Freshness reads: 0 without a create, else 2 × (receipt PK read ∥ applied-workflow read) before / after the creates
+  (production plan: index scan on `pos_inventory_deduction_receipts_receipt_idx`; 1,583 workflow rows, ≤57 per receipt).
   Verification preview: 0 for creates and for the cron's own terminal resolutions; 1 batch only for sweep / manual /
   raced occurrences. One preview ≈ 18 PostgREST requests at current catalog size (mapping validation 4, raw preview ~10,
   unified 4; products 351, active mappings 223, recipes 6, keg mappings 10, inventory 587 → single pages), the same cost

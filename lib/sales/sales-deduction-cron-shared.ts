@@ -263,6 +263,8 @@ async function applyReceiptDeduction(params: {
     stockShortage: false,
     refNo: receiptPreview?.refNo ?? null,
     shortageItems: [] as StockShortageItem[],
+    // Successful deduction workflows this preview saw (a manual deduction does not write the receipt).
+    appliedWorkflowIds: receiptPreview?.successfulWorkflowReceiptIds ?? [],
     // The stock movement exists after a terminal write (resolution reason only).
     leavesActiveDeduction: false,
   };
@@ -370,7 +372,13 @@ async function applyReceiptDeduction(params: {
   };
 }
 
-const NO_SHORTAGE = { stockShortage: false, refNo: null, shortageItems: [] as StockShortageItem[], leavesActiveDeduction: false };
+const NO_SHORTAGE = {
+  stockShortage: false,
+  refNo: null,
+  shortageItems: [] as StockShortageItem[],
+  appliedWorkflowIds: [] as number[],
+  leavesActiveDeduction: false,
+};
 
 // Core loop shared by the normal and final sales-deductions crons. businessDate
 // is only used for logging and for the (currently unused-for-filtering)
@@ -455,6 +463,7 @@ export async function runSalesDeductionCron(params: {
                   observedUpdatedAt: written.updatedAt,
                   refNo: result.refNo ?? null,
                   items: result.shortageItems ?? [],
+                  observedAppliedWorkflowIds: result.appliedWorkflowIds ?? [],
                 });
               }
             }
