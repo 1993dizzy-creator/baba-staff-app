@@ -7,6 +7,9 @@ export const LOOKUP_MIGRATION_FILE = 'supabase/migrations/20261201163831_notific
 export const RECOVERY_MIGRATION_FILE = 'supabase/migrations/20261201170428_notification_pos_shortage_recovery_v1.sql';
 export const STATE_V2_MIGRATION_FILE = 'supabase/migrations/20261202092131_notification_occurrence_state_v2.sql';
 export const SCOPE_MIGRATION_FILE = 'supabase/migrations/20261202114632_notification_push_scope_policy_v1.sql';
+export const UPSERT_CLEANUP_MIGRATION_FILE = 'supabase/migrations/20261202132109_notification_drop_legacy_upsert.sql';
+export const currentNotificationMigration = [MIGRATION_FILE, PUSH_MIGRATION_FILE, SCOPE_MIGRATION_FILE, UPSERT_CLEANUP_MIGRATION_FILE]
+  .map(file => readFileSync(file, 'utf8')).join('\n');
 // Stand-in for the POS receipt table the 02-A-FINAL migration adds its marker column to.
 export const posReceiptsSql = `create table if not exists public.pos_sales_receipts(id bigint primary key, updated_at timestamptz);`;
 export const pushMigration = readFileSync(PUSH_MIGRATION_FILE, 'utf8');

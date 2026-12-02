@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import {
   baseSql, testTypesSql, U, payload, posReceiptsSql, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE,
-  RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, SCOPE_MIGRATION_FILE,
+  RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, SCOPE_MIGRATION_FILE, UPSERT_CLEANUP_MIGRATION_FILE,
 } from './helpers/notification-fixture.mjs';
 
 const BEFORE_04A = [MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE]
@@ -26,12 +26,16 @@ const inDays = d => new Date(Date.now() + d * 86400000).toISOString();
 const testAreasSql = `insert into notification_private.type_push_areas (type_code, area_code) values
   ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES');`;
 
-async function fixture({ with04A = true, mapTestTypes = true } = {}) {
+async function fixture({ with04A = true, mapTestTypes = true, withLegacyUpsert = false } = {}) {
   const db = new PGlite();
   await db.exec(baseSql); await db.exec(posReceiptsSql);
   await db.exec(BEFORE_04A[0]); await db.exec(testTypesSql);
   for (const sql of BEFORE_04A.slice(1)) await db.exec(sql);
-  if (with04A) { await db.exec(SCOPE); if (mapTestTypes) await db.exec(testAreasSql); }
+  if (with04A) {
+    await db.exec(SCOPE);
+    if (!withLegacyUpsert) await db.exec(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
+    if (mapTestTypes) await db.exec(testAreasSql);
+  }
   return db;
 }
 const rows = async (db, sql, args = []) => (await db.query(sql, args)).rows;
@@ -49,7 +53,8 @@ const browser = tag => ({ hash: (String(tag) + '_'.repeat(43)).slice(0, 43), iss
 const dev = (d, g) => [d.hash, g, (d.hash.slice(0, 12) + 'n' + g + '_'.repeat(22)).slice(0, 22), d.issued];
 const subscribe = (db, user, endpoint, { device = browser(`u${user}`), gen = 1, iat = IAT } = {}) =>
   call(db, 'notification_push_subscribe_v1', [user, iat, ts(inDays(30)), endpoint, KEY, AUTH, 'ko', null, ...dev(device, gen), 1]);
-const upsert = (db, type, key) => call(db, 'notification_upsert_v1', [type, key, j(payload())]);
+const upsert = (db, type, key) => call(db, 'notification_upsert_v2', [type, key, j(payload()), null]);
+const legacyUpsert = (db, type, key) => call(db, 'notification_upsert_v1', [type, key, j(payload())]);
 const resolve = (db, id, type, key) => call(db, 'notification_resolve_v1', [id, type, key, 'done', j(null)]);
 const ungate = db => db.query("update notification_private.push_runtime set recovery_started_at = '-infinity'");
 const claim = async (db, id = null, limit = 20, lease = 120) => {
@@ -110,7 +115,7 @@ test('initial state is compatible: every scope ON, two seeded types mapped, per-
   try {
     await setPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } });
     await subscribe(db, U.owner, ep('legacy'));
-    const event = await upsert(db, 'system.test_all', 'legacy:1');
+    const event = await legacyUpsert(db, 'system.test_all', 'legacy:1');
     assert.equal((await rows(db, 'select count(*)::int n from notification_private.push_deliveries'))[0].n, 1, 'enqueued under the 01-B trigger');
     const before = await policies(db);
     const auditBefore = await rows(db, 'select count(*)::int n from notification_private.policy_audit');
@@ -383,7 +388,7 @@ const backdatedChange = (db, scope, minutesAgo) => db.query(`insert into notific
   values ($1, 99, '{"pushEnabled":true}', '{"pushEnabled":false}', 1, now() - make_interval(mins => $2))`, [scope, minutesAgo]);
 const minutesAgo = m => new Date(Date.now() - m * 60000).toISOString();
 
-test('04A-FINAL upsert v2: occurred_at stored (clamped), v1 / re-observation / first_observed_at unchanged, service_role only', async () => {
+test('04A-FINAL upsert v2: occurred_at stored (clamped), re-observation / first_observed_at unchanged, service_role only', async () => {
   const db = await fixture();
   try {
     await setPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.owner] } });
@@ -393,14 +398,12 @@ test('04A-FINAL upsert v2: occurred_at stored (clamped), v1 / re-observation / f
     const past = await upsertAt(db, 'system.test_all', 'v2:past', minutesAgo(90));
     const future = await upsertAt(db, 'system.test_all', 'v2:future', new Date(Date.now() + 3600e3).toISOString());
     const none = await call(db, 'notification_upsert_v2', ['system.test_all', 'v2:none', j(payload()), null]);
-    const v1 = await upsert(db, 'system.test_all', 'v1:plain');
     const got = Object.fromEntries((await rows(db, `select dedupe_key k, occurred_at, first_observed_at f from notification_private.notifications`)).map(r => [r.k, r]));
     assert.ok(Math.abs(got['v2:past'].occurred_at - (Date.now() - 90 * 60000)) < 5000);
     assert.ok(got['v2:past'].f > got['v2:past'].occurred_at, 'first_observed_at = creation');
     assert.equal(got['v2:future'].occurred_at.getTime(), got['v2:future'].f.getTime(), 'a future time is clamped to now');
     assert.equal(got['v2:none'].occurred_at, null);
-    assert.equal(got['v1:plain'].occurred_at, null, 'v1 contract unchanged');
-    for (const r of [past, future, none, v1]) assert.equal(r.status, 'created');
+    for (const r of [past, future, none]) assert.equal(r.status, 'created');
     // Re-observation: same event, occurred_at untouched.
     const again = await upsertAt(db, 'system.test_all', 'v2:past', minutesAgo(1));
     assert.deepEqual([again.status, again.id], ['observed', past.id]);
@@ -435,7 +438,7 @@ test('04A-FINAL delayed events: any ALL / area change since the fact (2-minute m
     await setScope(db, 'STORE', false); await setScope(db, 'STORE', true);
     assert.equal(await queued((await upsertAt(db, 'system.test_all', 'late:area', minutesAgo(5))).id), 0);
     await setScope(db, 'SALES', false); await setScope(db, 'SALES', true);
-    // A fact AFTER the last change (beyond the margin) is pushed; v1 events (no fact time) are not
+    // A fact AFTER the last change (beyond the margin) is pushed; real-time events (no fact time) are not
     // checked against history (generations already protect queued rows).
     const db2 = await fixture();
     try {
@@ -446,7 +449,7 @@ test('04A-FINAL delayed events: any ALL / area change since the fact (2-minute m
       assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:after', j(payload()), ts(minutesAgo(27))])).id), 1, '3 min after the change: pushed');
       assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:inside', j(payload()), ts(minutesAgo(29))])).id), 0, '1 min after (inside the margin): blocked');
       assert.equal(await q2((await call(db2, 'notification_upsert_v2', ['system.test_all', 'm:before', j(payload()), ts(minutesAgo(45))])).id), 0, 'before the change: blocked');
-      assert.equal(await q2((await call(db2, 'notification_upsert_v1', ['system.test_all', 'm:v1', j(payload())])).id), 1, 'v1: no history check');
+      assert.equal(await q2((await upsert(db2, 'system.test_all', 'm:realtime')).id), 1, 'real-time event: no history check');
     } finally { await db2.close(); }
     // Recurrence after resolution with a new fact time after the changes: pushed again.
     await new Promise(r => setTimeout(r, 5));
@@ -461,7 +464,7 @@ test('04A-FINAL delayed events: any ALL / area change since the fact (2-minute m
 // 04A-FINAL-2: a delayed-event type is pushed only with occurred_at, whichever RPC created it.
 // ---------------------------------------------------------------------------------------------
 test('04A-FINAL-2 POS shortage (requires_occurred_at): v1 create = in-app only, v2 with the fact time = pushed; real-time types unchanged', async () => {
-  const db = await fixture();
+  const db = await fixture({ withLegacyUpsert: true });
   try {
     const POS = 'inventory.pos_deduction_pending';
     assert.deepEqual(await rows(db, `select type_code, area_code, requires_occurred_at r from notification_private.type_push_areas order by type_code`), [
@@ -475,21 +478,22 @@ test('04A-FINAL-2 POS shortage (requires_occurred_at): v1 create = in-app only, 
     await subscribe(db, U.owner, ep('f2'));
     const queued = async id => (await rows(db, `select count(*)::int n from notification_private.push_deliveries where notification_id=$1`, [id]))[0].n;
     // v1 (e.g. a process that cached "v2 missing" before the migration): event + recipients, no push row.
-    const v1 = await upsert(db, POS, 'receipt:1:stock');
+    const v1 = await legacyUpsert(db, POS, 'receipt:1:stock');
     assert.equal(v1.status, 'created'); assert.equal(v1.recipientCount, 1);
     assert.equal(await queued(v1.id), 0);
     assert.ok((await call(db, 'notification_list_v1', [U.owner, 'all', null, 50])).items.some(i => i.id === v1.id), 'in-app listed');
     assert.equal((await call(db, 'notification_mark_read_v1', [U.owner, v1.id])).status, 'ok');
-    assert.equal((await upsert(db, POS, 'receipt:1:stock')).status, 'observed', 'dedupe unchanged');
+    assert.equal((await legacyUpsert(db, POS, 'receipt:1:stock')).status, 'observed', 'dedupe unchanged');
     assert.equal((await resolve(db, v1.id, POS, 'receipt:1:stock')).status, 'resolved');
+    assert.equal(await queued((await legacyUpsert(db, 'system.test_all', 'rt:v1')).id), 1);
+    await db.exec(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
     // v2 with the persisted fact time and no switch change since: pushed per the existing policy.
     const v2 = await call(db, 'notification_upsert_v2', [POS, 'receipt:2:stock', j(payload()), ts(new Date(Date.now() - 60000).toISOString())]);
     assert.equal(v2.status, 'created'); assert.equal(await queued(v2.id), 1);
     // v2 without a fact time for this type: in-app only as well.
     const v2null = await call(db, 'notification_upsert_v2', [POS, 'receipt:3:stock', j(payload()), null]);
     assert.equal(await queued(v2null.id), 0);
-    // Real-time type: v1 and v2 without a fact time keep the existing push.
-    assert.equal(await queued((await upsert(db, 'system.test_all', 'rt:v1')).id), 1);
+    // Real-time type: v2 without a fact time keeps the existing push after cleanup.
     assert.equal(await queued((await call(db, 'notification_upsert_v2', ['system.test_all', 'rt:v2', j(payload()), null])).id), 1);
   } finally { await db.close(); }
 });

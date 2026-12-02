@@ -22,7 +22,7 @@ export const notificationJson = (data: unknown, status = 200) => NextResponse.js
 type RpcError = { code?: string; message?: string } | null;
 type RpcOutcome = { kind: "ok"; data: Record<string, unknown> } | { kind: "missing" } | { kind: "failed"; code: string };
 
-/** The 01-A migration is not applied yet (function or schema missing). */
+/** The notification RPC or its schema is not available. */
 export function isNotificationDbMissing(error: RpcError) {
   return ["PGRST202", "42883", "3F000", "42P01"].includes(error?.code ?? "");
 }
@@ -125,9 +125,6 @@ export type NotificationWriteResult =
   | { status: "observed"; id: number }
   | { status: "disabled" | "unknown_type" | "invalid_input" | "not_installed" | "failed" };
 
-const UPSERT_V2_RETRY_MS = 30 * 60 * 1000;
-let upsertV2MissingUntil = 0;
-
 /**
  * push (01-B): "after" (default) sends the new event's Web Push deliveries with Next.js after(),
  * once the business response is done; "none" leaves them to the recovery entry point. The
@@ -146,15 +143,9 @@ export async function upsertNotification(
   }
   const occurredAt = input.occurredAt ?? null;
   if (occurredAt !== null && (typeof occurredAt !== "string" || !Number.isFinite(Date.parse(occurredAt)))) return { status: "invalid_input" };
-  const args = { p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload };
-  let outcome: RpcOutcome | null = null;
-  if (occurredAt !== null && Date.now() >= upsertV2MissingUntil) {
-    outcome = await callRpc("notification_upsert_v2", { ...args, p_occurred_at: occurredAt }, options.timeoutMs);
-    // 04A not applied: there are no store-wide / area switches (nothing to guard), so the 01-A
-    // contract is used. Remembered per process for 30 min (one failed call, then v1 directly).
-    if (outcome.kind === "missing") { upsertV2MissingUntil = Date.now() + UPSERT_V2_RETRY_MS; outcome = null; }
-  }
-  outcome ??= await callRpc("notification_upsert_v1", args, options.timeoutMs);
+  const outcome = await callRpc("notification_upsert_v2", {
+    p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_payload: payload, p_occurred_at: occurredAt,
+  }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" };
   if (outcome.kind === "failed") return { status: "failed" };
   const result = outcome.data as NotificationWriteResult;

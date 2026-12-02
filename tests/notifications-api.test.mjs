@@ -8,7 +8,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { loadTs, authHarness, nextMock } from './helpers/sales-auth-harness.mjs';
-import { baseSql, migration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
+import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
 import * as rules from '../lib/notifications/rules.ts';
 
@@ -19,14 +19,14 @@ const ORDER = {
   notification_mark_all_read_v1: ['p_actor_user_id', 'p_up_to_id'],
   notification_policy_list_v1: ['p_actor_user_id'],
   notification_policy_update_v1: ['p_actor_user_id', 'p_type_code', 'p_expected_revision', 'p_policy'],
-  notification_upsert_v1: ['p_type_code', 'p_dedupe_key', 'p_payload'],
+  notification_upsert_v2: ['p_type_code', 'p_dedupe_key', 'p_payload', 'p_occurred_at'],
   notification_resolve_v1: ['p_notification_id', 'p_type_code', 'p_dedupe_key', 'p_reason', 'p_evidence'],
 };
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
 
 async function database() {
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(migration); await db.exec(testTypesSql);
+  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(testTypesSql);
   return db;
 }
 async function execRpc(db, name, args) {
@@ -45,6 +45,7 @@ function harness(db) {
   const supabaseServer = {
     rpc(name, args) {
       calls.push(name);
+      if (name === 'notification_upsert_v2') assert.equal(args.p_occurred_at, null, 'real-time writer sends explicit NULL');
       const run = async () => {
         if (mode === 'missing') return { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } };
         if (mode === 'error') return { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } };
@@ -57,7 +58,7 @@ function harness(db) {
   };
   const server = loadTs('lib/notifications/server.ts', {
     'server-only': {}, 'next/server': nextMock, '@/lib/auth/server-auth': h.auth,
-    '@/lib/supabase/server': { supabaseServer }, './types.ts': types,
+    '@/lib/supabase/server': { supabaseServer }, './types.ts': types, './push/server.ts': { schedulePushDispatch() {} },
   });
   const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules };
   const routes = {
@@ -82,7 +83,7 @@ const withSecret = async fn => {
   process.env.BABA_SESSION_SECRET = 'offline-notification-session-secret-32-chars';
   try { await fn(); } finally { if (old === undefined) delete process.env.BABA_SESSION_SECRET; else process.env.BABA_SESSION_SECRET = old; }
 };
-const seed = async (db, key, extra) => execRpc(db, 'notification_upsert_v1', { p_type_code: 'system.test_all', p_dedupe_key: key, p_payload: payload(extra) });
+const seed = async (db, key, extra) => execRpc(db, 'notification_upsert_v2', { p_type_code: 'system.test_all', p_dedupe_key: key, p_payload: payload(extra) });
 
 test('logged out, inactive and login-disabled sessions are refused by every route', () => withSecret(async () => {
   const db = await database();
@@ -111,7 +112,7 @@ test('own notifications only: summary, list, read, mark-all; other ids and extra
     const shared = await seed(db, 'shared');
     await execRpc(db, 'notification_policy_update_v1', { p_actor_user_id: U.owner, p_type_code: 'system.test_all', p_expected_revision: 3,
       p_policy: { enabled: true, inAppEnabled: true, rules: { groups: [{ roles: ['staff'] }], userIds: [U.owner] } } });
-    const ownerOnly = await execRpc(db, 'notification_upsert_v1', { p_type_code: 'sales.test_manager', p_dedupe_key: 'owner', p_payload: payload() });
+    const ownerOnly = await execRpc(db, 'notification_upsert_v2', { p_type_code: 'sales.test_manager', p_dedupe_key: 'owner', p_payload: payload() });
 
     a.login(U.staffBar, 'staff');
     const summary = await a.send('summary', 'GET');
@@ -190,7 +191,13 @@ test('DB not installed: feature reports unavailable instead of 0; failures are 5
     assert.deepEqual((await a.send('settings', 'GET')).body, { ok: true, available: false });
     const put = await a.send('settings', 'PUT', { body: { typeCode: 'system.test_all', expectedRevision: 1, enabled: true, inAppEnabled: true, rules: { groups: [] } } });
     assert.deepEqual([put.status, put.body.code], [503, 'NOTIFICATIONS_DB_PENDING']);
-    assert.deepEqual(await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'k', titleKo: 'a', titleVi: 'b' }), { status: 'not_installed' });
+    const input = { typeCode: 'system.test_all', dedupeKey: 'k', titleKo: 'a', titleVi: 'b' };
+    for (const [mode, status] of [['missing', 'not_installed'], ['error', 'failed'], ['throw', 'failed']]) {
+      a.setMode(mode);
+      const before = a.calls.length;
+      assert.deepEqual(await a.server.upsertNotification(input), { status });
+      assert.deepEqual(a.calls.slice(before), ['notification_upsert_v2'], mode);
+    }
     for (const mode of ['error', 'throw']) {
       a.setMode(mode);
       const failed = await a.send('summary', 'GET');
@@ -211,6 +218,8 @@ test('server-internal writer validates before the DB; no browser route can creat
     assert.equal(a.calls.length, 0);
     const created = await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'writer:1', titleKo: '알림', titleVi: 'TB', href: '/admin/sales' });
     assert.equal(created.status, 'created');
+    assert.deepEqual(a.calls, ['notification_upsert_v2']);
+    assert.equal((await db.query('select occurred_at from notification_private.notifications where id = $1', [created.id])).rows[0].occurred_at, null);
     assert.equal((await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'writer:1', titleKo: '알림', titleVi: 'TB' })).status, 'observed');
     assert.deepEqual(await a.server.resolveNotification({ notificationId: created.id, typeCode: 'system.test_all', dedupeKey: 'writer:1', reason: 'business_resolved' }), { status: 'resolved', id: created.id });
     const recur = await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'writer:1', titleKo: '알림', titleVi: 'TB' });
@@ -224,7 +233,7 @@ test('server-internal writer validates before the DB; no browser route can creat
     const files = [];
     const walk = dir => { for (const name of readdirSync(dir)) { const p = path.join(dir, name); if (statSync(p).isDirectory()) walk(p); else files.push(p); } };
     walk('app');
-    const offenders = files.filter(f => /\.(ts|tsx)$/.test(f) && /notification_upsert_v1|notification_resolve_v1|upsertNotification|resolveNotification/.test(readFileSync(f, 'utf8')));
+    const offenders = files.filter(f => /\.(ts|tsx)$/.test(f) && /notification_upsert_v[12]|notification_resolve_v1|upsertNotification|resolveNotification/.test(readFileSync(f, 'utf8')));
     assert.deepEqual(offenders, []);
   } finally { await db.close(); }
 }));

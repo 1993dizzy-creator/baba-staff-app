@@ -1,6 +1,6 @@
 // BABA-NOTIFICATION-01B UI in a real browser: isolated Next production build of the real protected
 // layout, notification center (+ device push panel), click landing page, store settings tab and the
-// real notification/push/logout/session routes, with real signed sessions and PGlite (01-A + 01-B).
+// real notification/push/logout/session routes, with real signed sessions and PGlite through 04A-CLEANUP.
 // No repository .env is read and no external host is reachable. The browser's PushManager is
 // replaced by a deterministic stub (headless Chrome cannot reach a real push service offline), so
 // this proves UI states, permission flow, server registration, badge, click landing and logout
@@ -18,7 +18,7 @@ import { createRequire } from 'node:module';
 import { PGlite } from '@electric-sql/pglite';
 import { createServerSessionToken } from '../lib/auth/session-token.ts';
 import { notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
-import { baseSql, testTypesSql, U, payload, MIGRATION_FILE, PUSH_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
+import { baseSql, testTypesSql, U, payload, currentNotificationMigration } from './helpers/notification-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const CAST = { p_payload: '::jsonb', p_policy: '::jsonb', p_evidence: '::jsonb', p_session_expires_at: '::timestamptz', p_claim_token: '::uuid' };
@@ -52,7 +52,8 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
   if (!existsSync(path.join(preview, 'node_modules'))) symlinkSync(path.join(root, 'node_modules'), path.join(preview, 'node_modules'), 'junction');
 
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(readFileSync(MIGRATION_FILE, 'utf8')); await db.exec(testTypesSql); await db.exec(readFileSync(PUSH_MIGRATION_FILE, 'utf8'));
+  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(testTypesSql);
+  await db.exec(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE')`);
   const exec = async (fn, args) => {
     const entries = Object.entries(args);
     await db.exec('set role service_role');
@@ -64,8 +65,8 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
   const [{ revision }] = (await db.query("select revision from notification_private.policies where type_code='system.test_all'")).rows;
   assert.equal((await exec('notification_policy_update_v1', { p_actor_user_id: U.owner, p_type_code: 'system.test_all', p_expected_revision: revision,
     p_policy: { enabled: true, inAppEnabled: true, pushEnabled: true, rules: { groups: [], userIds: [U.owner, U.leaderBar] } } })).status, 'ok');
-  const seeded = await exec('notification_upsert_v1', { p_type_code: 'system.test_all', p_dedupe_key: 'ui:1', p_payload: payload({ href: '/work' }) });
-  await exec('notification_upsert_v1', { p_type_code: 'system.test_all', p_dedupe_key: 'ui:2', p_payload: payload({ href: '/work' }) });
+  const seeded = await exec('notification_upsert_v2', { p_occurred_at: null, p_type_code: 'system.test_all', p_dedupe_key: 'ui:1', p_payload: payload({ href: '/work' }) });
+  await exec('notification_upsert_v2', { p_occurred_at: null, p_type_code: 'system.test_all', p_dedupe_key: 'ui:2', p_payload: payload({ href: '/work' }) });
 
   let queue = Promise.resolve();
   const transport = http.createServer((req, res) => {

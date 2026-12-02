@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { PGlite } from '@electric-sql/pglite';
 import { createServerSessionToken } from '../lib/auth/session-token.ts';
 import { notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
-import { baseSql, migration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
+import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
 
@@ -41,7 +41,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
   if (!existsSync(path.join(preview, 'node_modules'))) symlinkSync(path.join(root, 'node_modules'), path.join(preview, 'node_modules'), 'junction');
 
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(migration); await db.exec(testTypesSql);
+  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(testTypesSql);
   const exec = async (fn, args) => {
     const entries = Object.entries(args);
     await db.exec('set role service_role');
@@ -55,7 +55,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     assert.equal((await exec('notification_policy_update_v1', { p_actor_user_id: U.owner, p_type_code: type, p_expected_revision: revision,
       p_policy: { enabled: true, inAppEnabled: true, rules, ...extra } })).status, 'ok');
   };
-  const seed = (type, key, extra) => exec('notification_upsert_v1', { p_type_code: type, p_dedupe_key: key, p_payload: payload(extra) });
+  const seed = (type, key, extra) => exec('notification_upsert_v2', { p_occurred_at: null, p_type_code: type, p_dedupe_key: key, p_payload: payload(extra) });
   // Owner: 34 system + 1 sales notifications with mixed severities/states; leader bar: 105; staff no part: 0.
   await policy('system.test_all', { groups: [], userIds: [U.owner] });
   for (let i = 0; i < 34; i++) {

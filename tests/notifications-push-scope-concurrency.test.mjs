@@ -6,7 +6,8 @@
 // ever sent afterwards); 04A-FINAL: delayed creates (fact before a change) racing switch changes.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { U, payload } from './helpers/notification-fixture.mjs';
+import { readFileSync } from 'node:fs';
+import { U, payload, UPSERT_CLEANUP_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
 import { startPushCluster, rpc } from './helpers/push-native-pg.mjs';
 
 const KEY = 'B' + 'A'.repeat(86), AUTH = 'C'.repeat(22);
@@ -30,8 +31,48 @@ test('real PostgreSQL 04A push-scope races', { timeout: 120000 }, async t => {
     const ungate = () => admin.query("update notification_private.push_runtime set recovery_started_at = '-infinity'");
     const scope = async code => (await admin.query('select push_enabled, off_generation::int g, revision from notification_private.push_scopes where code=$1', [code])).rows[0];
     const setScope = async (client, code, on) => rpc(client, 'notification_push_scope_update_v1', [U.owner, code, (await scope(code)).revision, on]);
-    const upsert = (client, key) => rpc(client, 'notification_upsert_v1', ['system.test_all', key, JSON.stringify(payload())]);
+    const upsert = (client, key) => rpc(client, 'notification_upsert_v2', ['system.test_all', key, JSON.stringify(payload()), null]);
     const rowsOf = async id => (await admin.query('select status, last_error e, scope_all_generation::int ga from notification_private.push_deliveries where notification_id=$1 order by id', [id])).rows;
+
+    await t.test('cleanup preserves v2, notification policies and existing occurrences', async () => {
+      const catalog = () => admin.query(`select oid, pg_get_functiondef(oid) as definition, proacl::text as grants
+        from pg_proc where oid = 'public.notification_upsert_v2(text,text,jsonb,timestamptz)'::regprocedure`)
+        .then(r => r.rows);
+      const privateTables = () => admin.query(`select relname, relacl::text, relrowsecurity, relforcerowsecurity
+        from pg_class where relnamespace = 'notification_private'::regnamespace and relkind = 'r' order by relname`)
+        .then(r => r.rows);
+      const signature = 'public.notification_upsert_v1(text,text,jsonb)';
+      const legacyOid = () => admin.query('select to_regprocedure($1)::oid as oid', [signature]).then(r => r.rows[0].oid);
+      const oid = await legacyOid();
+      assert.ok(oid);
+      assert.deepEqual((await admin.query("select objid from pg_depend where refclassid = 'pg_proc'::regclass and refobjid = $1", [oid])).rows, []);
+      assert.deepEqual((await admin.query(`select oid::regprocedure from pg_proc
+        where oid <> $1 and prokind in ('f', 'p') and prosrc ilike '%notification_upsert_v1%'`, [oid])).rows, []);
+      const before = await catalog();
+      const tablesBefore = await privateTables();
+      const first = await upsert(pool[0], 'cleanup:lifecycle');
+      assert.deepEqual([first.status, first.recipientCount], ['created', 2]);
+      assert.equal((await rpc(pool[0], 'notification_mark_read_v1', [U.owner, first.id])).status, 'ok');
+
+      await admin.query(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
+      assert.equal(await legacyOid(), null);
+      assert.deepEqual(await catalog(), before);
+      assert.deepEqual(await privateTables(), tablesBefore);
+      for (const role of ['anon', 'authenticated']) {
+        const client = await cluster.connect(role);
+        await assert.rejects(upsert(client, 'cleanup:forbidden'), { code: '42501' });
+      }
+      const again = await upsert(pool[0], 'cleanup:lifecycle');
+      assert.deepEqual([again.status, again.id], ['observed', first.id]);
+      const list = await rpc(pool[0], 'notification_list_v1', [U.owner, 'all', null, 50]);
+      assert.ok(list.items.find(item => item.id === first.id)?.readAt);
+      assert.equal((await rowsOf(first.id)).length, 2);
+      assert.equal((await rpc(pool[0], 'notification_resolve_v1', [first.id, 'system.test_all', 'cleanup:lifecycle', 'done', null])).status, 'resolved');
+      const recurrence = await upsert(pool[0], 'cleanup:lifecycle');
+      assert.equal(recurrence.status, 'created');
+      assert.notEqual(recurrence.id, first.id);
+      assert.equal((await rowsOf(recurrence.id)).length, 2);
+    });
 
     await t.test('an event transaction that enqueued before the OFF and commits after it is never sent', async () => {
       const [ev, sw] = [pool[1], pool[2]];
@@ -137,6 +178,7 @@ test('real PostgreSQL 04A-FINAL delayed creates racing switch changes', { timeou
       assert.equal((await rpc(pool[0], 'notification_push_subscribe_v1', [user, 1790000000, exp(),
         `https://fcm.googleapis.com/fcm/send/late-${n}`, KEY, AUTH, 'ko', null, ...dev(browser(`late-${n}`), 1), 1])).status, 'ok');
     }
+    await admin.query(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
     const scope = async code => (await admin.query('select revision from notification_private.push_scopes where code=$1', [code])).rows[0];
     const setScope = async (client, code, on) => rpc(client, 'notification_push_scope_update_v1', [U.owner, code, (await scope(code)).revision, on]);
     const rowsOf = async id => (await admin.query('select status from notification_private.push_deliveries where notification_id=$1', [id])).rows;
@@ -167,8 +209,8 @@ test('real PostgreSQL 04A-FINAL delayed creates racing switch changes', { timeou
       let sent = 0;
       for (const r of created) sent += (await rpc(pool[(r.id % 5) + 1], 'notification_push_claim_v1', [r.id, 20, 90])).items.length;
       assert.equal(sent, 0);
-      // (d) a fresh fact after the last change (beyond the margin) is pushed normally.
-      const fresh = await rpc(pool[1], 'notification_upsert_v1', ['system.test_all', 'late:fresh-v1', JSON.stringify(payload())]);
+      // (d) a real-time event after the last change is pushed normally.
+      const fresh = await upsertAt(pool[1], 'late:realtime', null);
       assert.equal((await rpc(pool[2], 'notification_push_claim_v1', [fresh.id, 20, 90])).items.length, 2, 'real-time event (no fact time) after ON: pushed');
     });
   } finally {

@@ -1,6 +1,6 @@
 // BABA-NOTIFICATION-02A(-FINAL): POS stock-shortage notifications through the REAL deduction cron
 // loop (lib/sales/sales-deduction-cron-shared.ts) and the REAL writer (lib/notifications/*). The
-// notification RPCs run on an isolated PGlite database with the real 01-A + 01-B + 02-A migrations;
+// notification RPCs run on an isolated PGlite database with the real migrations through 04A-CLEANUP;
 // the receipt queue (pos_sales_receipts) is emulated in memory with the existing conditional
 // updated_at protocol, and the deduction engine (preview/execute) is a scripted stand-in. No
 // production data or credentials.
@@ -12,7 +12,7 @@ import { posix } from 'node:path';
 import ts from 'typescript';
 import { PGlite } from '@electric-sql/pglite';
 import {
-  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, SCOPE_MIGRATION_FILE, posReceiptsSql,
+  baseSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE, RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE, SCOPE_MIGRATION_FILE, UPSERT_CLEANUP_MIGRATION_FILE, posReceiptsSql,
 } from './helpers/notification-fixture.mjs';
 
 const TYPE = 'inventory.pos_deduction_pending';
@@ -27,7 +27,7 @@ function load(path, deps) {
   return m.exports;
 }
 
-async function notificationDb({ recovery = true, enabled = true, scope = false } = {}) {
+async function notificationDb({ recovery = true, enabled = true, withV2 = true } = {}) {
   const pg = new PGlite();
   await pg.exec(baseSql);
   for (const file of [MIGRATION_FILE, PUSH_MIGRATION_FILE, LOOKUP_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
@@ -35,9 +35,10 @@ async function notificationDb({ recovery = true, enabled = true, scope = false }
     await pg.exec(posReceiptsSql);
     for (const file of [RECOVERY_MIGRATION_FILE, STATE_V2_MIGRATION_FILE]) await pg.exec(readFileSync(file, 'utf8'));
   }
-  if (scope) {
+  if (withV2) {
     // 04A (+ FINAL): store-wide / area push switches; the owner has one active device.
     await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+    await pg.exec(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
     await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
       values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
   }
@@ -50,7 +51,6 @@ async function notificationDb({ recovery = true, enabled = true, scope = false }
 }
 
 const SIG = {
-  notification_upsert_v1: [['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_payload', 'jsonb']],
   notification_upsert_v2: [['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_payload', 'jsonb'], ['p_occurred_at', 'timestamptz']],
   notification_resolve_v1: [['p_notification_id', 'bigint'], ['p_type_code', 'text'], ['p_dedupe_key', 'text'], ['p_reason', 'text'], ['p_evidence', 'jsonb']],
   notification_occurrence_state_v2: [['p_type_code', 'text'], ['p_items', 'jsonb'], ['p_exclude_keys', 'text[]'], ['p_sweep_limit', 'integer']],
@@ -247,11 +247,11 @@ test('create failure (both attempts) is recovered by the next existing cron run;
   const rows = [receipt(1)];
   const states = { 1: { kind: 'shortage' } };
   let failCreates = true;
-  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v1' && failCreates ? 'throw' : null });
+  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v2' && failCreates ? 'throw' : null });
   const pushed = [];
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   await run(cron);
-  assert.equal(h.calls.rpc.filter(f => f === 'notification_upsert_v1').length, 2, 'first attempt + one retry');
+  assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v2'], 'first attempt + one retry');
   assert.deepEqual(await events(pg), []);
   assert.ok(rows[0][MARKER], 'the marker survives the failure');
   failCreates = false; later(rows);
@@ -372,11 +372,11 @@ test('race: a resolution and a recurrence in between never close the new occurre
     beforePreview: async () => {
       if (!first) return;
       await pg.query(`select public.notification_resolve_v1($1, $2, 'receipt:4:stock', 'deduction_applied', null)`, [first.id, TYPE]);
-      await pg.query(`select public.notification_upsert_v1($1, 'receipt:4:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb)`, [TYPE]);
+      await pg.query(`select public.notification_upsert_v2($1, 'receipt:4:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb, null)`, [TYPE]);
     },
   });
   const { writer } = loadCron(h.db, eng, []);
-  [first] = (await pg.query(`select (public.notification_upsert_v1($1, 'receipt:4:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb) ->> 'id')::bigint id`, [TYPE])).rows;
+  [first] = (await pg.query(`select (public.notification_upsert_v2($1, 'receipt:4:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb, null) ->> 'id')::bigint id`, [TYPE])).rows;
   const s = await writer.syncPosDeductionShortageNotifications({ shortages: [], clearedReceiptIds: [4], handledReceiptIds: [] });
   assert.equal(s.resolved, 0); assert.equal(s.alreadyResolved, 1);
   assert.deepEqual((await events(pg)).map(e => e.status), ['resolved', 'open'], 'the recurrence stays open');
@@ -423,7 +423,7 @@ test('time budget and caps: a mass shortage and a slow DB are bounded; nothing i
   const N = 45;
   const rows = Array.from({ length: N }, (_, i) => receipt(i + 1));
   const states = Object.fromEntries(rows.map(r => [r.id, { kind: 'shortage' }]));
-  const h = harness(pg, rows, { rpcDelay: fn => fn === 'notification_upsert_v1' ? 40 : 0 });
+  const h = harness(pg, rows, { rpcDelay: fn => fn === 'notification_upsert_v2' ? 40 : 0 });
   const pushed = [];
   const { cron, writer } = loadCron(h.db, engine(rows, states), pushed);
   const saved = { ...writer.SHORTAGE_SYNC_LIMITS };
@@ -642,7 +642,7 @@ test('FINAL-2 policy: OFF at any point since the detection -> the lost create is
   const rows = [receipt(1)];
   const states = { 1: { kind: 'shortage' } };
   let fail = true;
-  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v1' && fail ? 'throw' : null }); const pushed = [];
+  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v2' && fail ? 'throw' : null }); const pushed = [];
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   await run(cron);                                   // detected while ON, both creates lost
   assert.deepEqual(await events(pg), []);
@@ -688,7 +688,7 @@ test('FINAL-2 race: a manual deduction between the freshness read and the create
   const states = { 1: { kind: 'shortage' } };
   let raced = false;
   const h = harness(pg, rows, { beforeRpc: async fn => {
-    if (fn !== 'notification_upsert_v1' || raced) return;
+    if (fn !== 'notification_upsert_v2' || raced) return;
     raced = true;
     // manual apply lands now; its after() runs before the event exists and finds nothing to resolve
     states[1] = { kind: 'noop', active: 1 }; succeedDeduction(rows, 1);   // receipt row untouched (RPC contract)
@@ -747,7 +747,7 @@ test('FINAL-2 terminal evidence is only used for an occurrence strictly older th
   const h = harness(pg, []);
   const eng = engine([], { 5: { kind: 'shortage' } });
   const { writer } = loadCron(h.db, eng, []);
-  const [{ id }] = (await pg.query(`select (public.notification_upsert_v1($1, 'receipt:5:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb) ->> 'id')::bigint id`, [TYPE])).rows;
+  const [{ id }] = (await pg.query(`select (public.notification_upsert_v2($1, 'receipt:5:stock', '{"titleKo":"t","titleVi":"t"}'::jsonb, null) ->> 'id')::bigint id`, [TYPE])).rows;
   const [{ at }] = (await pg.query(`select first_observed_at::text at from notification_private.notifications where id = $1`, [id])).rows;
   // a terminal write that is not provably later (same instant) -> verified instead; still a shortage -> kept open
   const s = await writer.syncPosDeductionShortageNotifications({ shortages: [], clearedReceiptIds: [],
@@ -884,7 +884,7 @@ test('FINAL-3 load: freshness = 2 parallel indexed reads before and after create
   const pg = await notificationDb();
   const rows = Array.from({ length: 5 }, (_, i) => receipt(i + 1));
   const states = Object.fromEntries(rows.map(r => [r.id, { kind: 'shortage' }]));
-  const h = harness(pg, rows, { rpcDelay: fn => fn === 'notification_upsert_v1' ? 30 : 0 });
+  const h = harness(pg, rows, { rpcDelay: fn => fn === 'notification_upsert_v2' ? 30 : 0 });
   const eng = engine(rows, states);
   const { cron, writer } = loadCron(h.db, eng, []);
   const saved = { ...writer.SHORTAGE_SYNC_LIMITS };
@@ -922,7 +922,7 @@ const occurred = pg => pg.query('select occurred_at, first_observed_at from noti
 
 for (const code of ['ALL', 'INV']) {
   test(`04A-FINAL ${code} push OFF -> ON after the detection, create recovered later: in-app event, no push row`, async () => {
-    const pg = await notificationDb({ scope: true });
+    const pg = await notificationDb();
     const rows = [receipt(1)];
     const states = { 1: { kind: 'shortage' } };
     let failCreates = true;
@@ -950,7 +950,7 @@ for (const code of ['ALL', 'INV']) {
 }
 
 test('04A-FINAL control: recovered create with no switch change since the detection is pushed; fresh detection is pushed', async () => {
-  const pg = await notificationDb({ scope: true });
+  const pg = await notificationDb();
   // A switch change long before the detection does not matter (backdated history rows).
   await pg.query(`insert into notification_private.push_scope_audit (scope_code, revision, before_state, after_state, actor_user_id, changed_at)
     values ('INV', 2, '{"pushEnabled":true}', '{"pushEnabled":false}', 1, now() - interval '2 hours'),
@@ -972,40 +972,33 @@ test('04A-FINAL control: recovered create with no switch change since the detect
   assert.equal(new Set(ds.map(d => d.n)).size, 2, 'one row per event and device');
 });
 
-test('04A-FINAL without the 04A DB: one failed v2 call, then the 01-A upsert; events created as before', async () => {
-  const pg = await notificationDb();
-  const rows = [receipt(1), receipt(2)];
-  const states = { 1: { kind: 'shortage' }, 2: { kind: 'shortage' } };
-  const h = harness(pg, rows);
-  const { cron } = loadCron(h.db, engine(rows, states), []);
-  await run(cron);
-  assert.equal((await events(pg)).length, 2);
-  assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v1', 'notification_upsert_v1']);
-});
 
-test('04A-FINAL-2 same process: v2 missing -> v1 fallback cached, 04A applied, INV OFF -> ON, delayed create via v1: in-app, no push', async () => {
-  const pg = await notificationDb(); // DB without 04A
-  const rows = [receipt(1)];
-  const states = { 1: { kind: 'shortage' } };
-  let failCreates = true;
-  const h = harness(pg, rows, { rpcFailure: fn => fn === 'notification_upsert_v1' && failCreates ? 'throw' : null });
-  const pushed = [];
-  const { cron } = loadCron(h.db, engine(rows, states), pushed); // one server module = one process
-  await run(cron);
-  assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2', 'notification_upsert_v1', 'notification_upsert_v1'],
-    'v2 missing (cached), v1 create failed twice');
-  assert.deepEqual(await events(pg), []);
-  // GPT applies 04A while the process keeps its cache; the owner has a device; INV OFF -> ON.
-  await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
-  await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
-    values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
-  await toggleScope(pg, 'INV');
-  failCreates = false; later(rows);
-  const before = h.calls.rpc.length;
-  await run(cron);
-  assert.deepEqual(h.calls.rpc.slice(before).filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v1'], 'cached: v1 directly');
-  const [e] = await events(pg);
-  assert.equal(e.status, 'open'); assert.equal(e.recipient_count, 4, 'in-app event as before');
-  assert.equal((await occurred(pg))[0].occurred_at, null, 'v1 stores no fact time');
-  assert.deepEqual(await deliveriesOf(pg), [], 'the DB refuses the push without the fact time');
+test('same POS process recovers with the stored marker when v2 becomes available', async () => {
+  const pg = await notificationDb({ withV2: false });
+  try {
+    const rows = [receipt(1)];
+    const h = harness(pg, rows);
+    const pushed = [];
+    const { cron } = loadCron(h.db, engine(rows, { 1: { kind: 'shortage' } }), pushed);
+    assert.equal((await run(cron)).status, 200);
+    assert.ok(rows[0][MARKER]);
+    const marker = rows[0][MARKER];
+    assert.deepEqual(await events(pg), []);
+    assert.deepEqual(pushed, []);
+    assert.deepEqual(h.calls.rpc.filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2']);
+
+    // Install 04A on the same fixture, leaving v1 installed as it is during app rollout.
+    await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+    await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
+      values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
+    await toggleScope(pg, 'INV');
+    later(rows);
+    const before = h.calls.rpc.length;
+    await run(cron);
+    assert.deepEqual(h.calls.rpc.slice(before).filter(f => f.startsWith('notification_upsert')), ['notification_upsert_v2']);
+    const [e] = await events(pg);
+    assert.deepEqual([e.status, e.recipient_count], ['open', 4]);
+    assert.equal((await occurred(pg))[0].occurred_at.toISOString(), marker);
+    assert.deepEqual(await deliveriesOf(pg), []);
+  } finally { await pg.close(); }
 });

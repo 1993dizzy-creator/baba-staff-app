@@ -1,4 +1,4 @@
-// BABA-NOTIFICATION-01B routes + sender over real signed sessions and PGlite (01-A + 01-B migrations).
+// BABA-NOTIFICATION-01B routes + sender over real signed sessions and PGlite through 04A-CLEANUP.
 // The push service is mocked: every "send" is turned into the real web-push request (VAPID JWT,
 // aes128gcm encryption, TTL/Topic/Urgency headers) and decrypted with the test device's private key,
 // exactly as a browser would, but nothing leaves the process. Mock PASS != real-device delivery.
@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { PGlite } from '@electric-sql/pglite';
 import { loadTs, authHarness } from './helpers/sales-auth-harness.mjs';
-import { baseSql, testTypesSql, U, MIGRATION_FILE, PUSH_MIGRATION_FILE } from './helpers/notification-fixture.mjs';
+import { baseSql, testTypesSql, U, MIGRATION_FILE, currentNotificationMigration } from './helpers/notification-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
 import * as rules from '../lib/notifications/rules.ts';
 
@@ -21,8 +21,8 @@ const CAST = { p_payload: '::jsonb', p_policy: '::jsonb', p_evidence: '::jsonb',
 
 async function database({ push = true } = {}) {
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(readFileSync(MIGRATION_FILE, 'utf8')); await db.exec(testTypesSql);
-  if (push) await db.exec(readFileSync(PUSH_MIGRATION_FILE, 'utf8'));
+  await db.exec(baseSql); await db.exec(push ? currentNotificationMigration : readFileSync(MIGRATION_FILE, 'utf8')); await db.exec(testTypesSql);
+  if (push) await db.exec(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES')`);
   return db;
 }
 async function execRpc(db, name, args) {
@@ -53,7 +53,7 @@ function harness(db) {
       calls.push(name);
       const run = async () => {
         if (name === 'notification_push_claim_v1' && claimDelayMs) await new Promise(r => setTimeout(r, claimDelayMs));
-        if (mode === 'missing' && (name.startsWith('notification_push') || name === 'notification_upsert_v1'))
+        if (mode === 'missing' && (name.startsWith('notification_push') || name === 'notification_upsert_v2'))
           return { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } };
         try { return { data: await execRpc(db, name, args), error: null }; }
         catch (e) { return { data: null, error: { code: e.code, message: e.message } }; }
@@ -235,11 +235,11 @@ test('compatibility: push DB missing, VAPID missing, global switch OFF; 01-A rou
       assert.deepEqual((await a.send('push', 'GET')).body, { ok: true, available: false, reason: 'db_pending' });
       assert.deepEqual((await a.send('push', 'POST', { body: { action: 'sync', endpoint: device().json.endpoint } })).body, { ok: true, available: false, reason: 'db_pending' });
       a.setMode('db');
-      // 01-A only DB: summary works, recovery is a no-op without config, writer still creates.
+      // 01-A only DB: summary works, recovery is a no-op without config, writer reports v2 unavailable.
       assert.equal((await a.send('summary', 'GET')).body.available, true);
       assert.equal(a.afterQueue.length, 0, 'no push work scheduled while push is not configured');
       const w = await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'evt:compat', titleKo: '가', titleVi: 'a' });
-      assert.equal(w.status, 'created');
+      assert.equal(w.status, 'not_installed');
       assert.equal(a.afterQueue.length, 0);
       // Logout / session work with no push DB at all.
       assert.equal((await a.send('logout', 'POST')).status, 200);

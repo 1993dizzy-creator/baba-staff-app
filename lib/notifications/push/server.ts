@@ -10,7 +10,7 @@ import { pushDeviceArgs, pushDeviceHash, type PushDevice } from "./device.ts";
 // Web Push sender + device storage access (01-B).
 //
 // Delivery architecture (no cron, no queue service, no in-memory queue):
-//   1. notification_upsert_v1 creates the event; a DB trigger enqueues one push_deliveries row per
+//   1. notification_upsert_v2 creates the event; a DB trigger enqueues one push_deliveries row per
 //      (recipient x active device) in the SAME transaction when the type is enabled + push_enabled.
 //   2. The writer schedules dispatchPushDeliveries(id) with Next.js after() (runs after the business
 //      response, inside the same invocation). A dispatch failure never turns the business API into a
