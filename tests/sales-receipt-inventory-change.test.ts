@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   hasInventoryAffectingSalesLineChanged,
   type InventoryAffectingSalesLine,
-} from "../lib/pos/cukcuk/sales-receipt-inventory-change";
+} from "../lib/pos/cukcuk/sales-receipt-inventory-change.ts";
 
 const line: InventoryAffectingSalesLine = {
   refDetailId: "line-1",

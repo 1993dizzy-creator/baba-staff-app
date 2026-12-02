@@ -1,3 +1,5 @@
+import { isCustomReceiptLine, normalizeCustomItemName, getCustomSalesCategory } from "./custom-receipt-line.ts";
+
 export type MenuSalesReceiptRow = {
   id: number;
   ref_no: string | null;
@@ -22,6 +24,7 @@ export type MenuSalesLineRow = {
   final_amount: number | string | null;
   is_option: boolean | null;
   ref_detail_type: number | null;
+  inventory_item_type?: number | null;
   mapping_status: string | null;
   is_excluded: boolean | null;
   raw_json: unknown;
@@ -31,24 +34,39 @@ export type MenuSalesLineRow = {
 // them as jsonb paths instead of the whole document so PostgREST's sort/page
 // tuples stay narrow; restoreMenuSalesRawJson rebuilds the same lookup shape.
 export const MENU_SALES_RAW_JSON_SELECT =
-  "raw_parent_id:raw_json->ParentID,raw_addition_id:raw_json->InventoryItemAdditionID,raw_category_name:raw_json->CategoryName";
+  "raw_parent_id:raw_json->ParentID,raw_addition_id:raw_json->InventoryItemAdditionID,raw_category_name:raw_json->CategoryName,raw_app_custom_item:raw_json->appCustomItem,raw_addition_alt:raw_json->InventoryItemAdditionId,raw_addition_upper:raw_json->AdditionID,raw_addition_mixed:raw_json->AdditionId,raw_option_upper:raw_json->OptionID,raw_option_mixed:raw_json->OptionId,raw_addition_lower:raw_json->additionId";
 
 type MenuSalesRawJsonFields = {
   raw_parent_id?: unknown;
   raw_addition_id?: unknown;
   raw_category_name?: unknown;
+  raw_app_custom_item?: unknown;
+  raw_addition_alt?: unknown;
+  raw_addition_upper?: unknown;
+  raw_addition_mixed?: unknown;
+  raw_option_upper?: unknown;
+  raw_option_mixed?: unknown;
+  raw_addition_lower?: unknown;
 };
 
 export function restoreMenuSalesRawJson<T extends MenuSalesRawJsonFields>(
   row: T
 ): Omit<T, keyof MenuSalesRawJsonFields> & { raw_json: Record<string, unknown> } {
-  const { raw_parent_id, raw_addition_id, raw_category_name, ...rest } = row;
+  const { raw_parent_id, raw_addition_id, raw_category_name, raw_app_custom_item,
+    raw_addition_alt, raw_addition_upper, raw_addition_mixed, raw_option_upper, raw_option_mixed, raw_addition_lower, ...rest } = row;
   return {
     ...rest,
     raw_json: {
       ParentID: raw_parent_id ?? null,
       InventoryItemAdditionID: raw_addition_id ?? null,
       CategoryName: raw_category_name ?? null,
+      appCustomItem: raw_app_custom_item ?? null,
+      InventoryItemAdditionId: raw_addition_alt ?? null,
+      AdditionID: raw_addition_upper ?? null,
+      AdditionId: raw_addition_mixed ?? null,
+      OptionID: raw_option_upper ?? null,
+      OptionId: raw_option_mixed ?? null,
+      additionId: raw_addition_lower ?? null,
     },
   };
 }
@@ -79,11 +97,13 @@ export type MenuSalesItem = {
   itemCode: string | null;
   itemName: string;
   categoryName: string | null;
+  categoryKey?: string;
   groupType: "food" | "drink" | "uncategorized";
   quantity: number;
   amount: number;
   receiptCount: number;
   optionAmount: number;
+  isCustom?: boolean;
   options: MenuSalesOption[];
 };
 
@@ -171,6 +191,7 @@ function getParentRefDetailId(line: MenuSalesLineRow) {
 }
 
 function isOptionLine(line: MenuSalesLineRow) {
+  if (isCustomReceiptLine(line)) return false;
   const raw = asObject(line.raw_json);
   return line.is_option === true || Boolean(line.parent_ref_detail_id) || line.ref_detail_type !== 1 || line.mapping_status === "option" || Boolean(raw?.ParentID) || Boolean(raw?.InventoryItemAdditionID);
 }
@@ -180,6 +201,7 @@ function getReceiptLineKey(receiptId: number, refDetailId: string) {
 }
 
 function getMenuItemKey(line: MenuSalesLineRow) {
+  if (isCustomReceiptLine(line)) return `custom:${normalizeCustomItemName(line.item_name || "")}::${getCustomSalesCategory(line.raw_json) || "uncategorized"}`;
   if (line.item_id) return `item:${line.item_id}`;
   if (line.item_code) return `code:${line.item_code}::${line.item_name || ""}`;
   if (line.item_name) return `name:${line.item_name}`;
@@ -252,9 +274,12 @@ export function buildMenuSales(
   eligibleLines.filter((line) => !isOptionLine(line)).forEach((line) => {
     const receiptId = line.receipt_id as number;
     const key = getMenuItemKey(line);
-    const receiptCategoryName = getRawString(line.raw_json, "CategoryName");
-    const categoryName = receiptCategoryName || getLineCategoryName(line, productCategoryByItemId, productCategoryByItemCode);
-    const current = itemBuckets.get(key) || ({key,itemId:line.item_id,itemCode:line.item_code,itemName:line.item_name || line.item_code || "-",categoryName,groupType:getCategoryGroupType(categoryName,categoryGroupByName),categoryFromReceipt:Boolean(receiptCategoryName),quantity:0,amount:0,optionAmount:0,receiptIds:new Set<number>(),options:new Map<string,MenuSalesOption>()} satisfies MenuSalesBucket);
+    const custom = isCustomReceiptLine(line);
+    const customCategory = custom ? getCustomSalesCategory(line.raw_json) : null;
+    const customGroup = customCategory === "food" ? "food" : customCategory === "beverage" ? "drink" : "uncategorized";
+    const receiptCategoryName = custom ? null : getRawString(line.raw_json, "CategoryName");
+    const categoryName = custom ? (customCategory === "food" ? "음식" : customCategory === "beverage" ? "주류·음료" : null) : receiptCategoryName || getLineCategoryName(line, productCategoryByItemId, productCategoryByItemCode);
+    const current = itemBuckets.get(key) || ({key,itemId:line.item_id,itemCode:line.item_code,itemName:line.item_name || line.item_code || "-",categoryName,groupType:custom ? customGroup : getCategoryGroupType(categoryName,categoryGroupByName),isCustom:custom,categoryFromReceipt:Boolean(receiptCategoryName),quantity:0,amount:0,optionAmount:0,receiptIds:new Set<number>(),options:new Map<string,MenuSalesOption>()} satisfies MenuSalesBucket);
     if (receiptCategoryName && !current.categoryFromReceipt) {
       current.categoryName = receiptCategoryName;
       current.groupType = getCategoryGroupType(receiptCategoryName, categoryGroupByName);
@@ -302,10 +327,11 @@ export function buildMenuSales(
     parentBucket.amount += amount;
   });
 
-  const items = Array.from(itemBuckets.values()).map((item): MenuSalesItem => ({key:item.key,itemId:item.itemId,itemCode:item.itemCode,itemName:item.itemName,categoryName:item.categoryName,groupType:item.groupType,quantity:item.quantity,amount:item.amount,receiptCount:item.receiptIds.size,optionAmount:item.optionAmount,options:Array.from(item.options.values()).sort((a,b)=>b.quantity-a.quantity || b.amount-a.amount || a.optionName.localeCompare(b.optionName))}));
+  const items = Array.from(itemBuckets.values()).map((item): MenuSalesItem => ({key:item.key,itemId:item.itemId,itemCode:item.itemCode,itemName:item.itemName,categoryName:item.categoryName,groupType:item.groupType,quantity:item.quantity,amount:item.amount,receiptCount:item.receiptIds.size,optionAmount:item.optionAmount,isCustom:item.isCustom,options:Array.from(item.options.values()).sort((a,b)=>b.quantity-a.quantity || b.amount-a.amount || a.optionName.localeCompare(b.optionName))}));
   const categoryMap = new Map<string, MenuSalesCategory>();
   items.forEach((item) => {
-    const key = item.categoryName ? `category:${item.categoryName}` : UNCATEGORIZED_KEY;
+    const key = item.categoryName ? (item.isCustom ? `custom-category:${item.groupType}` : `category:${item.categoryName}`) : UNCATEGORIZED_KEY;
+    item.categoryKey = key;
     const category = categoryMap.get(key) || ({key,name:item.categoryName,groupType:item.groupType,quantity:0,amount:0,itemCount:0} satisfies MenuSalesCategory);
     category.quantity += item.quantity;
     category.amount += item.amount;

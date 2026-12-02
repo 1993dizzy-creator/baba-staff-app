@@ -1,4 +1,5 @@
 import "server-only";
+import { resolveCustomInventoryBaseline } from "@/lib/sales/custom-inventory-baseline";
 
 import { supabaseServer } from "@/lib/supabase/server";
 import { buildInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-preview";
@@ -33,6 +34,7 @@ type ReceiptRow = {
   inventory_deduction_processing_paused: boolean | null;
   inventory_deduction_processing_error: string | null;
   inventory_deduction_reprocess_required: boolean | null;
+  inventory_deduction_custom_edit_baseline?: unknown;
   updated_at: string | null;
 };
 
@@ -462,7 +464,22 @@ async function fetchReceipts(input: {
 
   const { data, error } = await query;
   if (error) throw new Error(error.message);
-  return (data || []) as ReceiptRow[];
+  const rows = (data || []) as ReceiptRow[];
+  const modifiedIds = rows.filter(row => row.is_modified === true).map(row => row.id);
+  if (modifiedIds.length) {
+    const proof = await supabaseServer.from("pos_sales_receipts")
+      .select("id,inventory_deduction_custom_edit_baseline").in("id", modifiedIds)
+      .not("inventory_deduction_custom_edit_baseline", "is", null);
+    // Optional proof is absent before migration; ordinary pre-existing reads still work.
+    if (proof.error && proof.error.code !== "42703" && proof.error.code !== "PGRST204") {
+      throw new Error(proof.error.message);
+    }
+    if (!proof.error) {
+      const byId = new Map((proof.data || []).map(row => [Number(row.id), row.inventory_deduction_custom_edit_baseline]));
+      rows.forEach(row => { row.inventory_deduction_custom_edit_baseline = byId.get(Number(row.id)); });
+    }
+  }
+  return rows;
 }
 
 function getOptionIdentity(rawJson: unknown) {
@@ -534,6 +551,7 @@ function classifyReceipt(params: {
   previewReceipt: PreviewReceipt | null;
   currentFingerprint: string;
   history: AppliedReceiptHistory;
+  customOnlyChange?: boolean;
 }) {
   const { receipt, previewReceipt, currentFingerprint, history } = params;
   const previewClassification = previewReceipt
@@ -567,6 +585,7 @@ function classifyReceipt(params: {
     history.lastProcessedFingerprint === null &&
     receipt.inventory_deduction_reprocess_required === true;
   const modifiedAfterFingerprintApply =
+    params.customOnlyChange !== true &&
     history.lastProcessedFingerprint !== null &&
     history.lastProcessedFingerprint !== currentFingerprint;
   const needsReprocess =
@@ -644,14 +663,15 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
   );
 
   const resultReceipts = receipts.map((receipt) => {
-    const currentFingerprint = getReceiptContentFingerprint({
+    const currentInput = {
       receiptId: Number(receipt.id),
       refId: receipt.ref_id,
       source: receipt.source,
       paymentStatus: receipt.payment_status,
       isCanceled: receipt.is_canceled,
       lines: linesByReceiptId.get(Number(receipt.id)) ?? [],
-    });
+    };
+    const currentFingerprint = getReceiptContentFingerprint(currentInput);
     const history = resolveAppliedHistory(
       Number(receipt.id),
       deductions,
@@ -659,11 +679,16 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
       currentFingerprint
     );
     const previewReceipt = previewReceiptById.get(Number(receipt.id)) ?? null;
+    const baseline = resolveCustomInventoryBaseline(receipt.inventory_deduction_custom_edit_baseline, currentInput);
+    const customOnlyChange = receipt.inventory_deduction_reprocess_required !== true && baseline !== null &&
+      history.lastProcessedFingerprint !== null &&
+      getReceiptContentFingerprint(baseline) === history.lastProcessedFingerprint;
     const classified = classifyReceipt({
       receipt,
       previewReceipt,
       currentFingerprint,
       history,
+      customOnlyChange,
     });
     const stockShortage = isStockShortageHold(receipt, previewReceipt, classified.canExecute);
     const actionableSalesLines = Array.from(

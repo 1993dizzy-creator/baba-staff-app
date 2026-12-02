@@ -19,6 +19,20 @@ const observe=(db,lines)=>db.query('select observe_pos_product_vat($1::jsonb)',[
 const product=async db=>(await db.query('select * from pos_products where id=1')).rows[0];
 const confirm=(db,rate=8,expected=10,time=null)=>db.query("select confirm_pos_product_vat(1,$1,$2,$3,'owner','Owner approved POS evidence')",[rate,expected,time]);
 
+test('CUSTOM-02 type 3/9 direct entries never influence master VAT, even with a forged catalog identity',async()=>{
+ const db=await fixture();try{
+ for(const source of ['cukcuk','manual']){
+   for(const identity of [{item_id:null,item_code:null},{item_id:'item',item_code:'ETC3'}]){
+     await observe(db,['r1','r2'].map(ref=>line(ref,5,{source,...identity,ref_detail_type:3,inventory_item_type:9,
+       raw_json:{TaxRate:5,appCustomItem:{source:'app',salesCategory:'food'}}})));
+   }
+ }
+ assert.equal((await db.query('select count(*) n from pos_product_vat_evidence')).rows[0].n,0);
+ assert.equal(Number((await product(db)).tax_rate),10);
+ assert.equal((await product(db)).tax_rate_conflict,false);
+ }finally{await db.close()}
+});
+
 test('regular type 6 sales detect VAT mismatch and require two receipts plus explicit confirmation',async()=>{
  const db=await fixture();try{
  await observe(db,[line('r1',8,{inventory_item_type:6})]);

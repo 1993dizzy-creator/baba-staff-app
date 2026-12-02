@@ -1,4 +1,5 @@
 import "server-only";
+import { isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
 
 import { createHash } from "node:crypto";
 import { supabaseServer } from "@/lib/supabase/server";
@@ -254,6 +255,7 @@ function getOptionId(line: LineRow) {
 }
 
 function isOptionLine(line: LineRow) {
+  if (isCustomReceiptLine(line)) return false;
   const raw = asObject(line.raw_json);
   return (
     line.is_option === true ||
@@ -619,7 +621,7 @@ export async function buildInventoryDeductionPreview(input: {
   >();
 
   for (const line of lines) {
-    if (line.is_excluded === true || isOptionLine(line)) continue;
+    if (line.is_excluded === true || isCustomReceiptLine(line) || isOptionLine(line)) continue;
 
     const productCandidates =
       (line.item_id &&
@@ -840,7 +842,7 @@ export async function buildInventoryDeductionPreview(input: {
         blocksReceipt: false,
       };
 
-      if (line.is_excluded === true || line.is_canceled === true) {
+      if (isCustomReceiptLine(line) || line.is_excluded === true || line.is_canceled === true) {
         return {
           ...base,
           lineType: "ignore" as const,

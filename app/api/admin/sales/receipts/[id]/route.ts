@@ -1,3 +1,4 @@
+import { isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import { requireRole, type AuthenticatedActor } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
@@ -41,6 +42,7 @@ type ReceiptRow = {
 };
 
 type LineRow = {
+  item_id?: string | null;
   id: number;
   ref_detail_id: string | null;
   parent_ref_detail_id: string | null;
@@ -111,6 +113,8 @@ type EditableLineInput = {
   mode?: unknown;
   id?: unknown;
   productId?: unknown;
+  custom?: unknown;
+  salesCategory?: unknown;
   itemCode?: unknown;
   itemName?: unknown;
   unitName?: unknown;
@@ -347,6 +351,13 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
     }
 
     const productId = Number(item.productId);
+    const hasProductId = item.productId !== null && item.productId !== undefined;
+    if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof item.productId))) return null;
+    const custom = item.custom === true || (!hasProductId && item.isOption !== true);
+    if (custom && (hasProductId || item.isOption === true || item.parentClientId || item.additionId ||
+        !["food", "beverage"].includes(String(item.salesCategory)) ||
+        typeof item.unitPrice !== "number" || !Number.isSafeInteger(item.unitPrice) || item.unitPrice < 0 || item.unitPrice > MAX_VND_RECEIPT_AMOUNT ||
+        typeof item.taxRate !== "number" || ![0, 5, 8, 10].includes(item.taxRate))) return null;
     const itemCode =
       typeof item.itemCode === "string" && item.itemCode.trim()
         ? item.itemCode.trim()
@@ -365,7 +376,6 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
         ? item.parentClientId.trim()
         : null;
     const isOption = item.isOption === true;
-    const refDetailType = Number(item.refDetailType);
     const inventoryItemType = Number(item.inventoryItemType);
     const additionId =
       typeof item.additionId === "string" && item.additionId.trim()
@@ -389,7 +399,7 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
     if (!isOption && parentClientId) return null;
     if (
       (!Number.isInteger(productId) || productId <= 0) &&
-      ((!isOption && !itemCode) ||
+      ((!custom && !isOption && !itemCode) ||
         !itemName ||
         !Number.isFinite(unitPrice) ||
         unitPrice < 0)
@@ -402,25 +412,20 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
       clientId,
       parentClientId,
       productId: Number.isInteger(productId) && productId > 0 ? productId : null,
-      itemCode,
+      itemCode: custom ? null : itemCode,
       itemName,
       unitName,
       unitPrice: Number.isFinite(unitPrice) ? unitPrice : 0,
       quantity,
       taxRate: Number.isFinite(taxRateValue) ? taxRateValue : null,
       isOption,
-      refDetailType:
-        Number.isInteger(refDetailType) && refDetailType > 0
-          ? refDetailType
-          : isOption
-            ? 2
-            : 1,
-      inventoryItemType: Number.isInteger(inventoryItemType)
+      refDetailType: custom ? 3 : isOption ? 2 : 1,
+      inventoryItemType: custom ? 9 : Number.isInteger(inventoryItemType)
         ? inventoryItemType
         : null,
       additionId,
       optionGroupName,
-      rawJson,
+      rawJson: custom ? { appCustomItem: { source: "app", salesCategory: item.salesCategory } } : rawJson,
     });
   }
 
@@ -453,8 +458,11 @@ function getParentRefDetailId(
 function isOptionLine(
   line: Pick<
     LineRow,
+    | "item_id"
+    | "item_code"
     | "is_option"
     | "parent_ref_detail_id"
+    | "inventory_item_type"
     | "ref_detail_type"
     | "mapping_status"
     | "raw_json"
@@ -463,7 +471,7 @@ function isOptionLine(
   return (
     line.is_option === true ||
     Boolean(line.parent_ref_detail_id) ||
-    line.ref_detail_type !== 1 ||
+    (line.ref_detail_type !== 1 && !isCustomReceiptLine(line)) ||
     hasRawOptionReference(line.raw_json) ||
     line.mapping_status === "option"
   );
@@ -578,7 +586,7 @@ export async function GET(
     const { data: lines, error: linesError } = await supabaseServer
       .from("pos_sales_receipt_lines")
       .select(
-        "id, ref_detail_id, parent_ref_detail_id, sort_order, item_code, item_name, unit_name, quantity, unit_price, amount, discount_amount, final_amount, tax_rate, tax_amount, pre_tax_amount, tax_reduction_amount, ref_detail_type, inventory_item_type, is_option, mapping_status, is_excluded, admin_note, raw_json"
+        "id, item_id, ref_detail_id, parent_ref_detail_id, sort_order, item_code, item_name, unit_name, quantity, unit_price, amount, discount_amount, final_amount, tax_rate, tax_amount, pre_tax_amount, tax_reduction_amount, ref_detail_type, inventory_item_type, is_option, mapping_status, is_excluded, admin_note, raw_json"
       )
       .eq("receipt_id", receiptId)
       .order("sort_order", { ascending: true })
@@ -848,7 +856,7 @@ export async function PATCH(
     const { data: currentLines, error: currentLinesError } = await supabaseServer
       .from("pos_sales_receipt_lines")
       .select(
-        "id, ref_detail_id, parent_ref_detail_id, sort_order, item_code, item_name, unit_name, quantity, unit_price, amount, discount_amount, final_amount, tax_rate, tax_amount, pre_tax_amount, tax_reduction_amount, ref_detail_type, inventory_item_type, is_option, is_excluded, mapping_status, raw_json"
+        "id, item_id, ref_detail_id, parent_ref_detail_id, sort_order, item_code, item_name, unit_name, quantity, unit_price, amount, discount_amount, final_amount, tax_rate, tax_amount, pre_tax_amount, tax_reduction_amount, ref_detail_type, inventory_item_type, is_option, is_excluded, mapping_status, raw_json"
       )
       .eq("receipt_id", receiptId)
       .order("sort_order", { ascending: true })
@@ -1498,6 +1506,16 @@ export async function PATCH(
   }
 }
 
+// Fail closed only for writes that need the CUSTOM database contract.
+async function hasCustomReceiptContract() {
+  try {
+    const { data, error } = await supabaseServer.rpc("sales_custom_receipt_contract_version");
+    return !error && data === 1;
+  } catch {
+    return false;
+  }
+}
+
 async function handleAtomicReceiptPatch(
   req: Request,
   context: { params: Promise<{ id: string }> },
@@ -1563,11 +1581,13 @@ async function handleAtomicReceiptPatch(
 
     const creates = inputs.filter((line): line is Extract<NormalizedLineInput, { mode: "create" }> => line.mode === "create");
     const products = await getProductsById(creates.map((line) => line.productId).filter((value): value is number => Boolean(value)));
+    if (new Set(creates.map(line => line.clientId)).size !== creates.length)
+      return NextResponse.json({ ok: false, error: "Duplicate clientId." }, { status: 400 });
     const createByClientId = new Map(creates.map((line) => [line.clientId, line]));
     const resolvedOptions = new Map<string, ReturnType<typeof findProductAddition>>();
     for (const line of creates) {
       if (!line.isOption) {
-        if (!line.productId || !products.has(line.productId))
+        if (line.productId !== null ? !products.has(line.productId) : !isCustomReceiptLine({ ref_detail_type: line.refDetailType, inventory_item_type: line.inventoryItemType, item_code: line.itemCode, raw_json: line.rawJson }))
           return NextResponse.json({ ok: false, error: "Selected POS product was not found." }, { status: 400 });
       } else {
         const parent = line.parentClientId ? createByClientId.get(line.parentClientId) : null;
@@ -1596,7 +1616,7 @@ async function handleAtomicReceiptPatch(
         parent_ref_detail_id: getParentRefDetailId(line), item_id: line.item_id ?? null,
         item_code: line.item_code, item_name: line.item_name || "", unit_name: line.unit_name,
         quantity, unit_price: unitPrice, amount, discount_amount: discount,
-        final_amount: finalAmount, tax_rate: rate || null, tax_amount: tax,
+        final_amount: finalAmount, tax_rate: isCustomReceiptLine(line) ? rate : rate || null, tax_amount: tax,
         pre_tax_amount: calculatePreTaxAmount(finalAmount, tax),
         tax_reduction_amount: toNumber(line.tax_reduction_amount),
         ref_detail_type: line.ref_detail_type ?? 1, inventory_item_type: line.inventory_item_type,
@@ -1617,7 +1637,7 @@ async function handleAtomicReceiptPatch(
       appendExisting(line, parentRef ? quantityByRef.get(parentRef) ?? toNumber(line.quantity) : toNumber(line.quantity));
     }
 
-    const generatedRefs = new Map(creates.map((line, index) => [line.clientId, `manual-${receiptId}-${requestId.slice(0, 8)}-${index + 1}`]));
+    const generatedRefs = new Map(creates.map((line, index) => [line.clientId, `manual-${receiptId}-${requestId}-${index + 1}`]));
     const orderedCreates = creates.filter((line) => !line.isOption).flatMap((parent) => [parent, ...creates.filter((line) => line.parentClientId === parent.clientId)]);
     for (const line of orderedCreates) {
       const parent = line.parentClientId ? createByClientId.get(line.parentClientId) : null;
@@ -1635,12 +1655,12 @@ async function handleAtomicReceiptPatch(
         item_code: option?.code || product?.item_code || line.itemCode,
         item_name: option?.name || product?.item_name || line.itemName,
         unit_name: product?.unit_name || line.unitName, quantity, unit_price: unitPrice,
-        amount, discount_amount: 0, final_amount: amount, tax_rate: rate || null,
+        amount, discount_amount: 0, final_amount: amount, tax_rate: line.refDetailType === 3 && line.inventoryItemType === 9 ? rate : rate || null,
         tax_amount: tax, pre_tax_amount: calculatePreTaxAmount(amount, tax), tax_reduction_amount: 0,
-        ref_detail_type: line.isOption ? 2 : 1,
-        inventory_item_type: line.isOption ? line.inventoryItemType ?? 6 : product?.item_type ?? line.inventoryItemType,
+        ref_detail_type: line.isOption ? 2 : product ? 1 : line.refDetailType,
+        inventory_item_type: line.isOption ? line.inventoryItemType ?? 6 : product ? product.item_type : line.inventoryItemType,
         is_option: line.isOption, mapping_status: line.isOption ? "option" : "manual",
-        raw_json: { source: "manual-receipt-edit", productId: product?.id ?? null,
+        raw_json: { ...(line.refDetailType === 3 && line.inventoryItemType === 9 ? line.rawJson : {}), source: "manual-receipt-edit", productId: product?.id ?? null,
           InventoryItemAdditionID: line.additionId, OptionGroupName: line.optionGroupName },
       });
     }
@@ -1655,6 +1675,13 @@ async function handleAtomicReceiptPatch(
       originalTaxAmount: 0,
       finalAmountOverride: override,
     });
+    if (rpcLines.some(line =>
+        [Math.round(Number(line.unit_price) * Number(line.quantity)), Number(line.amount)]
+          .some(value => !Number.isSafeInteger(value) || Math.abs(value) > MAX_VND_RECEIPT_AMOUNT) ||
+        [Number(line.final_amount), Number(line.final_amount) + Number(line.tax_amount)]
+          .some(value => !Number.isSafeInteger(value) || value < 0 || value > MAX_VND_RECEIPT_AMOUNT)) ||
+        [financials.totalAmount, financials.calculatedVatAmount, financials.calculatedFinalAmount, financials.finalAmount].some(value => !Number.isSafeInteger(value) || value < 0 || value > MAX_VND_RECEIPT_AMOUNT))
+      return NextResponse.json({ ok: false, error: "Receipt exceeds the VND amount limit." }, { status: 400 });
     const normalizedOverride = financials.finalAmountOverride;
     const finalAmount = financials.finalAmount;
     const cash = paymentMethod === "cash" ? Number(body.cashReceivedAmount) : finalAmount;
@@ -1665,6 +1692,19 @@ async function handleAtomicReceiptPatch(
       return NextResponse.json({ ok: false, error: "Split cash must be greater than zero and less than the final amount." }, { status: 400 });
 
     const note = typeof body.note === "string" ? body.note.trim() || null : null;
+    const affectsCustom = creates.some(line => line.productId === null && isCustomReceiptLine({
+      ref_detail_type: line.refDetailType, inventory_item_type: line.inventoryItemType,
+      item_code: line.itemCode, raw_json: line.rawJson,
+    })) || inputs.some(input => {
+      if (input.mode === "create") return false;
+      const existing = byId.get(input.id);
+      return existing && isCustomReceiptLine(existing) &&
+        (input.mode === "delete" || input.quantity !== toNumber(existing.quantity));
+    });
+    if (affectsCustom && !await hasCustomReceiptContract()) {
+      return NextResponse.json({ ok: false, code: "custom_receipt_migration_required", error: "Custom receipt migration is required." }, { status: 503 });
+    }
+
     const { data, error } = await supabaseServer.rpc("admin_update_paid_sales_receipt", {
       p_receipt_id: receiptId, p_expected_revision: expectedRevision, p_request_id: requestId,
       p_actor_username: actor.username, p_modification_note: note,

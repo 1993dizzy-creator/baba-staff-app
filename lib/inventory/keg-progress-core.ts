@@ -1,3 +1,5 @@
+import { isCustomReceiptLine } from "../sales/custom-receipt-line.ts";
+
 export type KegProgressMapping = {
   pos_product_id: number | string | null;
   quantity_per_pos_unit: number | string | null;
@@ -13,6 +15,10 @@ export type KegProgressProduct = {
 };
 
 export type KegProgressLine = {
+  ref_detail_type?: number | null;
+  inventory_item_type?: number | null;
+  parent_ref_detail_id?: string | null;
+  raw_json?: unknown;
   id: number | string;
   receipt_id: number | string | null;
   item_id: string | null;
@@ -132,7 +138,7 @@ export function calculateKegSalesForSession(params: {
 
   for (const line of params.lines) {
     if (
-      line.is_option === true ||
+      isCustomReceiptLine(line) || line.is_option === true ||
       line.is_excluded === true ||
       line.is_canceled === true ||
       Number(line.payment_status) !== 3

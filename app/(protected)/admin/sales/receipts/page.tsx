@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import VndAmountInput from "@/components/sales/VndAmountInput";
+import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
+import { normalizeCustomItemName } from "@/lib/sales/custom-receipt-line";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import Container from "@/components/Container";
 import SubNav from "@/components/SubNav";
@@ -272,6 +274,8 @@ type ReceiptEditLine =
     mode: "create";
     clientId: string;
     parentClientId: string | null;
+    custom?: true;
+    salesCategory?: "food" | "beverage";
     productId: number | null;
     itemCode: string | null;
     itemName: string;
@@ -305,6 +309,8 @@ type NewDraftLine = {
   mode: "create";
   clientId: string;
   parentClientId: string | null;
+  custom?: true;
+  salesCategory?: "food" | "beverage";
   productId: number | null;
   itemCode: string | null;
   itemName: string;
@@ -413,6 +419,8 @@ type PosProductsSyncResponse = {
 type ManualDraftLine = {
   clientId: string;
   parentClientId?: string | null;
+  custom?: true;
+  salesCategory?: "food" | "beverage";
   productId: number | null;
   itemCode: string | null;
   itemName: string;
@@ -4698,7 +4706,9 @@ function ReceiptEditPanel({
   const quantityInvalid = draftLines.some(line => line.mode !== "delete" &&
     !isReceiptQuantityUpdateAllowed(line.quantity, lines.find(original => original.id === line.id)?.quantity)) ||
     newLines.some(line => !isPositiveReceiptQuantity(line.quantity));
-  const saveDisabled = isSaving || quantityInvalid || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid;
+  const customAmountInvalid = newLines.some(line => line.custom) &&
+    [draftSalesSubtotal, draftCalculatedTotal, draftPaymentTotal].some(amount => !Number.isSafeInteger(amount) || amount > MAX_VND_RECEIPT_AMOUNT);
+  const saveDisabled = isSaving || quantityInvalid || customAmountInvalid || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid;
 
   useEffect(() => {
     if (!finalAmountTouched) setFinalAmountInput(String(draftCalculatedTotal));
@@ -5021,6 +5031,10 @@ function ReceiptEditPanel({
 
             <div style={productSearchStyle}>
               <span style={reviewCurrentStatusStyle}>{text.addItem}</span>
+              <ReceiptItemInput disabled={isSaving}
+                vatEnabled={taxOverrideMode === "apply"}
+                existingNames={[...draftLines.filter(line => line.mode !== "delete"), ...newLines].map(line => line.itemName)}
+                onAdd={line => setNewLines(current => [...current, line])}>
               <input
                 value={productQuery}
                 onChange={(event) => setProductQuery(event.target.value)}
@@ -5159,6 +5173,7 @@ function ReceiptEditPanel({
                   ) : null}
                 </div>
               ) : null}
+              </ReceiptItemInput>
               {newLines.length > 0 ? (
                 <div style={editLineListStyle}>
                   {newLines.map((line, index) => (
@@ -5406,6 +5421,140 @@ function EmptyState({ title, text }: { title: string; text: string }) {
   );
 }
 
+type CustomItemSuggestion = {
+  itemName: string;
+  unitPrice: number;
+  taxRate: number | null;
+  salesCategory: "food" | "beverage" | null;
+};
+
+function ReceiptItemInput({ children, disabled, vatEnabled, existingNames, onAdd }: {
+  children: React.ReactNode;
+  disabled: boolean;
+  vatEnabled: boolean;
+  existingNames: string[];
+  onAdd: (line: NewDraftLine) => void;
+}) {
+  const { lang } = useLanguage();
+  const vi = lang === "vi";
+  const [mode, setMode] = useState<"product" | "custom">("product");
+  const [name, setName] = useState("");
+  const [price, setPrice] = useState("");
+  const [quantity, setQuantity] = useState("1");
+  const [rate, setRate] = useState("");
+  const [category, setCategory] = useState<"" | "food" | "beverage">("");
+  const [items, setItems] = useState<CustomItemSuggestion[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [matchingProducts, setMatchingProducts] = useState<{ itemName: string }[]>([]);
+  const rates = [0, 5, 8, 10];
+  const normalizeName = (value: string) => normalizeCustomItemName(value).toLocaleLowerCase("vi");
+  const duplicate = name.trim() && existingNames.some(value => normalizeName(value) === normalizeName(name));
+  const amount = Number(price) * Number(quantity);
+  const tax = vatEnabled ? calculateLineTaxAmount(amount, Number(rate)) : 0;
+  const valid = name.trim().length > 0 && price !== "" && Number.isSafeInteger(Number(price)) && Number(price) >= 0 && Number(price) <= MAX_VND_RECEIPT_AMOUNT &&
+    /^\d+$/.test(quantity) && Number.isSafeInteger(Number(quantity)) && Number(quantity) > 0 &&
+    rate !== "" && rates.includes(Number(rate)) && category !== "" && Number.isSafeInteger(amount + tax) && amount + tax <= MAX_VND_RECEIPT_AMOUNT;
+
+  useEffect(() => {
+    if (mode !== "custom") return;
+    const controller = new AbortController();
+    setItems([]);
+    setMatchingProducts([]);
+    setFailed(false);
+    setLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const response = await fetchSalesApi(`/api/admin/sales/receipts/custom-items?q=${encodeURIComponent(name.trim())}`, {
+          cache: "no-store", signal: controller.signal,
+        });
+        const data = await response.json() as { ok: boolean; items?: CustomItemSuggestion[]; products?: { itemName: string }[] };
+        if (!response.ok || !data.ok || !Array.isArray(data.items)) throw new Error("history");
+        if (!controller.signal.aborted) {
+          setItems(data.items);
+          setMatchingProducts(data.products ?? []);
+        }
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, 250);
+    // Product guidance is optional and must not change successful history status.
+    const productTimer = setTimeout(async () => {
+      if (!name.trim()) return;
+      try {
+        const response = await fetchSalesApi(`/api/pos/products?query=${encodeURIComponent(name.trim())}`, { cache: "no-store", signal: controller.signal });
+        const data = await response.json() as PosProductsResponse;
+        if (!controller.signal.aborted && response.ok && data.ok && data.products) setMatchingProducts(data.products);
+      } catch { /* History and direct entry remain available without catalog guidance. */ }
+    }, 250);
+    return () => { clearTimeout(timer); clearTimeout(productTimer); controller.abort(); };
+  }, [mode, name]);
+
+  function add() {
+    if (!valid || disabled) return;
+    onAdd({ mode: "create", custom: true, clientId: `custom-${crypto.randomUUID()}`,
+      parentClientId: null, productId: null, itemCode: null, itemName: name.trim(), unitName: null,
+      quantity: Number(quantity), unitPrice: Number(price), taxRate: Number(rate), salesCategory: category,
+      taxRateSource: null, isOption: false, refDetailType: 3, inventoryItemType: 9,
+      additionId: null, optionGroupName: null, rawJson: null });
+    setName(""); setPrice(""); setQuantity("1"); setRate(""); setCategory("");
+  }
+
+  return <div style={{ display: "grid", gap: 8, minWidth: 0 }}>
+    <div style={paymentMethodButtonsStyle}>
+      {(["product", "custom"] as const).map(value => <button key={value} type="button" disabled={disabled}
+        aria-pressed={mode === value} onClick={() => setMode(value)}
+        style={{ ...secondaryButtonStyle, ...(mode === value ? activeSegmentStyle : {}) }}>
+        {value === "product" ? (vi ? "Sản phẩm" : "상품 선택") : (vi ? "Nhập trực tiếp" : "직접 입력")}
+      </button>)}
+    </div>
+    {mode === "product" ? children : <fieldset disabled={disabled} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: "grid", gap: 8 }}>
+      <label style={modalFieldGroupStyle}>{vi ? "Tên mặt hàng" : "품목명"}
+        <input value={name} onChange={event => setName(event.target.value)} style={modalInputStyle} />
+      </label>
+      {loading ? <p role="status" style={modalMutedTextStyle}>{vi ? "Đang tìm lịch sử…" : "입력 이력 검색 중…"}</p> : null}
+      {failed ? <p role="status" style={modalMutedTextStyle}>{vi ? "Không tải được lịch sử. Bạn vẫn có thể nhập trực tiếp." : "이력을 불러오지 못했습니다. 직접 입력은 가능합니다."}</p> : null}
+      {items.length > 0 ? <div style={modalProductResultsStyle} aria-label={vi ? "Lịch sử nhập" : "직접 입력 이력"}>
+        {items.map((item, index) => <button type="button" key={index} style={{ ...secondaryButtonStyle, whiteSpace: "normal", overflowWrap: "anywhere" }}
+          onClick={() => { setName(item.itemName); setPrice(String(item.unitPrice)); setRate(item.taxRate == null ? "" : String(item.taxRate)); setCategory(item.salesCategory === "food" || item.salesCategory === "beverage" ? item.salesCategory : ""); }}>
+          <span>{item.itemName}</span> · {formatVnd(item.unitPrice)} · VAT {item.taxRate == null ? "—" : `${item.taxRate}%`}
+        </button>)}
+      </div> : null}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+        <label style={modalFieldGroupStyle}>{vi ? "Đơn giá (VND)" : "단가 (VND)"}
+          <VndAmountInput value={price} onValueChange={setPrice} style={{ ...modalInputStyle, width: "100%", minWidth: 0 }} />
+        </label>
+        <label style={modalFieldGroupStyle}>{vi ? "Số lượng" : "수량"}
+          <input type="text" inputMode="numeric" value={quantity} onChange={event => setQuantity(event.target.value)} style={{ ...modalInputStyle, minWidth: 0 }} />
+        </label>
+        <label style={modalFieldGroupStyle}>VAT
+          <select aria-label="VAT" value={rate} onChange={event => setRate(event.target.value)} style={modalInputStyle}>
+            <option value="">{vi ? "Chọn thuế suất" : "세율 선택"}</option>
+            {rates.map(value => <option key={value} value={value}>{value}%</option>)}
+          </select>
+        </label>
+        <label style={modalFieldGroupStyle}>{vi ? "Phân loại" : "매출 분류"}
+          <select aria-label={vi ? "Phân loại" : "매출 분류"} value={category} onChange={event => setCategory(event.target.value as typeof category)} style={modalInputStyle}>
+            <option value="">{vi ? "Chọn phân loại" : "분류 선택"}</option>
+            <option value="food">{vi ? "Đồ ăn" : "음식"}</option>
+            <option value="beverage">{vi ? "Rượu / Đồ uống" : "주류·음료"}</option>
+          </select>
+        </label>
+      </div>
+      {duplicate ? <p role="status" style={{ ...modalMutedTextStyle, color: "#b45309" }}>{vi ? "Đã có dòng cùng tên. Sẽ thêm dòng riêng, không gộp." : "같은 이름의 행이 있습니다. 합치지 않고 별도 행으로 추가합니다."}</p> : null}
+      {name.trim() && matchingProducts.some(product => normalizeName(product.itemName) === normalizeName(name)) ?
+        <p role="status" style={modalMutedTextStyle}>{vi ? "Có sản phẩm cùng tên. Chọn Sản phẩm để dùng sản phẩm đã đăng ký; nhập trực tiếp sẽ tạo dòng riêng." : "같은 이름의 등록 상품이 있습니다. 등록 상품을 사용하려면 상품 선택으로 전환하세요. 직접 입력은 별도 행으로 추가합니다."}</p> : null}
+      <output aria-live="polite" style={modalMutedTextStyle}>
+        {vi ? "Tổng" : "합계"}: {formatVnd(valid ? amount + tax : 0)} · VAT: {formatVnd(valid ? tax : 0)}
+      </output>
+      <button type="button" disabled={disabled || !valid} onClick={add}
+        style={{ ...modalAddLineButtonStyle, ...(!valid ? reviewSaveButtonDisabledStyle : {}) }}>{vi ? "Thêm" : "추가"}</button>
+    </fieldset>}
+  </div>;
+}
+
 function ManualReceiptCreateModal({
   businessDate,
   isSaving,
@@ -5482,6 +5631,8 @@ function ManualReceiptCreateModal({
     ? manualFinalAmount - totalSubtotal
     : 0;
   const totalPayable = vatEnabled ? totalSubtotal + totalTax : manualFinalAmount;
+  const customAmountInvalid = lines.some(line => line.custom) &&
+    [totalSubtotal, totalTax, totalPayable].some(amount => !Number.isSafeInteger(amount) || amount > MAX_VND_RECEIPT_AMOUNT);
   const tableListId = "manual-receipt-table-options";
   const parentLines = lines.filter((line) => line.isOption !== true);
 
@@ -5597,6 +5748,7 @@ function ManualReceiptCreateModal({
   }
 
   function handleSubmit() {
+    if (customAmountInvalid) { setFormError(text.manualReceiptFinalAmountInvalid); return; }
     if (lines.length === 0) { setFormError(text.manualReceiptNoLines); return; }
     if (!/^\d{2}:\d{2}$/.test(saleTime)) {
       setFormError(text.manualReceiptSaleTimeRequired);
@@ -5741,6 +5893,9 @@ function ManualReceiptCreateModal({
           <div style={modalSectionStyle}>
             <div style={modalSectionTitleStyle}>{text.manualReceiptAddItems}</div>
             <div style={modalFieldGroupStyle}>
+              <ReceiptItemInput disabled={isSaving} vatEnabled={vatEnabled}
+                existingNames={lines.map(line => line.itemName)}
+                onAdd={line => setLines(current => [...current, { ...line, discountAmount: 0 }])}>
               <input
                 type="text"
                 value={productQuery}
@@ -5893,6 +6048,7 @@ function ManualReceiptCreateModal({
                   </div>
                 </div>
               ) : null}
+              </ReceiptItemInput>
             </div>
           </div>
 
@@ -6052,7 +6208,7 @@ function ManualReceiptCreateModal({
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={isSaving || lines.length === 0}
+            disabled={isSaving || lines.length === 0 || customAmountInvalid}
             style={{
               ...modalPrimarySubmitButtonStyle,
               ...(isSaving || lines.length === 0 ? reviewSaveButtonDisabledStyle : null),

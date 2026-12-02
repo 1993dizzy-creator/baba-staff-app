@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isCustomReceiptLine } from "../sales/custom-receipt-line.ts";
 
 type SupabaseClientLike = Pick<SupabaseClient, "from">;
 const POS_SALES_PAGE_SIZE = 500;
@@ -127,6 +128,9 @@ type PosReceiptRow = {
 };
 
 type PosReceiptLineRow = {
+  ref_detail_type?: number | null;
+  inventory_item_type?: number | null;
+  parent_ref_detail_id?: string | null;
   id: number | string;
   receipt_id: number | string | null;
   item_id: string | null;
@@ -319,7 +323,7 @@ export function buildKegSalesBreakdown(params: {
       const lineId = String(line.id);
       if (countedLineIds.has(lineId)) continue;
       if (
-        line.is_option === true ||
+        isCustomReceiptLine(line) || line.is_option === true ||
         line.is_excluded === true ||
         line.is_canceled === true ||
         Number(line.payment_status) !== 3
@@ -518,7 +522,7 @@ export const computeKegSalesBreakdown = async (
         const { data, error } = await supabase
           .from("pos_sales_receipt_lines")
           .select(
-            "id, receipt_id, item_id, item_code, quantity, is_option, is_excluded, is_canceled, payment_status, ref_date, synced_at, updated_at"
+            "id, receipt_id, item_id, item_code, quantity, is_option, is_excluded, is_canceled, payment_status, ref_date, synced_at, updated_at, ref_detail_type, inventory_item_type, parent_ref_detail_id"
           )
           .in("receipt_id", chunk)
           .eq("payment_status", 3)
