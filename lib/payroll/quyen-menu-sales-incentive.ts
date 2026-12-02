@@ -540,9 +540,10 @@ export function calculateQuyenMenuSalesIncentive(
   } = {}
 ): QuyenMenuSalesIncentiveCalculation {
   const version = resolveQuyenIncentiveRuleVersion(month);
+  const eligibleItems = menuSalesItems.filter((item) => !item.isCustom && !item.key.startsWith("custom:"));
   return version.noteFormat === "legacy_ko"
-    ? calculateLegacy(month, version, menuSalesItems)
-    : calculateWithCombos(month, version, menuSalesItems, options.priceObservations, options.comboCatalog);
+    ? calculateLegacy(month, version, eligibleItems)
+    : calculateWithCombos(month, version, eligibleItems, options.priceObservations, options.comboCatalog);
 }
 
 export function resolveQuyenMenuSalesIncentiveCronTarget(now: Date) {

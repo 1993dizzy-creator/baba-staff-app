@@ -128,6 +128,7 @@ type MenuSalesItem = {
   itemCode: string | null;
   itemName: string;
   categoryName: string | null;
+  categoryKey?: string;
   groupType: CategoryGroupType;
   quantity: number;
   amount: number;
@@ -1039,7 +1040,7 @@ function MenuSalesList({
   const filteredItems = groupItems.filter(
     (item) =>
       activeCategory === "all" ||
-      (item.categoryName
+      (item.categoryKey ? item.categoryKey === activeCategory : item.categoryName
         ? `category:${item.categoryName}` === activeCategory
         : activeCategory === "__uncategorized__")
   );
@@ -1174,7 +1175,7 @@ function MenuSalesList({
                   : null),
               }}
             >
-              {category.name || text.uncategorized} · {category.itemCount}
+              {category.key === "custom-category:food" ? text.food : category.key === "custom-category:drink" ? text.drink : category.name || text.uncategorized} · {category.itemCount}
             </button>
           ))}
         </div>
@@ -1200,7 +1201,7 @@ function MenuSalesList({
               }}
             >
               <span style={categoryChartLabelStyle}>
-                {category.name || text.uncategorized}
+                {category.key === "custom-category:food" ? text.food : category.key === "custom-category:drink" ? text.drink : category.name || text.uncategorized}
               </span>
               <span style={categoryChartValueStyle}>
                 {formatVnd(category.amount)}

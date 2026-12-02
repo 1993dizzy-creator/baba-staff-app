@@ -1,3 +1,4 @@
+import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
 import { isPositiveReceiptQuantity } from "@/lib/sales/receipt-quantity";
 import { requireRole } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
@@ -55,6 +56,8 @@ type ManualLineInput = {
   clientId?: unknown;
   parentClientId?: unknown;
   productId?: unknown;
+  custom?: unknown;
+  salesCategory?: unknown;
   itemCode?: unknown;
   itemName?: unknown;
   unitName?: unknown;
@@ -389,6 +392,16 @@ export async function GET(req: Request) {
   }
 }
 
+// Fail closed only for writes that need the CUSTOM database contract.
+async function hasCustomReceiptContract() {
+  try {
+    const { data, error } = await supabaseServer.rpc("sales_custom_receipt_contract_version");
+    return !error && data === 1;
+  } catch {
+    return false;
+  }
+}
+
 export async function POST(req: Request) {
     const auth = await requireRole(["owner", "master", "manager"]);
     if (!auth.ok) return NextResponse.json({ ok: false, error: auth.code }, { status: auth.status });
@@ -424,6 +437,8 @@ export async function POST(req: Request) {
     }
 
     const rawLines = body.lines as ManualLineInput[];
+    if (rawLines.some(line => !line || typeof line !== "object" || Array.isArray(line)))
+      return NextResponse.json({ ok: false, error: "Invalid line." }, { status: 400 });
 
     const productIds = rawLines
       .map((l) => Number(l.productId))
@@ -448,7 +463,17 @@ export async function POST(req: Request) {
 
     const resolvedLines: ResolvedManualLine[] = [];
     for (const [rawIndex, raw] of rawLines.entries()) {
+      if (!raw || typeof raw !== "object") return NextResponse.json({ ok: false, error: "Invalid line." }, { status: 400 });
       const productId = Number(raw.productId);
+      const hasProductId = raw.productId !== null && raw.productId !== undefined;
+      if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof raw.productId)))
+        return NextResponse.json({ ok: false, error: "Invalid productId." }, { status: 400 });
+      const custom = raw.custom === true || (!hasProductId && raw.isOption !== true);
+      if (custom && (hasProductId || raw.isOption === true || raw.parentClientId || raw.additionId ||
+          !["food", "beverage"].includes(String(raw.salesCategory)) ||
+          typeof raw.unitPrice !== "number" || !Number.isSafeInteger(raw.unitPrice) || raw.unitPrice < 0 || raw.unitPrice > MAX_VND_RECEIPT_AMOUNT ||
+          typeof raw.taxRate !== "number" || ![0, 5, 8, 10].includes(raw.taxRate)))
+        return NextResponse.json({ ok: false, error: "Custom lines require null productId, category, integer VND price and explicit VAT (0, 5, 8, 10)." }, { status: 400 });
       const isProductLine = Number.isInteger(productId) && productId > 0;
       const clientId =
         typeof raw.clientId === "string" && raw.clientId.trim()
@@ -474,7 +499,6 @@ export async function POST(req: Request) {
           ? (raw.rawJson as Record<string, unknown>)
           : null;
       const rawInventoryItemType = Number(raw.inventoryItemType);
-      const rawRefDetailType = Number(raw.refDetailType);
 
       if (isOption && (!parentClientId || !additionId)) {
         return NextResponse.json(
@@ -520,7 +544,7 @@ export async function POST(req: Request) {
             { status: 400 }
           );
         }
-        itemCode =
+        itemCode = custom ? null :
           typeof raw.itemCode === "string" && raw.itemCode.trim()
             ? raw.itemCode.trim()
             : null;
@@ -538,7 +562,7 @@ export async function POST(req: Request) {
         }
         unitPrice = rawPrice;
         const rawTax = Number(raw.taxRate);
-        taxRate = vatEnabled && Number.isFinite(rawTax) && rawTax > 0 ? rawTax : null;
+        taxRate = custom ? rawTax : vatEnabled && Number.isFinite(rawTax) && rawTax > 0 ? rawTax : null;
       }
 
       const quantity = Number(raw.quantity);
@@ -549,13 +573,17 @@ export async function POST(req: Request) {
         );
       }
 
+      if (custom && raw.discountAmount !== undefined && raw.discountAmount !== null && Number(raw.discountAmount) !== 0)
+        return NextResponse.json({ ok: false, error: "Discounts are not supported for custom lines." }, { status: 400 });
       const rawDiscount = Number(raw.discountAmount);
       const discountAmount =
         Number.isFinite(rawDiscount) && rawDiscount >= 0 ? Math.round(rawDiscount) : 0;
 
       const lineSubtotal = Math.round(unitPrice * quantity);
       const lineFinalAmount = Math.max(0, lineSubtotal - discountAmount);
-      const lineTaxAmount = calcManualTax(lineFinalAmount, taxRate);
+      const lineTaxAmount = vatEnabled ? calcManualTax(lineFinalAmount, taxRate) : 0;
+      if (custom && [unitPrice * quantity, lineSubtotal, lineFinalAmount, lineFinalAmount + lineTaxAmount].some(value => !Number.isSafeInteger(value) || value < 0 || value > MAX_VND_RECEIPT_AMOUNT))
+        return NextResponse.json({ ok: false, error: "Custom line exceeds the VND amount limit." }, { status: 400 });
       const preTaxAmount = Math.max(0, lineFinalAmount - lineTaxAmount);
 
       resolvedLines.push({
@@ -571,28 +599,25 @@ export async function POST(req: Request) {
         lineSubtotal,
         discountAmount,
         lineFinalAmount,
-        taxRate: taxRate && taxRate > 0 ? taxRate : null,
+        taxRate: custom ? taxRate : taxRate && taxRate > 0 ? taxRate : null,
         lineTaxAmount,
         preTaxAmount,
-        inventoryItemType: isOption
+        inventoryItemType: custom ? 9 : isOption
           ? Number.isInteger(rawInventoryItemType)
             ? rawInventoryItemType
             : 6
           : inventoryItemType,
         isOption,
-        refDetailType:
-          Number.isInteger(rawRefDetailType) && rawRefDetailType > 0
-            ? rawRefDetailType
-            : isOption
-              ? 2
-              : 1,
+        refDetailType: custom ? 3 : isOption ? 2 : 1,
         additionId,
         optionGroupName,
-        rawJson,
+        rawJson: custom ? { appCustomItem: { source: "app", salesCategory: raw.salesCategory } } : rawJson,
         isAdjustment: false,
       });
     }
 
+    if (new Set(resolvedLines.map(line => line.clientId)).size !== resolvedLines.length)
+      return NextResponse.json({ ok: false, error: "Duplicate clientId." }, { status: 400 });
     const resolvedLineByClientId = new Map(
       resolvedLines.map((line) => [line.clientId, line])
     );
@@ -628,12 +653,14 @@ export async function POST(req: Request) {
 
     const productLineTotalAmount = resolvedLines.reduce((s, l) => s + l.lineSubtotal, 0);
     const receiptVatAmount = resolvedLines.reduce((s, l) => s + l.lineTaxAmount, 0);
+    if ([productLineTotalAmount, receiptVatAmount, productLineTotalAmount + receiptVatAmount].some(value => !Number.isSafeInteger(value) || value < 0 || value > MAX_VND_RECEIPT_AMOUNT))
+      return NextResponse.json({ ok: false, error: "Receipt exceeds the VND amount limit." }, { status: 400 });
     let receiptTotalAmount = productLineTotalAmount;
     let receiptFinalAmount = productLineTotalAmount + receiptVatAmount;
 
     if (!vatEnabled && body.manualFinalAmount !== undefined && body.manualFinalAmount !== null) {
       const rawManualFinalAmount = Number(body.manualFinalAmount);
-      if (!Number.isFinite(rawManualFinalAmount) || rawManualFinalAmount < 0) {
+      if (!Number.isSafeInteger(rawManualFinalAmount) || rawManualFinalAmount < 0 || rawManualFinalAmount > MAX_VND_RECEIPT_AMOUNT) {
         return NextResponse.json(
           { ok: false, error: "manualFinalAmount must be a non-negative number." },
           { status: 400 }
@@ -693,6 +720,11 @@ export async function POST(req: Request) {
 
     const returnAmount =
       paymentMethod === "cash" ? Math.max(0, cashReceivedAmount - receiptFinalAmount) : 0;
+
+    if (resolvedLines.some(line => line.refDetailType === 3 && line.inventoryItemType === 9 && line.productId === null && !line.isOption && !line.isAdjustment) &&
+        !await hasCustomReceiptContract()) {
+      return NextResponse.json({ ok: false, code: "custom_receipt_migration_required", error: "Custom receipt migration is required." }, { status: 503 });
+    }
 
     const now = new Date().toISOString();
     const YYYYMMDD = businessDate.replace(/-/g, "");
@@ -828,6 +860,7 @@ export async function POST(req: Request) {
         ClientID: line.clientId,
         RefDetailType: line.refDetailType,
       } : {
+        ...(line.refDetailType === 3 && line.inventoryItemType === 9 ? line.rawJson : {}),
         source: "manual-receipt-create",
         productId: line.productId,
         vatEnabled,

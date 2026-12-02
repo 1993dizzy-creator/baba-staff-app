@@ -38,7 +38,7 @@ async function loadMonthlyMenuSales(month: string) {
   for (let offset = 0; ; offset += PAGE_SIZE) {
     const { data, error } = await supabaseServer
       .from("pos_sales_receipt_lines")
-      .select(`id,receipt_id,ref_detail_id,parent_ref_detail_id,business_date,payment_status,is_canceled,item_id,item_code,item_name,quantity,final_amount,is_option,ref_detail_type,mapping_status,unit_price,is_excluded,${MENU_SALES_RAW_JSON_SELECT}`)
+      .select(`id,receipt_id,ref_detail_id,parent_ref_detail_id,business_date,payment_status,is_canceled,item_id,item_code,item_name,quantity,final_amount,is_option,ref_detail_type,inventory_item_type,mapping_status,unit_price,is_excluded,${MENU_SALES_RAW_JSON_SELECT}`)
       .gte("business_date", fromDate)
       .lte("business_date", toDate)
       .order("business_date", { ascending: true })

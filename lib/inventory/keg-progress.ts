@@ -57,6 +57,9 @@ type PosProductRow = {
 };
 
 type PosReceiptLineRow = {
+  ref_detail_type?: number | null;
+  inventory_item_type?: number | null;
+  parent_ref_detail_id?: string | null;
   id: number | string;
   receipt_id: number | string | null;
   item_id: string | null;
@@ -309,7 +312,7 @@ export async function fetchKegProgressByItemId(params: {
   // timestamp-fallback, payment/cancellation and exclusion rules.
   // Keep the conservative two-day business-date margin for late edits.
   const lineSelect =
-    "id, receipt_id, item_id, item_code, quantity, is_option, is_excluded, is_canceled, payment_status, ref_date, synced_at, updated_at";
+    "id, receipt_id, item_id, item_code, quantity, is_option, is_excluded, is_canceled, payment_status, ref_date, synced_at, updated_at, ref_detail_type, inventory_item_type, parent_ref_detail_id";
   const lineQueriesStartedAt = performance.now();
   // Without a match filter no line can count; skip both queries but still run the
   // calculator below so the response keeps its zero salesBreakdown.

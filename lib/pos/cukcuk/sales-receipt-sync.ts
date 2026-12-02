@@ -1572,6 +1572,7 @@ export async function saveLines(rows: LineRow[], options: SyncSaveOptions = {}) 
           isOption: existing.is_option,
           isExcluded: existing.is_excluded,
           isCanceled: existing.is_canceled,
+          rawJson: existing.raw_json,
         },
         {
           refDetailId: row.ref_detail_id,
@@ -1584,6 +1585,7 @@ export async function saveLines(rows: LineRow[], options: SyncSaveOptions = {}) 
           isOption: row.is_option,
           isExcluded: false,
           isCanceled: row.is_canceled,
+          rawJson: row.raw_json,
         }
       )
     ) {
