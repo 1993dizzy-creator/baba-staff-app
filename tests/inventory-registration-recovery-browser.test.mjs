@@ -15,12 +15,14 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
  await mkdir('.qa-review/registration-recovery',{recursive:true});
  let completed=0;
  try{for(const lang of ['ko','vi'])for(const [size,viewport] of [['320',{width:320,height:760}],['360',{width:360,height:780}],['390',{width:390,height:844}],['pc',{width:1280,height:900}]]){
-  for(const scenario of ['normal','photo-success','photo-failure','photo-exception','response-lost','invalid-json','duplicate','lookup-delayed','refresh-failed','ledger-failed']){
+  const transitions=size==='390'?['scope-saved','scope-uncertain']:[];
+  for(const scenario of ['normal','photo-success','photo-failure','photo-exception','response-lost','invalid-json','duplicate','lookup-delayed','refresh-failed','ledger-failed',...transitions]){
    const context=await browser.newContext({viewport,isMobile:size!=='pc',hasTouch:size!=='pc'}),page=await context.newPage();page.setDefaultTimeout(8000);
    const t=inventoryText[lang],c=commonText[lang],errors=[],reads=[];let posts=0,photos=0,bootstrapReads=0,visible=true;
    let item=scenario==='duplicate'?{id:632,item_name:'Fresh fryer',item_name_vi:'Bếp chiên mới',part:'kitchen',category:'Food',quantity:7,unit:'cai',purchase_price:300000,code:'FRY',is_active:true,image_path:null}:null;
    const counts={items:item?1:0,receipts:item?1:0,bookings:item?1:0,payables:item?1:0};
    const user={id:1,name:'QA',role:'staff',part:'kitchen',language:lang};
+   const releasePost=Promise.withResolvers(), postStarted=Promise.withResolvers();
    await page.addInitScript(u=>localStorage.setItem('baba_user',JSON.stringify(u)),user);
    page.on('pageerror',e=>errors.push(e.message));page.on('dialog',d=>d.accept());
    await page.route('**/*',route=>['localhost','127.0.0.1'].includes(new URL(route.request().url()).hostname)?route.fallback():route.abort());
@@ -34,6 +36,10 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
      assert.equal(body.registrationType,'new_purchase');assert.equal(body.payload.quantity,1);assert.equal(body.payload.purchase_price,300000);assert.deepEqual(body.purchaseBilledAmount,{mode:'auto'});
      if(scenario==='duplicate')return route.fulfill({status:409,json:{ok:false,error:'inventory_item_duplicate_name_code',duplicateItem:{id:632,item_name:'Old name',item_name_vi:'Tên cũ',part:'kitchen'},duplicateMatchedFields:['item_name_vi']}});
      item={...body.payload,id:632,image_path:null,is_active:true,updated_at:'2026-10-30T03:00:00Z'};for(const key of Object.keys(counts))counts[key]++;
+     if(scenario.startsWith('scope-')){
+      postStarted.resolve();await releasePost.promise;
+      if(scenario==='scope-uncertain')return route.abort('failed');
+     }
      if(scenario==='lookup-delayed')visible=false;
      if(['response-lost','lookup-delayed'].includes(scenario))return route.abort('failed');
      if(scenario==='invalid-json')return route.fulfill({contentType:'text/html',body:'<html>response lost</html>'});
@@ -60,11 +66,40 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
     await page.getByPlaceholder(c.itemName,{exact:true}).first().fill(lang==='vi'?'Bếp chiên ngập dầu':'튀김기 QA');
     await page.getByPlaceholder(t.purchasePrice,{exact:true}).first().fill('300000');await page.getByPlaceholder(t.unitPlaceholder,{exact:true}).fill('cai');
     await page.getByPlaceholder(c.quantity,{exact:true}).last().fill('1');
-    const hasPhoto=scenario.startsWith('photo-')||scenario==='response-lost';
+    const hasPhoto=scenario.startsWith('photo-')||scenario==='response-lost'||scenario.startsWith('scope-');
     if(hasPhoto){await page.locator('#inventory-form-photo-library').setInputFiles({name:'photo.png',mimeType:'image/png',buffer:png});await form.locator('img').waitFor();}
     const save=form.getByRole('button',{name:c.save,exact:true});await page.waitForFunction(button=>!button.disabled,await save.elementHandle());
     await save.evaluate(button=>{button.click();button.click();button.click();});
-    const notice=page.getByTestId('registration-result');await notice.waitFor();
+    const notice=page.getByTestId('registration-result');
+    if(scenario.startsWith('scope-')){
+     await postStarted.promise;
+     const setScope=next=>page.evaluate(u=>{
+      localStorage.setItem('baba_user',JSON.stringify(u));
+      window.dispatchEvent(new Event('baba_user_updated'));
+     },next);
+     const requests=reads.filter(path=>path.startsWith('/api/inventory/')).length;
+     await setScope(scenario==='scope-uncertain'?{...user,id:2}:{...user,part:'hall'});
+     await form.waitFor({state:'hidden'});
+     await setScope(user);
+     releasePost.resolve();
+     const button=page.getByRole('button',{name:scenario==='scope-uncertain'?t.registrationResult.check:t.openInventoryForm,exact:true});
+     await page.waitForFunction(button=>!button.disabled,await button.elementHandle());
+     assert.equal(await notice.count(),0,'a late old result does not return on A → B → A');
+     assert.equal(await form.count(),0,'the old draft stays closed');
+     assert.equal(photos,0,'no follow-up photo on the new scope');
+     assert.equal(reads.filter(path=>path.startsWith('/api/inventory/')).length,requests,'no automatic recovery or refresh from the old request');
+     if(scenario==='scope-uncertain'){
+      await button.click();
+      await notice.waitFor();
+      assert.equal(await notice.getAttribute('data-work-banner'),'info');
+      assert.equal(reads.filter(path=>path==='/api/inventory/items?includeKegProgress=false').length,1);
+     }
+     assert.equal(posts,1);assert.deepEqual(errors,[]);
+     completed++;
+     console.log(JSON.stringify({lang,size,scenario,posts,photos,inventoryReads:reads.filter(path=>path.startsWith('/api/inventory/')),ok:true}));
+     continue;
+    }
+    await notice.waitFor();
     if(scenario==='lookup-delayed'){
      assert.equal(await notice.getAttribute('data-work-banner'),'failure');
      assert.match(await notice.innerText(),lang==='vi'?/Chưa xác nhận/:/저장 결과를 확인하지/);assert.equal(posts,1);visible=true;
@@ -77,7 +112,7 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
     assert.match(await notice.innerText(),/#632/);assert.equal(posts,1);
     const expectedKind=['photo-failure','photo-exception'].includes(scenario)?'failure'
       :['response-lost','invalid-json','lookup-delayed','duplicate'].includes(scenario)?'info'
-        :scenario==='ledger-failed'?'pending':'success';
+        :scenario==='ledger-failed'?'follow-up':'success';
     assert.equal(await notice.getAttribute('data-work-banner'),expectedKind);
     if(scenario==='ledger-failed'){
      assert.ok((await notice.innerText()).includes(t.registrationResult.ledgerReview));
@@ -112,5 +147,5 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
    }finally{await context.close();}
   }
  }}finally{await browser.close();}
- assert.equal(completed,80);
+ assert.equal(completed,84);
 });

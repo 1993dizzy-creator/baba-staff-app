@@ -11,7 +11,7 @@ import dynamic from "next/dynamic";
 const InventoryItemEditor = dynamic(() => import("@/components/inventory/InventoryItemEditor"), { ssr: false });
 import Container from "@/components/Container";
 import { WorkBanner, type WorkBannerKind } from "@/components/work-banner/WorkBanner";
-import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { readWorkBannerIdentity, readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { ui } from "@/lib/styles/ui";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
@@ -454,6 +454,11 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     const registrationAttemptRef = useRef(createInventoryRegistration<InventoryItem>());
     const recentLogsRequestIdRef = useRef(0);
     const registrationScope = useWorkBannerScope();
+    const [registrationDraftScope, setRegistrationDraftScope] = useState<string | null>(null);
+    const [registrationMenuScope, setRegistrationMenuScope] = useState<string | null>(null);
+    const [pendingRegistrations, setPendingRegistrations] = useState(
+        () => new Map<string, ReturnType<typeof createInventoryRegistration<InventoryItem>>>(),
+    );
     const [storedRegistrationNotice, setRegistrationNotice] = useState<{
         scope: string | null;
         kind: "confirming" | "saved" | "photo-failed" | "existing" | "uncertain";
@@ -462,6 +467,17 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     } | null>(null);
     const registrationNotice = registrationScope !== null && storedRegistrationNotice?.scope === registrationScope
         ? storedRegistrationNotice : null;
+    if (storedRegistrationNotice && !registrationNotice) {
+        setRegistrationNotice(null);
+        if (storedRegistrationNotice.item?.id === openItemId) setOpenItemId(null);
+        if (storedRegistrationNotice.item?.id === editingId) {
+            setEditingId(null);
+            setIsFormOpen(false);
+        }
+    }
+    const registrationFormVisible = isFormOpen && (!registrationType || editingId !== null || registrationDraftScope === registrationScope);
+    const registrationOwner = readWorkBannerIdentity();
+    const canCheckRegistration = registrationOwner !== null && registrationScope !== null && pendingRegistrations.has(registrationOwner);
     const registrationNoticeRef = useRef<HTMLDivElement>(null);
     useEffect(() => {
         registrationNoticeRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -475,6 +491,17 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     const [isKegShadowLoading, setIsKegShadowLoading] = useState(false);
     const [photoBusyItemId, setPhotoBusyItemId] = useState<number | null>(null);
     const [photoModalItem, setPhotoModalItem] = useState<InventoryItem | null>(null);
+    const [registrationViewScope, setRegistrationViewScope] = useState(registrationScope);
+    if (registrationViewScope !== registrationScope) {
+        setRegistrationViewScope(registrationScope);
+        setPhotoBusyItemId(null);
+        setIsFormPhotoProcessing(false);
+        setPhotoCompressionMessage("");
+        if (registrationViewScope !== null) {
+            setIsStockStatusHydrating(false);
+            setKegProgressLoadingIds({});
+        }
+    }
     const [handledDeepLinkKey, setHandledDeepLinkKey] = useState("");
     const [visibleCount, setVisibleCount] = useState(INVENTORY_RENDER_CHUNK_SIZE);
 
@@ -1029,6 +1056,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             } catch { embeddedLoadRef.current = null; setEmbeddedError(c.editFail); }
             return;
         }
+        const requestScope = readWorkBannerScope();
+        const scopeCurrent = () => readWorkBannerScope() === requestScope;
         const params = new URLSearchParams();
 
         if (canToggleInventoryActive && showInactiveItems) {
@@ -1041,6 +1070,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         const requestKey = `bootstrap-stream:includeInactive=${showInactiveItems && canToggleInventoryActive}`;
         const requestId = stockStatusRequestIdRef.current + 1;
         stockStatusRequestIdRef.current = requestId;
+        const current = () => stockStatusRequestIdRef.current === requestId && scopeCurrent();
         const loadingKegItemIds = getKegProgressCandidateIds(inventoryList);
         setIsStockStatusHydrating(true);
         setHasStockStatusHydrated(false);
@@ -1057,13 +1087,13 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 activeKegTrackingItemIds: number[];
                 supplierPartners: SupplierPartnerOption[];
                 supplierAliases: SupplierAliasOption[];
-            }>(requestKey, async () => {
+            }>(`${requestKey}:${requestScope}`, async () => {
                 const controller = new AbortController();
                 inventoryAbortControllerRef.current = controller;
                 const res = await fetchInventoryApi(url, {
                     cache: "no-store",
                     signal: controller.signal,
-                });
+                }, scopeCurrent);
                 const contentType = res.headers.get("content-type") || "";
                 if (!res.ok) {
                     const bodyText = await res.text();
@@ -1091,7 +1121,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                         KegProgress
                     >(res, {
                         onItems: (items, suppliers) => {
-                            if (stockStatusRequestIdRef.current !== requestId) return;
+                            if (!current()) return;
                             setInventoryList(items);
                             setSupplierPartners(suppliers.supplierPartners);
                             setSupplierAliases(suppliers.supplierAliases);
@@ -1102,7 +1132,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                             );
                         },
                         onEnrichment: (event) => {
-                            if (stockStatusRequestIdRef.current !== requestId) return;
+                            if (!current()) return;
                             const activeKegIds = new Set(event.activeKegTrackingItemIds);
                             setInventoryList((items) =>
                                 items.map((item) => {
@@ -1131,7 +1161,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 force: options.force ?? true,
             });
 
-            if (stockStatusRequestIdRef.current !== requestId) return;
+            if (!current()) return;
 
             const activeKegIds = new Set(bootstrap.activeKegTrackingItemIds);
             setSupplierPartners(bootstrap.supplierPartners);
@@ -1152,7 +1182,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             );
             setHasStockStatusHydrated(true);
         } catch (error) {
-            if (stockStatusRequestIdRef.current !== requestId) return;
+            if (!current()) return;
             if (error instanceof DOMException && error.name === "AbortError") return;
 
             console.warn("[inventory] fetchBootstrapStream exception", {
@@ -1162,7 +1192,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             });
             setHasStockStatusHydrated(false);
         } finally {
-            if (stockStatusRequestIdRef.current === requestId) {
+            if (current()) {
                 setIsStockStatusHydrating(false);
                 setKegProgressLoadingIds({});
             }
@@ -1171,11 +1201,12 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
 
     const fetchRecentLogs = async (options: { force?: boolean } = {}) => {
         if (embeddedItemId) return;
+        const requestScope = readWorkBannerScope();
         const requestId = ++recentLogsRequestIdRef.current;
         const url = "/api/inventory/logs/recent";
 
         try {
-            const logs = await runDedupeRequest<InventoryLog[]>("recent-logs", async () => {
+            const logs = await runDedupeRequest<InventoryLog[]>(`recent-logs:${requestScope}`, async () => {
                 const res = await fetch(url, {
                     cache: "no-store",
                 });
@@ -1220,7 +1251,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 force: options.force ?? true,
             });
 
-            if (recentLogsRequestIdRef.current === requestId) setRecentLogs(logs);
+            if (recentLogsRequestIdRef.current === requestId && readWorkBannerScope() === requestScope) setRecentLogs(logs);
         } catch (error) {
             console.warn("[inventory] fetchRecentLogs exception", {
                 url,
@@ -1673,35 +1704,84 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         setRegistrationNotice((previous) => previous?.item?.id === item.id ? { ...previous, item: { ...previous.item, ...item } } : previous);
     };
 
-    const readRegisteredItem = async (id: number) => {
-        const response = await fetchInventoryApi(`/api/inventory/items?itemId=${id}`, { cache: "no-store" });
+    const readRegisteredItem = async (id: number, isCurrent: () => boolean) => {
+        if (!isCurrent()) return null;
+        const response = await fetchInventoryApi(`/api/inventory/items?itemId=${id}`, { cache: "no-store" }, isCurrent);
         const result = await response.json();
+        if (!isCurrent()) return null;
         if (!response.ok || !result.ok || result.data?.[0]?.id !== id) throw new Error(result.message || c.noData);
         const item: InventoryItem = result.data[0];
         rememberRegisteredItem(item);
         return item;
     };
 
-    const refreshRegistration = async (item: InventoryItem) => {
+    const refreshRegistration = async (item: InventoryItem, isCurrent: () => boolean) => {
+        if (!isCurrent()) return;
         await Promise.allSettled([fetchInventory({ force: true }), fetchRecentLogs({ force: true })]);
-        try { await readRegisteredItem(item.id); }
-        catch { rememberRegisteredItem(item); }
+        try { await readRegisteredItem(item.id, isCurrent); }
+        catch { if (isCurrent()) rememberRegisteredItem(item); }
     };
 
     const openRegisteredItem = async (id: number) => {
+        const scope = registrationScope;
+        const isCurrent = () => scope !== null && readWorkBannerScope() === scope;
         try {
-            const item = await readRegisteredItem(id);
+            const item = await readRegisteredItem(id, isCurrent);
+            if (!item || !isCurrent()) return;
             setSearch(""); setCategoryFilter("all"); setPartFilter(isInventoryPart(item.part) ? item.part : defaultPart);
             setShowLowStockOnly(false); setShowTodayUpdatedOnly(false); setShowStockCheckNeededOnly(false);
             if (item.is_active === false && canToggleInventoryActive) setShowInactiveItems(true);
             handleEdit(item);
-        } catch { alert(lang === "vi" ? "Không thể tải mặt hàng. Vui lòng thử lại." : "품목을 불러오지 못했습니다. 다시 시도해 주세요."); }
+        } catch { if (isCurrent()) alert(lang === "vi" ? "Không thể tải mặt hàng. Vui lòng thử lại." : "품목을 불러오지 못했습니다. 다시 시도해 주세요."); }
+    };
+
+    const registrationCallbacks = (scope: string) => {
+        const isCurrent = () => readWorkBannerScope() === scope;
+        return {
+            isCurrent,
+            onConfirmed: (item: InventoryItem, kind: "saved" | "existing") => {
+                rememberRegisteredItem(item);
+                setRegistrationNotice({ scope, kind: kind === "saved" ? "confirming" : kind, item });
+                resetForm(); setIsFormOpen(false);
+                setSearch(""); setCategoryFilter("all"); setPartFilter(isInventoryPart(item.part) ? item.part : defaultPart);
+                setShowLowStockOnly(false); setShowTodayUpdatedOnly(false); setShowStockCheckNeededOnly(false);
+                setOpenItemId(item.id);
+            },
+            refresh: (item: InventoryItem) => refreshRegistration(item, isCurrent),
+        };
+    };
+
+    const checkRegistration = async () => {
+        const scope = registrationScope;
+        const owner = readWorkBannerIdentity();
+        const attempt = owner === null ? undefined : pendingRegistrations.get(owner);
+        if (registrationSubmitLockRef.current || scope === null || readWorkBannerScope() !== scope ||
+            owner === null || !attempt?.needsRecovery()) return;
+        registrationSubmitLockRef.current = true;
+        setIsSubmitting(true);
+        try {
+            const outcome = await attempt.check(registrationCallbacks(scope));
+            if (outcome.kind === "existing") setPendingRegistrations(previous => {
+                const next = new Map(previous);
+                next.delete(owner);
+                return next;
+            });
+            if (outcome.kind === "uncertain" && readWorkBannerScope() === scope) {
+                setRegistrationNotice({ scope, kind: "uncertain" });
+            }
+        } finally {
+            registrationSubmitLockRef.current = false;
+            setIsSubmitting(false);
+        }
     };
 
     const handleSubmit = async () => {
         if (isSubmitting || registrationSubmitLockRef.current || isFormPhotoProcessing) return;
-        const requestScope = readWorkBannerScope();
-        if (storedRegistrationNotice?.kind === "uncertain" && storedRegistrationNotice.scope !== requestScope) return;
+        const requestScope = registrationScope;
+        if (requestScope === null || registrationDraftScope !== requestScope || readWorkBannerScope() !== requestScope) return;
+        if (registrationAttemptRef.current.needsRecovery()) { await checkRegistration(); return; }
+        const owner = readWorkBannerIdentity();
+        const callbacks = registrationCallbacks(requestScope);
         registrationSubmitLockRef.current = true;
         setIsSubmitting(true);
 
@@ -1817,7 +1897,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                             updated_at: new Date().toISOString(),
                         };
             const photoToUpload = formPhotoFile;
-            const outcome = await registrationAttemptRef.current.submit({
+            const attempt = registrationAttemptRef.current;
+            const outcome = await attempt.submit({
                 create: () => fetchInventoryApi("/api/inventory/items", {
                     method: "POST",
                     headers: {
@@ -1828,10 +1909,11 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                         registrationType,
                         ...(billedRequest ? { purchaseBilledAmount: billedRequest } : {}),
                     }),
-                }),
-                recover: async () => {
-                    const response = await fetchInventoryApi("/api/inventory/items?includeKegProgress=false", { cache: "no-store" });
+                }, callbacks.isCurrent),
+                recover: async (isCurrent) => {
+                    const response = await fetchInventoryApi("/api/inventory/items?includeKegProgress=false", { cache: "no-store" }, isCurrent);
                     const result = await response.json();
+                    if (!isCurrent()) return null;
                     if (!response.ok || !result.ok || !Array.isArray(result.data)) throw new Error("Registration lookup failed");
                     const items: InventoryItem[] = result.data;
                     setInventoryList(items);
@@ -1842,22 +1924,18 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                     })), { itemName: payload.item_name, itemNameVi: payload.item_name_vi, code: payload.code });
                     return duplicate ? items.find((item) => item.id === duplicate.item.id) ?? null : null;
                 },
-                onConfirmed: (item, kind) => {
-                    // Confirm the ID before waiting for photo upload or refreshing lists.
-                    rememberRegisteredItem(item);
-                    setRegistrationNotice({ scope: requestScope, kind: kind === "saved" ? "confirming" : kind, item });
-                    resetForm(); setIsFormOpen(false);
-                    setSearch(""); setCategoryFilter("all"); setPartFilter(isInventoryPart(item.part) ? item.part : defaultPart);
-                    setShowLowStockOnly(false); setShowTodayUpdatedOnly(false); setShowStockCheckNeededOnly(false);
-                    setOpenItemId(item.id);
-                },
-                refresh: refreshRegistration,
-                upload: photoToUpload ? (id) => uploadInventoryPhoto(id, photoToUpload, { silent: true }) : undefined,
+                ...callbacks,
+                upload: photoToUpload ? (id) => uploadInventoryPhoto(id, photoToUpload, { silent: true, isCurrent: callbacks.isCurrent }) : undefined,
             });
+            if (outcome.kind === "uncertain" && owner !== null && attempt.needsRecovery()) {
+                setPendingRegistrations(previous => new Map(previous).set(owner, attempt));
+            }
+            if (!callbacks.isCurrent()) return;
             if (outcome.kind === "saved") {
                 if (photoToUpload) {
-                    try { await readRegisteredItem(outcome.item.id); } catch { /* Keep the confirmed item visible. */ }
+                    try { await readRegisteredItem(outcome.item.id, callbacks.isCurrent); } catch { /* Keep the confirmed item visible. */ }
                 }
+                if (!callbacks.isCurrent()) return;
                 setRegistrationNotice((previous) => previous?.item?.id === outcome.item.id && previous.scope === requestScope
                     ? { ...previous, kind: outcome.photoFailed ? "photo-failed" : "saved", ledgerSync: outcome.reply.ledgerSync } : previous);
                 const notice = ledgerSyncNotice(outcome.reply.ledgerSync, lang === "vi");
@@ -2473,7 +2551,11 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         }
     };
 
-    const uploadInventoryPhoto = async (itemId: number, file: File, { silent = false } = {}) => {
+    const uploadInventoryPhoto = async (
+        itemId: number, file: File,
+        { silent = false, isCurrent = () => true }: { silent?: boolean; isCurrent?: () => boolean } = {},
+    ) => {
+        if (!isCurrent()) return false;
         setPhotoBusyItemId(itemId);
 
         try {
@@ -2482,9 +2564,10 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             const res = await fetchInventoryApi(`/api/inventory/items/${itemId}/photo`, {
                 method: "POST",
                 body: formData,
-            });
+            }, isCurrent);
 
             const result = await res.json();
+            if (!isCurrent()) return false;
 
             if (!res.ok || !result.ok) {
                 console.error(result);
@@ -2506,35 +2589,40 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 )
             );
 
-            setRegistrationNotice((previous) => previous?.kind === "photo-failed" && previous.item?.id === itemId ? { ...previous, kind: "saved" } : previous);
+            setRegistrationNotice((previous) => previous?.scope === readWorkBannerScope() &&
+                previous.kind === "photo-failed" && previous.item?.id === itemId ? { ...previous, kind: "saved" } : previous);
             if (!silent) alert(t.photoSaved);
             return true;
         } finally {
-            setPhotoBusyItemId(null);
+            if (isCurrent()) setPhotoBusyItemId(null);
         }
     };
 
     const handleInventoryPhotoChange = async (
         e: ChangeEvent<HTMLInputElement>,
-        itemId: number
+        itemId: number,
+        scope = registrationScope,
     ) => {
         const file = e.target.files?.[0];
         e.target.value = "";
 
-        if (!file) return;
+        const isCurrent = () => scope !== null && readWorkBannerScope() === scope;
+        if (!file || !isCurrent()) return;
 
         setPhotoBusyItemId(itemId);
         setPhotoCompressionMessage(t.photoCompressing);
 
         try {
             const compressed = await compressInventoryImage(file);
+            if (!isCurrent()) return;
             setPhotoCompressionMessage(
                 t.photoCompressed(
                     formatFileSize(compressed.originalBytes),
                     formatFileSize(compressed.compressedBytes)
                 )
             );
-            const uploaded = await uploadInventoryPhoto(itemId, compressed.file);
+            const uploaded = await uploadInventoryPhoto(itemId, compressed.file, { isCurrent });
+            if (!isCurrent()) return;
 
             if (uploaded) {
                 setPhotoModalItem(null);
@@ -2542,6 +2630,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 setPhotoCompressionMessage("");
             }
         } catch (error) {
+            if (!isCurrent()) return;
             console.error(error);
             setPhotoCompressionMessage("");
             if (error instanceof InventoryImageCompressionError) {
@@ -2555,7 +2644,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
 
             alert(getErrorMessage(error));
         } finally {
-            setPhotoBusyItemId(null);
+            if (isCurrent()) setPhotoBusyItemId(null);
         }
     };
 
@@ -2563,13 +2652,15 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         const file = e.target.files?.[0];
         e.target.value = "";
 
-        if (!file) return;
+        const isCurrent = () => registrationScope !== null && readWorkBannerScope() === registrationScope;
+        if (!file || !isCurrent()) return;
 
         setIsFormPhotoProcessing(true);
         setPhotoCompressionMessage(t.photoCompressing);
 
         try {
             const compressed = await compressInventoryImage(file);
+            if (!isCurrent()) return;
             const compressedFile = compressed.file;
             setPhotoCompressionMessage(
                 t.photoCompressed(
@@ -2579,7 +2670,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             );
 
             if (editingId) {
-                const uploaded = await uploadInventoryPhoto(editingId, compressedFile);
+                const uploaded = await uploadInventoryPhoto(editingId, compressedFile, { isCurrent });
+                if (!isCurrent()) return;
                 if (uploaded) {
                     clearFormPhotoDraft();
                 } else {
@@ -2595,6 +2687,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             setFormPhotoFile(compressedFile);
             setFormPhotoPreviewUrl(URL.createObjectURL(compressedFile));
         } catch (error) {
+            if (!isCurrent()) return;
             console.error(error);
             setPhotoCompressionMessage("");
             if (error instanceof InventoryImageCompressionError) {
@@ -2608,7 +2701,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
 
             alert(getErrorMessage(error));
         } finally {
-            setIsFormPhotoProcessing(false);
+            if (isCurrent()) setIsFormPhotoProcessing(false);
         }
     };
 
@@ -2767,7 +2860,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     }, [part, editingId]);
 
     useEffect(() => {
-        if (!isFormOpen || embeddedItemId) return;
+        if (!registrationFormVisible || embeddedItemId) return;
 
         setTimeout(() => {
             formRef.current?.scrollIntoView({
@@ -2779,7 +2872,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         setTimeout(() => {
             itemNameRef.current?.focus();
         }, 180);
-    }, [isFormOpen, embeddedItemId]);
+    }, [registrationFormVisible, embeddedItemId]);
 
     // 화면 조건(검색/필터/언어)이 바뀐 경우에만 목록을 맨 위로 초기화한다.
     // inventoryList 자체의 갱신(빠른저장, 상태/keg 진행률 재조회 등)은 여기 포함하지 않는다.
@@ -3124,7 +3217,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     const registrationLedgerNotice = ledgerSyncNotice(registrationNotice?.ledgerSync, lang === "vi");
     const registrationCopy = t.registrationResult;
     const registrationKind: WorkBannerKind = registrationNotice?.kind === "photo-failed" || registrationNotice?.kind === "uncertain" ? "failure"
-        : registrationNotice?.kind === "saved" ? registrationLedgerNotice ? "pending" : "success" : "info";
+        : registrationNotice?.kind === "saved" ? registrationLedgerNotice ? "follow-up" : "success" : "info";
     const registrationTitle = registrationNotice?.kind === "saved"
         ? registrationLedgerNotice ? registrationCopy.ledgerReview : c.saveSuccess
         : registrationNotice ? registrationCopy[registrationNotice.kind] : "";
@@ -4296,12 +4389,18 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             <button
                 disabled={isSubmitting}
                 onClick={() => {
-                    if (isFormOpen) {
+                    if (registrationScope === null || readWorkBannerScope() !== registrationScope) return;
+                    if (!registrationFormVisible && canCheckRegistration) {
+                        void checkRegistration();
+                        return;
+                    }
+                    if (registrationFormVisible) {
                         setIsFormOpen(false);
                         resetForm();
                         return;
                     }
 
+                    setRegistrationMenuScope(registrationScope);
                     setIsRegistrationTypeModalOpen(true);
                 }}
                 style={{
@@ -4311,7 +4410,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                     borderRadius: 10,
                     border: "1px solid #1f2937",
 
-                    background: isFormOpen ? "#1f2937" : "#111827", // 🔥 핵심
+                    background: registrationFormVisible ? "#1f2937" : "#111827",
                     color: "#ffffff",
 
                     fontSize: 14,
@@ -4321,10 +4420,10 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                     cursor: "pointer",
                 }}
             >
-                {isFormOpen ? t.closeInventoryForm : t.openInventoryForm}
+                {registrationFormVisible ? t.closeInventoryForm : canCheckRegistration ? registrationCopy.check : t.openInventoryForm}
             </button>
 
-            {isRegistrationTypeModalOpen && (
+            {isRegistrationTypeModalOpen && registrationMenuScope === registrationScope && (
                 <div
                     style={{
                         position: "fixed",
@@ -4374,10 +4473,12 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                                 key={option.value}
                                 type="button"
                                 onClick={() => {
-                                    if (registrationSubmitLockRef.current) return;
+                                    if (registrationSubmitLockRef.current || canCheckRegistration || registrationMenuScope === null ||
+                                        readWorkBannerScope() !== registrationMenuScope) return;
                                     registrationAttemptRef.current = createInventoryRegistration<InventoryItem>();
                                     setRegistrationNotice(null);
                                     resetForm();
+                                    setRegistrationDraftScope(registrationMenuScope);
                                     setRegistrationType(option.value);
                                     setIsRegistrationTypeModalOpen(false);
                                     setIsFormOpen(true);
@@ -4425,7 +4526,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             )}
 
             </>}
-            {isFormOpen && (editingId ? <div ref={formRef}><InventoryItemEditor key={editingId} itemId={editingId} initialItem={inventoryList.find(item => item.id === editingId)} initialSuppliers={supplierPartners} initialAliases={supplierAliases} onClose={() => { resetForm(); setIsFormOpen(false); }} onSaved={() => { resetForm(); setIsFormOpen(false); void Promise.all([fetchInventory(), fetchRecentLogs()]); }} /></div> : (<div
+            {registrationFormVisible && (editingId ? <div ref={formRef}><InventoryItemEditor key={editingId} itemId={editingId} initialItem={inventoryList.find(item => item.id === editingId)} initialSuppliers={supplierPartners} initialAliases={supplierAliases} onClose={() => { resetForm(); setIsFormOpen(false); }} onSaved={() => { resetForm(); setIsFormOpen(false); void Promise.all([fetchInventory(), fetchRecentLogs()]); }} /></div> : (<div
                     ref={formRef}
                     data-testid="inventory-edit-form"
                     style={{
@@ -5165,8 +5266,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                         >
                             {isSubmitting
                                 ? (c.saving)
-                                : registrationNotice?.kind === "uncertain"
-                                    ? (lang === "vi" ? "Kiểm tra kết quả lưu" : "저장 결과 확인")
+                                : canCheckRegistration
+                                    ? registrationCopy.check
                                     : c.save}
                         </button>
 

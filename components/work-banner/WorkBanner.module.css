@@ -14,7 +14,8 @@
 }
 
 .banner[data-work-banner="success"] { --banner-bg: #f0fdf4; --banner-border: #bbf7d0; --banner-ink: #166534; }
-.banner[data-work-banner="pending"] { --banner-bg: #fffbeb; --banner-border: #fde68a; --banner-ink: #92400e; }
+.banner[data-work-banner="pending"],
+.banner[data-work-banner="follow-up"] { --banner-bg: #fffbeb; --banner-border: #fde68a; --banner-ink: #92400e; }
 .banner[data-work-banner="failure"],
 .banner[data-work-banner="urgent"] { --banner-bg: #fef2f2; --banner-border: #fecaca; --banner-ink: #b91c1c; }
 

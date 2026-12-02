@@ -40,3 +40,43 @@ test('a duplicate 409 keeps its existing ID and refreshes, while a rejected vali
  const validation=createInventoryRegistration();assert.equal((await validation.submit(options({create:async()=>Response.json({ok:false,error:'invalid_payload'},{status:400})}))).kind,'rejected');
  assert.equal((await validation.submit(options())).kind,'saved');
 });
+
+test('a late successful POST is settled but never publishes or starts follow-up in another scope', async () => {
+ const response = Promise.withResolvers(), attempt = createInventoryRegistration();
+ let current = true, posts = 0;
+ const forbidden = () => assert.fail('stale registration follow-up');
+ const args = options({ isCurrent: () => current, create: () => { posts++; return response.promise; },
+  onConfirmed: forbidden, refresh: forbidden, upload: forbidden });
+ const save = attempt.submit(args);
+ current = false;
+ response.resolve(saved());
+ assert.equal((await save).kind, 'saved');
+ assert.equal(attempt.needsRecovery(), false);
+ assert.equal((await attempt.submit(options({ create: forbidden }))).kind, 'saved');
+ assert.equal(posts, 1);
+});
+
+test('a late lost POST remains recoverable by its original lookup; stale lookup results do not settle it', async () => {
+ const response = Promise.withResolvers(), lookup = Promise.withResolvers(), attempt = createInventoryRegistration();
+ let current = true, posts = 0, lookups = 0;
+ const forbidden = () => assert.fail('stale registration follow-up');
+ const save = attempt.submit(options({ isCurrent: () => current, create: () => { posts++; return response.promise; },
+  recover: () => ++lookups === 1 ? lookup.promise : Promise.resolve(item), onConfirmed: forbidden, refresh: forbidden }));
+ current = false;
+ response.reject(Error('response lost'));
+ assert.equal((await save).kind, 'uncertain');
+ assert.equal(lookups, 0);
+ assert.equal(attempt.needsRecovery(), true);
+ current = true;
+ const checking = attempt.check({ isCurrent: () => current, onConfirmed: forbidden, refresh: forbidden });
+ current = false;
+ lookup.resolve(item);
+ assert.equal((await checking).kind, 'uncertain');
+ assert.equal(attempt.needsRecovery(), true);
+ const confirmed = [];
+ assert.equal((await attempt.check({ onConfirmed: value => confirmed.push(value.id), refresh: async () => {} })).kind, 'existing');
+ assert.deepEqual(confirmed, [632]);
+ assert.equal(attempt.needsRecovery(), false);
+ assert.equal(posts, 1);
+ assert.equal(lookups, 2);
+});

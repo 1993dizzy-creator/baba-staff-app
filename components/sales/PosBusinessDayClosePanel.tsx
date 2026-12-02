@@ -1,6 +1,6 @@
 'use client';
 import Link from 'next/link';
-import { useCallback,useEffect,useState,type CSSProperties } from 'react';
+import { useCallback,useEffect,useRef,useState,type CSSProperties } from 'react';
 import { useLanguage } from '@/lib/language-context';
 import { salesCloseText } from '@/lib/text/sales-close';
 import { ui } from '@/lib/styles/ui';
@@ -20,24 +20,36 @@ export default function PosBusinessDayClosePanel({businessDate,refreshKey,onClos
  const [confirm,setConfirm]=useState<string|false>(false),[confirmInitialClose,setConfirmInitialClose]=useState<string|false>(false);
  const [statusSkew,setStatusSkew]=useState(0);
  const scope=useWorkBannerScope();
+ const [stateScope,setStateScope]=useState(scope);
+ if(stateScope!==scope){
+  setStateScope(scope);setStatusRead(null);setResultMessage(undefined);
+  setConfirm(false);setConfirmInitialClose(false);setLoading(scope!==null);
+ }
+ const readRequest=useRef<AbortController|null>(null);
+ const closing=useRef(false);
  const scopedRead=scope!==null&&statusRead?.scope===scope?statusRead:null;
  const status=scopedRead?.view??null;
  const message=scope!==null&&resultMessage?.scope===scope?resultMessage.code:'';
- const load=useCallback(async(signal?:AbortSignal,clearMessage=false)=>{
-  const requestScope=readWorkBannerScope();
+ const load=useCallback(async(clearMessage=false)=>{
+  if(scope===null||readWorkBannerScope()!==scope)return;
+  readRequest.current?.abort();
+  const controller=new AbortController();
+  readRequest.current=controller;
+  const {signal}=controller;
+  const current=()=>!signal.aborted&&readWorkBannerScope()===scope;
   if(clearMessage)setResultMessage(undefined);
   try{
    const response=await fetch('/api/admin/sales/close-status?businessDate='+encodeURIComponent(businessDate),{cache:'no-store',signal});
    if(response.status===401||response.status===403){
-    if(!signal?.aborted)setStatusRead({scope:requestScope,view:null,accessError:response.status===403?'forbidden':'relogin'});
+    if(current())setStatusRead({scope,view:null,accessError:response.status===403?'forbidden':'relogin'});
     return;
    }
    const result=await response.json();if(!response.ok||!result.ok)throw Error('status_failed');
-   if(!signal?.aborted){setStatusRead({scope:requestScope,view:result});const server=Date.parse(result.serverNow);setStatusSkew(Number.isFinite(server)?Date.now()-server:0);}
-  }catch{if(!signal?.aborted)setStatusRead({scope:requestScope,view:null});}
-  finally{if(!signal?.aborted)setLoading(false);}
- },[businessDate]);
- useEffect(()=>{const controller=new AbortController();void load(controller.signal,true);return()=>controller.abort();},[load,refreshKey]);
+   if(current()){setStatusRead({scope,view:result});const server=Date.parse(result.serverNow);setStatusSkew(Number.isFinite(server)?Date.now()-server:0);}
+  }catch{if(current())setStatusRead({scope,view:null});}
+  finally{if(current())setLoading(false);}
+ },[businessDate,scope]);
+ useEffect(()=>{void load(true);return()=>readRequest.current?.abort();},[load,refreshKey]);
  // Unclosed current day: re-read the server status at the next boundary (open time, 00:00 manual close,
  // 03:00 business-day cutoff) so the state changes without a page reload. The browser clock only
  // schedules the re-read (offset by the server clock); the server decides the phase and canClose.
@@ -59,16 +71,19 @@ export default function PosBusinessDayClosePanel({businessDate,refreshKey,onClos
   POS_CLOSE_BEFORE_CONFIGURED_CLOSE_TIME:t.beforeClose,POS_CLOSE_SYNC_FAILED:t.syncFailed,POS_CLOSE_SOURCE_INVALID:t.sourceInvalid,
   POS_CLOSE_FORBIDDEN:t.forbidden,RELOGIN_REQUIRED:t.relogin,pending_payment:t.pendingBlocked} as Record<string,string>)[code]??t.failed;
  async function close(reclose:boolean){
-  if(busy||disabled)return;
-  const requestScope=readWorkBannerScope();
+  if(closing.current||disabled||scope===null||readWorkBannerScope()!==scope||
+    (reclose?confirm!==scope||!status?.canReclose:confirmInitialClose!==scope||!status?.canClose))return;
+  closing.current=true;
   setBusy(true);onBusyChange(true);setResultMessage(undefined);
   try{
    const response=await fetch('/api/admin/sales/close',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({businessDate,reclose,...(reclose?{expectedSourceFingerprint:status?.currentFingerprint}:{})})});
    const result=await response.json();
-   setResultMessage({scope:requestScope,code:response.ok&&result.ok?(result.status==='already_closed'?'unchanged':'done'):(result.code??result.status)});
+   if(readWorkBannerScope()!==scope)return;
+   setResultMessage({scope,code:response.ok&&result.ok?(result.status==='already_closed'?'unchanged':'done'):(result.code??result.status)});
    setConfirm(false);setConfirmInitialClose(false);await Promise.all([load(),onClosed()]);
-  }catch{setResultMessage({scope:requestScope,code:'POS_CLOSE_FAILED'});}finally{setBusy(false);onBusyChange(false);}
+  }catch{if(readWorkBannerScope()===scope)setResultMessage({scope,code:'POS_CLOSE_FAILED'});}
+  finally{closing.current=false;setBusy(false);onBusyChange(false);}
  }
  const check=status?.latestFinalCheck;
  const pending=status?.pendingPayments;

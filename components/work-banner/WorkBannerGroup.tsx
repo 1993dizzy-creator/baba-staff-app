@@ -10,7 +10,7 @@ export type WorkBannerItem = WorkBannerContent & {
   id: string;
 };
 
-const priority = { urgent: 0, pending: 1, info: 2, success: 3, failure: 3 };
+const priority = { urgent: 0, pending: 1, info: 2, success: 3, failure: 3, "follow-up": 3 };
 
 export function WorkBannerGroup({ items, lang, collapseExtraInfo = false }: {
   items: readonly (WorkBannerItem | false | null | undefined)[];

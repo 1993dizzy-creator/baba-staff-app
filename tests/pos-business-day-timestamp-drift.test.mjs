@@ -199,7 +199,7 @@ function view({ closed, current, revision = 1, role = 'owner', check = null, mon
 }
 function render(status, lang) {
   const hooks = { ...React, useState(initial) { return [initial === null ? { scope: bannerScope, view: status } : initial === true ? false : initial, () => {}]; },
-    useEffect() {}, useCallback(fn) { return fn; } };
+    useEffect() {}, useRef(current) { return { current }; }, useCallback(fn) { return fn; } };
   const panel = load('components/sales/PosBusinessDayClosePanel.tsx', { react: hooks, 'react/jsx-runtime': jsxRuntime,
     ...bannerModules, '@/lib/language-context': { useLanguage: () => ({ lang }) }, '@/lib/text/sales-close': { salesCloseText },
     '@/lib/styles/ui': { ui: { subButton: {}, button: {} } },

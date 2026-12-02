@@ -27,7 +27,8 @@ function render(data, lang, { failed=false, loading=false, selected=null, detail
   // held={elapsedMs}: a refresh failure that long after the last good overview arrived.
   const refreshFailure=held?{at:held.elapsedMs,incoming:held.incoming??null}:failed?{at:Number.MAX_SAFE_INTEGER,incoming:null}:null;
   const states=[data?{overview:data,receivedAt:0,scope:sourceScope}:null,loading,refreshFailure?{...refreshFailure,scope:sourceScope}:null,0,
-    selected?{...selected,scope:sourceScope}:null,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null], mod={exports:{}};
+    selected?{...selected,scope:sourceScope}:null,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null,
+    null,0,bannerScope], mod={exports:{}};
   const deps={
     ...bannerModules,
     react:{...React,useState:()=>[states[hook++],()=>{}],useEffect(){},useCallback:fn=>fn,useRef:()=>({current:null})},

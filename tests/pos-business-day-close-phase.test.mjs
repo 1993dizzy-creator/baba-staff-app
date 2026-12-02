@@ -61,7 +61,7 @@ const timeFor = (phase, allowed = phase === 'closeable' || phase === 'past') => 
 function render(view, lang = 'ko') {
   const hooks = { ...React,
     useState(initial) { return [initial === null ? { scope: bannerScope, view: view } : initial === true ? false : initial, () => {}]; },
-    useEffect() {}, useCallback(fn) { return fn; },
+    useEffect() {}, useRef(current) { return { current }; }, useCallback(fn) { return fn; },
   };
   const panel = load('components/sales/PosBusinessDayClosePanel.tsx', {
     react: hooks, 'react/jsx-runtime': jsxRuntime,

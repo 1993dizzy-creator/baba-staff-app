@@ -59,36 +59,43 @@ export default function TablesPage() {
   const [detailResult, setDetailResult] = useState<TableDetailResult | null>(null);
   const [saveState, setSaveState] = useState<{ id: string; busy: boolean; error: CleaningFailure | null } | null>(null);
   const [detailRefresh, setDetailRefresh] = useState(0);
+  const [stateScope, setStateScope] = useState(scope);
+  if (stateScope !== scope) {
+    setStateScope(scope);
+    setGood(null); setFailure(null); setHoldNow(0); setLoading(scope !== null);
+    setSelected(null); setDetailResult(null); setSaveState(null); setDetailRefresh(0);
+  }
   const saving = useRef(false);
   const cleaningRequests = useRef(new Map<string, string>());
   const dialog = useRef<HTMLDialogElement>(null);
   const backdropPress = useRef(false);
   const request = useRef<AbortController | null>(null);
   const load = useCallback(async (refreshDetail = false) => {
-    const requestScope = readWorkBannerScope();
+    if (scope === null || readWorkBannerScope() !== scope) return;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    const current = () => !controller.signal.aborted && readWorkBannerScope() === scope;
     setLoading(true);
     try {
       const response = await fetch("/api/tables", { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) });
-      if (controller.signal.aborted) return;
+      if (!current()) return;
       if (response.status === 401 || response.status === 403) {
         setGood(null); setFailure(null); setSelected(null); router.replace("/login"); return;
       }
       const result = await response.json();
       if (!response.ok || !result.ok || !result.overview || !Number.isFinite(Date.parse(result.overview.serverNow))) throw Error("unavailable");
-      if (!controller.signal.aborted) {
-        if (overviewReadFailed(result.overview)) { setFailure({ at: Date.now(), incoming: result.overview, scope: requestScope }); return; }
-        acceptOverview(result.overview, requestScope); setFailure(null);
+      if (current()) {
+        if (overviewReadFailed(result.overview)) { setFailure({ at: Date.now(), incoming: result.overview, scope }); return; }
+        acceptOverview(result.overview, scope); setFailure(null);
         if (refreshDetail) setDetailRefresh(value => value + 1);
       }
     } catch {
-      if (!controller.signal.aborted) setFailure({ at: Date.now(), incoming: null, scope: requestScope });
+      if (current()) setFailure({ at: Date.now(), incoming: null, scope });
     } finally {
-      if (!controller.signal.aborted) setLoading(false);
+      if (current()) setLoading(false);
     }
-  }, [router, acceptOverview]);
+  }, [router, acceptOverview, scope]);
   useEffect(() => {
     void load();
     const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60_000);
@@ -110,8 +117,9 @@ export default function TablesPage() {
   const detailDay = data?.businessDate;
   const detailKey = tableDetailEvidenceKey(data, detailId);
   useEffect(() => {
-    if (!detailId || !detailDay || !detailKey || failed) return;
+    if (!detailId || !detailDay || !detailKey || failed || scope === null || readWorkBannerScope() !== scope) return;
     const controller = new AbortController();
+    const current = () => !controller.signal.aborted && readWorkBannerScope() === scope;
     const key = detailKey;
     setDetailResult(previous => ({ key: previous?.key ?? key,
       detail: previous?.detail?.table.id === detailId && previous.detail.businessDate === detailDay ? previous.detail : null,
@@ -122,27 +130,27 @@ export default function TablesPage() {
         const response = await fetch(`/api/tables/${encodeURIComponent(detailId)}/detail`, {
           cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
         });
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         if (response.status === 401 || response.status === 403) { setSelected(null); router.replace("/login"); return; }
         const result = await response.json().catch(() => { failure = detailFailure("response", response.status); throw Error("detail_response"); });
         if (!response.ok || !result.ok) { failure = detailFailure(result.stage, response.status); throw Error("detail_unavailable"); }
         if (!result.detail || result.detail.table?.id !== detailId || result.detail.businessDate !== detailDay) {
           failure = detailFailure("response", response.status); throw Error("detail_response");
         }
-        if (!controller.signal.aborted) setDetailResult(previous => {
+        if (current()) setDetailResult(previous => {
           if (previous?.detail?.table.id === detailId && previous.detail.businessDate === detailDay
             && Date.parse(result.detail.snapshotAt ?? "") < Date.parse(previous.detail.snapshotAt ?? "")) return { ...previous, pending: false, failed: true, failure: detailFailure("stale") };
           return { key, detail: result.detail, failed: false, pending: false };
         });
-        if (!controller.signal.aborted && result.detail.snapshotStatus === "ok") setSaveState(previous => previous?.id === detailId && previous.error?.kind === "saved_refresh" ? { ...previous, error: null } : previous);
+        if (current() && result.detail.snapshotStatus === "ok") setSaveState(previous => previous?.id === detailId && previous.error?.kind === "saved_refresh" ? { ...previous, error: null } : previous);
       } catch (error) {
-        if (!controller.signal.aborted) setDetailResult(previous => ({ key: previous?.key ?? key,
+        if (current()) setDetailResult(previous => ({ key: previous?.key ?? key,
           detail: previous?.detail?.table.id === detailId && previous.detail.businessDate === detailDay ? previous.detail : null,
           failed: true, pending: false, failure: failure ?? detailFailure(error instanceof Error && error.name === "TimeoutError" ? "timeout" : "detail") }));
       }
     })();
     return () => controller.abort();
-  }, [detailId, detailDay, detailKey, detailRefresh, failed, router]);
+  }, [detailId, detailDay, detailKey, detailRefresh, failed, router, scope]);
 
   const presentation = selectTableDetail(detailResult, data, selected?.kind === "table" ? selected.id : undefined);
   const detail = presentation.detail;
@@ -207,8 +215,8 @@ export default function TablesPage() {
     : snapshotStatus !== "ok" ? t.collectionCheck : detailConfirming ? null : tile?.state === "unknown" ? t.orderCheck : null;
   const cleanTable = async () => {
     if (saving.current || failed || !detailFresh || !tile || tile.state !== "paid" || !detail?.cleaning.enabled || !detail.cleaning.token) return;
-    const requestScope = readWorkBannerScope();
-    const id = tile.id, token = detail.cleaning.token, key = `${token.businessDate}:${id}:${token.receiptId}:${token.evidenceKey}`;
+    if (scope === null || readWorkBannerScope() !== scope) return;
+    const id = tile.id, token = detail.cleaning.token, key = `${scope}:${token.businessDate}:${id}:${token.receiptId}:${token.evidenceKey}`;
     saving.current = true;
     setSaveState({ id, busy: true, error: null });
     let attempted = false;
@@ -217,8 +225,10 @@ export default function TablesPage() {
       attempted = true;
       const response = await fetch(`/api/tables/${encodeURIComponent(id)}/clean`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ...token, requestId: cleaningRequests.current.get(key) }), signal: AbortSignal.timeout(20_000) });
+      if (readWorkBannerScope() !== scope) return;
       if (response.status === 401) { setSelected(null); router.replace("/login"); return; }
       const result = await response.json().catch(() => ({ ok: false, code: response.ok ? "INVALID_RESPONSE" : "CLEANING_UNAVAILABLE" }));
+      if (readWorkBannerScope() !== scope) return;
       if (!response.ok || !result.ok) {
         setSaveState({ id, busy: false, error: cleaningResponseFailure(response.status, result) });
         setDetailResult(previous => previous?.detail?.table.id === id ? { ...previous, pending: true } : previous);
@@ -226,17 +236,21 @@ export default function TablesPage() {
       }
       setDetailResult(previous => previous?.detail?.table.id === id ? { ...previous, pending: true } : previous);
       if (result.overview) {
-        if (!overviewReadFailed(result.overview)) { acceptOverview(result.overview, requestScope); setFailure(null); }
+        if (!overviewReadFailed(result.overview)) { acceptOverview(result.overview, scope); setFailure(null); }
         setSaveState({ id, busy: false, error: null });
       } else if (result.saved === true && result.refreshRequired) {
         setSaveState({ id, busy: false, error: { kind: "saved_refresh", code: "CLEANING_SAVED_REFRESH_REQUIRED", stage: "reload" } });
         await load();
       } else throw Error("invalid_cleaning_response");
     } catch {
+      if (readWorkBannerScope() !== scope) return;
       setSaveState({ id, busy: false, error: { kind: attempted ? "network" : "request", code: attempted ? "CLEANING_NETWORK" : "CLEANING_REQUEST_FAILED" } });
       setDetailResult(previous => previous?.detail?.table.id === id ? { ...previous, pending: true } : previous);
       await load();
-    } finally { saving.current = false; setDetailRefresh(value => value + 1); }
+    } finally {
+      saving.current = false;
+      if (readWorkBannerScope() === scope) setDetailRefresh(value => value + 1);
+    }
   };
   const areaName = (key: string) => key === "bar" ? t.bar : key === "floor1" ? t.floor1 : key === "floor2" ? t.floor2 : key.replace(/^other:/, "");
   const areas = ["bar", "floor1", "floor2", ...new Set(data?.tables.filter(item => item.area.startsWith("other:")).map(item => item.area) ?? [])];
