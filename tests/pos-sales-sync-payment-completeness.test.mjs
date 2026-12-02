@@ -1,3 +1,4 @@
+import * as customReceiptLine from '../lib/sales/custom-receipt-line.ts';
 import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 ﻿import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -94,7 +95,7 @@ async function harness(invoices, options, work) {
   const receiptSync = load('lib/pos/cukcuk/sales-receipt-sync.ts', {
     '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     ...serverDependency, '@/lib/pos/cukcuk/payment-snapshot': snapshots,
-    '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange, '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
+    '@/lib/sales/custom-receipt-line': customReceiptLine, '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange, '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
   });
   const sourceApi = load('lib/ledger/pos-sales.ts', {
     ...serverDependency, 'server-only': {}, './pos-sales-source': sources,

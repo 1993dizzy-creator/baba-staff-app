@@ -3,6 +3,7 @@ import { observeProductVat } from "@/lib/pos/cukcuk/product-vat-observation";
 import { hasInventoryAffectingSalesLineChanged } from "@/lib/pos/cukcuk/sales-receipt-inventory-change";
 import { stripVolatilePosSyncFields } from "@/lib/pos/cukcuk/sales-receipt-sync-compare";
 import { getPaymentSnapshotFromInvoicePayload } from "@/lib/pos/cukcuk/payment-snapshot";
+import { CUSTOM_LINE_OPTION_KEYS, isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
 export { getPaymentSnapshotFromInvoicePayload } from "@/lib/pos/cukcuk/payment-snapshot";
 
 export const CUKCUK_BASE_URL =
@@ -93,10 +94,20 @@ export type ExistingLineLookup = {
 type StaleLineRow = Pick<ExistingLineRow,
   "id" | "receipt_ref_id" | "ref_detail_id" | "parent_ref_detail_id" | "sort_order" |
   "item_id" | "item_code" | "item_name" | "quantity" | "unit_price" | "final_amount" |
-  "is_option" | "is_excluded" | "ref_detail_type"
->;
+  "is_option" | "is_excluded" | "ref_detail_type" | "inventory_item_type"
+> & Partial<Record<`option_evidence_${number}`, unknown>>;
 
-const STALE_LINE_COLUMNS = "id, receipt_ref_id, ref_detail_id, parent_ref_detail_id, sort_order, item_id, item_code, item_name, quantity, unit_price, final_amount, is_option, is_excluded, ref_detail_type";
+const staleOptionEvidence = CUSTOM_LINE_OPTION_KEYS.map((key, index) => `option_evidence_${index}:raw_json->${key}`);
+const STALE_LINE_COLUMNS = [
+  "id, receipt_ref_id, ref_detail_id, parent_ref_detail_id, sort_order, item_id, item_code, item_name, quantity, unit_price, final_amount, is_option, is_excluded, ref_detail_type, inventory_item_type",
+  ...staleOptionEvidence,
+].join(", ");
+
+function isCustomStaleLine(line: StaleLineRow) {
+  if (line.ref_detail_type !== 3 || line.inventory_item_type !== 9) return false;
+  const raw_json = Object.fromEntries(CUSTOM_LINE_OPTION_KEYS.map((key, index) => [key, line[`option_evidence_${index}`]]));
+  return isCustomReceiptLine({ ...line, raw_json });
+}
 const SYNC_READ_PAGE_SIZE = 500;
 
 // A receipt can move business dates: its previous lines must still be found.
@@ -1148,7 +1159,9 @@ export async function excludeStaleLines(params: {
     }
 
     excludedCount += staleLineIds.length;
-    changedReceiptIds.add(receipt.id);
+    if (staleCandidates.some((line) => !isCustomStaleLine(line))) {
+      changedReceiptIds.add(receipt.id);
+    }
     console.warn("[SALES_SYNC_STALE_LINES_EXCLUDED]", {
       receiptRefId,
       receiptId: receipt.id,
@@ -1554,6 +1567,7 @@ export async function saveLines(rows: LineRow[], options: SyncSaveOptions = {}) 
   const compareLinesMs = Date.now() - compareStartedAt;
   const inventoryChangedReceiptIds = new Set<number>(
     inserts
+      .filter((row) => !isCustomReceiptLine(row))
       .map((row) => row.receipt_id)
       .filter((id): id is number => id !== null)
   );

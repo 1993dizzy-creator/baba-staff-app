@@ -1,3 +1,4 @@
+import * as customReceiptLine from '../lib/sales/custom-receipt-line.ts';
 import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -19,7 +20,7 @@ const collection=load('lib/pos/cukcuk/reliable-collection.ts',{'node:crypto':{cr
 const ingestion=load('lib/pos/cukcuk/reliable-ingestion.ts',{'node:crypto':{randomUUID},'./reliable-collection':collection});
 const adapter=load('lib/pos/cukcuk/sales-receipt-sync.ts',{
     '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
- '@/lib/supabase/server':{supabaseServer:{}},'@/lib/pos/cukcuk/sales-receipt-inventory-change':{},
+ '@/lib/supabase/server':{supabaseServer:{}},'@/lib/sales/custom-receipt-line': customReceiptLine, '@/lib/pos/cukcuk/sales-receipt-inventory-change':{},
  '@/lib/pos/cukcuk/sales-receipt-sync-compare':compare,'@/lib/pos/cukcuk/payment-snapshot':payment,
 });
 const branch='synthetic-branch',scope='a'.repeat(64)+':'+branch;
@@ -293,6 +294,123 @@ test('reliable intake on disposable PostgreSQL: atomicity, fencing, observations
    assert.equal((await db.query("select has_function_privilege('authenticated','public.pos_ingest_resolve(bigint,bigint,text,bigint,text)','execute') ok")).rows[0].ok,false);
    assert.equal((await db.query("select has_schema_privilege('service_role','pos_ingest_private','usage') ok")).rows[0].ok,false);
    assert.deepEqual(await protectedState(),before);
+  });
+  await t.test('authoritative CUSTOM-only publication preserves deduction queue and financial writes',async()=>{
+   const customLine={RefDetailID:'custom-line',RefDetailType:3,InventoryItemType:9,ItemName:'Native CUSTOM',Quantity:1,UnitPrice:20,Amount:20};
+   const queue=async ref=>(await db.query(`select inventory_deduction_auto_eligible_at as eligible,
+     inventory_deduction_last_checked_at as checked, inventory_deduction_pending_fingerprint as fingerprint,
+     inventory_deduction_pending_status as pending, inventory_deduction_reprocess_required as reprocess
+     from pos_sales_receipts where ref_id=$1`,[ref])).rows[0];
+   const seedQueue=async(ref,reprocess=false)=>{
+    await db.query(`update pos_sales_receipts set inventory_deduction_auto_eligible_at='2026-10-09T13:01Z',
+      inventory_deduction_last_checked_at='2026-10-09T13:02Z',
+      inventory_deduction_pending_fingerprint='existing-hold',inventory_deduction_pending_status='insufficient_stock',
+      inventory_deduction_reprocess_required=$2 where ref_id=$1`,[ref,reprocess]);
+    return queue(ref);
+   };
+   const approve=async row=>{
+    const observed=await run([row]);
+    assert.equal(observed.uncertainCount,1);
+    const hash=collection.contentHash({invoice:row,detail:row});
+    const hold=(await inspect()).holds.find(h=>h.refId===row.RefID&&h.contentHash===hash);
+    assert.ok(hold);
+    const args={p_snapshot_id:hold.snapshotId,p_expected_head:hold.expectedHead,
+     p_expected_canonical_hash:hold.expectedCanonicalHash,p_actor_id:1,p_evidence:'synthetic authoritative current provider export'};
+    const result=await rpc('pos_ingest_resolve',args);
+    assert.equal(result.status,'resolved');
+    assert.deepEqual(await rpc('pos_ingest_resolve',args),result);
+   };
+   const withCustom=row=>{
+    row.SAInvoiceDetails.push({...customLine});
+    row.FinalAmount=120;row.SAInvoicePayments[0].Amount=120;
+   };
+
+   const legacy=sample('custom-before-patch');
+   await run([legacy]);
+   await seedQueue(legacy.RefID);
+   withCustom(legacy);
+   await approve(legacy);
+   assert.equal((await queue(legacy.RefID)).reprocess,true);
+   assert.equal((await queue(legacy.RefID)).pending,null);
+
+   const prerequisite=readMigration('20261202100205_custom_receipt_inventory_neutral.sql');
+   // Install the real baseline column and projection helpers. This historical
+   // ingestion fixture does not own the separate atomic editor or Keg RPCs.
+   await db.exec(prerequisite.slice(prerequisite.indexOf('alter table'),prerequisite.indexOf('create function public.sales_custom_receipt_audit_lines')));
+   const migration=readMigration('20261202104547_custom_receipt_pos_sync_neutral.sql');
+   const contract=async()=>(await db.query(`select oid,proacl::text,proowner,proconfig,prosecdef from pg_proc
+     where oid='pos_ingest_private.publish(jsonb,bigint)'::regprocedure`)).rows[0];
+   const beforeContract=await contract();
+   await db.exec(migration);
+   assert.deepEqual(await contract(),beforeContract);
+
+   const row=sample('custom-after-patch');
+   await run([row]);
+   assert.ok((await queue(row.RefID)).eligible,'new receipts still enter the deduction queue');
+   const before=await seedQueue(row.RefID);
+   const initial=await canonical(row.RefID);
+   await db.query(`with batch as (insert into pos_inventory_deduction_batches default values returning id)
+     insert into pos_inventory_deduction_receipts(batch_id,receipt_id,status,inventory_affecting_hash,amount_hash,applied_at)
+     select id,$1,'applied','historical-inventory','historical-amount','2026-10-09T13:00Z' from batch`,[initial.id]);
+   withCustom(row);
+   await approve(row);
+   assert.deepEqual(await queue(row.RefID),before);
+   const published=await canonical(row.RefID);
+   const custom=published.lines.find(line=>line.ref_detail_id==='custom-line');
+   assert.ok(custom);
+   assert.deepEqual(published.inventory_deduction_custom_edit_baseline.lines.map(line=>line.ref_detail_id),[
+    initial.lines[0].ref_detail_id,
+   ]);
+   assert.equal(Number(published.final_amount),120);
+   const payments=(await db.query('select amount from pos_sales_receipt_payments where receipt_id=$1',[published.id])).rows;
+   assert.deepEqual(payments.map(payment=>Number(payment.amount)),[120]);
+
+   row.SAInvoiceDetails[1].Quantity=2;
+   await approve(row);
+   assert.deepEqual(await queue(row.RefID),before);
+   assert.equal((await canonical(row.RefID)).lines.find(line=>line.id===custom.id).quantity,2);
+
+   const alreadyQueued=await seedQueue(row.RefID,true);
+   row.SAInvoiceDetails.pop();
+   row.FinalAmount=100;row.SAInvoicePayments[0].Amount=100;
+   await approve(row);
+   assert.deepEqual(await queue(row.RefID),alreadyQueued);
+   assert.equal((await canonical(row.RefID)).lines.find(line=>line.id===custom.id).is_excluded,true);
+
+   await seedQueue(row.RefID);
+   row.SAInvoiceDetails[0].Quantity=2;
+   withCustom(row);
+   await approve(row);
+   assert.equal((await queue(row.RefID)).reprocess,true);
+   assert.equal((await queue(row.RefID)).fingerprint,null);
+
+   const canceled=sample('custom-cancel-patch');
+   await run([canceled]);
+   await seedQueue(canceled.RefID);
+   canceled.PaymentStatus=4;
+   canceled.SAInvoiceDetails.push({...customLine,RefDetailID:'cancel-custom-line'});
+   canceled.SAInvoicePayments=[];
+   await approve(canceled);
+   assert.equal((await queue(canceled.RefID)).reprocess,true);
+   assert.equal((await queue(canceled.RefID)).checked,null);
+
+   const ordinary=sample('ordinary-after-patch');
+   await run([ordinary]);
+   await seedQueue(ordinary.RefID);
+   ordinary.SAInvoiceDetails[0].Quantity=2;
+   await approve(ordinary);
+   assert.equal((await queue(ordinary.RefID)).reprocess,true);
+   assert.equal((await queue(ordinary.RefID)).pending,null);
+  });
+  await t.test('CUSTOM sync migration permits deployments without the optional reliable publisher',async()=>{
+   const withoutReliable=new rt.Database();
+   try{
+    await withoutReliable.exec('create table public.pos_sales_receipts(id bigint); create table public.pos_sales_receipt_lines(id bigint);');
+    await withoutReliable.exec(readMigration('20261202104547_custom_receipt_pos_sync_neutral.sql'));
+    const {rows}=await withoutReliable.query(`select to_regprocedure('pos_ingest_private.publish(jsonb,bigint)') as publisher,
+      exists (select 1 from pg_trigger where tgname='pos_capture_custom_inventory_baseline') as trigger_installed`);
+    assert.deepEqual(rows,[{publisher:null,trigger_installed:true}]);
+   }finally{await withoutReliable.close();}
   });
   await (await rt.connect('postgres')).query('checkpoint');
  }finally{await db.close();}

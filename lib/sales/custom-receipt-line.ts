@@ -17,14 +17,18 @@ function hasIdentity(value: unknown) {
   return value != null && (typeof value !== "string" || value.trim() !== "");
 }
 
+export const CUSTOM_LINE_OPTION_KEYS = [
+  "ParentID", "InventoryItemAdditionID", "InventoryItemAdditionId", "AdditionID",
+  "AdditionId", "OptionID", "OptionId", "additionId",
+] as const;
+
 /** CUSTOM is a standalone sale with no catalog or option identity. */
 export function isCustomReceiptLine(line: CustomReceiptLine): boolean {
   const raw = object(line.raw_json);
   return line.ref_detail_type === 3 && line.inventory_item_type === 9 &&
     line.is_option !== true && !hasIdentity(line.parent_ref_detail_id) &&
     !hasIdentity(line.item_id) && !hasIdentity(line.item_code) &&
-    !["ParentID", "InventoryItemAdditionID", "InventoryItemAdditionId", "AdditionID", "AdditionId", "OptionID", "OptionId", "additionId"]
-      .some(key => hasIdentity(raw?.[key]));
+    !CUSTOM_LINE_OPTION_KEYS.some(key => hasIdentity(raw?.[key]));
 }
 
 export function normalizeCustomItemName(value: unknown): string {
