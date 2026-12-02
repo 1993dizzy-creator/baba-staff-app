@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { bannerModules, bannerScope } from './helpers/work-banner-render.mjs';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
@@ -197,10 +198,10 @@ function view({ closed, current, revision = 1, role = 'owner', check = null, mon
   return { api, closure, before: structuredClone(closure) };
 }
 function render(status, lang) {
-  const hooks = { ...React, useState(initial) { return [initial === null ? status : initial === true ? false : initial, () => {}]; },
+  const hooks = { ...React, useState(initial) { return [initial === null ? { scope: bannerScope, view: status } : initial === true ? false : initial, () => {}]; },
     useEffect() {}, useCallback(fn) { return fn; } };
   const panel = load('components/sales/PosBusinessDayClosePanel.tsx', { react: hooks, 'react/jsx-runtime': jsxRuntime,
-    '@/lib/language-context': { useLanguage: () => ({ lang }) }, '@/lib/text/sales-close': { salesCloseText },
+    ...bannerModules, '@/lib/language-context': { useLanguage: () => ({ lang }) }, '@/lib/text/sales-close': { salesCloseText },
     '@/lib/styles/ui': { ui: { subButton: {}, button: {} } },
     'next/link': { __esModule: true, default: ({ href, style, children }) => jsxRuntime.jsx('a', { href, style, children }) } });
   return renderToStaticMarkup(panel.default({ businessDate: status.businessDate, refreshKey: 0, onClosed: async () => {}, onBusyChange: () => {} }));

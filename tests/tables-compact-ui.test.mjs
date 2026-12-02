@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { bannerModules, bannerScope } from './helpers/work-banner-render.mjs';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import * as React from 'react';
@@ -16,7 +17,7 @@ import { overview, order } from './helpers/table-overview-fixture.mjs';
 import {beforeOpeningScene} from './helpers/tables-before-opening-fixture.mjs';
 import {createFallbackBusinessTimeSnapshot} from '../lib/store-settings/business-time-adapter-core.ts';
 
-function render(data, lang, { failed=false, loading=false, selected=null, detail=null, detailFailed=false, failure, held=null }={}) {
+function render(data, lang, { failed=false, loading=false, selected=null, detail=null, detailFailed=false, failure, held=null, sourceScope=bannerScope }={}) {
   // These static presentation scenarios start from a coherent list/detail tile pair.
   // Cross-response mismatches and races are tested in tables-detail-refresh/production-fixes.
   if(detail)data={...data,tables:data.tables.map(tile=>tile.id===detail.table.id?detail.table:tile)};
@@ -25,8 +26,10 @@ function render(data, lang, { failed=false, loading=false, selected=null, detail
   // failed=true: a failure long past the 10-minute validity (every table unknown, as before the hold).
   // held={elapsedMs}: a refresh failure that long after the last good overview arrived.
   const refreshFailure=held?{at:held.elapsedMs,incoming:held.incoming??null}:failed?{at:Number.MAX_SAFE_INTEGER,incoming:null}:null;
-  const states=[data?{overview:data,receivedAt:0}:null,loading,refreshFailure,0,selected,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null], mod={exports:{}};
+  const states=[data?{overview:data,receivedAt:0,scope:sourceScope}:null,loading,refreshFailure?{...refreshFailure,scope:sourceScope}:null,0,
+    selected?{...selected,scope:sourceScope}:null,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null], mod={exports:{}};
   const deps={
+    ...bannerModules,
     react:{...React,useState:()=>[states[hook++],()=>{}],useEffect(){},useCallback:fn=>fn,useRef:()=>({current:null})},
     'react/jsx-runtime':jsx,'next/navigation':{useRouter:()=>({replace(){}})},
     '@/lib/language-context':{useLanguage:()=>({lang})}, '@/lib/text/tables':{tablesText},
@@ -42,6 +45,13 @@ function render(data, lang, { failed=false, loading=false, selected=null, detail
   new Function('require','module','exports',code)(name=>{assert.ok(name in deps,name);return deps[name];},mod,mod.exports);
   return renderToStaticMarkup(jsx.jsx(mod.exports.default,{}));
 }
+
+test('a retained overview and selection from a different account or role are hidden', () => {
+  const data = overview();
+  const html = render(data, 'ko', { sourceScope: 'previous-account-or-role', selected: { kind: 'table', id: data.tables[0].id } });
+  assert.ok(!html.includes('class="tile'));
+  assert.ok(!html.includes('data-work-banner='));
+});
 
 for(const lang of ['ko','vi']){
  test(`${lang}: occupied history 0/1/2/3 and paid 1/2/3 never duplicate a receipt and history follows merge evidence`,()=>{
@@ -84,7 +94,7 @@ for(const lang of ['ko','vi']){
   assert.ok(!first.includes('class="area"'));assert.ok(!first.includes(t.noArea));
   const refresh=render(overview({catalog:babaTableCatalog(),orders:[]}),lang,{loading:true});
   assert.ok(!refresh.includes('class="loadingCard"'));assert.equal((refresh.match(/class="tile"/g)??[]).length,27);
-  const error=render(null,lang,{failed:true});assert.ok(error.includes('role="alert"'));assert.ok(error.includes(t.failed));
+  const error=render(null,lang,{failed:true});assert.ok(error.includes('data-work-banner="failure"'));assert.ok(error.includes(t.failed));
   assert.ok(!error.includes('class="loadingCard"'));assert.ok(!error.includes('class="area"'));
  });
  test(`${lang}: compact summary keeps original zero/null values, one collection basis time and actual 11/8/8 counts`,()=>{
@@ -404,13 +414,13 @@ for(const lang of ['ko','vi'])test(`${lang}: a failed refresh keeps the last goo
  const normal=render(data,lang);
  const held=render(data,lang,{held:{elapsedMs:60_000}});
  assert.equal(live(held),live(normal));assert.ok(live(held)>0);
- assert.ok(held.includes(t.refreshDelayed.split('{time}')[0]));assert.ok(!held.includes(t.failed));
+ assert.ok(held.includes(t.refreshDelayedTitle));assert.ok(!held.includes(t.failed));
  // A server HTTP 200 read failure for the same day is held the same way.
  const failedRead=overview({catalog:babaTableCatalog(),readFailed:true});
  assert.equal(live(render(data,lang,{held:{elapsedMs:60_000,incoming:failedRead}})),live(normal));
  // Past the 10-minute validity: every table unknown, no delayed notice.
  const expired=render(data,lang,{held:{elapsedMs:10*60_000}});
- assert.equal(live(expired),0);assert.ok(expired.includes(t.failed));assert.ok(!expired.includes(t.refreshDelayed.split('{time}')[0]));
+ assert.equal(live(expired),0);assert.ok(expired.includes(t.failed));assert.ok(!expired.includes(t.refreshDelayedTitle));
 
 });
 

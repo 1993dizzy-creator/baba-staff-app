@@ -751,14 +751,15 @@ export default function InventoryItemEditor({ itemId, initialItem, initialSuppli
                             </div>
                             <div style={{
             display: "grid",
-            gridTemplateColumns: "repeat(4, 1fr)",
+            gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
             gap: 8,
         }}>
                                 {inventoryPartOptions.map((partOption) => {
             const partValue = partOption.value;
             const active = part === partValue;
             const meta = PART_META[partValue];
-            return (<button key={partOption.value} type="button" onClick={() => setPart(partValue)} style={getPartButtonStyle(partValue, active)}>
+            return (<button key={partOption.value} type="button" onClick={() => setPart(partValue)}
+                style={{ ...getPartButtonStyle(partValue, active), whiteSpace: "normal", overflowWrap: "anywhere" }}>
                                             {meta.emoji} {partOption.label}
                                         </button>);
         })}

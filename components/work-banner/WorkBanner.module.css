@@ -1,0 +1,46 @@
+.banner {
+  --banner-bg: #f8fafc;
+  --banner-border: #d1d5db;
+  --banner-ink: #374151;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 11px;
+  border: 1px solid var(--banner-border);
+  border-radius: 12px;
+  background: var(--banner-bg);
+  color: var(--banner-ink);
+}
+
+.banner[data-work-banner="success"] { --banner-bg: #f0fdf4; --banner-border: #bbf7d0; --banner-ink: #166534; }
+.banner[data-work-banner="pending"] { --banner-bg: #fffbeb; --banner-border: #fde68a; --banner-ink: #92400e; }
+.banner[data-work-banner="failure"],
+.banner[data-work-banner="urgent"] { --banner-bg: #fef2f2; --banner-border: #fecaca; --banner-ink: #b91c1c; }
+
+.icon { width: 18px; height: 18px; flex: 0 0 18px; margin-top: 1px; }
+.body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.copy { line-height: 1.45; }
+.title { display: block; font-size: .875rem; font-weight: 700; }
+.description { margin-top: 2px; font-size: .8125rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: .8125rem; }
+.sideAction { align-self: center; flex: 0 1 auto; max-width: 42%; min-width: 0; font-size: .8125rem; overflow-wrap: anywhere; }
+.sideAction a, .actions a { color: inherit; text-decoration: underline; text-underline-offset: 2px; font-weight: 700; }
+.details { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--banner-border); font-size: .8125rem; }
+.details[hidden], .group[hidden] { display: none; }
+
+.toggle, .groupToggle {
+  border: 1px solid currentColor;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.toggle { display: grid; place-items: center; flex: 0 0 36px; width: 36px; min-height: 36px; }
+.toggle svg { width: 17px; height: 17px; }
+.toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.toggle:focus-visible, .groupToggle:focus-visible, .sideAction a:focus-visible, .actions a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.group { display: grid; gap: 6px; min-width: 0; }
+.groupToggle { justify-self: start; max-width: 100%; padding: 6px 10px; min-height: 36px; font-size: .8125rem; overflow-wrap: anywhere; }
+.srOnly { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }

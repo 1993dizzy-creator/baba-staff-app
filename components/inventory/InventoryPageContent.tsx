@@ -3,13 +3,15 @@ import { inventoryPurchaseErrorMessage, type InventoryPurchaseErrorDetails } fro
 import { createQuickSaveRecovery, quickSaveRecoveryText, type QuickSaveIntent } from "@/lib/inventory/quick-save-recovery";
 
 import { normalizeInventoryEditText } from "@/lib/inventory/edit-validation";
-import { ledgerSyncNotice } from "@/lib/inventory/ledger-sync-contract";
+import { ledgerSyncNotice, type LedgerSyncResult } from "@/lib/inventory/ledger-sync-contract";
 import { type ChangeEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLanguage } from "@/lib/language-context";
 import { commonText, inventoryText } from "@/lib/text";
 import dynamic from "next/dynamic";
 const InventoryItemEditor = dynamic(() => import("@/components/inventory/InventoryItemEditor"), { ssr: false });
 import Container from "@/components/Container";
+import { WorkBanner, type WorkBannerKind } from "@/components/work-banner/WorkBanner";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { ui } from "@/lib/styles/ui";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
@@ -451,10 +453,15 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     const registrationSubmitLockRef = useRef(false);
     const registrationAttemptRef = useRef(createInventoryRegistration<InventoryItem>());
     const recentLogsRequestIdRef = useRef(0);
-    const [registrationNotice, setRegistrationNotice] = useState<{
-        kind: "saved" | "photo-failed" | "existing" | "uncertain";
+    const registrationScope = useWorkBannerScope();
+    const [storedRegistrationNotice, setRegistrationNotice] = useState<{
+        scope: string | null;
+        kind: "confirming" | "saved" | "photo-failed" | "existing" | "uncertain";
         item?: InventoryItem;
+        ledgerSync?: LedgerSyncResult;
     } | null>(null);
+    const registrationNotice = registrationScope !== null && storedRegistrationNotice?.scope === registrationScope
+        ? storedRegistrationNotice : null;
     const registrationNoticeRef = useRef<HTMLDivElement>(null);
     useEffect(() => {
         registrationNoticeRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1693,6 +1700,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
 
     const handleSubmit = async () => {
         if (isSubmitting || registrationSubmitLockRef.current || isFormPhotoProcessing) return;
+        const requestScope = readWorkBannerScope();
+        if (storedRegistrationNotice?.kind === "uncertain" && storedRegistrationNotice.scope !== requestScope) return;
         registrationSubmitLockRef.current = true;
         setIsSubmitting(true);
 
@@ -1836,7 +1845,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 onConfirmed: (item, kind) => {
                     // Confirm the ID before waiting for photo upload or refreshing lists.
                     rememberRegisteredItem(item);
-                    setRegistrationNotice({ kind, item });
+                    setRegistrationNotice({ scope: requestScope, kind: kind === "saved" ? "confirming" : kind, item });
                     resetForm(); setIsFormOpen(false);
                     setSearch(""); setCategoryFilter("all"); setPartFilter(isInventoryPart(item.part) ? item.part : defaultPart);
                     setShowLowStockOnly(false); setShowTodayUpdatedOnly(false); setShowStockCheckNeededOnly(false);
@@ -1849,13 +1858,13 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                 if (photoToUpload) {
                     try { await readRegisteredItem(outcome.item.id); } catch { /* Keep the confirmed item visible. */ }
                 }
-                setRegistrationNotice((previous) => previous?.item?.id === outcome.item.id
-                    ? { ...previous, kind: outcome.photoFailed ? "photo-failed" : "saved" } : previous);
+                setRegistrationNotice((previous) => previous?.item?.id === outcome.item.id && previous.scope === requestScope
+                    ? { ...previous, kind: outcome.photoFailed ? "photo-failed" : "saved", ledgerSync: outcome.reply.ledgerSync } : previous);
                 const notice = ledgerSyncNotice(outcome.reply.ledgerSync, lang === "vi");
                 if (notice) alert(notice);
-                if (!outcome.photoFailed) alert(c.saveSuccess);
+                if (!outcome.photoFailed && !notice) alert(c.saveSuccess);
             } else if (outcome.kind === "uncertain") {
-                setRegistrationNotice({ kind: "uncertain" });
+                setRegistrationNotice({ scope: requestScope, kind: "uncertain" });
             } else if (outcome.kind === "rejected") {
                 handleInventoryItemMutationFailure(outcome.response, outcome.reply, "save");
             }
@@ -3111,6 +3120,14 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
     };
 
     const inventoryTabs = getInventoryTabs(pathname, lang);
+    const registrationItem = registrationNotice?.item;
+    const registrationLedgerNotice = ledgerSyncNotice(registrationNotice?.ledgerSync, lang === "vi");
+    const registrationCopy = t.registrationResult;
+    const registrationKind: WorkBannerKind = registrationNotice?.kind === "photo-failed" || registrationNotice?.kind === "uncertain" ? "failure"
+        : registrationNotice?.kind === "saved" ? registrationLedgerNotice ? "pending" : "success" : "info";
+    const registrationTitle = registrationNotice?.kind === "saved"
+        ? registrationLedgerNotice ? registrationCopy.ledgerReview : c.saveSuccess
+        : registrationNotice ? registrationCopy[registrationNotice.kind] : "";
 
     return (
         <Container noPaddingTop>
@@ -3119,27 +3136,25 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
             {!embeddedItemId && <>
             <SubNav tabs={inventoryTabs} />
 
-            {registrationNotice && <div ref={registrationNoticeRef} data-testid="registration-result" role={registrationNotice.kind === "photo-failed" || registrationNotice.kind === "uncertain" ? "alert" : "status"}
-                style={{ padding: 12, marginBottom: 12, borderRadius: 10, background: registrationNotice.kind === "saved" ? "#f0fdf4" : "#fffbeb", color: "#111827", overflowWrap: "anywhere" }}>
-                <div>{registrationNotice.kind === "photo-failed"
-                    ? (lang === "vi" ? "Mặt hàng đã được lưu, nhưng tải ảnh lên thất bại." : "품목은 저장됐지만 사진 업로드는 실패했습니다.")
-                    : registrationNotice.kind === "existing"
-                        ? (lang === "vi" ? "Mặt hàng đã tồn tại. Hãy mở mặt hàng hiện có, không đăng ký lại." : "이미 등록된 품목입니다. 다시 등록하지 말고 기존 품목을 열어주세요.")
-                        : registrationNotice.kind === "uncertain"
-                            ? (lang === "vi" ? "Chưa xác nhận được kết quả lưu. Kiểm tra mặt hàng hiện có trước khi đăng ký lại." : "저장 결과를 확인하지 못했습니다. 다시 등록하기 전에 기존 품목을 확인해 주세요.")
-                            : c.saveSuccess}</div>
-                {registrationNotice.item && <>
-                    <div style={{ fontWeight: 800, marginTop: 4 }}>#{registrationNotice.item.id} {getDisplayItemName(registrationNotice.item)}</div>
-                    <button type="button" data-testid="registration-open-item" disabled={isSubmitting}
-                        onClick={() => void openRegisteredItem(registrationNotice.item!.id)} style={{ ...ui.subButton, marginTop: 8 }}>
-                        {lang === "vi" ? "Mở mặt hàng hiện có" : "기존 품목 열기"}
-                    </button>
-                    {registrationNotice.kind === "photo-failed" && <label style={{ display: "block", marginTop: 8, fontWeight: 700 }}>
-                        {lang === "vi" ? "Tải lại ảnh cho mặt hàng này" : "이 품목의 사진만 다시 업로드"}
-                        <input data-testid="registration-retry-photo" type="file" accept="image/*" disabled={photoBusyItemId === registrationNotice.item.id}
-                            onChange={(event) => void handleInventoryPhotoChange(event, registrationNotice.item!.id)} style={{ display: "block", maxWidth: "100%", marginTop: 4 }} />
-                    </label>}
-                </>}
+            {registrationNotice && <div style={{ marginBottom: 12 }}>
+                <WorkBanner lang={lang} kind={registrationKind} title={registrationTitle}
+                    announce={registrationNotice.kind === "confirming" ? undefined : registrationKind === "failure" ? "alert" : "status"}
+                    ref={registrationNoticeRef} data-testid="registration-result"
+                    description={registrationItem ? <>
+                        <span>#{registrationItem.id} {getDisplayItemName(registrationItem)}</span>
+                        {registrationLedgerNotice ? <div>{registrationLedgerNotice}</div> : null}
+                    </> : null}
+                    action={registrationItem ? <>
+                        <button type="button" data-testid="registration-open-item" disabled={isSubmitting}
+                            onClick={() => void openRegisteredItem(registrationItem.id)} style={{ ...ui.subButton, padding: "5px 8px", width: "auto", fontSize: 13 }}>
+                            {registrationCopy.openItem}
+                        </button>
+                        {registrationNotice.kind === "photo-failed" && <label style={{ width: "100%", minWidth: 0, fontWeight: 700 }}>
+                            {registrationCopy.retryPhoto}
+                            <input data-testid="registration-retry-photo" type="file" accept="image/*" disabled={photoBusyItemId === registrationItem.id}
+                                onChange={(event) => void handleInventoryPhotoChange(event, registrationItem.id)} style={{ display: "block", maxWidth: "100%", marginTop: 4 }} />
+                        </label>}
+                    </> : null} />
             </div>}
 
             <div
@@ -4430,7 +4445,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                             <div
                                 style={{
                                     display: "grid",
-                                    gridTemplateColumns: "repeat(4, 1fr)",
+                                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
                                     gap: 8,
                                 }}
                             >
@@ -4444,7 +4459,7 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
                                             key={partOption.value}
                                             type="button"
                                             onClick={() => setPart(partValue)}
-                                            style={getPartButtonStyle(partValue, active)}
+                                            style={{ ...getPartButtonStyle(partValue, active), whiteSpace: "normal", overflowWrap: "anywhere" }}
                                         >
                                             {meta.emoji} {partOption.label}
                                         </button>

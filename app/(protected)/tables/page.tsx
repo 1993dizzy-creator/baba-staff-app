@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/language-context";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { tablesText } from "@/lib/text/tables";
 import type { TableOrder, TableOverview, TableState, TableTile } from "@/lib/sales/table-overview";
 import type { DetailReceipt } from "@/lib/sales/table-detail";
@@ -28,13 +30,16 @@ export default function TablesPage() {
   const { lang } = useLanguage();
   const t = tablesText[lang];
   const router = useRouter();
+  const scope = useWorkBannerScope();
   // Last overview built from a successful server read, with the browser time it arrived.
-  const [good, setGood] = useState<OverviewHold | null>(null);
+  const [lastGood, setGood] = useState<(OverviewHold & { scope: string | null }) | null>(null);
+  const good = scope !== null && lastGood?.scope === scope ? lastGood : null;
   const received = good?.overview ?? null;
   const [loading, setLoading] = useState(true);
   // A failed refresh (transport, non-OK or a server "read_failed" overview). The last good board is
   // held unchanged while its snapshot is within the 10-minute collection validity, then unknown.
-  const [failure, setFailure] = useState<{ at: number; incoming: TableOverview | null } | null>(null);
+  const [lastFailure, setFailure] = useState<{ at: number; incoming: TableOverview | null; scope: string | null } | null>(null);
+  const failure = scope !== null && lastFailure?.scope === scope ? lastFailure : null;
   const [holdNow, setHoldNow] = useState(0);
   const failed = failure !== null;
   const hold = useMemo(() => failure ? heldTableOverview(good, Math.max(failure.at, holdNow), failure.incoming) : null, [failure, good, holdNow]);
@@ -45,11 +50,12 @@ export default function TablesPage() {
     const timer = setTimeout(() => setHoldNow(Date.now()), Math.max(0, delayed.expiresInMs) + 50);
     return () => clearTimeout(timer);
   }, [delayed]);
-  const acceptOverview = useCallback((incoming: TableOverview) => setGood(previous => {
-    const next = preferLatestOverview(previous?.overview ?? null, incoming);
-    return next === incoming ? { overview: incoming, receivedAt: Date.now() } : previous;
+  const acceptOverview = useCallback((incoming: TableOverview, requestScope: string | null) => setGood(previous => {
+    const next = preferLatestOverview(previous?.scope === requestScope ? previous.overview : null, incoming);
+    return next === incoming ? { overview: incoming, receivedAt: Date.now(), scope: requestScope } : previous;
   }), []);
-  const [selected, setSelected] = useState<{ kind: "table" | "order"; id: string } | null>(null);
+  const [storedSelection, setSelected] = useState<{ kind: "table" | "order"; id: string; scope: string | null } | null>(null);
+  const selected = scope !== null && storedSelection?.scope === scope ? storedSelection : null;
   const [detailResult, setDetailResult] = useState<TableDetailResult | null>(null);
   const [saveState, setSaveState] = useState<{ id: string; busy: boolean; error: CleaningFailure | null } | null>(null);
   const [detailRefresh, setDetailRefresh] = useState(0);
@@ -59,6 +65,7 @@ export default function TablesPage() {
   const backdropPress = useRef(false);
   const request = useRef<AbortController | null>(null);
   const load = useCallback(async (refreshDetail = false) => {
+    const requestScope = readWorkBannerScope();
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -72,12 +79,12 @@ export default function TablesPage() {
       const result = await response.json();
       if (!response.ok || !result.ok || !result.overview || !Number.isFinite(Date.parse(result.overview.serverNow))) throw Error("unavailable");
       if (!controller.signal.aborted) {
-        if (overviewReadFailed(result.overview)) { setFailure({ at: Date.now(), incoming: result.overview }); return; }
-        acceptOverview(result.overview); setFailure(null);
+        if (overviewReadFailed(result.overview)) { setFailure({ at: Date.now(), incoming: result.overview, scope: requestScope }); return; }
+        acceptOverview(result.overview, requestScope); setFailure(null);
         if (refreshDetail) setDetailRefresh(value => value + 1);
       }
     } catch {
-      if (!controller.signal.aborted) setFailure({ at: Date.now(), incoming: null });
+      if (!controller.signal.aborted) setFailure({ at: Date.now(), incoming: null, scope: requestScope });
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -200,6 +207,7 @@ export default function TablesPage() {
     : snapshotStatus !== "ok" ? t.collectionCheck : detailConfirming ? null : tile?.state === "unknown" ? t.orderCheck : null;
   const cleanTable = async () => {
     if (saving.current || failed || !detailFresh || !tile || tile.state !== "paid" || !detail?.cleaning.enabled || !detail.cleaning.token) return;
+    const requestScope = readWorkBannerScope();
     const id = tile.id, token = detail.cleaning.token, key = `${token.businessDate}:${id}:${token.receiptId}:${token.evidenceKey}`;
     saving.current = true;
     setSaveState({ id, busy: true, error: null });
@@ -218,7 +226,7 @@ export default function TablesPage() {
       }
       setDetailResult(previous => previous?.detail?.table.id === id ? { ...previous, pending: true } : previous);
       if (result.overview) {
-        if (!overviewReadFailed(result.overview)) { acceptOverview(result.overview); setFailure(null); }
+        if (!overviewReadFailed(result.overview)) { acceptOverview(result.overview, requestScope); setFailure(null); }
         setSaveState({ id, busy: false, error: null });
       } else if (result.saved === true && result.refreshRequired) {
         setSaveState({ id, busy: false, error: { kind: "saved_refresh", code: "CLEANING_SAVED_REFRESH_REQUIRED", stage: "reload" } });
@@ -234,9 +242,15 @@ export default function TablesPage() {
   const areas = ["bar", "floor1", "floor2", ...new Set(data?.tables.filter(item => item.area.startsWith("other:")).map(item => item.area) ?? [])];
   const diagnostic = data ? data.catalogStatus !== "ok" ? t.unavailable
     : collectionWarning ? collectionWarning
-    : data.snapshotStatus === "waiting" ? normalWaiting ? beforeOpening ? null : waitingMessage : t.waiting
+    : data.snapshotStatus === "waiting" ? normalWaiting ? waitingMessage : t.waiting
     : data.snapshotStatus !== "ok" ? t.unavailable
     : data.summary.unknown > 0 || data.unlinkedReceiptCount > 0 || data.summary.occupiedPartial ? t.partial : null : null;
+  const boardNotice = delayed ? <WorkBanner lang={lang} kind="pending" title={t.refreshDelayedTitle}
+    description={t.refreshDelayed.replace("{time}", clock(delayed.lastSuccessAt))} />
+    : failed ? !loading && <WorkBanner lang={lang} kind="failure" title={t.failed} description={collectionWarning} />
+    : diagnostic && <WorkBanner lang={lang}
+      kind={normalWaiting && data?.snapshotStatus === "waiting" && diagnostic === waitingMessage ? "info" : "pending"}
+      title={diagnostic} />;
   // The basis is the last successful order collection that decided the states, never the browser clock.
   const basisWarning = failed || !!data && (data.catalogStatus !== "ok" || !["ok", "waiting"].includes(data.snapshotStatus));
   const orderView = (order: TableOrder, index: number, current = false) => <article key={order.id} className={styles.order}>
@@ -322,8 +336,7 @@ export default function TablesPage() {
     {loading && !data ? <div role="status" className={styles.loadingCard}>
       <span className={styles.spinner} aria-hidden="true" /><span>{t.loading}</span>
     </div> : null}
-    {delayed ? <p role="status" className={styles.notice}>{t.refreshDelayed.replace("{time}", clock(delayed.lastSuccessAt))}</p>
-      : failed && !loading ? <p role="alert" className={styles.notice}>{t.failed}</p> : null}
+    {boardNotice ? <div className={styles.overviewNotice}>{boardNotice}</div> : null}
     {data && data.summary.paidCumulative == null && !normalWaiting ? <p className={styles.cumulativeReview}>{t.paidCumulativeReview}</p> : null}
     <div className={styles.statusRow}>
       <div className={styles.legend}>{(["occupied", "paid", "reserved"] as const).map(state => <span key={state}
@@ -332,7 +345,6 @@ export default function TablesPage() {
         <span aria-hidden="true">{t.legendLabels[state]}</span>
         <span className={styles.srOnly}>{t[state]}{state === "paid" ? ` · ${t.completionEvidence}` : ""}</span>
       </span>)}</div>
-      {diagnostic ? <p role="status" className={styles.diagnostic}>{diagnostic}</p> : null}
     </div>
     {data ? <div className={styles.areas}>{areas.map(area => {
       const areaTables = data?.tables.filter(item => item.area === area) ?? [];
@@ -346,7 +358,7 @@ export default function TablesPage() {
         return <button key={item.id}
         className={cx(styles.tile, stateClass[item.state], selected?.kind === "table" && selected.id === item.id && styles.selected)}
         aria-label={`${item.name} · ${areaName(item.area)} · ${confirming ? t.paymentPending : t[item.state]}${mergeLabel ? ` · ${mergeLabel}` : ""}${start ? ` · ${t.started} ${clock(start)}` : ""}${paidAt ? ` · ${t.receiptBasis} ${clock(paidAt)}` : ""}`} aria-haspopup="dialog"
-        onClick={() => { setDetailResult(null); setSelected({ kind: "table", id: item.id }); }}>
+        onClick={() => { setDetailResult(null); setSelected({ kind: "table", id: item.id, scope }); }}>
         <strong>{item.name}</strong>
         {confirming ? <span className={styles.tileStart}>{t.paymentPending}</span> : null}
         {mergeLabel ? <span className={styles.tileStart}><span aria-hidden="true">🔗</span> {mergeLabel}</span> : null}
@@ -356,7 +368,7 @@ export default function TablesPage() {
       {!areaTables.length ? <p className={styles.muted}>{t.noArea}</p> : null}
     </section>; })}</div> : null}
     {data && data.unlinked.length > 0 ? <details className={styles.unlinked}><summary>{t.unlinked} ({data.unlinked.length})</summary>
-      {data.unlinked.map(order => <button key={order.id} onClick={() => setSelected({ kind: "order", id: order.id })}>
+      {data.unlinked.map(order => <button key={order.id} onClick={() => setSelected({ kind: "order", id: order.id, scope })}>
         {order.tableName?.trim().toUpperCase() === "BAR" ? t.barUnlinked : order.tableName || t.unknown} · {t.order} {order.number ?? "—"}</button>)}
     </details> : null}
     <dialog ref={dialog} className={styles.sheet} aria-labelledby="table-detail-title" onCancel={() => setSelected(null)}

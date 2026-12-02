@@ -1,5 +1,6 @@
 // 일간매출현황 1차 리뉴얼: server phase drives the 영업중 / 마감 하기 display; the browser never decides canClose.
 import assert from 'node:assert/strict';
+import { bannerModules, bannerScope } from './helpers/work-banner-render.mjs';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
@@ -59,12 +60,12 @@ const timeFor = (phase, allowed = phase === 'closeable' || phase === 'past') => 
   closeAt: '2026-10-07T01:00:00+07:00', cutoffAt: '2026-10-07T03:00:00+07:00' });
 function render(view, lang = 'ko') {
   const hooks = { ...React,
-    useState(initial) { return [initial === null ? view : initial === true ? false : initial, () => {}]; },
+    useState(initial) { return [initial === null ? { scope: bannerScope, view: view } : initial === true ? false : initial, () => {}]; },
     useEffect() {}, useCallback(fn) { return fn; },
   };
   const panel = load('components/sales/PosBusinessDayClosePanel.tsx', {
     react: hooks, 'react/jsx-runtime': jsxRuntime,
-    '@/lib/language-context': { useLanguage: () => ({ lang }) },
+    ...bannerModules, '@/lib/language-context': { useLanguage: () => ({ lang }) },
     '@/lib/text/sales-close': { salesCloseText }, '@/lib/styles/ui': { ui: { subButton: {}, button: {} } },
     'next/link': { __esModule: true, default: ({ href, style, children }) => jsxRuntime.jsx('a', { href, style, children }) },
   });
@@ -123,16 +124,14 @@ test('panel re-reads the server status at the next boundary and reports the live
   assert.match(panel, /\[status\.openAt,status\.manualCloseAt,status\.finalSync\?\.cutoffAt\]/);
   assert.match(panel, /setTimeout\(\(\)=>\{void load\(\);\}/, 'a boundary only triggers a server re-read');
   assert.match(panel, /const live=!loading&&!!status&&\(phase==='open'\|\|phase==='closeable'\)/);
-  assert.match(panel, /disabled=\{!status\.canClose\|\|busy\|\|disabled\} onClick=\{\(\)=>setConfirmInitialClose\(true\)\}>\{busy\?t\.working:t\.openCloseNow\}/);
+  assert.match(panel, /disabled=\{!status\.canClose\|\|busy\|\|disabled\} onClick=\{\(\)=>setConfirmInitialClose\(scope\?\?false\)\}>\{busy\?t\.working:t\.openCloseNow\}/);
   assert.ok(!/cukcuk/i.test(panel), 'no browser CUKCUK call');
   const page = readFileSync('app/(protected)/admin/sales/page.tsx', 'utf8');
   assert.match(page, /onLiveChange=\{setIsLiveBusinessDay\}/);
-  assert.match(page, /const kpiPrefix = isLiveBusinessDay \? dailyText\.currentPrefix : ""/);
-  for (const key of ['totalSales', 'receipts', 'soldItems', 'averageReceiptAmount']) assert.match(page, new RegExp(`kpiPrefix \\+ dailyText\\.${key}`));
-  // The same server phase now gates the restored four-card integration.
-  assert.match(page, /buildDailySalesKpi\(\{/);
+  for (const key of ['totalSales', 'receipts', 'soldItems', 'averageReceiptAmount']) assert.match(page, new RegExp(`dailyText\\.${key}\\b`));
+  assert.match(page, /buildDailySalesKpi\(\{[^}]*\bisLiveBusinessDay,/);
   assert.match(page, /isClosed: Boolean\(closeCheck && closeCheck\.status !== "not_closed"\)/);
-  assert.match(page, /dailyText\.provisionalAverage : dailyText\.partialAverageHidden/);
+  assert.match(page, /dailyText\.compactProvisional : ""\) : dailyText\.compactPartial/);
   assert.equal(salesText.ko.daily?.currentPrefix ?? findKey(salesText.ko, 'currentPrefix'), '현재 ');
   assert.equal(findKey(salesText.vi, 'openOrdersExcluded'), 'chưa gồm đơn đang mở');
   assert.equal(findKey(salesText.ko, 'openOrdersExcluded'), '진행 주문 미포함');

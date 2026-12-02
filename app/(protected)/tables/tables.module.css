@@ -27,6 +27,7 @@
 .statusDetails p { margin:4px 0; overflow-wrap:anywhere; }
 .muted { color:#6b7280; font-size:11px; line-height:1.45; margin:5px 0; overflow-wrap:anywhere; }
 .notice { border:1px solid #e5e7eb; border-radius:10px; background:#f3f4f6; padding:9px 10px; color:#4b5563; line-height:1.45; }
+.overviewNotice { display:grid; gap:6px; margin-top:8px; }
 .loadingCard { display:flex; align-items:center; gap:10px; margin-top:10px; border:1px solid #e5e7eb; border-radius:10px; background:#f3f4f6; padding:14px 12px; color:#4b5563; }
 .spinner { width:18px; height:18px; flex:0 0 18px; border:2px solid #cbd5e1; border-top-color:#475569; border-radius:50%; animation:tableLoading .8s linear infinite; }
 @keyframes tableLoading { to { transform:rotate(360deg); } }
@@ -156,7 +157,6 @@
 .lines td:not(:first-child),.lines th:not(:first-child) { text-align:right; }
 .estimate { display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; }
 @media(min-width:900px) { .areas { grid-template-columns:minmax(296px,1fr) repeat(2,minmax(0,1fr)); align-items:start; } .sheet { inset:0; margin:auto; height:fit-content; border-radius:18px; } .page { padding:16px 16px calc(16px + env(safe-area-inset-bottom, 0px)); } }
-.diagnostic { flex:1 1 auto; min-width:0; max-width:100%; margin:0 0 0 auto; color:#6b7280; font-size:11px; line-height:1.4; text-align:right; overflow-wrap:anywhere; }
 /* Whole-tile state colors, shared by tiles, legend swatches and the sheet badge. (Kept last so they win over the base tile, swatch and badge rules.) */
 .occupied { background:#eaf8ef; border-color:#22c55e; }
 .paid { background:#ecf3ff; border-color:#3b82f6; }

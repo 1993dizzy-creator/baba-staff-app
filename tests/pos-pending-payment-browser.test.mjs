@@ -8,6 +8,7 @@ import { mkdir } from 'node:fs/promises';
 import { salesText } from '../lib/text/sales.ts';
 import { salesCloseText } from '../lib/text/sales-close.ts';
 import { commonText } from '../lib/text/common.ts';
+import { workBannerText } from '../lib/text/work-banner.ts';
 
 const require = createRequire(import.meta.url), skip = !process.env.PLAYWRIGHT_MODULE_PATH || !process.env.QA_UI_BASE_URL;
 const HELD = '2026-10-20', OTHER_HELD = '2026-10-19';
@@ -56,7 +57,10 @@ function fixture() {
       if (m[2] === '/payment-status') {
         calls.paymentStatus.push(body);
         // The held day is already closed in this scenario: paid is refused, cancel is allowed.
-        if (body.resolution === 'paid') return [409, { ok: false, code: 'receipt_business_day_closed' }];
+        if (body.resolution === 'paid') {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          return [409, { ok: false, code: 'receipt_business_day_closed' }];
+        }
         r.isCanceled = true; return { ok: true, result: { isCanceled: true } };
       }
     }
@@ -73,9 +77,10 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
   try {
     for (const lang of ['ko', 'vi']) for (const mobile of [false, true]) {
       const name = `${lang}-${mobile ? 'mobile' : 'pc'}`, close = salesCloseText[lang], edit = salesText[lang].receiptsEdit, list = salesText[lang].receipts;
+      const bannerText = workBannerText[lang];
       const context = await browser.newContext({ viewport: mobile ? { width: 360, height: 800 } : { width: 1280, height: 900 }, isMobile: mobile, hasTouch: mobile, timezoneId: 'Asia/Ho_Chi_Minh' });
       await context.addInitScript(u => localStorage.setItem('baba_user', JSON.stringify(u)), { id: 1, username: 'alice', name: 'Alice', role: 'owner', language: lang });
-      const page = await context.newPage(), f = fixture(), errors = [], offOrigin = [];
+      const page = await context.newPage(), f = fixture(), errors = [], offOrigin = [], closeReads = [];
       page.setDefaultTimeout(10000);
       page.on('pageerror', e => errors.push(e.message));
       page.on('dialog', d => d.dismiss());
@@ -83,6 +88,7 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
         const req = route.request(), u = new URL(req.url());
         if (u.origin !== new URL(base).origin) { offOrigin.push(u.origin); return route.abort(); }
         if (!u.pathname.startsWith('/api/')) return route.continue();
+        if (u.pathname === '/api/admin/sales/close-status') closeReads.push(u.search);
         let out = await f.api(req.method(), req.url(), req.postData() ? JSON.parse(req.postData()) : null);
         const [status, body] = Array.isArray(out) ? out : [200, out];
         await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
@@ -92,28 +98,32 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
       // ④ Default date stays on the held day; existing close panel carries the hold details.
       await page.goto(base + '/admin/sales');
       await page.waitForURL(/businessDate=2026-10-20/);
-      const summary = page.locator('strong', { hasText: `${close.pendingTitle} 2${close.pendingCount}` });
+      const summary = page.locator('strong', { hasText: `${close.pendingTitle} · 2${close.pendingCount}` });
       await summary.waitFor();
-      assert.equal(await summary.innerText(), `${close.pendingTitle} 2${close.pendingCount}`);
+      assert.equal(await summary.innerText(), `${close.pendingTitle} · 2${close.pendingCount}`);
       assert.equal(await page.locator('input[type=date]').inputValue(), HELD);
       assert.equal(await page.getByRole('button', { name: close.close, exact: true }).isDisabled(), true);
-      // One-line summary: no receipt numbers, per-receipt amounts, long guidance or second link.
+      // Compact summary: no receipt numbers, per-receipt amounts, long guidance or second link.
       for (const gone of ['2601007063', '2601007064', close.pendingBlocked]) assert.equal(await page.getByText(gone).count(), 0, name + ' ' + gone);
       const go = page.getByRole('link', { name: close.pendingGo, exact: true });
       assert.equal(await go.getAttribute('href'), `/admin/sales/receipts?businessDate=${HELD}`);
-      const banner = page.locator('[role=alert]', { has: summary });
+      const banner = page.locator('[data-work-banner=pending]', { has: summary });
       const [bannerBox, summaryBox, goBox] = [await banner.boundingBox(), await summary.boundingBox(), await go.boundingBox()];
       const lineHeight = await summary.evaluate(el => parseFloat(getComputedStyle(el).lineHeight));
-      // Spare width on the row if the summary were laid out on one line (negative = would wrap).
-      const spare = await banner.evaluate(el => { const s = el.firstElementChild, g = el.lastElementChild, cs = getComputedStyle(el); s.style.whiteSpace = 'nowrap'; const w = s.scrollWidth; s.style.whiteSpace = '';
-        return Math.floor(el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - parseFloat(cs.columnGap) - g.getBoundingClientRect().width - w); });
-      layout.push({ name, bannerHeight: Math.round(bannerBox.height), summaryLines: Math.round(summaryBox.height / lineHeight), spare });
+      layout.push({ name, bannerHeight: Math.round(bannerBox.height), summaryLines: Math.round(summaryBox.height / lineHeight), closeReads: closeReads.length });
       assert.ok(goBox.x + goBox.width <= bannerBox.x + bannerBox.width + 1 && goBox.y >= bannerBox.y - 1, name + ' button inside banner');
-      assert.equal(Math.round(summaryBox.height / lineHeight), 1, name + ' one line');
       assert.ok(await summary.evaluate(el => el.scrollWidth <= el.clientWidth), name + ' summary not clipped');
-      await page.getByRole('button', { name: OTHER_HELD }).waitFor();
       await noHorizontalScroll();
       await page.screenshot({ path: `.qa-review/pos-pending-payment/browser/${name}-sales.png`, fullPage: true });
+      const detailToggle = page.getByRole('button', { name: `${close.holdTitle} · ${bannerText.detailsOpen}`, exact: true });
+      assert.equal(await detailToggle.getAttribute('aria-expanded'), 'false');
+      const readsBeforeToggle = closeReads.length;
+      await detailToggle.focus();
+      await detailToggle.press('Enter');
+      await page.getByRole('button', { name: OTHER_HELD }).waitFor();
+      assert.equal(await page.getByRole('button', { name: `${close.holdTitle} · ${bannerText.detailsClose}`, exact: true }).getAttribute('aria-expanded'), 'true');
+      assert.equal(closeReads.length, readsBeforeToggle, 'expanding details does not read status');
+      await page.screenshot({ path: `.qa-review/pos-pending-payment/browser/${name}-sales-expanded.png`, fullPage: true });
 
       // Shortcut opens the held day's receipt list; ② only the 30+ min pending receipt carries the badge.
       await go.click();
@@ -137,8 +147,11 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
       await page.getByPlaceholder(edit.statusChangeEvidencePlaceholder).fill('Bank transfer #77 confirmed');
       await page.getByText(edit.statusChangeConfirm).click();
       await page.screenshot({ path: `.qa-review/pos-pending-payment/browser/${name}-form.png`, fullPage: true });
-      await submit.dblclick();
-      // ① closed-day protection message reaches the admin; double click sent one request.
+      const submitButton = await submit.elementHandle();
+      await submit.click();
+      await page.waitForFunction(button => button.disabled, submitButton);
+      await submitButton.evaluate(button => button.click());
+      // ① Closed-day protection reaches the admin; clicking while saving sends no second request.
       await page.getByText(edit.statusChangeClosedDay).waitFor().catch(async error => {
         await page.screenshot({ path: `.qa-review/pos-pending-payment/browser/${name}-failure.png`, fullPage: true });
         throw new Error(name + ' ' + JSON.stringify(f.calls) + ' ' + error.message);
@@ -161,6 +174,7 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
 
       // Other held day is reachable from the banner.
       await page.goto(base + '/admin/sales');
+      await detailToggle.click();
       await page.getByRole('button', { name: OTHER_HELD }).click();
       await page.waitForURL(/businessDate=2026-10-19/);
       assert.equal(await page.locator('input[type=date]').inputValue(), OTHER_HELD);

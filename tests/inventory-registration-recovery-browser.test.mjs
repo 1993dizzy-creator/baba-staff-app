@@ -8,14 +8,14 @@ import {offlineUiBase} from './helpers/offline-ui-base.mjs';
 const BASE=offlineUiBase(),require=createRequire(import.meta.url);
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9S8AAAAASUVORK5CYII=','base64');
 
-test('registration recovery across KO/VI x 360/390/PC: saved ID, photo-only retry, lost response, duplicates and rapid clicks',
- {skip:!process.env.PLAYWRIGHT_MODULE_PATH||!BASE,timeout:300000},async()=>{
+test('registration recovery across KO/VI: saved ID, partial results, photo-only retry, lost response and duplicates',
+ {skip:!process.env.PLAYWRIGHT_MODULE_PATH||!BASE,timeout:420000},async()=>{
  const {chromium}=require(process.env.PLAYWRIGHT_MODULE_PATH);
  const browser=await chromium.launch({headless:true,executablePath:process.env.QA_BROWSER_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe'});
  await mkdir('.qa-review/registration-recovery',{recursive:true});
  let completed=0;
- try{for(const lang of ['ko','vi'])for(const [size,viewport] of [['360',{width:360,height:780}],['390',{width:390,height:844}],['pc',{width:1280,height:900}]]){
-  for(const scenario of ['normal','photo-success','photo-failure','photo-exception','response-lost','invalid-json','duplicate','lookup-delayed','refresh-failed']){
+ try{for(const lang of ['ko','vi'])for(const [size,viewport] of [['320',{width:320,height:760}],['360',{width:360,height:780}],['390',{width:390,height:844}],['pc',{width:1280,height:900}]]){
+  for(const scenario of ['normal','photo-success','photo-failure','photo-exception','response-lost','invalid-json','duplicate','lookup-delayed','refresh-failed','ledger-failed']){
    const context=await browser.newContext({viewport,isMobile:size!=='pc',hasTouch:size!=='pc'}),page=await context.newPage();page.setDefaultTimeout(8000);
    const t=inventoryText[lang],c=commonText[lang],errors=[],reads=[];let posts=0,photos=0,bootstrapReads=0,visible=true;
    let item=scenario==='duplicate'?{id:632,item_name:'Fresh fryer',item_name_vi:'Bếp chiên mới',part:'kitchen',category:'Food',quantity:7,unit:'cai',purchase_price:300000,code:'FRY',is_active:true,image_path:null}:null;
@@ -37,7 +37,8 @@ test('registration recovery across KO/VI x 360/390/PC: saved ID, photo-only retr
      if(scenario==='lookup-delayed')visible=false;
      if(['response-lost','lookup-delayed'].includes(scenario))return route.abort('failed');
      if(scenario==='invalid-json')return route.fulfill({contentType:'text/html',body:'<html>response lost</html>'});
-     return route.fulfill({json:{ok:true,data:item,ledgerSync:{status:'synced',code:'PROJECTED'}}});
+     const ledgerSync=scenario==='ledger-failed'?{status:'failed',code:'VERIFY_LEDGER_STATUS'}:{status:'synced',code:'PROJECTED'};
+     return route.fulfill({json:{ok:true,data:item,ledgerSync}});
     }else if(url.pathname==='/api/inventory/items/632/photo'&&req.method()==='POST'){
      photos++;
      if(photos===1&&scenario==='photo-exception')return route.abort('failed');
@@ -65,13 +66,27 @@ test('registration recovery across KO/VI x 360/390/PC: saved ID, photo-only retr
     await save.evaluate(button=>{button.click();button.click();button.click();});
     const notice=page.getByTestId('registration-result');await notice.waitFor();
     if(scenario==='lookup-delayed'){
+     assert.equal(await notice.getAttribute('data-work-banner'),'failure');
      assert.match(await notice.innerText(),lang==='vi'?/Chưa xác nhận/:/저장 결과를 확인하지/);assert.equal(posts,1);visible=true;
+     await page.screenshot({path:`.qa-review/registration-recovery/${lang}-${size}-uncertain.png`});
      await form.getByRole('button',{name:lang==='vi'?'Kiểm tra kết quả lưu':'저장 결과 확인',exact:true}).click();
     }
     await page.getByTestId('registration-open-item').waitFor();
     await page.waitForFunction(()=>!document.querySelector('[data-testid="registration-open-item"]')?.disabled);
     await page.waitForFunction(()=>{const box=document.querySelector('[data-testid="registration-result"]')?.getBoundingClientRect();return box&&box.top>=50&&box.bottom<=window.innerHeight-55;});
     assert.match(await notice.innerText(),/#632/);assert.equal(posts,1);
+    const expectedKind=['photo-failure','photo-exception'].includes(scenario)?'failure'
+      :['response-lost','invalid-json','lookup-delayed','duplicate'].includes(scenario)?'info'
+        :scenario==='ledger-failed'?'pending':'success';
+    assert.equal(await notice.getAttribute('data-work-banner'),expectedKind);
+    if(scenario==='ledger-failed'){
+     assert.ok((await notice.innerText()).includes(t.registrationResult.ledgerReview));
+     assert.ok((await notice.innerText()).includes('VERIFY_LEDGER_STATUS'));
+     assert.ok(!(await notice.innerText()).includes(c.saveSuccess));
+    }
+    if(['normal','duplicate','ledger-failed'].includes(scenario)){
+     await page.screenshot({path:`.qa-review/registration-recovery/${lang}-${size}-${scenario}.png`});
+    }
     assert.ok(reads.includes('/api/inventory/items?itemId=632'),'server-selected item reloaded');
     assert.ok(reads.filter(x=>x==='/api/inventory/logs/recent').length>=2,'recent logs refreshed');
     const displayName=lang==='vi'?(item.item_name_vi||item.item_name):(item.item_name||item.item_name_vi);
@@ -92,10 +107,10 @@ test('registration recovery across KO/VI x 360/390/PC: saved ID, photo-only retr
      await page.getByText(lang==='vi'?'Các mặt hàng hiện có tương tự':'유사한 기존 품목',{exact:true}).waitFor();
     }
     assert.deepEqual(counts,{items:1,receipts:1,bookings:1,payables:1});assert.deepEqual(errors,[]);
-    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'no horizontal overflow');
-    completed++;console.log(JSON.stringify({lang,size,scenario,posts,photos,counts,ok:true}));
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),`${lang}/${size}/${scenario}: no horizontal overflow`);
+    completed++;console.log(JSON.stringify({lang,size,scenario,posts,photos,bootstrapReads,inventoryReads:reads.filter(path=>path.startsWith('/api/inventory/')),counts,ok:true}));
    }finally{await context.close();}
   }
  }}finally{await browser.close();}
- assert.equal(completed,54);
+ assert.equal(completed,80);
 });

@@ -1,4 +1,5 @@
 ﻿import assert from 'node:assert/strict';
+import { bannerModules, bannerScope } from './helpers/work-banner-render.mjs';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
@@ -68,12 +69,12 @@ const checkRow = (result, overrides = {}) => ({ id: 20, closure_id: 10, result, 
   closed_total: 100_000, current_total: 100_000, total_delta: 0, closed_buckets: null, current_buckets: null, bucket_delta: null, ...overrides });
 function render(view, lang = 'ko') {
   const hooks = { ...React,
-    useState(initial) { return [initial === null ? view : initial === true ? false : initial, () => {}]; },
+    useState(initial) { return [initial === null ? { scope: bannerScope, view: view } : initial === true ? false : initial, () => {}]; },
     useEffect() {}, useCallback(fn) { return fn; },
   };
   const panel = load('components/sales/PosBusinessDayClosePanel.tsx', {
     react: hooks, 'react/jsx-runtime': jsxRuntime,
-    '@/lib/language-context': { useLanguage: () => ({ lang }) },
+    ...bannerModules, '@/lib/language-context': { useLanguage: () => ({ lang }) },
     '@/lib/text/sales-close': { salesCloseText }, '@/lib/styles/ui': { ui: { subButton: {}, button: {} } },
     'next/link': { __esModule: true, default: ({ href, style, children }) => jsxRuntime.jsx('a', { href, style, children }) },
   });
@@ -196,8 +197,8 @@ test('pending POS payments hold an unclosed day: disabled close action and compa
   assert.equal(view.closeEligibilityReason, 'pending_payment');
   const html = render(view);
   const t = salesCloseText.ko;
-  const banner = html.match(/<div role="alert"[^>]*>.*?<\/div>/g).find(part => part.includes(t.pendingTitle));
-  assert.match(banner, new RegExp(`<strong[^>]*>${t.pendingTitle} ${pendingReceipts.count}${t.pendingCount}</strong><span>·</span>`));
+  const banner = html.split('data-work-banner="pending"')[1];
+  assert.match(banner, new RegExp(`<strong[^>]*>${t.pendingTitle} · ${pendingReceipts.count}${t.pendingCount}</strong>`));
   assert.ok(banner.includes('href="/admin/sales/receipts?businessDate=2026-10-06"') && banner.includes(t.pendingGo));
   assert.ok(!banner.includes('1.744.000'));
   // Summary only: no receipt numbers, per-receipt links, amounts or long guidance.
@@ -218,7 +219,7 @@ for (const lang of ['ko', 'vi']) {
       for (const pendingPayments of [pendingReceipts, noPending]) {
         const html = render({ ...held, businessPhase, pendingPayments }, lang);
         const shown = ['closeable', 'past', 'closed'].includes(businessPhase) && pendingPayments.count > 0;
-        assert.equal(html.includes(`${t.pendingTitle} 2${t.pendingCount}`), shown, businessPhase);
+        assert.equal(html.includes(`${t.pendingTitle} · 2${t.pendingCount}`), shown, businessPhase);
         assert.equal(html.includes('href="/admin/sales/receipts?businessDate=2026-10-06"'), shown);
         if (shown) assert.ok(html.includes(t.pendingGo));
         if (businessPhase === 'closeable') assert.match(html, /data-testid="pos-close-open-closeable"[^>]*disabled=""/);

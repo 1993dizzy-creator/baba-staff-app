@@ -17,6 +17,15 @@ export const inventoryText = {
       `⚠️ 재고 부족 품목 ${count}개. 확인 필요.`,
 
     openInventoryForm: "재고등록 열기",
+    registrationResult: {
+      confirming: "품목이 저장됐습니다. 등록 결과를 확인하는 중입니다.",
+      "photo-failed": "품목은 저장됐지만 사진 업로드는 실패했습니다.",
+      existing: "이미 등록된 품목입니다. 다시 등록하지 말고 기존 품목을 열어주세요.",
+      uncertain: "저장 결과를 확인하지 못했습니다. 다시 등록하기 전에 기존 품목을 확인해 주세요.",
+      ledgerReview: "품목은 저장됐지만 장부 확인이 필요합니다.",
+      openItem: "기존 품목 열기",
+      retryPhoto: "이 품목의 사진만 다시 업로드",
+    },
     closeInventoryForm: "재고등록 닫기",
     inputTitle: "재고 입력",
 
@@ -210,6 +219,15 @@ export const inventoryText = {
       `⚠️ Có ${count} mặt hàng thiếu. Cần kiểm tra.`,
 
     openInventoryForm: "Mở đăng ký kho",
+    registrationResult: {
+      confirming: "Đã lưu mặt hàng. Đang xác nhận kết quả đăng ký.",
+      "photo-failed": "Mặt hàng đã được lưu, nhưng tải ảnh lên thất bại.",
+      existing: "Mặt hàng đã tồn tại. Hãy mở mặt hàng hiện có, không đăng ký lại.",
+      uncertain: "Chưa xác nhận được kết quả lưu. Kiểm tra mặt hàng hiện có trước khi đăng ký lại.",
+      ledgerReview: "Đã lưu mặt hàng, nhưng cần kiểm tra sổ kế toán.",
+      openItem: "Mở mặt hàng hiện có",
+      retryPhoto: "Tải lại ảnh cho mặt hàng này",
+    },
     closeInventoryForm: "Đóng đăng ký kho",
     inputTitle: "Nhập kho",
 
