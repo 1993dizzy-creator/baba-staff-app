@@ -1,3 +1,4 @@
+import * as customReceiptLine from '../lib/sales/custom-receipt-line.ts';
 import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -93,7 +94,10 @@ function sales(db) {
   return load('lib/pos/cukcuk/sales-receipt-sync.ts', {
     '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     '@/lib/supabase/server': { supabaseServer: db },
-    '@/lib/pos/cukcuk/sales-receipt-inventory-change': load('lib/pos/cukcuk/sales-receipt-inventory-change.ts'),
+    '@/lib/sales/custom-receipt-line': customReceiptLine,
+    '@/lib/pos/cukcuk/sales-receipt-inventory-change': load('lib/pos/cukcuk/sales-receipt-inventory-change.ts', {
+      '../../sales/custom-receipt-line.ts': customReceiptLine,
+    }),
     '@/lib/pos/cukcuk/sales-receipt-sync-compare': load('lib/pos/cukcuk/sales-receipt-sync-compare.ts'),
     '@/lib/pos/cukcuk/payment-snapshot': load('lib/pos/cukcuk/payment-snapshot.ts'),
   });
@@ -201,7 +205,7 @@ test('POS stale re-read omits raw JSON, excludes the right detail exactly once a
   assert.equal(input[1504].final_amount, 100);
   assert.equal(input[0].business_date, '2026-09-02');
   const reads = db.reads.filter(row => row.table === 'pos_sales_receipt_lines');
-  assert.ok(reads.every(row => !row.columns.includes('raw_json')));
+  assert.ok(reads.every(row => !row.columns.split(',').some(column => column.trim() === 'raw_json')));
   const after = reads.reduce((sum,row) => sum + row.bytes, 0);
   console.log(JSON.stringify({ benchmark: 'POS fresh stale read same 1505 rows', fullBytes: before, projectedBytes: after, requests: reads.length }));
   assert.ok(after < before / 5);

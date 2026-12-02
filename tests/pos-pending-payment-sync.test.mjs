@@ -1,3 +1,4 @@
+import * as customReceiptLine from '../lib/sales/custom-receipt-line.ts';
 import * as vatObservation from '../lib/pos/cukcuk/product-vat-observation.ts';
 // Real saveReceipts against an in-memory Supabase mock (no network, no database).
 import assert from 'node:assert/strict';
@@ -44,7 +45,7 @@ function harness(existing, resolvedReceiptIds = []) {
   const sync = load('lib/pos/cukcuk/sales-receipt-sync.ts', {
     '@/lib/pos/cukcuk/product-vat-observation': vatObservation,
     '@/lib/supabase/server': { supabaseServer: supabase },
-    '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange,
+    '@/lib/sales/custom-receipt-line': customReceiptLine, '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange,
     '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
     '@/lib/pos/cukcuk/payment-snapshot': paymentSnapshot,
   });

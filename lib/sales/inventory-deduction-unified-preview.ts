@@ -447,41 +447,27 @@ async function fetchReceipts(input: {
   businessDateTo: string;
   receiptIds: number[];
 }, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  let query = supabaseServer
-    .from("pos_sales_receipts")
-    .select(RECEIPT_SELECT)
-    .order("business_date", { ascending: true })
-    .order("id", { ascending: true });
+  const fetchByColumns = (columns: string) => {
+    signal?.throwIfAborted();
+    const query = supabaseServer
+      .from("pos_sales_receipts")
+      .select(columns)
+      .order("business_date", { ascending: true })
+      .order("id", { ascending: true });
 
-  if (input.receiptIds.length > 0) {
-    query = query.in("id", input.receiptIds);
-  } else {
-    query = query
-      .eq("payment_status", 3)
+    if (input.receiptIds.length > 0) return query.in("id", input.receiptIds);
+    return query.eq("payment_status", 3)
       .gte("business_date", input.businessDateFrom)
       .lte("business_date", input.businessDateTo);
-  }
+  };
 
-  const { data, error } = await query;
+  const withProof = await fetchByColumns(`${RECEIPT_SELECT}, inventory_deduction_custom_edit_baseline`);
+  // The optional column is absent until the CUSTOM migration is applied.
+  const { data, error } = withProof.error?.code === "42703" || withProof.error?.code === "PGRST204"
+    ? await fetchByColumns(RECEIPT_SELECT)
+    : withProof;
   if (error) throw new Error(error.message);
-  const rows = (data || []) as ReceiptRow[];
-  const modifiedIds = rows.filter(row => row.is_modified === true).map(row => row.id);
-  if (modifiedIds.length) {
-    signal?.throwIfAborted();
-    const proof = await supabaseServer.from("pos_sales_receipts")
-      .select("id,inventory_deduction_custom_edit_baseline").in("id", modifiedIds)
-      .not("inventory_deduction_custom_edit_baseline", "is", null);
-    // Optional proof is absent before migration; ordinary pre-existing reads still work.
-    if (proof.error && proof.error.code !== "42703" && proof.error.code !== "PGRST204") {
-      throw new Error(proof.error.message);
-    }
-    if (!proof.error) {
-      const byId = new Map((proof.data || []).map(row => [Number(row.id), row.inventory_deduction_custom_edit_baseline]));
-      rows.forEach(row => { row.inventory_deduction_custom_edit_baseline = byId.get(Number(row.id)); });
-    }
-  }
-  return rows;
+  return (data || []) as unknown as ReceiptRow[];
 }
 
 function getOptionIdentity(rawJson: unknown) {
