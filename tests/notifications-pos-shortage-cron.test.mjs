@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import ts from 'typescript';
 import { PGlite } from '@electric-sql/pglite';
 import {
@@ -530,6 +531,7 @@ test('load: per run one state read; normal receipts add no per-receipt notificat
 test('preview helpers: shortage only from the raw insufficient_stock status without a receipt gate; per-item amounts', () => {
   const preview = load('lib/sales/inventory-deduction-unified-preview.ts', {
     'server-only': {}, '@/lib/supabase/server': {}, '@/lib/sales/inventory-deduction-preview': {},
+    '@/lib/sales/custom-inventory-baseline': {},
     '@/lib/sales/inventory-deduction-fingerprint': {}, '@/lib/sales/inventory-deduction-workflow-policy': {}, '@/lib/sales/inventory-deduction-recipe-policy': {},
   });
   const d = (id, qty, current, status = 'insufficient_stock') => ({ inventoryItemId: id, inventoryItemName: 'Item ' + id, inventoryUnit: 'ea', deductQuantity: qty, currentQuantity: current, status });
@@ -750,7 +752,8 @@ test('FINAL-2 terminal evidence is only used for an occurrence strictly older th
 test('FINAL-2 verification timeout aborts the preview: no further query is issued after the budget', async () => {
   // the REAL unified + raw preview modules on a scripted, slow query layer
   let issued = 0; const issuedAfterAbort = []; let aborted = false;
-  const rowsFor = (table) => table === 'pos_sales_receipts' ? [{ id: 1, ref_id: 'r1', payment_status: 3, is_canceled: false, updated_at: 'x' }] : [];
+  let modified = false;
+  const rowsFor = (table) => table === 'pos_sales_receipts' ? [{ id: 1, ref_id: 'r1', payment_status: 3, is_canceled: false, is_modified: modified, updated_at: 'x' }] : [];
   const query = (table) => {
     const q = new Proxy({}, { get: (_, prop) => prop === 'then'
       ? (res, rej) => { issued += 1; if (aborted) issuedAfterAbort.push(table); setTimeout(() => res({ data: rowsFor(table), error: null }), 60); }
@@ -763,7 +766,14 @@ test('FINAL-2 verification timeout aborts the preview: no further query is issue
   const real = (path) => cache[path] ??= load(path, new Proxy({
     'server-only': {}, 'node:crypto': crypto, crypto, '@/lib/supabase/server': { supabaseServer: db },
     '@/lib/pos/mapping-validation': { validatePosMappings: async () => { await sleep(60); return { issues: [], summary: {} }; } },
-  }, { has: () => true, get: (t, k) => k in t ? t[k] : real(`${String(k).replace(/^@\//, '')}.ts`) }));
+  }, { has: () => true, get: (t, k) => {
+    if (k in t) return t[k];
+    const specifier = String(k);
+    const target = specifier.startsWith('./') || specifier.startsWith('../')
+      ? posix.join(posix.dirname(path), specifier)
+      : specifier.replace(/^@\//, '');
+    return real(target.endsWith('.ts') ? target : `${target}.ts`);
+  } }));
   const unified = real('lib/sales/inventory-deduction-unified-preview.ts');
   const controller = new AbortController();
   setTimeout(() => { aborted = true; controller.abort(); }, 90);
@@ -771,6 +781,13 @@ test('FINAL-2 verification timeout aborts the preview: no further query is issue
   await sleep(400);
   const beforeAbort = issued;
   assert.deepEqual(issuedAfterAbort, [], `no query after the abort (issued before: ${beforeAbort})`);
+  // A modified receipt would normally fetch its custom inventory proof next.
+  modified = true;
+  aborted = false;
+  const lookupController = new AbortController();
+  setTimeout(() => { aborted = true; lookupController.abort(); }, 20);
+  await assert.rejects(unified.buildUnifiedInventoryDeductionPreview({ businessDateFrom: '1970-01-01', businessDateTo: '2999-12-31', receiptIds: [1] }, { signal: lookupController.signal }), /abort/i);
+  assert.deepEqual(issuedAfterAbort, [], 'no custom proof query after the abort');
   // without a signal the same engine runs to completion (existing callers unchanged)
   aborted = false;
   const full = await unified.buildUnifiedInventoryDeductionPreview({ businessDateFrom: '1970-01-01', businessDateTo: '2999-12-31', receiptIds: [1] });

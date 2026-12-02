@@ -446,7 +446,8 @@ async function fetchReceipts(input: {
   businessDateFrom: string;
   businessDateTo: string;
   receiptIds: number[];
-}) {
+}, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   let query = supabaseServer
     .from("pos_sales_receipts")
     .select(RECEIPT_SELECT)
@@ -467,6 +468,7 @@ async function fetchReceipts(input: {
   const rows = (data || []) as ReceiptRow[];
   const modifiedIds = rows.filter(row => row.is_modified === true).map(row => row.id);
   if (modifiedIds.length) {
+    signal?.throwIfAborted();
     const proof = await supabaseServer.from("pos_sales_receipts")
       .select("id,inventory_deduction_custom_edit_baseline").in("id", modifiedIds)
       .not("inventory_deduction_custom_edit_baseline", "is", null);
@@ -631,7 +633,7 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
     businessDateFrom: input.businessDateFrom,
     businessDateTo: input.businessDateTo,
     receiptIds,
-  });
+  }, options?.signal);
   const fetchedReceiptIds = receipts.map((receipt) => Number(receipt.id));
   options?.signal?.throwIfAborted();
   const previewPromise =
