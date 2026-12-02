@@ -11,6 +11,7 @@ import { calculateMonthCloseOperatingSummary } from '../lib/ledger/month-close-o
 const read = name => readFileSync(`supabase/migrations/${name}`, 'utf8').replace(/^\uFEFF/, '');
 const formal = readFileSync('supabase/migrations/20261202125159_ledger_revenue_reclassification.sql', 'utf8');
 const sheetEligibility = read('20261202150447_ledger_revenue_sheet_pos_reconciliation_eligibility.sql');
+const legacyRow106Eligibility = read('20261202162501_ledger_revenue_legacy_sheet_settlement_eligibility.sql');
 const one = async (db, sql, args = []) => (await db.query(sql, args)).rows[0];
 const call = async (db, name, args) => (await one(db,
   `select public.${name}(${args.map((_, i) => `$${i + 1}`).join(',')}) result`, args)).result;
@@ -380,9 +381,6 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
 
   await t.test('unrelated sheet rows, mismatched provenance and protected transactions remain ineligible', async () => {
     const blocked = [
-      { id: 4871, amount: 1_917_600, date: '2026-11-06', account: 3, sourceKey: 'sheet:2026-11:row106:cho-net-adjustment:1917600',
-        memo: '2026-11-06 시트 I106 Cho +3,300,000₫ 중 현금→Cho 계좌 경로 정정 1,382,400₫ 제외한 순증가 1,917,600₫. 테이블13 정산 수정 건. 원 POS 영수증 2601007389의 현금 1,382,400₫ 유지. 별도 추가 POS 영수증/수입 증빙 미확인.',
-        alternativeBlocker: 'known_pos_reference' },
       { id: 5615, amount: 2_000, date: '2026-11-26', type: 'income', account: 1,
         sourceKey: 'sheet-audit:2026-11-26:phuong:5428:settlement-discount:2000:v1',
         memo: 'Phương · giảm trừ khi thanh toán 2.000₫ (#5428), không thu tiền mới' },
@@ -408,8 +406,6 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
     ];
     for (const row of blocked) await seed(db, { displaySnapshot: {}, ...row });
     await db.exec("insert into ledger_payables(id,original_amount,status,expense_transaction_id) values (2,100000,'unpaid',6121)");
-    await db.exec(`insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
-      values (9014,'2601007389','2026-11-06',3,false,1382400)`);
     const existing = await projection(db);
     const original = await facts(db);
     for (const row of blocked) {
@@ -417,11 +413,100 @@ test('BABA revenue reclassification in isolated native PostgreSQL', {
       const checked = await detail(db, row.id);
       assert.equal(checked.eligible, false, `anchor #${row.id}`);
       assert.equal(checked.linkedEligible, false, `linked leg #${row.id}`);
-      assert.ok([expected, row.alternativeBlocker].includes(checked.blocker), `detail #${row.id}: ${checked.blocker}`);
+      assert.equal(checked.blocker, expected, `detail #${row.id}`);
       assert.equal((await apply(db, await payload(db, row.id))).status, checked.blocker, `apply #${row.id}`);
     }
     assert.deepEqual(await projection(db), existing);
     assert.deepEqual(await facts(db), original);
+  });
+
+  await t.test('November row 106 activates only the audited residual and preserves the original POS and cash transfer', async () => {
+    const date = '2026-11-06';
+    const sourceKey = 'sheet:2026-11:row106:cho-net-adjustment:1917600';
+    await seed(db, { id: 4870, amount: 1_382_400, date, type: 'transfer', account: 3, displaySnapshot: {},
+      sourceKey: 'sheet:2026-11:row106:cash-to-cho:1382400',
+      memo: '2026-11-06 시트 11월!G106 현금 -1,382,400₫ / I106 Cho +3,300,000₫ 중 원 POS 13번 테이블 현금결제분 1,382,400₫을 Cho 계좌로 재분류. 원 POS 영수증 2601007389, 금액은 보존. 실제 이체시각 미상으로 정오 회계기표.' });
+    await seed(db, { id: 4871, amount: 1_917_600, date, account: 3, displaySnapshot: {}, sourceKey,
+      memo: '2026-11-06 시트 I106 Cho +3,300,000₫ 중 현금→Cho 계좌 경로 정정 1,382,400₫ 제외한 순증가 1,917,600₫. 테이블13 정산 수정 건. 원 POS 영수증 2601007389의 현금 1,382,400₫ 유지. 별도 추가 POS 영수증/수입 증빙 미확인.' });
+    await db.exec(`insert into ledger_movements(transaction_id,fund_account_id,amount) values (4870,1,-1382400);
+      insert into ledger_audit_logs(id,actor_user_id,action,entity_type,entity_id,after_snapshot,reason)
+      select case when id=4870 then 8663 else 8664 end, created_by, 'created', 'transaction', id, to_jsonb(t),
+        case when id=4870 then '오너 요청 시트 11월 106행 자금 경로 정정. 기존 POS 현금매출 전표 #4204의 금액은 변경하지 않음. 잔여 Cho 증가 1,917,600₫은 별도 비손익 정산차액으로 관리.'
+        else '시트 정본 11월 106행 잔여 Cho 순유입 +1,917,600₫을 비손익 수기 정산조정으로 잠정 인식. 추가 매출 여부는 별도 영수증 대조 후 결정; 원본 POS 매출·급여·시트 금액 변경 금지.' end
+      from ledger_transactions t where id in (4870,4871);
+      insert into pos_sales_receipts(id,ref_no,business_date,payment_status,is_canceled,final_amount)
+        values (8726,'2601007389','2026-11-06',3,false,1382400);
+      insert into pos_sales_receipt_payments(id,receipt_id,business_date,payment_type,payment_name,amount)
+        values (8726,8726,'2026-11-06',1,'Tiền mặt',1382400);`);
+    const original = await facts(db);
+    const baseline = await projection(db);
+    const originalPos = await one(db, `select
+      (select to_jsonb(r) from pos_sales_receipts r where id=8726) receipt,
+      (select to_jsonb(p) from pos_sales_receipt_payments p where id=8726) payment`);
+    const previous = await detail(db, 4871);
+    assert.equal(previous.eligible, false);
+    assert.ok(['unsupported_transaction', 'known_pos_reference'].includes(previous.blocker));
+    const blockerGrants = (await one(db, `select oid, proacl::text from pg_proc
+      where oid='ledger_revenue_private.source_blocker(public.ledger_transactions,boolean)'::regprocedure`));
+    await db.exec(legacyRow106Eligibility);
+    assert.deepEqual(await one(db, `select oid, proacl::text from pg_proc
+      where oid='ledger_revenue_private.source_blocker(public.ledger_transactions,boolean)'::regprocedure`), blockerGrants);
+    assert.deepEqual(await facts(db), original);
+
+    const eligible = await detail(db, 4871);
+    assert.equal(eligible.eligible, true);
+    assert.equal(eligible.linkedEligible, false);
+    assert.equal((await detail(db, 4870)).eligible, false);
+    assert.equal((await detail(db, 4870)).linkedEligible, false);
+    const request = await payload(db, 4871, { salesAmount: 1_917_600,
+      evidence: '11월 정본 G106 / I106, 13번 테이블 별도 Cho 순수납 1,917,600₫, Owner 확인' });
+    for (const evidence of ['#8726', '2601007389']) {
+      assert.equal((await apply(db, { ...request, evidence })).status, 'known_pos_reference');
+    }
+    assert.equal((await apply(db, { ...request, evidence: sourceKey })).status, 'invalid_input');
+    assert.equal((await apply(db, { ...request, salesAmount: 1_917_601 })).status, 'allocation_exceeds_gross');
+    assert.equal((await apply(db, request, randomUUID(), 3)).status, 'forbidden');
+
+    const badSources = [
+      "update ledger_transactions set source_key='sheet:2026-11:row107:cho-net-adjustment:1917600' where id=4871",
+      "update ledger_audit_logs set after_snapshot=jsonb_set(after_snapshot,'{amount}','1917599') where id=8664",
+      "delete from ledger_audit_logs where id=8663",
+      "update ledger_transactions set status='cancelled' where id=4870",
+      "update ledger_movements set fund_account_id=2 where transaction_id=4871",
+      "update ledger_movements set amount=-1382399 where transaction_id=4870 and amount<0",
+      "update pos_sales_receipts set is_canceled=true where id=8726",
+      "update pos_sales_receipt_payments set payment_name='Chuyển khoản' where id=8726",
+    ];
+    for (const mutation of badSources) {
+      await db.exec('begin');
+      try {
+        await db.exec(mutation);
+        assert.equal((await detail(db, 4871)).eligible, false, mutation);
+        assert.ok(['unsupported_transaction', 'known_pos_reference'].includes(
+          (await apply(db, await payload(db, 4871, { evidence: request.evidence }))).status), mutation);
+      } finally { await db.exec('rollback'); }
+    }
+
+    const id = randomUUID();
+    const applied = await apply(db, request, id);
+    assert.equal(applied.status, 'applied');
+    assert.deepEqual(await apply(db, request, id), { ...applied, replayed: true });
+    assert.equal((await apply(db, request)).status, 'already_active');
+    assert.deepEqual([applied.salesAmount, applied.paymentSwitchAmount, applied.remainingAmount, applied.originalType],
+      [1_917_600, 0, 0, 'balance_adjustment']);
+    const withResidual = await projection(db);
+    const baselineRevenue = aggregateEffectiveRevenue('2026-11', baseline);
+    const reclassified = aggregateEffectiveRevenue('2026-11', withResidual);
+    assert.equal(reclassified.reclassifiedSales - baselineRevenue.reclassifiedSales, 1_917_600);
+    assert.equal(reclassified.reclassifiedFundSales - baselineRevenue.reclassifiedFundSales, 1_917_600);
+    assert.equal(reclassified.otherIncomeReduction, baselineRevenue.otherIncomeReduction);
+    assert.deepEqual(await facts(db), original);
+    assert.equal((await reverse(db, 4871, applied.reclassificationId)).status, 'reversed');
+    assert.deepEqual(await projection(db), baseline);
+    assert.deepEqual(await facts(db), original);
+    assert.deepEqual(await one(db, `select
+      (select to_jsonb(r) from pos_sales_receipts r where id=8726) receipt,
+      (select to_jsonb(p) from pos_sales_receipt_payments p where id=8726) payment`), originalPos);
   });
 
   await t.test('a POS reference in the settlement memo cannot be reused as separate sale evidence', async () => {
