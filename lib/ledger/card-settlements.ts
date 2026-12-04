@@ -3,7 +3,7 @@ export type CardAllocationLine = {
   reconciliation_id: number;
   pos_card_transaction_id: number;
   allocated_gross_amount: number | string;
-  reconciliation: { status: string; deposit_date?: string } | null;
+  reconciliation: { status: string; deposit_date?: string; matched_gross_amount?: number | string; difference_amount?: number | string } | null;
 };
 export type CardReconciliation = {
   id: number; deposit_date: string; deposit_amount: number | string;
@@ -36,6 +36,19 @@ export function cardFeeRowsAsAllocationLines(rows: readonly CardFeeAllocationRow
 }
 export const cardMoney = (value: number) => Math.round(value * 1000) / 1000;
 export const sumCardMoney = (values: readonly (number | string)[]) => values.reduce<number>((sum, value) => sum + Math.round(Number(value) * 1000), 0) / 1000;
+
+export function reconcileCardPending(input: {
+  month: string; monthlyUnallocatedGross: number; totalUnallocatedGross: number;
+  accountBalance: number; verifiedExceptions: readonly { month: string; amount: number }[] | null;
+}) {
+  const { month, monthlyUnallocatedGross, totalUnallocatedGross, accountBalance, verifiedExceptions } = input;
+  const bookedExceptionFees = verifiedExceptions === null ? null : sumCardMoney(verifiedExceptions.map(row => row.amount));
+  const monthlyBookedExceptionFees = verifiedExceptions === null ? null : sumCardMoney(verifiedExceptions.filter(row => row.month === month).map(row => row.amount));
+  const unexplainedDifference = bookedExceptionFees === null ? null : cardMoney(totalUnallocatedGross - accountBalance - bookedExceptionFees);
+  const monthlyPending = monthlyBookedExceptionFees === null || unexplainedDifference !== 0 || monthlyBookedExceptionFees > monthlyUnallocatedGross
+    ? null : cardMoney(monthlyUnallocatedGross - monthlyBookedExceptionFees);
+  return { monthlyUnallocatedGross, monthlyPending, monthlyBookedExceptionFees, bookedExceptionFees, unexplainedDifference };
+}
 
 export function formatCardSettlementRate(monthlyCardGross: number, monthlySettledGross: number) {
   if (monthlyCardGross <= 0) return "-";

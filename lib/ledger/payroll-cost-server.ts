@@ -1,6 +1,7 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
+import { cardMoney } from "@/lib/ledger/card-settlements";
 import { needsPayrollEstimate, resolveLedgerPayrollCost, type LedgerPayrollCost, type PayrollEstimateSource } from "@/lib/ledger/payroll-cost";
 
 // The Payroll engine is heavy, so a month's estimate is reused for a short time by
@@ -32,7 +33,7 @@ export function loadPayrollEstimate(month: string, now = Date.now()) {
   const promise = computePayrollEstimate(month);
   estimateCache.set(month, { at: now, promise });
   // A failed estimate is not cached.
-  void promise.then((result) => { if (!result.ok) estimateCache.delete(month); });
+  void promise.then((result) => { if (!result.ok && estimateCache.get(month)?.promise === promise) estimateCache.delete(month); });
   return promise;
 }
 
@@ -47,7 +48,7 @@ export async function loadLedgerPayrollCost(month: string): Promise<LedgerPayrol
   for (const result of [batchResult, firstBatchResult, recognitionResult]) if (result.error) throw result.error;
   const batch = batchResult.data ? { status: batchResult.data.status, actualCompanyCostTotal: batchResult.data.actual_company_cost_total } : null;
   const firstPayrollMonth = firstBatchResult.data?.payroll_month ? String(firstBatchResult.data.payroll_month).slice(0, 7) : null;
-  const recognizedAmount = (recognitionResult.data ?? []).reduce((sum, row) => sum + Number(row.amount) * Number(row.economic_effect_sign ?? 1), 0);
+  const recognizedAmount = cardMoney((recognitionResult.data ?? []).reduce((sum, row) => sum + Number(row.amount) * Number(row.economic_effect_sign ?? 1), 0));
   const estimate = needsPayrollEstimate(batch, month, firstPayrollMonth) ? await loadPayrollEstimate(month) : null;
   return resolveLedgerPayrollCost({ month, batch, firstPayrollMonth, recognizedAmount, estimate });
 }

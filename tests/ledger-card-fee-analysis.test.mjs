@@ -36,9 +36,9 @@ const pct = rate => (rate * 100).toFixed(2);
 
 test('estimate keeps the provisional voucher apart from an official confirmation', () => {
   const e = october();
-  assert.deepEqual([e.gross, e.confirmedFee, e.unconfirmedEstimate, e.currentEstimate], [192125640, 0, 5699112, 5699112]);
-  assert.equal(pct(e.rate), '2.97');
-  assert.deepEqual([e.manualExpenseTotal, e.manualCoveredEstimate, e.unrecognizedEstimate, e.provisionalManualOnly, e.duplicateRisk], [5699112, 5699112, 0, true, false]);
+  assert.deepEqual([e.gross, e.confirmedFee, e.unconfirmedPrincipal, e.unconfirmedEstimate, e.currentEstimate], [192125640, 0, 5699112, null, null]);
+  assert.equal(e.rate, null);
+  assert.deepEqual([e.manualExpenseTotal, e.manualCoveredEstimate, e.unrecognizedEstimate, e.provisionalManualOnly, e.duplicateRisk], [5699112, 5699112, null, true, false]);
   assert.ok(!('scenarios' in e) && !('rangeStatus' in e), 'reference-rate comparison removed');
   const dup = buildCardFeeEstimate({ monthCardGross: 200000000, currentOutstanding: 0, historicalConfirmedFee: 0, monthEndFee: 4300000, hasClosure: true, manualExpenses: [{ id: 1, amount: 4300000, memo: null }] });
   assert.equal(dup.duplicateRisk, true);
@@ -97,14 +97,12 @@ const BANNED = /자동 확정 대기|익월 카드입금 처리 중 자동 확�
 test('October card: plain cost wording, no store-average note, tidy settlement detail and history', () => {
   const html = render('ko');
   const has = fragment => assert.ok(html.includes(fragment), fragment);
-  has('<span>잠정 정산 차액</span><strong>5.699.112 ₫</strong>');
-  // Rate KPI has no sub-text; the store average lives in the history block only.
-  has('<span>잠정 차액률</span><strong>2.97%</strong></article>');
+  assert.doesNotMatch(html.slice(0, html.indexOf('📈')), /잠정 차액률|확정 수수료율/);
   assert.doesNotMatch(html.slice(0, html.indexOf('📈')), /매장 평균|kpiNote/);
   // Cost state in plain words, no voucher term or id in the default view.
   has('<dl class="feeState"><div><dt>비용 처리</dt><dd>임시 비용 반영 · 5.699.112 ₫</dd></div><div><dt>정산 상태</dt><dd class="feeStateReview">확인 필요</dd></div></dl>');
   assert.doesNotMatch(html, /수기 전표|수기 비용 전표|#4119|\[잠정 추정/);
-  has('같은 금액이 자동 확정으로 다시 비용 처리되지 않도록 보호됩니다.');
+  has('이미 기록한 추정 비용은 추가 수수료 비용에 다시 포함하지 않습니다.');
   // Settlement detail: collapsed, four amounts only.
   has('<details class="feeDetails"><summary>정산 상세</summary>');
   assert.doesNotMatch(html, /<details[^>]* open/);
@@ -157,7 +155,7 @@ test('confirmed month and a month without data use the same plain wording', () =
 
 test('Vietnamese card and history have no Korean text', () => {
   const html = render('vi');
-  for (const label of ['Chênh lệch quyết toán tạm tính', '<dt>Chi phí</dt><dd>Ghi chi phí tạm · 5.699.112 ₫</dd>', '<dt>Trạng thái quyết toán</dt><dd class="feeStateReview">Cần kiểm tra</dd>', '<summary>Chi tiết quyết toán</summary>', '<span>Trung bình</span><strong>2.11%</strong>', '<small>(T8/2026)</small>', '>T10/2026<', 'Tạm tính · không tính TB', 'Tham khảo · 1 ngày bán thẻ'])
+  for (const label of ['Chi phí ước tính đã ghi sổ được loại khỏi chi phí phí thẻ bổ sung.', '<dt>Chi phí</dt><dd>Ghi chi phí tạm · 5.699.112 ₫</dd>', '<dt>Trạng thái quyết toán</dt><dd class="feeStateReview">Cần kiểm tra</dd>', '<summary>Chi tiết quyết toán</summary>', '<span>Trung bình</span><strong>2.11%</strong>', '<small>(T8/2026)</small>', '>T10/2026<', 'Tạm tính · không tính TB', 'Tham khảo · 1 ngày bán thẻ'])
     assert.ok(html.includes(label), label);
   // No memo is shown any more, so the whole Vietnamese view is free of Korean.
   assert.doesNotMatch(html, /[가-힣]/);
@@ -172,7 +170,8 @@ test('settlement block: statuses, numbers and the single confirmation; October e
   const view = (props, lang = 'ko') => renderToStaticMarkup(React.createElement(mod.default, { lang, onSettle: () => {}, ...props }));
   // Awaiting confirmation (next-month deposit linked): numbers + checkbox + one button, no typed amount.
   const ready = view({ fee: { ...fee, settlementStatus: 'awaiting_confirmation' }, canSettle: true });
-  for (const part of ['<dt>정산 상태</dt><dd>확인 대기</dd>', '<dt>전월 카드매출</dt><dd>100.000.000 ₫</dd>', '<dt>실제 입금 반영액</dt><dd>97.850.000 ₫</dd>', '<dt>남은 정산 차액</dt><dd>2.150.000 ₫</dd>', '<dt>예상 수수료율</dt><dd>2.15%</dd>', '이 달 카드대금이 모두 입금된 것을 확인했습니다.', '>카드수수료 확정</button>']) assert.ok(ready.includes(part), part);
+  for (const part of ['<dt>정산 상태</dt><dd>확인 대기</dd>', '<dt>선택월 카드매출</dt><dd>100.000.000 ₫</dd>', '<dt>실제 입금 반영액</dt><dd>97.850.000 ₫</dd>', '<dt>현재 정산대기 잔액</dt><dd>2.150.000 ₫</dd>', '이 달 카드대금이 모두 입금된 것을 확인했습니다.', '>카드수수료 확정</button>']) assert.ok(ready.includes(part), part);
+  assert.doesNotMatch(ready, /예상 수수료율|2\.15%/);
   assert.match(ready, /<button type="button" class="primary" style="width:100%" disabled="">카드수수료 확정<\/button>/, 'disabled until ticked');
   assert.doesNotMatch(ready, /<input[^>]*type="(number|text)"/, 'fee amount and rate are never typed');
   assert.doesNotMatch(ready, /<details/);
@@ -186,7 +185,7 @@ test('settlement block: statuses, numbers and the single confirmation; October e
   assert.doesNotMatch(notLinked, /카드수수료 확정<\/button>/);
   // VI wording.
   const vi = view({ fee: { ...fee, settlementStatus: 'awaiting_confirmation' }, canSettle: true }, 'vi');
-  for (const part of ['Chờ xác nhận', 'Tôi đã kiểm tra toàn bộ tiền thẻ của tháng này đã về.', '>Xác nhận phí thẻ</button>', 'Doanh thu thẻ tháng trước']) assert.ok(vi.includes(part), part);
+  for (const part of ['Chờ xác nhận', 'Tôi đã kiểm tra toàn bộ tiền thẻ của tháng này đã về.', '>Xác nhận phí thẻ</button>', 'Doanh thu thẻ tháng đã chọn']) assert.ok(vi.includes(part), part);
   assert.doesNotMatch(vi, /[가-힣]/);
   // October after the one-off record: estimate exception, details view, no settlement controls.
   const exception = view({ fee: { ...fee, estimate: october(), currentOutstanding: 5699112, settlementStatus: 'estimate_exception', estimateException: { amount: 5699112, reason: 'x', recordedAt: '2026-11-08T00:00:00Z' } }, canSettle: false });
@@ -194,7 +193,7 @@ test('settlement block: statuses, numbers and the single confirmation; October e
   assert.doesNotMatch(exception, /카드수수료 확정<\/button>|type="checkbox"|같은 금액이 자동 확정으로/);
   // Confirmed month: done, no controls.
   const done = view({ fee: { ...fee, currentOutstanding: 0, closure: { confirmed_at: '2026-09-05T03:00:00Z', finalization_business_date: '2026-09-05' }, finalConfirmedFee: 2150000, monthEndFee: 2150000, settlementStatus: 'confirmed' }, canSettle: false });
-  assert.ok(done.includes('<dd class="feeStateDone">확정 완료 · 자동 · '));
+  assert.ok(done.includes('<dd class="feeStateDone">확정 완료 · '));
   assert.doesNotMatch(done, /카드수수료 확정<\/button>/);
 });
 

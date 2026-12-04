@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useState, type RefObject } from "react";
 import { BarSheet, primaryButtonStyle, secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
+import { getBusinessDate } from "@/lib/common/business-time";
+import type { LedgerPayrollCost } from "@/lib/ledger/payroll-cost";
+import { buildProvisionalOperatingProfit } from "@/lib/ledger/provisional-operating-profit";
 import styles from "./entries.module.css";
 
 type Issue = { code: string; count?: number; amount?: number };
@@ -12,7 +15,8 @@ type CloseReport = {
   expense?: { cardAttributionAdjustment: number };
   revenueReclassification?: { salesAmount: number; paymentSwitchAmount: number; balanceAdjustmentRemainder?: number; netReceipts: number };
 };
-type Check = { month?: string; state: "open" | "closed" | "reopened"; preflight?: Preflight; summary?: CloseReport; currentSummary?: CloseReport };
+type Check = { month?: string; state: "open" | "closed" | "reopened"; preflight?: Preflight; summary?: CloseReport; currentSummary?: CloseReport;
+  recognizedPayroll?: number; previousClosure?: { summarySnapshot?: CloseReport } };
 
 const issueNames: Record<string, [string, string]> = {
   PAYMENT_VERIFICATION_UNRESOLVED: ["결제 미확인 입고", "Hàng nhập chưa xác minh thanh toán"],
@@ -67,6 +71,7 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [payrollRead, setPayrollRead] = useState<{ month: string; cost: LedgerPayrollCost | null } | null>(null);
   const monthNumber = Number(month.slice(5, 7));
   const reclose = revision !== null;
 
@@ -86,6 +91,19 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
   }, [month, vi]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    // A closeable month is in the past. Its optional payroll estimate does not gate preflight.
+    if (month >= getBusinessDate().slice(0, 7)) return;
+    const controller = new AbortController();
+    void fetch(`/api/admin/ledger/payroll-cost?month=${month}`, { cache: "no-store", signal: controller.signal })
+      .then(async response => {
+        const body = response.ok ? await response.json() as LedgerPayrollCost : null;
+        if (!controller.signal.aborted) setPayrollRead({ month, cost: body?.month === month ? body : null });
+      })
+      .catch(() => { if (!controller.signal.aborted) setPayrollRead({ month, cost: null }); });
+    return () => controller.abort();
+  }, [month]);
 
   // RECURRING_NOT_SYNCED: book this month's recurring expenses (e.g. rent) through the
   // sync RPC, then re-run the preflight. No fund movement is created.
@@ -145,6 +163,14 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
   const result = report?.operatingResult;
   const pos = report?.revenue;
   const cardAttribution = report?.expense?.cardAttributionAdjustment;
+  const management = result?.otherIncome === undefined || month >= getBusinessDate().slice(0, 7) ? null : buildProvisionalOperatingProfit({
+    isCurrentMonth: false,
+    summary: { income: result.revenue + result.otherIncome, otherIncome: result.otherIncome, expense: result.expense,
+      operatingProfit: result.incomeInclusiveProfit ?? result.operatingProfit + result.otherIncome, recognizedPayroll: check?.recognizedPayroll },
+    payroll: payrollRead?.month === month ? payrollRead.cost : null,
+    payrollLoading: payrollRead?.month !== month,
+    previousCard: null, currentCard: null,
+  });
   const reportRows = result && revenue ? [
     ...(pos ? [[vi ? "Doanh thu POS" : "POS 판매매출", pos.cash + pos.transfer + pos.card + pos.other] as const] : []),
     ...(pos?.adjustment ? [[vi ? "Điều chỉnh doanh thu hiện có" : "기존 매출 조정", pos.adjustment] as const] : []),
@@ -153,8 +179,9 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
     [vi ? "Thu nhập khác" : "기타 수입", result.otherIncome],
     [vi ? "Chi phí" : "비용", result.expense],
     ...(cardAttribution ? [[vi ? "Điều chỉnh phí thẻ theo tháng doanh thu (trong chi phí)" : "카드수수료 매출월 귀속 조정 (비용에 포함)", cardAttribution] as const] : []),
-    [vi ? "Lợi nhuận từ doanh thu" : "매출 기준 영업이익", result.operatingProfit],
-    [vi ? "Lợi nhuận gồm thu nhập khác" : "기타 수입 포함 이익", result.incomeInclusiveProfit],
+    [vi ? "Lợi nhuận sổ cái theo doanh thu bán hàng" : "원장 영업이익 · 판매매출 기준", result.operatingProfit],
+    [vi ? "Lợi nhuận sổ cái gồm thu nhập khác" : "원장 손익 · 기타수입 포함", result.incomeInclusiveProfit],
+    ...(check?.previousClosure?.summarySnapshot ? [[vi ? "Lợi nhuận theo doanh thu của bản chốt trước" : "이전 마감 영업이익 · 판매매출 기준", check.previousClosure.summarySnapshot.operatingResult.operatingProfit] as const] : []),
     [vi ? "Thực thu thuần" : "순수입금", revenue.netReceipts],
     ...(revenue.balanceAdjustmentRemainder ? [[vi ? "Phần còn lại trong điều chỉnh số dư" : "잔액 조정으로 남은 금액", revenue.balanceAdjustmentRemainder] as const] : []),
     ...(revenue.paymentSwitchAmount ? [[vi ? "Chuyển phương thức thanh toán" : "결제수단 변경", revenue.paymentSwitchAmount] as const] : []),
@@ -204,11 +231,22 @@ export default function MonthCloseSheet({ month, revision, vi, onClose, onClosed
           </div>)}
         </div>
       </section> : null}
+      {management ? <section className={styles.closeCheckCard}>
+        <h3 className={styles.closeCheckHeading}>{vi ? "Lợi nhuận quản trị · gồm thu nhập khác" : "관리용 손익 · 기타수입 포함"}</h3>
+        <div className={styles.closeCheckRow}>
+          <span>{vi ? "Theo số liệu hiện tại" : "현재 기준"}</span>
+          <strong>{management.operatingProfit === null
+            ? management.payroll.status === "loading" ? (vi ? "Đang tải chi phí lương…" : "급여비용 조회 중…") : (vi ? "Cần kiểm tra chi phí lương" : "급여비용 확인 필요")
+            : `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(management.operatingProfit)} ₫`}</strong>
+        </div>
+        <p>{vi ? "Lợi nhuận trong bản chốt lấy theo doanh thu bán hàng tại thời điểm chốt. Chỉ số quản trị gồm thu nhập khác và chi phí lương chưa ghi sổ. Phí thẻ chưa xác nhận của tháng trước chưa được tính thêm." : "마감본에는 마감 당시 판매매출 기준 영업이익을 저장합니다. 관리용 손익은 기타수입과 미반영 인건비를 포함하며 지난달 미확정 카드수수료를 추가 차감하지 않습니다."}</p>
+        {management.payroll.status === "review_required" ? <p>{vi ? "Cần kiểm tra chi phí lương" : "급여비용 검토 필요"}</p> : null}
+      </section> : null}
       {blockers.some(issue => issue.code === "RECURRING_NOT_SYNCED") ? <div className={styles.closeNoticeCard}>
         <p>{vi ? "Chi phí định kỳ (ví dụ tiền thuê) của tháng này chưa được ghi nhận. Ghi nhận chỉ tạo chi phí phát sinh, không tạo dòng tiền, tiền trả trước hay quỹ dự phòng." : "이번 달 정기비용(예: 임대료)이 아직 비용으로 반영되지 않았습니다. 반영은 발생 비용만 기록하며 자금 이동·선납금·준비금은 바뀌지 않습니다."}</p>
         <button type="button" className={styles.monthCloseAction} disabled={busy} onClick={() => void syncRecurring()}>{vi ? "Ghi nhận chi phí định kỳ" : "정기비용 반영"}</button>
       </div> : null}
-      {warnings.some(issue => issue.code === "CARD_FEE_PENDING") ? <p>{vi ? "Phí thẻ sẽ được xác nhận tự động khi ghi nhận tiền thẻ tháng sau." : "익월 카드입금 처리 중 자동 확정됩니다."}</p> : null}
+      {warnings.some(issue => issue.code === "CARD_FEE_PENDING") ? <p>{vi ? "Phí thẻ được ghi nhận vào tháng bán hàng sau khi kiểm tra khoản tiền về cuối cùng và quản trị viên xác nhận quyết toán." : "마지막 입금 확인 및 관리자 정산 확정 후 해당 매출월에 반영됩니다."}</p> : null}
       <div className={styles.closeNoticeCard}>
         {reclose ? <p>{vi ? `Bản chốt lần ${revision} được lưu trong lịch sử.` : `${revision}차 마감본은 이력으로 보존됩니다.`}</p> : null}
         <p>{vi ? "Sau khi chốt, việc sửa sổ sẽ bị hạn chế." : "마감 후에는 장부 수정이 제한됩니다."}</p>

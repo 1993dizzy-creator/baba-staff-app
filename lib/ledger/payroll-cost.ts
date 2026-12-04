@@ -12,7 +12,7 @@
 // The P&L adds only `adjustment` on top of what the ledger already recognized, so
 // predicted and finalized can never both be counted.
 
-export type PayrollCostStatus = "finalized" | "predicted" | "not_tracked" | "unavailable";
+export type PayrollCostStatus = "finalized" | "predicted" | "not_tracked" | "unavailable" | "review_required";
 
 export type LedgerPayrollCost = {
   month: string;
@@ -20,12 +20,12 @@ export type LedgerPayrollCost = {
   // Payroll cost the month's P&L should carry (null when unavailable).
   amount: number | null;
   // Already in ledger expense: confirmed payroll_completed_batch recognitions.
-  recognizedAmount: number;
+  recognizedAmount: number | null;
   // Extra expense to add on top of the ledger (null when unavailable).
   adjustment: number | null;
   batchStatus: string | null;
   reviewCount?: number;
-  reason?: "PAYROLL_ESTIMATE_FAILED" | "PAYROLL_CALCULATION_UNAVAILABLE";
+  reason?: "PAYROLL_ESTIMATE_FAILED" | "PAYROLL_CALCULATION_UNAVAILABLE" | "PAYROLL_RECOGNITION_MISMATCH" | "PAYROLL_BATCH_COST_UNAVAILABLE" | "PAYROLL_COST_LOAD_FAILED";
 };
 
 export type PayrollBatchSource = { status: string | null; actualCompanyCostTotal: number | string | null } | null;
@@ -57,21 +57,28 @@ export function resolveLedgerPayrollCost(input: {
   const { month, batch, recognizedAmount } = input;
   const batchStatus = batch?.status ?? null;
   if (batch?.status === "completed") {
-    const amount = finiteNumber(batch.actualCompanyCostTotal) ?? recognizedAmount;
-    return { month, status: "finalized", amount, recognizedAmount, adjustment: Math.max(0, amount - recognizedAmount), batchStatus };
+    const amount = finiteNumber(batch.actualCompanyCostTotal);
+    if (amount === null || amount < 0) {
+      return { month, status: "review_required", amount: null, recognizedAmount, adjustment: null, batchStatus, reason: "PAYROLL_BATCH_COST_UNAVAILABLE" };
+    }
+    const difference = Math.round((amount - recognizedAmount) * 1000) / 1000;
+    if (difference !== 0) {
+      return { month, status: "review_required", amount, recognizedAmount, adjustment: Math.max(0, difference), batchStatus, reason: "PAYROLL_RECOGNITION_MISMATCH" };
+    }
+    return { month, status: "finalized", amount, recognizedAmount, adjustment: 0, batchStatus };
   }
   if (!payrollTrackedForMonth(month, input.firstPayrollMonth)) {
     return { month, status: "not_tracked", amount: recognizedAmount, recognizedAmount, adjustment: 0, batchStatus };
   }
   const estimate = input.estimate;
-  if (!estimate || !estimate.ok) {
+  if (!estimate || !estimate.ok || !Number.isFinite(estimate.companyCost) || estimate.companyCost < 0) {
     return { month, status: "unavailable", amount: null, recognizedAmount, adjustment: null, batchStatus, reason: "PAYROLL_ESTIMATE_FAILED" };
   }
   if (estimate.unavailableCount > 0) {
     return { month, status: "unavailable", amount: null, recognizedAmount, adjustment: null, batchStatus, reviewCount: estimate.reviewCount, reason: "PAYROLL_CALCULATION_UNAVAILABLE" };
   }
   return {
-    month, status: "predicted", amount: estimate.companyCost, recognizedAmount,
+    month, status: estimate.reviewCount > 0 || recognizedAmount > estimate.companyCost ? "review_required" : "predicted", amount: estimate.companyCost, recognizedAmount,
     // A batch in progress (paying) adds nothing yet: the whole predicted cost stays,
     // and paid salaries are cash movements, not expense.
     adjustment: Math.max(0, estimate.companyCost - recognizedAmount), batchStatus, reviewCount: estimate.reviewCount,

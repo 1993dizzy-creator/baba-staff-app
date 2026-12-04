@@ -14,12 +14,12 @@ const cardCode = compile('lib/ledger/card-settlement-data.ts');
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if (columns === 'type,amount,economic_effect_sign,category_id' || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+    if ((columns === 'type,amount,economic_effect_sign,category_id' || columns === 'type,amount,economic_effect_sign,category_id,source_type') || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
       return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
   }
-  if (table === 'ledger_card_reconciliation_lines' && columns.includes('sale:')) return 'priorCardDeposits';
+  if (table === 'ledger_card_reconciliation_lines' && columns.includes('sale:')) return columns.includes('reconciliation:') ? 'priorCardDeposits' : 'matchedSiblings';
   if (table === 'ledger_movements') return is('transaction.type', 'opening') ? 'opening' : 'movements';
   if (table === 'ledger_reserve_plans') return 'reservePlans';
   if (table === 'ledger_reserve_entries') return 'reserveEntries';
@@ -57,7 +57,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
         const kind = queryKind(table, columns, filters);
         const call = { table, columns, kind, filters: [...filters], orders: [...orders], from, to };
         calls.push(call);
-        if (kind === failKind && from >= 1000) return { data: null, error: { code: 'PAGE_FAILED', kind } };
+        if (kind === failKind && (from >= 1000 || kind === 'matchedSiblings')) return { data: null, error: { code: 'PAGE_FAILED', kind } };
         const rows = (tables[table] ?? []).filter(matches).sort((a, b) => {
           for (const [key, ascending] of orders) {
             const left = value(a, key), right = value(b, key);
@@ -97,6 +97,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
   new Function('require', 'module', 'exports', cardCode)(name => {
     if (name === '@/lib/supabase/server') return { supabaseServer: db };
     if (name === '@/lib/ledger/card-settlements') return cardFunctions;
+    if (name === '@/lib/ledger/card-difference-attribution') return require('../../lib/ledger/card-difference-attribution.ts');
     throw Error('Unexpected card dependency ' + name);
   }, cardModule, cardModule.exports);
   const dependencies = {
@@ -108,6 +109,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
     '@/lib/ledger/entries': { buildLedgerEntries: (...args) => {spies.entries++;return entriesModule.buildLedgerEntries(...args);}, buildReserveLedgerEntries: (...args) => {spies.reserveEntries++;return entriesModule.buildReserveLedgerEntries(...args);} },
     '@/lib/ledger/card-settlement-data': cardModule.exports,
     '@/lib/ledger/card-settlements': cardFunctions,
+    '@/lib/ledger/card-difference-attribution': require('../../lib/ledger/card-difference-attribution.ts'),
     '@/lib/common/business-time': {
       getBusinessDate: () => businessDate,
       getBusinessMonthEndBoundary(month) {

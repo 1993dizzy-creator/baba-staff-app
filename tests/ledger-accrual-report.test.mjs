@@ -186,13 +186,14 @@ test('route builds the accrual view only for the dashboard scope', () => {
   assert.equal((route.match(/from\("ledger_reserve_entries"\)/g) || []).length, 1);
 });
 
-test('dashboard page: accrual check is its own card and sheet; the KPI operating-profit sheet is unchanged', () => {
+test('dashboard page keeps the accrual checks separate from the management P&L detail rows', () => {
   const page = readFileSync('app/(protected)/admin/ledger/page.tsx', 'utf8');
   const compact = page.replace(/\s+/g, '');
   const body = compact.slice(compact.indexOf('functionDashboardReport('), compact.indexOf('functionOperatingProfitSheet('));
   assert.ok(body.indexOf('<AccrualCheckCard') > body.indexOf('copy.cashFlow}'), 'after the cash flow card');
   const sheet = compact.slice(compact.indexOf('functionOperatingProfitSheet('), compact.indexOf('functionKpiCard('));
-  assert.doesNotMatch(sheet, /accrual/i);
+  assert.doesNotMatch(sheet, /<AccrualDetails|accrual\.technical/);
+  assert.match(sheet, /copy\.closedProfit\(snapshot\.revision\)/);
   // Korean and Vietnamese copy carry the same keys.
   const keys = lang => [...page.slice(page.indexOf(`  ${lang}: {`), page.indexOf('  },', page.indexOf(`  ${lang}: {`))).matchAll(/^ {4}(\w+):/gm)].map(match => match[1]);
   assert.deepEqual(keys('vi'), keys('ko'));

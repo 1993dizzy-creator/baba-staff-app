@@ -6,9 +6,7 @@ import styles from "./card-settlements.module.css";
 // state, collapsed breakdown and the explicit card payment settlement step (the page posts it).
 // CardFeeHistory shows actual historical rates by sale month.
 export type CardFeeEstimateView = {
-  gross: number; confirmedFee: number; unconfirmedEstimate: number; currentEstimate: number; rate: number | null;
-  manualExpenses: { id: number; amount: number; memo: string | null }[];
-  manualExpenseTotal: number; manualCoveredEstimate: number; unrecognizedEstimate: number; duplicateRisk: boolean; provisionalManualOnly: boolean;
+  gross: number; manualExpenseTotal: number; duplicateRisk: boolean; provisionalManualOnly: boolean;
 };
 export type CardFeeHistoryView = {
   months: { month: string; gross: number; saleDays: number; status: "confirmed" | "provisional" | "estimate_exception" | "pending" | "open" | "partial"; fee: number | null; rate: number | null }[];
@@ -16,7 +14,7 @@ export type CardFeeHistoryView = {
 };
 export type CardFeeView = {
   month: string; monthClosed: boolean; autoStatus?: string; historicalConfirmedFee: number; monthEndFee: number; currentOutstanding: number;
-  projectedTotalFee: number; finalConfirmedFee: number | null; remainingRate: number | null; confirmedRate: number | null;
+  finalConfirmedFee: number | null;
   closure: { confirmed_at: string; finalization_business_date?: string | null } | null; estimate?: CardFeeEstimateView; feeHistory?: CardFeeHistoryView;
   // Derived on every read: next-month first deposit starts "awaiting_confirmation"; nothing is booked automatically.
   settlementStatus?: "current_month" | "no_card_sales" | "awaiting_deposit" | "awaiting_confirmation" | "confirmed" | "review_required" | "estimate_exception";
@@ -25,18 +23,19 @@ export type CardFeeView = {
 type SettlementStatus = NonNullable<CardFeeView["settlementStatus"]>;
 const text = {
   ko: {
-    estimated: "잠정 정산 차액", confirmedKpi: "확정 수수료", rate: "잠정 차액률", confirmedRate: "확정 수수료율", storeAverage: "매장 평균", collecting: "집계 중",
+    confirmedKpi: "확정 수수료", confirmedRate: "확정 수수료율", collecting: "집계 중",
+    pendingNote: "미확정 잔액은 추가 수수료 비용에 포함하지 않습니다. 마지막 입금 확인 및 관리자 정산 확정 후 해당 매출월에 반영됩니다.",
     costRow: "비용 처리", feeRow: "정산 상태", costConfirmed: "비용 반영 완료", costManual: "임시 비용 반영 · {amount}", costNone: "비용 미반영",
-    feeConfirmed: "확정 완료 · {mode} · {date}", feeUnconfirmed: "미확정", auto: "자동", manualConfirm: "수동",
+    feeConfirmed: "확정 완료 · {date}", feeUnconfirmed: "미확정",
     status_awaiting_deposit: "입금 대기", status_awaiting_confirmation: "확인 대기", status_confirmed: "확정 완료", status_review_required: "확인 필요", status_estimate_exception: "예외 마감 · 추정 기준",
     exceptionKpi: "추정 기준 수수료", exceptionRate: "추정 수수료율",
     exceptionHint: "실제 카드사 수수료를 확인하지 못해 임시 비용 {amount} 기준으로 마감했습니다. 공식 확인된 수수료가 아니며 평균 수수료율에서 제외됩니다.",
     waitingDeposit: "익월 첫 카드입금이 등록되면 확인 대기로 바뀝니다. 그 전에는 수수료를 확정하지 않습니다.",
     notLinked: "익월 입금이 아직 이 달 카드매출에 배분되지 않아 확정할 수 없습니다.",
-    provisionalHint: "같은 금액이 자동 확정으로 다시 비용 처리되지 않도록 보호됩니다. 실제 수수료가 확정되면 차액만 현재 열린 월에서 정정합니다.",
+    provisionalHint: "이미 기록한 추정 비용은 추가 수수료 비용에 다시 포함하지 않습니다.",
     duplicate: "임시 비용과 공식 확정이 겹칠 수 있습니다. 중복 비용 여부를 확인하세요.",
     details: "정산 상세", gross: "카드매출", deposits: "입금 반영", unsettled: "미정산 차액", costAmount: "비용 반영 금액",
-    settleTitle: "카드대금 정산", settleGross: "전월 카드매출", settleDeposits: "실제 입금 반영액", settleFee: "남은 정산 차액", settleRate: "예상 수수료율",
+    settleTitle: "카드대금 정산", settleGross: "선택월 카드매출", settleDeposits: "실제 입금 반영액", settleFee: "현재 정산대기 잔액",
     settleNote: "확정할 때 POS·장부 카드매출을 다시 대조하고 차액을 다시 계산합니다. 수수료는 직접 입력하지 않습니다.",
     settleCheck: "이 달 카드대금이 모두 입금된 것을 확인했습니다.", settleConfirm: "카드수수료 확정",
     history: "역대 카드수수료율", average: "평균", lowest: "최저", highest: "최고",
@@ -45,18 +44,19 @@ const text = {
     historyHint: "카드매출 발생월 기준 · 확정된 달만 평균에 포함",
   },
   vi: {
-    estimated: "Chênh lệch quyết toán tạm tính", confirmedKpi: "Phí đã xác nhận", rate: "Tỷ lệ chênh lệch tạm tính", confirmedRate: "Tỷ lệ phí đã xác nhận", storeAverage: "TB cửa hàng", collecting: "Đang tổng hợp",
+    confirmedKpi: "Phí đã xác nhận", confirmedRate: "Tỷ lệ phí đã xác nhận", collecting: "Đang tổng hợp",
+    pendingNote: "Số dư chưa xác nhận chưa được tính thêm vào chi phí. Phí được ghi nhận vào tháng bán hàng sau khi kiểm tra khoản tiền về cuối cùng và quản trị viên xác nhận quyết toán.",
     costRow: "Chi phí", feeRow: "Trạng thái quyết toán", costConfirmed: "Đã ghi chi phí", costManual: "Ghi chi phí tạm · {amount}", costNone: "Chưa ghi chi phí",
-    feeConfirmed: "Đã xác nhận · {mode} · {date}", feeUnconfirmed: "Chưa xác nhận", auto: "Tự động", manualConfirm: "Thủ công",
+    feeConfirmed: "Đã xác nhận · {date}", feeUnconfirmed: "Chưa xác nhận",
     status_awaiting_deposit: "Chờ tiền về", status_awaiting_confirmation: "Chờ xác nhận", status_confirmed: "Đã xác nhận", status_review_required: "Cần kiểm tra", status_estimate_exception: "Đóng ngoại lệ · theo ước tính",
     exceptionKpi: "Phí theo ước tính", exceptionRate: "Tỷ lệ phí ước tính",
     exceptionHint: "Không xác nhận được phí thực tế của ngân hàng nên tháng này được đóng theo chi phí tạm {amount}. Đây không phải phí đã xác nhận chính thức và không được tính vào tỷ lệ trung bình.",
     waitingDeposit: "Khi có khoản tiền thẻ đầu tiên của tháng sau, trạng thái chuyển sang chờ xác nhận. Trước đó phí không được xác nhận.",
     notLinked: "Tiền về tháng sau chưa được trừ vào doanh thu thẻ tháng này nên chưa thể xác nhận.",
-    provisionalHint: "Số tiền này được bảo vệ để không bị tự động ghi chi phí lần nữa. Khi phí thực tế được xác nhận, chỉ phần chênh lệch được điều chỉnh ở tháng đang mở.",
+    provisionalHint: "Chi phí ước tính đã ghi sổ được loại khỏi chi phí phí thẻ bổ sung.",
     duplicate: "Chi phí tạm có thể trùng với xác nhận chính thức. Hãy kiểm tra chi phí trùng.",
     details: "Chi tiết quyết toán", gross: "Doanh thu thẻ", deposits: "Tiền về đã trừ", unsettled: "Chênh lệch chưa quyết toán", costAmount: "Số tiền đã ghi chi phí",
-    settleTitle: "Quyết toán tiền thẻ", settleGross: "Doanh thu thẻ tháng trước", settleDeposits: "Tiền thực nhận đã trừ", settleFee: "Chênh lệch còn lại", settleRate: "Tỷ lệ phí dự kiến",
+    settleTitle: "Quyết toán tiền thẻ", settleGross: "Doanh thu thẻ tháng đã chọn", settleDeposits: "Tiền thực nhận đã trừ", settleFee: "Số dư đang chờ quyết toán",
     settleNote: "Khi xác nhận, hệ thống đối chiếu lại doanh thu thẻ POS và sổ cái và tính lại chênh lệch. Không nhập phí thủ công.",
     settleCheck: "Tôi đã kiểm tra toàn bộ tiền thẻ của tháng này đã về.", settleConfirm: "Xác nhận phí thẻ",
     history: "Tỷ lệ phí thẻ các tháng", average: "Trung bình", lowest: "Thấp nhất", highest: "Cao nhất",
@@ -90,29 +90,32 @@ export default function CardFeeAnalysis({ fee, lang, notices = [], footer, canSe
   // Unconfirmed past month: the settlement block (numbers + one confirmation) is always visible.
   // A provisional-fee month (October) can never be settled here, so it keeps the detail view instead.
   const showSettlement = (status === "awaiting_deposit" || status === "awaiting_confirmation" || status === "review_required") && !estimate?.provisionalManualOnly;
-  const kpiAmount = estimate?.currentEstimate ?? (confirmed ? fee.finalConfirmedFee ?? 0 : fee.projectedTotalFee);
-  const kpiRate = estimate ? estimate.rate : confirmed ? fee.confirmedRate : fee.remainingRate;
+  const feeConfirmed = confirmed || status === "confirmed";
+  const confirmedAmount = fee.finalConfirmedFee ?? fee.historicalConfirmedFee;
+  const exceptionAmount = fee.estimateException?.amount ?? null;
+  const kpiAmount = feeConfirmed ? confirmedAmount : exceptionAmount;
+  const grossAmount = estimate?.gross ?? 0;
+  const kpiRate = grossAmount > 0 && (feeConfirmed || exception) && kpiAmount !== null ? kpiAmount / grossAmount : null;
   // Two separate facts: whether a cost is booked, and whether the actual fee is confirmed.
   const provisional = !confirmed && Boolean(estimate?.provisionalManualOnly);
-  const costState = confirmed ? t.costConfirmed : provisional ? t.costManual.replace("{amount}", money(estimate!.manualExpenseTotal)) : t.costNone;
-  const feeState = confirmed ? t.feeConfirmed.replace("{mode}", fee.closure?.finalization_business_date ? t.auto : t.manualConfirm)
-    .replace("{date}", new Date(fee.closure!.confirmed_at).toLocaleDateString(lang === "vi" ? "vi-VN" : "ko-KR", { timeZone: "Asia/Ho_Chi_Minh" }))
+  const costState = provisional ? t.costManual.replace("{amount}", money(estimate!.manualExpenseTotal)) : feeConfirmed || fee.historicalConfirmedFee > 0 ? t.costConfirmed : t.costNone;
+  const feeState = confirmed ? t.feeConfirmed.replace("{date}", new Date(fee.closure!.confirmed_at).toLocaleDateString(lang === "vi" ? "vi-VN" : "ko-KR", { timeZone: "Asia/Ho_Chi_Minh" }))
     : status && status !== "current_month" && status !== "no_card_sales" ? t[`status_${status}`] : t.feeUnconfirmed;
   // Settlement detail: the four amounts a user needs. Deposits applied = gross − remainder − booked official fee.
   const bookedFee = confirmed ? fee.finalConfirmedFee ?? 0 : (provisional ? estimate!.manualExpenseTotal : 0) + fee.historicalConfirmedFee;
-  const grossAmount = estimate?.gross ?? 0;
   const depositsApplied = Math.max(0, grossAmount - fee.currentOutstanding - (confirmed ? fee.finalConfirmedFee ?? 0 : fee.historicalConfirmedFee));
   return <div className={styles.feeUnified}>
-    <div className={styles.grid}>
-      <article className={styles.miniCard}><span>{confirmed ? t.confirmedKpi : exception ? t.exceptionKpi : t.estimated}</span><strong>{money(kpiAmount)}</strong></article>
-      <article className={styles.miniCard}><span>{confirmed ? t.confirmedRate : exception ? t.exceptionRate : t.rate}</span><strong>{kpiRate == null ? "-" : percent(kpiRate)}</strong></article>
-    </div>
+    {feeConfirmed || exception ? <div className={styles.grid}>
+      <article className={styles.miniCard}><span>{feeConfirmed ? t.confirmedKpi : t.exceptionKpi}</span><strong>{kpiAmount === null ? "—" : money(kpiAmount)}</strong></article>
+      <article className={styles.miniCard}><span>{feeConfirmed ? t.confirmedRate : t.exceptionRate}</span><strong>{kpiRate == null ? "—" : percent(kpiRate)}</strong></article>
+    </div> : null}
     <dl className={styles.feeState}>
       <div><dt>{t.costRow}</dt><dd>{costState}</dd></div>
       <div><dt>{t.feeRow}</dt><dd className={status === "confirmed" ? styles.feeStateDone : status === "review_required" ? styles.feeStateReview : undefined}>{feeState}</dd></div>
     </dl>
     {exception ? <p className={styles.hint}>{t.exceptionHint.replace("{amount}", money(fee.estimateException?.amount ?? estimate?.manualExpenseTotal ?? 0))}</p>
       : provisional ? <p className={styles.hint}>{t.provisionalHint}</p> : null}
+    {!feeConfirmed && !exception ? <p className={styles.hint}>{t.pendingNote}</p> : null}
     {estimate?.duplicateRisk ? <p role="status" className={styles.validation}>{t.duplicate}</p> : null}
     {notices.map(notice => <p key={notice} role="status" className={styles.validation}>{notice}</p>)}
     {footer}
@@ -122,7 +125,6 @@ export default function CardFeeAnalysis({ fee, lang, notices = [], footer, canSe
         <div><dt>{t.settleGross}</dt><dd>{money(estimate.gross)}</dd></div>
         <div><dt>{t.settleDeposits}</dt><dd>{money(depositsApplied)}</dd></div>
         <div className={styles.feeTotal}><dt>{t.settleFee}</dt><dd>{money(fee.currentOutstanding)}</dd></div>
-        {estimate.gross > 0 ? <div><dt>{t.settleRate}</dt><dd>{percent((fee.historicalConfirmedFee + fee.currentOutstanding) / estimate.gross)}</dd></div> : null}
       </dl>
       {status === "awaiting_deposit" ? <p className={styles.hint}>{t.waitingDeposit}</p>
         : status === "awaiting_confirmation" && !canSettle ? <p className={styles.hint}>{t.notLinked}</p> : null}

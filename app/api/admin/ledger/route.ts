@@ -1,7 +1,8 @@
 import { effectivePartnerEmoji } from "@/lib/partners/emoji";
 import type { PartnerType } from "@/lib/partners/policy";
-import { calculateCardGrossAtMonthEnd, sumCardMoney, calculateSalesReceiptExplanation, type PriorMonthCardDepositAllocation } from "@/lib/ledger/card-settlements";
-import { loadCardRows, loadCardSales, loadCardAllocationLines } from "@/lib/ledger/card-settlement-data";
+import { calculateCardGross, calculateCardGrossAtMonthEnd, cardMoney, sumCardMoney, calculateSalesReceiptExplanation, type PriorMonthCardDepositAllocation } from "@/lib/ledger/card-settlements";
+import { loadCardRows, loadCardSales, loadCardAllocationLines, loadMatchedCardDifference } from "@/lib/ledger/card-settlement-data";
+import { isDepositMonthCardDifference } from "@/lib/ledger/card-difference-attribution";
 import { supabaseServer } from "@/lib/supabase/server";
 import { withInventoryDisplay, loadInventoryProjectionIssues } from "@/lib/ledger/inventory-display";
 import { buildLedgerEntries, buildReserveLedgerEntries, type CandidateRow, type MealCandidateSource, type PartnerLedgerDefault, type TransactionRow } from "@/lib/ledger/entries";
@@ -191,13 +192,17 @@ export async function GET(request: Request) {
       return respond({ ok: true, month, scope: "accounts", fundsView: { month, mode: fundsViewMode, asOf: fundsViewMode === "live" ? now.toISOString() : monthEndCutoffAt, businessDateExclusive: fundsViewMode === "live" ? null : nextMonth }, accounts });
     }
     const profitPromise = dashboardOnly
-      ? loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales", "expense_recognition"]).order("id", { ascending: true }).range(from, to))
+      ? loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id,source_type").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales", "expense_recognition"]).order("id", { ascending: true }).range(from, to))
       : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales"]).order("id", { ascending: true }).range(from, to));
     const recognitionProfitPromise = dashboardOnly ? Promise.resolve(EMPTY_ROWS) : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).eq("type", "expense_recognition").order("id", { ascending: true }).range(from, to));
     // Card gross sales: this month's POS card-bucket sales (business_date scoped), before card-company fees.
     const cardGrossSalesPromise = loadCardSales(monthStart, nextMonth);
     // Actual card deposits: this month's real bank deposits from the card company (deposit_date scoped, not the sale's month).
-    const actualCardDepositsPromise = loadCardRows((from, to) => supabaseServer.from("ledger_card_reconciliations").select("deposit_amount,difference_amount,status").neq("status", "cancelled").gte("deposit_date", monthStart).lt("deposit_date", nextMonth).order("id").range(from, to));
+    const actualCardDepositsPromise = loadCardRows((from, to) => {
+      const deposits = supabaseServer.from("ledger_card_reconciliations");
+      const query = dashboardOnly ? deposits.select("deposit_amount,difference_amount,status,matched_gross_amount") : deposits.select("deposit_amount,difference_amount,status");
+      return query.neq("status", "cancelled").gte("deposit_date", monthStart).lt("deposit_date", nextMonth).order("id").range(from, to);
+    });
     // Earlier sale months, actual selected-month deposits: no estimate from an
     // earlier month's outstanding balance. Every allocation page is read.
     const priorMonthCardDepositsPromise = loadCardRows((from, to) => supabaseServer.from("ledger_card_reconciliation_lines")
@@ -252,7 +257,11 @@ export async function GET(request: Request) {
     const expense = profitRows.filter((row) => row.type === "expense" || row.type === "expense_recognition").reduce((sum,row) => sum + Number(row.amount) * Number(row.economic_effect_sign ?? 1),0);
     const salesOperatingProfit = salesIncome - expense;
     mark("profit_processing");
-    const lines = await loadCardAllocationLines(cardGrossSalesResult.map(row => Number(row.id)));
+    const lines = await loadCardAllocationLines(cardGrossSalesResult.map(row => Number(row.id)), dashboardOnly);
+    const matchedCardDifference = dashboardOnly ? loadMatchedCardDifference(month, cardGrossSalesResult, lines).catch(error => {
+      console.error("[LEDGER_DASHBOARD_CARD_ATTRIBUTION_FAILED]", error);
+      return null;
+    }) : null;
     mark("card_allocations_read");
     const cardGross = calculateCardGrossAtMonthEnd(cardGrossSalesResult, lines, monthStart, nextMonth);
     const cardGrossSales = cardGross.monthlyCardGross;
@@ -361,6 +370,24 @@ export async function GET(request: Request) {
     if (dashboardOnly) {
       const [reportCategoriesResult, accrualCorrectionsResult] = await accrualInputsPromise!;
       if (reportCategoriesResult.error) throw reportCategoriesResult.error;
+      const attributed = await matchedCardDifference;
+      const recognizedCosts = (profitResult.data ?? []) as Array<{ type: string; source_type?: string; amount: number | string; economic_effect_sign?: number | string | null }>;
+      const recognizedDifference = cardMoney(recognizedCosts.filter(row => (row.type === "expense" || row.type === "expense_recognition") && isDepositMonthCardDifference(row.source_type)).reduce((sum, row) => sum + signedAmount(row), 0));
+      const recognizedPayroll = cardMoney(recognizedCosts.filter(row => row.type === "expense_recognition" && row.source_type === "payroll_completed_batch").reduce((sum, row) => sum + signedAmount(row), 0));
+      const currentGross = calculateCardGross(cardGrossSalesResult, lines, monthStart, nextMonth);
+      const matchedDepositGross = sumCardMoney(actualCardDepositsResult.filter(row => row.status === "matched").map(row => "matched_gross_amount" in row ? Number(row.matched_gross_amount ?? 0) : 0));
+      const fifoSaleAllocations = lines.some(line => line.reconciliation?.status === "auto_allocated");
+      const currentSummary = { ...reportingSummary, recognizedPayroll,
+        cardFeePending: cardFeePending && (fifoSaleAllocations || currentGross.monthlyCardGross > currentGross.monthlySettledGross),
+        cardAttributionAdjustment: attributed === null ? null : cardMoney(attributed - recognizedDifference) };
+      const cardEstimateInputs = {
+        monthlyCardGross: currentGross.monthlyCardGross,
+        monthlySettledGross: currentGross.monthlySettledGross,
+        monthlySettlementDifference: attributed,
+        actualDifferenceRate: matchedDepositGross > 0 ? cardSettlementDifference / matchedDepositGross : null,
+        hasFifo: fifoSaleAllocations || actualCardDepositsResult.some(row => row.status === "auto_allocated"),
+        feeFinalized: Boolean(feeClosureResult.data),
+      };
       const monthWindow = [Date.parse(monthStartCutoffAt), Date.parse(monthEndCutoffAt)];
       const accrual = buildAccrualReport({
         categories: reportCategoriesResult.data ?? [],
@@ -369,7 +396,7 @@ export async function GET(request: Request) {
         prepaidRows: transactions,
         businessFundAccountIds,
         reserveEntries: reserveEntryRows.filter((entry) => Date.parse(entry.occurred_at) >= monthWindow[0] && Date.parse(entry.occurred_at) < monthWindow[1]),
-        summary: reportingSummary,
+        summary: currentSummary,
         closeSnapshot: closureResult.data?.summary_snapshot as AccrualCloseSnapshot,
         closeRevision: closureResult.data?.revision == null ? null : Number(closureResult.data.revision),
       });
@@ -385,7 +412,7 @@ export async function GET(request: Request) {
         ok: true, month, scope: "dashboard", accrual,
         fundsView: { month, mode: fundsViewMode, asOf: fundsViewMode === "live" ? now.toISOString() : monthEndCutoffAt, businessDateExclusive: fundsViewMode === "live" ? null : nextMonth },
         salesReceiptExplanation,
-        summary: { ...reportingSummary, actualCashOutflow },
+        summary: { ...currentSummary, actualCashOutflow }, cardEstimateInputs,
         cashReport,
         accounts: accounts.map(({ code, type, is_business_fund, balance, openingBalance }) => ({ code, type, is_business_fund, balance, openingBalance })),
         categories: (categoriesResult.data ?? []).map(({ id, name, kind, parent_id }) => ({ id, name, kind, parent_id })),

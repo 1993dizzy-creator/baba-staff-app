@@ -63,5 +63,6 @@ test("month-close excludes inactive recurring plans and retains card fund snapsh
   assert.match(source,/calculateMonthCloseOperatingSummary\(month, recognized, cardFeeLines\)/);
   assert.match(source,/return \{month,revenue,expense,operatingResult,funds:/);
   assert.match(source,/\.eq\("reconciliation.status","matched"\)/);
-  assert.match(fs.readFileSync("lib/ledger/month-close-operating.ts","utf8"),/card_settlement_difference_reversal/);
+  assert.match(fs.readFileSync("lib/ledger/month-close-operating.ts","utf8"),/isDepositMonthCardDifference\(tx\.source_type\)/);
+  assert.match(fs.readFileSync("lib/ledger/card-difference-attribution.ts","utf8"),/card_settlement_difference_reversal/);
 });

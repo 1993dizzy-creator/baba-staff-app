@@ -22,7 +22,10 @@ const line = (id, saleRow, gross, status = "matched", depositDate = "2026-08-20"
 // Execute the actual GET handler with a read-only query double that applies its filters.
 async function summary(sales, lines, { failAllocations = false, parties = [] } = {}) {
   const queries = [];
-  const db = { from(table) {
+  const db = { async rpc(name) {
+    assert.equal(name, "ledger_revenue_reclass_projection_v1");
+    return { data: null, error: { code: "42883", message: "function public.ledger_revenue_reclass_projection_v1(date, date) does not exist" } };
+  }, from(table) {
     const query = { table, select: "", filters: [], from: 0, to: 999 };
     queries.push(query);
     const chain = {
@@ -63,6 +66,8 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
     require(name) {
       if (name === "@/lib/ledger/dashboard-cash-report") return require("../lib/ledger/dashboard-cash-report.ts");
       if (name === "@/lib/ledger/accrual-report") return require("../lib/ledger/accrual-report.ts");
+      if (name === "@/lib/ledger/effective-revenue") return require("../lib/ledger/effective-revenue.ts");
+      if (name === "@/lib/ledger/effective-revenue-read") return require("../lib/ledger/effective-revenue-read.ts");
       if (name === "@/lib/ledger/manual-entry-policy") return require("../lib/ledger/manual-entry-policy.ts");
       if (name === "@/lib/partners/emoji") return require("../lib/partners/emoji.ts");
       if (name === "@/lib/supabase/server") return { supabaseServer: db };
@@ -77,6 +82,7 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
       if (name === "@/lib/ledger/summary") return require("../lib/ledger/summary.ts");
       if (name === "@/lib/ledger/cash-outflow") return require("../lib/ledger/cash-outflow.ts");
       if (name === "@/lib/ledger/card-settlements") return require("../lib/ledger/card-settlements.ts");
+      if (name === "@/lib/ledger/card-difference-attribution") return require("../lib/ledger/card-difference-attribution.ts");
       if (name === "@/lib/common/business-time") return {
         getBusinessDate: () => "2026-09-15",
         getBusinessMonthEndBoundary: month => {
@@ -90,6 +96,7 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
         const dataCode = ts.transpileModule(readFileSync("lib/ledger/card-settlement-data.ts", "utf8"), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
         vm.runInNewContext(dataCode, { exports: dataExports, require: dependency => {
           if (dependency === "@/lib/ledger/card-settlements") return require("../lib/ledger/card-settlements.ts");
+          if (dependency === "@/lib/ledger/card-difference-attribution") return require("../lib/ledger/card-difference-attribution.ts");
           if (dependency === "@/lib/supabase/server") return { supabaseServer: db };
           throw new Error(`Unexpected data import: ${dependency}`);
         } });

@@ -207,16 +207,17 @@ test("operating profit KPI reuses the summary value and the sign-safe month comp
 
 test("dashboard KPI shows operating profit instead of the fund balance, which stays in the cash-flow card", () => {
   const kpiSection = dashboardCompact.match(/<sectionclassName=\{styles\.kpiGrid\}.*?<\/section>/)![0];
-  assert.match(kpiSection, /<KpiCardicon="📊"label=\{copy\.operatingProfit\}amount=\{report\.kpis\.operatingProfit\}\{\.\.\.signedTrend\(report\.kpis\.operatingProfitChange,copy\)\}action=\{detailButton\}\/>\}<\/section>/);
+  assert.match(kpiSection, /<KpiCardicon="📊"label=\{copy\.managementProfit\}amount=\{operatingResult\.operatingProfit\}/);
+  assert.doesNotMatch(kpiSection, /operatingProfitChange/);
   assert.match(kpiSection, /\{\.\.\.signedTrend\(report\.kpis\.cashDifferenceChange,copy\)\}/);
   assert.doesNotMatch(kpiSection, /🏦|copy\.balance|businessFundBalance/);
   assert.match(dashboardCompact, /<span>\{fundsMode==="live"\?copy\.balance:copy\.monthEndBalance\}<\/span><strong>\{money\(report\.cashFlow\.closingBalance\)\}/);
-  assert.match(dashboardCompact, /label=\{copy\.operatingIncome\}amount=\{report\.profitAndLoss\.income\}/);
-  assert.match(dashboardCompact, /label=\{copy\.operatingExpense\}amount=\{report\.profitAndLoss\.expense\}/);
-  assert.match(dashboardCompact, /label=\{copy\.operatingProfit\}amount=\{report\.profitAndLoss\.operatingProfit\}/);
+  assert.match(dashboardCompact, /label=\{copy\.accrualSales\}amount=\{operatingResult\.recognizedRevenue-operatingResult\.otherIncome\}/);
+  assert.match(dashboardCompact, /label=\{copy\.ledgerExpense\}amount=\{operatingResult\.bookedExpense\}/);
+  assert.match(dashboardCompact, /label=\{copy\.currentLedgerProfit\}amount=\{operatingResult\.ledgerProfit\}/);
   assert.doesNotMatch(dashboardPage, /손익 현황|회계상 수익|회계상 비용|Doanh thu kế toán|Chi phí kế toán|📋/);
   assert.match(dashboardStylesCompact, /\.sectionNote\{[^}]*color:#9ca3af;[^}]*font-size:11px;/);
-  const order = ["copy.operatingProfit}amount={report.kpis.operatingProfit}", "copy.incomeComposition}", "copy.expenseComposition}", "copy.cashFlow}"].map((marker) => dashboardCompact.indexOf(marker));
+  const order = ["copy.managementProfit}amount={operatingResult.operatingProfit}", "copy.incomeComposition}", "copy.expenseComposition}", "copy.cashFlow}"].map((marker) => dashboardCompact.indexOf(marker));
   assert.ok(order.every((index, position) => index > 0 && (position === 0 || index > order[position - 1])), order.join(","));
 });
 
@@ -337,17 +338,21 @@ test("dashboard UI: KPI amount colors, adjacent detail button, shared category c
   assert.match(dashboardCompact, /<spanclassName=\{styles\.comparisonName\}>\{label\}<\/span><strongclassName=\{`\$\{styles\.comparisonAmount\}\$\{amount===null\?styles\.reportPending:expense\?styles\.expenseAmount:""\}`\}>/);
   assert.match(dashboardStylesCompact, /\.expenseAmount\{color:#b4493e;\}/);
   const sheet = dashboardCompact.slice(dashboardCompact.indexOf("functionOperatingProfitSheet("), dashboardCompact.indexOf("functionKpiCard("));
-  const rows = [...sheet.matchAll(/<ReportValue(expense)?label=\{(.*?)\}amount=\{.*?\}(.*?)\/>/g)].map((match) => [match[2], Boolean(match[1]) || /expense/.test(match[3])]);
+  const rows = [...sheet.matchAll(/<ReportValuelabel=\{.*?\}amount=\{([^}]+)\}(.*?)\/>/g)].map((match) => [match[1], /expense$/.test(match[2])]);
   assert.deepEqual(rows, [
-    ["copy.operatingIncome", false],
-    ["copy.ledgerExpense", true],
-    ["`+${payrollLabel(operatingResult,copy)}`", true],
-    ["`+${copy.cardFeeEstimate}`", true],
-    ["copy.provisionalExpense", true],
-    ["copy.provisionalOperatingProfit", false],
-    ["copy.operatingIncome", false],
-    ["copy.operatingExpense", true],
-    ["copy.operatingProfit", false],
+    ["snapshot.snapshotOperatingProfit", false],
+    ["operatingResult.recognizedRevenue-operatingResult.otherIncome", false],
+    ["operatingResult.otherIncome", false],
+    ["operatingResult.bookedExpense", true],
+    ["operatingResult.cardAttributionAdjustment", true],
+    ["operatingResult.salesLedgerProfit", false],
+    ["operatingResult.ledgerProfit", false],
+    ["payroll.amount", false],
+    ["payroll.recognizedAmount", false],
+    ["operatingResult.payrollAdjustment", true],
+    ["operatingResult.estimatedCardFee", true],
+    ["operatingResult.provisionalExpense", true],
+    ["operatingResult.operatingProfit", false],
   ]);
 
   // Month change sits beside the main category name; details carry none.

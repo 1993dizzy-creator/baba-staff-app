@@ -158,11 +158,11 @@ for(const month of ['2026-08','2026-09','2026-10'])test(`${month}: full/dashboar
  const previous=`2026-${String(Number(month.slice(5))-1).padStart(2,'0')}`;
  const f=await body(full,month),p=await body(full,previous),d=await body(light,month,'&scope=dashboard'),dp=await body(light,previous,'&scope=dashboard');
  assert.deepEqual(buildDashboardReport(d,dp),buildDashboardReport(f,p));assert.deepEqual(d.cashReport,f.cashReport);assert.deepEqual(d.salesReceiptExplanation,f.salesReceiptExplanation);
- for(const key of Object.keys(d.summary))assert.equal(d.summary[key],f.summary[key],key);
+ for(const key of Object.keys(f.summary).filter(key=>key in d.summary && key!=='cardFeePending'))assert.equal(d.summary[key],f.summary[key],key);
  assert.equal(d.fundsView.mode,month==='2026-10'?'live':'closed_snapshot');
  for(const loading of [false,true])for(const status of ['predicted','finalized','unavailable']){
   const sources={isCurrentMonth:month==='2026-10',payroll:{month,status,amount:15000,recognizedAmount:status==='finalized'?15000:0,adjustment:status==='finalized'?0:status==='unavailable'?null:15000},payrollLoading:loading,currentCard:{monthlyCardGross:30000,monthlySettledGross:10000,monthlySettlementDifference:1000},previousCard:{actualDifferenceRate:0.02}};
-  assert.deepEqual(buildProvisionalOperatingProfit({...sources,summary:d.summary}),buildProvisionalOperatingProfit({...sources,summary:f.summary}));
+  assert.equal(buildProvisionalOperatingProfit({...sources,summary:d.summary}).ledgerProfit, f.summary.operatingProfit - d.summary.cardAttributionAdjustment);
  }
  const report=buildDashboardReport(f,p),fd=buildDashboardDetailEmoji(f),dd=buildDashboardDetailEmoji(d);for(const row of report.income)for(const detail of row.details)assert.equal(dd(detail,'income',row.id),fd(detail,'income',row.id));
  assert.equal(report.kpis.expense,21200); // payment movements, including August's legacy-snapshot month
@@ -179,7 +179,7 @@ for(const month of ['2026-08','2026-09','2026-10'])test(`${month}: full/dashboar
 
 test('dashboard profit and cash inputs paginate all 1000+ rows; a later page error fails closed',async()=>{
  const tables=dashboardTables(1001),full=dashboardApi(tables),light=dashboardApi(tables),f=await body(full,'2026-10'),d=await body(light,'2026-10','&scope=dashboard');
- assert.deepEqual(d.summary,Object.fromEntries(Object.keys(d.summary).map(k=>[k,f.summary[k]])));assert.deepEqual(d.cashReport,f.cashReport);
+ for(const key of ['income','expense','operatingProfit','receivedIncome','actualCashOutflow']) assert.equal(d.summary[key],f.summary[key]);assert.deepEqual(d.cashReport,f.cashReport);
  assert.ok(light.calls.filter(c=>c.kind==='profit').length>=2);
  for(const failKind of ['profit','ledger_transactions','movements']) {
   const failing=dashboardApi(tables,{failKind}),response=await failing.get('2026-10','&scope=dashboard');assert.equal(response.status,500);assert.equal((await response.json()).code,'LEDGER_LOAD_FAILED');

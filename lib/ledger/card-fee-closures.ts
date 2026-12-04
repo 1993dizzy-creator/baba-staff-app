@@ -50,6 +50,7 @@ export function buildCardFeeMonthState(input: {
     .map(([saleMonth]) => saleMonth).sort()[0] ?? null;
   // An actual automatic deposit after month end must have paid this month's sales.
   const monthSaleIds = new Set(sales.filter(sale => sale.business_date >= start && sale.business_date < end).map(sale => Number(sale.id)));
+  const hasFifo = lines.some(line => line.reconciliation?.status === "auto_allocated" && monthSaleIds.has(Number(line.pos_card_transaction_id)));
   const hasSettlementDeposit = lines.some(line => line.reconciliation?.status === "auto_allocated" && (line.reconciliation.deposit_date ?? "") >= end && monthSaleIds.has(Number(line.pos_card_transaction_id)));
   const blocker: CardFeeBlocker | null = month > currentMonth ? "future_month"
     : month === currentMonth ? "current_month"
@@ -69,7 +70,6 @@ export function buildCardFeeMonthState(input: {
     outstanding: gross.sales.filter(s => monthOf(s.business_date) === m).reduce((n,s) => n+s.outstandingGrossAmount,0),
     ...(input.provisionalFees?.[m] ? { provisionalFee: input.provisionalFees[m] } : {}),
   })).filter(row => row.gross > 0 && row.outstanding > 0);
-  const remainingRate = monthCardGross > 0 ? currentOutstanding / monthCardGross : null;
   // Business month ends at 03:00 (currentMonth is the business month). The first non-cancelled deposit
   // dated after the month starts the check, even before it is allocated to this month's sales.
   const hasNextMonthDeposit = reconciliations.some(row => row.status !== "cancelled" && row.deposit_date >= end);
@@ -79,20 +79,20 @@ export function buildCardFeeMonthState(input: {
         : input.estimateExceptionMonths?.has(month) ? "estimate_exception"
           : blocker === "provisional_fee" || blocker === "legacy_unallocated_deposits" || blocker === "earlier_month_unconfirmed" ? "review_required"
             // Fully paid by deposits (historical matched differences only): nothing left to confirm.
-            : currentOutstanding <= 0 ? "confirmed"
+            : currentOutstanding <= 0 ? hasFifo ? "review_required" : "confirmed"
               : !hasNextMonthDeposit ? "awaiting_deposit" : "awaiting_confirmation";
   // No rate window any more: an unsettled month simply waits for its settlement step.
   const autoStatus = closure ? "confirmed" : month >= currentMonth ? "current_month"
     : legacy.length ? "review_required" : !monthClosed ? "awaiting_month_close" : "settlement_pending";
   return {
-    autoFeeMonths, remainingRate, autoStatus, settlementStatus,
+    autoFeeMonths, remainingRate: null, autoStatus, settlementStatus, hasFifo,
     confirmedRate: closure && monthCardGross > 0 ? cardMoney(Number(closure.fee_amount)) / monthCardGross : null,
     month,
     hasCardSales: monthCardGross > 0,
     monthCardGross,
     historicalConfirmedFee,
     currentOutstanding,
-    projectedTotalFee: cardMoney(historicalConfirmedFee + currentOutstanding),
+    projectedTotalFee: closure ? cardMoney(historicalConfirmedFee + closureFee) : null,
     closure,
     monthEndFee: closureFee,
     finalConfirmedFee: closure ? cardMoney(historicalConfirmedFee + closureFee) : null,

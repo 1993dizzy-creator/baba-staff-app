@@ -9,8 +9,8 @@ import { reserveBusinessMonth } from "./reserve-recurring.ts";
 //
 // New reserve = allocate entries attributed to the month, except a restore (money put
 // back after a release is not a new reservation). Releases and restores never add back.
-// Closed months keep their figures: v2 entries are always attributed to the open month
-// they were booked in, and the close snapshot's operating profit is used for closed months.
+// The profit input is the current management figure for every close state. V2 entries
+// retain their explicit attribution month even after a close or reopen.
 
 export type ResidualReserveEntry = {
   entry_type: string;

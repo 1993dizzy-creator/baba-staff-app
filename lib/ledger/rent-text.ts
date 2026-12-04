@@ -56,7 +56,6 @@ const ko = {
   // 운영상 잔여이익 card (dashboard)
   residualTitle: "운영상 잔여이익",
   residualNote: "관리 지표 · 회계 이익·현금 아님",
-  residualClosed: (revision: number) => `${revision}차 마감 영업이익 기준`,
   residualUnavailable: "영업이익 확인 후 표시",
 };
 
@@ -116,7 +115,6 @@ const vi: typeof ko = {
   saved: "Đã lưu.",
   residualTitle: "Lợi nhuận còn lại sau quỹ",
   residualNote: "Chỉ số quản lý · không phải lợi nhuận kế toán hay tiền mặt",
-  residualClosed: (revision: number) => `Theo lợi nhuận chốt sổ lần ${revision}`,
   residualUnavailable: "Hiển thị sau khi xác nhận lợi nhuận",
 };
 

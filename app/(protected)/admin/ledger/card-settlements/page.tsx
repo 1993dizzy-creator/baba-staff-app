@@ -4,6 +4,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import { BarSheet } from "@/components/bar/keeping/KeepingUi";
 import { ledgerMonthHref, selectedLedgerMonth } from "@/lib/ledger/month-query";
+import { getBusinessDate } from "@/lib/common/business-time";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
 import styles from "./card-settlements.module.css";
@@ -14,16 +15,18 @@ import CardFeeAnalysis, { CardFeeHistory, type CardFeeEstimateView, type CardFee
 type Account = { id: number; code: string; display_name: string };
 type Sale = { id: number; business_date: string; amount: number; allocatedGrossAmount: number; outstandingGrossAmount: number };
 type Rec = { id: number; deposit_date: string; deposit_amount: number; matched_gross_amount: number; difference_amount: number; status: string; confirmed_at: string | null; confirmed_by: number | null; cancelled_at: string | null; cancelled_by: number | null; cancel_reason: string | null; memo: string | null; destination: { display_name: string } | null };
-type Data = { month:string; accounts: Account[]; sales: Sale[]; monthlySales: Sale[]; priorUnreconciledSales: Sale[]; totalReconciliationCount:number; totalHistoryCount:number; totalCancelledCount:number; reconciliations: Rec[]; summary: { monthlyCardGross: number; monthlyReconciledGross: number; monthlySettledGross:number; monthlyUnreconciledGross: number; totalUnreconciledGross: number; cardPendingBalance: number; actualCardDeposits: number; monthlyUnmatchedDeposits: number; monthlyCompletedGross: number; monthlyCompletedDeposit: number; monthlyCompletedDifference: number; actualDifferenceRate: number | null } };
+type Data = { month:string; accounts: Account[]; sales: Sale[]; monthlySales: Sale[]; priorUnreconciledSales: Sale[]; totalReconciliationCount:number; totalHistoryCount:number; totalCancelledCount:number; reconciliations: Rec[]; summary: { monthlyCardGross: number; monthlyReconciledGross: number; monthlySettledGross:number; monthlyUnreconciledGross: number; totalUnreconciledGross: number; cardPendingBalance: number; monthlyUnallocatedGross: number; monthlyPending: number | null; bookedExceptionFees: number | null; unexplainedDifference: number | null; legacyDepositReviewCount: number; actualCardDeposits: number; monthlyUnmatchedDeposits: number; monthlyCompletedGross: number; monthlyCompletedDeposit: number; monthlyCompletedDifference: number; actualDifferenceRate: number | null } };
 type FeeState = { autoFeeMonths:AutoCardFeeMonth[]; autoStatus:string; remainingRate:number|null; confirmedRate:number|null;  month:string; hasCardSales:boolean; historicalConfirmedFee:number; currentOutstanding:number; projectedTotalFee:number; monthEndFee:number; finalConfirmedFee:number|null; monthClosed:boolean; earlierUnconfirmedMonth:string|null; blockerReason:string|null; canConfirm:boolean; canCancel:boolean; closure:{ id:number; fee_amount:number|string; confirmed_at:string; memo?:string|null; finalization_business_date?:string|null }|null; estimate?:CardFeeEstimateView; feeHistory?:CardFeeHistoryView; settlementStatus?:CardFeeView["settlementStatus"]; estimateException?:CardFeeView["estimateException"] };
 type DepositLine ={ id: number; pos_card_transaction_id: number; allocated_gross_amount: number | string; sale: { id: number; business_date: string; amount: number | string } | null };
-const monthNow = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7);
+const monthNow = () => getBusinessDate().slice(0, 7);
 const money = (n: number) => `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(n)} ₫`;
 const shortDate = (date:string) => `${date.slice(5,7)}/${date.slice(8,10)}`;
 const cardText = {
   ko: {
     title:"카드 정산",previous:"이전",next:"다음",previousMonth:"이전 달",nextMonth:"다음 달",selectMonth:"월 선택",
     cardStatus:"카드 현황",cardSales:"카드매출",monthEndSettled:"월말 정산완료",monthEndUnsettled:"월말 미정산",currentUnsettled:"현재 전체 미정산",
+    monthlyUnallocated:"선택월 현재 미배분액", monthlyPending:"선택월 현재 실제 정산대기", accountPending:"전체 실제 카드대기 계정", allUnallocated:"전체 미배분 총액 (참고)",
+    exceptionBooked:"과거 예외마감 추정 비용 (반영 완료)", discrepancy:"미배분 총액과 계정 잔액의 기타 차이", pendingReview:"미연결·부분입금 및 기타 차이를 확인해주세요.",
     priorUnsettled:"이전월 미정산",posDetail:"POS 상세",
     depositHistory:"카드 입금 내역",deposit:"입금",unsettledCardSales:"미정산 카드매출",noDeposits:"등록된 카드 입금이 없습니다.",
     unmatched:"미연결",partial:"부분 연결",cancelled:"취소",depositTitle:"카드 입금",close:"닫기",
@@ -33,7 +36,7 @@ const cardText = {
     posCardDetail:"POS 카드매출 상세",source:"원본",ledger:"장부",loading:"불러오는 중…",loadingPage:"카드 정산을 불러오는 중…",
     readFailed:"조회 실패",posFailed:"POS 조회 실패",cancelledMessage:"카드 입금을 취소하고 역분개했습니다.",cancelFailed:"취소 실패",
     cancelHint:"카드 입금 기록을 취소합니다. 입금 이동을 역분개하고 반영된 카드매출을 다시 미정산으로 돌립니다. 기록은 취소 이력으로 보존됩니다.",historicalDifferenceCancelHint:"이 입금에 기록된 과거 정산 차액도 함께 역분개됩니다.",
-    cardFee:"카드 수수료",feeCurrentMonthHint:"이번 달 수수료는 월마감 후 카드입금이 들어오면 계산됩니다.",feeNoSales:"선택월 카드매출이 없어 수수료 확정이 필요 없습니다.",
+    cardFee:"카드 수수료",feeCurrentMonthHint:"마지막 입금 확인 및 관리자 정산 확정 후 해당 매출월에 반영됩니다.",feeNoSales:"선택월 카드매출이 없어 수수료 확정이 필요 없습니다.",
     feeReadOnly:"월마감 완료 · 읽기 전용",cancelFee:"수수료 확정 취소",feeCancelHint:"월말 수수료 비용을 역분개하고 소진한 카드매출을 다시 미정산으로 돌립니다. 확정 기록은 취소 이력으로 보존됩니다.",
     feeCancelled:"카드 수수료 확정을 취소하고 역분개했습니다.",feeSettled:"카드대금 정산을 완료하고 실제 수수료를 확정했습니다.",settleFailed:"정산 실패",
     settlePosMismatch:"POS와 장부 카드매출이 달라 확정하지 않았습니다. 매출 동기화를 먼저 확인하세요.",settleNoDeposit:"이 달 매출에 배분된 익월 카드입금이 없어 확정할 수 없습니다.",settleAmountChanged:"확인한 금액과 현재 차액이 달라 확정하지 않았습니다. 새로고침 후 다시 확인하세요.",
@@ -42,6 +45,8 @@ const cardText = {
   vi: {
     title:"Quyết toán thẻ",previous:"Trước",next:"Sau",previousMonth:"Tháng trước",nextMonth:"Tháng sau",selectMonth:"Chọn tháng",
     cardStatus:"Tình hình thẻ",cardSales:"Doanh thu thẻ",monthEndSettled:"Đã quyết toán cuối tháng",monthEndUnsettled:"Chưa quyết toán cuối tháng",currentUnsettled:"Tổng chưa quyết toán hiện tại",
+    monthlyUnallocated:"Chưa phân bổ hiện tại của tháng đã chọn", monthlyPending:"Tiền thẻ thực tế đang chờ của tháng đã chọn", accountPending:"Tổng số dư tài khoản thẻ chờ", allUnallocated:"Tổng tiền chưa phân bổ (tham khảo)",
+    exceptionBooked:"Chi phí ước tính chốt ngoại lệ đã ghi sổ", discrepancy:"Chênh lệch khác giữa tiền chưa phân bổ và số dư tài khoản", pendingReview:"Kiểm tra khoản tiền về chưa kết nối, phân bổ một phần và các chênh lệch khác.",
     priorUnsettled:"Chưa quyết toán từ tháng trước",posDetail:"Chi tiết POS",
     depositHistory:"Lịch sử tiền thẻ về",deposit:"Tiền về",unsettledCardSales:"Doanh thu thẻ chưa quyết toán",noDeposits:"Chưa có khoản tiền thẻ nào.",
     unmatched:"Chưa kết nối",partial:"Kết nối một phần",cancelled:"Đã hủy",depositTitle:"Tiền thẻ về",close:"Đóng",
@@ -51,7 +56,7 @@ const cardText = {
     posCardDetail:"Chi tiết doanh thu thẻ POS",source:"Nguồn",ledger:"Sổ cái",loading:"Đang tải…",loadingPage:"Đang tải quyết toán thẻ…",
     readFailed:"Tải thất bại",posFailed:"Tải chi tiết POS thất bại",cancelledMessage:"Đã hủy tiền thẻ về và ghi bút toán đảo.",cancelFailed:"Hủy thất bại",
     cancelHint:"Hủy bản ghi tiền thẻ về. Bút toán tiền về sẽ được đảo và doanh thu thẻ đã trừ trở lại trạng thái chưa quyết toán. Lịch sử được giữ lại.",historicalDifferenceCancelHint:"Chênh lệch quyết toán cũ của khoản này cũng sẽ được đảo.",
-    cardFee:"Phí thẻ",feeCurrentMonthHint:"Phí tháng này được tính khi có tiền thẻ về sau khi chốt sổ.",feeNoSales:"Tháng đã chọn không có doanh thu thẻ nên không cần xác nhận phí.",
+    cardFee:"Phí thẻ",feeCurrentMonthHint:"Phí được ghi nhận vào tháng bán hàng sau khi kiểm tra khoản tiền về cuối cùng và quản trị viên xác nhận quyết toán.",feeNoSales:"Tháng đã chọn không có doanh thu thẻ nên không cần xác nhận phí.",
     feeReadOnly:"Đã chốt sổ · Chỉ xem",cancelFee:"Hủy xác nhận phí",feeCancelHint:"Chi phí phí thẻ cuối tháng sẽ được đảo và doanh thu thẻ đã dùng trở lại chưa quyết toán. Lịch sử xác nhận được giữ lại.",
     feeCancelled:"Đã hủy xác nhận phí thẻ và ghi bút toán đảo.",feeSettled:"Đã hoàn tất quyết toán tiền thẻ và xác nhận phí thực tế.",settleFailed:"Quyết toán thất bại",
     settlePosMismatch:"Doanh thu thẻ POS và sổ cái khác nhau nên chưa xác nhận. Hãy kiểm tra đồng bộ doanh thu trước.",settleNoDeposit:"Chưa có tiền thẻ về sau tháng này được trừ vào doanh thu tháng này nên chưa thể xác nhận.",settleAmountChanged:"Số tiền đã kiểm tra khác chênh lệch hiện tại nên chưa xác nhận. Hãy tải lại và kiểm tra lại.",
@@ -84,6 +89,7 @@ function CardSettlementsContent() {
   const [cancelOpen,setCancelOpen]=useState(false), [cancelReason,setCancelReason]=useState("");
   const [depositLines,setDepositLines]=useState<DepositLine[]|null>(null);
   const [loadedFee,setFee]=useState<FeeState|null>(null);
+  const [readFailure, setReadFailure] = useState<{ month: string; fee?: boolean; data?: boolean } | null>(null);
   const [feeCancelOpen,setFeeCancelOpen]=useState(false), [feeCancelReason,setFeeCancelReason]=useState("");
   const data=loadedData?.month===month?loadedData:null;
   const fee=loadedFee?.month===month?loadedFee:null;
@@ -101,12 +107,12 @@ function CardSettlementsContent() {
     if (!signal?.aborted) setFee(b);
   }, [month]);
   useEffect(() => {
-    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositLines(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");
+    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositLines(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");setReadFailure(null);
     const controller = new AbortController();
-    void load(controller.signal).catch(e => { if (!controller.signal.aborted) setMessage(`${t.readFailed}: ${e.message}`); });
-    void loadFee(controller.signal).catch(e => { if (!controller.signal.aborted) setMessage(`${t.readFailed}: ${e.message}`); });
+    void load(controller.signal).catch(() => { if (!controller.signal.aborted) setReadFailure(state => ({ ...state, month, data: true })); });
+    void loadFee(controller.signal).catch(() => { if (!controller.signal.aborted) setReadFailure(state => ({ ...state, month, fee: true })); });
     return () => controller.abort();
-  }, [load,loadFee,t]);
+  }, [load,loadFee,month]);
   const reloadAll = async () => { await load(); await loadFee(); };
   async function cancelFee() {
     if (!fee?.closure || !feeCancelReason.trim()) return;
@@ -208,13 +214,19 @@ function CardSettlementsContent() {
           <Card title={`💳 ${t.cardSales}`} value={money(data.summary.monthlyCardGross)}/>
           <Card title={`✅ ${t.monthEndSettled}`} value={money(data.summary.monthlySettledGross)}/>
           <Card title={`⏳ ${t.monthEndUnsettled}`} value={money(data.summary.monthlyUnreconciledGross)}/>
-          <Card title={`🌐 ${t.currentUnsettled}`} value={money(data.summary.totalUnreconciledGross)}/>
+          <Card title={t.monthlyUnallocated} value={data.summary.monthlyUnallocatedGross == null ? "—" : money(data.summary.monthlyUnallocatedGross)}/>
+          <Card title={t.monthlyPending} value={data.summary.monthlyPending == null ? "—" : money(data.summary.monthlyPending)}/>
+          <Card title={t.accountPending} value={money(data.summary.cardPendingBalance)}/>
+          <Card title={t.exceptionBooked} value={data.summary.bookedExceptionFees == null ? "—" : money(data.summary.bookedExceptionFees)}/>
+          <Card title={t.allUnallocated} value={money(data.summary.totalUnreconciledGross)}/>
         </div>
+        {data.summary.unexplainedDifference ? <p className={styles.notice}>{t.discrepancy} · {money(data.summary.unexplainedDifference)}</p> : null}
+        {data.summary.monthlyPending == null || data.summary.legacyDepositReviewCount > 0 ? <p className={styles.hint}>{t.pendingReview}</p> : null}
       </section>
       {/* Card fees per sale month: one unified card (KPIs, status, collapsed details) and the historical rates below. */}
       <section className={`${styles.card} ${styles.cardFee}`} aria-label={t.cardFee}>
         <h2>💳 {t.cardFee}</h2>
-        {!fee?<p className={styles.empty}>{t.loading}</p>
+        {!fee?<p className={styles.empty}>{readFailure?.month === month && readFailure.fee ? t.readFailed : t.loading}</p>
         :fee.blockerReason==="current_month"||fee.blockerReason==="future_month"?<p className={styles.hint}>{t.feeCurrentMonthHint}</p>
         :!fee.hasCardSales?<p className={styles.hint}>{t.feeNoSales}</p>
         :<CardFeeAnalysis key={month} fee={fee} lang={lang} canSettle={fee.canConfirm} settling={working} onSettle={settleFee}
