@@ -72,10 +72,11 @@ export type AccrualCloseComparison = {
   cardAttribution: number;
   otherIncome: number;
   dashboardOperatingProfit: number;
+  attributionUnavailable?: boolean;
   drift: boolean;
 };
 
-type AccrualSummary = { income: number; salesIncome?: number; otherIncome: number; expense: number; operatingProfit: number };
+type AccrualSummary = { income: number; salesIncome?: number; otherIncome: number; expense: number; operatingProfit: number; cardAttributionAdjustment?: number | null };
 
 export type AccrualReport = {
   expenses: AccrualExpenseRow[];
@@ -202,11 +203,11 @@ export function buildCloseComparison(
   summary: AccrualSummary,
 ): AccrualCloseComparison | null {
   if (!snapshot?.operatingResult || !snapshot.revenue || !snapshot.expense) return null;
-  const cardAttribution = num(snapshot.expense.cardAttributionAdjustment);
+  const storedAttribution = num(snapshot.expense.cardAttributionAdjustment);
+  const cardAttribution = summary.cardAttributionAdjustment ?? storedAttribution;
   const salesIncome = summary.salesIncome ?? (num(summary.income) - num(summary.otherIncome));
   const revenueChange = money(salesIncome - num(snapshot.revenue.total));
-  // The close total includes the sale-month card attribution, which no ledger row carries.
-  const expenseChange = money(num(summary.expense) - (num(snapshot.expense.total) - cardAttribution));
+  const expenseChange = money(num(summary.expense) + cardAttribution - num(snapshot.expense.total));
   const ledgerChange = money(revenueChange - expenseChange);
   return {
     revision,
@@ -216,8 +217,9 @@ export function buildCloseComparison(
     ledgerChange,
     cardAttribution: money(cardAttribution),
     otherIncome: money(num(summary.otherIncome)),
-    dashboardOperatingProfit: num(summary.operatingProfit),
-    drift: Math.abs(ledgerChange) >= 0.5,
+    dashboardOperatingProfit: summary.cardAttributionAdjustment === undefined ? num(summary.operatingProfit) : money(num(summary.operatingProfit) - cardAttribution),
+    ...(summary.cardAttributionAdjustment === null ? { attributionUnavailable: true } : {}),
+    drift: Math.abs(revenueChange) >= MONEY_EPSILON || Math.abs(expenseChange) >= MONEY_EPSILON,
   };
 }
 

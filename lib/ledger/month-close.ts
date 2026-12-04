@@ -34,7 +34,7 @@ async function loadSnapshotRows<T>(query: (from: number, to: number) => PromiseL
   return { data: await loadCardRows(query), error: null };
 }
 
-export async function buildMonthCloseSnapshot(month: string, projections: readonly RevenueReclassProjection[] | null = null) {
+export async function buildMonthCloseSnapshot(month: string, projections: readonly RevenueReclassProjection[] | null = null, onRecognizedPayroll?: (amount: number) => void) {
   const monthStart = `${month}-01`, { businessDateExclusive: endExclusive, cutoffAt: endAt } = getBusinessMonthEndBoundary(month);
   const [transactionsResult, accountsResult, payableResult, allocationResult, cardResult, cardLineResult, cardFeeLineResult, reserveResult, reserveEntryResult, payrollResult, recurringResult, candidateResult,ownerCapacityResult,ownerInvestmentResult,ownerAllocationResult,anchorResult] = await Promise.all([
     loadSnapshotRows((from,to)=>supabaseServer.from("ledger_transactions").select("id,type,business_date,recognition_month,amount,economic_effect_sign,source_type,source_key,category:ledger_categories(name),movements:ledger_movements(fund_account_id,amount)").eq("status","confirmed").or(`recognition_month.eq.${monthStart},business_date.lt.${endExclusive}`).order("id").range(from,to)),
@@ -78,6 +78,7 @@ export async function buildMonthCloseSnapshot(month: string, projections: readon
     ? calculateMonthCloseOperatingSummary(month, recognized, cardFeeLines, effective)
     : calculateMonthCloseOperatingSummary(month, recognized, cardFeeLines);
   const signed=(tx:Tx)=>Number(tx.amount)*Number(tx.economic_effect_sign??1);
+  if (onRecognizedPayroll) onRecognizedPayroll(cardMoney(recognized.filter(tx => tx.type === "expense_recognition" && tx.source_type === "payroll_completed_batch").reduce((sum, tx) => sum + signed(tx), 0)));
   const accountCodes = new Map((accountsResult.data ?? []).map(account => [Number(account.id), account.code]));
   const fundBalances = new Map<number, number>();
   for (const tx of txs) {

@@ -14,7 +14,7 @@ const cardCode = compile('lib/ledger/card-settlement-data.ts');
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if (columns === 'type,amount,economic_effect_sign,category_id') return is('type', 'expense_recognition') ? 'recognition' : 'profit';
+    if ((columns === 'type,amount,economic_effect_sign,category_id' || columns === 'type,amount,economic_effect_sign,category_id,source_type')) return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
   }
@@ -88,6 +88,7 @@ export function entriesApi(tables, { failKind, source = readFileSync('app/api/ad
   new Function('require', 'module', 'exports', cardCode)(name => {
     if (name === '@/lib/supabase/server') return { supabaseServer: db };
     if (name === '@/lib/ledger/card-settlements') return cardFunctions;
+    if (name === '@/lib/ledger/card-difference-attribution') return require('../../lib/ledger/card-difference-attribution.ts');
     throw Error('Unexpected card dependency ' + name);
   }, cardModule, cardModule.exports);
   const dependencies = {
@@ -98,6 +99,7 @@ export function entriesApi(tables, { failKind, source = readFileSync('app/api/ad
     '@/lib/ledger/entries': { buildLedgerEntries: (...args) => {spies.entries++;const start=performance.now();const result=entriesModule.buildLedgerEntries(...args);spies.entriesMs+=performance.now()-start;return result;}, buildReserveLedgerEntries: (...args) => {spies.reserveEntries++;return entriesModule.buildReserveLedgerEntries(...args);} },
     '@/lib/ledger/card-settlement-data': cardModule.exports,
     '@/lib/ledger/card-settlements': cardFunctions,
+    '@/lib/ledger/card-difference-attribution': require('../../lib/ledger/card-difference-attribution.ts'),
     '@/lib/common/business-time': {
       getBusinessDate: () => '2026-10-19',
       getBusinessMonthEndBoundary(month) {

@@ -1,15 +1,16 @@
 import { buildCardFeeMonthState, type CardFeeClosure } from "@/lib/ledger/card-fee-closures";
 import { buildCardFeeEstimate, CARD_FEE_EXPENSE_CATEGORY_NAME } from "@/lib/ledger/card-fee-estimate";
 import { buildCardFeeHistory } from "@/lib/ledger/card-fee-history";
-import { CARD_FEE_ESTIMATE_EXCEPTION_ACTION, parseCardFeeEstimateExceptions } from "@/lib/ledger/card-fee-exception";
+import { CARD_FEE_ESTIMATE_EXCEPTION_ACTION, verifyCardFeeEstimateExceptions } from "@/lib/ledger/card-fee-exception";
 import { loadCardAllocationLines, loadCardRows, loadCardSales } from "@/lib/ledger/card-settlement-data";
 import { sumCardMoney, type CardReconciliation } from "@/lib/ledger/card-settlements";
+import { getBusinessDate } from "@/lib/common/business-time";
 import { loadPosLedgerParity } from "@/lib/ledger/pos-sales";
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { supabaseServer } from "@/lib/supabase/server";
 export const dynamic = "force-dynamic";
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
-const currentMonth = () => new Date(Date.now() + 4 * 3600000).toISOString().slice(0,7);
+const currentMonth = () => getBusinessDate().slice(0, 7);
 
 export async function GET(request: Request) {
   const auth = await requireLedgerActor(); if (auth.response) return auth.response;
@@ -26,15 +27,16 @@ export async function GET(request: Request) {
       // Manual expenses booked as a card fee (provisional estimates), every month: the selected month is
       // shown in the analysis and every month feeds the deposit preview. Never re-booked here.
       loadCardRows((from, to) => supabaseServer.from("ledger_transactions").select("id,amount,economic_effect_sign,memo,recognition_month,category:ledger_categories!inner(name)")
-        .eq("status", "confirmed").eq("source_type", "manual").eq("category.name", CARD_FEE_EXPENSE_CATEGORY_NAME).order("id").range(from, to)),
+        .eq("status", "confirmed").eq("type", "expense").eq("source_type", "manual").eq("category.name", CARD_FEE_EXPENSE_CATEGORY_NAME).order("id").range(from, to)),
       // One-off estimate-exception closings (append-only audit rows, e.g. October 2026).
       loadCardRows((from, to) => supabaseServer.from("ledger_audit_logs").select("id,after_snapshot,reason,created_at")
         .eq("action", CARD_FEE_ESTIMATE_EXCEPTION_ACTION).order("id").range(from, to)),
     ]);
-    const exceptions = parseCardFeeEstimateExceptions(exceptionRows as { id: number; after_snapshot: unknown; reason: string | null; created_at: string }[]);
-    const exceptionMonths = new Set(exceptions.map(row => row.month));
     const manualFees = (manualFeeRows as { id: number; amount: number | string; economic_effect_sign: number | null; memo: string | null; recognition_month: string }[])
-      .map(row => ({ id: row.id, month: row.recognition_month.slice(0, 7), amount: Number(row.amount) * (row.economic_effect_sign === -1 ? -1 : 1), memo: row.memo ? row.memo.slice(0, 80) : null }));
+      .filter(row => row.recognition_month)
+      .map(row => ({ id: Number(row.id), month: row.recognition_month.slice(0, 7), amount: Number(row.amount) * Number(row.economic_effect_sign ?? 1), memo: row.memo ? row.memo.slice(0, 80) : null }));
+    const exceptions = verifyCardFeeEstimateExceptions(exceptionRows, manualFees);
+    const exceptionMonths = new Set(exceptions.map(row => row.month));
     const provisionalFees: Record<string, number> = {};
     for (const row of manualFees) provisionalFees[row.month] = sumCardMoney([provisionalFees[row.month] ?? 0, row.amount]);
     const now = currentMonth();
@@ -54,7 +56,7 @@ export async function GET(request: Request) {
         return {
           month: saleMonth, gross: row.monthCardGross, historicalConfirmedFee: row.historicalConfirmedFee, monthEndFee: row.monthEndFee,
           hasClosure: Boolean(row.closure), currentOutstanding: row.currentOutstanding, monthClosed: row.monthClosed,
-          provisionalFee: provisionalFees[saleMonth] ?? 0, estimateException: exceptionMonths.has(saleMonth),
+          provisionalFee: provisionalFees[saleMonth] ?? 0, estimateException: exceptionMonths.has(saleMonth), hasFifo: row.hasFifo,
           saleDays: new Set(sales.filter(sale => sale.business_date.startsWith(saleMonth) && Number(sale.amount) > 0).map(sale => sale.business_date)).size,
         };
       }),

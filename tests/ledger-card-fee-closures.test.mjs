@@ -31,7 +31,7 @@ test('outstanding counts next-month deposits and historical matched lines; the m
   assert.equal(result.monthCardGross, 15_000_000);
   assert.equal(result.currentOutstanding, 300_000, 'September deposit reduces August; cancelled deposit does not');
   assert.equal(result.historicalConfirmedFee, 200_000, 'matched difference attributed to its sale month');
-  assert.equal(result.projectedTotalFee, 500_000);
+  assert.equal(result.projectedTotalFee, null);
   assert.deepEqual([result.canConfirm, result.blockerReason, result.closure, result.finalConfirmedFee], [true, null, null, null]);
 });
 
@@ -118,7 +118,8 @@ function feeApi({ rpcResult = { status: 'confirmed', feeAmount: 0 }, denied = fa
     // GET-only read-only analysis; POST must not touch it.
     '@/lib/ledger/card-fee-estimate': { buildCardFeeEstimate: () => { throw new Error('estimate is GET-only'); }, CARD_FEE_EXPENSE_CATEGORY_NAME: '카드 정산 차액' },
     '@/lib/ledger/card-fee-history': { buildCardFeeHistory: () => { throw new Error('history is GET-only'); } },
-    '@/lib/ledger/card-fee-exception': { CARD_FEE_ESTIMATE_EXCEPTION_ACTION: 'card_fee_month_estimate_exception', parseCardFeeEstimateExceptions: () => { throw new Error('exception is GET-only'); } },
+    '@/lib/ledger/card-fee-exception': { CARD_FEE_ESTIMATE_EXCEPTION_ACTION: 'card_fee_month_estimate_exception', verifyCardFeeEstimateExceptions: () => { throw new Error('exception is GET-only'); } },
+    '@/lib/common/business-time': { getBusinessDate: () => '2026-09-05' },
     '@/lib/ledger/card-settlement-data': { loadCardAllocationLines: async () => [], loadCardRows: async () => [], loadCardSales: async () => [] },
     '@/lib/ledger/card-settlements': {},
     '@/lib/ledger/server': { requireLedgerActor: async () => denied ? { response: Response.json({ ok: false }, { status: 403 }) } : { actor: { id: 7 } }, ledgerJson: (body, status = 200) => Response.json(body, { status }) },
@@ -195,7 +196,8 @@ test('settlement status is derived on every read: next-month first deposit start
   const linked = state({ ...base, lines: [line(9, 2, 100, 'auto_allocated', '2026-09-02')], reconciliations: [rec(9, 'auto_allocated', '2026-09-02', 100, 100)] });
   assert.deepEqual([linked.settlementStatus, linked.canConfirm], ['awaiting_confirmation', true]);
   // Fully paid, an official closure, the running month, a review reason, and October's exception.
-  assert.equal(state({ ...base, lines: [line(9, 2, 1000, 'auto_allocated', '2026-09-02')], reconciliations: [rec(9, 'auto_allocated', '2026-09-02', 1000, 1000)] }).settlementStatus, 'confirmed');
+  assert.equal(state({ ...base, lines: [line(9, 2, 1000, 'auto_allocated', '2026-09-02')], reconciliations: [rec(9, 'auto_allocated', '2026-09-02', 1000, 1000)] }).settlementStatus, 'review_required');
+  assert.equal(state({ ...base, lines: [line(9, 2, 1000, 'matched', '2026-09-02')], reconciliations: [rec(9, 'matched', '2026-09-02', 1000, 1000)] }).settlementStatus, 'confirmed');
   assert.equal(state({ ...base, closures: [closure(4, '2026-08', 1000)] }).settlementStatus, 'confirmed');
   assert.equal(state({ ...base, month: '2026-09', sales: [sale(3, '2026-09-02', 500)] }).settlementStatus, 'current_month');
   assert.equal(state({ ...base, reconciliations: [rec(5, 'unmatched', '2026-08-20', 100, 0)] }).settlementStatus, 'review_required');

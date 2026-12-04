@@ -1,4 +1,4 @@
-import { allocateCardDifferenceBySaleMonth, type CardDifferenceLine } from "./card-difference-attribution.ts";
+import { allocateCardDifferenceBySaleMonth, isDepositMonthCardDifference, type CardDifferenceLine } from "./card-difference-attribution.ts";
 import { cardMoney } from "./card-settlements.ts";
 import { calculateMonthCloseRevenue } from "./month-close-revenue.ts";
 import type { aggregateEffectiveRevenue } from "./effective-revenue.ts";
@@ -24,7 +24,7 @@ export function calculateMonthCloseOperatingSummary(month: string, recognized: R
     byCategory[name] = (byCategory[name] ?? 0) + signed(tx);
   }
   const attributedCardDifference = allocateCardDifferenceBySaleMonth(cardFeeLines)[month] ?? 0;
-  const depositMonthRecognizedDifference = cardMoney(expenseRows.filter(tx => tx.source_type === "card_settlement_difference" || tx.source_type === "card_settlement_difference_reversal").reduce((sum, tx) => sum + signed(tx), 0));
+  const depositMonthRecognizedDifference = cardMoney(expenseRows.filter(tx => isDepositMonthCardDifference(tx.source_type)).reduce((sum, tx) => sum + signed(tx), 0));
   const cardAttributionAdjustment = cardMoney(attributedCardDifference - depositMonthRecognizedDifference);
   if (cardAttributionAdjustment) byCategory["카드 정산 차액 · 매출월 귀속"] = cardMoney((byCategory["카드 정산 차액 · 매출월 귀속"] ?? 0) + cardAttributionAdjustment);
   const totalExpense = cardMoney(Object.values(byCategory).reduce((sum, value) => sum + value, 0));

@@ -12,6 +12,7 @@ export type CardFeeHistoryInput = {
   hasClosure: boolean; currentOutstanding: number; monthClosed: boolean; provisionalFee: number;
   // Closed on the provisional estimate (one-off exception record): shown, never averaged.
   estimateException?: boolean;
+  hasFifo?: boolean;
 };
 
 function statusOf(row: CardFeeHistoryInput): CardFeeHistoryStatus {
@@ -21,7 +22,7 @@ function statusOf(row: CardFeeHistoryInput): CardFeeHistoryStatus {
   if (row.provisionalFee !== 0) return row.estimateException ? "estimate_exception" : "provisional";
   if (!row.monthClosed) return "open";
   // Closed with nothing left: every sale was matched, the historical differences are final.
-  return row.currentOutstanding === 0 ? "confirmed" : "pending";
+  return row.currentOutstanding === 0 && !row.hasFifo ? "confirmed" : "pending";
 }
 
 export function buildCardFeeHistory(input: { months: readonly CardFeeHistoryInput[]; currentMonth: string }) {

@@ -15,7 +15,7 @@ const { buildProvisionalOperatingProfit } = require('../lib/ledger/provisional-o
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if (columns === 'type,amount,economic_effect_sign,category_id' || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+    if ((columns === 'type,amount,economic_effect_sign,category_id' || columns === 'type,amount,economic_effect_sign,category_id,source_type') || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
       return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
@@ -87,6 +87,7 @@ function api(tables, failKind, entriesModule) {
   new Function('require', 'module', 'exports', cardCode)(name => {
     if (name === '@/lib/supabase/server') return { supabaseServer: db };
     if (name === '@/lib/ledger/card-settlements') return cardFunctions;
+    if (name === '@/lib/ledger/card-difference-attribution') return require('../lib/ledger/card-difference-attribution.ts');
     throw Error('Unexpected card dependency ' + name);
   }, cardModule, cardModule.exports);
   const dependencies = {
@@ -98,6 +99,7 @@ function api(tables, failKind, entriesModule) {
     '@/lib/ledger/entries': entriesModule ?? { buildLedgerEntries: () => [], buildReserveLedgerEntries: () => [] },
     '@/lib/ledger/card-settlement-data': cardModule.exports,
     '@/lib/ledger/card-settlements': cardFunctions,
+    '@/lib/ledger/card-difference-attribution': require('../lib/ledger/card-difference-attribution.ts'),
     '@/lib/common/business-time': {
       getBusinessDate: () => '2026-10-08',
       getBusinessMonthEndBoundary(month) {

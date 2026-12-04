@@ -15,10 +15,11 @@ function load(path, dependencies = {}) {
 const sale = (id, date, amount) => ({ id, business_date: date, amount, status: 'confirmed', source_type: 'pos_sales_daily_payment', source_key: `pos:${date}:card` });
 const rec = (id, date, amount, status='matched', gross=amount, difference=0) => ({ id, deposit_date: date, deposit_amount: amount, status, matched_gross_amount: gross, difference_amount: difference });
 const defaultFundAccounts=[{id:1,code:'card_clearing',type:'card_clearing',display_name:'Card',is_active:true},{id:2,code:'bank',type:'bank',display_name:'Bank',is_active:true},{id:5,code:'baba_corporate_bank',type:'bank',display_name:'BABA Corporate',is_active:true}];
-function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosures=[], feeLines=[], fundAccounts=defaultFundAccounts, denied=false, failTable=null, rpcStatuses={} }={}) {
+function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosures=[], feeLines=[], audit=[], vouchers=[], fundAccounts=defaultFundAccounts, denied=false, failTable=null, rpcStatuses={} }={}) {
   const calls=[], rpcCalls=[];
   const tables = {
-    ledger_transactions: sales,
+    ledger_transactions: [...sales, ...vouchers],
+    ledger_audit_logs: audit,
     ledger_card_reconciliations: reconciliations,
     ledger_card_reconciliation_lines: lines.map(line => ({ ...line, reconciliation: reconciliations.find(row => row.id === line.reconciliation_id) ?? null })),
     ledger_card_fee_allocation_lines: feeLines.map(line => ({ ...line, closure: feeClosures.find(row => row.id === line.closure_id) ?? null })),
@@ -58,6 +59,9 @@ function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosur
   const server={requireLedgerActor:async()=>denied?{response:Response.json({ok:false},{status:403})}:{actor:{id:7}},ledgerJson:(body,status=200)=>Response.json(body,{status})};
   const deps={'@/lib/supabase/server':{supabaseServer:db},'@/lib/ledger/server':server};
   deps['@/lib/ledger/card-settlements']=load('lib/ledger/card-settlements.ts');
+  deps['@/lib/ledger/card-difference-attribution']=load('lib/ledger/card-difference-attribution.ts');
+  deps['@/lib/ledger/card-fee-exception']=load('lib/ledger/card-fee-exception.ts');
+  deps['@/lib/ledger/card-fee-estimate']=load('lib/ledger/card-fee-estimate.ts',{'./card-settlements.ts':deps['@/lib/ledger/card-settlements']});
   deps['@/lib/ledger/card-settlement-data']=load('lib/ledger/card-settlement-data.ts',deps);
   const api=load('app/api/admin/ledger/card-settlements/route.ts',deps),cancel=load('app/api/admin/ledger/card-settlements/[id]/cancel/route.ts',deps);
   return {api,cancel,calls,rpcCalls};
@@ -82,7 +86,7 @@ test('GET pins monthly settled and outstanding to deposit date while keeping ope
   const september=await(await get(state,'2026-09')).json();
   assert.equal(september.summary.actualCardDeposits,390);
   const loader=readFileSync('lib/ledger/card-settlement-data.ts','utf8');
-  assert.match(loader,/reconciliation:ledger_card_reconciliations!inner\(status,deposit_date\)/);
+  assert.match(loader,/reconciliation:ledger_card_reconciliations!inner\(status,deposit_date/);
 });
 
 test('GET keeps sale-month gross separate from deposit-month summary and returns oldest outstanding candidates across months',async()=>{
@@ -96,6 +100,30 @@ test('GET keeps sale-month gross separate from deposit-month summary and returns
 });
 test('GET with no reconciliation leaves full monthly and total gross outstanding',async()=>{
   const state=setup({sales:[sale(1,'2026-08-01',1000),sale(2,'2026-09-01',2000)]});const body=await(await get(state)).json();assert.equal(body.summary.monthlyUnreconciledGross,1000);assert.equal(body.summary.monthlySettlementDifference,0);assert.equal(body.summary.totalUnreconciledGross,3000);assert.equal(body.summary.actualCardDeposits,0);assert.equal(body.totalReconciliationCount,0);assert.equal(body.monthlySales.length,1);assert.equal(body.monthlySales[0].outstandingGrossAmount,1000);
+});
+test('November month-end and current card balances reconcile only with a verified October expense', async () => {
+  const sales = [sale(1,'2026-10-31',5_699_112), sale(2,'2026-11-30',8_520_829), sale(3,'2026-12-04',32_798_800)];
+  const reconciliations = [rec(96,'2026-12-04',3_895_216,'auto_allocated')];
+  const lines = [{ id: 1, reconciliation_id: 96, pos_card_transaction_id: 2, allocated_gross_amount: 3_895_216 }];
+  const audit = [{ id: 8257, action: 'card_fee_month_estimate_exception', created_at: '2026-11-08', reason: 'fixture', after_snapshot: { feeMonth: '2026-10-01', basis: 'provisional_estimate', provisionalTransactionId: 4119, provisionalAmount: 5_699_112, officialFeeConfirmed: false } }];
+  const voucher = { id: 4119, status: 'confirmed', type: 'expense', source_type: 'manual', recognition_month: '2026-10-01', amount: 5_699_112, economic_effect_sign: 1,
+    category: { name: '카드 정산 차액' }, movements: [{ amount: -5_699_112, fund_account: { code: 'card_clearing' } }] };
+  const movement = amount => ({ id: 1, fund_account_id: 1, amount, transaction: { status: 'confirmed' } });
+  const data = async options => (await (await get(setup({ sales, lines, reconciliations, audit, vouchers: [voucher], movements: [movement(37_424_413)], ...options }), '2026-11')).json()).summary;
+  const balances = await data({});
+  assert.deepEqual([balances.monthlyUnreconciledGross, balances.monthlyUnallocatedGross, balances.monthlyPending, balances.cardPendingBalance, balances.bookedExceptionFees, balances.totalUnreconciledGross, balances.unsettledCardGross, balances.unexplainedDifference],
+    [8_520_829, 4_625_613, 4_625_613, 37_424_413, 5_699_112, 43_123_525, 43_123_525, 0]);
+  const missing = await data({ vouchers: [] });
+  assert.equal(missing.bookedExceptionFees, 0);
+  assert.equal(missing.unexplainedDifference, 5_699_112);
+  assert.equal(missing.monthlyPending, null);
+  const extra = await data({ movements: [movement(37_424_313)] });
+  assert.equal(extra.bookedExceptionFees, 5_699_112);
+  assert.equal(extra.unexplainedDifference, 100);
+  assert.equal(extra.monthlyPending, null);
+  const unavailable = await data({ failTable: 'ledger_audit_logs' });
+  assert.equal(unavailable.bookedExceptionFees, null);
+  assert.equal(unavailable.cardPendingBalance, 37_424_413);
 });
 test('GET attributes a mixed-month matched difference by sale gross without changing deposit-month metrics',async()=>{
   const state=setup({sales:[sale(1,'2026-08-20',600),sale(2,'2026-09-01',400)],reconciliations:[rec(1,'2026-09-03',980,'matched',1000,20)],lines:[{id:1,reconciliation_id:1,pos_card_transaction_id:1,allocated_gross_amount:600},{id:2,reconciliation_id:1,pos_card_transaction_id:2,allocated_gross_amount:400}]});

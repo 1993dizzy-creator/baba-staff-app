@@ -18,7 +18,6 @@ import {
 import { ledgerMonthHref, selectedLedgerMonth } from "@/lib/ledger/month-query";
 import {
   buildProvisionalOperatingProfit,
-  type CardSettlementSource,
   type ProvisionalOperatingProfit,
 } from "@/lib/ledger/provisional-operating-profit";
 import type { LedgerPayrollCost } from "@/lib/ledger/payroll-cost";
@@ -49,7 +48,27 @@ const text = {
     salesOperatingProfit: "매출 기준 영업이익",
     provisionalOperatingProfit: "잠정 영업이익",
     provisionalNote: "현재까지 발생 기준 · 미확정 급여와 카드수수료 예상분 포함",
-    cardFeePendingNote: "카드수수료 미확정 · 익월 카드입금 처리 중 자동 확정됩니다.",
+    cardFeePendingNote: "지난달 미확정 수수료는 추가 비용에서 제외합니다. 마지막 입금 확인 및 관리자 정산 확정 후 해당 매출월에 반영됩니다.",
+    managementProfit: "관리용 손익 · 기타수입 포함",
+    currentLedgerProfit: "현재 원장 손익 · 기타수입 포함",
+    currentSalesProfit: "현재 원장 영업이익 · 판매매출 기준",
+    accrualSales: "발생주의 판매매출",
+    otherIncome: "기타수입",
+    payrollRecognized: "원장에 반영된 인건비",
+    payrollCompanyTotal: "회사부담 인건비 총액",
+    payrollAdjustment: "손익에 추가 반영한 인건비",
+    payrollReview: "인건비 검토 필요",
+    payrollUntracked: "급여 추적 시작 전",
+    payrollMismatch: "완료 배치와 원장 인식액이 일치하지 않습니다.",
+    payrollBatchCostUnavailable: "완료 배치의 회사부담 금액을 확인할 수 없습니다.",
+    payrollCalculationFailed: "급여 계산 결과를 확인할 수 없습니다.",
+    cardFifoPending: "FIFO 원금 배분 · 수수료 미확정·미반영",
+    cardSettled: "추가 비용 없음",
+    cardEstimateExcluded: "추정 근거 미확인 · 미반영",
+    cardAttributionUnavailable: "카드 정산 차액의 매출월 귀속을 조회하지 못했습니다.",
+    managementNote: "현재 원장 손익에 미반영 인건비와 추정 근거가 확인된 카드수수료를 추가 비용으로 반영합니다.",
+    snapshotNote: "마감본은 마감 당시 판매매출 기준입니다. 마감 후 확정된 비용은 현재 원장에 반영됩니다.",
+    cardPastExcluded: "지난달 미확정 · 추가 미반영",
     ledgerExpense: "현재 장부비용",
     unrecognizedPayroll: "미반영 급여비용",
     payrollCost: "급여/인건비",
@@ -84,7 +103,7 @@ const text = {
     accrualCheck: "발생 기준 점검",
     accrualCheckNote: "영업이익의 비용을 귀속 월 기준으로 나누고, 기술적 보정·상쇄와 마감 이후 변경을 따로 보여줍니다.",
     closeComparison: "마감 스냅샷 대조",
-    closedProfit: (revision: number | null) => revision ? `${revision}차 마감 영업이익` : "마감 영업이익",
+    closedProfit: (revision: number | null) => revision ? `${revision}차 마감 영업이익 · 판매매출 기준` : "마감 영업이익 · 판매매출 기준",
     ledgerChangeAfterClose: "마감 후 원장 변경",
     revenueDelta: "매출 변경",
     expenseDelta: "비용 변경",
@@ -131,7 +150,27 @@ const text = {
     salesOperatingProfit: "Lợi nhuận tính theo doanh thu",
     provisionalOperatingProfit: "Lợi nhuận tạm tính",
     provisionalNote: "Tính đến hiện tại · gồm lương chưa chốt và phí thẻ ước tính",
-    cardFeePendingNote: "Phí thẻ chưa chốt · Tự động xác nhận khi xử lý tiền về tháng sau.",
+    cardFeePendingNote: "Phí thẻ chưa xác nhận của các tháng trước chưa được tính thêm. Phí được ghi nhận vào tháng bán hàng sau khi kiểm tra khoản tiền về cuối cùng và quản trị viên xác nhận quyết toán.",
+    managementProfit: "Lợi nhuận quản trị · gồm thu nhập khác",
+    currentLedgerProfit: "Lợi nhuận sổ cái hiện tại · gồm thu nhập khác",
+    currentSalesProfit: "Lợi nhuận sổ cái hiện tại · theo doanh thu bán hàng",
+    accrualSales: "Doanh thu bán hàng theo phát sinh",
+    otherIncome: "Thu nhập khác",
+    payrollRecognized: "Chi phí nhân công đã ghi sổ",
+    payrollCompanyTotal: "Tổng chi phí nhân công công ty chịu",
+    payrollAdjustment: "Chi phí nhân công tính thêm vào lợi nhuận",
+    payrollReview: "Cần kiểm tra chi phí nhân công",
+    payrollUntracked: "Trước thời kỳ theo dõi lương",
+    payrollMismatch: "Chi phí của đợt lương đã hoàn tất lệch với số ghi sổ.",
+    payrollBatchCostUnavailable: "Chưa xác minh được chi phí công ty chịu của đợt lương đã hoàn tất.",
+    payrollCalculationFailed: "Chưa xác minh được kết quả tính lương.",
+    cardFifoPending: "Đã phân bổ tiền gốc theo FIFO · phí chưa xác nhận và chưa ghi nhận",
+    cardSettled: "Không có chi phí bổ sung",
+    cardEstimateExcluded: "Chưa xác minh được cơ sở ước tính · chưa tính vào chi phí",
+    cardAttributionUnavailable: "Không tải được chênh lệch thẻ theo tháng bán hàng.",
+    managementNote: "Lợi nhuận quản trị tính thêm chi phí nhân công chưa ghi sổ và phí thẻ có cơ sở ước tính đã xác minh.",
+    snapshotNote: "Bản chốt tính theo doanh thu bán hàng tại thời điểm chốt. Chi phí xác nhận sau đó được ghi vào sổ cái hiện tại.",
+    cardPastExcluded: "Phí tháng trước chưa xác nhận · chưa tính thêm",
     ledgerExpense: "Chi phí đã ghi sổ",
     unrecognizedPayroll: "Chi phí lương chưa ghi sổ",
     payrollCost: "Chi phí lương",
@@ -166,7 +205,7 @@ const text = {
     accrualCheck: "Kiểm tra theo phát sinh",
     accrualCheckNote: "Chia chi phí của lợi nhuận theo tháng ghi nhận, tách riêng điều chỉnh kỹ thuật·bù trừ và thay đổi sau khi chốt sổ.",
     closeComparison: "Đối chiếu bản chốt sổ",
-    closedProfit: (revision: number | null) => revision ? `Lợi nhuận bản chốt lần ${revision}` : "Lợi nhuận bản chốt",
+    closedProfit: (revision: number | null) => revision ? `Lợi nhuận bản chốt lần ${revision} · theo doanh thu bán hàng` : "Lợi nhuận bản chốt · theo doanh thu bán hàng",
     ledgerChangeAfterClose: "Thay đổi sổ sau khi chốt",
     revenueDelta: "Thay đổi doanh thu",
     expenseDelta: "Thay đổi chi phí",
@@ -233,9 +272,7 @@ type ProvisionalSources = {
   // Month payroll cost (any month); null while the request is in flight.
   payroll: LedgerPayrollCost | null;
   payrollLoading: boolean;
-  cardsLoading: boolean;
-  // Card sources: current month only (null otherwise).
-  cards: { currentCard: CardSettlementSource | null; previousCard: CardSettlementSource | null } | null;
+
 };
 type DashboardState = {
   month: string;
@@ -256,18 +293,11 @@ async function loadOptionalMonthBody<T>(url: string, month: string, signal: Abor
   }
 }
 
-function loadCardSources(month: string, previousMonth: string, signal: AbortSignal) {
-  return Promise.all([
-    loadOptionalMonthBody(`/api/admin/ledger/card-settlements?month=${month}`, month, signal, (body) => (body.summary ?? null) as CardSettlementSource | null),
-    loadOptionalMonthBody(`/api/admin/ledger/card-settlements?month=${previousMonth}`, previousMonth, signal, (body) => (body.summary ?? null) as CardSettlementSource | null),
-  ]).then(([currentCard, previousCard]) => ({ currentCard, previousCard }));
-}
-
 // Month payroll cost (finalized / predicted). A failed request is "unavailable",
 // never a silent 0.
 async function loadPayrollCost(month: string, signal: AbortSignal): Promise<LedgerPayrollCost> {
   const payroll = await loadOptionalMonthBody(`/api/admin/ledger/payroll-cost?month=${month}`, month, signal, (body) => body as unknown as LedgerPayrollCost);
-  return payroll ?? { month, status: "unavailable", amount: null, recognizedAmount: 0, adjustment: null, batchStatus: null, reason: "PAYROLL_ESTIMATE_FAILED" };
+  return payroll ?? { month, status: "unavailable", amount: null, recognizedAmount: null, adjustment: null, batchStatus: null, reason: "PAYROLL_COST_LOAD_FAILED" };
 }
 type DashboardReportData = ReturnType<typeof buildDashboardReport>;
 type DashboardText = (typeof text)["ko"] | (typeof text)["vi"];
@@ -299,10 +329,8 @@ function LedgerDashboardContent() {
     setError(false);
     void (async () => {
       try {
-        // Payroll cost loads for every month (predicted until the batch completes) and
-        // never blocks the report; card estimates are current-month only.
+        // The payroll engine loads independently of the ledger and cash report.
         const payrollPromise = loadPayrollCost(month, controller.signal);
-        const cardPromise = isCurrentMonth ? loadCardSources(month, previousMonth, controller.signal) : Promise.resolve(null);
         const [currentResponse, previousResponse] = await Promise.all([
           fetch(`/api/admin/ledger?month=${month}&scope=dashboard`, { cache: "no-store", signal: controller.signal }),
           fetch(`/api/admin/ledger?month=${previousMonth}&scope=dashboard`, { cache: "no-store", signal: controller.signal }),
@@ -324,14 +352,7 @@ function LedgerDashboardContent() {
           month,
           current: currentBody as DashboardLedgerData,
           previous: previousBody as DashboardLedgerData,
-          provisional: { payroll: null, payrollLoading: true, cards: null, cardsLoading: isCurrentMonth },
-        });
-        // Optional estimates update independently; neither gates the core report or the other.
-        void cardPromise.then(cards => {
-          if (controller.signal.aborted || requestSequence !== requestSequenceRef.current) return;
-          setDashboardState(state => state && state.month === month
-            ? { ...state, provisional: { ...state.provisional, cards, cardsLoading: false } }
-            : state);
+          provisional: { payroll: null, payrollLoading: true },
         });
         void payrollPromise.then(payroll => {
           if (controller.signal.aborted || requestSequence !== requestSequenceRef.current || payroll.month !== month) return;
@@ -349,7 +370,7 @@ function LedgerDashboardContent() {
       controller.abort();
       requestSequenceRef.current += 1;
     };
-  }, [month, previousMonth, isCurrentMonth]);
+  }, [month, previousMonth]);
 
   const report = useMemo(
     () => dashboardState?.month === month
@@ -360,12 +381,12 @@ function LedgerDashboardContent() {
   const operatingResult = useMemo(
     () => dashboardState?.month === month
       ? buildProvisionalOperatingProfit({
-        isCurrentMonth: isCurrentMonth && dashboardState.current.fundsView.mode === "live",
+        isCurrentMonth,
         summary: dashboardState.current.summary,
         payroll: dashboardState.provisional.payroll,
         payrollLoading: dashboardState.provisional.payrollLoading,
-        currentCard: dashboardState.provisional.cards?.currentCard ?? null,
-        previousCard: dashboardState.provisional.cards?.previousCard ?? null,
+        currentCard: dashboardState.current.cardEstimateInputs ?? null,
+        previousCard: dashboardState.previous.cardEstimateInputs ?? null,
       })
       : null,
     [dashboardState, month, isCurrentMonth],
@@ -400,7 +421,6 @@ function LedgerDashboardContent() {
       salesReceiptExplanation={dashboardState.current.salesReceiptExplanation}
       operatingResult={operatingResult}
       accrual={dashboardState.current.accrual}
-      cardsLoading={isCurrentMonth && dashboardState.current.fundsView.mode === "live" && dashboardState.provisional.cardsLoading}
       expandedExpenses={expandedExpenses}
       onToggleExpense={(id) => setExpandedExpenses((current) => {
         const next = new Set(current);
@@ -411,7 +431,7 @@ function LedgerDashboardContent() {
   </main></Container>;
 }
 
-function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, salesReceiptExplanation, operatingResult, accrual, cardsLoading, expandedExpenses, onToggleExpense }: {
+function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, salesReceiptExplanation, operatingResult, accrual, expandedExpenses, onToggleExpense }: {
   detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>;
   copy: DashboardText;
   lang: "ko" | "vi";
@@ -421,7 +441,6 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
   salesReceiptExplanation: DashboardLedgerData["salesReceiptExplanation"];
   operatingResult: ProvisionalOperatingProfit;
   accrual: DashboardLedgerData["accrual"];
-  cardsLoading: boolean;
   expandedExpenses: Set<number>;
   onToggleExpense: (id: number) => void;
 }) {
@@ -431,15 +450,14 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
   return <>
     <section className={styles.kpiGrid} aria-label="KPI">
       <KpiCard icon="📈" label={copy.cashDifference} amount={report.kpis.cashDifference} {...signedTrend(report.kpis.cashDifferenceChange, copy)} />
-      {operatingResult.mode === "provisional"
-        // Provisional vs. final profit are different bases, so no month-over-month %.
-        ? <KpiCard icon="📊" label={copy.provisionalOperatingProfit} amount={operatingResult.operatingProfit} note={cardsLoading || operatingResult.warnings.includes("PAYROLL_LOADING") ? copy.checking : operatingResult.needsCheck ? copy.needsCheck : copy.provisional} trendDirection={operatingResult.needsCheck ? "down" : undefined} action={detailButton} />
-        : <KpiCard icon="📊" label={copy.operatingProfit} amount={report.kpis.operatingProfit} {...signedTrend(report.kpis.operatingProfitChange, copy)} action={detailButton} />}
+      <KpiCard icon="📊" label={copy.managementProfit} amount={operatingResult.operatingProfit} formatAmount={exactMoney}
+        note={operatingResult.payroll.status === "loading" ? copy.checking : operatingResult.needsCheck ? copy.needsCheck : operatingResult.mode === "provisional" ? copy.provisional : undefined}
+        action={detailButton} />
     </section>
 
-    <OperatingResidualCard month={month} lang={lang} operatingProfit={operatingResult.mode === "provisional" ? operatingResult.operatingProfit : report.kpis.operatingProfit} />
+    <OperatingResidualCard month={month} lang={lang} operatingProfit={operatingResult.operatingProfit} />
 
-    {operatingDetailOpen ? <OperatingProfitSheet copy={copy} report={report} operatingResult={operatingResult} cardsLoading={cardsLoading} returnFocusRef={detailButtonRef} onClose={() => setOperatingDetailOpen(false)} /> : null}
+    {operatingDetailOpen ? <OperatingProfitSheet copy={copy} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={detailButtonRef} onClose={() => setOperatingDetailOpen(false)} /> : null}
 
     <BreakdownCard icon="📊" title={copy.incomeComposition} total={report.kpis.income} rows={report.income} detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={report.kpis.incomeChange} month={month} salesReceiptExplanation={salesReceiptExplanation} />
 
@@ -472,7 +490,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
       </div>
     </section>
 
-    {accrual ? <AccrualCheckCard copy={copy} lang={lang} accrual={accrual} /> : null}
+    {accrual ? <AccrualCheckCard copy={copy} lang={lang} accrual={accrual} managementProfit={operatingResult.operatingProfit} /> : null}
   </>;
 }
 
@@ -484,63 +502,62 @@ function signedTrend(change: DashboardReportData["kpis"]["cashDifferenceChange"]
   };
 }
 
-function OperatingProfitSheet({ copy, report, operatingResult, cardsLoading, returnFocusRef, onClose }: {
+function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef, onClose }: {
   copy: DashboardText;
-  report: DashboardReportData;
   operatingResult: ProvisionalOperatingProfit;
-  cardsLoading: boolean;
+  snapshot?: NonNullable<DashboardLedgerData["accrual"]>["close"];
   returnFocusRef: RefObject<HTMLButtonElement | null>;
   onClose: () => void;
 }) {
-  const provisional = operatingResult.mode === "provisional";
-  // Read-only summary → centered compact modal; input/work sheets keep kind="bottom".
-  return <BarSheet kind="full" compact title={`📊 ${provisional ? copy.provisionalDetailTitle : copy.operatingProfitDetailTitle}`} closeLabel={copy.close} onClose={onClose} returnFocusRef={returnFocusRef}
+  const { payroll, cardStatus } = operatingResult;
+  const payrollLabel = {
+    predicted: copy.payrollPredicted, finalized: copy.payrollFinalized, review_required: copy.payrollReview,
+    not_tracked: copy.payrollUntracked, unavailable: copy.estimateUnavailable, loading: copy.checking,
+  }[payroll.status];
+  const payrollBasis = payroll.status === "review_required" && payroll.amount !== null
+    ? `${payroll.batchStatus === "completed" ? copy.payrollFinalized : copy.payrollPredicted} · ${payrollLabel}` : payrollLabel;
+  const cardLabel = {
+    estimated: copy.provisional, settled: copy.cardSettled, past_unconfirmed: copy.cardPastExcluded,
+    fifo_unconfirmed: copy.cardFifoPending, unavailable: copy.estimateUnavailable, rate_unavailable: copy.cardEstimateExcluded,
+  }[cardStatus];
+  const payrollNote = payroll.reason === "PAYROLL_RECOGNITION_MISMATCH" ? copy.payrollMismatch
+    : payroll.reason === "PAYROLL_BATCH_COST_UNAVAILABLE" ? copy.payrollBatchCostUnavailable
+      : payroll.reason === "PAYROLL_CALCULATION_UNAVAILABLE" ? copy.payrollCalculationFailed : null;
+  return <BarSheet kind="full" compact title={copy.managementProfit} closeLabel={copy.close} onClose={onClose} returnFocusRef={returnFocusRef}
     footer={<button type="button" className={styles.sheetCloseButton} onClick={onClose}>{copy.close}</button>}>
-    {provisional ? <div>
-      <p className={styles.sectionNote}>{operatingResult.warnings.includes("CARD_FEE_PENDING") ? copy.cardFeePendingNote : copy.provisionalNote}</p>
-      <div className={styles.comparisonList}>
-        <ReportValue label={copy.operatingIncome} amount={operatingResult.recognizedRevenue} />
-        <ReportValue label={copy.ledgerExpense} amount={operatingResult.recognizedExpense} expense />
-        {!operatingResult.warnings.includes("CARD_FEE_PENDING") && <><ReportValue expense label={`+ ${payrollLabel(operatingResult, copy)}`} amount={operatingResult.warnings.includes("PAYROLL_UNAVAILABLE") || operatingResult.warnings.includes("PAYROLL_LOADING") ? null : operatingResult.payrollAdjustment} fallback={operatingResult.warnings.includes("PAYROLL_LOADING") ? copy.checking : copy.estimateUnavailable} />
-        <ReportValue expense label={`+ ${copy.cardFeeEstimate}`} amount={cardsLoading || operatingResult.cardFeeRateSource === "unavailable" || operatingResult.warnings.includes("CARD_SETTLEMENTS_UNAVAILABLE") || operatingResult.warnings.includes("PREVIOUS_CARD_SETTLEMENTS_UNAVAILABLE") ? null : operatingResult.estimatedCardFee} fallback={cardsLoading ? copy.checking : operatingResult.cardFeeRateSource === "unavailable" ? copy.estimateUnavailable : copy.needsCheck} /></>}
-        <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={cardsLoading || operatingResult.warnings.includes("PAYROLL_LOADING") ? copy.checking : copy.needsCheck} total expense />
-        <ReportValue label={copy.provisionalOperatingProfit} amount={operatingResult.operatingProfit} fallback={cardsLoading || operatingResult.warnings.includes("PAYROLL_LOADING") ? copy.checking : copy.needsCheck} emphasis />
-      </div>
-    </div> : <div>
-      <p className={styles.sectionNote}>{copy.profitAndLossNote}</p>
-      <div className={styles.comparisonList}>
-        <ReportValue label={copy.operatingIncome} amount={report.profitAndLoss.income} />
-        <ReportValue label={copy.operatingExpense} amount={report.profitAndLoss.expense} expense />
-        <ReportValue label={copy.operatingProfit} amount={report.profitAndLoss.operatingProfit} total emphasis />
-      </div>
-      {report.profitAndLoss.salesOperatingProfit !== undefined ? <p className={styles.sectionNote}>{copy.salesOperatingProfit} {money(report.profitAndLoss.salesOperatingProfit)}</p> : null}
-      {operatingResult.payroll?.status === "finalized" && operatingResult.payroll.amount !== null
-        ? <p className={styles.sectionNote}>{copy.payrollCost} {money(operatingResult.payroll.amount)} · <span className={styles.payrollBadge}>{copy.payrollFinalized}</span></p>
-        : null}
-    </div>}
+    <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
+    <div className={styles.comparisonList}>
+      {snapshot ? <ReportValue label={copy.closedProfit(snapshot.revision)} amount={snapshot.snapshotOperatingProfit} /> : null}
+      <ReportValue label={copy.accrualSales} amount={operatingResult.recognizedRevenue - operatingResult.otherIncome} />
+      <ReportValue label={copy.otherIncome} amount={operatingResult.otherIncome} />
+      <ReportValue label={copy.ledgerExpense} amount={operatingResult.bookedExpense} expense />
+      {operatingResult.cardAttributionAdjustment ? <ReportValue label={copy.cardAttribution} amount={operatingResult.cardAttributionAdjustment} expense /> : null}
+      <ReportValue label={copy.currentSalesProfit} amount={operatingResult.salesLedgerProfit} fallback={copy.needsCheck} />
+      <ReportValue label={copy.currentLedgerProfit} amount={operatingResult.ledgerProfit} fallback={copy.needsCheck} total />
+      <ReportValue label={`${copy.payrollCompanyTotal} · ${payrollBasis}${payroll.reviewCount ? ` (${payroll.reviewCount})` : ""}`} amount={payroll.amount} fallback={payrollLabel} />
+      <ReportValue label={copy.payrollRecognized} amount={payroll.recognizedAmount} fallback={copy.needsCheck} />
+      <ReportValue label={`+ ${copy.payrollAdjustment}`} amount={operatingResult.payrollAdjustment} fallback={payrollLabel} expense />
+      <ReportValue label={`+ ${copy.cardFeeEstimate}`} amount={operatingResult.estimatedCardFee} fallback={cardLabel} expense />
+      <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={copy.needsCheck} total expense />
+      <ReportValue label={copy.managementProfit} amount={operatingResult.operatingProfit} fallback={payroll.status === "loading" ? copy.checking : copy.needsCheck} emphasis />
+    </div>
+    {payrollNote ? <p className={styles.sectionNote}>{payrollNote}</p> : null}
+    {cardStatus === "past_unconfirmed" ? <p className={styles.sectionNote}>{copy.cardFeePendingNote}</p> : null}
+    {operatingResult.cardAttributionAdjustment === null ? <p className={styles.sectionNote}>{copy.cardAttributionUnavailable}</p> : null}
   </BarSheet>;
 }
 
-// "급여/인건비 · 예상|확정" — the payroll row label in the provisional detail.
-function payrollLabel(operatingResult: ProvisionalOperatingProfit, copy: DashboardText) {
-  const status = operatingResult.payroll?.status;
-  if (status === "predicted") return `${copy.payrollCost} · ${copy.payrollPredicted}`;
-  if (status === "finalized") return `${copy.payrollCost} · ${copy.payrollFinalized}`;
-  return status === "loading" || status === "unavailable" ? `${copy.payrollCost} · ${copy.payrollPredicted}` : copy.unrecognizedPayroll;
-}
-
-function KpiCard({ icon, label, amount, change, note, trendLabel, trendDirection, action, amountClass = "" }: { icon: string; label: string; amount: number | null; change?: number | null; note?: string; trendLabel?: string; trendDirection?: "up" | "down"; action?: ReactNode; amountClass?: string }) {
+function KpiCard({ icon, label, amount, change, note, trendLabel, trendDirection, action, amountClass = "", formatAmount = money }: { icon: string; label: string; amount: number | null; change?: number | null; note?: string; trendLabel?: string; trendDirection?: "up" | "down"; action?: ReactNode; amountClass?: string; formatAmount?: (amount: number) => string }) {
   const unchanged = change === 0;
   const trend = change == null || unchanged ? "-" : `${change > 0 ? "▲" : "▼"} ${Math.abs(change).toFixed(1)}%`;
   const trendClass = trendDirection ? (trendDirection === "up" ? styles.trendUp : styles.trendDown) : change == null || unchanged ? "" : change > 0 ? styles.trendUp : styles.trendDown;
-  return <article className={styles.kpiCard}><span className={styles.kpiLabel}><span className={styles.titleEmoji} aria-hidden="true">{icon}</span>{label}</span><strong className={`${styles.kpiAmount} ${amountClass}`}>{amount === null ? "-" : money(amount)}</strong><span className={styles.kpiMetaRow}><span className={`${styles.kpiMeta} ${trendClass}`}>{note ?? trendLabel ?? trend}</span>{action}</span></article>;
+  return <article className={styles.kpiCard}><span className={styles.kpiLabel}><span className={styles.titleEmoji} aria-hidden="true">{icon}</span>{label}</span><strong className={`${styles.kpiAmount} ${amountClass}`}>{amount === null ? "-" : formatAmount(amount)}</strong><span className={styles.kpiMetaRow}><span className={`${styles.kpiMeta} ${trendClass}`}>{note ?? trendLabel ?? trend}</span>{action}</span></article>;
 }
 
-type ResidualInputs = { month: string; rentRecognized: number; newReserve: number; closed: { revision: number; operatingProfit: number | null; residual?: number } | null };
+type ResidualInputs = { month: string; rentRecognized: number; newReserve: number };
 
 // 운영상 잔여이익: a separate management figure next to (never replacing) 영업이익.
-// Closed months use the close snapshot's operating profit; open months use the profit
-// shown above. Rent recognition and new reserve come from /api/admin/ledger/rent-contracts.
+// The same management profit shown above is used for every close state.
 function OperatingResidualCard({ month, lang, operatingProfit }: { month: string; lang: "ko" | "vi"; operatingProfit: number | null }) {
   const [inputs, setInputs] = useState<ResidualInputs | null>(null);
   useEffect(() => {
@@ -551,13 +568,12 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
   }, [month]);
   if (!inputs || inputs.month !== month) return null;
   const copy = rentText[lang];
-  const basis = inputs.closed?.operatingProfit ?? (inputs.closed ? null : operatingProfit);
-  const result = calculateOperatingResidual({ operatingProfit: basis, rentRecognized: inputs.rentRecognized, newReserve: inputs.newReserve });
+  const result = calculateOperatingResidual({ operatingProfit, rentRecognized: inputs.rentRecognized, newReserve: inputs.newReserve });
   return <section className={styles.reportCard} aria-label={copy.residualTitle} data-operating-residual>
-    <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">🧾</span>{copy.residualTitle}</h2><strong className={styles.sectionTotal}>{result ? money(result.residual) : "-"}</strong></div>
-    <p className={styles.sectionNote}>{copy.residualNote}{inputs.closed ? ` · ${copy.residualClosed(inputs.closed.revision)}` : ""}</p>
+    <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">🧾</span>{copy.residualTitle}</h2><strong className={styles.sectionTotal}>{result ? exactMoney(result.residual) : "-"}</strong></div>
+    <p className={styles.sectionNote}>{copy.residualNote}</p>
     <div className={styles.comparisonList}>
-      <ReportValue label={lang === "vi" ? "Lợi nhuận hoạt động" : "영업이익"} amount={basis} fallback={copy.residualUnavailable} />
+      <ReportValue label={text[lang].managementProfit} amount={operatingProfit} fallback={copy.residualUnavailable} />
       <ReportValue label={lang === "vi" ? "+ Chi phí thuê tháng (cộng lại)" : "+ 임대료 월 비용 (되더함)"} amount={inputs.rentRecognized} />
       <ReportValue label={lang === "vi" ? "− Quỹ dự phòng mới trong tháng" : "− 이번 달 신규 준비금"} amount={inputs.newReserve} expense />
     </div>
@@ -566,7 +582,7 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
 
 // `expense` colors only the amount of cost rows red; labels stay neutral.
 function ReportValue({ label, amount, expense = false, fallback = "-", total = false, emphasis = false }: { label: string; amount: number | null; expense?: boolean; fallback?: string; total?: boolean; emphasis?: boolean }) {
-  return <div className={`${styles.comparisonRow} ${styles.reportValueRow} ${total ? styles.reportTotalRow : ""} ${emphasis ? styles.reportEmphasisRow : ""}`}><span className={styles.comparisonName}>{label}</span><strong className={`${styles.comparisonAmount} ${amount === null ? styles.reportPending : expense ? styles.expenseAmount : ""}`}>{amount === null ? fallback : money(amount)}</strong></div>;
+  return <div className={`${styles.comparisonRow} ${styles.reportValueRow} ${total ? styles.reportTotalRow : ""} ${emphasis ? styles.reportEmphasisRow : ""}`}><span className={styles.comparisonName}>{label}</span><strong className={`${styles.comparisonAmount} ${amount === null ? styles.reportPending : expense ? styles.expenseAmount : ""}`}>{amount === null ? fallback : exactMoney(amount)}</strong></div>;
 }
 
 function CompositionChange({ change }: { change: number | null }) {
@@ -628,7 +644,7 @@ const signedMoney = (amount: number) => `${amount > 0 ? "+" : amount < 0 ? "−"
 
 // Accrual check card under the cash flow: a compact summary plus its own read-only
 // sheet. The KPI operating-profit sheet keeps its fixed rows.
-function AccrualCheckCard({ copy, lang, accrual }: { copy: DashboardText; lang: "ko" | "vi"; accrual: NonNullable<DashboardLedgerData["accrual"]> }) {
+function AccrualCheckCard({ copy, lang, accrual, managementProfit }: { managementProfit: number | null; copy: DashboardText; lang: "ko" | "vi"; accrual: NonNullable<DashboardLedgerData["accrual"]> }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   return <section className={styles.reportCard} aria-label={copy.accrualCheck}>
@@ -645,14 +661,14 @@ function AccrualCheckCard({ copy, lang, accrual }: { copy: DashboardText; lang: 
     {accrual.close ? <AccrualLine label={copy.ledgerChangeAfterClose} value={signedMoney(accrual.close.ledgerChange)} tone={accrual.close.drift ? "warn" : undefined} /> : null}
     {open ? <BarSheet kind="full" compact title={`🧾 ${copy.accrualCheck}`} closeLabel={copy.close} onClose={() => setOpen(false)} returnFocusRef={buttonRef}
       footer={<button type="button" className={styles.sheetCloseButton} onClick={() => setOpen(false)}>{copy.close}</button>}>
-      <AccrualDetails copy={copy} lang={lang} accrual={accrual} />
+      <AccrualDetails copy={copy} lang={lang} accrual={accrual} managementProfit={managementProfit} />
     </BarSheet> : null}
   </section>;
 }
 
 // Display-only accrual view (lib/ledger/accrual-report.ts): the same recognized rows
 // as the dashboard totals, regrouped. Native <details> keeps long lists collapsible.
-function AccrualDetails({ copy, lang, accrual }: { copy: DashboardText; lang: "ko" | "vi"; accrual: NonNullable<DashboardLedgerData["accrual"]> }) {
+function AccrualDetails({ copy, lang, accrual, managementProfit }: { managementProfit: number | null; copy: DashboardText; lang: "ko" | "vi"; accrual: NonNullable<DashboardLedgerData["accrual"]> }) {
   const { close, technical, nonExpense } = accrual;
   return <>
     {close ? <section className={styles.accrualSection} aria-label={copy.closeComparison}>
@@ -666,9 +682,10 @@ function AccrualDetails({ copy, lang, accrual }: { copy: DashboardText; lang: "k
         </> : null}
         {Math.abs(close.cardAttribution) >= 0.5 ? <AccrualLine label={copy.cardAttribution} value={signedMoney(close.cardAttribution)} /> : null}
         {Math.abs(close.otherIncome) >= 0.5 ? <AccrualLine label={copy.otherIncomeOutsideClose} value={signedMoney(close.otherIncome)} /> : null}
-        <AccrualLine label={copy.currentOperatingProfit} value={exactMoney(close.dashboardOperatingProfit)} strong />
+        <AccrualLine label={copy.currentLedgerProfit} value={close.attributionUnavailable ? copy.needsCheck : exactMoney(close.dashboardOperatingProfit)} strong />
+        <AccrualLine label={copy.managementProfit} value={managementProfit === null ? copy.needsCheck : exactMoney(managementProfit)} strong />
       </div>
-      <p className={`${styles.accrualNote} ${close.drift ? styles.accrualWarn : ""}`}>{close.drift ? copy.driftNote : copy.noDriftNote}</p>
+      <p className={`${styles.accrualNote} ${close.drift ? styles.accrualWarn : ""}`}>{close.attributionUnavailable ? copy.cardAttributionUnavailable : close.drift ? copy.driftNote : copy.noDriftNote} {copy.managementNote}</p>
     </section> : null}
 
     <section className={styles.accrualSection} aria-label={copy.accrualExpense}>
@@ -686,7 +703,7 @@ function AccrualDetails({ copy, lang, accrual }: { copy: DashboardText; lang: "k
       </details> : null}
       <AccrualLine label={copy.postCorrectionExpense} value={exactMoney(accrual.totalExpense)} strong />
       {/* Month-close expense = ledger expense + sale-month card attribution recorded at close. */}
-      {close && Math.abs(close.cardAttribution) >= 0.0005 ? <>
+      {close && !close.attributionUnavailable && Math.abs(close.cardAttribution) >= 0.0005 ? <>
         <AccrualLine label={copy.cardAttribution} value={signedMoney(close.cardAttribution)} />
         <AccrualLine label={copy.closeBasisExpense} value={exactMoney(accrual.totalExpense + close.cardAttribution)} />
       </> : null}

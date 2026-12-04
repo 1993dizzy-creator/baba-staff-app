@@ -1,5 +1,6 @@
 import type { AccrualReport } from "./accrual-report";
 import type { SalesReceiptExplanation } from "./card-settlements";
+import type { CardSettlementSource } from "./provisional-operating-profit";
 
 export type DashboardCategory = {
   id: number | string;
@@ -36,6 +37,8 @@ export type DashboardAccount = {
 
 export type DashboardSummary = {
   cardFeePending?: boolean;
+  cardAttributionAdjustment?: number | null;
+  recognizedPayroll?: number;
   income: number;
   expense: number;
   operatingProfit: number;
@@ -54,6 +57,7 @@ export type DashboardSummary = {
 export type DashboardLedgerData = {
   partners?: Array<{ ledgerPartyId: number; emoji?: string | null }>;
   salesReceiptExplanation?: SalesReceiptExplanation;
+  cardEstimateInputs?: CardSettlementSource;
   month: string;
   fundsView: { mode: "live" | "provisional" | "closed_snapshot" };
   summary: DashboardSummary;

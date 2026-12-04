@@ -11,7 +11,7 @@ const source = readFileSync("app/(protected)/admin/ledger/entries/MonthCloseShee
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function sheetFixture({ vi = false, revision = 1, replies }) {
+function sheetFixture({ vi = false, month = "2026-08", revision = 1, replies, payroll }) {
   const values = [], effects = [], calls = [];
   let cursor = 0;
   let closed = 0;
@@ -27,17 +27,21 @@ function sheetFixture({ vi = false, revision = 1, replies }) {
   const runtime = require("react/jsx-runtime");
   const testModule = { exports: {} };
   const deps = { react, "react/jsx-runtime": runtime,
+    "@/lib/common/business-time": { getBusinessDate: () => "2026-12-04" },
+    "@/lib/ledger/provisional-operating-profit": require("../lib/ledger/provisional-operating-profit.ts"),
     "@/components/bar/keeping/KeepingUi": { BarSheet: ({ children, footer, title }) => React.createElement("section", { role: "dialog", "aria-label": title }, children, footer), primaryButtonStyle: {}, secondaryButtonStyle: {} },
     "./entries.module.css": { default: new Proxy({}, { get: (_, key) => String(key) }) },
   };
   new Function("require", "module", "exports", "fetch", code)(name => deps[name], testModule, testModule.exports,
     async (url, options) => {
       calls.push({ url, options });
+      if (url.startsWith("/api/admin/ledger/payroll-cost")) return payroll
+        ? Response.json({ month, ...payroll }) : Response.json({ ok: false }, { status: 503 });
       const reply = replies.shift();
       assert.ok(reply, `Unexpected request: ${url}`);
       return Response.json(reply.body, { status: reply.status ?? 200 });
     });
-  const props = { month: "2026-08", revision, vi, onClose() {}, async onClosed() { closed++; }, returnFocusRef: { current: null } };
+  const props = { month, revision, vi, onClose() {}, async onClosed() { closed++; }, returnFocusRef: { current: null } };
   function render() {
     cursor = 0;
     effects.length = 0;
@@ -63,6 +67,31 @@ const check = (overrides = {}) => ({ month: "2026-08", state: "reopened", prefli
     { code: "RESERVE_SHORTFALL", count: 1 },
   ], preflightHash: "fresh-token", ...overrides,
 } });
+
+test("November shows ledger and management amounts independently of the preflight lock in both languages", async () => {
+  for (const vi of [false, true]) {
+    const data = { ...check({ warnings: [{ code: "CARD_FEE_PENDING", amount: 8_520_829 }] }), month: "2026-11", state: "open", recognizedPayroll: 0,
+      summary: { operatingResult: { revenue: 788_225_520, expense: 443_975_716, operatingProfit: 344_249_804, otherIncome: 294_711, incomeInclusiveProfit: 344_544_515 },
+        revenueReclassification: { salesAmount: 0, paymentSwitchAmount: 0, netReceipts: 779_999_402 } } };
+    const fixture = sheetFixture({ vi, month: "2026-11", revision: null, replies: [{ body: data }],
+      payroll: { status: "review_required", amount: 191_430_626, recognizedAmount: 0, adjustment: 191_430_626, reviewCount: 1 } });
+    const [preflightEffect, optionalPayrollEffect] = fixture.render().effects;
+    preflightEffect();
+    await flush();
+    const ready = fixture.render();
+    const closeLabel = vi ? "Hoàn tất chốt sổ" : "마감 완료";
+    assert.equal(ready.buttons.find(button => button.props.children === closeLabel)?.props.disabled, false);
+    assert.match(ready.html, /344\.249\.804 ₫.*344\.544\.515 ₫/);
+    assert.doesNotMatch(ready.html, /153\.113\.889 ₫/);
+    optionalPayrollEffect();
+    await flush();
+    const complete = fixture.render();
+    assert.match(complete.html, /153\.113\.889 ₫/);
+    assert.match(complete.html, vi ? /sau khi kiểm tra khoản tiền về cuối cùng/ : /마지막 입금 확인 및 관리자 정산 확정 후/);
+    assert.equal(complete.buttons.find(button => button.props.children === closeLabel)?.props.disabled, false);
+    assert.ok(fixture.calls.every(call => !call.options.method));
+  }
+});
 
 test("opening the sheet gets fresh preflight, renders localized warnings, and sends its hash", async () => {
   const fixture = sheetFixture({ replies: [

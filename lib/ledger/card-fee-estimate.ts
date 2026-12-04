@@ -15,19 +15,18 @@ export function buildCardFeeEstimate(input: {
   const gross = cardMoney(input.monthCardGross);
   // Confirmed = matched historical differences + the official month-end closure.
   const confirmedFee = cardMoney(input.historicalConfirmedFee + (input.hasClosure ? input.monthEndFee : 0));
-  // Unconfirmed = gross no deposit or closure has consumed yet. It may still be an undeposited sale.
-  const unconfirmedEstimate = cardMoney(Math.max(0, input.currentOutstanding));
-  const currentEstimate = cardMoney(confirmedFee + unconfirmedEstimate);
+  // The unconsumed principal is a settlement input. Until confirmation it carries no fee estimate.
+  const unconfirmedPrincipal = cardMoney(Math.max(0, input.currentOutstanding));
   const manualExpenseTotal = sumCardMoney(input.manualExpenses.map(row => row.amount));
-  const manualCoveredEstimate = cardMoney(Math.min(manualExpenseTotal, unconfirmedEstimate));
-  const unrecognizedEstimate = cardMoney(Math.max(0, unconfirmedEstimate - manualExpenseTotal));
-  // A manual expense next to an official closure, or larger than the remainder, is booked twice.
-  const duplicateRisk = manualExpenseTotal > 0 && (input.hasClosure || manualExpenseTotal > unconfirmedEstimate);
-  const rate = gross > 0 ? currentEstimate / gross : null;
+  const manualCoveredEstimate = cardMoney(Math.min(manualExpenseTotal, unconfirmedPrincipal));
+  const duplicateRisk = manualExpenseTotal > 0 && (input.hasClosure || manualExpenseTotal > unconfirmedPrincipal);
   return {
-    gross, confirmedFee, unconfirmedEstimate, currentEstimate, rate,
+    gross, confirmedFee, unconfirmedPrincipal,
+    unconfirmedEstimate: null, unrecognizedEstimate: null,
+    currentEstimate: input.hasClosure ? confirmedFee : null,
+    rate: input.hasClosure && gross > 0 ? confirmedFee / gross : null,
     manualExpenses: input.manualExpenses.map(row => ({ id: row.id, amount: cardMoney(row.amount), memo: row.memo })),
-    manualExpenseTotal, manualCoveredEstimate, unrecognizedEstimate, duplicateRisk,
+    manualExpenseTotal, manualCoveredEstimate, duplicateRisk,
     // A manual card-fee expense without a closure is provisional, never an official confirmation.
     provisionalManualOnly: manualExpenseTotal > 0 && !input.hasClosure,
   };

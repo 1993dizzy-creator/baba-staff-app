@@ -43,6 +43,6 @@ test('expected fee finalization is excluded from snapshot drift, but real holdin
  current.funds.bank+=1;assert.notDeepEqual(normalizePostCloseCardFeeSnapshot(current,stored),stored);
 });
 test('historical fee-pending P&L remains provisional and becomes final after recognition',()=>{
- const args={isCurrentMonth:false,summary:{income:100000000,expense:0,operatingProfit:100000000,cardFeePending:true},payroll:null,currentCard:null,previousCard:null};
+ const args={isCurrentMonth:false,summary:{income:100000000,expense:0,operatingProfit:100000000,cardFeePending:true},payroll:{status:'not_tracked',recognizedAmount:0,adjustment:0},currentCard:null,previousCard:null};
  assert.equal(buildProvisionalOperatingProfit(args).mode,'provisional');const final=buildProvisionalOperatingProfit({...args,summary:{income:100000000,expense:2150000,operatingProfit:97850000,cardFeePending:false}});assert.equal(final.mode,'final');assert.equal(final.operatingProfit,97850000);
 });

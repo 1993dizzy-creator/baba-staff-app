@@ -32,7 +32,8 @@ test("Case A: September closed, no batch yet → predicted 165,000,000 in P&L", 
   assert.equal(result.needsCheck, false);
   assert.equal(result.provisionalExpense, 315_000_000);
   assert.equal(result.operatingProfit, 85_000_000);
-  assert.deepEqual(result.payroll, { status: "predicted", amount: 165_000_000 });
+  assert.equal(result.payroll.status, "predicted");
+  assert.equal(result.payroll.amount, 165_000_000);
 });
 
 test("Case B/C: batch paying (0/18 or 5/18 paid) → still the full predicted cost", () => {
@@ -48,7 +49,7 @@ test("Case B/C: batch paying (0/18 or 5/18 paid) → still the full predicted co
 
 test("Case D: batch completed 167,320,000 → finalized; the prediction is not used", () => {
   const notBooked = resolve({ batch: { status: "completed", actualCompanyCostTotal: "167320000" }, estimate: null });
-  assert.deepEqual({ status: notBooked.status, amount: notBooked.amount, adjustment: notBooked.adjustment }, { status: "finalized", amount: 167_320_000, adjustment: 167_320_000 });
+  assert.deepEqual({ status: notBooked.status, amount: notBooked.amount, adjustment: notBooked.adjustment }, { status: "review_required", amount: 167_320_000, adjustment: 167_320_000 });
   // Once the recognition row exists, the ledger expense already has it: nothing is added.
   const booked = resolve({ batch: { status: "completed", actualCompanyCostTotal: 167_320_000 }, recognizedAmount: 167_320_000, estimate: estimate(165_000_000) });
   assert.equal(booked.status, "finalized");
@@ -57,7 +58,8 @@ test("Case D: batch completed 167,320,000 → finalized; the prediction is not u
   const result = pnl(booked, summary);
   assert.equal(result.mode, "final");
   assert.equal(result.operatingProfit, 82_680_000);
-  assert.deepEqual(result.payroll, { status: "finalized", amount: 167_320_000 });
+  assert.equal(result.payroll.status, "finalized");
+  assert.equal(result.payroll.amount, 167_320_000);
   // The estimate is only requested when no completed batch exists.
   assert.equal(needsPayrollEstimate({ status: "completed", actualCompanyCostTotal: 1 }, "2026-09", "2026-06"), false);
   assert.equal(needsPayrollEstimate({ status: "paying", actualCompanyCostTotal: 0 }, "2026-09", "2026-06"), true);
@@ -136,7 +138,7 @@ test("API, dashboard and KO/VI labels", () => {
   assert.doesNotMatch(strip(server), /\.(insert|update|upsert|rpc)\(|\)\s*\.delete\(/);
   // Short-lived cache; failures are not cached.
   assert.match(server, /ESTIMATE_TTL_MS = 60_000/);
-  assert.match(server, /if \(!result\.ok\) estimateCache\.delete\(month\)/);
+  assert.match(server, /if \(!result\.ok && estimateCache\.get\(month\)\?\.promise === promise\) estimateCache\.delete\(month\)/);
   assert.ok(dashboard.includes("/api/admin/ledger/payroll-cost?month=${month}"));
   for (const label of ['payrollPredicted: "예상"', 'payrollFinalized: "확정"', 'payrollPredicted: "Dự kiến"', 'payrollFinalized: "Đã chốt"', 'payrollCost: "급여/인건비"', 'payrollCost: "Chi phí lương"']) {
     assert.ok(dashboard.includes(label), label);

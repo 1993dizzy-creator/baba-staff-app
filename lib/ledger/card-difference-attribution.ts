@@ -6,6 +6,10 @@ export type CardDifferenceLine = {
   differenceAmount: number | string;
 };
 
+export function isDepositMonthCardDifference(source: string | null | undefined) {
+  return source === "card_settlement_difference" || source === "card_settlement_difference_reversal";
+}
+
 function milli(value: number | string): bigint {
   const text = String(value);
   if (!/^-?\d+(?:\.\d{1,3})?$/.test(text)) throw new Error("Invalid card amount precision");

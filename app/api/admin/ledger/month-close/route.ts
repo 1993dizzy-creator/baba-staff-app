@@ -56,11 +56,12 @@ export async function GET(request: Request) {
         blockers: [...(preflight?.blockers ?? []), ...additionalBlockers] }
       : preflight;
 
-    const currentSummary = await buildMonthCloseSnapshot(month, revenueProjection);
+    let recognizedPayroll: number | undefined;
+    const currentSummary = await buildMonthCloseSnapshot(month, revenueProjection, amount => { recognizedPayroll = amount; });
     const currentSnapshotHash = snapshotHash(currentSummary);
     if (closure?.status === "closed") {
       const normalized = normalizeLegacyCloseRevenue(normalizePostCloseCardFeeSnapshot(currentSummary, closure.summary_snapshot), closure.summary_snapshot);
-      return ledgerJson({ ok: true, month, state: "closed", closure,
+      return ledgerJson({ ok: true, month, state: "closed", closure, recognizedPayroll,
         currentRecalculation: currentSummary, currentHash: currentSnapshotHash,
         finalizedOperatingResult: currentSummary.operatingResult, cardFeeStatus: currentSummary.card.feeStatus,
         snapshotDrift: snapshotHash(normalized) !== closure.snapshot_hash });
@@ -72,10 +73,10 @@ export async function GET(request: Request) {
           previousSnapshotHash: closure.snapshot_hash },
         previousClosure: { closedAt: closure.closed_at, closedBy: closure.closed_by,
           summarySnapshot: closure.summary_snapshot, snapshotHash: closure.snapshot_hash },
-        preflight: checkedPreflight, blockers: checkedPreflight?.blockers, warnings: checkedPreflight?.warnings,
+        preflight: checkedPreflight, blockers: checkedPreflight?.blockers, warnings: checkedPreflight?.warnings, recognizedPayroll,
         currentSummary, currentSnapshotHash, canClose: checkedPreflight?.canClose === true });
     }
-    return ledgerJson({ ok: true, month, state: "open", preflight: checkedPreflight,
+    return ledgerJson({ ok: true, month, state: "open", preflight: checkedPreflight, recognizedPayroll,
       summary: currentSummary, snapshotHash: currentSnapshotHash });
   } catch (error) {
     console.error("[LEDGER_MONTH_CLOSE_GET_FAILED]", error);

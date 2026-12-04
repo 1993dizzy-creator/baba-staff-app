@@ -1,5 +1,5 @@
 import { getBusinessDate } from "@/lib/common/business-time";
-import { calculateOperatingResidual, monthNewReserve, monthRentRecognized } from "@/lib/ledger/operating-residual";
+import { monthNewReserve, monthRentRecognized } from "@/lib/ledger/operating-residual";
 import { reserveCurrentAmount } from "@/lib/ledger/reserve-balances";
 import { buildRentUsageSchedule, parseRentContractPayload, rentPaymentSummary, rentReserveOutlook, type RentContract, type RentPayment, type RentRecognition } from "@/lib/ledger/rent-contracts";
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
@@ -21,7 +21,7 @@ export async function GET(request: Request) {
   const month = new URL(request.url).searchParams.get("month") ?? currentMonth;
   if (!MONTH.test(month)) return ledgerJson({ ok: false, code: "INVALID_MONTH" }, 400);
   try {
-    const [contractResult, paymentResult, planResult, recognitionResult, openingResult, reservePlanResult, reserveEntryResult, scheduleResult, closureResult, accountResult] = await Promise.all([
+    const [contractResult, paymentResult, planResult, recognitionResult, openingResult, reservePlanResult, reserveEntryResult, scheduleResult, accountResult] = await Promise.all([
       supabaseServer.from("ledger_rent_contracts").select("*").order("period_start"),
       supabaseServer.from("ledger_rent_contract_payments")
         .select("id,contract_id,source,payment_transaction_id,pre_ledger_reference,paid_on,amount,fund_account_id,memo,transaction:ledger_transactions(id,business_date,amount,status,memo)")
@@ -33,10 +33,9 @@ export async function GET(request: Request) {
       supabaseServer.from("ledger_reserve_plans").select("id,name,target_amount,target_date,is_active,fund_account_id,recurring_monthly_amount,recurring_start_month").order("id"),
       supabaseServer.from("ledger_reserve_entries").select("id,reserve_plan_id,entry_type,amount,occurred_at,allocation_kind,attribution_month,restores_entry_id").order("id"),
       supabaseServer.from("ledger_reserve_scheduled_allocations").select("reserve_plan_id,scheduled_month,status").eq("scheduled_month", `${currentMonth}-01`),
-      supabaseServer.from("ledger_month_closures").select("status,revision,summary_snapshot").eq("month", `${month}-01`).maybeSingle(),
       supabaseServer.from("ledger_fund_accounts").select("id,code,display_name"),
     ]);
-    const failed = [contractResult, paymentResult, planResult, recognitionResult, openingResult, reservePlanResult, reserveEntryResult, scheduleResult, closureResult, accountResult].find(result => result.error);
+    const failed = [contractResult, paymentResult, planResult, recognitionResult, openingResult, reservePlanResult, reserveEntryResult, scheduleResult, accountResult].find(result => result.error);
     if (failed) throw failed.error;
 
     const plans = planResult.data ?? [];
@@ -84,15 +83,12 @@ export async function GET(request: Request) {
     if (!rentPrefixes.size) rentPrefixes.add(DEFAULT_RENT_PREFIX);
     const rentRecognized = monthRentRecognized([...rentPrefixes].flatMap(recognitionsForPrefix), month);
     const newReserve = monthNewReserve(entries, month);
-    const closure = closureResult.data?.status === "closed" ? closureResult.data : null;
-    const closedOperatingProfit = closure ? Number((closure.summary_snapshot as { operatingResult?: { operatingProfit?: number } } | null)?.operatingResult?.operatingProfit) : null;
     return ledgerJson({
       ok: true, month, currentMonth, ledgerStart,
       contracts,
       reservePlans,
       residual: {
         month, rentRecognized, newReserve,
-        closed: closure ? { revision: closure.revision, operatingProfit: closedOperatingProfit, ...calculateOperatingResidual({ operatingProfit: closedOperatingProfit, rentRecognized, newReserve }) } : null,
       },
     });
   } catch (error) {
