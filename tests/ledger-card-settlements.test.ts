@@ -239,7 +239,7 @@ test("card views label month-end settlement separately from current matching and
   assert.match(entries,/월말 미정산/);
   assert.match(entries,/매출 귀속 수수료\/차액/);
   assert.match(entries,/실제 입금은 입금월 기준, 수수료\/차액은 매출월 귀속 기준입니다/);
-  assert.match(ui,/현재 전체 미정산/);
+  assert.match(ui,/전체 미배분 총액 \(참고\)/);
   assert.match(api,/const gross = calculateCardGross\(/);
   assert.match(api,/const monthEndGross = calculateCardGrossAtMonthEnd\(/);
 });

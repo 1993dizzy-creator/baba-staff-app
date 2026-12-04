@@ -24,11 +24,11 @@ const shortDate = (date:string) => `${date.slice(5,7)}/${date.slice(8,10)}`;
 const cardText = {
   ko: {
     title:"카드 정산",previous:"이전",next:"다음",previousMonth:"이전 달",nextMonth:"다음 달",selectMonth:"월 선택",
-    cardStatus:"카드 현황",cardSales:"카드매출",monthEndSettled:"월말 정산완료",monthEndUnsettled:"월말 미정산",currentUnsettled:"현재 전체 미정산",
+    cardStatus:"카드 현황",cardSales:"카드매출",monthEndSettled:"월말까지 정산 반영",monthEndUnsettled:"월말 미정산",
     monthlyUnallocated:"선택월 현재 미배분액", monthlyPending:"선택월 현재 실제 정산대기", accountPending:"전체 실제 카드대기 계정", allUnallocated:"전체 미배분 총액 (참고)",
     exceptionBooked:"과거 예외마감 추정 비용 (반영 완료)", discrepancy:"미배분 총액과 계정 잔액의 기타 차이", pendingReview:"미연결·부분입금 및 기타 차이를 확인해주세요.",
     priorUnsettled:"이전월 미정산",posDetail:"POS 상세",
-    depositHistory:"카드 입금 내역",deposit:"입금",unsettledCardSales:"미정산 카드매출",noDeposits:"등록된 카드 입금이 없습니다.",
+    depositHistory:"카드 입금 내역",deposit:"입금",noDeposits:"등록된 카드 입금이 없습니다.",
     unmatched:"미연결",partial:"부분 연결",cancelled:"취소",depositTitle:"카드 입금",close:"닫기",
     actualDeposit:"실제 입금",appliedToSales:"카드매출 반영",cancelDeposit:"입금 취소",confirmCancel:"취소 확정",back:"돌아가기",cancelRecord:"취소 기록",noReason:"사유 기록 없음",cancelReason:"취소 사유",
     depositOn:"입금",saleDate:"매출일",
@@ -44,11 +44,11 @@ const cardText = {
   },
   vi: {
     title:"Quyết toán thẻ",previous:"Trước",next:"Sau",previousMonth:"Tháng trước",nextMonth:"Tháng sau",selectMonth:"Chọn tháng",
-    cardStatus:"Tình hình thẻ",cardSales:"Doanh thu thẻ",monthEndSettled:"Đã quyết toán cuối tháng",monthEndUnsettled:"Chưa quyết toán cuối tháng",currentUnsettled:"Tổng chưa quyết toán hiện tại",
+    cardStatus:"Tình hình thẻ",cardSales:"Doanh thu thẻ",monthEndSettled:"Tiền thẻ đã phân bổ đến cuối tháng",monthEndUnsettled:"Chưa quyết toán cuối tháng",
     monthlyUnallocated:"Chưa phân bổ hiện tại của tháng đã chọn", monthlyPending:"Tiền thẻ thực tế đang chờ của tháng đã chọn", accountPending:"Tổng số dư tài khoản thẻ chờ", allUnallocated:"Tổng tiền chưa phân bổ (tham khảo)",
     exceptionBooked:"Chi phí ước tính chốt ngoại lệ đã ghi sổ", discrepancy:"Chênh lệch khác giữa tiền chưa phân bổ và số dư tài khoản", pendingReview:"Kiểm tra khoản tiền về chưa kết nối, phân bổ một phần và các chênh lệch khác.",
     priorUnsettled:"Chưa quyết toán từ tháng trước",posDetail:"Chi tiết POS",
-    depositHistory:"Lịch sử tiền thẻ về",deposit:"Tiền về",unsettledCardSales:"Doanh thu thẻ chưa quyết toán",noDeposits:"Chưa có khoản tiền thẻ nào.",
+    depositHistory:"Lịch sử tiền thẻ về",deposit:"Tiền về",noDeposits:"Chưa có khoản tiền thẻ nào.",
     unmatched:"Chưa kết nối",partial:"Kết nối một phần",cancelled:"Đã hủy",depositTitle:"Tiền thẻ về",close:"Đóng",
     actualDeposit:"Tiền thực nhận",appliedToSales:"Trừ vào doanh thu thẻ",cancelDeposit:"Hủy tiền về",confirmCancel:"Xác nhận hủy",back:"Quay lại",cancelRecord:"Lịch sử hủy",noReason:"Không có lý do",cancelReason:"Lý do hủy",
     depositOn:"Tiền về",saleDate:"Ngày bán",
@@ -238,8 +238,7 @@ function CardSettlementsContent() {
       {data.priorUnreconciledSales.length?<p className={styles.hint}>↪️ {t.priorUnsettled} {money(sumCardMoney(data.priorUnreconciledSales.map(sale=>sale.outstandingGrossAmount)))}</p>:null}
       <section className={`${styles.card} ${styles.cardDeposits}`} aria-label={lang==="vi"?"Theo tháng tiền thẻ về":"카드입금월 기준"}>
         <h2>🏦 {t.depositHistory}</h2>
-        {/* Unsettled card sales is the current outstanding balance, not a confirmed card fee. */}
-        <dl className={styles.depositTotals}><div><dt>{t.deposit}</dt><dd>{money(data.summary.actualCardDeposits)}</dd></div><div><dt>{t.unsettledCardSales}</dt><dd>{money(data.summary.totalUnreconciledGross)}</dd></div></dl>
+        <dl className={styles.depositTotals}><div><dt>{t.deposit}</dt><dd>{money(data.summary.actualCardDeposits)}</dd></div></dl>
         {data.reconciliations.length===0?<p className={styles.empty}>{t.noDeposits}</p>:<div className={styles.depositScroll}><div className={styles.list}>
           {depositGroups.deposits.map(renderDeposit)}
           {depositGroups.cancelled.map(renderDeposit)}

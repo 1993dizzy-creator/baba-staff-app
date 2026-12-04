@@ -36,7 +36,7 @@ test("ledger management and card balances render in both languages and viewports
   mkdirSync(output, { recursive: true });
   try {
     for (const lang of ["ko", "vi"]) for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
-      const context = await browser.newContext({ viewport, isMobile: viewport.width < 500, hasTouch: viewport.width < 500, serviceWorkers: "block" });
+      const context = await browser.newContext({ viewport, locale: lang === "ko" ? "ko-KR" : "vi-VN", isMobile: viewport.width < 500, hasTouch: viewport.width < 500, serviceWorkers: "block" });
       await context.addCookies([{ url: base, name: "baba_session", value: createServerSessionToken(1), httpOnly: true }]);
       const page = await context.newPage();
       page.setDefaultTimeout(25_000);
@@ -89,6 +89,8 @@ test("ledger management and card balances render in both languages and viewports
       for (const amount of [/344\.544\.515/, /344\.249\.804/, /191\.430\.626/, /153\.113\.889/]) await detail.getByText(amount).first().waitFor();
       await detail.getByText(lang === "ko" ? /인건비 검토 필요/ : /Cần kiểm tra chi phí nhân công/).first().waitFor();
       await detail.getByText(lang === "ko" ? /미확정 · 추가 미반영/ : /chưa xác nhận · chưa tính thêm/).waitFor();
+      assert.ok(await detail.locator('[class*="comparisonName"], [class*="reportPending"]').evaluateAll(labels =>
+        labels.every(label => getComputedStyle(label).whiteSpace === "normal" && label.scrollWidth <= label.clientWidth)));
       await page.screenshot({ path: `${prefix}-november-profit.png`, fullPage: true });
       assert.equal(requests.filter(([endpoint]) => endpoint === "/api/admin/ledger/card-settlements").length, 0);
       await page.keyboard.press("Escape");

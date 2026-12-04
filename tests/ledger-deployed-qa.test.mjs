@@ -511,7 +511,7 @@ test('card settlement renders Vietnamese throughout its main view and deposit fo
   const sale={id:1,business_date:'2026-08-01',amount:1000,allocatedGrossAmount:0,outstandingGrossAmount:1000};
   const data={accounts:[{id:1,code:'store_cash',display_name:'Tiền mặt'}],sales:[sale],monthlySales:[sale],priorUnreconciledSales:[],reconciliations:[rec],summary:{...cardSummary}};
   const main=pageFixture(cardPath,{0:'2026-08',1:data},undefined,'vi').html;
-  for(const label of ['Quyết toán thẻ','Tình hình thẻ (T8)','Đã quyết toán cuối tháng','Lịch sử tiền thẻ về','Đã quyết toán','Tiền về 08/28']) assert.ok(main.includes(label),label);
+  for(const label of ['Quyết toán thẻ','Tình hình thẻ (T8)','Tiền thẻ đã phân bổ đến cuối tháng','Lịch sử tiền thẻ về','Tiền về 08/28']) assert.ok(main.includes(label),label);
   assert.doesNotMatch(main,/카드 정산|카드 현황|월말 정산완료|미정산 카드매출|카드 입금 등록|카드 입금 내역|입금</);
   // Registration lives only in the ledger entry sheet; the card page has no register button.
   assert.doesNotMatch(main,/registerLink|Ghi nhận tiền thẻ|Thêm giao dịch › Thu › Tiền thẻ về/);
