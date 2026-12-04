@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
 import { buildUnifiedInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-unified-preview";
 import { buildInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-preview";
+import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -27,7 +28,7 @@ function getReceiptIds(value: unknown) {
 export async function POST(req: Request) {
   let rawPreviewPromise: ReturnType<typeof buildInventoryDeductionPreview> | null = null;
   try {
-    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    const auth = await requireRole(inventoryWorkAdminRoles);
     if (!auth.ok) {
       return NextResponse.json(
         { ok: false, error: auth.code, code: auth.code },

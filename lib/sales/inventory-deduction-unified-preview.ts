@@ -2,7 +2,7 @@ import "server-only";
 import { resolveCustomInventoryBaseline } from "@/lib/sales/custom-inventory-baseline";
 
 import { supabaseServer } from "@/lib/supabase/server";
-import { buildInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-preview";
+import { buildInventoryDeductionPreview, type InventoryDeductionPreviewData } from "@/lib/sales/inventory-deduction-preview";
 import {
   getReceiptContentFingerprint,
   type ReceiptContentFingerprintLineInput,
@@ -22,7 +22,7 @@ type PreviewLine = PreviewReceipt["lines"][number];
 export type UnifiedInventoryDeductionOperationType =
   InventoryDeductionWorkflowOperation;
 
-type ReceiptRow = {
+export type InventoryWorkReceiptRow = {
   id: number;
   ref_id: string | null;
   ref_no: string | null;
@@ -35,15 +35,18 @@ type ReceiptRow = {
   inventory_deduction_processing_error: string | null;
   inventory_deduction_reprocess_required: boolean | null;
   inventory_deduction_custom_edit_baseline?: unknown;
+  inventory_deduction_pending_status?: string | null;
+  inventory_deduction_pending_fingerprint?: string | null;
   updated_at: string | null;
 };
+type ReceiptRow = InventoryWorkReceiptRow;
 
 type LineRow = ReceiptContentFingerprintLineInput & {
   receipt_id: number | null;
   raw_json: unknown;
 };
 
-type DeductionRow = {
+export type InventoryWorkDeductionRow = {
   id: number;
   receipt_id: number | null;
   status: string | null;
@@ -53,9 +56,13 @@ type DeductionRow = {
   inventory_log_id: number | string | null;
   reversal_of_deduction_id: number | string | null;
   batch_receipt_id: number | string | null;
+  inventory_item_id?: number | null;
+  deduct_quantity_total?: number | string | null;
+  deduct_quantity?: number | string | null;
 };
+type DeductionRow = InventoryWorkDeductionRow;
 
-type DeductionReceiptRow = {
+export type InventoryWorkWorkflowRow = {
   id: number;
   receipt_id: number | null;
   status: string | null;
@@ -65,6 +72,7 @@ type DeductionReceiptRow = {
   updated_at: string | null;
   created_at: string | null;
 };
+type DeductionReceiptRow = InventoryWorkWorkflowRow;
 
 type AppliedReceiptHistory = {
   activeAppliedDeductionIds: number[];
@@ -118,6 +126,7 @@ export type UnifiedInventoryDeductionPreviewReceipt = {
 
 export type StockShortageItem = {
   inventoryItemId: number;
+  inventoryPart?: string | null;
   inventoryItemName: string;
   inventoryUnit: string | null;
   posItemNames: string[];
@@ -322,6 +331,7 @@ export function getStockShortageItems(receipt: PreviewReceipt | null): StockShor
       if (deduction.status !== "insufficient_stock") continue;
       const current = byItem.get(deduction.inventoryItemId) ?? {
         inventoryItemId: deduction.inventoryItemId,
+        ...(deduction.inventoryPart ? { inventoryPart: deduction.inventoryPart } : {}),
         inventoryItemName: deduction.inventoryItemName,
         inventoryUnit: deduction.inventoryUnit,
         posItemNames: [],
@@ -364,7 +374,8 @@ function resolveAppliedHistory(
   receiptId: number,
   deductions: DeductionRow[],
   deductionReceipts: DeductionReceiptRow[],
-  currentFingerprint: string
+  currentFingerprint: string,
+  latestWorkflowOnly: boolean,
 ): AppliedReceiptHistory {
   const successfulDeductions = deductions.filter(
     (row) => Number(row.receipt_id) === receiptId && isSuccessfulDeduction(row)
@@ -429,9 +440,9 @@ function resolveAppliedHistory(
       : lastDeductionAt,
     lastProcessedFingerprint:
       lastProcessedWithFingerprint?.receipt_content_fingerprint ?? null,
-    hasSuccessfulCurrentFingerprint: processedReceiptRows.some(
-      (row) => row.receipt_content_fingerprint === currentFingerprint
-    ),
+    hasSuccessfulCurrentFingerprint: latestWorkflowOnly
+      ? lastProcessedWithFingerprint?.receipt_content_fingerprint === currentFingerprint
+      : processedReceiptRows.some((row) => row.receipt_content_fingerprint === currentFingerprint),
     hasSuccessfulInventoryProcessingHistory:
       processedReceiptRows.length > 0 || successfulDeductions.length > 0,
     isLegacyApplied:
@@ -497,7 +508,15 @@ async function fetchLines(receiptIds: number[]) {
     .select(LINE_SELECT)
     .in("receipt_id", receiptIds);
   if (error) throw new Error(error.message);
-  return (data || []).map((line) => ({
+  return normalizeInventoryWorkLines(data ?? []);
+}
+
+export function normalizeInventoryWorkLines(data: Pick<
+  InventoryDeductionPreviewData["lines"][number],
+  "receipt_id" | "item_id" | "item_code" | "raw_json" | "ref_detail_id" | "parent_ref_detail_id" |
+  "quantity" | "is_option" | "is_excluded" | "is_canceled" | "ref_detail_type" | "inventory_item_type"
+>[]) {
+  return data.map((line) => ({
     receipt_id: line.receipt_id == null ? null : Number(line.receipt_id),
     itemId: line.item_id,
     itemCode: line.item_code,
@@ -639,6 +658,31 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
     fetchDeductionReceipts(fetchedReceiptIds),
   ]);
 
+  return evaluateUnifiedInventoryDeductionPreview(input, receipts, lines, preview, deductions, deductionReceipts);
+}
+
+export function evaluateUnifiedInventoryDeductionPreview(
+  input: { businessDateFrom: string; businessDateTo: string },
+  receipts: ReceiptRow[],
+  lines: LineRow[],
+  preview: Pick<InventoryDeductionPreview, "receipts">,
+  deductions: DeductionRow[],
+  deductionReceipts: DeductionReceiptRow[],
+  options?: { latestWorkflowOnly: boolean },
+) {
+  const groupByReceipt = <T extends { receipt_id: number | null }>(rows: T[]) => {
+    const grouped = new Map<number, T[]>();
+    for (const row of rows) {
+      if (row.receipt_id == null) continue;
+      const id = Number(row.receipt_id);
+      const items = grouped.get(id) ?? [];
+      items.push(row);
+      grouped.set(id, items);
+    }
+    return grouped;
+  };
+  const deductionsByReceipt = groupByReceipt(deductions);
+  const workflowsByReceipt = groupByReceipt(deductionReceipts);
   const linesByReceiptId = new Map<number, LineRow[]>();
   for (const line of lines) {
     if (line.receipt_id == null) continue;
@@ -662,9 +706,10 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
     const currentFingerprint = getReceiptContentFingerprint(currentInput);
     const history = resolveAppliedHistory(
       Number(receipt.id),
-      deductions,
-      deductionReceipts,
-      currentFingerprint
+      deductionsByReceipt.get(Number(receipt.id)) ?? [],
+      workflowsByReceipt.get(Number(receipt.id)) ?? [],
+      currentFingerprint,
+      options?.latestWorkflowOnly === true,
     );
     const previewReceipt = previewReceiptById.get(Number(receipt.id)) ?? null;
     const baseline = resolveCustomInventoryBaseline(receipt.inventory_deduction_custom_edit_baseline, currentInput);

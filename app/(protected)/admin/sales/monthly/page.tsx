@@ -5,6 +5,7 @@ import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import SubNav from "@/components/SubNav";
+import { PosInventoryWorkBanner } from "@/components/sales/PosInventoryWorkBanner";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
 import { getUser } from "@/lib/supabase/auth";
@@ -696,6 +697,7 @@ export default function SalesMonthlyPage() {
         </div>
         ) : null}
 
+        {currentUserLoaded && isLeader ? <PosInventoryWorkBanner lang={lang} mode="part" /> : null}
         {currentUserLoaded && isLeader ? (
           <section style={cardStyle}>
             <div style={sectionHeaderStyle}>

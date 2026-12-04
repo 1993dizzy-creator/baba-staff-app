@@ -106,6 +106,7 @@ type InventoryRow = {
   code: string | null;
   unit: string | null;
   quantity: number | string | null;
+  part?: string | null;
 };
 
 type PaymentRow = {
@@ -157,6 +158,7 @@ export type PreviewLineType =
 
 type DeductionComponent = {
   inventoryItemId: number;
+  inventoryPart?: string | null;
   inventoryItemName: string;
   inventoryCode: string | null;
   inventoryUnit: string | null;
@@ -498,19 +500,6 @@ export async function buildInventoryDeductionPreview(input: {
           .range(from, to)
       )
     : [];
-  const activeKegSessionByItemId = new Map<number, ActiveKegSessionRow>();
-  for (const session of activeKegSessions) {
-    const inventoryItemId = Number(session.inventory_item_id);
-    const startedAt = session.started_at ? Date.parse(session.started_at) : NaN;
-    if (
-      Number.isInteger(inventoryItemId) &&
-      inventoryItemId > 0 &&
-      Number.isFinite(startedAt)
-    ) {
-      activeKegSessionByItemId.set(inventoryItemId, session);
-    }
-  }
-
   const inventoryIds = Array.from(
     new Set(
       [
@@ -526,12 +515,46 @@ export async function buildInventoryDeductionPreview(input: {
     ? await fetchAll<InventoryRow>((from, to) =>
         supabaseServer
           .from("inventory")
-          .select("id, item_name, item_name_vi, code, unit, quantity")
+          .select("id, item_name, item_name_vi, code, unit, quantity, part")
           .in("id", inventoryIds)
           .range(from, to)
       )
     : [];
 
+  const preview = evaluateInventoryDeductionPreview(input, {
+    receipts, lines, products, mappings, recipes, payments, kegTrackingMappings,
+    appliedDeductions: (appliedDeductions.data || []) as AppliedDeductionRow[],
+    activeKegSessions, inventoryRows,
+  });
+  return { ...preview, validationSummary: validation.summary };
+}
+
+export type InventoryDeductionPreviewData = {
+  receipts: ReceiptRow[];
+  lines: LineRow[];
+  products: ProductRow[];
+  mappings: PosItemMappingRow[];
+  recipes: PosItemMappingRecipeRow[];
+  payments: PaymentRow[];
+  kegTrackingMappings: KegTrackingMappingRow[];
+  appliedDeductions: AppliedDeductionRow[];
+  activeKegSessions: ActiveKegSessionRow[];
+  inventoryRows: InventoryRow[];
+};
+
+export function evaluateInventoryDeductionPreview(
+  input: { businessDateFrom: string; businessDateTo: string },
+  data: InventoryDeductionPreviewData,
+  options?: { receiptLocalStock: boolean },
+) {
+  const { receipts, lines, products, mappings, recipes, payments, kegTrackingMappings, inventoryRows, appliedDeductions } = data;
+  const activeKegSessionByItemId = new Map<number, ActiveKegSessionRow>();
+  for (const session of data.activeKegSessions) {
+    const id = Number(session.inventory_item_id);
+    if (Number.isInteger(id) && id > 0 && Number.isFinite(Date.parse(session.started_at ?? ""))) {
+      activeKegSessionByItemId.set(id, session);
+    }
+  }
   const inventoryById = new Map(
     inventoryRows.map((item) => [Number(item.id), item])
   );
@@ -763,7 +786,7 @@ export async function buildInventoryDeductionPreview(input: {
     { appliedAt: string | null }
   >();
   const appliedDeductionKeys = new Set<string>();
-  for (const row of ((appliedDeductions.data || []) as AppliedDeductionRow[])) {
+  for (const row of appliedDeductions) {
     const refId = String(row.invoice_ref_id);
     const appliedAt = row.applied_at || row.updated_at || null;
     const current = appliedReceiptByRefId.get(refId);
@@ -1078,6 +1101,7 @@ export async function buildInventoryDeductionPreview(input: {
                 {
                   inventoryItemId,
                   inventoryItemName: inventoryName(inventory, inventoryItemId),
+                  inventoryPart: inventory.part,
                   inventoryCode: inventory.code,
                   inventoryUnit: inventory.unit,
                   deductQuantity: normalizeNumber(
@@ -1140,6 +1164,7 @@ export async function buildInventoryDeductionPreview(input: {
                 return {
                   inventoryItemId,
                   inventoryItemName: inventoryName(inventory, inventoryItemId),
+                  inventoryPart: inventory?.part,
                   inventoryCode: inventory?.code ?? null,
                   inventoryUnit: inventory?.unit ?? null,
                   deductQuantity: normalizeNumber(
@@ -1192,6 +1217,7 @@ export async function buildInventoryDeductionPreview(input: {
             {
               inventoryItemId,
               inventoryItemName: inventoryName(inventory, inventoryItemId),
+              inventoryPart: inventory.part,
               inventoryCode: inventory.code,
               inventoryUnit: inventory.unit,
               deductQuantity: normalizeNumber(quantitySold * multiplier),
@@ -1250,6 +1276,7 @@ export async function buildInventoryDeductionPreview(input: {
             return {
               inventoryItemId,
               inventoryItemName: inventoryName(inventory, inventoryItemId),
+              inventoryPart: inventory?.part,
               inventoryCode: inventory?.code ?? null,
               inventoryUnit: inventory?.unit ?? null,
               deductQuantity: normalizeNumber(
@@ -1418,7 +1445,7 @@ export async function buildInventoryDeductionPreview(input: {
     }
   >();
   for (const receipt of workingReceipts.filter(
-    (candidate) => candidate.canContributeStock
+    (candidate) => !options?.receiptLocalStock && candidate.canContributeStock
   )) {
     for (const line of receipt.lines) {
       for (const deduction of line.deductions) {
@@ -1471,14 +1498,26 @@ export async function buildInventoryDeductionPreview(input: {
   for (const receipt of workingReceipts.filter(
     (candidate) => candidate.status === "ready"
   )) {
+    const receiptQuantities = new Map<number, number>();
+    if (options?.receiptLocalStock) {
+      for (const line of receipt.lines) {
+        for (const item of line.deductions) {
+          receiptQuantities.set(item.inventoryItemId, normalizeNumber(
+            (receiptQuantities.get(item.inventoryItemId) ?? 0) + item.deductQuantity
+          ));
+        }
+      }
+    }
     let insufficient = false;
     for (const line of receipt.lines) {
       line.deductions = line.deductions.map((deduction) => {
         const total = inventoryTotalsMap.get(deduction.inventoryItemId);
-        const afterQuantity = total
+        const afterQuantity = options?.receiptLocalStock
+          ? normalizeNumber(deduction.currentQuantity - (receiptQuantities.get(deduction.inventoryItemId) ?? 0))
+          : total
           ? normalizeNumber(total.currentQuantity - total.deductQuantity)
           : deduction.currentQuantity;
-        const isInsufficient = insufficientInventoryIds.has(
+        const isInsufficient = options?.receiptLocalStock ? afterQuantity < 0 : insufficientInventoryIds.has(
           deduction.inventoryItemId
         );
         if (isInsufficient) insufficient = true;
@@ -1493,7 +1532,7 @@ export async function buildInventoryDeductionPreview(input: {
       receipt.status = "insufficient_stock";
       addBlockedReason(
         receipt,
-        "전체 미리보기 누적 차감량 기준으로 재고가 부족합니다."
+        options?.receiptLocalStock ? "영수증 차감량 기준으로 재고가 부족합니다." : "전체 미리보기 누적 차감량 기준으로 재고가 부족합니다."
       );
     }
   }
@@ -1563,7 +1602,6 @@ export async function buildInventoryDeductionPreview(input: {
     generatedAt: new Date().toISOString(),
     businessDateFrom: input.businessDateFrom,
     businessDateTo: input.businessDateTo,
-    validationSummary: validation.summary,
     summary: {
       totalReceiptCount: resultReceipts.length,
       readyCount: statusCounts.ready ?? 0,

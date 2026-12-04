@@ -112,6 +112,8 @@ export type NotificationWriteInput = {
   subjectId?: string | null;
   /** Internal app path only (validated here and by the DB). */
   href?: string | null;
+  /** Target parts from the POS shortage preview, rechecked by the DB at creation. */
+  inventoryTargets?: { id: number; part: string }[];
   /**
    * 04A-FINAL: when the business fact happened, from the writer's PERSISTED source evidence (e.g. 02-A
    * pos_sales_receipts.inventory_deduction_shortage_detected_at), for events created later than the
@@ -138,7 +140,7 @@ export async function upsertNotification(
     || (input.severity !== undefined && !NOTIFICATION_SEVERITIES.includes(input.severity))
     || (input.href != null && !isSafeInternalHref(input.href))) return { status: "invalid_input" };
   const payload: Record<string, unknown> = { titleKo: input.titleKo, titleVi: input.titleVi };
-  for (const key of ["severity", "bodyKo", "bodyVi", "subjectType", "subjectId", "href"] as const) {
+  for (const key of ["severity", "bodyKo", "bodyVi", "subjectType", "subjectId", "href", "inventoryTargets"] as const) {
     if (input[key] !== undefined) payload[key] = input[key];
   }
   const occurredAt = input.occurredAt ?? null;

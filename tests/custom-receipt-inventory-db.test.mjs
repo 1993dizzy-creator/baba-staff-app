@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import ts from 'typescript';
 import {PGlite} from '@electric-sql/pglite';
+import {baseSql, currentNotificationMigration, payload, U} from './helpers/notification-fixture.mjs';
 
 const read=p=>readFileSync(p,'utf8');
 const migration=read('supabase/migrations/20261202100205_custom_receipt_inventory_neutral.sql');
@@ -25,7 +26,7 @@ async function database({posSync=false}={}){
  alter table pos_sales_receipt_lines add column unit_id text,alter column is_excluded set default false;
  create table inventory(id bigint primary key,quantity numeric,item_name text,unit text,code text,purchase_price numeric);
  insert into inventory values(1,10,'Stock','unit','I1',1);
- alter table inventory add column item_name_vi text;
+ alter table inventory add column item_name_vi text, add column part text;
  create table inventory_logs(id bigint primary key,item_id bigint,change_quantity numeric);
  insert into inventory_logs values(1,1,-1);
  create table pos_products(id bigint primary key,source text,pos_item_id text,item_id text,item_code text,item_name text,unit_name text,is_active boolean,raw_json jsonb);
@@ -64,7 +65,7 @@ async function save(db,edited,request=randomUUID()){
 }
 const audit=db=>q(db,'select * from pos_inventory_deductions order by id');
 
-function loader(dbClient){
+function loader(dbClient, {realMappingValidation = false} = {}){
  const cache=new Map(),native=createRequire(import.meta.url);
  function load(file){
   file=path.resolve(file);if(cache.has(file))return cache.get(file).exports;
@@ -73,7 +74,7 @@ function loader(dbClient){
   new Function('require','module','exports',source)(name=>{
    if(name==='server-only')return {};
    if(name==='@/lib/supabase/server')return {supabaseServer:dbClient};
-   if(name==='@/lib/pos/mapping-validation')return {validatePosMappings:async()=>({summary:{}})};
+   if(!realMappingValidation && name==='@/lib/pos/mapping-validation')return {validatePosMappings:async()=>({summary:{}})};
    if(name.startsWith('@/')||name.startsWith('.')){
     let target=name.startsWith('@/')?path.resolve(name.slice(2)):path.resolve(path.dirname(file),name);
     if(!target.endsWith('.ts'))target+='.ts';return load(target);
@@ -405,4 +406,213 @@ test('existing modification audit records CUSTOM addition, name/quantity/price/V
   assert.deepEqual(records[2].before_state.customLines,records[1].after_state.customLines);
   assert.deepEqual(records[2].after_state.customLines,[]);
  }finally{await db.close();}
+});
+
+const workMigration = read('supabase/migrations/20261204153851_pos_inventory_work_status.sql');
+const posShortage = 'inventory.pos_deduction_pending';
+const adminScope = { scope: 'admin' };
+const barScope = { scope: 'part', part: 'bar' };
+
+async function workDatabase() {
+  const db = await database();
+  await db.exec(baseSql);
+  await db.exec(currentNotificationMigration);
+  await db.exec(`alter table pos_inventory_deductions add column deduct_quantity_total numeric, add column deduct_quantity numeric;
+   update pos_inventory_deductions set deduct_quantity = 1;
+   update inventory set part = 'bar', item_name = 'Bar ingredient';
+   grant select on all tables in schema public to service_role;`);
+  return db;
+}
+
+async function notificationCall(db, fn, ...args) {
+  const params = args.map((item, index) => item && typeof item === 'object' ? `$${index+1}::jsonb` : `$${index+1}`);
+  await db.exec('set role service_role');
+  try {
+    return (await q(db, `select public.${fn}(${params.join(',')}) result`,
+      args.map(item => item && typeof item === 'object' ? JSON.stringify(item) : item)))[0].result;
+  } finally {
+    await db.exec('reset role');
+  }
+}
+
+test('02B: snapshot uses unified history, attributes composite work by target, and retains old business days', async t => {
+  const db = await workDatabase();
+  try {
+    await db.exec(workMigration);
+    const client = pgliteClient(db);
+    let oldRequests = 0, oldRows = 0, oldBytes = 0;
+    const load = loader({ ...client, from(table) {
+      const query = client.from(table);
+      const then = query.then;
+      query.then = (resolve) => then((result) => {
+        oldRequests++;
+        oldRows += result.data?.length ?? 0;
+        oldBytes += Buffer.byteLength(JSON.stringify(result.data));
+        return resolve(result);
+      });
+      return query;
+    } }, {realMappingValidation:true});
+    const evaluate = load('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
+    const getSnapshot = () => notificationCall(db, 'pos_inventory_work_snapshot_v1');
+    const readWork = async (scope = adminScope) => evaluate(await getSnapshot(), scope);
+    await db.exec(`
+      delete from pos_inventory_deductions;
+      update inventory set quantity = 1.5;
+      update pos_sales_receipts set inventory_deduction_auto_eligible_at = now(), ref_no='FINANCIAL-REF';
+      update pos_sales_receipt_lines set quantity = 2;
+    `);
+    const started = performance.now();
+    const old = await load('lib/sales/inventory-deduction-unified-preview.ts').buildUnifiedInventoryDeductionPreview(bounds);
+    const oldMs = performance.now() - started;
+    const newStarted = performance.now();
+    const snapshot = await getSnapshot();
+    const actual = evaluate(snapshot, adminScope);
+    t.diagnostic(JSON.stringify({ baseline: { requests: oldRequests, rows: oldRows, dbBytes: oldBytes,
+      responseBytes: Buffer.byteLength(JSON.stringify({ok:true,preview:old})), ms: Math.round(oldMs) },
+      work: { requests: 1, rows: Object.values(snapshot).reduce((n, v) => n + (Array.isArray(v) ? v.length : 0), 0),
+        dbBytes: Buffer.byteLength(JSON.stringify(snapshot)), responseBytes: Buffer.byteLength(JSON.stringify({ok:true,status:actual})),
+        ms: Math.round(performance.now() - newStarted) } }));
+    assert.equal(old.receipts[0].stockShortage, true);
+    assert.equal(actual.entries[0].items[0].shortage, old.receipts[0].stockShortageItems[0].shortageQuantity);
+
+    await db.exec(`insert into inventory(id,quantity,item_name,code,unit,part) values(2,0,'Kitchen ingredient','I2','unit','kitchen'),
+      (3,0,'Unknown ingredient','I3','unit',null);
+      update pos_item_mappings set mapping_type = 'recipe' where id=1;
+      insert into pos_item_mapping_recipes values(1,1,1,1,true,true,1),(2,1,2,1,true,true,1),(3,1,3,1,true,true,1);
+      insert into pos_sales_receipt_lines(id,receipt_id,quantity,is_option,is_excluded,ref_detail_type,inventory_item_type,item_id,item_code)
+        values(200,1,1,false,false,1,1,'UNMAPPED','UNMAPPED');
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_auto_eligible_at)
+        values(2,'payment','cukcuk','2026-05-01',1,null),(4,'custom-only','manual','2026-05-01',3,now());
+      insert into pos_sales_receipt_lines(id,receipt_id,quantity,ref_detail_type,inventory_item_type,is_option)
+        values(400,4,1,3,9,false);
+    `);
+    const work = await readWork();
+    assert.deepEqual([work.count, work.waitingCount], [1, 1]);
+    assert.equal(work.entries.some(entry => entry.receiptId === 4), false);
+    const composite = work.entries.find(entry => entry.receiptId === 1);
+    assert.deepEqual(new Set(composite.reasons), new Set(['shortage', 'blocked']));
+    assert.equal(composite.items.length, 3);
+    const bar = await readWork(barScope);
+    assert.deepEqual([bar.count, bar.waitingCount], [1, 0]);
+    assert.deepEqual(Object.keys(bar.entries[0]), ['businessDate', 'items', 'reasons']);
+    assert.deepEqual(bar.entries[0].items.map(item => item.name), ['Bar ingredient']);
+    assert.doesNotMatch(JSON.stringify(bar), /Kitchen ingredient|Unknown ingredient|FINANCIAL-REF|receiptId|blocked/);
+    assert.equal((await readWork({ scope: 'part', part: null })).count, 0);
+    await db.exec(`delete from pos_sales_receipt_lines where id=200;
+      update inventory set quantity=10;
+      insert into pos_sales_receipts(id,source,ref_id,business_date,payment_status,inventory_deduction_auto_eligible_at)
+       values(3,'cukcuk','other-paid','2026-09-29',3,now());
+      insert into pos_sales_receipt_lines(id,receipt_id,quantity,ref_detail_type,inventory_item_type,item_id,item_code)
+       values(300,3,9,1,1,'p1','P1');`);
+    const batch = await getSnapshot();
+    for (const id of [1, 3]) {
+      const individual = { ...batch, receipts: batch.receipts.filter(r => r.id === id), lines: batch.lines.filter(l => l.receipt_id === id) };
+      assert.deepEqual(evaluate(batch, adminScope).entries.find(r => r.receiptId === id),
+        evaluate(individual, adminScope).entries[0]);
+    }
+    assert.deepEqual((await readWork(barScope)).entries.map(entry => entry.reasons), [['deduction'], ['deduction']]);
+    await db.exec("update pos_sales_receipts set inventory_deduction_processing_error='stock_check_boundary_requires_review' where id=1");
+    assert.deepEqual((await readWork(barScope)).entries[0].reasons, ['blocked']);
+    await db.exec('update pos_sales_receipts set inventory_deduction_processing_error=null where id=1');
+    // Sufficient stock alone leaves both paid receipts pending. A current applied workflow clears one.
+    const fp = await seedApplied(db, load);
+    await db.exec(`update pos_sales_receipts set inventory_deduction_pending_status='needs_check:insufficient_stock' where id=1;
+      insert into pos_inventory_deductions(id,receipt_id,invoice_ref_id,inventory_item_id,status,operation_type,inventory_log_id,deduct_quantity)
+       values(4,1,'receipt-1',1,'applied','deduction',4,2);`);
+    assert.equal((await readWork()).entries.some(entry => entry.receiptId === 1), false);
+    await save(db, [...await lines(db), custom()]);
+    assert.equal((await readWork()).entries.some(entry => entry.receiptId === 1), false);
+    await db.exec(`update pos_sales_receipt_lines set quantity=20 where id=1;
+      update pos_sales_receipts set inventory_deduction_reprocess_required=true where id=1;`);
+    const reprocess = (await readWork()).entries.find(entry => entry.receiptId === 1);
+    assert.deepEqual(new Set(reprocess.reasons), new Set(['shortage', 'reprocess']));
+    assert.equal(reprocess.items.find(item => item.name === 'Bar ingredient').shortage, 8);
+    await db.exec('update pos_sales_receipts set is_canceled=true where id=1');
+    assert.deepEqual((await readWork()).entries.find(entry => entry.receiptId === 1).reasons, ['rollback']);
+    const canceled = load('lib/sales/inventory-deduction-fingerprint.ts').getReceiptContentFingerprint(
+      fingerprintInput(await receipt(db), await lines(db)));
+    await db.query(`insert into pos_inventory_deduction_receipts values(2,1,'applied','rollback_canceled',$1,now(),now(),now());
+      `, [canceled]);
+    await db.exec(`insert into pos_inventory_deductions(id,receipt_id,inventory_item_id,status,operation_type,inventory_log_id,reversal_of_deduction_id,deduct_quantity)
+      values(5,1,1,'applied','revert',5,4,2);`);
+    assert.equal((await readWork()).entries.some(entry => entry.receiptId === 1), false);
+    assert.notEqual(canceled, fp);
+    const toDay = load('lib/store-settings/business-time-core.ts').calculateStoreBusinessDate;
+    assert.equal(toDay('2026-09-29T02:59:59+07:00'), composite.businessDate);
+    assert.equal(toDay('2026-09-29T03:00:00+07:00'), '2026-09-29');
+  } finally { await db.close(); }
+});
+
+test('02B: more than 1000 rows per collection, explicit overflow and service-only access', async () => {
+  const db = await workDatabase();
+  try {
+    await db.exec(workMigration);
+    await db.exec(`update pos_sales_receipts set inventory_deduction_pending_status='old' where id=1;
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status)
+        select i,'waiting-'||i,'cukcuk','2026-05-02',1 from generate_series(2,1002) i;
+      insert into pos_inventory_deduction_receipts
+        select i,1,'applied','initial_apply',null,now(),now(),now() from generate_series(2,1002) i;
+      insert into pos_inventory_deductions(id,receipt_id,status,inventory_log_id)
+        select i,1,'applied',i from generate_series(2,1002) i;
+      insert into pos_sales_receipt_lines(id,receipt_id) select i,1 from generate_series(2,1002) i;`);
+    const snapshot = await notificationCall(db, 'pos_inventory_work_snapshot_v1');
+    assert.deepEqual([snapshot.receipts.length,snapshot.lines.length,snapshot.deductions.length,snapshot.workflows.length],
+      [1002,1002,1002,1001]);
+    for (const role of ['anon','authenticated']) {
+      await db.exec(`set role ${role}`);
+      await assert.rejects(db.query('select pos_inventory_work_snapshot_v1()'), /permission denied/);
+      await db.exec('reset role');
+    }
+    await db.exec(`insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status)
+      select i,'waiting-'||i,'cukcuk','2026-05-02',1 from generate_series(1003,5001) i;`);
+    assert.deepEqual(await notificationCall(db, 'pos_inventory_work_snapshot_v1'), {status:'overflow'});
+  } finally { await db.close(); }
+});
+
+test('02B: notification scope gates recipient fan-out, list, read, click and delayed Push', async () => {
+  const db = await workDatabase();
+  try {
+    const create = (key, inventoryTargets) => notificationCall(db, 'notification_upsert_v2', posShortage, key,
+      payload({ href: '/admin/sales/receipts?receiptId=42', bodyKo: 'private POS details', ...inventoryTargets }), new Date().toISOString());
+    const read = (id) => notificationCall(db, 'notification_list_v1', id, 'all', null, 30);
+    const open = (id, event) => notificationCall(db, 'notification_push_open_v1', id, event);
+    await db.exec(`update notification_private.policies set enabled=true,in_app_enabled=true,push_enabled=true,
+        rules='{"groups":[{"roles":["owner","leader"],"parts":[]}],"userIds":[6,8]}'
+      where type_code='${posShortage}';
+      insert into notification_private.push_subscriptions(user_id,session_iat,device_hash,device_generation,endpoint,p256dh,auth,expires_at)
+        select id,1790000000,repeat(id::text,43),1,'https://fcm.googleapis.com/fcm/send/'||id,
+         'B'||repeat('A',86),repeat('C',22),now()+interval '2 days' from users where id in (1,5,6,7);
+      insert into inventory(id,quantity,item_name,part) values(2,0,'Kitchen','kitchen'),(3,0,'Unknown',null);`);
+    const old = await create('receipt:41:stock');
+    assert.equal((await read(U.leaderBar)).items.length, 1);
+    const existingDeliveries = (await q(db, 'select count(*) n from notification_private.push_deliveries'))[0].n;
+    await db.exec(workMigration);
+    assert.equal((await q(db, 'select count(*) n from notification_private.push_deliveries'))[0].n, existingDeliveries);
+    assert.equal((await read(U.leaderBar)).items.length, 0);
+    assert.equal((await open(U.leaderBar, old.id)).status, 'not_found');
+    const targets = { inventoryTargets: [{id:1,part:'bar'},{id:2,part:'kitchen'},{id:3,part:'hall'}] };
+    const event = await create('receipt:42:stock',targets);
+    assert.equal(event.status, 'created');
+    assert.deepEqual((await q(db, 'select user_id from notification_private.recipients where notification_id=$1 order by user_id', [event.id])).map(row => Number(row.user_id)), [1,5,6]);
+    assert.equal((await create('receipt:42:stock',targets)).id, event.id);
+    assert.match((await read(U.owner)).items[0].bodyKo, /private/);
+    const bar = (await read(U.leaderBar)).items[0];
+    assert.equal(bar.subjectId, null);
+    assert.doesNotMatch(JSON.stringify(bar), /private|receiptId/);
+    assert.equal(bar.href, '/admin/sales/monthly#pos-inventory-work');
+    assert.equal((await open(U.leaderBar, event.id)).href, bar.href);
+    assert.equal((await open(U.leaderHall, event.id)).status, 'not_found');
+    assert.equal((await notificationCall(db,'notification_mark_read_v1',U.leaderBar,event.id)).item.href, bar.href);
+    assert.equal((await read(U.leaderBar)).items[0].status,'open');
+    await db.exec(`update users set part='hall' where id=5;
+      update inventory set part='hall' where id=2;`);
+    assert.equal((await read(U.leaderBar)).items.length, 0);
+    assert.equal((await open(U.leaderKitchen, event.id)).status, 'not_found');
+    assert.equal((await notificationCall(db,'notification_mark_all_read_v1',U.leaderKitchen,event.id)).updated, 0);
+    assert.equal((await notificationCall(db,'notification_unread_count_v1',U.leaderKitchen)).unreadCount, 0);
+    const push = await notificationCall(db,'notification_push_claim_v1',event.id,12,90);
+    assert.deepEqual(push.items.map(item => item.endpoint.split('/').at(-1)), ['1']);
+    assert.equal(push.skipped,2);
+    assert.doesNotMatch(JSON.stringify(push), /private POS details|receiptId/);
+  } finally { await db.close(); }
 });

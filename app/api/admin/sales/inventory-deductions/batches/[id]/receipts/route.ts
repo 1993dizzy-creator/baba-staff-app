@@ -4,6 +4,7 @@ import {
   getPositiveInteger,
 } from "@/lib/pos/mapping-admin";
 import { supabaseServer } from "@/lib/supabase/server";
+import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -15,7 +16,7 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    const auth = await requireRole(inventoryWorkAdminRoles);
     if (!auth.ok) {
       return NextResponse.json(
         { ok: false, error: auth.code, code: auth.code },

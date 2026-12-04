@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
+import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 import {
   calculateStoredInventoryTotals,
 } from "@/lib/sales/inventory-deduction-batches";
@@ -16,7 +17,7 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    const auth = await requireRole(inventoryWorkAdminRoles);
     if (!auth.ok) {
       return NextResponse.json(
         { ok: false, error: auth.code, code: auth.code },

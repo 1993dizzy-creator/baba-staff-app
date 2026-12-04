@@ -33,7 +33,7 @@ export type AuthenticationResult =
   | AuthenticationSuccess
   | AuthenticationFailure;
 
-export async function getAuthenticatedActor(): Promise<AuthenticationResult> {
+export async function getAuthenticatedActor(signal?: AbortSignal): Promise<AuthenticationResult> {
   let session;
   try {
     session = await readServerSession();
@@ -46,11 +46,13 @@ export async function getAuthenticatedActor(): Promise<AuthenticationResult> {
     return { ok: false, status: 401, code: "RELOGIN_REQUIRED" };
   }
 
-  const { data, error } = await supabaseServer
+  const query = supabaseServer
     .from("users")
     .select("id,username,name,full_name,role,part,position,is_active,app_login_enabled")
-    .eq("id", session.uid)
-    .maybeSingle();
+    .eq("id", session.uid);
+  signal?.throwIfAborted();
+  if (signal) query.abortSignal(signal);
+  const { data, error } = await query.maybeSingle();
 
   if (error) {
     throw new Error(`Failed to verify authenticated actor: ${error.message}`);
@@ -81,9 +83,10 @@ export async function getAuthenticatedActor(): Promise<AuthenticationResult> {
 }
 
 export async function requireRole(
-  allowedRoles: readonly string[]
+  allowedRoles: readonly string[],
+  signal?: AbortSignal,
 ): Promise<AuthenticationResult> {
-  const result = await getAuthenticatedActor();
+  const result = await getAuthenticatedActor(signal);
   if (!result.ok) return result;
   if (!allowedRoles.includes(result.actor.role)) {
     return { ok: false, status: 403, code: "FORBIDDEN" };

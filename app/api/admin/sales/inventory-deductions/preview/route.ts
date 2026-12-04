@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
+import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 import { buildInventoryDeductionPreview } from "@/lib/sales/inventory-deduction-preview";
 
 export const dynamic = "force-dynamic";
@@ -27,7 +28,7 @@ function getReceiptIds(value: unknown) {
 
 export async function POST(req: Request) {
   try {
-    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    const auth = await requireRole(inventoryWorkAdminRoles);
     if (!auth.ok) {
       return NextResponse.json(
         { ok: false, error: auth.code, code: auth.code },

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import PosBusinessDayClosePanel from "@/components/sales/PosBusinessDayClosePanel";
+import { PosInventoryWorkBanner } from "@/components/sales/PosInventoryWorkBanner";
 import OpenOrdersPanel from "@/components/sales/OpenOrdersPanel";
 import type { OpenOrderKpi } from "@/lib/pos/cukcuk/open-orders-core";
 import { buildDailySalesKpi } from "@/lib/sales/daily-kpi";
@@ -577,6 +578,7 @@ export default function SalesPage() {
           {errorMessage ? <p style={errorTextStyle}>{errorMessage}</p> : null}
         </section>
 
+        <PosInventoryWorkBanner lang={lang} mode="admin" businessDate={businessDate} refreshKey={closeRefreshKey} />
         <section style={summaryGridStyle}>
           {summaryCards.map((card) => (
             <SummaryCard
