@@ -1,4 +1,4 @@
-import { resolveAttendanceRecordsPolicy } from "@/lib/attendance/api-policy";
+import { isAttendanceAdminRole, resolveAttendanceRecordsPolicy } from "@/lib/attendance/api-policy";
 import {
   attendanceAuthFailure,
   attendanceJson,
@@ -48,9 +48,12 @@ export async function GET(req: Request) {
       adminTarget = target;
     }
 
+    const projection = policy.scope === "leave_month" || policy.scope === "admin_user_month" ||
+      (policy.scope === "staff_today" && isAttendanceAdminRole(auth.actor.role))
+      ? policy.projection + ",leave_state_version" : policy.projection;
     let query = supabaseServer
       .from("attendance_records")
-      .select(policy.projection);
+      .select(projection);
 
     if (policy.userId !== undefined) query = query.eq("user_id", policy.userId);
     if (policy.workDate) query = query.eq("work_date", policy.workDate);
@@ -71,6 +74,10 @@ export async function GET(req: Request) {
     }
 
     let records = (data ?? []) as unknown as Array<Record<string, unknown>>;
+    if (policy.scope === "leave_month" && !isAttendanceAdminRole(auth.actor.role)) {
+      records = records.map(({ leave_state_version, ...record }) =>
+        Number(record.user_id) === auth.actor.id ? { ...record, leave_state_version } : record);
+    }
     if (policy.scope === "admin_user_month") {
       const targetUser = adminTarget!;
       const earlyLeaveContexts = await loadEarlyLeaveReviewContexts(policy.startDate!, policy.endDate!, targetUser.id);

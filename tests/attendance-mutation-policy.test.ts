@@ -116,7 +116,7 @@ test("routes authenticate the session and clients do not send actor identity", (
   assert.match(leaveAdmin, /action === LEAVE_ACTION\.CANCEL_REQUEST/);
   assert.match(
     leaveAdmin,
-    /\.delete\(\)[\s\S]*\.eq\("status", ATTENDANCE_STATUS\.LEAVE\)[\s\S]*approval_status\.eq/
+    /rpc\("attendance_change_leave_v1", \{\s*p_record_id: attendanceId, p_version: observed\.version, p_approval: observed\.approval,\s*p_actor_user_id: auth\.actor\.id/
   );
   assert.doesNotMatch(admin, /actorUsername|admin_name/);
 

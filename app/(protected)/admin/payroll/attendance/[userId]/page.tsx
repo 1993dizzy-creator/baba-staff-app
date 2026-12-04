@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties } from "react";
 import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { compareAttendanceStaff } from "@/lib/attendance/staff-sort";
+import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
 import { getAdjacentStaffId, getStaffDetailUrl, getStaffSwipeDirection, SWIPE_INTERACTIVE_SELECTOR, type StaffDirection } from "@/lib/attendance/staff-navigation";
 import Container from "@/components/Container";
 import { useLanguage } from "@/lib/language-context";
@@ -56,6 +57,7 @@ type AttendanceRecord = {
     work_minutes: number | null;
     note: string | null;
     approval_status: "pending" | "approved" | null;
+    leave_state_version?: string | null;
     updated_at?: string | null;
     admin_unresolved?: boolean;
     early_leave_review?: EarlyLeaveReviewContext | null;
@@ -422,6 +424,9 @@ export default function AttendanceUserDetailPage() {
             const result = await response.json();
             if (!response.ok || !result.ok) throw new Error(result.message || t.correctionFailed);
             committed = true;
+            if (body.action === "cancel_leave" || body.action === "set_leave") {
+                window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
+            }
             invalidateMonthlyAttendanceSummary(workDate.slice(0, 7));
             if (result.record?.work_date && result.record.work_date.slice(0, 7) !== workDate.slice(0, 7)) {
                 invalidateMonthlyAttendanceSummary(result.record.work_date.slice(0, 7));
@@ -464,8 +469,9 @@ export default function AttendanceUserDetailPage() {
     const handleUnauthorizedAbsence = (action: "set_unauthorized_absence" | "cancel_unauthorized_absence", reason: string) =>
         runMutation({ action, user_id: user?.id, work_date: selectedDate, note: reason });
     const handleCancelLeave = () => {
-        if (savingRef.current || !window.confirm(t.leaveCancelConfirm)) return;
-        return runMutation({ action: "cancel_leave", user_id: user?.id, work_date: selectedDate }, t.leaveCancelDone);
+        if (!selectedRecord || savingRef.current || !window.confirm(t.leaveCancelConfirm)) return;
+        return runMutation({ action: "cancel_leave", user_id: user?.id, work_date: selectedDate,
+            attendance_id: selectedRecord.id, expected_version: selectedRecord.leave_state_version ?? null }, t.leaveCancelDone);
     };
 
     const summary = useMemo(() => {

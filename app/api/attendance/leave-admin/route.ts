@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
-  ATTENDANCE_STATUS,
   APPROVAL_STATUS,
   LEAVE_ACTION,
+  isPendingLeaveApproval,
 } from "@/lib/attendance/status";
 import { isAttendanceAdminRole } from "@/lib/attendance/api-policy";
 import { getAdminLeaveCancellationDecision } from "@/lib/attendance/mutation-policy";
+import { leaveStateChangedMessage, readObservedLeaveState } from "@/lib/attendance/leave-state";
+import { scheduleLeaveNotification } from "@/lib/notifications/leave-pending";
 import {
   attendanceAuthFailure,
   attendanceJson,
@@ -45,8 +47,6 @@ const messages = {
 } as const;
 
 type Lang = keyof typeof messages;
-const MUTATION_RECORD_FIELDS =
-  "id,user_id,work_date,status,note,approval_status,approved_by,approved_at,created_at,updated_at";
 
 function getLang(value: unknown): Lang {
   return value === "vi" ? "vi" : "ko";
@@ -74,81 +74,42 @@ export async function POST(req: Request) {
       );
     }
 
-    if (!record_id) {
+    if (!Number.isSafeInteger(record_id) || record_id <= 0) {
       return NextResponse.json(
         { ok: false, message: messages[lang].missingRecord },
         { status: 400 }
       );
     }
 
-    if (action === LEAVE_ACTION.APPROVE) {
-      const { data, error } = await supabaseServer
-        .from("attendance_records")
-        .update({
-          approval_status: APPROVAL_STATUS.APPROVED,
-          approved_by: auth.actor.name || auth.actor.username,
-          approved_at: new Date().toISOString(),
-        })
-        .eq("id", record_id)
-        .eq("status", ATTENDANCE_STATUS.LEAVE)
-        .or(`approval_status.eq.${APPROVAL_STATUS.PENDING},approval_status.is.null`)
-        .select(MUTATION_RECORD_FIELDS)
-        .maybeSingle();
-
-      if (error) {
-        console.error("leave approve error:", error);
-        return NextResponse.json(
-          { ok: false, message: messages[lang].updateError },
-          { status: 500 }
-        );
+    const observed = readObservedLeaveState(body);
+    const conflict = () => attendanceJson({ ok: false, code: "LEAVE_REQUEST_STATE_CHANGED",
+      message: leaveStateChangedMessage[lang] }, 409);
+    if (action === LEAVE_ACTION.APPROVE || action === LEAVE_ACTION.CANCEL_APPROVAL) {
+      const approve = action === LEAVE_ACTION.APPROVE;
+      if (!observed || !(approve ? isPendingLeaveApproval(observed.approval) : observed.approval === APPROVAL_STATUS.APPROVED)) {
+        return conflict();
       }
-
-      if (!data) {
-        return NextResponse.json(
-          { ok: false, message: messages[lang].noTarget },
-          { status: 404 }
-        );
-      }
-
-      return NextResponse.json({
-        ok: true,
-        message: messages[lang].successApprove,
-        record: data,
+      const { data: result, error } = await supabaseServer.rpc("attendance_change_leave_v1", {
+        p_record_id: record_id, p_version: observed.version, p_approval: observed.approval,
+        p_actor_user_id: auth.actor.id, p_action: action,
       });
-    }
-
-    if (action === LEAVE_ACTION.CANCEL_APPROVAL) {
-      const { data, error } = await supabaseServer
-        .from("attendance_records")
-        .update({
-          approval_status: APPROVAL_STATUS.PENDING,
-          approved_by: null,
-          approved_at: null,
-        })
-        .eq("id", record_id)
-        .eq("status", ATTENDANCE_STATUS.LEAVE)
-        .eq("approval_status", APPROVAL_STATUS.APPROVED)
-        .select(MUTATION_RECORD_FIELDS)
-        .maybeSingle();
 
       if (error) {
-        console.error("leave cancel approval error:", error);
+        console.error("leave approval state error:", error);
         return NextResponse.json(
           { ok: false, message: messages[lang].updateError },
           { status: 500 }
         );
       }
 
-      if (!data) {
-        return NextResponse.json(
-          { ok: false, message: messages[lang].noTarget },
-          { status: 404 }
-        );
-      }
+      if (result?.status === "forbidden") return attendanceJson({ ok: false, code: "FORBIDDEN" }, 403);
+      if (result?.status !== "ok" || !result.record) return conflict();
+      const data = result.record;
 
+      scheduleLeaveNotification(data.id, approve ? observed.version : data.leave_state_version);
       return NextResponse.json({
         ok: true,
-        message: messages[lang].successCancelApproval,
+        message: approve ? messages[lang].successApprove : messages[lang].successCancelApproval,
         record: data,
       });
     }
@@ -165,7 +126,7 @@ export async function POST(req: Request) {
 
       const { data: targetRecord, error: targetError } = await supabaseServer
         .from("attendance_records")
-        .select("id,status,approval_status")
+        .select("id,status,approval_status,leave_state_version")
         .eq("id", attendanceId)
         .maybeSingle();
 
@@ -188,14 +149,13 @@ export async function POST(req: Request) {
         return attendanceJson({ ok: false, code: decision.code, message }, decision.status);
       }
 
-      const { data, error } = await supabaseServer
-        .from("attendance_records")
-        .delete()
-        .eq("id", attendanceId)
-        .eq("status", ATTENDANCE_STATUS.LEAVE)
-        .or(`approval_status.eq.${APPROVAL_STATUS.PENDING},approval_status.is.null`)
-        .select(MUTATION_RECORD_FIELDS)
-        .maybeSingle();
+      if (!observed || targetRecord?.approval_status !== observed.approval ||
+          targetRecord?.leave_state_version !== observed.version) return conflict();
+
+      const { data: result, error } = await supabaseServer.rpc("attendance_change_leave_v1", {
+        p_record_id: attendanceId, p_version: observed.version, p_approval: observed.approval,
+        p_actor_user_id: auth.actor.id, p_action: action,
+      });
 
       if (error) {
         console.error("leave admin cancel request error:", error);
@@ -205,7 +165,8 @@ export async function POST(req: Request) {
         );
       }
 
-      if (!data) {
+      if (result?.status === "forbidden") return attendanceJson({ ok: false, code: "FORBIDDEN" }, 403);
+      if (result?.status !== "ok" || !result.record) {
         const { data: currentRecord, error: currentError } = await supabaseServer
           .from("attendance_records")
           .select("status,approval_status")
@@ -234,6 +195,8 @@ export async function POST(req: Request) {
         return attendanceJson({ ok: false, code, message }, status);
       }
 
+      const data = result.record;
+      scheduleLeaveNotification(data.id, observed.version);
       return attendanceJson({
         ok: true,
         message: messages[lang].successCancelRequest,

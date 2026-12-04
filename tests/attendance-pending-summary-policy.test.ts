@@ -22,7 +22,8 @@ test("pending summary route uses server session and returns only summary data", 
   assert.match(route, /requireAttendanceActor\(\)/);
   assert.match(route, /isAttendanceAdminRole\(auth\.actor\.role\)/);
   assert.match(route, /\.eq\("status", ATTENDANCE_STATUS\.LEAVE\)/);
-  assert.match(route, /\.eq\("approval_status", APPROVAL_STATUS\.PENDING\)/);
+  assert.match(route, /\.or\(LEAVE_PENDING_FILTER\)/);
+  assert.match(read("lib/attendance/status.ts"), /approval_status\.is\.null/);
   assert.match(route, /pendingCount/);
   assert.match(route, /hasPending/);
   assert.match(route, /oldestWorkDate/);
@@ -32,9 +33,11 @@ test("pending summary route uses server session and returns only summary data", 
 
 test("protected layout no longer reads attendance tables from the browser", () => {
   const layout = read("app/(protected)/layout.tsx");
+  const banner = read("components/attendance/LeavePendingBanner.tsx");
 
-  assert.match(layout, /fetch\("\/api\/attendance\/leave-pending-summary"/);
+  assert.match(banner, /fetch\("\/api\/attendance\/leave-pending-summary"/);
   assert.doesNotMatch(layout, /@\/lib\/supabase\/client/);
   assert.doesNotMatch(layout, /\.from\(["']attendance_(?:records|check_logs)["']\)/);
-  assert.match(layout, /if \(!response\.ok \|\| controller\.signal\.aborted\) return/);
+  assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);
+  assert.match(banner, /AbortSignal\.timeout\(/);
 });

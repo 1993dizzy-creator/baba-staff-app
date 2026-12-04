@@ -190,6 +190,18 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   if (!isAllowedPushEndpoint(item.endpoint)) {
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
   }
+  const isLeave = item.typeCode === "attendance.leave_request_pending";
+  if (isLeave) {
+    const check = await callPushRpc("notification_leave_push_ready_v1", {
+      p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
+    }, 600);
+    if (check.kind !== "ok" || check.data.send !== true) {
+      return {
+        outcome: check.kind === "failed" ? "retry" : "failed",
+        httpStatus: null, retryAfterSeconds: null, errorCode: "leave_send_unverified",
+      };
+    }
+  }
   // Right before the network call: a stale claim is released unsent; an exhausted TTL is never sent.
   const age = now() - item.claimedAtMs;
   if (age > PUSH_LIMITS.maxClaimAgeMs) {
@@ -202,12 +214,13 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
+    deadlineMs: isLeave ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
   }, config);
 }
 
 /** One bounded Web Push request (VAPID, TTL, Topic, socket timeout + hard deadline) mapped to a report. */
 async function sendBounded(target: { endpoint: string; p256dh: string; auth: string }, payload: unknown,
-  options: { ttlSeconds: number; topic: string; urgency: "high" | "normal" },
+  options: { ttlSeconds: number; topic: string; urgency: "high" | "normal"; deadlineMs?: number },
   config: Extract<ReturnType<typeof getPushConfig>, { ok: true }>): Promise<PushReport> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -223,7 +236,7 @@ async function sendBounded(target: { endpoint: string; p256dh: string; auth: str
           timeout: PUSH_LIMITS.sendTimeoutMs,
         },
       ),
-      new Promise<typeof SEND_DEADLINE>((resolve) => { timer = setTimeout(() => resolve(SEND_DEADLINE), PUSH_LIMITS.sendDeadlineMs); }),
+      new Promise<typeof SEND_DEADLINE>((resolve) => { timer = setTimeout(() => resolve(SEND_DEADLINE), options.deadlineMs ?? PUSH_LIMITS.sendDeadlineMs); }),
     ]);
     // The push service may still accept after the bound: inherent duplicate risk (same Topic/tag).
     if (response === SEND_DEADLINE) return { outcome: "retry", httpStatus: null, retryAfterSeconds: null, errorCode: "send_timeout" };

@@ -1,4 +1,5 @@
 import { getAttendanceDisplayStatus, type AttendanceDisplayStatus, type AttendanceStatusRecord } from "./display-status";
+import { isPendingLeaveApproval } from "./status";
 
 export type AttendanceCalendarStatus = AttendanceDisplayStatus | "working" | "pending" | "future";
 type CalendarRecord = AttendanceStatusRecord & { check_in_at?: string | null; check_out_at?: string | null };
@@ -6,7 +7,7 @@ type CalendarRecord = AttendanceStatusRecord & { check_in_at?: string | null; ch
 // Calendar presentation only: no missing-day attendance verdict is inferred.
 export function getAttendanceCalendarStatus(record: CalendarRecord | null | undefined, date: string, today: string): AttendanceCalendarStatus {
   if (!record) return date > today ? "future" : "none";
-  if (record.status === "leave" && record.approval_status !== "approved") return "pending";
+  if (record.status === "leave" && isPendingLeaveApproval(record.approval_status)) return "pending";
   const status = getAttendanceDisplayStatus(record);
   if (status === "normal" && record.check_in_at && !record.check_out_at) return "working";
   return status;

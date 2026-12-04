@@ -46,7 +46,7 @@ test("approved leave UI cancels independently and reloads server records", () =>
   assert.match(page, /window\.confirm\(t\.leaveCancelConfirm\)/);
   assert.match(page, /action: "cancel_leave"/);
   assert.match(page, /await fetchDetail\(\)/);
-  assert.match(page, /setMessage\(t\.leaveCancelDone\)/);
+  assert.match(page, /attendance_id: selectedRecord\.id, expected_version: selectedRecord\.leave_state_version \?\? null \}, t\.leaveCancelDone\)/);
   assert.doesNotMatch(page.match(/const handleCancelLeave[\s\S]*?\n    };/)?.[0] ?? "", /unauthorized_absence/);
 });
 

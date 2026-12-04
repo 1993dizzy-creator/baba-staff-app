@@ -5,8 +5,10 @@ import {
   APPROVAL_STATUS,
   LEAVE_ACTION,
 } from "@/lib/attendance/status";
-import { validateLeaveRequestTarget } from "@/lib/attendance/api-policy";
+import { isValidAttendanceDate, validateLeaveRequestTarget } from "@/lib/attendance/api-policy";
 import { canCancelOwnLeave } from "@/lib/attendance/mutation-policy";
+import { leaveStateChangedMessage, readObservedLeaveState } from "@/lib/attendance/leave-state";
+import { scheduleLeaveNotification } from "@/lib/notifications/leave-pending";
 import {
   attendanceAuthFailure,
   attendanceJson,
@@ -53,7 +55,7 @@ const messages = {
 
 type Lang = keyof typeof messages;
 const MUTATION_RECORD_FIELDS =
-  "id,user_id,work_date,status,note,approval_status,approved_by,approved_at,created_at,updated_at";
+  "id,user_id,work_date,status,note,approval_status,approved_by,approved_at,created_at,updated_at,leave_state_version";
 
 function getLang(value: unknown): Lang {
   return value === "vi" ? "vi" : "ko";
@@ -83,7 +85,7 @@ export async function POST(req: Request) {
       if (!target.ok) return attendanceJson({ ok: false, code: target.code }, target.status);
       const userId = target.userId;
 
-      if (!work_date) {
+      if (typeof work_date !== "string" || !isValidAttendanceDate(work_date)) {
         return NextResponse.json(
           { ok: false, message: messages[lang].missingDate },
           { status: 400 }
@@ -169,6 +171,9 @@ export async function POST(req: Request) {
         .single();
 
       if (error) {
+        if (error.code === "23505") {
+          return attendanceJson({ ok: false, message: messages[lang].alreadyRequested }, 409);
+        }
         console.error("leave create error:", error);
         return NextResponse.json(
           { ok: false, message: messages[lang].createError },
@@ -176,6 +181,7 @@ export async function POST(req: Request) {
         );
       }
 
+      scheduleLeaveNotification(data.id, data.leave_state_version);
       return NextResponse.json({
         ok: true,
         message: messages[lang].successRequest,
@@ -183,8 +189,8 @@ export async function POST(req: Request) {
       });
     }
 
-   if (action === LEAVE_ACTION.CANCEL) {
-      if (!record_id) {
+    if (action === LEAVE_ACTION.CANCEL) {
+      if (!Number.isSafeInteger(record_id) || record_id <= 0) {
         return NextResponse.json(
           { ok: false, message: messages[lang].noCancelTarget },
           { status: 400 }
@@ -193,7 +199,7 @@ export async function POST(req: Request) {
 
       const { data: targetRecord, error: targetError } = await supabaseServer
         .from("attendance_records")
-        .select("id,user_id,status,approval_status")
+        .select("id,user_id,status,approval_status,leave_state_version")
         .eq("id", record_id)
         .eq("status", ATTENDANCE_STATUS.LEAVE)
         .maybeSingle();
@@ -218,14 +224,16 @@ export async function POST(req: Request) {
         return attendanceJson({ ok: false, code: "FORBIDDEN" }, 403);
       }
 
-      const { data, error } = await supabaseServer
-        .from("attendance_records")
-        .delete()
-        .eq("id", record_id)
-        .eq("user_id", auth.actor.id)
-        .eq("status", ATTENDANCE_STATUS.LEAVE)
-        .select(MUTATION_RECORD_FIELDS)
-        .maybeSingle();
+      const observed = readObservedLeaveState(body);
+      const conflict = () => attendanceJson({ ok: false, code: "LEAVE_REQUEST_STATE_CHANGED",
+        message: leaveStateChangedMessage[lang] }, 409);
+      if (!observed || targetRecord.approval_status !== observed.approval ||
+          targetRecord.leave_state_version !== observed.version) return conflict();
+
+      const { data: result, error } = await supabaseServer.rpc("attendance_change_leave_v1", {
+        p_record_id: record_id, p_version: observed.version, p_approval: observed.approval,
+        p_actor_user_id: auth.actor.id, p_action: action,
+      });
 
       if (error) {
         console.error("leave cancel error:", error);
@@ -235,13 +243,11 @@ export async function POST(req: Request) {
         );
       }
 
-      if (!data) {
-        return NextResponse.json(
-          { ok: false, message: messages[lang].noCancelTarget },
-          { status: 404 }
-        );
-      }
+      if (result?.status === "forbidden") return attendanceJson({ ok: false, code: "FORBIDDEN" }, 403);
+      if (result?.status !== "ok" || !result.record) return conflict();
+      const data = result.record;
 
+      scheduleLeaveNotification(data.id, data.leave_state_version);
       return NextResponse.json({
         ok: true,
         message: messages[lang].successCancel,

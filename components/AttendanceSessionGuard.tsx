@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import {
   classifyAttendanceSessionResponse,
   saveAttendanceReturnPath,
@@ -68,6 +69,7 @@ function mergeSessionUser(user: SessionUser) {
       "baba_user",
       JSON.stringify({ ...cached, ...user })
     );
+    window.dispatchEvent(new Event("baba_user_updated"));
   } catch {
     // A valid server session remains sufficient even when local storage is unavailable.
   }
@@ -81,6 +83,8 @@ export default function AttendanceSessionGuard({
   const router = useRouter();
   const { lang } = useLanguage();
   const t = copy[lang];
+  const scope = useWorkBannerScope();
+  const verifiedScope = useRef<string | null>(null);
   const [gate, setGate] = useState<AttendanceSessionGateState>({
     status: "checking",
   });
@@ -108,6 +112,7 @@ export default function AttendanceSessionGuard({
       const nextGate = classifyAttendanceSessionResponse(response.status, body);
       if (nextGate.status === "authenticated" && body?.user) {
         mergeSessionUser(body.user);
+        verifiedScope.current = readWorkBannerScope();
       }
       setGate(nextGate);
     } catch {
@@ -140,9 +145,13 @@ export default function AttendanceSessionGuard({
     router.push("/login");
   };
 
-  if (gate.status === "authenticated") return children;
+  useEffect(() => {
+    if (gate.status === "authenticated" && verifiedScope.current !== scope) void checkSession();
+  }, [checkSession, gate.status, scope]);
 
-  if (gate.status === "checking") {
+  if (gate.status === "authenticated" && verifiedScope.current === scope) return children;
+
+  if (gate.status === "checking" || gate.status === "authenticated") {
     return (
       <main style={{ padding: "48px 20px", textAlign: "center", color: "#6b7280" }}>
         {t.checking}

@@ -2,11 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { isLoggedIn, getUser, isAdmin } from "@/lib/supabase/auth";
+import { isLoggedIn, getUser } from "@/lib/supabase/auth";
 import Link from "next/link";
 import { useLanguage } from "@/lib/language-context";
 import { layoutText } from "@/lib/text/layout";
 import BottomNav from "@/components/BottomNav";
+import { LeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
 import UserSessionRefresher from "@/components/UserSessionRefresher";
 import NotificationBell from "@/components/notifications/NotificationBell";
 import PushDeviceSync from "@/components/notifications/PushDeviceSync";
@@ -25,8 +26,6 @@ function ProtectedLayoutContent({
   const [menuOpen, setMenuOpen] = useState(false);
   const [isReady, setIsReady] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const leaveAlertShownRef = useRef(false);
-  const leaveAlertRequestRef = useRef<AbortController | null>(null);
 
   const { lang, toggleLang } = useLanguage();
   const t = layoutText[lang];
@@ -87,87 +86,6 @@ function ProtectedLayoutContent({
     window.addEventListener("storage", handleStorage);
     return () => window.removeEventListener("storage", handleStorage);
   }, [router]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-
-    const checkLeaveAlert = async () => {
-      if (!checked || !isReady) return;
-      if (leaveAlertShownRef.current) return;
-      if (leaveAlertRequestRef.current) return;
-      // Attendance has its own server-session gate. Do not start a direct
-      // attendance query before that gate has authenticated the user.
-      if (pathname.startsWith("/attendance")) return;
-
-      const user = getUser();
-      if (!isAdmin(user)) return;
-
-      const alertKey = "baba_leave_pending_alert_shown";
-
-      if (sessionStorage.getItem(alertKey) === "true") return;
-
-      leaveAlertRequestRef.current = controller;
-
-      let response: Response;
-      try {
-        response = await fetch("/api/attendance/leave-pending-summary", {
-          cache: "no-store",
-          signal: controller.signal,
-        });
-      } catch {
-        return;
-      } finally {
-        if (leaveAlertRequestRef.current === controller) {
-          leaveAlertRequestRef.current = null;
-        }
-      }
-
-      if (!response.ok || controller.signal.aborted) return;
-
-      let result: {
-        pendingCount?: number;
-        hasPending?: boolean;
-        oldestWorkDate?: string | null;
-      };
-      try {
-        result = await response.json();
-      } catch {
-        return;
-      }
-      const count = result.pendingCount ?? 0;
-      const data = [{ work_date: result.oldestWorkDate ?? null }];
-      if (!result.hasPending || count <= 0) return;
-
-      leaveAlertShownRef.current = true;
-      sessionStorage.setItem(alertKey, "true");
-
-      const confirmed = window.confirm(
-        lang === "vi"
-          ? `Có ${count} đơn nghỉ đang chờ duyệt. Bạn có muốn xem không?`
-          : `${count}건의 휴무 신청이 대기중입니다. 확인하시겠습니까?`
-      );
-
-      if (confirmed) {
-        const targetDate = data?.[0]?.work_date;
-        const targetMonth = targetDate ? targetDate.slice(0, 7) : "";
-
-        router.push(
-          targetMonth
-            ? `/attendance/leave?month=${targetMonth}`
-            : "/attendance/leave"
-        );
-      }
-    };
-
-    checkLeaveAlert();
-
-    return () => {
-      controller.abort();
-      if (leaveAlertRequestRef.current === controller) {
-        leaveAlertRequestRef.current = null;
-      }
-    };
-  }, [checked, isReady, pathname, router, lang]);
 
   const handleLogout = async () => {
     try {
@@ -385,6 +303,7 @@ function ProtectedLayoutContent({
         </div>
       </header>
 
+      {!pathname.startsWith("/attendance") && <LeavePendingBanner />}
       {children}
 
       <BottomNav />

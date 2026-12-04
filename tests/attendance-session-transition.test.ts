@@ -94,7 +94,7 @@ test("attendance layout gates child pages without the legacy me fallback", () =>
   const guard = read("components/AttendanceSessionGuard.tsx");
   const refresher = read("components/UserSessionRefresher.tsx");
 
-  assert.match(layout, /<AttendanceSessionGuard>\{children\}<\/AttendanceSessionGuard>/);
+  assert.match(layout, /<AttendanceSessionGuard><LeavePendingBanner \/>\{children\}<\/AttendanceSessionGuard>/);
   assert.match(guard, /fetch\("\/api\/session"/);
   assert.doesNotMatch(guard, /\/api\/me/);
   assert.match(guard, /gate\.status === "authenticated"/);

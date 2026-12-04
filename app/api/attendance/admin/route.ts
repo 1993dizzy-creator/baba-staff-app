@@ -12,6 +12,8 @@ import {
   APPROVAL_STATUS,
 } from "@/lib/attendance/status";
 import { isAttendanceAdminRole } from "@/lib/attendance/api-policy";
+import { isLeaveVersion, leaveStateChangedMessage } from "@/lib/attendance/leave-state";
+import { scheduleLeaveNotification } from "@/lib/notifications/leave-pending";
 import {
   attendanceAuthFailure,
   requireAttendanceActor,
@@ -750,14 +752,26 @@ export async function POST(req: Request) {
       }
 
       const reason = note?.trim() || null;
-      const { data: cancellation, error: cancellationError } =
-        await supabaseServer.rpc("attendance_admin_cancel_record_v1", {
-          p_action: action,
+      const version = body.expected_version;
+      if (action === "cancel_leave" &&
+          (!Number.isSafeInteger(attendance_id) || Number(attendance_id) <= 0 ||
+            (version !== null && !isLeaveVersion(version)))) {
+        return NextResponse.json({
+          ok: false, code: "LEAVE_REQUEST_STATE_CHANGED",
+          message: leaveStateChangedMessage[lang === "vi" ? "vi" : "ko"],
+        }, { status: 409 });
+      }
+      const args = {
           p_target_user_id: targetUserId,
           p_work_date: work_date,
           p_actor_user_id: auth.actor.id,
           p_reason: reason,
-        });
+      };
+      const { data: cancellation, error: cancellationError } = action === "cancel_leave"
+        ? await supabaseServer.rpc("attendance_admin_cancel_leave_v2", {
+          ...args, p_record_id: attendance_id, p_version: version,
+        })
+        : await supabaseServer.rpc("attendance_admin_cancel_record_v1", { ...args, p_action: action });
 
       if (cancellationError) {
         console.error("[attendance-admin] cancel RPC failed", {
@@ -923,12 +937,12 @@ export async function POST(req: Request) {
           .from("attendance_records")
           .update(payload)
           .eq("id", existing.id)
-          .select(MUTATION_RECORD_FIELDS)
+          .select(MUTATION_RECORD_FIELDS + ",leave_state_version")
           .single()
         : await supabaseServer
           .from("attendance_records")
           .insert(payload)
-          .select(MUTATION_RECORD_FIELDS)
+          .select(MUTATION_RECORD_FIELDS + ",leave_state_version")
           .single();
 
       if (error) {
@@ -944,6 +958,9 @@ export async function POST(req: Request) {
         );
       }
 
+      if (existing?.status === ATTENDANCE_STATUS.LEAVE) {
+        scheduleLeaveNotification(existing.id, existing.leave_state_version);
+      }
       return NextResponse.json({ ok: true, record: data });
     }
 

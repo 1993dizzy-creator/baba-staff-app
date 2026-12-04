@@ -7,7 +7,7 @@ import ts from 'typescript';
 
 // Same isolated React DOM approach as login-keeping-browser.mjs: actual page,
 // fixture contexts and deferred transport, no Next server or production data.
-export async function maintenanceFixture(pagePath, extraStubs = {}) {
+export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName = 'default', css = '' } = {}) {
   const require = createRequire(import.meta.url);
   const modules = [], ids = new Map();
   const stubs = {
@@ -50,11 +50,11 @@ export async function maintenanceFixture(pagePath, extraStubs = {}) {
       window.qa.query=path.split('?')[1]||'';window.qa.setQuery(window.qa.query);
     }}};
     window.qa.fetch=(url,init)=>new Promise((resolve,reject)=>window.qa.requests.push({url,init,resolve,reject}));
-    window.mount=()=>root.render(React.createElement(load(${component}).default));
+    window.mount=()=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}]));
     window.unmount=()=>root.unmount();`;
   const server = createServer((req,res) => {
     res.setHeader('Content-Type', req.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
-    res.end(req.url === '/fixture.js' ? bundle : '<div id="root"></div><script src="/fixture.js"></script>');
+    res.end(req.url === '/fixture.js' ? bundle : '<meta name="viewport" content="width=device-width"><style>' + css + '</style><div id="root"></div><script src="/fixture.js"></script>');
   });
   await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
   let browser;
@@ -74,6 +74,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}) {
 
 export const attendanceStubs = {
   '@/components/Container': 'module.exports=({children})=>children;',
+  '@/components/LoadingState': 'module.exports=()=>null;',
   '@/components/SubNav': 'module.exports=()=>null;',
   '@/lib/navigation/attendance-tabs': 'exports.getAttendanceTabs=()=>[];',
   '@/lib/supabase/auth': 'exports.getUser=()=>({id:99,role:"owner"});exports.isAdmin=user=>user?.role==="owner";',

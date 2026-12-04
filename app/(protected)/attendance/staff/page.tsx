@@ -12,6 +12,7 @@ import { getAttendanceTabs } from "@/lib/navigation/attendance-tabs";
 import { commonText, attendanceText } from "@/lib/text";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { ATTENDANCE_STATUS } from "@/lib/attendance/status";
+import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
 import { getPartMeta, getPartKey } from "@/lib/common/parts";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { compareAttendanceStaff } from "@/lib/attendance/staff-sort";
@@ -49,6 +50,7 @@ type AttendanceRecord = {
   early_leave_minutes: number | null;
   work_minutes: number | null;
   approval_status: "pending" | "approved" | null;
+  leave_state_version?: string | null;
   is_staff_direct_leave: boolean;
 };
 
@@ -437,6 +439,7 @@ export default function AttendanceStaffPage() {
         return;
       }
 
+      window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
       if (result.record) {
         applyAttendanceRecord(result.record as AttendanceRecord);
       } else {
@@ -458,6 +461,7 @@ export default function AttendanceStaffPage() {
     action: "cancel_check_in" | "cancel_check_out" | "cancel_leave",
     user: UserRow
   ) => {
+    const record = recordMap.get(user.id);
     const confirmMessage =
       action === "cancel_check_in"
         ? actionCopy.confirmCheckIn
@@ -478,6 +482,10 @@ export default function AttendanceStaffPage() {
           action,
           user_id: user.id,
           work_date: workDate,
+          ...(action === "cancel_leave" && record ? {
+            attendance_id: record.id,
+            expected_version: record.leave_state_version ?? null,
+          } : {}),
           lang,
         }),
       });
@@ -488,6 +496,7 @@ export default function AttendanceStaffPage() {
         return;
       }
 
+      if (action === "cancel_leave") window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
       if (result.record) {
         applyAttendanceRecord(result.record as AttendanceRecord);
       } else {

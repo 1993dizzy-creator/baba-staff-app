@@ -5,7 +5,9 @@ import ts from "typescript";
 
 const source = ts.transpileModule(readFileSync("lib/attendance/month-calendar.ts", "utf8"), {
   compilerOptions: { module: ts.ModuleKind.ESNext },
-}).outputText.replace('"./display-status"', JSON.stringify(new URL("../lib/attendance/display-status.ts", import.meta.url).href));
+}).outputText
+  .replace('"./display-status"', JSON.stringify(new URL("../lib/attendance/display-status.ts", import.meta.url).href))
+  .replace('"./status"', JSON.stringify(new URL("../lib/attendance/status.ts", import.meta.url).href));
 const { getAttendanceMonthCells, getAttendanceCalendarStatus } = await import("data:text/javascript," + encodeURIComponent(source));
 
 test("calendar covers every date once, aligns Sunday to Saturday and uses five or six weeks", () => {

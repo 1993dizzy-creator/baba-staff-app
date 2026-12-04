@@ -12,6 +12,12 @@ export const APPROVAL_STATUS = {
   APPROVED: "approved",
 } as const;
 
+export const LEAVE_PENDING_FILTER = "approval_status.eq.pending,approval_status.is.null";
+
+export function isPendingLeaveApproval(value: unknown) {
+  return value === APPROVAL_STATUS.PENDING || value === null;
+}
+
 export const LEAVE_ACTION = {
   REQUEST: "request",
   CANCEL: "cancel",

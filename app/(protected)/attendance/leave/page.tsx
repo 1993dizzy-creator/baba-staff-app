@@ -11,7 +11,10 @@ import { getAttendanceTabs } from "@/lib/navigation/attendance-tabs";
 import { commonText, attendanceText } from "@/lib/text";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { useSearchParams } from "next/navigation";
-import { APPROVAL_STATUS, LEAVE_ACTION, } from "@/lib/attendance/status";
+import { APPROVAL_STATUS, LEAVE_ACTION, isPendingLeaveApproval } from "@/lib/attendance/status";
+import { leaveLocation } from "@/lib/attendance/leave-state";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
 import { getPartMeta, getPartKey } from "@/lib/common/parts";
 import { getEmployeeRoleRank, isOwnerOrMasterRole } from "@/lib/common/roles";
 import { getBusinessDate } from "@/lib/common/business-time";
@@ -45,7 +48,8 @@ type AttendanceRecord = {
   work_date: string;
   status: string;
   note: string | null;
-  approval_status: "pending" | "approved" | null;
+  approval_status: string | null;
+  leave_state_version?: string | null;
   approved_by: string | null;
   approved_at: string | null;
   created_at: string | null;
@@ -82,7 +86,7 @@ const holidayRequests = new Map<string, Promise<Holiday[]>>();
 function requestUsers(date: Date) {
   const { startDate } = getMonthRange(date);
   const month = startDate.slice(0, 7);
-  const requestKey = `attendance-users:${month}`;
+  const requestKey = `${readWorkBannerScope()}:attendance-users:${month}`;
   const existing = usersRequests.get(requestKey);
   if (existing) return existing;
 
@@ -108,7 +112,7 @@ function requestUsers(date: Date) {
 function requestLeaveRecords(date: Date) {
   const { startDate } = getMonthRange(date);
   const month = startDate.slice(0, 7);
-  const requestKey = `${month}:all`;
+  const requestKey = `${readWorkBannerScope()}:${month}:all`;
   const existing = leaveRecordRequests.get(requestKey);
   if (existing) return existing;
 
@@ -138,7 +142,7 @@ function requestLeaveRecords(date: Date) {
 function requestHolidays(date: Date) {
   const { startDate } = getMonthRange(date);
   const month = startDate.slice(0, 7);
-  const requestKey = `attendance-holidays:${month}`;
+  const requestKey = `${readWorkBannerScope()}:attendance-holidays:${month}`;
   const existing = holidayRequests.get(requestKey);
   if (existing) return existing;
 
@@ -216,7 +220,7 @@ function normalizeId(value?: string | number | null) {
 function getApprovalStatus(record: AttendanceRecord) {
   return record.approval_status === APPROVAL_STATUS.APPROVED
     ? APPROVAL_STATUS.APPROVED
-    : APPROVAL_STATUS.PENDING;
+    : isPendingLeaveApproval(record.approval_status) ? APPROVAL_STATUS.PENDING : "unknown";
 }
 
 function formatSummaryDate(dateKey: string) {
@@ -228,8 +232,13 @@ function formatSummaryDate(dateKey: string) {
 }
 
 export default function AttendanceLeavePage() {
+  const scope = useWorkBannerScope();
+  return <AttendanceLeaveCalendar key={scope ?? "session"} />;
+}
+
+function AttendanceLeaveCalendar() {
   const searchParams = useSearchParams();
-  const monthParam = searchParams.get("month");
+  const destination = leaveLocation(searchParams.get("date"), searchParams.get("month"), searchParams.get("recordId"));
   const { lang } = useLanguage();
   const pathname = usePathname();
   const tabs = getAttendanceTabs(pathname, lang);
@@ -242,13 +251,8 @@ export default function AttendanceLeavePage() {
 
   const todayWorkDate = getBusinessDate();
 
-  const initialCalendarDate = monthParam
-    ? new Date(`${monthParam}-01T12:00:00`)
-    : new Date();
-
-  const initialSelectedDate = monthParam
-    ? formatDateKey(initialCalendarDate)
-    : todayWorkDate;
+  const initialSelectedDate = destination.date ?? todayWorkDate;
+  const initialCalendarDate = new Date(`${initialSelectedDate}T12:00:00`);
 
   const [calendarDate, setCalendarDate] = useState(initialCalendarDate);
   const perfectSummary = useMonthlyAttendanceSummary(formatDateKey(calendarDate).slice(0, 7));
@@ -270,6 +274,21 @@ export default function AttendanceLeavePage() {
   const pendingActionKeysRef = useRef(new Set<string>());
   const calendarDateRef = useRef(calendarDate);
   calendarDateRef.current = calendarDate;
+  const targetDate = destination.date;
+  const destinationKey = `${targetDate ?? ""}/${destination.recordId ?? ""}`;
+  const previousDestination = useRef(destinationKey);
+
+  useEffect(() => {
+    if (previousDestination.current === destinationKey) return;
+    previousDestination.current = destinationKey;
+    if (!targetDate) return;
+    const next = new Date(`${targetDate}T12:00:00`);
+    if (formatDateKey(calendarDateRef.current).slice(0, 7) !== targetDate.slice(0, 7)) {
+      recordsRequestSequenceRef.current += 1;
+      setCalendarDate(next);
+    }
+    setSelectedDate(targetDate);
+  }, [targetDate, destinationKey]);
 
   const copy = useMemo(
     () =>
@@ -476,6 +495,9 @@ export default function AttendanceLeavePage() {
 
     const result = await response.json().catch(() => null);
     if (!response.ok || !result?.ok) {
+      if (result?.code === "LEAVE_REQUEST_STATE_CHANGED") {
+        void loadLeaveRecords(calendarDateRef.current, { background: true });
+      }
       if (body.action === LEAVE_ACTION.CANCEL_REQUEST) {
         if (response.status === 403) throw new Error(copy.cancelForbidden);
         if (response.status === 404) throw new Error(copy.cancelNotFound);
@@ -488,6 +510,7 @@ export default function AttendanceLeavePage() {
       }
       throw new Error(result?.message || c.errorDefault);
     }
+    window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
     return result as { record?: AttendanceRecord; message?: string };
   };
 
@@ -513,6 +536,8 @@ export default function AttendanceLeavePage() {
         const result = await postLeaveAction("/api/attendance/leave", {
           action: LEAVE_ACTION.CANCEL,
           record_id: alreadyRequested.id,
+          expected_version: alreadyRequested.leave_state_version ?? null,
+          expected_approval: alreadyRequested.approval_status,
           language: lang,
         });
         removeRecord(result.record ?? alreadyRequested);
@@ -562,8 +587,9 @@ export default function AttendanceLeavePage() {
     }
   };
 
-  const handleApproveLeave = async (recordId: number) => {
+  const handleApproveLeave = async (record: AttendanceRecord) => {
     if (!canManageLeave) return;
+    const recordId = record.id;
 
     const actionKey = `record-${recordId}`;
     if (!beginAction(actionKey)) return;
@@ -572,6 +598,8 @@ export default function AttendanceLeavePage() {
       const result = await postLeaveAction("/api/attendance/leave-admin", {
         action: LEAVE_ACTION.APPROVE,
         record_id: recordId,
+        expected_version: record.leave_state_version ?? null,
+        expected_approval: record.approval_status,
         language: lang,
       });
       if (result.record) replaceRecord(result.record);
@@ -587,8 +615,9 @@ export default function AttendanceLeavePage() {
     }
   };
 
-  const handleCancelApproval = async (recordId: number) => {
+  const handleCancelApproval = async (record: AttendanceRecord) => {
     if (!canManageLeave) return;
+    const recordId = record.id;
 
     const actionKey = `record-${recordId}`;
     if (!beginAction(actionKey)) return;
@@ -597,6 +626,8 @@ export default function AttendanceLeavePage() {
       const result = await postLeaveAction("/api/attendance/leave-admin", {
         action: LEAVE_ACTION.CANCEL_APPROVAL,
         record_id: recordId,
+        expected_version: record.leave_state_version ?? null,
+        expected_approval: record.approval_status,
         language: lang,
       });
       if (result.record) replaceRecord(result.record);
@@ -636,6 +667,8 @@ export default function AttendanceLeavePage() {
             ? LEAVE_ACTION.CANCEL
             : LEAVE_ACTION.CANCEL_REQUEST,
           record_id: recordId,
+          expected_version: record.leave_state_version ?? null,
+          expected_approval: record.approval_status,
           language: lang,
         }
       );
@@ -714,11 +747,14 @@ export default function AttendanceLeavePage() {
 
       map.set(record.work_date, {
         approved: prev.approved + (isApproved ? 1 : 0),
-        pending: prev.pending + (isApproved ? 0 : 1),
+        pending: prev.pending + (isPendingLeaveApproval(record.approval_status) ? 1 : 0),
       });
     });
     return map;
   }, [visibleLeaveRecords]);
+  const selectedMonth = formatDateKey(calendarDate).slice(0, 7);
+  const monthPendingCount = visibleLeaveRecords.filter((record) =>
+    record.work_date.startsWith(selectedMonth) && isPendingLeaveApproval(record.approval_status)).length;
 
   const holidayByDate = useMemo(() => {
     const map = new Map<string, Holiday>();
@@ -832,6 +868,12 @@ export default function AttendanceLeavePage() {
         )}
 
         <div style={cardStyle}>
+          {canManageLeave && monthPendingCount > 0 && (
+            <p className="px-3 pt-2 text-sm text-amber-800">
+              {lang === "vi" ? `Tháng ${selectedMonth} · ${monthPendingCount} đơn chờ duyệt`
+                : `${selectedMonth} · 승인대기 ${monthPendingCount}건`}
+            </p>
+          )}
           <div style={calendarHeaderStyle}>
             <button
               type="button"
@@ -1003,6 +1045,8 @@ export default function AttendanceLeavePage() {
                 const { user, record } = item;
                 const meta = getPartMeta(user.part);
                 const isApproved = getApprovalStatus(record) === APPROVAL_STATUS.APPROVED;
+                const isPending = isPendingLeaveApproval(record.approval_status);
+                const highlighted = destination.date === selectedDate && destination.recordId === record.id;
 
                 const isRecordBusy = pendingActionKeys.some((key) =>
                   key.endsWith(`-${record.id}`)
@@ -1011,9 +1055,11 @@ export default function AttendanceLeavePage() {
                 return (
                   <div
                     key={record.id}
+                    aria-current={highlighted ? "true" : undefined}
                     style={{
                       ...selectedUserCardStyle,
                       borderLeft: `4px solid ${meta.color}`,
+                      ...(highlighted ? { outline: "2px solid #2563eb", outlineOffset: -2 } : {}),
                     }}
                   >
                     <div style={selectedUserTopStyle}>
@@ -1040,10 +1086,11 @@ export default function AttendanceLeavePage() {
                             background: isApproved ? "#ecfdf5" : "#fffbeb",
                           }}
                         >
-                          {isApproved ? t.approvalApproved : t.approvalPending}
+                          {isApproved ? t.approvalApproved : isPending ? t.approvalPending
+                            : lang === "vi" ? "Cần kiểm tra trạng thái" : "승인 상태 확인 필요"}
                         </span>
 
-                        {canManageLeave && (
+                        {canManageLeave && (isApproved || isPending) && (
                           <div style={leaveButtonGroupStyle}>
                             {!isApproved && (
                               <button
@@ -1054,7 +1101,7 @@ export default function AttendanceLeavePage() {
                                   cursor: isRecordBusy ? "not-allowed" : "pointer",
                                 }}
                                 disabled={isRecordBusy}
-                                onClick={() => handleApproveLeave(record.id)}
+                                onClick={() => handleApproveLeave(record)}
                               >
                                 {isRecordBusy ? t.processing : t.approve}
                               </button>
@@ -1069,7 +1116,7 @@ export default function AttendanceLeavePage() {
                                   cursor: isRecordBusy ? "not-allowed" : "pointer",
                                 }}
                                 disabled={isRecordBusy}
-                                onClick={() => handleCancelApproval(record.id)}
+                                onClick={() => handleCancelApproval(record)}
                               >
                                 {isRecordBusy ? t.processing : t.cancelApproval}
                               </button>
