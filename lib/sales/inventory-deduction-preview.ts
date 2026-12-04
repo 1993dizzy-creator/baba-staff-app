@@ -1517,7 +1517,10 @@ export function evaluateInventoryDeductionPreview(
           : total
           ? normalizeNumber(total.currentQuantity - total.deductQuantity)
           : deduction.currentQuantity;
-        const isInsufficient = options?.receiptLocalStock ? afterQuantity < 0 : insufficientInventoryIds.has(
+        const stock = options?.receiptLocalStock ? inventoryById.get(deduction.inventoryItemId)?.quantity : null;
+        const isInsufficient = options?.receiptLocalStock
+          ? stock != null && String(stock).trim() !== "" && Number.isFinite(Number(stock)) && afterQuantity < 0
+          : insufficientInventoryIds.has(
           deduction.inventoryItemId
         );
         if (isInsufficient) insufficient = true;

@@ -418,6 +418,7 @@ async function workDatabase() {
   await db.exec(baseSql);
   await db.exec(currentNotificationMigration);
   await db.exec(`alter table pos_inventory_deductions add column deduct_quantity_total numeric, add column deduct_quantity numeric;
+   alter table pos_inventory_deduction_receipts add column error_message text;
    update pos_inventory_deductions set deduct_quantity = 1;
    update inventory set part = 'bar', item_name = 'Bar ingredient';
    grant select on all tables in schema public to service_role;`);
@@ -487,14 +488,15 @@ test('02B: snapshot uses unified history, attributes composite work by target, a
         values(400,4,1,3,9,false);
     `);
     const work = await readWork();
-    assert.deepEqual([work.count, work.waitingCount], [1, 1]);
+    assert.deepEqual([work.count, work.waitingCount], [1, 0]);
+    assert.equal(work.entries.some(entry => entry.receiptId === 2), false);
     assert.equal(work.entries.some(entry => entry.receiptId === 4), false);
     const composite = work.entries.find(entry => entry.receiptId === 1);
     assert.deepEqual(new Set(composite.reasons), new Set(['shortage', 'blocked']));
     assert.equal(composite.items.length, 3);
     const bar = await readWork(barScope);
     assert.deepEqual([bar.count, bar.waitingCount], [1, 0]);
-    assert.deepEqual(Object.keys(bar.entries[0]), ['businessDate', 'items', 'reasons']);
+    assert.deepEqual(Object.keys(bar.entries[0]), ['businessDate', 'items', 'reasons', 'execution']);
     assert.deepEqual(bar.entries[0].items.map(item => item.name), ['Bar ingredient']);
     assert.doesNotMatch(JSON.stringify(bar), /Kitchen ingredient|Unknown ingredient|FINANCIAL-REF|receiptId|blocked/);
     assert.equal((await readWork({ scope: 'part', part: null })).count, 0);
@@ -525,7 +527,7 @@ test('02B: snapshot uses unified history, attributes composite work by target, a
     await db.exec(`update pos_sales_receipt_lines set quantity=20 where id=1;
       update pos_sales_receipts set inventory_deduction_reprocess_required=true where id=1;`);
     const reprocess = (await readWork()).entries.find(entry => entry.receiptId === 1);
-    assert.deepEqual(new Set(reprocess.reasons), new Set(['shortage', 'reprocess']));
+    assert.deepEqual(new Set(reprocess.reasons), new Set(['shortage', 'reprocessHeld']));
     assert.equal(reprocess.items.find(item => item.name === 'Bar ingredient').shortage, 8);
     await db.exec('update pos_sales_receipts set is_canceled=true where id=1');
     assert.deepEqual((await readWork()).entries.find(entry => entry.receiptId === 1).reasons, ['rollback']);
@@ -548,8 +550,8 @@ test('02B: more than 1000 rows per collection, explicit overflow and service-onl
   try {
     await db.exec(workMigration);
     await db.exec(`update pos_sales_receipts set inventory_deduction_pending_status='old' where id=1;
-      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status)
-        select i,'waiting-'||i,'cukcuk','2026-05-02',1 from generate_series(2,1002) i;
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_auto_eligible_at)
+        select i,'queued-'||i,'cukcuk','2026-05-02',3,now() from generate_series(2,1002) i;
       insert into pos_inventory_deduction_receipts
         select i,1,'applied','initial_apply',null,now(),now(),now() from generate_series(2,1002) i;
       insert into pos_inventory_deductions(id,receipt_id,status,inventory_log_id)
@@ -563,9 +565,122 @@ test('02B: more than 1000 rows per collection, explicit overflow and service-onl
       await assert.rejects(db.query('select pos_inventory_work_snapshot_v1()'), /permission denied/);
       await db.exec('reset role');
     }
-    await db.exec(`insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status)
-      select i,'waiting-'||i,'cukcuk','2026-05-02',1 from generate_series(1003,5001) i;`);
+    await db.exec(`insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_auto_eligible_at)
+      select i,'queued-'||i,'cukcuk','2026-05-02',3,now() from generate_series(1003,5001) i;`);
     assert.deepEqual(await notificationCall(db, 'pos_inventory_work_snapshot_v1'), {status:'overflow'});
+  } finally { await db.close(); }
+});
+
+test('02B-FINAL: paid queue, durable reprocess holds and active cancel can be candidates; historical and unpaid receipts cannot', async t => {
+  const db = await workDatabase();
+  try {
+    await db.exec(workMigration);
+    await db.exec(`
+      create index pos_sales_receipts_auto_deduction_eligible_idx on pos_sales_receipts
+        (inventory_deduction_auto_eligible_at,inventory_deduction_last_checked_at,id)
+        where inventory_deduction_auto_eligible_at is not null;
+      create index pos_inventory_deduction_receipts_receipt_idx on pos_inventory_deduction_receipts(receipt_id,status);
+      create index pos_inventory_deductions_receipt_id_idx on pos_inventory_deductions(receipt_id);
+      create index pos_receipt_lines_receipt_id_fixture on pos_sales_receipt_lines(receipt_id);
+      update pos_sales_receipts set inventory_deduction_auto_eligible_at=now(), inventory_deduction_last_checked_at=null where id=1;
+      delete from pos_inventory_deductions;
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_auto_eligible_at)
+        values (2,'unpaid','cukcuk','2026-05-27',1,now()),(3,'unflagged-cancel','cukcuk','2026-07-01',3,null),
+          (4,'durable-hold','cukcuk','2026-07-02',3,null);
+      update pos_sales_receipts set is_canceled=true where id=3;
+      insert into pos_inventory_deductions(id,receipt_id,inventory_item_id,status,operation_type,inventory_log_id,deduct_quantity)
+        values(10,3,1,'applied','deduction',10,2);
+      insert into pos_inventory_deduction_receipts(id,receipt_id,status,workflow_type,receipt_content_fingerprint,error_message)
+        values(8,4,'failed','reprocess_modified','test-fingerprint','legacy_metadata_missing');
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status)
+        select i,'historical-'||i,'cukcuk','2026-10-15',3 from generate_series(100,4978) i;
+      insert into pos_sales_receipt_lines(id,receipt_id,item_code,item_id,quantity,ref_detail_type,inventory_item_type)
+        select 10000+i.id*3+n,i.id,'P1','p1',1,1,1 from pos_sales_receipts i
+        cross join generate_series(0,2) n where i.id between 100 and 4978;
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_pending_status)
+        select i,'flagged-'||i,'cukcuk','2026-09-01',3,'old-pending' from generate_series(10,16) i;
+      insert into pos_sales_receipt_lines(id,receipt_id,item_code,item_id,quantity,ref_detail_type,inventory_item_type)
+        select 40000+i,i,'P1','p1',1,1,1 from generate_series(10,16) i;
+      analyze;
+    `);
+    const load = loader(pgliteClient(db));
+    const evaluate = load('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
+    const functionBody = workMigration.match(/as \$\$\r?\n(\s*with reprocess_holds[\s\S]+?)\r?\n\$\$;/)[1];
+    const plan = (await q(db,'explain (analyze,buffers,format json) '+functionBody))[0]['QUERY PLAN'][0];
+    const started = performance.now();
+    const snapshot = await notificationCall(db,'pos_inventory_work_snapshot_v1');
+    const status = evaluate(snapshot,adminScope,true);
+    const diagnostic = {
+      candidates: snapshot.receipts.length, historicalReceipts:4879, historicalLines:14637, requests:1,
+      relatedRows:Object.fromEntries(Object.entries(snapshot).filter(([key,value])=>key!=='receipts'&&Array.isArray(value)).map(([key,value])=>[key,value.length])),
+      dbBytes: Buffer.byteLength(JSON.stringify(snapshot)), responseBytes:Buffer.byteLength(JSON.stringify({ok:true,status})),
+      planningMs:plan['Planning Time'], dbExecutionMs:plan['Execution Time'], totalMs:Number((performance.now()-started).toFixed(1)),
+    };
+    const nodes = [];
+    function summarize(node) {
+      if (node['Relation Name']) nodes.push({ type:node['Node Type'], relation:node['Relation Name'],
+        index:node['Index Name'], returned:node['Actual Rows'], loops:node['Actual Loops'] });
+      (node.Plans ?? []).forEach(summarize);
+    }
+    summarize(plan.Plan);
+    t.diagnostic(JSON.stringify({ ...diagnostic, planNodes:nodes }));
+    assert.deepEqual(snapshot.receipts.map(r=>r.id).sort((a,b)=>a-b),[1,3,4,10,11,12,13,14,15,16]);
+    assert.equal(status.entries.find(r=>r.receiptId===1).execution,'available');
+    assert.equal(status.entries.find(r=>r.receiptId===3).items[0].restore,2);
+    assert.equal(status.entries.some(r=>r.receiptId===4),false,'stale execution fingerprint does not prove a current hold');
+    await db.exec(`insert into pos_inventory_deductions(id,receipt_id,status,operation_type,inventory_log_id,reversal_of_deduction_id)
+      values(11,3,'applied','revert',11,10);
+      insert into pos_inventory_deduction_receipts(id,receipt_id,status,workflow_type,receipt_content_fingerprint)
+      values(9,4,'applied','reprocess_modified','completed');`);
+    assert.ok((await notificationCall(db,'pos_inventory_work_snapshot_v1')).receipts.every(r=>r.id!==3&&r.id!==4));
+  } finally { await db.close(); }
+});
+
+test('02B-FINAL: reprocess retains the old target across parts and distinguishes gate, zero and unknown stock', async () => {
+  const db = await workDatabase();
+  try {
+    await db.exec(workMigration);
+    const load = loader(pgliteClient(db));
+    const evaluate = load('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
+    await seedApplied(db,load);
+    await db.exec(`
+      insert into inventory(id,quantity,item_name,unit,part) values(2,10,'Kitchen target','unit','kitchen');
+      update pos_item_mappings set inventory_item_id=2 where id=1;
+      update pos_sales_receipt_lines set quantity=2 where id=1;
+      update pos_sales_receipts set inventory_deduction_reprocess_required=true where id=1;`);
+    const get = () => notificationCall(db,'pos_inventory_work_snapshot_v1');
+    const snap = await get();
+    const bar = evaluate(snap,barScope,true).entries[0];
+    const kitchenScope = {scope:'part',part:'kitchen'};
+    const kitchen = evaluate(snap,kitchenScope,true).entries[0];
+    assert.deepEqual(bar.items.map(({name,required,restore})=>({name,required,restore})),
+      [{name:'Bar ingredient',required:0,restore:1}]);
+    assert.deepEqual(kitchen.items.map(({name,required,restore})=>({name,required,restore})),
+      [{name:'Kitchen target',required:2,restore:0}]);
+    assert.equal(bar.execution,'available');
+    assert.deepEqual(bar.reasons,['reprocess']);
+    const held = evaluate(snap,barScope,false).entries[0];
+    assert.deepEqual(held.reasons,['reprocessHeld']);
+    assert.equal(held.execution,'held');
+    const fp=load('lib/sales/inventory-deduction-fingerprint.ts').getReceiptContentFingerprint(fingerprintInput(await receipt(db),await lines(db)));
+    await db.query(`update pos_sales_receipts set inventory_deduction_pending_fingerprint=$1,
+      inventory_deduction_pending_status='needs_check:pos_reprocess_migration_required' where id=1`,[fp]);
+    assert.equal(evaluate(await get(),barScope,true).entries[0].execution,'held');
+    await db.exec('update inventory set quantity=0 where id=2');
+    const zero=evaluate(await get(),kitchenScope,true).entries[0].items[0];
+    assert.equal(zero.available,0);
+    assert.equal(zero.shortage,2);
+    await db.exec('update inventory set quantity=null where id=2');
+    const unknown=evaluate(await get(),kitchenScope,true).entries[0].items[0];
+    assert.equal(unknown.available,null);
+    assert.equal(unknown.shortage,null);
+    assert.deepEqual(unknown.reasons,['quantityUnknown','reprocessHeld']);
+    assert.doesNotMatch(JSON.stringify(kitchen),/Bar ingredient|receiptId|refNo/);
+    await db.exec(`update pos_sales_receipts set inventory_deduction_reprocess_required=false,
+      inventory_deduction_pending_status=null,inventory_deduction_pending_fingerprint=null where id=1;`);
+    await db.query(`insert into pos_inventory_deduction_receipts(id,receipt_id,status,workflow_type,receipt_content_fingerprint,error_message)
+      values(9,1,'failed','reprocess_modified',$1,'legacy_metadata_missing')`,[fp]);
+    assert.equal(evaluate(await get(),barScope,true).entries[0].execution,'held');
   } finally { await db.close(); }
 });
 

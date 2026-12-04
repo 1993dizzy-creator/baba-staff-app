@@ -37,6 +37,7 @@ export type InventoryWorkReceiptRow = {
   inventory_deduction_custom_edit_baseline?: unknown;
   inventory_deduction_pending_status?: string | null;
   inventory_deduction_pending_fingerprint?: string | null;
+  inventory_deduction_last_checked_at?: string | null;
   updated_at: string | null;
 };
 type ReceiptRow = InventoryWorkReceiptRow;
@@ -569,25 +570,6 @@ function classifyReceipt(params: {
   const hasProcessingHistory =
     history.hasSuccessfulInventoryProcessingHistory;
   const isCanceled = receipt.is_canceled === true;
-
-  if (receipt.inventory_deduction_processing_paused === true) {
-    return {
-      ...previewClassification,
-      operationType: "needs_check" as const,
-      canExecute: false,
-      blockingReasons: ["receipt_processing_paused"],
-    };
-  }
-
-  if (receipt.inventory_deduction_processing_error) {
-    return {
-      ...previewClassification,
-      operationType: "needs_check" as const,
-      canExecute: false,
-      blockingReasons: [receipt.inventory_deduction_processing_error],
-    };
-  }
-
   const modifiedAfterLegacyApply =
     history.lastProcessedFingerprint === null &&
     receipt.inventory_deduction_reprocess_required === true;
@@ -600,9 +582,33 @@ function classifyReceipt(params: {
     !history.hasSuccessfulCurrentFingerprint &&
     (modifiedAfterLegacyApply || modifiedAfterFingerprintApply) &&
     (hasActiveDeduction || previewClassification.actionableLineCount > 0);
+  const workIntent = isCanceled
+    ? hasActiveDeduction && !history.hasSuccessfulCurrentFingerprint ? "rollback_canceled" as const : null
+    : needsReprocess ? "reprocess_modified" as const : null;
+
+  if (receipt.inventory_deduction_processing_paused === true) {
+    return {
+      ...previewClassification,
+      operationType: "needs_check" as const,
+      workIntent,
+      canExecute: false,
+      blockingReasons: ["receipt_processing_paused"],
+    };
+  }
+
+  if (receipt.inventory_deduction_processing_error) {
+    return {
+      ...previewClassification,
+      operationType: "needs_check" as const,
+      workIntent,
+      canExecute: false,
+      blockingReasons: [receipt.inventory_deduction_processing_error],
+    };
+  }
 
   return {
     ...previewClassification,
+    workIntent,
     ...classifyInventoryDeductionWorkflow({
       isPaid: receipt.payment_status === 3,
       isCanceled,
@@ -742,6 +748,7 @@ export function evaluateUnifiedInventoryDeductionPreview(
 
     return {
       operationType: classified.operationType,
+      ...(options?.latestWorkflowOnly ? { workIntent: classified.workIntent } : {}),
       receiptId: Number(receipt.id),
       source: receipt.source,
       refNo: receipt.ref_no,

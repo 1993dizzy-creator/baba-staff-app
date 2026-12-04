@@ -4,19 +4,51 @@ begin;
 -- Refuse an oversized backlog explicitly so a partial response cannot look resolved.
 create function public.pos_inventory_work_snapshot_v1() returns jsonb
 language sql stable security invoker set search_path = pg_catalog, public as $$
-  with candidates as materialized (
+  with reprocess_holds as materialized (
+    -- A recorded execution hold is evidence even when the receipt queue flags are absent.
+    -- Ignore previews and failures superseded by a successful workflow.
+    select distinct on (w.receipt_id) w.id, w.receipt_id, w.receipt_content_fingerprint,
+      w.error_message
+    from public.pos_inventory_deduction_receipts w
+    where w.workflow_type = 'reprocess_modified'
+      and w.status in ('failed', 'needs_check')
+      and w.receipt_content_fingerprint is not null
+      and w.error_message in ('legacy_metadata_missing', 'inventory_item_missing',
+        'insufficient_stock_after_reversal', 'stock_check_boundary_requires_review')
+      and not exists (
+        select 1 from public.pos_inventory_deduction_receipts done
+        where done.receipt_id = w.receipt_id and done.status = 'applied'
+          and (done.id > w.id or done.applied_at > coalesce(w.updated_at, w.created_at))
+      )
+    order by w.receipt_id, w.id desc
+  ), candidates as materialized (
     select id, ref_id, ref_no, business_date, ref_date, source, payment_status, is_canceled,
       is_modified, inventory_deduction_processing_paused, inventory_deduction_processing_error,
       inventory_deduction_reprocess_required, inventory_deduction_pending_status,
-      inventory_deduction_pending_fingerprint, updated_at,
+      inventory_deduction_pending_fingerprint, inventory_deduction_last_checked_at, updated_at,
+      receipt_work,
       to_jsonb(r)->'inventory_deduction_custom_edit_baseline' as inventory_deduction_custom_edit_baseline
     from public.pos_sales_receipts r
-    where inventory_deduction_auto_eligible_at is not null
+    cross join lateral (select (
+      ((payment_status is not distinct from 3 or is_canceled is true) and (
+      inventory_deduction_auto_eligible_at is not null
       or inventory_deduction_pending_status is not null
+      or inventory_deduction_reprocess_required is true))
       or inventory_deduction_processing_error is not null
-      or inventory_deduction_processing_paused is true
-      or inventory_deduction_reprocess_required is true
-      or (source = 'cukcuk' and payment_status = 1 and is_canceled is not true)
+      or inventory_deduction_processing_paused is true) as receipt_work) flags
+    where flags.receipt_work
+      or (payment_status = 3 and id in (select receipt_id from reprocess_holds))
+      or (is_canceled is true and exists (
+        select 1 from public.pos_inventory_deductions d
+        where (d.receipt_id = r.id or (d.receipt_id is null and d.invoice_ref_id = r.ref_id))
+          and d.operation_type is distinct from 'revert'
+          and (d.status in ('applied', 'success') or d.applied_at is not null or d.inventory_log_id is not null)
+          and not exists (
+            select 1 from public.pos_inventory_deductions reversal
+            where reversal.reversal_of_deduction_id = d.id and reversal.operation_type = 'revert'
+              and (reversal.status in ('applied', 'success') or reversal.applied_at is not null or reversal.inventory_log_id is not null)
+          )
+      ))
     order by id
     limit 5001
   ), bounded as materialized (
@@ -33,7 +65,11 @@ language sql stable security invoker set search_path = pg_catalog, public as $$
         'OptionID', l.raw_json->'OptionID', 'OptionId', l.raw_json->'OptionId',
         'ParentID', l.raw_json->'ParentID', 'additionId', l.raw_json->'additionId'
       )) raw_json
-    from bounded r join public.pos_sales_receipt_lines l on l.receipt_id = r.id
+    -- Keep this an indexed lookup per bounded receipt. A large estimate for the
+    -- materialized CTE otherwise favors reading historical lines before joining.
+    from bounded r cross join lateral (
+      select * from public.pos_sales_receipt_lines l where l.receipt_id = r.id offset 0
+    ) l
   ), deductions as materialized (
     select d.id, coalesce(d.receipt_id, r.id) receipt_id, d.invoice_ref_id, d.receipt_line_id,
       d.inventory_item_id, d.mapping_id, d.recipe_id, d.status, d.operation_type,
@@ -110,6 +146,8 @@ language sql stable security invoker set search_path = pg_catalog, public as $$
     'lines', coalesce((select jsonb_agg(l order by l.receipt_id, l.sort_order, l.id) from lines l), '[]'),
     'deductions', coalesce((select jsonb_agg(d order by d.id) from deductions d), '[]'),
     'workflows', coalesce((select jsonb_agg(w order by w.id) from workflows w), '[]'),
+    'reprocessHolds', coalesce((select jsonb_agg(h order by h.id)
+      from reprocess_holds h join bounded r on r.id = h.receipt_id), '[]'),
     'products', coalesce((select jsonb_agg(p order by p.id) from products p), '[]'),
     'mappings', coalesce((select jsonb_agg(m order by m.id) from mappings m), '[]'),
     'recipes', coalesce((select jsonb_agg(r order by r.id) from recipes r), '[]'),
