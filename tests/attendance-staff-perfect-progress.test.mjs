@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { createHash } from "node:crypto";
-import { resolveAttendanceRecordsPolicy } from "../lib/attendance/api-policy.ts";
+import { isAttendanceAdminRole, resolveAttendanceRecordsPolicy } from "../lib/attendance/api-policy.ts";
 import { evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed } from "../lib/attendance/monthly-standing.ts";
 import { normalizeAttendanceDayFacts } from "../lib/payroll/attendance-facts.ts";
 import { getPayrollOverviewPeriod } from "../lib/payroll/overview-period.ts";
@@ -247,7 +247,7 @@ test("admin correction invalidates only its month and rejects an older pending s
   assert.equal(h.render("2026-10", undefined, false).get(1).perfectAttendanceCurrent, false);
 });
 
-function recordsApiHarness() {
+function recordsApiHarness(role = "staff") {
   const tables = {
     attendance_records: [ { ...yesterday, updated_at: "2026-10-01T18:00:00Z" }, record("2026-10-02", { updated_at: "2026-10-02T18:00:00Z" }) ],
     attendance_record_manual_overrides: [],
@@ -272,8 +272,8 @@ function recordsApiHarness() {
   } };
   const route = loadModule("app/api/attendance/records/route.ts", {
     "node:crypto": { createHash },
-    "@/lib/attendance/api-policy": { resolveAttendanceRecordsPolicy },
-    "@/lib/attendance/server-api": { requireAttendanceActor: async () => ({ ok: true, actor: { id: 1, role: "staff" } }),
+    "@/lib/attendance/api-policy": { isAttendanceAdminRole, resolveAttendanceRecordsPolicy },
+    "@/lib/attendance/server-api": { requireAttendanceActor: async () => ({ ok: true, actor: { id: 1, role } }),
       attendanceJson: (data) => data, attendanceAuthFailure: () => { throw new Error("Unexpected auth failure"); } },
     "@/lib/supabase/server": { supabaseServer },
     "@/lib/attendance/policy-resolution-adapter": {},
@@ -310,4 +310,14 @@ test("other records API scopes keep their existing response and do not read mont
   assert.equal(result.ok, true);
   assert.equal("summaryRevision" in result, false);
   assert.equal(h.queries.filter(([,op]) => op === "select").length, 1);
+});
+
+test("staff view supplies the observed leave version only to approved cancellation roles", async () => {
+  for (const role of ["owner", "master", "manager", "leader", "staff"]) {
+    const h = recordsApiHarness(role);
+    h.tables.attendance_records[1].leave_state_version = "synthetic-version";
+    const result = await h.get();
+    assert.equal(result.ok, true);
+    assert.equal(result.records[0].leave_state_version, isAttendanceAdminRole(role) ? "synthetic-version" : undefined);
+  }
 });
