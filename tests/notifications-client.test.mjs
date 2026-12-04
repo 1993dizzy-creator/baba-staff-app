@@ -98,18 +98,18 @@ test('badge formatting and internal href guard', () => {
   }
 });
 
-test('static UI contracts: header kept, bell isolated, center safe, leave popup and bottom nav untouched', () => {
+test('static UI contracts: header kept, bell isolated, center safe, leave work and bottom nav available', () => {
   const layout = readFileSync('app/(protected)/layout.tsx', 'utf8');
   const bell = readFileSync('components/notifications/NotificationBell.tsx', 'utf8');
   const center = readFileSync('app/(protected)/notifications/page.tsx', 'utf8');
   const nav = readFileSync('components/BottomNav.tsx', 'utf8');
   const client = readFileSync('lib/notifications/client.ts', 'utf8');
-  // Header geometry, language toggle, user menu and the leave popup are unchanged.
+  // Preserve header geometry, language toggle and user menu alongside the work banner.
   assert.match(layout, /height: "calc\(54px \+ env\(safe-area-inset-top\)\)"/);
   assert.match(layout, /paddingTop: "env\(safe-area-inset-top\)"/);
   assert.match(layout, /onClick=\{handleToggleLanguage\}/);
-  assert.match(layout, /\/api\/attendance\/leave-pending-summary/);
-  assert.match(layout, /baba_leave_pending_alert_shown/);
+  assert.match(layout, /<LeavePendingBanner \/>/);
+  assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);
   assert.ok(layout.indexOf('<NotificationBell />') > layout.indexOf('handleToggleLanguage}'), 'bell sits after the language toggle');
   assert.ok(layout.indexOf('<NotificationBell />') < layout.indexOf('ref={menuRef}'), 'and before the user menu');
   assert.match(layout, /localStorage\.removeItem\("baba_user"\);\n\s*resetNotificationSummary\(\);/);

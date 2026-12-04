@@ -621,7 +621,8 @@ test('static contracts: sw.js headers, worker registered only from the click pat
   }
   const layout = readFileSync('app/(protected)/layout.tsx', 'utf8');
   assert.match(layout, /await fetch\("\/api\/logout", \{ method: "POST" \}\);[\s\S]*await cleanupPushOnLogout\(\)[\s\S]*localStorage\.removeItem\("baba_user"\)/);
-  assert.match(layout, /baba_leave_pending_alert_shown/, 'leave popup kept');
+  assert.match(layout, /<LeavePendingBanner \/>/);
+  assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);
   const vercel = JSON.parse(readFileSync('vercel.json', 'utf8'));
   assert.ok(!vercel.crons.some(c => /notification|push/.test(c.path)), 'no new cron');
   assert.ok(!/console\.[a-z]+\([^)]*(endpoint|p256dh|privateKey|auth:)/.test(readFileSync('lib/notifications/push/server.ts', 'utf8')));
