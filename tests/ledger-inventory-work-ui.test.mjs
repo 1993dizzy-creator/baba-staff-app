@@ -83,6 +83,35 @@ test("projection transport failure adds no incident and post-commit recovery lea
   assert.equal(recorded.inventoryLogId,17019);
 });
 
+test("a bounded recovery hands both new ledger events to targeted single-round dispatch", async () => {
+  const callbacks = [], synced = [], dispatched = [];
+  const followUp = loadTs("lib/notifications/inventory-projection.ts", {
+    "server-only": {}, "next/server": { after: callback => callbacks.push(callback) },
+    "@/lib/supabase/server": { supabaseServer: { rpc(name,args) {
+      return { abortSignal: async () => {
+        if (name === "ledger_inventory_work_candidates_v1") {
+          return { data: { items: [1,2,3,4,5].map(source_id => ({
+            source_id, generation: "6819d5c4-0143-4272-86b4-783fe3a7878a", event_id: null,
+          })) } };
+        }
+        synced.push(args.p_root);
+        return { data: args.p_root < 3 ? {status:"created",id:args.p_root+100} : {status:"resolved"} };
+      } };
+    } } },
+    "./push/server.ts": { async dispatchPushDeliveries(options) {
+      dispatched.push(options);
+      if (options.notificationId === 101) throw new Error("synthetic dispatch interruption");
+    } },
+  });
+  followUp.scheduleInventoryProjectionNotifications();
+  await callbacks[0]();
+  assert.deepEqual(synced,[1,2,3,4]);
+  assert.deepEqual(dispatched,[
+    {notificationId:101,singleRound:true},
+    {notificationId:102,singleRound:true},
+  ]);
+});
+
 test("KO/VI work banner at 320px handles exact targets, month, retry and account transitions", {
   skip: !process.env.PLAYWRIGHT_MODULE_PATH,
 }, async () => {

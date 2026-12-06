@@ -23,10 +23,23 @@ create table notification_private.inventory_projection_occurrences (
 alter table notification_private.inventory_projection_occurrences enable row level security;
 revoke all on notification_private.inventory_projection_occurrences from public,anon,authenticated,service_role;
 
+-- A compact per-source witness survives a failed write to the delivery-facing state.
+-- It is recorded by the business transaction, never reconstructed from current policy.
+create table notification_private.inventory_projection_witnesses (
+  source_id bigint primary key,
+  audit_id bigint not null,
+  generation uuid not null,
+  occurred_at timestamptz not null,
+  context jsonb not null,
+  active boolean not null
+);
+alter table notification_private.inventory_projection_witnesses enable row level security;
+revoke all on notification_private.inventory_projection_witnesses from public,anon,authenticated,service_role;
+
 -- The committed source and current accounting evidence outrank cached projection status.
 -- Use the same direct family invariant, quantity, latest unit price and billed amount as the projector.
 create function notification_private.inventory_projection_work(p_root bigint)
-returns table(state text, focus_id bigint, focus_date date) language plpgsql stable
+returns table(state text, focus_id bigint, focus_date date, failure_audit_id bigint) language plpgsql stable
 set search_path = pg_catalog, public as $$
 declare
   r public.inventory_logs%rowtype;
@@ -42,6 +55,8 @@ declare
   matches_source boolean;
   matches_transaction boolean;
   failed_snapshot jsonb;
+  source_economics jsonb;
+  candidate_economics jsonb;
 begin
   select * into r from public.inventory_logs where id=p_root;
   focus_id := p_root;
@@ -67,7 +82,9 @@ begin
   end if;
   price := r.new_purchase_price;
   if cardinality(family)>0 then
-    select l.new_purchase_price into price from public.inventory_logs l where l.id=family[cardinality(family)];
+    select l.new_purchase_price,l.new_supplier,l.purchase_supplier_partner_id
+      into price,r.new_supplier,r.purchase_supplier_partner_id
+      from public.inventory_logs l where l.id=family[cardinality(family)];
   end if;
   if price is null or price<=0 or price::text in ('NaN','Infinity','-Infinity') then
     state := 'review'; return next; return;
@@ -93,24 +110,34 @@ begin
     where p.inventory_log_id=any(array_prepend(p_root,coalesce(family,'{}'::bigint[])))
     order by evidence.id desc nulls last,p.inventory_log_id desc limit 1;
   if s.status='failed' and s.source_fingerprint is not null then
-    select a.after_snapshot->'sourceSnapshot' into failed_snapshot from public.ledger_audit_logs a
+    select a.after_snapshot->'sourceSnapshot',a.id into failed_snapshot,failure_audit_id from public.ledger_audit_logs a
       where a.entity_type='inventory_log' and a.entity_id=s.inventory_log_id
         and a.action='inventory_source_projected' and a.after_snapshot->>'status'='failed'
         and a.after_snapshot->>'sourceFingerprint'=s.source_fingerprint and a.after_snapshot->>'code'=s.code
       order by a.id desc limit 1;
   end if;
-  matches_source := c.source_snapshot->>'inventory_log_id'=p_root::text
-    and c.source_snapshot->>'item_id'=r.item_id::text
-    and c.source_snapshot->>'business_date'=r.business_date::text
-    and c.source_snapshot->'change_quantity'=to_jsonb(quantity)
-    and c.source_snapshot->'purchase_price'=to_jsonb(price)
-    and c.source_snapshot->'purchase_amount'=to_jsonb(amount)
-    and (case when r.purchase_supplier_partner_id is null then
-      nullif(lower(btrim(r.new_supplier)),'') is not distinct from nullif(lower(btrim(c.source_snapshot->>'supplier')),'')
-    else c.source_snapshot->'purchase_supplier_partner_id'=to_jsonb(r.purchase_supplier_partner_id)
-      or exists(select 1 from public.business_partner_ledger_parties bp
-        where bp.business_partner_id=r.purchase_supplier_partner_id
-          and bp.ledger_party_id=coalesce(t.party_id,c.proposed_party_id)) end);
+  -- Use only the economic keys of the projector snapshot, including its immutable
+  -- timestamp convention. The existing economics function strips display fields.
+  source_economics := inventory_ledger_private.economics(jsonb_build_object(
+    'inventory_log_id',p_root,'item_id',r.item_id,
+    'change_quantity',quantity,'purchase_price',price,'purchase_amount',amount,
+    'supplier',nullif(btrim(r.new_supplier),''),'business_date',r.business_date,
+    'inventory_log_created_at',case when c.id is not null then c.source_snapshot->>'inventory_log_created_at'
+      else to_char(r.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00' end,
+    'source',r.source,'reason',r.reason
+  ));
+  if r.purchase_supplier_partner_id is not null then
+    source_economics := source_economics || jsonb_build_object('purchase_supplier_partner_id',r.purchase_supplier_partner_id);
+  end if;
+  candidate_economics := inventory_ledger_private.economics(c.source_snapshot);
+  matches_source := candidate_economics=source_economics or (
+    c.status='confirmed' and c.source_snapshot->>'purchase_supplier_partner_id' is null
+    and r.purchase_supplier_partner_id is not null
+    and candidate_economics-'purchase_supplier_partner_id'=source_economics-'purchase_supplier_partner_id'
+    and exists(select 1 from public.business_partner_ledger_parties bp
+      join public.business_partners partner on partner.id=bp.business_partner_id and partner.is_active
+      where bp.business_partner_id=r.purchase_supplier_partner_id and bp.ledger_party_id=t.party_id)
+  );
 
   matches_transaction := (t.source_type='inventory_purchase_log' and t.source_key=c.source_key
     or t.source_type='inventory_purchase_candidate' and t.source_key='candidate:'||c.id
@@ -135,10 +162,7 @@ begin
   elsif c.status='confirmed' and (t.id is null or matches_transaction is distinct from true) then state := 'review';
   elsif c.status='confirmed' and t.status='cancelled' then state := 'clear';
   elsif s.status='failed' and s.code ~ '^[0-9A-Z]{5}$'
-        and amount>0 and failed_snapshot->>'inventory_log_id'=p_root::text
-        and failed_snapshot->'change_quantity'=to_jsonb(quantity)
-        and failed_snapshot->'purchase_price'=to_jsonb(price)
-        and failed_snapshot->'purchase_amount'=to_jsonb(amount)
+        and amount>0 and inventory_ledger_private.economics(failed_snapshot)=source_economics
         and coalesce(failed_snapshot->'inventory_correction_log_ids','[]'::jsonb)=to_jsonb(coalesce(family,'{}'::bigint[]))
         and not (c.status is not distinct from 'confirmed' and t.amount is distinct from c.proposed_amount) then
     state := 'failed';
@@ -224,13 +248,35 @@ language sql immutable strict set search_path=pg_catalog as $$
   select 'inventory-projection:'||root||':'||generation
 $$;
 
--- Projection already holds the root source lock. Other writers only try it, so no inversion
--- against month/candidate/transaction locks and no notification or policy locks in the writer.
+-- Invoked while holding the source lock. A row held by another writer is never waited on.
+create function notification_private.materialize_inventory_projection_witness(p_root bigint) returns void
+language plpgsql set search_path=pg_catalog as $$
+declare w notification_private.inventory_projection_witnesses%rowtype;
+  existing_generation uuid; existing_active boolean;
+begin
+  select * into w from notification_private.inventory_projection_witnesses where source_id=p_root;
+  if not found then return; end if;
+  select generation,active into existing_generation,existing_active
+    from notification_private.inventory_projection_occurrences where source_id=p_root for update nowait;
+  if (existing_generation,existing_active) is not distinct from (w.generation,w.active) then return; end if;
+  insert into notification_private.inventory_projection_occurrences as o
+    (source_id,generation,occurred_at,context,active,completed)
+  values(w.source_id,w.generation,w.occurred_at,w.context,w.active,
+    not w.active or coalesce(w.context->>'enabled','false')<>'true')
+  on conflict(source_id) do update set generation=excluded.generation,occurred_at=excluded.occurred_at,
+    context=excluded.context,active=excluded.active,completed=excluded.completed,
+    notification_id=case when o.generation=excluded.generation then o.notification_id end
+  where (o.generation,o.active) is distinct from (excluded.generation,excluded.active);
+end $$;
+
+-- The projector holds the source lock before recording its audit. A resolving writer which
+-- has only its own candidate/transaction lock can still close the independent witness with
+-- NOWAIT. Materialization never waits for the source lock or for the delivery-facing row.
 create function notification_private.stamp_inventory_projection_failure() returns trigger
 language plpgsql security definer set search_path=pg_catalog,public as $$
 declare root bigint; projection_source bigint; source_key text; may_open boolean := false;
-  previous notification_private.inventory_projection_occurrences%rowtype;
-  actual text; ctx jsonb;
+  previous notification_private.inventory_projection_witnesses%rowtype;
+  actual record; ctx jsonb;
 begin
   if tg_table_name='ledger_audit_logs' then
     projection_source := new.entity_id;
@@ -249,9 +295,9 @@ begin
   end if;
   select coalesce(l.correction_of_inventory_log_id,l.id) into root from public.inventory_logs l where l.id=projection_source;
   if root is null then return null; end if;
-  select * into previous from notification_private.inventory_projection_occurrences where source_id=root;
+  select * into previous from notification_private.inventory_projection_witnesses
+    where source_id=root and (may_open or active) for update nowait;
   if not may_open and not coalesce(previous.active,false) then return null; end if;
-  if not pg_try_advisory_xact_lock(hashtext('ledger_inventory_candidate:inventory-log:'||root)) then return null; end if;
   if previous.source_id is null and may_open then
     if new.before_snapshot->'projection'->>'status'='failed' then return null; end if;
     if exists(select 1 from public.inventory_logs child
@@ -259,21 +305,34 @@ begin
       where (child.id=root or child.correction_of_inventory_log_id=root)
         and child.id<>projection_source and p.status='failed') then return null; end if;
   end if;
-  select w.state into actual from notification_private.inventory_projection_work(root) w;
-  if previous.active and actual in ('clear','pending','protected') then
-    update notification_private.inventory_projection_occurrences set active=false,completed=true
+  -- Read the accounting facts after locking the witness, never update from a prior
+  -- observation of the generation. A failed earlier delivery-state write is irrelevant.
+  select * into actual from notification_private.inventory_projection_work(root);
+  if previous.active and actual.state in ('clear','pending','protected') then
+    update notification_private.inventory_projection_witnesses set active=false
       where source_id=root and generation=previous.generation;
-  elsif may_open and not coalesce(previous.active,false) and actual='failed' then
+  elsif may_open and not coalesce(previous.active,false) and actual.state='failed'
+        and actual.failure_audit_id=new.id and new.id>coalesce(previous.audit_id,0)
+        and pg_try_advisory_xact_lock(hashtext('ledger_inventory_candidate:inventory-log:'||root)) then
     ctx := notification_private.inventory_failure_context();
-    insert into notification_private.inventory_projection_occurrences(source_id,generation,occurred_at,context,active,completed)
-    values(root,gen_random_uuid(),clock_timestamp(),ctx,true,coalesce(ctx->>'enabled','false')<>'true')
-    on conflict(source_id) do update set generation=excluded.generation,occurred_at=excluded.occurred_at,
-      context=excluded.context,active=true,notification_id=null,completed=excluded.completed
-      where not inventory_projection_occurrences.active;
+    insert into notification_private.inventory_projection_witnesses(source_id,audit_id,generation,occurred_at,context,active)
+    values(root,new.id,gen_random_uuid(),clock_timestamp(),ctx,true)
+    on conflict(source_id) do update set audit_id=excluded.audit_id,generation=excluded.generation,
+      occurred_at=excluded.occurred_at,context=excluded.context,active=true
+      where not inventory_projection_witnesses.active and inventory_projection_witnesses.audit_id<excluded.audit_id;
+  else
+    return null;
+  end if;
+  if pg_try_advisory_xact_lock(hashtext('ledger_inventory_candidate:inventory-log:'||root)) then
+    begin
+      perform notification_private.materialize_inventory_projection_witness(root);
+    exception when others then
+      raise warning 'Inventory projection notification state deferred (%)', SQLSTATE;
+    end;
   end if;
   return null;
 exception when others then
-  raise warning 'Inventory projection notification capture failed (%)', SQLSTATE;
+  raise warning 'Inventory projection notification witness unavailable (%)', SQLSTATE;
   return null;
 end $$;
 
@@ -299,6 +358,8 @@ returns boolean language sql stable set search_path=pg_catalog,public as $$
       cross join lateral notification_private.inventory_projection_work(s.source_id) w
       where s.source_id=case when p_subject ~ '^[1-9][0-9]{0,15}$' then p_subject::bigint end
         and s.active and s.occurred_at=p_at and w.state='failed'
+        and exists(select 1 from notification_private.inventory_projection_witnesses ev
+          where ev.source_id=s.source_id and ev.generation=s.generation and ev.active)
         and p_key=notification_private.inventory_failure_key(s.source_id,s.generation)
         and notification_private.inventory_failure_steady(s.context,true))
     end
@@ -314,6 +375,7 @@ begin
   if not pg_try_advisory_xact_lock(hashtext('ledger_inventory_candidate:inventory-log:'||p_root)) then
     return jsonb_build_object('status','busy');
   end if;
+  perform notification_private.materialize_inventory_projection_witness(p_root);
   select * into s from notification_private.inventory_projection_occurrences where source_id=p_root for update nowait;
   if not found then return jsonb_build_object('status','obsolete'); end if;
   k:=notification_private.inventory_failure_key(p_root,p_generation);
@@ -328,6 +390,10 @@ begin
   end if;
   select * into w from notification_private.inventory_projection_work(p_root);
   if w.state in ('clear','pending','protected') then
+    perform 1 from notification_private.inventory_projection_witnesses
+      where source_id=p_root and generation=p_generation and active for update nowait;
+    update notification_private.inventory_projection_witnesses set active=false
+    where source_id=p_root and generation=p_generation and active;
     update notification_private.inventory_projection_occurrences set active=false,completed=true
     where source_id=p_root and generation=p_generation;
     if n.id is not null then return public.notification_resolve_v1(n.id,v_type,k,'inventory_projection_no_longer_failed',null); end if;
@@ -367,8 +433,10 @@ create function public.ledger_inventory_work_candidates_v1(p_after_root bigint,p
 returns jsonb language sql stable security definer set search_path=pg_catalog,public as $$
   with pending as materialized (
     select s.source_id,s.generation,null::bigint event_id
-    from notification_private.inventory_projection_occurrences s
-    where not s.completed and s.active and s.source_id>p_after_root
+    from notification_private.inventory_projection_witnesses s
+    left join notification_private.inventory_projection_occurrences o on o.source_id=s.source_id
+    where s.active and s.context->>'enabled'='true' and s.source_id>p_after_root
+      and (o.generation is distinct from s.generation or not o.completed)
       and (p_source is null or s.source_id=(select coalesce(l.correction_of_inventory_log_id,l.id)
           from public.inventory_logs l where l.id=p_source))
     order by s.source_id limit 2
@@ -426,6 +494,8 @@ begin
     select 1 from notification_private.inventory_projection_occurrences ios
     cross join lateral notification_private.inventory_projection_work(ios.source_id) w
     where ios.active and not ios.completed and w.state='failed'
+      and exists(select 1 from notification_private.inventory_projection_witnesses ev
+        where ev.source_id=ios.source_id and ev.generation=ios.generation and ev.active)
       and ios.source_id=case when p_payload->>'subjectId' ~ '^[1-9][0-9]{0,15}$'
         then (p_payload->>'subjectId')::bigint end and ios.occurred_at=p_occurred_at
       and notification_private.inventory_failure_key(ios.source_id,ios.generation)=p_dedupe_key
@@ -455,6 +525,7 @@ $patch$;
 revoke all on function notification_private.inventory_projection_work(bigint),
   notification_private.inventory_failure_context(),notification_private.inventory_failure_steady(jsonb,boolean),
   notification_private.inventory_failure_key(bigint,uuid),notification_private.stamp_inventory_projection_failure(),
+  notification_private.materialize_inventory_projection_witness(bigint),
   notification_private.inventory_failure_push_current(text,text,text,timestamptz)
 from public,anon,authenticated,service_role;
 revoke all on function public.ledger_inventory_work_summary_v1(date),

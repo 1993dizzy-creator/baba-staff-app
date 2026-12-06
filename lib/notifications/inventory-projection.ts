@@ -32,7 +32,7 @@ export function scheduleInventoryProjectionNotifications(source?: number) {
           afterRoot = Number.isSafeInteger(data.afterRoot) ? data.afterRoot : 0;
           afterEvent = Number.isSafeInteger(data.afterEvent) ? data.afterEvent : 0;
         }
-        let firstNotification: number | null = null;
+        const notifications = new Set<number>();
         for (const item of data.items.slice(0, 4)) {
           const remaining = started + 2800 - Date.now();
           if (remaining < 200) break;
@@ -42,11 +42,14 @@ export function scheduleInventoryProjectionNotifications(source?: number) {
               p_root: item.source_id, p_generation: item.generation, p_notification: item.event_id,
             }).abortSignal(AbortSignal.timeout(Math.min(remaining, 500)));
             if (!result.error && result.data?.status === "created" && Number.isSafeInteger(result.data.id)) {
-              firstNotification ??= result.data.id;
+              notifications.add(result.data.id);
             }
           } catch { /* a later authorized read can try this generation again */ }
         }
-        if (firstNotification !== null) await dispatchPushDeliveries({ notificationId: firstNotification });
+        // Recovery produces at most two new events. Give each a dedicated first
+        // round within the existing per-dispatch deadline; normal recovery drains the rest.
+        await Promise.allSettled([...notifications].map(notificationId =>
+          dispatchPushDeliveries({ notificationId, singleRound: notifications.size > 1 })));
       } catch { /* business response already finished */ }
     });
   } catch { /* request context unavailable; keep the persisted generation for recovery */ }

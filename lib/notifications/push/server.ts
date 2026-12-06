@@ -296,14 +296,14 @@ export type DispatchSummary =
  * Claims and sends due deliveries in just-in-time rounds: one event (after creation, within the
  * dispatch budget) or any event (recovery, null: a single round).
  */
-export async function dispatchPushDeliveries(options: { notificationId: number | null; now?: () => number }): Promise<DispatchSummary> {
+export async function dispatchPushDeliveries(options: { notificationId: number | null; now?: () => number; singleRound?: boolean }): Promise<DispatchSummary> {
   const config = getPushConfig();
   if (!config.ok) return { status: "disabled", reason: config.reason };
   const now = options.now ?? Date.now;
   const started = now();
   const summary = { status: "ok" as const, rounds: 0, claimed: 0, skipped: 0, accepted: 0, retry: 0, gone: 0, failed: 0,
     expired: 0, unreported: 0, throttled: false };
-  const maxRounds = options.notificationId === null ? 1 : PUSH_LIMITS.dispatchMaxRounds;
+  const maxRounds = options.notificationId === null || options.singleRound ? 1 : PUSH_LIMITS.dispatchMaxRounds;
   // A round starts only if its worst case still ends inside the budget: the budget is a hard bound.
   while (summary.rounds < maxRounds && now() - started + PUSH_LIMITS.roundWorstMs <= PUSH_LIMITS.dispatchBudgetMs) {
     summary.rounds += 1;

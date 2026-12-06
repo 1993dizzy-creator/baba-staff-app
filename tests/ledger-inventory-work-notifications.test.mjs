@@ -16,6 +16,8 @@ const rpc = async (db, name, ...args) =>
 const project = (db,id) => rpc(db,"ledger_project_inventory_purchase_log_v1",id,2);
 const work = (db) => rpc(db,"ledger_inventory_work_summary_v1","2026-10-01");
 const current = (db,id) => rows(db,"select * from notification_private.inventory_projection_occurrences where source_id=$1",[id]).then(r=>r[0]);
+const witness = (db,id) => rows(db,"select * from notification_private.inventory_projection_witnesses where source_id=$1",[id]).then(r=>r[0]);
+const workState = (db,id) => rows(db,"select * from notification_private.inventory_projection_work($1)",[id]).then(r=>r[0].state);
 const sync = (db,r,event = null) => rpc(db,"ledger_inventory_work_sync_v1",r.source_id,r.generation,event);
 const candidates = (db,r=0,e=0) => rpc(db,"ledger_inventory_work_candidates_v1",r,e,null);
 const events = db => rows(db,"select id,subject_id,status,recipient_count from notification_private.notifications where type_code=$1 order by id",[type]);
@@ -69,6 +71,69 @@ async function policy(db,enabled,pushEnabled=false) {
 const failureTrigger = `create function public.qa_fail_candidate() returns trigger language plpgsql as $$
   begin return new; end $$;
   create trigger qa_fail_candidate before insert on ledger_candidates for each row execute function public.qa_fail_candidate();`;
+
+async function supplierCorrection(db,root,id) {
+  await db.query(`insert into inventory_logs(id,item_id,item_name,category,unit,change_quantity,new_purchase_price,new_supplier,
+    business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id,correction_of_inventory_log_id,prev_supplier)
+    values($1,1,'Supplier edit','Drinks','can',0,20000,'Postpaid','2026-10-11','edit_form','purchase',12,1,$2,'Won Mart')`,
+  [id,root]);
+}
+
+test("supplier-only corrections, rebooks and partner enrichment match the existing projector economics",async () => {
+  const db=await fixture();
+  try {
+    await db.exec(final);
+    await receipt(db,510);
+    assert.equal((await project(db,510)).status,"synced");
+    assert.equal(await workState(db,510),"clear");
+    await supplierCorrection(db,510,511);
+    assert.equal((await project(db,511)).code,"PURCHASE_AMOUNT_CONFIRMATION_REQUIRED");
+    assert.equal(await workState(db,510),"review");
+    const preview=await rpc(db,"ledger_inventory_purchase_repair_preview_v1",511,2);
+    const change=preview.candidates.find(row=>Number(row.purchaseLogId)===510)?.supplierChange
+      ?? preview.candidates[0].supplierChange;
+    const confirmed=await rpc(db,"ledger_resolve_inventory_purchase_correction_v2",511,510,2,
+      JSON.stringify({confirmed:true,fingerprint:change.confirmationFingerprint}));
+    assert.equal(confirmed.status,"synced");
+    assert.equal(await workState(db,510),"clear");
+    const [latest]=await rows(db,`select c.source_snapshot, t.party_id, t.status
+      from ledger_candidates c join ledger_transactions t on t.id=c.resolved_transaction_id
+      where c.source_key='inventory-log:510' order by c.id desc limit 1`);
+    assert.equal(latest.source_snapshot.supplier,"Postpaid");
+    assert.equal(Number(latest.party_id),12);
+
+    await receipt(db,512,"2026-10-11",null);
+    await db.exec("update inventory_logs set new_supplier='Won Mart' where id=512");
+    assert.equal((await project(db,512)).status,"synced");
+    await db.exec("update inventory_logs set purchase_supplier_partner_id=10,item_name='Display enrichment' where id=512");
+    assert.equal(await workState(db,512),"clear");
+    await receipt(db,513);
+    assert.equal((await project(db,513)).status,"synced");
+    await db.exec(`insert into business_partners(id,name,is_active,payment_mode) values(13,'Other identity',true,'postpaid');
+      insert into business_partner_ledger_parties values(13,10);
+      update inventory_logs set purchase_supplier_partner_id=13 where id=513`);
+    assert.equal(await workState(db,513),"review");
+    assert.deepEqual(await events(db),[]);
+  } finally { await db.close(); }
+});
+
+test("a stored failure remains valid after display drift but cannot certify changed supplier economics",async () => {
+  const db=await fixture();
+  try {
+    await db.exec(final);
+    await policy(db,true);
+    await db.exec(failureTrigger);
+    await receipt(db,519);
+    await failProjection(db,519);
+    const first=await current(db,519);
+    await db.exec("update inventory_logs set item_name='Display only',category_vi='Display' where id=519");
+    assert.equal(await workState(db,519),"failed");
+    await supplierCorrection(db,519,520);
+    assert.equal(await workState(db,519),"review");
+    assert.notEqual((await sync(db,first)).status,"created");
+    assert.deepEqual(await events(db),[]);
+  } finally { await db.close(); }
+});
 
 test("committed source, real candidates and last recorded projection distinguish B1 work",async () => {
   const db = await fixture();
@@ -341,6 +406,96 @@ test("native PostgreSQL serializes writers and preserves a generation across con
       console.log(JSON.stringify({mode,returnedBytes:Buffer.byteLength(JSON.stringify(await rows(db,sql))),
         beforeWriterMs,afterWriterMs,beforeFailureMs,afterFailureMs,plan:p["QUERY PLAN"][0]}));
     }
+    if (process.env.INVENTORY_WORK_REFERENCE_MIGRATION) {
+      const reference=readFileSync(process.env.INVENTORY_WORK_REFERENCE_MIGRATION,"utf8");
+      const definition=reference.split("create function notification_private.inventory_projection_work(p_root bigint)")[1]
+        .split("create function public.ledger_inventory_work_summary_v1")[0];
+      await db.exec("create function notification_private.inventory_projection_work_reference(p_root bigint)"+definition);
+      const comparisons=[
+        { mode:"B1", sql:summarySql.replace("inventory_projection_work(","inventory_projection_work_reference("), samples:[] },
+        { mode:"B1-FINAL", sql:summarySql, samples:[] },
+      ];
+      for (let sample=0; sample<8; sample++) {
+        for (const entry of comparisons) {
+          const [p]=await rows(db,"explain (analyze,buffers,format json) "+entry.sql);
+          if (sample>0) entry.samples.push(p["QUERY PLAN"][0]);
+        }
+      }
+      for (const { mode,sql,samples } of comparisons) {
+        const sorted=samples.sort((a,b)=>a["Execution Time"]-b["Execution Time"]);
+        console.log(JSON.stringify({ comparison:mode, executionMs:sorted.map(x=>x["Execution Time"]),
+          returnedBytes:Buffer.byteLength(JSON.stringify(await rows(db,sql))), medianPlan:sorted[3] }));
+      }
+    }
+
+    await db.exec(`create function qa_materialization_failure() returns trigger language plpgsql as $$
+      begin if new.source_id in (990,991) then raise exception 'synthetic materialization failure'; end if; return new; end $$;
+      create trigger qa_materialization_failure before insert on notification_private.inventory_projection_occurrences
+      for each row execute function qa_materialization_failure()`);
+    await receipt(db,990,"2026-10-12",null);
+    await failProjection(db,990);
+    const observed=await witness(db,990);
+    assert.equal(await current(db,990),undefined);
+    assert.equal(observed.context.enabled,true);
+    const auditCount=() => rows(db,"select count(*) n from ledger_audit_logs where entity_type='inventory_log' and entity_id=990");
+    const beforeRetry=await auditCount();
+    await failProjection(db,990);
+    assert.deepEqual(await auditCount(),beforeRetry);
+    assert.equal((await witness(db,990)).generation,observed.generation);
+    const picked=(await rpc(second,"ledger_inventory_work_candidates_v1",0,0,990)).items[0];
+    assert.equal(picked.generation,observed.generation);
+    await db.exec("drop trigger qa_materialization_failure on notification_private.inventory_projection_occurrences");
+    assert.equal((await sync(second,picked)).status,"created");
+    assert.equal((await current(db,990)).generation,observed.generation);
+    await db.exec(`create trigger qa_materialization_failure before insert on notification_private.inventory_projection_occurrences
+      for each row execute function qa_materialization_failure()`);
+
+    await policy(db,false);
+    await receipt(db,991);
+    await failProjection(db,991);
+    const off=await witness(db,991);
+    assert.equal(off.context.enabled,false);
+    assert.equal(await current(db,991),undefined);
+    await db.exec("drop trigger qa_materialization_failure on notification_private.inventory_projection_occurrences");
+    await policy(db,true);
+    assert.deepEqual((await rpc(second,"ledger_inventory_work_candidates_v1",0,0,991)).items,[]);
+    assert.equal((await sync(second,off)).status,"observed");
+
+    await receipt(db,992,"2026-10-12",null);
+    await failProjection(db,992);
+    const lockRace=await current(db,992);
+    const lockRaceEvent=await sync(db,lockRace);
+    assert.equal(lockRaceEvent.status,"created");
+    await second.query("begin; select source_id from notification_private.inventory_projection_occurrences where source_id=992 for update");
+    await db.exec("drop trigger qa_fail_candidate on ledger_candidates");
+    assert.equal((await project(db,992)).status,"pending");
+    assert.equal((await witness(db,992)).active,false);
+    assert.equal((await current(db,992)).active,true);
+    await second.query("commit");
+    await db.exec(`insert into inventory_logs(id,item_id,item_name,category,unit,change_quantity,new_purchase_price,new_supplier,
+      business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id,correction_of_inventory_log_id)
+      values(993,1,'Correction','Drinks','can',-1,20000,'Unmapped Vendor','2026-11-01','edit_form','purchase',null,1,992);
+      create trigger qa_fail_candidate before insert on ledger_candidates for each row execute function public.qa_fail_candidate()`);
+    await failProjection(db,992);
+    const nextGeneration=await witness(db,992);
+    assert.notEqual(nextGeneration.generation,lockRace.generation);
+    // An old result selected before resolution cannot apply to the new generation.
+    assert.equal((await sync(second,lockRace,lockRaceEvent.id)).status,"resolved");
+    assert.equal((await sync(db,nextGeneration)).status,"created");
+    assert.equal((await witness(db,992)).generation,nextGeneration.generation);
+
+    await db.exec(`create function qa_witness_failure() returns trigger language plpgsql as $$
+      begin if new.source_id=994 then raise exception 'synthetic witness failure'; end if; return new; end $$;
+      create trigger qa_witness_failure before insert on notification_private.inventory_projection_witnesses
+      for each row execute function qa_witness_failure()`);
+    await receipt(db,994);
+    await failProjection(db,994);
+    assert.equal(await workState(db,994),"failed");
+    assert.equal(await witness(db,994),undefined);
+    await db.exec("drop trigger qa_witness_failure on notification_private.inventory_projection_witnesses");
+    await failProjection(db,994);
+    assert.deepEqual((await rpc(second,"ledger_inventory_work_candidates_v1",0,0,994)).items,[]);
+    assert.equal(await witness(db,994),undefined);
     await db.close();
   } finally {
     assert.equal((await cluster.stop()).status,"stopped");
