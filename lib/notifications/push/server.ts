@@ -191,14 +191,15 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
   }
   const isLeave = item.typeCode === "attendance.leave_request_pending";
-  if (isLeave) {
-    const check = await callPushRpc("notification_leave_push_ready_v1", {
+  const isInventoryProjection = item.typeCode === "ledger.inventory_projection_failed";
+  if (isLeave || isInventoryProjection) {
+    const check = await callPushRpc(isLeave ? "notification_leave_push_ready_v1" : "notification_inventory_projection_push_ready_v1", {
       p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
     }, 600);
     if (check.kind !== "ok" || check.data.send !== true) {
       return {
         outcome: check.kind === "failed" ? "retry" : "failed",
-        httpStatus: null, retryAfterSeconds: null, errorCode: "leave_send_unverified",
+        httpStatus: null, retryAfterSeconds: null, errorCode: isLeave ? "leave_send_unverified" : "inventory_projection_send_unverified",
       };
     }
   }
@@ -214,7 +215,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
-    deadlineMs: isLeave ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
+    deadlineMs: isLeave || isInventoryProjection ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
   }, config);
 }
 

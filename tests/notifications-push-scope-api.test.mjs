@@ -91,8 +91,13 @@ test('settings GET: type settings + upper switches in two parallel RPCs; scope P
     assert.equal(got.body.pushScopes.available, true);
     assert.deepEqual(got.body.pushScopes.scopes.map(s => s.code), ['ALL', ...types.NOTIFICATION_PUSH_AREAS]);
     assert.ok(got.body.pushScopes.scopes.every(s => s.pushEnabled === true && s.revision === 1));
-    // The app-side display fallback mirrors the migration seed exactly.
-    assert.deepEqual(Object.fromEntries(got.body.pushScopes.typeAreas.filter(x => x.areaCode).map(x => [x.typeCode, x.areaCode])), types.NOTIFICATION_TYPE_AREAS);
+    // This database fixture has the original type seeds. The display fallback also knows B1.
+    const installedTypes = Object.fromEntries(got.body.pushScopes.typeAreas.filter(x => x.areaCode).map(x => [x.typeCode, x.areaCode]));
+    assert.deepEqual(installedTypes, {
+      'attendance.leave_request_pending': types.NOTIFICATION_TYPE_AREAS['attendance.leave_request_pending'],
+      'inventory.pos_deduction_pending': types.NOTIFICATION_TYPE_AREAS['inventory.pos_deduction_pending'],
+    });
+    assert.equal(types.NOTIFICATION_TYPE_AREAS['ledger.inventory_projection_failed'], 'LEDGER');
     assert.ok(got.body.pushScopes.typeAreas.some(x => x.typeCode === 'system.test_all' && x.areaCode === null), 'unmapped test type reported as such');
     assert.equal(got.headers.get('Cache-Control'), 'private, no-store, max-age=0');
 

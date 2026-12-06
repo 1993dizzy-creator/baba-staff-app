@@ -7,6 +7,7 @@ export const PUSH_PAYLOAD_VERSION = 1 as const;
 
 const TYPE_NAMES: Record<string, { ko: string; vi: string }> = {
   "attendance.leave_request_pending": { ko: "휴무 신청 대기", vi: "Đơn nghỉ chờ duyệt" },
+  "ledger.inventory_projection_failed": { ko: "입고 장부 반영 실패", vi: "Không thể ghi sổ phiếu nhập" },
   "inventory.pos_deduction_pending": { ko: "POS 재고 미차감", vi: "POS chưa trừ kho" },
 };
 

@@ -27,6 +27,7 @@ export function ledgerHrefWithoutInventoryFocus(pathname: string, search: string
   const params = new URLSearchParams(search);
   params.delete("inventoryLogId");
   params.delete("sourceKey");
+  params.delete("inventoryProjection");
   params.delete("transactionId");
   const query = params.toString();
   return query ? `${pathname}?${query}` : pathname;

@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import * as partnerSelectOptionsModule from '../lib/partners/select-options.ts';
 
+const notificationFollowUp = { scheduleCommittedProjectionResult() {} };
+
 function load(path, dependencies = {}) {
   const testModule = { exports: {} };
   const code = ts.transpileModule(readFileSync(path, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -57,6 +59,7 @@ function setup({ ledgerFailure = false, logId = 100, latestLogId = logId, reason
   });
   const projection = load('lib/ledger/inventory-projection.ts', {
     'server-only': {}, '@/lib/supabase/server': { supabaseServer: supabase },
+    '@/lib/notifications/inventory-projection': notificationFollowUp,
   });
   const route = load('app/api/inventory/logs/route.ts', {
     '@/lib/inventory/current-item-names-server':load('lib/inventory/current-item-names-server.ts',{'server-only':{}}),
@@ -209,7 +212,10 @@ function itemSetup({createFailure=null,correctionFailure=false,role='staff',dupl
       return { error: { code: 'LEDGER_TEST_UNAVAILABLE' }, data: null };
     },
   };
-  const projection = load('lib/ledger/inventory-projection.ts', { 'server-only': {}, '@/lib/supabase/server': { supabaseServer: supabase } });
+  const projection = load('lib/ledger/inventory-projection.ts', {
+    'server-only': {}, '@/lib/supabase/server': { supabaseServer: supabase },
+    '@/lib/notifications/inventory-projection': notificationFollowUp,
+  });
   const route = load('app/api/inventory/items/route.ts', {
     'next/server': { NextResponse: { json: (body, options) => Response.json(body, options) } },
     '@supabase/supabase-js': { createClient: () => supabase },
@@ -223,6 +229,7 @@ function itemSetup({createFailure=null,correctionFailure=false,role='staff',dupl
     '@/lib/inventory/billed-amount': load('lib/inventory/billed-amount.ts'),
     '@/lib/inventory/price-logs': { insertInventoryPriceLog: async () => { calls.push('price-history'); } },
     '@/lib/ledger/inventory-projection': projection,
+    '@/lib/notifications/inventory-projection': notificationFollowUp,
     '@/lib/inventory/supplier-partners-server': { resolveInventorySupplier: async ({payload}) => ({ supplier: payload.supplier ?? 'Won Mart', supplier_partner_id: payload.supplierPartnerId ?? 10 }), applyResolvedInventorySupplier: (payload, supplier) => ({ ...payload, ...supplier }) },
     '@/lib/partners/select-options': partnerSelectOptionsModule,
     '@/lib/inventory/reasons': load('lib/inventory/reasons.ts'),

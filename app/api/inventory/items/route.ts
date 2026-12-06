@@ -26,6 +26,7 @@ import {
 } from "@/lib/inventory/purchase-correction-policy";
 import { parseBilledAmountRequest, type BilledAmountRequest } from "@/lib/inventory/billed-amount";
 import { projectInventoryPurchaseLog } from "@/lib/ledger/inventory-projection";
+import { scheduleCommittedProjectionResult } from "@/lib/notifications/inventory-projection";
 import { applyResolvedInventorySupplier, resolveInventorySupplier } from "@/lib/inventory/supplier-partners-server";
 import { PARTNER_OPTION_COLUMNS, PARTNER_SUBTYPE_EMOJI_COLUMNS, partnerSelectOptions } from "@/lib/partners/select-options";
 import {
@@ -476,6 +477,7 @@ export async function POST(req: Request) {
         : created?.status ?? "inventory_save_failed";
       return jsonError(code, "Item was not saved.", status);
     }
+    scheduleCommittedProjectionResult(Number(created.inventoryLogId), created.ledgerSync);
     return NextResponse.json({ ok: true, data: created.item, ledgerSync: created.ledgerSync ?? undefined });
   } catch (error) {
     const contractResponse = writerContractResponse(error);
@@ -1020,6 +1022,7 @@ export async function PATCH(req: Request) {
     const ledgerSync = saved.ledgerSync ?? (logReason === "purchase"
       ? await projectInventoryPurchaseLog(Number(saved.inventoryLogId), actor.id)
       : undefined);
+    if (saved.ledgerSync) scheduleCommittedProjectionResult(Number(saved.inventoryLogId), saved.ledgerSync);
     return NextResponse.json({ ok: true, mode, ledgerSync, inventoryLogId: saved.inventoryLogId }, {
       headers: { "Server-Timing": `inventory-write;dur=${writeDuration.toFixed(1)}, inventory-patch;dur=${(performance.now() - requestStarted).toFixed(1)}` },
     });

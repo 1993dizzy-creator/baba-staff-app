@@ -66,6 +66,7 @@ export const isNotificationPushScopeCode = (value: unknown): value is Notificati
 export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "attendance.leave_request_pending": "ATT",
   "inventory.pos_deduction_pending": "INV",
+  "ledger.inventory_projection_failed": "LEDGER",
 };
 
 export type NotificationPushScope = {

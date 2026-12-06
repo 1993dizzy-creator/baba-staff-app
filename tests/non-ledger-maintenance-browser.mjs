@@ -50,7 +50,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
       window.qa.query=path.split('?')[1]||'';window.qa.setQuery(window.qa.query);
     }}};
     window.qa.fetch=(url,init)=>new Promise((resolve,reject)=>window.qa.requests.push({url,init,resolve,reject}));
-    window.mount=()=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}]));
+    window.mount=props=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}],props));
     window.unmount=()=>root.unmount();`;
   const server = createServer((req,res) => {
     res.setHeader('Content-Type', req.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');

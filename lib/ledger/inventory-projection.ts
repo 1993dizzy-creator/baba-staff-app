@@ -1,6 +1,7 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
 import type { LedgerSyncResult } from "@/lib/inventory/ledger-sync-contract";
+import { scheduleCommittedProjectionResult } from "@/lib/notifications/inventory-projection";
 
 // Call only after the Inventory source write has committed. Never throw into its response.
 export async function projectInventoryPurchaseLog(inventoryLogId: number, actorUserId: number): Promise<LedgerSyncResult> {
@@ -12,6 +13,7 @@ export async function projectInventoryPurchaseLog(inventoryLogId: number, actorU
     if (error) throw error;
     const result = data as LedgerSyncResult | null;
     if (!result || !["synced", "pending", "review_required", "failed"].includes(result.status)) throw new Error("INVALID_PROJECTION_RESPONSE");
+    scheduleCommittedProjectionResult(inventoryLogId, result);
     if (result.status !== "synced") console.warn("[INVENTORY_LEDGER_PROJECTION_STATUS]", { inventoryLogId, status: result.status, code: result.code });
     return { ...result, inventoryLogId };
   } catch (error) {
@@ -34,6 +36,7 @@ export async function projectInventoryDisplaySyncLog(inventoryLogId: number, act
     if (error) throw error;
     const result = data as LedgerSyncResult | null;
     if (!result || !["synced", "pending", "review_required", "failed"].includes(result.status)) throw new Error("INVALID_PROJECTION_RESPONSE");
+    scheduleCommittedProjectionResult(inventoryLogId, result);
     if (result.status !== "synced") console.warn("[INVENTORY_LEDGER_PROJECTION_STATUS]", { inventoryLogId, status: result.status, code: result.code });
     return { ...result, inventoryLogId };
   } catch (error) {

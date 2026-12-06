@@ -80,7 +80,7 @@ import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/component
 import PurchaseSettlementDetails from "@/components/ledger/PurchaseSettlementDetails";
 import SettlementPeriodSummary from "@/components/ledger/SettlementPeriodSummary";
 import { groupDatesBySettlementPeriod, periodSelectionState, setDatesSelected, type SettlementPeriod, type SettlementPolicyValue } from "@/lib/ledger/settlement-periods";
-import { purchaseCaseReasonSummary } from "@/lib/inventory/purchase-case-display";
+import { InventoryWorkBanner } from "@/components/ledger/InventoryWorkBanner";
 import { entryStatusReason } from "@/lib/ledger/entry-status-reason";
 import MonthCloseSheet from "./MonthCloseSheet";
 import PartnerSelect from "./PartnerSelect";
@@ -331,6 +331,8 @@ function LedgerEntriesContent() {
     [investmentsError,setInvestmentsError]=useState<{month:string;message:string}|null>(null);
   // Bumped by every applied load() so a later investments read can't reuse pre-mutation data.
   const [investmentsVersion,bumpInvestmentsVersion]=useReducer((version:number)=>version+1,0);
+  const [inventoryWorkRevision, refreshInventoryWork] = useReducer((version: number) => version + 1, 0);
+  const projectionDetailsRef = useRef<HTMLDetailsElement>(null);
   const [cancelledVersion, setCancelledVersion] = useState(0);
   // Collapsed-header summary (mode=summary), loaded with the page. A reducer keeps the
   // existing useState order intact.
@@ -366,6 +368,7 @@ function LedgerEntriesContent() {
   const load = useCallback(
     async (signal?: AbortSignal, { silent = false }: { silent?: boolean } = {}) => {
       const requestedMonth = month;
+      if (!signal) refreshInventoryWork();
       editRefreshControllerRef.current?.abort();
       const requestSequence = ++loadRequestSequenceRef.current;
       if (!silent) setLoading(true);
@@ -714,16 +717,24 @@ function LedgerEntriesContent() {
   // back/forward never reopens it; only an explicit new link does.
   const focusParam = parseInventoryLedgerFocus(searchParams);
   const focusLogId = focusParam?.logId ?? null, focusSourceKey = focusParam?.sourceKey ?? null;
+  const focusProjection = searchParams.get("inventoryProjection") === "1";
   const [focusItemKey, setFocusItemKey] = useState<string | null>(null);
   const focusHandledRef = useRef("");
   useEffect(() => {
-    if (focusLogId === null || focusSourceKey === null || loading || !data || data.month !== month) return;
-    const handledKey = `${month}:${focusSourceKey}`;
+    if (focusLogId === null || focusSourceKey === null) {
+      focusHandledRef.current = "";
+      return;
+    }
+    if (loading || !data || data.month !== month) return;
+    const handledKey = `${month}:${focusSourceKey}:${focusProjection}`;
     if (focusHandledRef.current === handledKey) return;
     focusHandledRef.current = handledKey;
     router.replace(ledgerHrefWithoutInventoryFocus(pathname, searchParams.toString()), { scroll: false });
+    const issue = data.inventoryProjectionIssues?.find(row => row.inventoryLogId === focusLogId
+      || row.rootInventoryLogId === focusLogId || row.relatedLogIds?.includes(focusLogId));
+    const issueRow = document.getElementById(`inventory-projection-row-${issue?.inventoryLogId ?? focusLogId}`);
     const found = findInventoryLedgerFocus(data.entries, { logId: focusLogId, sourceKey: focusSourceKey });
-    if (found) {
+    if (found && !(focusProjection && issueRow)) {
       setFilter("all");
       setSearch("");
       setExpandedDates((dates) => new Set(dates).add(found.entry.businessDate));
@@ -735,8 +746,8 @@ function LedgerEntriesContent() {
       setPosDetail(null);
       return;
     }
-    const issueRow = document.getElementById(`inventory-projection-row-${focusLogId}`);
     if (issueRow) {
+      if (projectionDetailsRef.current) projectionDetailsRef.current.open = true;
       issueRow.scrollIntoView({ block: "center" });
       issueRow.focus({ preventScroll: true });
       return;
@@ -744,7 +755,7 @@ function LedgerEntriesContent() {
     setNotice(vi
       ? `Không tìm thấy bút toán của phiếu nhập gốc #${focusLogId} trong tháng ${month}.`
       : `원입고 #${focusLogId}의 장부내역을 ${month}에서 찾지 못했습니다.`);
-  }, [data, focusLogId, focusSourceKey, loading, month, pathname, router, searchParams, vi]);
+  }, [data, focusLogId, focusSourceKey, focusProjection, loading, month, pathname, router, searchParams, vi]);
   // ?month=&transactionId= (e.g. from 임대료 관리) opens that transaction's detail once,
   // including rows the daily list hides; the parameter is then dropped like the receipt link.
   const focusTransactionId = parseTransactionLedgerFocus(searchParams);
@@ -1013,10 +1024,10 @@ function LedgerEntriesContent() {
             <p>{vi ? "Giao dịch gốc / hoàn chi: " : "원본 / 역분개 거래: "}{data.payrollPaymentGroupIssues.map(issue => `#${issue.originalTransactionId ?? "?"} / #${issue.reversalTransactionId ?? "?"}`).join(", ")}</p>
           </section>
         ) : null}
+        <InventoryWorkBanner month={month} revision={inventoryWorkRevision} lang={lang} />
         {data && data.month === month && data.inventoryProjectionIssues?.length ? (
-          <section className={styles.projectionWarning} role="status">
-            <strong>⚠ {vi ? `Cần kiểm tra sổ ${data.inventoryProjectionIssues.length} mục` : `장부 확인 필요 ${data.inventoryProjectionIssues.length}건`}</strong>
-            {purchaseCaseReasonSummary(data.inventoryProjectionIssues, vi) ? <p>{purchaseCaseReasonSummary(data.inventoryProjectionIssues, vi)}</p> : null}
+          <details ref={projectionDetailsRef}>
+            <summary>{vi ? "Chi tiết điều chỉnh phiếu nhập" : "입고 정정 상세"}</summary>
             <div>
               {data.inventoryProjectionIssues.map(issue => <div className={styles.projectionWarningRow} key={issue.inventoryLogId} id={`inventory-projection-row-${issue.inventoryLogId}`} tabIndex={-1}>
                 <InventoryPurchaseCaseSummary issue={issue} vi={vi} />
@@ -1027,7 +1038,7 @@ function LedgerEntriesContent() {
                 }} />
               </div>)}
             </div>
-          </section>
+          </details>
         ) : null}
         {notice ? (
           <p className={styles.success} role="status">
@@ -1511,6 +1522,7 @@ function LedgerEntriesContent() {
                 if (!current()) return;
                 fresh = result.ledger;
                 setData(fresh);
+                refreshInventoryWork();
                 if (result.payables) setPayables(result.payables);
                 if (financial) bumpInvestmentsVersion();
                 setLoading(false);
