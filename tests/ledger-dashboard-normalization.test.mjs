@@ -316,8 +316,12 @@ test("Residual scope keeps legacy and explicit attribution and avoids loading co
 });
 
 test("Compact Vietnamese money handles missing values, sign, small amounts and unit boundaries", () => {
-  for (const [amount, expected] of [[788_225_520, "788,23 tr"], [50_000_000, "50 tr"], [1_500_000, "1,5 tr"],
-    [841_710, "841,71 k"], [999_999, "1000 k"], [1_000_000, "1 tr"], [-15, "−0,02 k"], [1, "<0,01 k"],
-    [0, "0 k"], [null, "—"], [NaN, "—"], [Infinity, "—"]]) assert.equal(compactLedgerMoney(amount), expected);
+  for (const [amount, expected] of [[788_225_520, "788tr230k"], [154_450_000, "154tr450k"], [190_100_000, "190tr100k"],
+    [50_000_000, "50tr"], [1_500_000, "1tr500k"], [292_711, "292,71k"], [-74_439, "−74,44k"],
+    [999_994, "999,99k"], [999_995, "1tr"], [1_000_000, "1tr"], [1_004_999, "1tr"], [1_005_000, "1tr10k"],
+    [1_995_000, "2tr"], [-999_999, "−1tr"], [-15, "−0,02k"], [1, "<0,01k"], [-1, "−<0,01k"],
+    [0, "0k"], [-0, "0k"], [null, "—"], [undefined, "—"], [NaN, "—"], [Infinity, "—"]])
+    assert.equal(compactLedgerMoney(amount), expected);
+  assert.equal(compactLedgerMoney(788_225_520, "axis"), "788,23 tr");
   assert.match(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"), /maximumFractionDigits: 3/);
 });
