@@ -292,15 +292,15 @@ test("Residual scope keeps legacy and explicit attribution and avoids loading co
       return query;
     },
   };
-  const module = { exports: {} };
+  const routeModule = { exports: {} };
   new Function("require", "module", "exports", code)(name => {
     if (name === "@/lib/supabase/server") return { supabaseServer: db };
     if (name === "@/lib/ledger/server") return { requireLedgerActor: async () => ({}), ledgerJson: Response.json.bind(Response) };
     return localRequire(name.replace(/^@\//, "../") + ".ts");
-  }, module, module.exports);
+  }, routeModule, routeModule.exports);
   const fetch = async suffix => {
     reads = [];
-    const response = await module.exports.GET(new Request("http://offline/api/admin/ledger/rent-contracts?month=2026-11" + suffix));
+    const response = await routeModule.exports.GET(new Request("http://offline/api/admin/ledger/rent-contracts?month=2026-11" + suffix));
     assert.equal(response.status, 200);
     const body = await response.text();
     return { body: JSON.parse(body), reads, bytes: Buffer.byteLength(body) };
@@ -317,7 +317,7 @@ test("Residual scope keeps legacy and explicit attribution and avoids loading co
 
 test("Compact Vietnamese money handles missing values, sign, small amounts and unit boundaries", () => {
   for (const [amount, expected] of [[788_225_520, "788,23 tr"], [50_000_000, "50 tr"], [1_500_000, "1,5 tr"],
-    [841_710, "841,71k"], [999_999, "1000k"], [1_000_000, "1 tr"], [-15, "−0,02k"], [1, "<0,01k"],
-    [0, "0k"], [null, "—"], [NaN, "—"], [Infinity, "—"]]) assert.equal(compactLedgerMoney(amount), expected);
+    [841_710, "841,71 k"], [999_999, "1000 k"], [1_000_000, "1 tr"], [-15, "−0,02 k"], [1, "<0,01 k"],
+    [0, "0 k"], [null, "—"], [NaN, "—"], [Infinity, "—"]]) assert.equal(compactLedgerMoney(amount), expected);
   assert.match(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"), /maximumFractionDigits: 3/);
 });
