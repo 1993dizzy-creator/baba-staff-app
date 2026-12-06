@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 
 type ProductRow = {
@@ -180,8 +181,17 @@ function serializeProduct(product: ProductRow, includeOptions: boolean) {
     : serialized;
 }
 
+// Only caller: the sales receipt editor, whose receipt APIs allow the same roles.
 export async function GET(req: Request) {
   try {
+    const auth = await requireRole(["owner", "master", "manager"]);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+
     const { searchParams } = new URL(req.url);
     const query = (searchParams.get("query") || "").trim();
     const includeOptions =

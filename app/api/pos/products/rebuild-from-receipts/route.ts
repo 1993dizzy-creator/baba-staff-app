@@ -1,12 +1,9 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 
 // Fallback only: this builds a receipt-history catalog, not the official POS catalog.
 // The canonical POS product catalog is source='cukcuk' from /api/pos/products/sync-from-cukcuk.
-
-type RequestBody = {
-  actorUsername?: unknown;
-};
 
 type ReceiptLineRow = {
   item_code: string | null;
@@ -34,24 +31,6 @@ function toNumber(value: number | string | null | undefined) {
   return 0;
 }
 
-async function getAdminActor(actorUsername: unknown) {
-  if (typeof actorUsername !== "string" || !actorUsername.trim()) return null;
-
-  const { data, error } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername.trim())
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(`Failed to verify admin actor: ${error.message}`);
-  }
-
-  if (data?.role !== "owner" && data?.role !== "master") return null;
-  return data;
-}
-
 function getBucketKey(row: ReceiptLineRow) {
   return [
     row.item_code || "",
@@ -67,17 +46,16 @@ function isLater(left: string | null, right: string | null) {
   return new Date(left).getTime() > new Date(right).getTime();
 }
 
-export async function POST(req: Request) {
+export async function POST() {
   try {
-    const body = (await req.json().catch(() => null)) as RequestBody | null;
-    const actor = await getAdminActor(body?.actorUsername);
-
-    if (!actor) {
+    const auth = await requireRole(["owner", "master"]);
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
+    const actor = auth.actor;
 
     const { data, error } = await supabaseServer
       .from("pos_sales_receipt_lines")

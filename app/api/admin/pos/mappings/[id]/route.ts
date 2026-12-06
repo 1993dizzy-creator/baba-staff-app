@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   extractProductOptions,
@@ -29,29 +30,6 @@ const MAPPING_TYPES = new Set<MappingType>([
   "ignore",
 ]);
 const TARGET_TYPES = new Set<TargetType>(["product", "option"]);
-
-async function getAdminActor(actorUsername: string) {
-  if (!actorUsername) return null;
-
-  const { data } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (
-    !data ||
-    (data.role !== "owner" &&
-      data.role !== "master" &&
-      data.role !== "manager" &&
-      data.role !== "leader")
-  ) {
-    return null;
-  }
-
-  return data;
-}
 
 function getPositiveInteger(value: unknown) {
   const parsed = Number(value);
@@ -168,24 +146,19 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await requireRole(["owner", "master", "leader"]);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
     const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername = getText(body.actorUsername);
     const action = getText(body.action);
-    const actor = await getAdminActor(actorUsername);
-
-    if (
-      !actor ||
-      (actor.role !== "owner" &&
-        actor.role !== "master" &&
-        actor.role !== "leader")
-    ) {
-      return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
-      );
-    }
     if (!mappingId) {
       return NextResponse.json(
         { ok: false, error: "Invalid mapping id." },
@@ -529,19 +502,18 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
     const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
-      );
-    }
 
     if (!mappingId) {
       return NextResponse.json(
@@ -853,24 +825,16 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { id } = await context.params;
-    const mappingId = getPositiveInteger(id);
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
-    const actor = await getAdminActor(actorUsername);
-
-    if (
-      !actor ||
-      (actor.role !== "owner" &&
-        actor.role !== "master" &&
-        actor.role !== "leader")
-    ) {
+    const auth = await requireRole(["owner", "master", "leader"]);
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
+
+    const { id } = await context.params;
+    const mappingId = getPositiveInteger(id);
 
     if (!mappingId) {
       return NextResponse.json(

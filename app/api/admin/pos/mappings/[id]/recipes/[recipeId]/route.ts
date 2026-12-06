@@ -19,8 +19,18 @@ type JsonObject = Record<string, unknown>;
 async function getAuthorizedRecipe(params: {
   mappingIdValue: string;
   recipeIdValue: string;
-  actorUsername: string;
 }) {
+  const auth = await getMappingAdminActor();
+  if (!auth.ok) {
+    return {
+      response: NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      ),
+    };
+  }
+  const actor = auth.actor;
+
   const mappingId = getPositiveInteger(params.mappingIdValue);
   const recipeId = getPositiveInteger(params.recipeIdValue);
 
@@ -29,16 +39,6 @@ async function getAuthorizedRecipe(params: {
       response: NextResponse.json(
         { ok: false, error: "Invalid mapping or recipe id." },
         { status: 400 }
-      ),
-    };
-  }
-
-  const actor = await getMappingAdminActor(params.actorUsername);
-  if (!actor) {
-    return {
-      response: NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
       ),
     };
   }
@@ -137,15 +137,12 @@ export async function PATCH(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
     const authorization = await getAuthorizedRecipe({
       mappingIdValue: id,
       recipeIdValue: recipeId,
-      actorUsername,
     });
     if ("response" in authorization) return authorization.response;
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     const quantityPerPosUnit = hasOwn(body, "quantityPerPosUnit")
       ? getPositiveNumber(body.quantityPerPosUnit)
@@ -269,15 +266,12 @@ export async function DELETE(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
     const authorization = await getAuthorizedRecipe({
       mappingIdValue: id,
       recipeIdValue: recipeId,
-      actorUsername,
     });
     if ("response" in authorization) return authorization.response;
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     if (body.hardDelete === true) {
       if (authorization.recipe.is_active === true) {

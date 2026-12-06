@@ -80,14 +80,16 @@ function writeError(error: unknown) {
 
 export async function GET(req: Request) {
   try {
-    const searchParams = new URL(req.url).searchParams;
-    const actorUsername = getString(searchParams.get("actorUsername"));
-    const posProductId = getPositiveInteger(searchParams.get("posProductId"));
-    const actor = await getMappingAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json({ ok: false, error: "No permission" }, { status: 403 });
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
     }
+
+    const searchParams = new URL(req.url).searchParams;
+    const posProductId = getPositiveInteger(searchParams.get("posProductId"));
 
     if (!posProductId) {
       return NextResponse.json(
@@ -126,13 +128,16 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername = getString(body.actorUsername);
-    const actor = await getMappingAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json({ ok: false, error: "No permission" }, { status: 403 });
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
     }
+    const actor = auth.actor;
+
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     const posProductId = getPositiveInteger(body.posProductId);
     const inventoryItemId = getPositiveInteger(body.inventoryItemId);

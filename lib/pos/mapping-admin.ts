@@ -1,36 +1,15 @@
 import "server-only";
 
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 
-export type MappingAdminActor = {
-  id: number;
-  username: string;
-  role: string;
-  is_active: boolean;
-};
+export const POS_MAPPING_ADMIN_ROLES = ["owner", "master", "manager", "leader"] as const;
 
-export async function getMappingAdminActor(actorUsername: string) {
-  if (!actorUsername) return null;
-
-  const { data, error } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (error) throw error;
-  if (
-    !data ||
-    (data.role !== "owner" &&
-      data.role !== "master" &&
-      data.role !== "manager" &&
-      data.role !== "leader")
-  ) {
-    return null;
-  }
-
-  return data as MappingAdminActor;
+// The actor is the signed-in session user, never a request-supplied username.
+export function getMappingAdminActor(
+  allowedRoles: readonly string[] = POS_MAPPING_ADMIN_ROLES
+) {
+  return requireRole(allowedRoles);
 }
 
 export function getPositiveInteger(value: unknown) {

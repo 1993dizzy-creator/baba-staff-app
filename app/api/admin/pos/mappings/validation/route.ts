@@ -6,17 +6,13 @@ import { validatePosMappings } from "@/lib/pos/mapping-validation";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-export async function GET(req: Request) {
+export async function GET() {
   try {
-    const actorUsername = (
-      new URL(req.url).searchParams.get("actorUsername") || ""
-    ).trim();
-    const actor = await getMappingAdminActor(actorUsername);
-
-    if (!actor) {
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
 

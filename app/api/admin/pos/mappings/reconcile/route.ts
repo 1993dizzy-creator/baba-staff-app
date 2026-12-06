@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   getCatalogCode,
@@ -21,7 +22,6 @@ const RECIPE_SELECT =
 const PAGE_SIZE = 1000;
 const SAMPLE_LIMIT = 20;
 
-type JsonObject = Record<string, unknown>;
 type ReconcileSample = {
   mappingId: number;
   posItemCode: string | null;
@@ -29,29 +29,6 @@ type ReconcileSample = {
   productName?: string;
   reason?: string;
 };
-
-async function getAdminActor(actorUsername: string) {
-  if (!actorUsername) return null;
-
-  const { data } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (
-    !data ||
-    (data.role !== "owner" &&
-      data.role !== "master" &&
-      data.role !== "manager" &&
-      data.role !== "leader")
-  ) {
-    return null;
-  }
-
-  return data;
-}
 
 async function fetchAllProducts() {
   const rows: PosProductRow[] = [];
@@ -163,19 +140,17 @@ function pushSample(list: ReconcileSample[], sample: ReconcileSample) {
   if (list.length < SAMPLE_LIMIT) list.push(sample);
 }
 
-export async function POST(req: Request) {
+export async function POST() {
   try {
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
+    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
+    const actor = auth.actor;
+
 
     const [products, mappings, recipes, inventoryIds] = await Promise.all([
       fetchAllProducts(),
