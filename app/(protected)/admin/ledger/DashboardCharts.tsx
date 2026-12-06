@@ -10,21 +10,47 @@ export type ChartRow = {
   shortLabel?: string;
   total?: boolean;
   estimate?: boolean;
+  color?: string;
   tone?: Tone;
   onClick?: MouseEventHandler<HTMLButtonElement>;
 };
 
 const exact = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
-const costPalette = ["#a33f39", "#bf665b", "#8c3e66", "#cc8675", "#875463", "#a86a53"];
+const costPalette = ["#6f50aa", "#8b4c8c", "#487689", "#9c4a7b", "#49703e"];
+const otherCostColor = "#667281";
+
+export function expenseCategoryColor(id: number, name: string) {
+  switch (name) {
+    case "매입비":
+    case "식자재":
+    case "식자재 매입":
+    case "주류 매입":
+    case "기타 매입":
+      return "#b53b41";
+    case "임차·시설비":
+    case "임대료":
+      return "#326cb1";
+    case "기타 비용":
+      return "#795797";
+    case "공과금":
+    case "전기료":
+      return "#187952";
+    default:
+      return costPalette[Math.abs(id) % costPalette.length];
+  }
+}
 const palette = ["#24486e", "#246f6f", "#8b6136", "#686295", "#64788a", "#8e6b7e"];
 
 function exactAmount(amount: number) {
   return `${exact.format(amount)} ₫`;
 }
 
-function ChangeAmount({ amount, signed = false }: { amount: number | null; signed?: boolean }) {
+function ChangeAmount({ amount, signed = false, splitUnits = false }: { amount: number | null; signed?: boolean; splitUnits?: boolean }) {
+  const prefix = signed && amount !== null && amount > 0 ? "+" : "";
+  const value = prefix + compactLedgerMoney(amount);
+  const [first, second] = splitUnits ? value.split(/(?<=tr)/) : [value];
   return <strong title={amount === null ? undefined : exactAmount(amount)}>
-    {signed && amount !== null && amount > 0 ? "+" : ""}{compactLedgerMoney(amount)}
+    {second ? <><span>{first}</span><wbr /><span>{second}</span></> : first}
   </strong>;
 }
 
@@ -59,7 +85,7 @@ export function Waterfall({ title, rows, detail, estimateLabel }: {
     </div>
     <div className={styles.waterfall} style={chartStyle}>
       <div className={styles.waterfallAxis} aria-hidden="true">
-        {markers.map(value => <span key={value} style={{ top: `${top(value)}%` }}>{compactLedgerMoney(value)}</span>)}
+        {markers.map(value => <span key={value} style={{ top: `${top(value)}%` }}>{compactLedgerMoney(value, "axis")}</span>)}
       </div>
       <div className={styles.waterfallMain}>
         <div className={styles.waterfallPlot}>
@@ -79,7 +105,7 @@ export function Waterfall({ title, rows, detail, estimateLabel }: {
           {bars.map(({ label, shortLabel, amount, total, estimate, tone }) => <li key={label} data-tone={tone}
             aria-label={`${label} ${amount === null ? "—" : exactAmount(amount)}${estimate && estimateLabel ? ` · ${estimateLabel}` : ""}`}>
             <span title={label}>{shortLabel ?? label}</span>
-            <ChangeAmount amount={amount} signed={!total} />
+            <ChangeAmount amount={amount} signed={!total} splitUnits />
             {estimate && estimateLabel ? <small>{estimateLabel}</small> : null}
           </li>)}
         </ol>
@@ -96,6 +122,7 @@ type DistributionProps = {
   variant?: "donut" | "stack" | "bars";
   totalLabel?: string;
   totalNote?: string;
+  estimateLabel?: string;
   otherLabel?: string;
   moreLabel?: string;
   signedNote?: string;
@@ -103,7 +130,7 @@ type DistributionProps = {
   tone?: "up" | "down";
 };
 
-export function Distribution({ title, rows, empty, variant = "bars", totalLabel, totalNote, otherLabel, moreLabel, signedNote, zeroTotalNote, tone }: DistributionProps) {
+export function Distribution({ title, rows, empty, variant = "bars", totalLabel, totalNote, estimateLabel, otherLabel, moreLabel, signedNote, zeroTotalNote, tone }: DistributionProps) {
   const total = rows.reduce((sum, row) => sum + row.amount, 0);
   const signed = rows.some(row => row.amount < 0);
   const max = Math.max(0, ...rows.map(row => Math.abs(row.amount)));
@@ -112,9 +139,10 @@ export function Distribution({ title, rows, empty, variant = "bars", totalLabel,
   const visible = groupLabel ? rows.slice(0, 4) : rows;
   const overflow = groupLabel ? rows.slice(4) : [];
   const remainder = overflow.reduce((sum, row) => sum + row.amount, 0);
-  const segments = groupLabel ? [...visible, { label: groupLabel, amount: remainder }] : visible;
-  const colors = variant === "donut" ? costPalette : palette;
-  const colorOf = (row: DistributionRow, index: number) => row.estimate ? "var(--ledger-estimate)" : colors[index % colors.length];
+  const otherRow = groupLabel ? { label: groupLabel, amount: remainder, color: otherCostColor } : null;
+  const segments = otherRow ? [...visible, otherRow] : visible;
+  const colorOf = (row: DistributionRow, index: number) => row.estimate
+    ? "var(--ledger-estimate)" : row.color ?? palette[index % palette.length];
   const stops: string[] = [];
   let cursor = 0;
   if (showSegments) for (const [index, row] of segments.entries()) {
@@ -130,7 +158,7 @@ export function Distribution({ title, rows, empty, variant = "bars", totalLabel,
     const content = <>
       <span className={styles.distributionLabel}>
         {showSegments && !isExtra && <span className={styles.legendDot} style={{ background: colorOf(row, index) }} aria-hidden="true" />}
-        {row.label}
+        <span>{row.label}{row.estimate && estimateLabel && <small className={styles.costEstimate}> · {estimateLabel}</small>}</span>
       </span>
       <span className={styles.distributionAmount}>
         <strong title={exactAmount(row.amount)}>{variant === "stack" ? exactAmount(row.amount) : compactLedgerMoney(row.amount)}</strong>
@@ -166,7 +194,7 @@ export function Distribution({ title, rows, empty, variant = "bars", totalLabel,
         </div>}
         <ul className={styles.distributionList}>
           {visible.map((row, index) => item(row, index))}
-          {groupLabel && item({ label: groupLabel, amount: remainder }, visible.length)}
+          {otherRow && item(otherRow, visible.length)}
         </ul>
       </div>
       {groupLabel && <details className={styles.accrualDisclosure}>

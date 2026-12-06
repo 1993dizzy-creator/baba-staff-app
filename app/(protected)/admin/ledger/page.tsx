@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type MouseEventHandler, type ReactNode, type RefObject } from "react";
+import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import DashboardDetailRow from "@/components/ledger/DashboardDetailRow";
 import { buildDashboardDetailEmoji } from "@/lib/ledger/dashboard-detail-emoji";
@@ -25,7 +26,7 @@ import { useLanguage } from "@/lib/language-context";
 import { calculateOperatingResidual } from "@/lib/ledger/operating-residual";
 import { rentText } from "@/lib/ledger/rent-text";
 import { compactLedgerMoney, formatLedgerShare } from "@/lib/ledger/dashboard-money";
-import { CashComparison, Distribution, MonthlyBalances, Waterfall } from "./DashboardCharts";
+import { CashComparison, Distribution, expenseCategoryColor, MonthlyBalances, Waterfall } from "./DashboardCharts";
 import styles from "./ledger-dashboard.module.css";
 
 const text = {
@@ -52,13 +53,13 @@ const text = {
     provisionalNote: "현재까지 발생 기준 · 미확정 급여와 카드수수료 예상분 포함",
     cardFeePendingNote: "지난달 미확정 수수료는 추가 비용에서 제외합니다. 마지막 입금 확인 및 관리자 정산 확정 후 해당 매출월에 반영됩니다.",
     managementProfit: "관리용 손익 · 기타수입 포함",
-    currentLedgerProfit: "현재 원장 손익 · 기타수입 포함",
-    currentSalesProfit: "현재 원장 영업이익 · 판매매출 기준",
+    currentLedgerProfit: "현재 장부상 손익 · 기타수입 포함",
+    currentSalesProfit: "현재 장부상 영업이익 · 판매매출 기준",
     accrualSales: "발생주의 판매매출",
     otherIncome: "기타수입",
-    payrollRecognized: "원장에 반영된 인건비",
+    payrollRecognized: "이미 반영된 인건비",
     payrollCompanyTotal: "회사부담 인건비 총액",
-    payrollAdjustment: "손익에 추가 반영한 인건비",
+    payrollAdjustment: "추가 인건비",
     payrollReview: "인건비 검토 필요",
     payrollUntracked: "급여 추적 시작 전",
     payrollMismatch: "완료 배치와 원장 인식액이 일치하지 않습니다.",
@@ -68,11 +69,11 @@ const text = {
     cardSettled: "추가 비용 없음",
     cardEstimateExcluded: "추정 근거 미확인 · 미반영",
     cardAttributionUnavailable: "카드 정산 차액의 매출월 귀속을 조회하지 못했습니다.",
-    managementNote: "현재 원장 손익에 미반영 인건비와 추정 근거가 확인된 카드수수료를 추가 비용으로 반영합니다.",
+    managementNote: "현재 장부상 손익에 추가 인건비와 추정 근거가 확인된 카드수수료를 반영합니다.",
     snapshotNote: "마감본은 마감 당시 판매매출 기준입니다. 마감 후 확정된 비용은 현재 원장에 반영됩니다.",
     cardPastExcluded: "지난달 미확정 · 추가 미반영",
-    ledgerExpense: "현재 장부비용",
-    unrecognizedPayroll: "미반영 급여비용",
+    ledgerExpense: "반영된 운영비용",
+    unrecognizedPayroll: "추가 급여비용",
     payrollCost: "급여/인건비",
     payrollPredicted: "예상",
     payrollFinalized: "확정",
@@ -154,13 +155,13 @@ const text = {
     provisionalNote: "Tính đến hiện tại · gồm lương chưa chốt và phí thẻ ước tính",
     cardFeePendingNote: "Phí thẻ chưa xác nhận của các tháng trước chưa được tính thêm. Phí được ghi nhận vào tháng bán hàng sau khi kiểm tra khoản tiền về cuối cùng và quản trị viên xác nhận quyết toán.",
     managementProfit: "Lợi nhuận quản trị · gồm thu nhập khác",
-    currentLedgerProfit: "Lợi nhuận sổ cái hiện tại · gồm thu nhập khác",
-    currentSalesProfit: "Lợi nhuận sổ cái hiện tại · theo doanh thu bán hàng",
+    currentLedgerProfit: "Lợi nhuận theo sổ hiện tại · gồm thu nhập khác",
+    currentSalesProfit: "Lợi nhuận hoạt động theo sổ hiện tại · theo doanh thu bán hàng",
     accrualSales: "Doanh thu bán hàng theo phát sinh",
     otherIncome: "Thu nhập khác",
-    payrollRecognized: "Chi phí nhân công đã ghi sổ",
+    payrollRecognized: "Chi phí nhân công đã ghi nhận",
     payrollCompanyTotal: "Tổng chi phí nhân công công ty chịu",
-    payrollAdjustment: "Chi phí nhân công tính thêm vào lợi nhuận",
+    payrollAdjustment: "Chi phí nhân công bổ sung",
     payrollReview: "Cần kiểm tra chi phí nhân công",
     payrollUntracked: "Trước thời kỳ theo dõi lương",
     payrollMismatch: "Chi phí của đợt lương đã hoàn tất lệch với số ghi sổ.",
@@ -170,11 +171,11 @@ const text = {
     cardSettled: "Không có chi phí bổ sung",
     cardEstimateExcluded: "Chưa xác minh được cơ sở ước tính · chưa tính vào chi phí",
     cardAttributionUnavailable: "Không tải được chênh lệch thẻ theo tháng bán hàng.",
-    managementNote: "Lợi nhuận quản trị tính thêm chi phí nhân công chưa ghi sổ và phí thẻ có cơ sở ước tính đã xác minh.",
+    managementNote: "Lợi nhuận quản trị tính thêm chi phí nhân công bổ sung và phí thẻ có căn cứ ước tính.",
     snapshotNote: "Bản chốt tính theo doanh thu bán hàng tại thời điểm chốt. Chi phí xác nhận sau đó được ghi vào sổ cái hiện tại.",
     cardPastExcluded: "Phí tháng trước chưa xác nhận · chưa tính thêm",
-    ledgerExpense: "Chi phí đã ghi sổ",
-    unrecognizedPayroll: "Chi phí lương chưa ghi sổ",
+    ledgerExpense: "Chi phí hoạt động đã ghi nhận",
+    unrecognizedPayroll: "Chi phí lương bổ sung",
     payrollCost: "Chi phí lương",
     payrollPredicted: "Dự kiến",
     payrollFinalized: "Đã chốt",
@@ -522,10 +523,10 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
     { label: closingLabel, shortLabel: fundsMode === "live" ? label("현재", "Hiện tại") : label("기말", "Cuối tháng"), amount: cashFlow.closingBalance, total: true },
   ];
   const expenseRows = [
-    ...(accrual?.expenses ?? []).map(row => ({ label: categoryLabel(row.name, lang), amount: row.amount })),
-    ...(accrual?.technical.total ? [{ label: copy.technicalCorrections, amount: accrual.technical.total }] : []),
-    ...(operatingResult.cardAttributionAdjustment ? [{ label: copy.cardAttribution, amount: operatingResult.cardAttributionAdjustment }] : []),
-    ...(operatingResult.payrollAdjustment ? [{ label: copy.payrollAdjustment, amount: operatingResult.payrollAdjustment, estimate: payrollEstimated }] : []),
+    ...(accrual?.expenses ?? []).map(row => ({ label: categoryLabel(row.name, lang), amount: row.amount, color: expenseCategoryColor(row.id, row.name) })),
+    ...(accrual?.technical.total ? [{ label: copy.technicalCorrections, amount: accrual.technical.total, color: "#667281" }] : []),
+    ...(operatingResult.cardAttributionAdjustment ? [{ label: copy.cardAttribution, amount: operatingResult.cardAttributionAdjustment, color: "#487689" }] : []),
+    ...(operatingResult.payrollAdjustment ? [{ label: copy.payrollAdjustment, amount: operatingResult.payrollAdjustment, estimate: payrollEstimated, color: "#6f50aa" }] : []),
     ...(operatingResult.estimatedCardFee ? [{ label: copy.cardFeeEstimate, amount: operatingResult.estimatedCardFee, estimate: true }] : []),
   ];
   const { cardStatus, payroll, provisionalExpense, payrollAdjustment, cardAttributionAdjustment } = operatingResult;
@@ -549,14 +550,45 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const selectedGroup = accrual?.expenses[expenseIndex];
   const cashReview = data.cashClassification?.status ?? (!data.cashClassification?.installed ? "unavailable" :
     data.cashClassification.invalid > 0 ? "review_required" : data.cashClassification.applied > 0 ? "partial" : "unregistered");
-  const reviewLabel = {
-    unavailable: label("실제 수납·지급 분류 계약 미설치", "Chưa cài đặt phân loại thu chi thực tế."),
-    unregistered: label("분류 미등록 · 월 검토 대기", "Chưa đăng ký phân loại · Chờ rà soát tháng."),
-    partial: label("분류 일부 반영 · 월 검토 대기", "Đã áp dụng một phần phân loại · Chờ rà soát tháng."),
-    review_required: label("분류 증빙 또는 월 검토 상태 확인 필요", "Cần kiểm tra chứng từ phân loại hoặc trạng thái rà soát tháng."),
-    complete: label("수납·지급 분류 검토 완료", "Đã rà soát phân loại thu chi."),
-    not_required: label("월 검토 완료 · 추가 분류 없음", "Đã rà soát tháng · Không cần phân loại bổ sung."),
-  }[cashReview];
+  type CloseItem = { text: string; sheet?: "profit" | "cash"; href?: string };
+  const cardHref = ledgerMonthHref("/admin/ledger/card-settlements", "", month);
+  const payrollLoadFailed = payroll.status === "unavailable" && payroll.reason === "PAYROLL_COST_LOAD_FAILED";
+  const cardDataUnavailable = cardStatus === "unavailable" || cardAttributionAdjustment === null;
+  const closeGroups: { title: string; items: (CloseItem | null)[] }[] = [
+    { title: label("확인 필요", "Cần kiểm tra"), items: [
+      data.insuranceReview ? { text: label("보험료 귀속월 확인 필요", "Cần xác nhận tháng ghi nhận bảo hiểm") } : null,
+      payroll.status === "review_required" || (payroll.status === "unavailable" && !payrollLoadFailed)
+        ? { text: copy.payrollReview, sheet: "profit" } : null,
+      data.cardDepositDifference
+        ? { text: label("카드 입금액과 정산 기록이 다름", "Tiền thẻ nhận về lệch với hồ sơ đối soát"), sheet: "cash" } : null,
+      data.cashClassification?.revenueConflicts
+        ? { text: label("매출 재분류와 실제 자금 이동 불일치", "Phân loại lại doanh thu chưa khớp dòng tiền thực tế") } : null,
+      cashReview === "review_required"
+        ? { text: label("수납·지급 분류 증빙 또는 월 검토 필요", "Cần rà soát chứng từ phân loại thu chi hoặc trạng thái của tháng") } : null,
+    ] },
+    { title: label("확정 대기", "Chờ xác nhận"), items: [
+      payroll.status === "predicted"
+        ? { text: label("예상 급여 반영 · 급여 확정 대기", "Đã tính lương dự kiến · chờ chốt lương"), sheet: "profit" } : null,
+      !cardDataUnavailable && cardStatus !== "settled"
+        ? { text: cardStatus === "estimated"
+          ? label("카드수수료 예상액 반영 · 정산 확정 대기", "Đã tính phí thẻ ước tính · chờ chốt đối soát")
+          : label("카드수수료 미반영 · 정산 확정 대기", "Chưa tính phí thẻ · chờ chốt đối soát"), href: cardHref } : null,
+    ] },
+    { title: label("시스템 준비 상태", "Trạng thái hệ thống"), items: [
+      payrollLoadFailed ? { text: label("급여 비용 조회 실패", "Không tải được chi phí lương"), sheet: "profit" } : null,
+      cardDataUnavailable ? { text: label("카드 정산 비용 자료 조회 불가", "Không tải được dữ liệu chi phí đối soát thẻ"), href: cardHref } : null,
+      !data.cashClassification ? null : cashReview === "unavailable"
+        ? { text: label("수납·지급 분류 기능 미설치 또는 버전 미지원", "Chưa cài hoặc phiên bản chưa hỗ trợ phân loại thu chi") }
+        : cashReview === "unregistered"
+          ? { text: label("수납·지급 분류 미등록 · 월 검토 대기", "Chưa đăng ký phân loại thu chi · chờ rà soát tháng") }
+          : cashReview === "partial"
+            ? { text: label("수납·지급 분류 일부 반영 · 월 검토 대기", "Đã áp dụng một phần phân loại thu chi · chờ rà soát tháng") } : null,
+    ] },
+  ];
+  const activeCloseGroups = closeGroups.map(group => ({
+    title: group.title, items: group.items.filter(item => item !== null),
+  })).filter(group => group.items.length > 0);
+  const closeCount = activeCloseGroups.reduce((total, group) => total + group.items.length, 0);
   const footer = <button type="button" className={styles.sheetCloseButton} onClick={close}>{copy.close}</button>;
   return <>
     <section className={styles.kpiGrid} aria-label="KPI">
@@ -570,20 +602,25 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
         note={label("월초 대비", "So với đầu tháng")} onClick={hasFunds ? event => open("cash", event) : undefined} />
     </section>
 
-    {periodAvailable && (data.insuranceReview || profitPending || payrollEstimated || data.cashClassification || data.cardDepositDifference) ? <section className={styles.reviewPanel}>
-      <h2 className={styles.sectionTitle}>{!data.insuranceReview && !profitPending && (cashReview === "complete" || cashReview === "not_required")
-        ? label("수납·지급 분류 상태", "Trạng thái phân loại thu chi") : copy.needsCheck}</h2>
-      <ul className={styles.reviewList}>
-        {data.insuranceReview ? <li>{label("보험 귀속월 확인 필요", "Cần xác nhận tháng hạch toán bảo hiểm")}</li> : null}
-        {payrollEstimated ? <li>{label("예상 급여", "Lương dự kiến")}</li> : null}
-        {profitPending && operatingResult.cardStatus !== "settled" ?
-          <li>{label("카드수수료 미확정", "Phí thẻ chưa xác nhận")}</li> : null}
-        {data.cardDepositDifference ? <li>{label("카드 입금과 정산기록 차이", "Chênh lệch tiền nhận và hồ sơ đối soát thẻ")}</li> : null}
-        {operatingResult.payroll.status === "review_required" || operatingResult.payroll.status === "unavailable" ? <li>{copy.payrollReview}</li> : null}
-        {data.cashClassification ? <li data-cash-review={cashReview}>{reviewLabel}</li> : null}
-        {data.cashClassification?.revenueConflicts ? <li>{label("매출 재분류와 실제 자금 이동 불일치", "Phân loại lại doanh thu chưa khớp dòng tiền thực tế.")}</li> : null}
-      </ul>
-    </section> : null}
+    {periodAvailable && closeCount > 0 ? <details className={styles.reviewPanel} data-cash-review={cashReview}>
+      <summary>
+        <span>{label("월마감 준비 현황", "Chuẩn bị chốt tháng")}</span>
+        <span>{label(closeCount + "건", closeCount + " mục")}</span>
+      </summary>
+      <div className={styles.reviewGroups}>
+        {activeCloseGroups.map(group => <section key={group.title}>
+          <h3>{group.title}</h3>
+          <ul className={styles.reviewList}>
+            {group.items.map(({ text, sheet, href }) => <li key={text}>
+              <span>{text}</span>
+              {sheet ? <button type="button" aria-haspopup="dialog" aria-label={text + " · " + copy.detail}
+                onClick={event => open(sheet, event)}>{copy.detail} ›</button> : href ?
+                <Link href={href} prefetch={false} aria-label={text + " · " + copy.detail}>{copy.detail} ›</Link> : null}
+            </li>)}
+          </ul>
+        </section>)}
+      </div>
+    </details> : null}
 
     <nav className={styles.tabs} aria-label={label("장부 대시보드", "Bảng điều hành sổ quỹ")}>
       <button type="button" aria-pressed={activeTab === "profit"} onClick={() => setActiveTab("profit")}>{label("경영 손익", "Kết quả kinh doanh")}</button>
@@ -594,13 +631,13 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
       <div className={styles.charts}>
         <Waterfall title={label("손익 계산", "Diễn biến lợi nhuận")} detail={detail("profit")} estimateLabel={label("예상", "Ước tính")} rows={[
           { label: label("총 발생수입", "Tổng thu nhập dồn tích"), shortLabel: label("총수익", "Tổng thu"), amount: periodAvailable ? operatingResult.recognizedRevenue : null, total: true, tone: periodAvailable && operatingResult.recognizedRevenue > 0 ? "up" : undefined },
-          { label: copy.ledgerExpense, shortLabel: operatingResult.cardAttributionAdjustment ? label("원장·카드", "Sổ và phí thẻ") : label("원장비용", "Chi phí sổ"), amount: periodAvailable ? neg(operatingResult.recognizedExpense) : null },
-          ...(periodAvailable && operatingResult.payrollAdjustment !== 0 ? [{ label: copy.payrollAdjustment, shortLabel: label("추가 급여", "Thêm lương"), amount: neg(operatingResult.payrollAdjustment), estimate: payrollEstimated }] : []),
+          { label: copy.ledgerExpense, shortLabel: operatingResult.cardAttributionAdjustment ? label("운영비용·카드 조정", "Chi phí hoạt động và điều chỉnh thẻ") : label("운영비용", "Chi phí hoạt động"), amount: periodAvailable ? neg(operatingResult.recognizedExpense) : null },
+          ...(periodAvailable && operatingResult.payrollAdjustment !== 0 ? [{ label: copy.payrollAdjustment, shortLabel: label("추가 급여비용", "Chi phí lương bổ sung"), amount: neg(operatingResult.payrollAdjustment), estimate: payrollEstimated }] : []),
           ...(periodAvailable && operatingResult.estimatedCardFee !== null ? [{ label: copy.cardFeeEstimate, shortLabel: label("카드수수료", "Phí thẻ"), amount: -operatingResult.estimatedCardFee, estimate: true }] : []),
           { label: copy.managementProfit, shortLabel: label("관리 손익", "Lãi quản trị"), amount: managementProfit, total: true, tone: managementProfit !== null && managementProfit > 0 ? "up" : undefined },
         ]} />
         <Distribution {...compositionLabels} title={label("비용 구성", "Cơ cấu chi phí")} variant="donut"
-          totalLabel={costTotalLabel} totalNote={costNotes.join(" · ")}
+          totalLabel={costTotalLabel} totalNote={costNotes.join(" · ")} estimateLabel={copy.payrollPredicted}
           rows={periodAvailable ? expenseRows.map((row, index) => ({
             ...row, onClick: (event: MouseEvent<HTMLButtonElement>) => { setExpenseIndex(index); open("expense", event); },
           })).sort((left, right) => right.amount - left.amount) : []} />
@@ -802,9 +839,15 @@ function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef,
 function KpiCard({ label, amount, note, signed, tone = "base", onClick }: {
   label: string; amount: number | null; note?: string; signed?: boolean; tone?: "base" | "up"; onClick?: MouseEventHandler<HTMLButtonElement>;
 }) {
+  const amountParts = compactLedgerMoney(amount).split(/(?<=tr)/);
   const content = <><span className={styles.kpiLabel}>{label}{onClick && <span className={styles.detailArrow} aria-hidden="true">›</span>}</span>
     <strong className={styles.kpiAmount} title={amount == null || !Number.isFinite(amount) ? undefined : exactMoney(amount)}>
-      {signed && amount !== null && amount > 0 ? "+" : ""}{compactLedgerMoney(amount)}
+      {amountParts.map((part, index) => {
+        const unit = part.endsWith("tr") ? "tr" : part.endsWith("k") ? "k" : "";
+        return <span className={styles.kpiAmountPart} key={index}>{signed && index === 0 && amount !== null && amount > 0 ? "+" : ""}
+          {unit ? part.slice(0, -unit.length) : part}{unit && <small>{unit}</small>}
+        </span>;
+      })}
     </strong>{note ? <span className={styles.kpiMeta}>{note}</span> : null}</>;
   return <article className={styles.kpiCard} data-tone={amount === null ? "base" : amount < 0 ? "down" : tone}>{onClick ?
     <button type="button" className={styles.kpiCardButton} aria-haspopup="dialog" onClick={onClick}>{content}</button> :

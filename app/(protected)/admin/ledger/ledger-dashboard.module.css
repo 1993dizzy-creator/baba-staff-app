@@ -229,12 +229,7 @@
 
 
 
-.reviewList {
-  margin: 8px 0 0;
-  padding-inline-start: 18px;
-  color: #684a18;
-  font-size: 12px;
-}
+
 
 @media (min-width: 850px) {
   .page .kpiGrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -661,23 +656,44 @@ button.kpiCardButton, button.chartButton { cursor: pointer; }
 }
 .kpiCardButton:is(button):hover, .chartButton:is(button):hover, .kpiDetailButton:hover { background: #f1f6fa; }
 .reviewPanel {
-  display: grid;
-  gap: 5px;
-  padding: 8px 10px;
-  background: #fff8ed;
+  background: #f3f6fa;
+  border: 1px solid #e1e8f0;
   border-radius: 8px;
+  color: #304860;
+  font-size: 12px;
 }
-.reviewPanel > h2 { font-size: 11px; color: #754513; }
-.reviewList {
+.reviewPanel > summary {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 17px;
-  margin: 0;
-  padding-inline-start: 14px;
-  color: #714a22;
-  font-size: 11px;
-  line-height: 1.4;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 10px;
+  list-style: none;
+  font-weight: 800;
+  cursor: pointer;
 }
+.reviewPanel > summary::-webkit-details-marker { display: none; }
+.reviewPanel > summary::before { content: "▸"; color: #436588; }
+.reviewPanel[open] > summary::before { content: "▾"; }
+.reviewPanel > summary > span:last-child { margin-inline-start: auto; color: #536a81; white-space: nowrap; }
+.reviewGroups { display: grid; gap: 8px; padding: 0 10px 9px; }
+.reviewGroups h3 { margin: 0; padding-top: 6px; border-top: 1px solid #e1e8f0; font-size: 11px; }
+.reviewList { margin: 2px 0 0; padding: 0; list-style: none; }
+.reviewList li { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 8px; padding: 3px 0; line-height: 1.4; }
+.reviewList :is(button, a) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: #315a86;
+  font: inherit;
+  font-weight: 750;
+  cursor: pointer;
+}
+.kpiAmountPart { display: inline-block; white-space: nowrap; }
+.kpiAmountPart small { font-size: .63em; }
 .reportCard { padding: 13px; box-shadow: none; border-color: #e0e6ed; }
 .sectionHeader { align-items: center; }
 .sectionTitle { color: #17263c; }
@@ -724,6 +740,7 @@ button.kpiCardButton, button.chartButton { cursor: pointer; }
   overflow-wrap: anywhere;
 }
 .waterfallLabels strong { font-size: 10px; }
+.waterfallLabels strong > span { white-space: nowrap; }
 .waterfallLabels small { color: var(--ledger-estimate); font-size: inherit; }
 .distributionList { list-style: none; padding: 0; margin: 0; }
 .distributionList > li + li { border-top: 1px solid #edf1f5; }
@@ -739,6 +756,7 @@ button.kpiCardButton, button.chartButton { cursor: pointer; }
 }
 button.chartButton { min-height: 44px; }
 .distributionLabel { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: #33485f; overflow-wrap: anywhere; }
+.costEstimate { color: var(--ledger-estimate); font-size: .9em; }
 .legendDot { flex: 0 0 8px; height: 8px; border-radius: 50%; }
 .distributionAmount { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
 .distributionAmount strong { font-size: 12px; color: #17263c; }

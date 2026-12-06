@@ -1,12 +1,18 @@
 const compactNumber = new Intl.NumberFormat("vi-VN", { useGrouping: false, maximumFractionDigits: 2 });
 
-export function compactLedgerMoney(amount: number | null | undefined) {
+export function compactLedgerMoney(amount: number | null | undefined, display: "amount" | "axis" = "amount") {
   if (amount == null || !Number.isFinite(amount)) return "—";
   const absolute = Math.abs(amount);
   const prefix = amount < 0 ? "−" : "";
-  if (absolute > 0 && absolute < 5) return `${prefix}<0,01 k`;
-  return absolute >= 1_000_000 ? `${prefix}${compactNumber.format(absolute / 1_000_000)} tr`
-    : `${prefix}${compactNumber.format(absolute / 1_000)} k`;
+  if (absolute > 0 && absolute < 5) return prefix + "<0,01k";
+  if (absolute < 1_000_000) {
+    const thousands = compactNumber.format(absolute / 1_000);
+    return prefix + (thousands === "1000" ? "1tr" : thousands + "k");
+  }
+  const millionsText = compactNumber.format(absolute / 1_000_000);
+  if (display === "axis") return prefix + millionsText + " tr";
+  const [millions, fraction] = millionsText.split(",");
+  return prefix + millions + "tr" + (fraction ? Number(fraction.padEnd(3, "0")) + "k" : "");
 }
 
 const shareNumber = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 });

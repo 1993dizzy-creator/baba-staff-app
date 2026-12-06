@@ -117,7 +117,7 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
       await page.goto(`${base}/admin/ledger?month=2026-11`, { timeout: 90_000 });
       await page.locator('[data-cash-review="partial"]').waitFor();
       const kpis = page.locator('[aria-label="KPI"]').getByRole("button");
-      await kpis.nth(1).getByText("153,11 tr", { exact: true }).waitFor();
+      await kpis.nth(1).getByText("153tr110k", { exact: true }).waitFor();
       assert.equal(await kpis.count(), 4);
       await kpis.nth(1).getByText(/19,42%/).waitFor();
       await page.locator('[aria-hidden="true"]').getByText(lang === "ko" ? "2026년 11월" : /tháng 11.*2026/i).first().waitFor();
@@ -162,7 +162,7 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
         assert.equal(await button.evaluate(element => document.activeElement === element), true);
       }
 
-      const cost = page.getByRole("button", { name: lang === "ko" ? /식자재.*245 tr/ : /Nguyên liệu.*245 tr/ });
+      const cost = page.getByRole("button", { name: lang === "ko" ? /식자재.*245tr/ : /Nguyên liệu.*245tr/ });
       if (mobile) await cost.tap(); else await cost.press("Enter");
       if (mobile) await dialog.locator("summary").tap(); else await dialog.locator("summary").click();
       const source = dialog.getByRole("link", { name: /#51/ });
@@ -224,7 +224,7 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
         await page.locator('[data-distribution="signed"]:visible').getByText("-100.000.000 ₫", { exact: true }).waitFor();
         const profitTab = page.getByRole("navigation", { name: "장부 대시보드" }).getByRole("button").first();
         await profitTab.click();
-        await page.locator('[data-distribution="signed"]:visible').getByText("−0,03 k", { exact: true }).waitFor();
+        await page.locator('[data-distribution="signed"]:visible').getByText("−0,03k", { exact: true }).waitFor();
         await page.locator('[aria-label="KPI"] [title="0 ₫"]').first().waitFor();
         assert.equal((await monthInput.inputValue()), "2026-08");
         await monthInput.fill("2026-07");
@@ -377,6 +377,169 @@ test("UI-FINAL-1 month status, signed shares and cost coverage in KO and VI", { 
       await screenshot(top, "empty-month");
       assert.deepEqual(errors, []);
       t.diagnostic(lang + " PASS: open/closed/empty/error states; tiny, near 100%, signed and zero-denominator shares; pending, missing and confirmed costs; November totals");
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+
+test("UI-FINAL-2 compact amounts, close readiness and stable expense colors", { skip: !enabled }, async t => {
+  const base = offlineUiBase();
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH);
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.QA_CHROME_PATH });
+  const captures = ".local/ledger-dashboard-02e-ui-final-2/captures";
+  mkdirSync(captures, { recursive: true });
+  try {
+    for (const lang of ["ko", "vi"]) for (const width of [390, 1280]) {
+      const mobile = width === 390;
+      const ko = lang === "ko";
+      const context = await browser.newContext({ viewport: { width, height: mobile ? 844 : 900 }, locale: lang, isMobile: mobile, hasTouch: mobile, serviceWorkers: "block" });
+      await context.addCookies([{ url: base, name: "baba_session", value: createServerSessionToken(1), httpOnly: true }]);
+      const page = await context.newPage();
+      const errors = [];
+      const requests = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.clock.setFixedTime(new Date("2026-12-04T06:00:00Z"));
+      const user = { id: 1, role: "owner", name: "QA", language: lang };
+      await page.addInitScript(user => localStorage.setItem("baba_user", JSON.stringify(user)), user);
+      await context.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== base) return route.abort();
+        if (!url.pathname.startsWith("/api/")) return route.continue();
+        assert.equal(route.request().method(), "GET");
+        const month = url.searchParams.get("month");
+        let json = { ok: true, month };
+        if (url.pathname.startsWith("/api/admin/ledger")) requests.push(url.pathname);
+        switch (url.pathname) {
+          case "/api/admin/ledger": {
+            if (month === "2026-07") return route.fulfill({ status: 500, json: { ok: false } });
+            json = month === "2026-06" ? emptyDashboard(month) : dashboard(month);
+            json.summary.cardFeePending = month === "2026-11";
+            if (month === "2026-10") {
+              json.accrual.expenses[0].amount = 100_000_000;
+              json.accrual.expenses[1].amount = 270_000_000;
+              json.accrual.expenses[2].amount = 73_975_716;
+            }
+            if (month === "2026-09") json.cashClassification = { installed: false, applied: 0, invalid: 0, status: "unavailable" };
+            if (month === "2026-08") json.cashClassification = { installed: true, applied: 0, invalid: 0, status: "unregistered" };
+            if (month === "2026-05") {
+              json.accrual.expenses[2].amount -= 20_000_000;
+              json.accrual.expenses.push(
+                { id: 6, name: "공과금", amount: 16_000_000, details: [] },
+                { id: 7, name: "보험", amount: 3_000_000, details: [] },
+                { id: 8, name: "일반관리비", amount: 1_000_000, details: [] },
+              );
+            }
+            if (month === "2026-04") json.cardDepositDifference = { movement: 23_000, reconciliation: 22_000 };
+            break;
+          }
+          case "/api/admin/ledger/payroll-cost":
+            json = { ...json, status: "finalized", amount: 0, adjustment: 0, recognizedAmount: 0 };
+            if (month === "2026-11") json = { ...json, status: "predicted", amount: 191_430_626, adjustment: 191_430_626 };
+            if (month === "2026-04") json = { ...json, status: "review_required", reason: "PAYROLL_RECOGNITION_MISMATCH", amount: 100, adjustment: 100 };
+            break;
+          case "/api/admin/ledger/rent-contracts": json.residual = { month, rentRecognized: 50_000_000, newReserve: 0 }; break;
+          case "/api/session": json = { authenticated: true, user }; break;
+          case "/api/attendance/leave-pending-summary": json.pendingCount = 0; break;
+        }
+        await route.fulfill({ json });
+      });
+      await page.goto(base + "/admin/ledger?month=2026-11", { timeout: 90_000 });
+      const kpis = page.getByRole("region", { name: "KPI" });
+      const readiness = page.locator("details[data-cash-review]");
+      const summary = readiness.locator("summary");
+      const dialog = page.getByRole("dialog");
+      const donut = page.locator('[data-distribution="donut"]:visible');
+      const month = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo" }).locator('input[type="month"]');
+      const colour = (row) => row.locator('[aria-hidden="true"][style*="background"]').evaluate(marker => getComputedStyle(marker).backgroundColor);
+      const photo = (name, fullPage = false) => page.screenshot({ path: captures + "/" + lang + "-" + width + "-" + name + ".png", fullPage, style: fullPage ? fullPageStyle : undefined });
+      const purchase = donut.getByRole("button", { name: ko ? /식자재/ : /Nguyên liệu/ });
+      const rent = donut.getByRole("button", { name: ko ? /임대료/ : /Tiền thuê/ });
+      await kpis.getByText("788tr230k", { exact: true }).waitFor();
+      await kpis.getByText("153tr110k", { exact: true }).waitFor();
+      await kpis.getByText("+174tr860k", { exact: true }).waitFor();
+      assert.ok(await kpis.locator("small").evaluateAll(units => units.every(unit =>
+        Number.parseFloat(getComputedStyle(unit).fontSize) < Number.parseFloat(getComputedStyle(unit.closest("strong")).fontSize))));
+      assert.equal(await kpis.locator("strong").evaluateAll(amounts => amounts.every(amount =>
+        [...amount.children].every(part => part.getBoundingClientRect().right <= amount.getBoundingClientRect().right + 1))), true);
+      await donut.locator('[class*="donutCenter"] [title="635.406.342 ₫"]').waitFor();
+      await donut.getByText("635tr410k", { exact: true }).waitFor();
+      await summary.getByText(ko ? "월마감 준비 현황" : "Chuẩn bị chốt tháng", { exact: true }).waitFor();
+      assert.equal(await readiness.getAttribute("open"), null);
+      await photo("profit-collapsed", true);
+      if (mobile) await summary.tap(); else await summary.press("Enter");
+      for (const group of ko ? ["확인 필요","확정 대기","시스템 준비 상태"] : ["Cần kiểm tra","Chờ xác nhận","Trạng thái hệ thống"])
+        await readiness.getByRole("heading", { name: group, exact: true }).waitFor();
+      assert.equal(await readiness.getByRole("link").getAttribute("href"), "/admin/ledger/card-settlements?month=2026-11");
+      await photo("readiness-expanded");
+      const payrollLink = readiness.getByRole("button", { name: ko ? /예상 급여 반영/ : /Đã tính lương dự kiến/ });
+      await payrollLink.click();
+      for (const value of ["635.406.342 ₫", "153.113.889 ₫", ko ? "반영된 운영비용" : "Chi phí hoạt động đã ghi nhận"])
+        await dialog.getByText(value, { exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      assert.equal(await payrollLink.evaluate(button => button === document.activeElement), true);
+      await summary.click();
+      assert.equal(await readiness.getAttribute("open"), null);
+      const colors = [await colour(purchase), await colour(rent)];
+      assert.deepEqual(colors, ["rgb(181, 59, 65)", "rgb(50, 108, 177)"]);
+      const estimated = donut.getByRole("button", { name: ko ? /추가 인건비/ : /Chi phí nhân công bổ sung/ });
+      assert.equal(await colour(estimated), "rgb(154, 87, 13)");
+      await estimated.getByText(ko ? /예상/ : /Dự kiến/).waitFor();
+      const gradient = await donut.locator('[class*="donutCenter"]').evaluate(center => getComputedStyle(center.parentElement).backgroundImage);
+      for (const color of [...colors, "rgb(154, 87, 13)"]) assert.ok(gradient.includes(color));
+      assert.equal(requests.length, 3);
+
+      await page.locator('[data-operating-residual] [title="203.113.889 ₫"]').waitFor();
+      const tabs = page.getByRole("navigation", { name: ko ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button");
+      await tabs.nth(1).click();
+      for (const amount of ["775.392.482 ₫", "511.457.289 ₫", "263.935.193 ₫"]) {
+        await page.locator('[data-cash-overview] [title="' + amount + '"]').waitFor();
+      }
+      await page.getByText("−74,44k", { exact: true }).waitFor();
+      await page.getByText("292,71k", { exact: true }).waitFor();
+      await page.locator('[data-waterfall]:visible [title="489.055.940 ₫"]').waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await photo("cash", true);
+      await tabs.first().click();
+
+      await month.fill("2026-10");
+      await donut.getByRole("button").first().getByText(ko ? "임대료" : "Tiền thuê mặt bằng", { exact: true }).waitFor();
+      await donut.getByText(ko ? "총비용" : "Tổng chi phí", { exact: true }).waitFor();
+      assert.deepEqual([await colour(purchase), await colour(rent)], colors);
+      assert.equal(await readiness.count(), 0);
+      if (mobile && ko) {
+        await month.fill("2026-09");
+        await readiness.and(page.locator('[data-cash-review="unavailable"]')).locator("summary").click();
+        await readiness.getByText(/분류 기능 미설치/).waitFor();
+        await month.fill("2026-08");
+        await readiness.and(page.locator('[data-cash-review="unregistered"]')).locator("summary").click();
+        await readiness.getByText(/분류 미등록/).waitFor();
+        await month.fill("2026-07");
+        await page.getByRole("alert").filter({ hasText: /월간 경영 리포트/ }).waitFor();
+        assert.equal(await readiness.count(), 0);
+        await month.fill("2026-06");
+        await page.getByText("조회 가능한 월 자료가 없습니다.", { exact: true }).waitFor();
+        assert.equal(await readiness.count(), 0);
+        await month.fill("2026-05");
+        const more = donut.locator("summary");
+        await more.waitFor();
+        assert.equal(await colour(donut.locator("li").filter({ hasText: "나머지 항목" })), "rgb(102, 114, 129)");
+        assert.equal(await colour(donut.getByRole("button", { name: /공과금/ })), "rgb(24, 121, 82)");
+        await more.click();
+        await donut.getByRole("button", { name: /보험/ }).waitFor();
+        await month.fill("2026-04");
+        await readiness.locator("summary").click();
+        await readiness.getByText("인건비 검토 필요", { exact: true }).waitFor();
+        assert.equal(await readiness.getByText(/예상 급여 반영/).count(), 0);
+        await readiness.getByRole("button", { name: /카드 입금액과 정산 기록이 다름/ }).click();
+        await dialog.getByText("23.000 ₫", { exact: true }).waitFor();
+        await page.keyboard.press("Escape");
+      }
+      assert.deepEqual(errors, []);
+      t.diagnostic(lang + " " + width + "px PASS: formatted KPI and unit size, readiness and exact detail, color order independence, November amounts");
       await context.close();
     }
   } finally {
