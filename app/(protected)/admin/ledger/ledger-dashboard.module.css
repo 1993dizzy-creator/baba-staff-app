@@ -340,7 +340,8 @@
 }
 
 .breakdownPercent {
-  width: 39px;
+  min-width: 39px;
+  white-space: nowrap;
   color: #6b7280;
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -785,6 +786,8 @@ button.chartButton { min-height: 44px; }
   color: #52647a;
   font-size: 10px;
 }
+.donutCenter > span { max-width: 82px; margin-inline: auto; overflow-wrap: anywhere; }
+.costTotalNote { margin: 0 0 8px; color: #754513; font-size: 11px; line-height: 1.4; }
 .donutCenter strong { color: #17263c; font-size: 15px; }
 .balanceStack { display: flex; overflow: hidden; border-radius: 5px; height: 10px; margin: 4px 0; }
 .cashOverview { display: grid; gap: 8px; }

@@ -100,8 +100,7 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
                 json.summary.cardFeePending = false;
               }
               if (month === "2026-06") {
-                json.periodAvailable = false;
-                json.cashTrend = [];
+                json = emptyDashboard(month);
               }
             }
             break;
@@ -237,6 +236,147 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
       }
       assert.deepEqual(errors, []);
       t.diagnostic(`${lang} ${width}px: vertical waterfalls, donut and cash distributions, account/card amounts, four KPI sheets and focus, no overflow, cash tab retained; 3 ledger requests`);
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+
+const displayReviewOutput = ".local/ledger-dashboard-02e-ui-final-1/captures";
+
+function emptyDashboard(month) {
+  return { ...dashboard(month), periodAvailable: false, cashTrend: [] };
+}
+
+test("UI-FINAL-1 month status, signed shares and cost coverage in KO and VI", { skip: !enabled }, async t => {
+  const base = offlineUiBase();
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH);
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.QA_CHROME_PATH });
+  mkdirSync(displayReviewOutput, { recursive: true });
+  try {
+    for (const lang of ["ko", "vi"]) {
+      const ko = lang === "ko";
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: lang, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+      await context.addCookies([{ url: base, name: "baba_session", value: createServerSessionToken(1), httpOnly: true }]);
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.clock.setFixedTime(new Date("2026-12-04T06:00:00Z"));
+      const user = { id: 1, role: "owner", name: "QA", language: lang };
+      await page.addInitScript(user => localStorage.setItem("baba_user", JSON.stringify(user)), user);
+      await context.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== base) return route.abort();
+        if (!url.pathname.startsWith("/api/")) return route.continue();
+        assert.equal(route.request().method(), "GET");
+        const month = url.searchParams.get("month");
+        let json = { ok: true, month };
+        switch (url.pathname) {
+          case "/api/admin/ledger":
+            if (month === "2026-07") return route.fulfill({ status: 500, json: { ok: false } });
+            json = month === "2026-06" ? emptyDashboard(month) : dashboard(month);
+            json.summary.cardFeePending = month === "2026-11";
+            if (month === "2026-05") delete json.accrual;
+            if (month === "2026-03") json.summary.expense += 100_000;
+            if (month === "2026-08" || month === "2026-02") {
+              const zero = month === "2026-02";
+              const total = zero ? 0 : 100_000;
+              json.cashReport.actualCashOutflowMovement = total;
+              json.summary.actualCashOutflow = total;
+              json.cashReport.expenseBreakdown = [
+                { id: 21, name: "식자재", amount: total + 1, details: [] },
+                { id: 22, name: "보험", amount: -1, details: [] },
+              ];
+            }
+            break;
+          case "/api/admin/ledger/payroll-cost":
+            if (month === "2026-04") return route.fulfill({ status: 503, json: { ok: false } });
+            json = month === "2026-10"
+              ? { ...json, status: "finalized", amount: 0, adjustment: 0, recognizedAmount: 0 }
+              : { ...json, status: "predicted", amount: 191_430_626, adjustment: 191_430_626, recognizedAmount: 0 };
+            break;
+          case "/api/admin/ledger/rent-contracts": json.residual = { month, rentRecognized: 50_000_000, newReserve: 0 }; break;
+          case "/api/session": json = { authenticated: true, user }; break;
+          case "/api/attendance/leave-pending-summary": json.pendingCount = 0; break;
+        }
+        await route.fulfill({ json });
+      });
+
+      await page.goto(base + "/admin/ledger?month=2026-11", { timeout: 90_000 });
+      const month = page.locator('input[type="month"]');
+      const top = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo" });
+      const donut = page.locator('[data-distribution="donut"]');
+      const dialog = page.getByRole("dialog");
+      const tabs = page.getByRole("navigation", { name: ko ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button");
+      const screenshot = (target, name) => target.screenshot({ path: displayReviewOutput + "/" + lang + "-" + name + ".png", style: fullPageStyle });
+      await top.getByText(ko ? "미마감 · 잠정" : "Chưa chốt · Tạm tính", { exact: true }).waitFor();
+      await donut.locator('[title="635.406.342 ₫"]').waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.getByText(ko ? "미확정 카드수수료는 기존 잠정비용에서 제외" : "Chi phí tạm tính chưa gồm phí thẻ chưa xác nhận").waitFor();
+      await screenshot(donut, "pending-cost");
+      await page.getByRole("region", { name: "KPI" }).getByRole("button").nth(1).tap();
+      for (const amount of ["635.406.342 ₫", "153.113.889 ₫"]) await dialog.getByText(amount, { exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await tabs.nth(1).tap();
+      await page.locator('[data-distribution="bars"]:visible').first().getByRole("button").first().tap();
+      for (const value of [">99,9%", "<0,1%", "775.392.482 ₫"]) await dialog.getByText(value, { exact: true }).waitFor();
+      await screenshot(dialog, "income-shares");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await month.fill("2026-08");
+      await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
+      for (const value of [">100%", ">−0,1%", "-1 ₫"]) await dialog.getByText(value, { exact: true }).waitFor();
+      if (ko) await screenshot(dialog, "signed-shares");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await month.fill("2026-02");
+      await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
+      assert.equal(await dialog.getByText("—", { exact: true }).count(), 2);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await month.fill("2026-10");
+      await top.getByText(ko ? "월마감 완료" : "Đã chốt tháng", { exact: true }).waitFor();
+      await tabs.first().tap();
+      await donut.getByText(ko ? "총비용" : "Tổng chi phí", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
+
+      await month.fill("2026-05");
+      await donut.getByText(ko ? "발생비용 구성 자료 없음" : "Thiếu dữ liệu cơ cấu chi phí dồn tích").waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="191.430.626 ₫"]').waitFor();
+
+      await month.fill("2026-04");
+      await donut.getByText(ko ? "급여 산출 불가" : "Không tính được chi phí lương", { exact: true }).waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
+      if (ko) await screenshot(donut, "missing-payroll");
+
+      await month.fill("2026-03");
+      await donut.getByText(ko ? "비용 구성 합계가 잠정비용과 다름" : "Tổng cơ cấu khác chi phí tạm tính").waitFor();
+
+      await month.fill("2026-12");
+      await donut.getByText(ko ? "카드 정산 자료 조회 불가" : "Không tải được dữ liệu đối soát thẻ").waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+
+      await month.fill("2026-07");
+      const loadError = page.getByRole("alert").filter({ hasText: ko ? "월간 경영 리포트를 불러오지 못했습니다." : "Không thể tải báo cáo quản trị tháng." });
+      await loadError.waitFor();
+      const closeStatus = ko ? /월마감 완료|미마감 · 잠정/ : /Đã chốt tháng|Chưa chốt · Tạm tính/;
+      assert.equal(await top.getByText(closeStatus).count(), 0);
+      await month.fill("2026-06");
+      await top.getByText(ko ? "조회 가능한 월 자료가 없습니다." : "Chưa có dữ liệu cho tháng đã chọn.", { exact: true }).waitFor();
+      assert.equal(await top.getByText(closeStatus).count(), 0);
+      assert.equal(await loadError.count(), 0);
+      assert.equal(await page.locator('[aria-label="KPI"] strong').filter({ hasText: "—" }).count(), 4);
+      await screenshot(top, "empty-month");
+      assert.deepEqual(errors, []);
+      t.diagnostic(lang + " PASS: open/closed/empty/error states; tiny, near 100%, signed and zero-denominator shares; pending, missing and confirmed costs; November totals");
       await context.close();
     }
   } finally {

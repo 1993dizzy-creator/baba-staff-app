@@ -24,7 +24,7 @@ import type { LedgerPayrollCost } from "@/lib/ledger/payroll-cost";
 import { useLanguage } from "@/lib/language-context";
 import { calculateOperatingResidual } from "@/lib/ledger/operating-residual";
 import { rentText } from "@/lib/ledger/rent-text";
-import { compactLedgerMoney } from "@/lib/ledger/dashboard-money";
+import { compactLedgerMoney, formatLedgerShare } from "@/lib/ledger/dashboard-money";
 import { CashComparison, Distribution, MonthlyBalances, Waterfall } from "./DashboardCharts";
 import styles from "./ledger-dashboard.module.css";
 
@@ -407,6 +407,13 @@ function LedgerDashboardContent() {
     router.push(ledgerMonthHref(pathname, searchParams.toString(), nextMonth), { scroll: false });
   }
 
+  const selectedPeriod = dashboardState?.month === month && !error ? dashboardState.current : null;
+  const monthStatus = selectedPeriod === null ? null : selectedPeriod.periodAvailable === false
+    ? (lang === "ko" ? "조회 가능한 월 자료가 없습니다." : "Chưa có dữ liệu cho tháng đã chọn.")
+    : selectedPeriod.fundsView.mode === "closed_snapshot"
+      ? (lang === "ko" ? "월마감 완료" : "Đã chốt tháng")
+      : (lang === "ko" ? "미마감 · 잠정" : "Chưa chốt · Tạm tính");
+
   return <main className={styles.page}>
     <section className={styles.monthCard} aria-label={copy.monthInput}>
       <div className={styles.monthNavigation}>
@@ -417,8 +424,7 @@ function LedgerDashboardContent() {
         </div>
         <button type="button" className={styles.monthButton} onClick={() => selectMonth(shiftLedgerMonth(month, 1))} aria-label={copy.nextMonth}>{lang === "vi" ? "Sau" : "다음"}</button>
       </div>
-      {dashboardState?.month === month ? <p className={styles.monthStatus}>{dashboardState.current.fundsView.mode === "closed_snapshot"
-        ? (lang === "ko" ? "월마감 완료" : "Đã chốt tháng") : (lang === "ko" ? "미마감 · 잠정" : "Chưa chốt · Tạm tính")}</p> : null}
+      {monthStatus ? <p className={styles.monthStatus}>{monthStatus}</p> : null}
     </section>
 
     {error ? <section role="alert" className={`${styles.statusCard} ${styles.error}`}>{copy.error}</section> : null}
@@ -522,6 +528,23 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
     ...(operatingResult.payrollAdjustment ? [{ label: copy.payrollAdjustment, amount: operatingResult.payrollAdjustment, estimate: payrollEstimated }] : []),
     ...(operatingResult.estimatedCardFee ? [{ label: copy.cardFeeEstimate, amount: operatingResult.estimatedCardFee, estimate: true }] : []),
   ];
+  const { cardStatus, payroll, provisionalExpense, payrollAdjustment, cardAttributionAdjustment } = operatingResult;
+  const displayedCost = expenseRows.reduce((sum, row) => sum + row.amount, 0);
+  const costNotes = periodAvailable ? [
+    !accrual ? label("발생비용 구성 자료 없음", "Thiếu dữ liệu cơ cấu chi phí dồn tích")
+      : provisionalExpense !== null && Math.abs(displayedCost - provisionalExpense) >= 0.0005
+        ? label("비용 구성 합계가 잠정비용과 다름", "Tổng cơ cấu khác chi phí tạm tính") : null,
+    payroll.status === "loading" ? label("급여 산출 중", "Đang tính lương")
+      : payroll.status === "unavailable" || payrollAdjustment === null ? label("급여 산출 불가", "Không tính được chi phí lương")
+        : payroll.status === "review_required" ? copy.payrollReview : null,
+    cardAttributionAdjustment === null ? copy.cardAttributionUnavailable : null,
+    cardStatus === "unavailable" ? label("카드 정산 자료 조회 불가", "Không tải được dữ liệu đối soát thẻ")
+      : cardStatus === "rate_unavailable" ? copy.cardEstimateExcluded
+        : cardStatus === "past_unconfirmed" || cardStatus === "fifo_unconfirmed"
+          ? label("미확정 카드수수료는 기존 잠정비용에서 제외", "Chi phí tạm tính chưa gồm phí thẻ chưa xác nhận") : null,
+  ].filter(Boolean) : [];
+  const costTotalLabel = costNotes.length > 0 ? label("표시 비용", "Chi phí hiển thị")
+    : profitPending ? copy.provisionalExpense : label("총비용", "Tổng chi phí");
   const selectedExpense = expenseRows[expenseIndex];
   const selectedGroup = accrual?.expenses[expenseIndex];
   const cashReview = data.cashClassification?.status ?? (!data.cashClassification?.installed ? "unavailable" :
@@ -547,7 +570,6 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
         note={label("월초 대비", "So với đầu tháng")} onClick={hasFunds ? event => open("cash", event) : undefined} />
     </section>
 
-    {!periodAvailable ? <p className={styles.statusCard}>{label("조회 가능한 월 자료가 없습니다.", "Chưa có dữ liệu cho tháng đã chọn.")}</p> : null}
     {periodAvailable && (data.insuranceReview || profitPending || payrollEstimated || data.cashClassification || data.cardDepositDifference) ? <section className={styles.reviewPanel}>
       <h2 className={styles.sectionTitle}>{!data.insuranceReview && !profitPending && (cashReview === "complete" || cashReview === "not_required")
         ? label("수납·지급 분류 상태", "Trạng thái phân loại thu chi") : copy.needsCheck}</h2>
@@ -577,7 +599,8 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
           ...(periodAvailable && operatingResult.estimatedCardFee !== null ? [{ label: copy.cardFeeEstimate, shortLabel: label("카드수수료", "Phí thẻ"), amount: -operatingResult.estimatedCardFee, estimate: true }] : []),
           { label: copy.managementProfit, shortLabel: label("관리 손익", "Lãi quản trị"), amount: managementProfit, total: true, tone: managementProfit !== null && managementProfit > 0 ? "up" : undefined },
         ]} />
-        <Distribution {...compositionLabels} title={label("비용 구성", "Cơ cấu chi phí")} variant="donut" totalLabel={label("총비용", "Tổng chi phí")}
+        <Distribution {...compositionLabels} title={label("비용 구성", "Cơ cấu chi phí")} variant="donut"
+          totalLabel={costTotalLabel} totalNote={costNotes.join(" · ")}
           rows={periodAvailable ? expenseRows.map((row, index) => ({
             ...row, onClick: (event: MouseEvent<HTMLButtonElement>) => { setExpenseIndex(index); open("expense", event); },
           })).sort((left, right) => right.amount - left.amount) : []} />
@@ -887,9 +910,10 @@ function MonthChange({ change, increaseIsGood, newLabel }: { change: BreakdownCh
 }
 
 function CategoryRow({ name, change, amount, total, barClass, details, detailEmoji, detailName, expandable, expanded, onToggle, expandedContent }: { name: string; change: ReactNode; amount: number; total: number; barClass: string; details: DashboardReportData["income"][number]["details"]; detailEmoji: (detail: DashboardReportData["income"][number]["details"][number]) => string; detailName: (name: string) => string; expandable: boolean; expanded: boolean; onToggle: () => void; expandedContent?: ReactNode }) {
+  const percent = share(amount, total);
   const content = <>
-    <span className={styles.breakdownHeader}><span className={styles.chevron} aria-hidden="true">{expandable ? expanded ? "▼" : "▶" : ""}</span><span className={styles.breakdownLabel}><span className={styles.breakdownName}>{name}</span>{change}</span><strong className={styles.breakdownAmount}>{money(amount)}</strong><span className={styles.breakdownPercent}>{share(amount, total).toFixed(1)}%</span></span>
-    <span className={styles.barTrack}><span className={barClass} style={{ width: `${Math.min(100, Math.max(0, Math.abs(share(amount, total))))}%` }} /></span>
+    <span className={styles.breakdownHeader}><span className={styles.chevron} aria-hidden="true">{expandable ? expanded ? "▼" : "▶" : ""}</span><span className={styles.breakdownLabel}><span className={styles.breakdownName}>{name}</span>{change}</span><strong className={styles.breakdownAmount}>{money(amount)}</strong><span className={styles.breakdownPercent}>{formatLedgerShare(total === 0 ? null : percent)}</span></span>
+    <span className={styles.barTrack}><span className={barClass} style={{ width: `${Math.min(100, Math.max(0, Math.abs(percent)))}%` }} /></span>
   </>;
   return <div className={styles.breakdownItem}>
     {expandable ? <button type="button" className={styles.expenseToggle} aria-expanded={expanded} onClick={onToggle}>{content}</button> : <div className={styles.staticToggle}>{content}</div>}

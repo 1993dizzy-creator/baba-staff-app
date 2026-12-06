@@ -1,5 +1,5 @@
 import type { CSSProperties, MouseEventHandler } from "react";
-import { compactLedgerMoney } from "@/lib/ledger/dashboard-money";
+import { compactLedgerMoney, formatLedgerShare } from "@/lib/ledger/dashboard-money";
 import styles from "./ledger-dashboard.module.css";
 
 type Tone = "base" | "up" | "down" | "estimate";
@@ -15,20 +15,11 @@ export type ChartRow = {
 };
 
 const exact = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
-const decimals = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 });
 const costPalette = ["#a33f39", "#bf665b", "#8c3e66", "#cc8675", "#875463", "#a86a53"];
 const palette = ["#24486e", "#246f6f", "#8b6136", "#686295", "#64788a", "#8e6b7e"];
 
 function exactAmount(amount: number) {
   return `${exact.format(amount)} ₫`;
-}
-
-function shareLabel(amount: number, total: number) {
-  if (total <= 0) return "—";
-  const share = amount / total * 100;
-  if (share > 0 && share < 0.05) return "<0,1%";
-  if (share > 99.95 && share < 100) return ">99,9%";
-  return `${decimals.format(share)}%`;
 }
 
 function ChangeAmount({ amount, signed = false }: { amount: number | null; signed?: boolean }) {
@@ -104,6 +95,7 @@ type DistributionProps = {
   empty: string;
   variant?: "donut" | "stack" | "bars";
   totalLabel?: string;
+  totalNote?: string;
   otherLabel?: string;
   moreLabel?: string;
   signedNote?: string;
@@ -111,7 +103,7 @@ type DistributionProps = {
   tone?: "up" | "down";
 };
 
-export function Distribution({ title, rows, empty, variant = "bars", totalLabel, otherLabel, moreLabel, signedNote, zeroTotalNote, tone }: DistributionProps) {
+export function Distribution({ title, rows, empty, variant = "bars", totalLabel, totalNote, otherLabel, moreLabel, signedNote, zeroTotalNote, tone }: DistributionProps) {
   const total = rows.reduce((sum, row) => sum + row.amount, 0);
   const signed = rows.some(row => row.amount < 0);
   const max = Math.max(0, ...rows.map(row => Math.abs(row.amount)));
@@ -142,7 +134,7 @@ export function Distribution({ title, rows, empty, variant = "bars", totalLabel,
       </span>
       <span className={styles.distributionAmount}>
         <strong title={exactAmount(row.amount)}>{variant === "stack" ? exactAmount(row.amount) : compactLedgerMoney(row.amount)}</strong>
-        {!signed && <small>{shareLabel(row.amount, total)}</small>}
+        {!signed && <small>{formatLedgerShare(total > 0 ? row.amount / total * 100 : null)}</small>}
       </span>
       {row.onClick && <span className={styles.detailArrow} aria-hidden="true">›</span>}
       {!showSegments && <span className={styles.distributionTrack} data-signed={signed} aria-hidden="true">
@@ -156,7 +148,13 @@ export function Distribution({ title, rows, empty, variant = "bars", totalLabel,
   }
 
   return <section className={styles.reportCard} data-distribution={showSegments ? variant : signed ? "signed" : "bars"}>
-    <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{title}</h2></div>
+    <div className={styles.sectionHeader}>
+      <h2 className={styles.sectionTitle}>{title}</h2>
+      {!!rows.length && variant === "donut" && !showSegments && <span className={styles.chartNote}>
+        {totalLabel} <ChangeAmount amount={total} />
+      </span>}
+    </div>
+    {totalNote && <p className={styles.costTotalNote}>{totalNote}</p>}
     {!rows.length ? <p className={styles.empty}>{empty}</p> : <>
       <div className={variant === "donut" && showSegments ? styles.donutLayout : undefined}>
         {showSegments && variant === "donut" && <div className={styles.donut} style={{ background: `conic-gradient(${stops.join(", ")})` }}>
