@@ -7,7 +7,9 @@ import { offlineUiBase } from "./helpers/offline-ui-base.mjs";
 const require = createRequire(import.meta.url);
 const enabled = Boolean(process.env.PLAYWRIGHT_MODULE_PATH && process.env.QA_UI_BASE_URL);
 const { createServerSessionToken } = require("../lib/auth/session-token.ts");
-const output = ".local/ledger-dashboard-02d-final-1/browser";
+const output = ".local/ledger-dashboard-02e-ui-final/captures";
+// The viewport captures show the fixed nav. Hide it during full-page capture so it cannot cover a chart.
+const fullPageStyle = 'nav[style*="position: fixed"] { visibility: hidden !important; }';
 
 function dashboard(month) {
   const open = month === "2026-11";
@@ -16,6 +18,12 @@ function dashboard(month) {
     summary: { income: 788_520_231, salesIncome: 788_225_520, otherIncome: 294_711, expense: 443_975_716,
       operatingProfit: 344_544_515, receivedIncome: 775_392_482, netReceipts: 775_392_482, salesReceipts: 775_099_771,
       actualCashOutflow: 511_457_289, recognizedPayroll: 0, cardFeePending: true },
+    insuranceReview: open,
+    cashTrend: [
+      { month: "2026-08", balance: 327_538_240 },
+      { month: "2026-10", balance: 314_195_186 },
+    ],
+    cardPending: { monthEnd: 8_520_829, outstanding: 4_625_613 },
     salesBreakdown: { pos: 770_000_000, additional: 1_225_520, reclassified: 17_000_000 },
     accounts: [
       { code: "bank", type: "bank", display_name: "BABA Bank", is_business_fund: true, balance: 389_055_940, openingBalance: 250_000_000 },
@@ -35,11 +43,18 @@ function dashboard(month) {
     },
     cashBasis: "movement", cashClassification: { installed: true, applied: open ? 1 : 0, invalid: 0, status: open ? "partial" : "not_required" },
     cashReport: { actualCashOutflowMovement: 511_457_289, investmentCashFlow: -89_000_000, otherFundAdjustment: -74_439,
-      operatingIncomeMovement: 775_392_482, expenseBreakdown: [{ id: 2, name: "기타 실제지출", amount: 511_457_289, details: [] }] },
+      operatingIncomeMovement: 775_392_482, expenseBreakdown: [
+        { id: 2, name: "식자재", amount: 319_369_966, details: [] },
+        { id: 3, name: "인건비", amount: 178_027_323, details: [
+          { id: 40, name: "전월 급여 지급", amount: 168_027_323 },
+          { id: 41, name: "당월 가불 지급", amount: 10_000_000 },
+        ] },
+        { id: 4, name: "보험", amount: 14_060_000, details: [] },
+      ] },
   };
 }
 
-test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, keyboard, and retained month/tab", { skip: !enabled }, async t => {
+test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/VI at mobile and desktop", { skip: !enabled }, async t => {
   const base = offlineUiBase();
   const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH);
   const browser = await chromium.launch({ headless: true, executablePath: process.env.QA_CHROME_PATH });
@@ -56,6 +71,10 @@ test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, ke
       await page.clock.setFixedTime(new Date("2026-12-04T06:00:00Z"));
       await page.addInitScript(language => localStorage.setItem("baba_user", JSON.stringify({ id: 1, role: "owner", name: "QA", language })), lang);
       const requests = [];
+      let releaseStale;
+      const stale = new Promise(resolve => { releaseStale = resolve; });
+      let markStaleStarted;
+      const staleStarted = new Promise(resolve => { markStaleStarted = resolve; });
       await context.route("**/*", async route => {
         const url = new URL(route.request().url());
         if (url.origin !== new URL(base).origin) return route.abort();
@@ -65,13 +84,34 @@ test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, ke
         let json = { ok: true, month };
         if (url.pathname.startsWith("/api/admin/ledger")) requests.push(url.pathname);
         switch (url.pathname) {
-          case "/api/admin/ledger": json = dashboard(month); break;
+          case "/api/admin/ledger":
+            if (month === "2026-09") {
+              markStaleStarted();
+              await stale;
+              json = { ...dashboard(month), periodAvailable: false };
+            } else if (month === "2026-07") {
+              return route.fulfill({ status: 500, json: { ok: false } });
+            } else {
+              json = dashboard(month);
+              if (month === "2026-08") {
+                json.accounts[0].balance = -json.accounts[1].balance;
+                json.accrual.expenses.unshift({ id: 9, name: "Correction", amount: -30, details: [] });
+                json.summary.expense = 800_000_000;
+                json.summary.cardFeePending = false;
+              }
+              if (month === "2026-06") {
+                json = emptyDashboard(month);
+              }
+            }
+            break;
           case "/api/admin/ledger/payroll-cost": json = { ...json, status: "predicted", amount: 191_430_626, adjustment: 191_430_626, recognizedAmount: 0 }; break;
           case "/api/admin/ledger/rent-contracts": json.residual = { month, rentRecognized: 50_000_000, newReserve: 0 }; break;
           case "/api/session": json = { authenticated: true, user: { id: 1, role: "owner", name: "QA", language: lang } }; break;
           case "/api/attendance/leave-pending-summary": json.pendingCount = 0; break;
         }
-        await route.fulfill({ json });
+        await route.fulfill({ json }).catch(error => {
+          if (month !== "2026-09") throw error;
+        });
       });
       const prefix = `${output}/${lang}-${width}`;
       await page.goto(`${base}/admin/ledger?month=2026-11`, { timeout: 90_000 });
@@ -79,6 +119,21 @@ test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, ke
       const kpis = page.locator('[aria-label="KPI"]').getByRole("button");
       await kpis.nth(1).getByText("153,11 tr", { exact: true }).waitFor();
       assert.equal(await kpis.count(), 4);
+      await kpis.nth(1).getByText(/19,42%/).waitFor();
+      await page.locator('[aria-hidden="true"]').getByText(lang === "ko" ? "2026년 11월" : /tháng 11.*2026/i).first().waitFor();
+      const profitWaterfall = page.locator("[data-waterfall]:visible");
+      assert.deepEqual(await profitWaterfall.locator("[data-end]").evaluateAll(nodes => nodes.map(node => Number(node.dataset.end))), [788520231, 344544515, 153113889, 153113889]);
+      await profitWaterfall.getByText(lang === "ko" ? "예상" : "Ước tính", { exact: true }).waitFor();
+      const donut = page.locator('[data-distribution="donut"]');
+      await donut.locator('[title="635.406.342 ₫"]').waitFor();
+      await donut.getByText("38,6%", { exact: true }).waitFor();
+      await page.locator('[data-operating-residual] [title="203.113.889 ₫"]').waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: prefix + "-profit-full.png", fullPage: true, style: fullPageStyle });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.screenshot({ path: prefix + "-profit-lower.png" });
+      await page.evaluate(() => window.scrollTo(0, 0));
       const dialog = page.getByRole("dialog");
       for (const [index, [name, amounts]] of [
         ["sales", ["770.000.000", "1.225.520", "17.000.000", "788.225.520"]],
@@ -101,7 +156,7 @@ test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, ke
           await page.keyboard.press("Tab");
           assert.equal(await closeButtons.first().evaluate(element => document.activeElement === element), true);
         }
-        await page.screenshot({ path: `${prefix}-${name}.png` });
+        if (name === "profit" || name === "cash-change") await page.screenshot({ path: prefix + "-" + name + ".png" });
         await page.keyboard.press("Escape");
         await dialog.waitFor({ state: "hidden" });
         assert.equal(await button.evaluate(element => document.activeElement === element), true);
@@ -119,14 +174,209 @@ test("FINAL-1 dashboard opens four KPI sheets and expense sources with touch, ke
 
       const cashTab = page.getByRole("navigation", { name: lang === "ko" ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button").nth(1);
       await cashTab.click();
+      const cashSummary = page.locator("[data-cash-overview]");
+      for (const amount of ["775.392.482", "511.457.289", "263.935.193"]) await cashSummary.locator('[title="' + amount + ' ₫"]').waitFor();
+      const cashWaterfall = page.locator("[data-waterfall]:visible");
+      assert.deepEqual(await cashWaterfall.locator("[data-end]").evaluateAll(nodes => nodes.map(node => Number(node.dataset.end))),
+        [314195186, 1089587668, 578130379, 489130379, 489055940, 489055940]);
+      await page.getByText(/0 ₫$/, { exact: false }).filter({ hasText: lang === "ko" ? /잔액 대조/ : /đối chiếu số dư/i }).first().waitFor();
+      await page.locator('[data-distribution="stack"]').getByText("389.055.940 ₫", { exact: true }).waitFor();
+      assert.equal(await page.getByText("CARD EXCLUDED").count(), 0);
+      await page.getByText("8.520.829 ₫", { exact: true }).waitFor();
+      await page.getByText("4.625.613 ₫", { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await page.screenshot({ path: prefix + "-cash-full.png", fullPage: true, style: fullPageStyle });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      const bottomClearance = await page.evaluate(() => {
+        const fixedNav = Array.from(document.querySelectorAll("nav")).find(node => getComputedStyle(node).position === "fixed");
+        return fixedNav ? fixedNav.getBoundingClientRect().top - document.querySelector("main section:last-child").getBoundingClientRect().bottom : null;
+      });
+      assert.ok(bottomClearance !== null && bottomClearance >= 0, "bottom navigation clears the last chart");
+      await page.screenshot({ path: prefix + "-cash-lower.png" });
+      const breakdowns = page.locator('[data-distribution="bars"]:visible');
+      assert.equal(await breakdowns.count(), 2);
+      for (const [index, amount] of ["775.392.482", "511.457.289"].entries()) {
+        const button = breakdowns.nth(index).getByRole("button").first();
+        if (mobile) await button.tap(); else await button.press("Enter");
+        await dialog.getByText(amount + " ₫", { exact: true }).first().waitFor();
+        if (mobile) await page.screenshot({ path: prefix + (index ? "-outflow.png" : "-income.png") });
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({ state: "hidden" });
+        assert.equal(await button.evaluate(element => document.activeElement === element), true);
+      }
+      assert.equal(requests.length, 3);
       await page.locator('input[type="month"]').fill("2026-10");
       await page.locator('[data-cash-review="not_required"]').waitFor();
       assert.equal(await cashTab.getAttribute("aria-pressed"), "true");
       assert.equal(await page.locator('input[type="month"]').inputValue(), "2026-10");
       await page.getByText(lang === "ko" ? "월마감 완료" : "Đã chốt tháng", { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (lang === "ko" && mobile) {
+        await page.setViewportSize({ width: 320, height: 780 });
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        const monthInput = page.locator('input[type="month"]');
+        await monthInput.fill("2026-09");
+        await staleStarted;
+        await monthInput.fill("2026-08");
+        await page.locator('[data-distribution="signed"]:visible').first().waitFor();
+        releaseStale();
+        await page.locator('[data-distribution="signed"]:visible').getByText("-100.000.000 ₫", { exact: true }).waitFor();
+        const profitTab = page.getByRole("navigation", { name: "장부 대시보드" }).getByRole("button").first();
+        await profitTab.click();
+        await page.locator('[data-distribution="signed"]:visible').getByText("−0,03 k", { exact: true }).waitFor();
+        await page.locator('[aria-label="KPI"] [title="0 ₫"]').first().waitFor();
+        assert.equal((await monthInput.inputValue()), "2026-08");
+        await monthInput.fill("2026-07");
+        await page.getByRole("alert").waitFor();
+        await monthInput.fill("2026-06");
+        await page.getByText("조회 가능한 월 자료가 없습니다.", { exact: true }).waitFor();
+        assert.equal(await page.locator('[aria-label="KPI"] strong').filter({ hasText: "—" }).count(), 4);
+        t.diagnostic("320px layout, delayed previous response discarded, signed distribution, exact zero, fetch error and empty month PASS");
+      }
       assert.deepEqual(errors, []);
-      t.diagnostic(`${lang} ${width}px: four KPI sheets, relevant expense source and retained cash tab PASS`);
+      t.diagnostic(`${lang} ${width}px: vertical waterfalls, donut and cash distributions, account/card amounts, four KPI sheets and focus, no overflow, cash tab retained; 3 ledger requests`);
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+
+const displayReviewOutput = ".local/ledger-dashboard-02e-ui-final-1/captures";
+
+function emptyDashboard(month) {
+  return { ...dashboard(month), periodAvailable: false, cashTrend: [] };
+}
+
+test("UI-FINAL-1 month status, signed shares and cost coverage in KO and VI", { skip: !enabled }, async t => {
+  const base = offlineUiBase();
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH);
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.QA_CHROME_PATH });
+  mkdirSync(displayReviewOutput, { recursive: true });
+  try {
+    for (const lang of ["ko", "vi"]) {
+      const ko = lang === "ko";
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: lang, isMobile: true, hasTouch: true, serviceWorkers: "block" });
+      await context.addCookies([{ url: base, name: "baba_session", value: createServerSessionToken(1), httpOnly: true }]);
+      const page = await context.newPage();
+      const errors = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.clock.setFixedTime(new Date("2026-12-04T06:00:00Z"));
+      const user = { id: 1, role: "owner", name: "QA", language: lang };
+      await page.addInitScript(user => localStorage.setItem("baba_user", JSON.stringify(user)), user);
+      await context.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== base) return route.abort();
+        if (!url.pathname.startsWith("/api/")) return route.continue();
+        assert.equal(route.request().method(), "GET");
+        const month = url.searchParams.get("month");
+        let json = { ok: true, month };
+        switch (url.pathname) {
+          case "/api/admin/ledger":
+            if (month === "2026-07") return route.fulfill({ status: 500, json: { ok: false } });
+            json = month === "2026-06" ? emptyDashboard(month) : dashboard(month);
+            json.summary.cardFeePending = month === "2026-11";
+            if (month === "2026-05") delete json.accrual;
+            if (month === "2026-03") json.summary.expense += 100_000;
+            if (month === "2026-08" || month === "2026-02") {
+              const zero = month === "2026-02";
+              const total = zero ? 0 : 100_000;
+              json.cashReport.actualCashOutflowMovement = total;
+              json.summary.actualCashOutflow = total;
+              json.cashReport.expenseBreakdown = [
+                { id: 21, name: "식자재", amount: total + 1, details: [] },
+                { id: 22, name: "보험", amount: -1, details: [] },
+              ];
+            }
+            break;
+          case "/api/admin/ledger/payroll-cost":
+            if (month === "2026-04") return route.fulfill({ status: 503, json: { ok: false } });
+            json = month === "2026-10"
+              ? { ...json, status: "finalized", amount: 0, adjustment: 0, recognizedAmount: 0 }
+              : { ...json, status: "predicted", amount: 191_430_626, adjustment: 191_430_626, recognizedAmount: 0 };
+            break;
+          case "/api/admin/ledger/rent-contracts": json.residual = { month, rentRecognized: 50_000_000, newReserve: 0 }; break;
+          case "/api/session": json = { authenticated: true, user }; break;
+          case "/api/attendance/leave-pending-summary": json.pendingCount = 0; break;
+        }
+        await route.fulfill({ json });
+      });
+
+      await page.goto(base + "/admin/ledger?month=2026-11", { timeout: 90_000 });
+      const month = page.locator('input[type="month"]');
+      const top = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo" });
+      const donut = page.locator('[data-distribution="donut"]');
+      const dialog = page.getByRole("dialog");
+      const tabs = page.getByRole("navigation", { name: ko ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button");
+      const screenshot = (target, name) => target.screenshot({ path: displayReviewOutput + "/" + lang + "-" + name + ".png", style: fullPageStyle });
+      await top.getByText(ko ? "미마감 · 잠정" : "Chưa chốt · Tạm tính", { exact: true }).waitFor();
+      await donut.locator('[title="635.406.342 ₫"]').waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.getByText(ko ? "미확정 카드수수료는 기존 잠정비용에서 제외" : "Chi phí tạm tính chưa gồm phí thẻ chưa xác nhận").waitFor();
+      await screenshot(donut, "pending-cost");
+      await page.getByRole("region", { name: "KPI" }).getByRole("button").nth(1).tap();
+      for (const amount of ["635.406.342 ₫", "153.113.889 ₫"]) await dialog.getByText(amount, { exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await tabs.nth(1).tap();
+      await page.locator('[data-distribution="bars"]:visible').first().getByRole("button").first().tap();
+      for (const value of [">99,9%", "<0,1%", "775.392.482 ₫"]) await dialog.getByText(value, { exact: true }).waitFor();
+      await screenshot(dialog, "income-shares");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await month.fill("2026-08");
+      await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
+      for (const value of [">100%", ">−0,1%", "-1 ₫"]) await dialog.getByText(value, { exact: true }).waitFor();
+      if (ko) await screenshot(dialog, "signed-shares");
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await month.fill("2026-02");
+      await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
+      assert.equal(await dialog.getByText("—", { exact: true }).count(), 2);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+
+      await month.fill("2026-10");
+      await top.getByText(ko ? "월마감 완료" : "Đã chốt tháng", { exact: true }).waitFor();
+      await tabs.first().tap();
+      await donut.getByText(ko ? "총비용" : "Tổng chi phí", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
+
+      await month.fill("2026-05");
+      await donut.getByText(ko ? "발생비용 구성 자료 없음" : "Thiếu dữ liệu cơ cấu chi phí dồn tích").waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="191.430.626 ₫"]').waitFor();
+
+      await month.fill("2026-04");
+      await donut.getByText(ko ? "급여 산출 불가" : "Không tính được chi phí lương", { exact: true }).waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+      await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
+      if (ko) await screenshot(donut, "missing-payroll");
+
+      await month.fill("2026-03");
+      await donut.getByText(ko ? "비용 구성 합계가 잠정비용과 다름" : "Tổng cơ cấu khác chi phí tạm tính").waitFor();
+
+      await month.fill("2026-12");
+      await donut.getByText(ko ? "카드 정산 자료 조회 불가" : "Không tải được dữ liệu đối soát thẻ").waitFor();
+      await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
+
+      await month.fill("2026-07");
+      const loadError = page.getByRole("alert").filter({ hasText: ko ? "월간 경영 리포트를 불러오지 못했습니다." : "Không thể tải báo cáo quản trị tháng." });
+      await loadError.waitFor();
+      const closeStatus = ko ? /월마감 완료|미마감 · 잠정/ : /Đã chốt tháng|Chưa chốt · Tạm tính/;
+      assert.equal(await top.getByText(closeStatus).count(), 0);
+      await month.fill("2026-06");
+      await top.getByText(ko ? "조회 가능한 월 자료가 없습니다." : "Chưa có dữ liệu cho tháng đã chọn.", { exact: true }).waitFor();
+      assert.equal(await top.getByText(closeStatus).count(), 0);
+      assert.equal(await loadError.count(), 0);
+      assert.equal(await page.locator('[aria-label="KPI"] strong').filter({ hasText: "—" }).count(), 4);
+      await screenshot(top, "empty-month");
+      assert.deepEqual(errors, []);
+      t.diagnostic(lang + " PASS: open/closed/empty/error states; tiny, near 100%, signed and zero-denominator shares; pending, missing and confirmed costs; November totals");
       await context.close();
     }
   } finally {

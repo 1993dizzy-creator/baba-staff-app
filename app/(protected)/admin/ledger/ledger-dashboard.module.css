@@ -110,15 +110,6 @@
   white-space: nowrap;
 }
 
-.kpiMetaRow {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 7px;
-  min-width: 0;
-  min-height: 16px;
-  margin-top: 4px;
-}
 
 .kpiMeta {
   display: block;
@@ -130,7 +121,6 @@
   margin-top: 4px;
 }
 
-/* 18px visual height; the negative margin keeps the 16px meta row so KPI cards do not grow. */
 .kpiDetailButton {
   flex-shrink: 0;
   min-height: 36px;
@@ -195,23 +185,7 @@
   min-width: 0;
 }
 
-.chartList {
-  display: grid;
-  gap: 12px;
-  margin: 14px 0 0;
-  padding: 0;
-  list-style: none;
-}
 
-.chartLabel {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 8px;
-  color: #334155;
-  font-size: 13px;
-  overflow-wrap: anywhere;
-}
 
 .chartLabel strong {
   flex: none;
@@ -219,14 +193,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.chartTrack {
-  display: block;
-  position: relative;
-  height: 9px;
-  margin-top: 4px;
-  border-radius: 4px;
-  background: #eef2f7;
-}
 
 .kpiCardButton,
 .chartButton {
@@ -260,23 +226,8 @@
   outline-offset: 2px;
 }
 
-.chartTrack::before {
-  position: absolute;
-  inset-block: -1px;
-  inset-inline-start: var(--zero, 0%);
-  border-inline-start: 1px solid #94a3b8;
-  content: "";
-}
 
-.chartTrack span {
-  position: absolute;
-  inset-block: 0;
-  border-radius: 4px;
-  background: #315a86;
-}
 
-.chartTrack span[data-tone="up"] { background: #16805a; }
-.chartTrack span[data-tone="down"] { background: #bd5449; }
 
 .reviewList {
   margin: 8px 0 0;
@@ -389,7 +340,8 @@
 }
 
 .breakdownPercent {
-  width: 39px;
+  min-width: 39px;
+  white-space: nowrap;
   color: #6b7280;
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -617,9 +569,6 @@
 }
 
 @media (max-width: 390px) {
-  .kpiAmount {
-    font-size: 14px;
-  }
 
   .breakdownHeader {
     grid-template-columns: minmax(0, 1fr) auto 36px;
@@ -656,3 +605,240 @@
 .accrualGroup[open] > .accrualSummary > span::before { content: "▼"; }
 .accrualSummary > strong { font-weight: 900; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .accrualTechnical { background: #f9fafb; border-radius: 8px; padding: 0 6px; }
+
+.page {
+  --ledger-base: #315a86;
+  --ledger-up: #147153;
+  --ledger-down: #ad403b;
+  --ledger-estimate: #9a570d;
+  padding-bottom: calc(60px + env(safe-area-inset-bottom));
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.monthField { position: relative; min-width: 0; }
+.monthField > span {
+  position: absolute;
+  inset: 0 34px 0 10px;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  font-size: 13px;
+  font-weight: 750;
+  color: #17263c;
+}
+.monthField:focus-within > span { display: none; }
+.monthField:not(:focus-within) input::-webkit-datetime-edit { color: transparent; }
+.monthInput:focus-visible, .kpiDetailButton:focus-visible { outline: 2px solid var(--ledger-base); outline-offset: 2px; }
+.kpiGrid { gap: 8px; }
+.kpiCard { padding: 0; }
+.kpiCardButton {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  height: 100%;
+  padding: 12px;
+  border-radius: inherit;
+  cursor: auto;
+}
+button.kpiCardButton, button.chartButton { cursor: pointer; }
+.kpiLabel { width: 100%; display: flex; justify-content: space-between; align-items: baseline; gap: 4px; color: #475569; }
+.kpiAmount { font-size: clamp(18px, 5vw, 30px); white-space: normal; overflow: visible; color: var(--ledger-base); }
+.kpiMeta { color: #526075; }
+.page [data-tone="up"] { --tone: var(--ledger-up); }
+.page [data-tone="down"] { --tone: var(--ledger-down); }
+.page [data-tone="estimate"] { --tone: var(--ledger-estimate); }
+.page [data-tone="base"] { --tone: var(--ledger-base); }
+.kpiAmount, .cashMeasure strong, .waterfallLabels strong { color: var(--tone, var(--ledger-base)); }
+.detailArrow { color: #436588; font-size: 19px; font-weight: 750; line-height: .75; }
+.kpiDetailButton {
+  min-height: 36px;
+  margin: -5px -3px -5px 0;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
+  color: #315a86;
+  font-size: 12px;
+}
+.kpiCardButton:is(button):hover, .chartButton:is(button):hover, .kpiDetailButton:hover { background: #f1f6fa; }
+.reviewPanel {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  background: #fff8ed;
+  border-radius: 8px;
+}
+.reviewPanel > h2 { font-size: 11px; color: #754513; }
+.reviewList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 17px;
+  margin: 0;
+  padding-inline-start: 14px;
+  color: #714a22;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.reportCard { padding: 13px; box-shadow: none; border-color: #e0e6ed; }
+.sectionHeader { align-items: center; }
+.sectionTitle { color: #17263c; }
+.sectionNote, .empty { color: #5e6e81; }
+.chartNote { margin: 7px 0 0; color: #55677b; font-size: 11px; line-height: 1.5; }
+.tabPanel > .chartNote { margin: 0 3px; }
+.charts { align-items: start; }
+.waterfall {
+  --plot-height: 147px;
+  display: grid;
+  grid-template-columns: 49px minmax(0, 1fr);
+  padding-top: 11px;
+}
+.waterfallAxis { position: relative; height: var(--plot-height); color: #54667b; font-size: 9px; }
+.waterfallAxis > span { position: absolute; right: 4px; transform: translateY(-50%); white-space: nowrap; }
+.waterfallMain { min-width: 0; }
+.waterfallPlot, .waterfallLabels { display: grid; grid-template-columns: repeat(var(--steps), minmax(0, 1fr)); }
+.waterfallPlot { position: relative; height: var(--plot-height); }
+.waterfallGridline, .waterfallZero { position: absolute; width: 100%; border-top: 1px solid #e4ebf2; }
+.waterfallZero { border-color: #aab9c8; }
+.waterfallColumn { position: relative; }
+.waterfallBar {
+  position: absolute;
+  inset-inline: 24%;
+  background: var(--tone, var(--ledger-base));
+  border-radius: 2px;
+}
+.waterfallConnector { position: absolute; inset-inline: 76% -24%; border-top: 1px dashed #879bb1; z-index: 1; }
+.waterfallLabels {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.waterfallLabels > li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding-inline: 2px;
+  text-align: center;
+  line-height: 1.2;
+  color: #52647a;
+  font-size: 9px;
+  overflow-wrap: anywhere;
+}
+.waterfallLabels strong { font-size: 10px; }
+.waterfallLabels small { color: var(--ledger-estimate); font-size: inherit; }
+.distributionList { list-style: none; padding: 0; margin: 0; }
+.distributionList > li + li { border-top: 1px solid #edf1f5; }
+.chartButton {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 3px;
+  min-height: 40px;
+  padding: 5px 3px;
+  cursor: auto;
+}
+button.chartButton { min-height: 44px; }
+.distributionLabel { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: #33485f; overflow-wrap: anywhere; }
+.legendDot { flex: 0 0 8px; height: 8px; border-radius: 50%; }
+.distributionAmount { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+.distributionAmount strong { font-size: 12px; color: #17263c; }
+.distributionAmount small { min-width: 28px; text-align: end; color: #56697f; font-size: 10px; }
+.distributionTrack, .cashMeasureTrack {
+  position: relative;
+  display: block;
+  grid-column: 1 / -1;
+  height: 4px;
+  border-radius: 4px;
+  background: #eaf0f6;
+}
+.distributionTrack > span, .cashMeasureTrack > span {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: inherit;
+  background: var(--tone);
+}
+.distributionTrack[data-signed="true"]::after {
+  position: absolute;
+  inset-block: -1px;
+  inset-inline-start: 50%;
+  border-inline-start: 1px solid #8ca0b6;
+  content: "";
+}
+.donutLayout { display: grid; justify-items: stretch; gap: 8px; }
+.donut {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: 128px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+.donutCenter {
+  display: grid;
+  place-content: center;
+  text-align: center;
+  gap: 3px;
+  width: 75%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #fff;
+  color: #52647a;
+  font-size: 10px;
+}
+.donutCenter > span { max-width: 82px; margin-inline: auto; overflow-wrap: anywhere; }
+.costTotalNote { margin: 0 0 8px; color: #754513; font-size: 11px; line-height: 1.4; }
+.donutCenter strong { color: #17263c; font-size: 15px; }
+.balanceStack { display: flex; overflow: hidden; border-radius: 5px; height: 10px; margin: 4px 0; }
+.cashOverview { display: grid; gap: 8px; }
+.cashMeasure {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  row-gap: 4px;
+  column-gap: 8px;
+  padding: 5px 0;
+  font-size: 12px;
+  color: #475569;
+}
+.cashMeasure strong { font-size: 17px; }
+.cashMeasure small { grid-column: 1 / -1; font-size: 10px; color: #55677b; }
+.cashMeasure:last-child { border-top: 1px solid #e8eef4; }
+.monthTrend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(54px, 1fr));
+  max-width: 660px;
+  gap: 7px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.monthTrend li { min-width: 0; display: grid; gap: 4px; text-align: center; color: #54667b; font-size: 10px; }
+.monthTrend strong { color: #263f5a; font-size: 11px; }
+.monthTrendPlot { height: 68px; position: relative; border-bottom: 1px solid #afbfce; }
+.accrualDisclosure { margin-top: 6px; }
+.accrualDisclosure > summary { min-height: 36px; padding: 8px 0; cursor: pointer; color: #315a86; font-size: 12px; font-weight: 750; }
+.reportEmphasisRow { padding: 10px 8px; margin-bottom: 7px; border: 0; border-radius: 8px; background: #f2f6fa; }
+.reportEmphasisRow .comparisonAmount { font-size: 15px; }
+@media (min-width: 850px) {
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .waterfall { --plot-height: 165px; grid-template-columns: 48px minmax(0, 1fr); }
+  .waterfallLabels > li { font-size: 11px; }
+  .waterfallLabels strong { font-size: 12px; }
+  .donutLayout { grid-template-columns: 120px minmax(0, 1fr); align-items: center; gap: 11px; }
+  .donut { width: 114px; }
+  .cashOverview { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .cashMeasure { align-content: start; }
+  .cashMeasure:last-child { border-top: 0; border-inline-start: 1px solid #e8eef4; padding-inline-start: 12px; }
+}
+@media (min-width: 1100px) {
+  .reportCard { padding: 15px; }
+  .donutLayout { grid-template-columns: 146px minmax(0, 1fr); }
+  .donut { width: 136px; }
+}
+@media (max-width: 360px) {
+  .page { padding-inline: 10px; }
+  .waterfall { grid-template-columns: 43px minmax(0, 1fr); }
+  .waterfallLabels strong { font-size: 9px; }
+  .distributionAmount { gap: 3px; }
+}
