@@ -55,26 +55,24 @@ function isValidSourceRecipeInput(params: {
   );
 }
 
-async function getAuthorizedMapping(
-  mappingIdValue: string,
-  actorUsername: string
-) {
+async function getAuthorizedMapping(mappingIdValue: string) {
+  const auth = await getMappingAdminActor();
+  if (!auth.ok) {
+    return {
+      response: NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      ),
+    };
+  }
+  const actor = auth.actor;
+
   const mappingId = getPositiveInteger(mappingIdValue);
   if (!mappingId) {
     return {
       response: NextResponse.json(
         { ok: false, error: "Invalid mapping id." },
         { status: 400 }
-      ),
-    };
-  }
-
-  const actor = await getMappingAdminActor(actorUsername);
-  if (!actor) {
-    return {
-      response: NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
       ),
     };
   }
@@ -172,15 +170,12 @@ async function serializeRecipes(mappingId: number) {
 }
 
 export async function GET(
-  req: Request,
+  _req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await context.params;
-    const actorUsername = (
-      new URL(req.url).searchParams.get("actorUsername") || ""
-    ).trim();
-    const authorization = await getAuthorizedMapping(id, actorUsername);
+    const authorization = await getAuthorizedMapping(id);
     if ("response" in authorization) return authorization.response;
 
     const recipes = await serializeRecipes(authorization.mappingId);
@@ -214,11 +209,9 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
-    const authorization = await getAuthorizedMapping(id, actorUsername);
+    const authorization = await getAuthorizedMapping(id);
     if ("response" in authorization) return authorization.response;
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     const inventoryItemId = getPositiveInteger(body.inventoryItemId);
     const quantityPerPosUnit = getPositiveNumber(body.quantityPerPosUnit);

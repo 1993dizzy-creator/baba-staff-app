@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -13,9 +14,7 @@ const CATEGORY_GROUP_TYPES = new Set<CategoryGroupType>([
   "uncategorized",
 ]);
 
-function canManageCategoryGroups(role: unknown) {
-  return role === "owner" || role === "master" || role === "manager";
-}
+const CATEGORY_GROUP_MANAGER_ROLES = ["owner", "master", "manager"] as const;
 
 function getString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -60,31 +59,13 @@ function missingCategoryGroupTableResponse() {
   );
 }
 
-async function getAdminActor(actorUsername: string) {
-  if (!actorUsername) return null;
-
-  const { data } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (!data || !canManageCategoryGroups(data.role)) return null;
-  return data;
-}
-
-export async function GET(req: Request) {
+export async function GET() {
   try {
-    const actorUsername = getString(
-      new URL(req.url).searchParams.get("actorUsername")
-    );
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
+    const auth = await requireRole(CATEGORY_GROUP_MANAGER_ROLES);
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
 
@@ -122,8 +103,16 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
+    const auth = await requireRole(CATEGORY_GROUP_MANAGER_ROLES);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername = getString(body.actorUsername);
     const categoryName = getString(body.categoryName);
     const groupType = getString(body.groupType);
 
@@ -138,15 +127,6 @@ export async function POST(req: Request) {
       return NextResponse.json(
         { ok: false, error: "Invalid groupType." },
         { status: 400 }
-      );
-    }
-
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
       );
     }
 

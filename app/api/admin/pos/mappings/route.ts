@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   extractProductChildren,
@@ -93,29 +94,6 @@ const MAPPING_TYPES = new Set<MappingType>([
 const TARGET_TYPES = new Set<TargetType>(["product", "option"]);
 const MANUAL_REVIEW_BLOCKED_REASON =
   "Manual mapping requires administrator review.";
-
-async function getAdminActor(actorUsername: string) {
-  if (!actorUsername) return null;
-
-  const { data } = await supabaseServer
-    .from("users")
-    .select("id, username, role, is_active")
-    .eq("username", actorUsername)
-    .eq("is_active", true)
-    .maybeSingle();
-
-  if (
-    !data ||
-    (data.role !== "owner" &&
-      data.role !== "master" &&
-      data.role !== "manager" &&
-      data.role !== "leader")
-  ) {
-    return null;
-  }
-
-  return data;
-}
 
 function getPositiveNumber(value: unknown, fallback: number) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -638,8 +616,15 @@ function getMappedStatus(params: {
 
 export async function GET(req: Request) {
   try {
+    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+
     const searchParams = new URL(req.url).searchParams;
-    const actorUsername = (searchParams.get("actorUsername") || "").trim();
     const statusFilter = (searchParams.get("status") || "all").trim();
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const includeOptions = searchParams.get("includeOptions") !== "false";
@@ -648,14 +633,6 @@ export async function GET(req: Request) {
       500
     );
     const offset = Math.max(Number(searchParams.get("offset") || 0), 0);
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
-      );
-    }
 
     const productsPromise = fetchAllProducts();
     const mappingsPromise = fetchAllMappings();
@@ -1152,17 +1129,16 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      typeof body.actorUsername === "string" ? body.actorUsername.trim() : "";
-    const actor = await getAdminActor(actorUsername);
-
-    if (!actor) {
+    const auth = await requireRole(["owner", "master", "manager", "leader"]);
+    if (!auth.ok) {
       return NextResponse.json(
-        { ok: false, error: "No permission" },
-        { status: 403 }
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
       );
     }
+    const actor = auth.actor;
+
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     const posProductId = getPositiveInteger(body.posProductId);
     const mappingType =

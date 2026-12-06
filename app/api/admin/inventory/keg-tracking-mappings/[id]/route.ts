@@ -83,15 +83,18 @@ export async function PATCH(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
     const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername = getString(body.actorUsername);
-    const actor = await getMappingAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json({ ok: false, error: "No permission" }, { status: 403 });
-    }
 
     if (!mappingId) {
       return NextResponse.json(
@@ -167,17 +170,17 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
-    const searchParams = new URL(req.url).searchParams;
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
-    const actorUsername =
-      getString(body.actorUsername) || getString(searchParams.get("actorUsername"));
-    const actor = await getMappingAdminActor(actorUsername);
-
-    if (!actor) {
-      return NextResponse.json({ ok: false, error: "No permission" }, { status: 403 });
-    }
 
     if (!mappingId) {
       return NextResponse.json(
