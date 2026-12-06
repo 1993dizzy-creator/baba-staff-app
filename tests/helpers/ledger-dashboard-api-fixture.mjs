@@ -14,7 +14,7 @@ const cardCode = compile('lib/ledger/card-settlement-data.ts');
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if ((columns === 'type,amount,economic_effect_sign,category_id' || columns === 'type,amount,economic_effect_sign,category_id,source_type') || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+    if (['type,amount,economic_effect_sign,category_id', 'type,amount,economic_effect_sign,category_id,source_type', 'id,type,amount,economic_effect_sign,category_id,source_type,business_date'].includes(columns))
       return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
@@ -28,7 +28,7 @@ function queryKind(table, columns, filters) {
 
 // Read-only Supabase double. The default cap, inclusive ranges, filters and
 // multi-column ordering are enforced; shuffled input cannot accidentally pass.
-export function dashboardApi(tables, { failKind, source = readFileSync('app/api/admin/ledger/route.ts','utf8'), denied = false, businessDate = '2026-10-19', movementRelationShape = 'object', revenueProjection } = {}) {
+export function dashboardApi(tables, { failKind, source = readFileSync('app/api/admin/ledger/route.ts','utf8'), denied = false, businessDate = '2026-10-19', movementRelationShape = 'object', revenueProjection, cashEvidence } = {}) {
   const routeCode = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
   const spies = { inventoryDisplay:0, inventoryIssues:0, entries:0, reserveEntries:0 };
   const entriesModule = require('../../lib/ledger/entries.ts');
@@ -85,6 +85,12 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
       return query;
     },
     async rpc(name, args) {
+      if (name === 'ledger_dashboard_cash_projection_v1') {
+        rpcCalls.push({ name, args });
+        return cashEvidence === undefined
+          ? { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name}(p_from, p_end) in the schema cache` } }
+          : { data: Array.isArray(cashEvidence) ? { records: cashEvidence, invalid: 0, review: "pending" } : cashEvidence, error: null };
+      }
       assert.equal(name, 'ledger_revenue_reclass_projection_v1', 'Only the read-only revenue projection is allowed');
       rpcCalls.push({ name, args });
       return revenueProjection === undefined
@@ -119,7 +125,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
       },
     },
   };
-  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'accrual-report', 'effective-revenue', 'effective-revenue-read', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
+  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'dashboard-cash-classification', 'accrual-report', 'effective-revenue', 'effective-revenue-read', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'supplier-prepayments']) {
     dependencies['@/lib/ledger/' + name] = require('../../lib/ledger/' + name + '.ts');
   }
   dependencies['@/lib/partners/emoji'] = require('../../lib/partners/emoji.ts');
@@ -141,6 +147,7 @@ function splitColumns(columns) {
   parts.push(columns.slice(start));return parts;
 }
 function project(row,columns) {
+  if (columns === "month,funds:summary_snapshot->funds->accounts") return { month: row.month, funds: row.summary_snapshot?.funds?.accounts };
   if(row==null)return row;if(Array.isArray(row))return row.map(r=>project(r,columns));
   const output={};for(const column of splitColumns(columns)){if(column==='*')return structuredClone(row);const open=column.indexOf('('),head=open<0?column:column.slice(0,open),key=head.split(':')[0].split('!')[0];if(Object.hasOwn(row,key))output[key]=open<0?row[key]:project(row[key],column.slice(open+1,-1));}return output;
 }

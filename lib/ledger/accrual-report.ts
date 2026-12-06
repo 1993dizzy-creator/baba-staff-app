@@ -24,6 +24,8 @@ export type AccrualCategory = {
 };
 
 export type AccrualProfitRow = {
+  id?: number | string;
+  business_date?: string;
   type: string;
   amount: number | string;
   economic_effect_sign?: number | string | null;
@@ -54,7 +56,7 @@ export type AccrualCloseSnapshot = {
 } | null | undefined;
 
 export type AccrualAmountRow = { id: number; name: string; amount: number };
-export type AccrualExpenseRow = AccrualAmountRow & { details: AccrualAmountRow[] };
+export type AccrualExpenseRow = AccrualAmountRow & { details: AccrualAmountRow[]; transactions?: Array<{ id: string; businessDate?: string; amount: number }> };
 export type AccrualTechnicalItem = { id: number; date: string; name: string; amount: number; correctionOfId: number | null };
 export type AccrualRevenueAdjustment = {
   id: number;
@@ -161,6 +163,15 @@ export function buildAccrualExpenseRows(
       row.detailMap.set(detail.id, item);
     }
     tops.set(topKey, row);
+  }
+  const technicalIds = new Set(technicalRows.flatMap(row => row.id == null ? [] : [String(row.id)]));
+  for (const row of profitRows) {
+    if (!EXPENSE_TYPES.has(row.type) || row.id == null || technicalIds.has(String(row.id))) continue;
+    const path = row.category_id == null ? [] : categoryPath(Number(row.category_id), byId);
+    const valid = path[0]?.kind === "expense" ? path : [];
+    const group = tops.get(valid.length ? Number(valid.at(-1)?.id) : UNCATEGORIZED.id);
+    if (!group) continue;
+    (group.transactions ??= []).push({ id: String(row.id), businessDate: row.business_date, amount: signed(row) });
   }
   return [...tops.values()]
     .map(({ detailMap, ...row }) => ({

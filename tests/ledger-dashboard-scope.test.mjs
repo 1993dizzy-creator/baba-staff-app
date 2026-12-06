@@ -95,7 +95,7 @@ test('November dashboard and entries reconcile the actual source types before, a
  assert.equal(entries.entries.find(entry => entry.transactionId === 5397)?.amount, 2156200);
  assert.deepEqual(dashboard.cashReport.reclassifiedFundMovements, { incoming: 3_759_400, outgoing: 1_124_900 });
  assert.equal(JSON.stringify(tables), original);
- assert.deepEqual(api.rpcCalls.map(call => call.args), Array(6).fill({ p_from: '2026-11-01', p_to: '2026-11-30' }));
+ assert.deepEqual(api.rpcCalls.filter(call => call.name === 'ledger_revenue_reclass_projection_v1').map(call => call.args), Array(6).fill({ p_from: '2026-11-01', p_to: '2026-11-30' }));
  t.diagnostic(JSON.stringify({ before, applied: operating(entries), reversed: operating(reversedEntries) }));
 });
 
@@ -193,6 +193,7 @@ test('dashboard keeps authentication/month validation and default/accounts modes
 });
 
 test('only the dashboard opts into the compact scope; existing helper formulas remain the report boundary',()=>{
- const page=readFileSync('app/(protected)/admin/ledger/page.tsx','utf8');assert.equal((page.match(/scope=dashboard/g)||[]).length,2);
+ const page=readFileSync('app/(protected)/admin/ledger/page.tsx','utf8');assert.equal((page.match(/scope=dashboard/g)||[]).length,1);
+ assert.match(page,/scope=card-rate/);
  for(const page of ['app/(protected)/admin/ledger/entries/page.tsx','app/(protected)/admin/ledger/settings/page.tsx'])assert.ok(!readFileSync(page,'utf8').includes('scope=dashboard'));
 });

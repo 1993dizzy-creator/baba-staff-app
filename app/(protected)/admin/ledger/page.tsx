@@ -1,8 +1,7 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import Container from "@/components/Container";
 import DashboardDetailRow from "@/components/ledger/DashboardDetailRow";
 import { buildDashboardDetailEmoji } from "@/lib/ledger/dashboard-detail-emoji";
 import SalesReceiptDetails from "@/components/ledger/SalesReceiptDetails";
@@ -18,12 +17,15 @@ import {
 import { ledgerMonthHref, selectedLedgerMonth } from "@/lib/ledger/month-query";
 import {
   buildProvisionalOperatingProfit,
+  type CardSettlementSource,
   type ProvisionalOperatingProfit,
 } from "@/lib/ledger/provisional-operating-profit";
 import type { LedgerPayrollCost } from "@/lib/ledger/payroll-cost";
 import { useLanguage } from "@/lib/language-context";
 import { calculateOperatingResidual } from "@/lib/ledger/operating-residual";
 import { rentText } from "@/lib/ledger/rent-text";
+import { compactLedgerMoney } from "@/lib/ledger/dashboard-money";
+import { Composition, Waterfall } from "./DashboardCharts";
 import styles from "./ledger-dashboard.module.css";
 
 const text = {
@@ -261,6 +263,13 @@ const vietnameseCategoryNames: Record<string, string> = {
   "급여/인건비": "Lương/nhân sự",
   "보험·복리후생": "Bảo hiểm·phúc lợi",
   "보험": "Bảo hiểm",
+  "식자재": "Nguyên liệu",
+  "전월 급여 지급": "Chi lương tháng trước",
+  "당월 가불 지급": "Tạm ứng lương trong tháng",
+  "보험 실제 납부": "Bảo hiểm đã đóng",
+  "거래처 지급 · 연결 확인 필요": "Chi nhà cung cấp · Chờ xác nhận liên kết",
+  "거래처 지급 차액": "Chênh lệch chi nhà cung cấp",
+  "정산 할인": "Chiết khấu thanh toán",
   "복리후생": "Phúc lợi",
   "직원 식대": "Tiền ăn nhân viên",
   "직원 주거비": "Nhà ở nhân viên",
@@ -277,7 +286,7 @@ type ProvisionalSources = {
 type DashboardState = {
   month: string;
   current: DashboardLedgerData;
-  previous: DashboardLedgerData;
+  previousCard: CardSettlementSource | null;
   provisional: ProvisionalSources;
 };
 
@@ -303,13 +312,14 @@ type DashboardReportData = ReturnType<typeof buildDashboardReport>;
 type DashboardText = (typeof text)["ko"] | (typeof text)["vi"];
 
 const money = (amount: number) =>
-  `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 }).format(Math.round(amount))} ₫`;
+  `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(amount)} ₫`;
 
 const categoryLabel = (name: string, lang: "ko" | "vi") => lang === "vi" ? vietnameseCategoryNames[name] ?? name : name;
 const share = (amount: number, total: number) => total === 0 ? 0 : (amount / Math.abs(total)) * 100;
 function LedgerDashboardContent() {
   const { lang } = useLanguage();
   const copy = text[lang];
+  const [activeTab, setActiveTab] = useState<"profit" | "cash">("profit");
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -325,33 +335,22 @@ function LedgerDashboardContent() {
   useEffect(() => {
     const controller = new AbortController();
     const requestSequence = ++requestSequenceRef.current;
-    setLoading(true);
-    setError(false);
     void (async () => {
+      await Promise.resolve();
+      if (controller.signal.aborted) return;
+      setLoading(true);
+      setError(false);
       try {
         // The payroll engine loads independently of the ledger and cash report.
         const payrollPromise = loadPayrollCost(month, controller.signal);
-        const [currentResponse, previousResponse] = await Promise.all([
-          fetch(`/api/admin/ledger?month=${month}&scope=dashboard`, { cache: "no-store", signal: controller.signal }),
-          fetch(`/api/admin/ledger?month=${previousMonth}&scope=dashboard`, { cache: "no-store", signal: controller.signal }),
-        ]);
-        const [currentBody, previousBody] = await Promise.all([
-          currentResponse.json(),
-          previousResponse.json(),
-        ]);
-        if (!currentResponse.ok || !previousResponse.ok) {
-          throw new Error("DASHBOARD_LOAD_FAILED");
-        }
-        if (
-          controller.signal.aborted ||
-          requestSequence !== requestSequenceRef.current ||
-          currentBody.month !== month ||
-          previousBody.month !== previousMonth
-        ) return;
+        const response = await fetch(`/api/admin/ledger?month=${month}&scope=dashboard`, { cache: "no-store", signal: controller.signal });
+        const currentBody: DashboardLedgerData & { ok?: boolean } = await response.json();
+        if (!response.ok || currentBody.ok !== true || currentBody.month !== month) throw new Error("DASHBOARD_LOAD_FAILED");
+        if (controller.signal.aborted || requestSequence !== requestSequenceRef.current) return;
         setDashboardState({
           month,
-          current: currentBody as DashboardLedgerData,
-          previous: previousBody as DashboardLedgerData,
+          current: currentBody,
+          previousCard: null,
           provisional: { payroll: null, payrollLoading: true },
         });
         void payrollPromise.then(payroll => {
@@ -360,6 +359,15 @@ function LedgerDashboardContent() {
             ? { ...state, provisional: { ...state.provisional, payroll, payrollLoading: false } }
             : state);
         });
+        if (isCurrentMonth && buildProvisionalOperatingProfit({
+          isCurrentMonth, summary: currentBody.summary, payroll: null, currentCard: currentBody.cardEstimateInputs ?? null, previousCard: null,
+        }).cardStatus === "rate_unavailable") {
+          void loadOptionalMonthBody(`/api/admin/ledger?month=${previousMonth}&scope=card-rate`, previousMonth, controller.signal,
+            body => body.cardEstimateInputs as CardSettlementSource).then(previousCard => {
+            if (controller.signal.aborted || requestSequence !== requestSequenceRef.current) return;
+            setDashboardState(state => state?.month === month ? { ...state, previousCard } : state);
+          });
+        }
       } catch (cause) {
         if ((cause as Error).name !== "AbortError" && requestSequence === requestSequenceRef.current) setError(true);
       } finally {
@@ -370,11 +378,11 @@ function LedgerDashboardContent() {
       controller.abort();
       requestSequenceRef.current += 1;
     };
-  }, [month, previousMonth]);
+  }, [month, previousMonth, isCurrentMonth]);
 
   const report = useMemo(
     () => dashboardState?.month === month
-      ? buildDashboardReport(dashboardState.current, dashboardState.previous)
+      ? buildDashboardReport(dashboardState.current)
       : null,
     [dashboardState, month],
   );
@@ -386,7 +394,7 @@ function LedgerDashboardContent() {
         payroll: dashboardState.provisional.payroll,
         payrollLoading: dashboardState.provisional.payrollLoading,
         currentCard: dashboardState.current.cardEstimateInputs ?? null,
-        previousCard: dashboardState.previous.cardEstimateInputs ?? null,
+        previousCard: dashboardState.previousCard,
       })
       : null,
     [dashboardState, month, isCurrentMonth],
@@ -399,13 +407,15 @@ function LedgerDashboardContent() {
     router.push(ledgerMonthHref(pathname, searchParams.toString(), nextMonth), { scroll: false });
   }
 
-  return <Container noPaddingTop><main className={styles.page}>
+  return <main className={styles.page}>
     <section className={styles.monthCard} aria-label={copy.monthInput}>
       <div className={styles.monthNavigation}>
         <button type="button" className={styles.monthButton} onClick={() => selectMonth(shiftLedgerMonth(month, -1))} aria-label={copy.previousMonth}>{lang === "vi" ? "Trước" : "이전"}</button>
         <input className={styles.monthInput} aria-label={copy.monthInput} type="month" value={month} onChange={(event) => selectMonth(event.target.value)} />
         <button type="button" className={styles.monthButton} onClick={() => selectMonth(shiftLedgerMonth(month, 1))} aria-label={copy.nextMonth}>{lang === "vi" ? "Sau" : "다음"}</button>
       </div>
+      {dashboardState?.month === month ? <p className={styles.monthStatus}>{dashboardState.current.fundsView.mode === "closed_snapshot"
+        ? (lang === "ko" ? "월마감 완료" : "Đã chốt tháng") : (lang === "ko" ? "미마감 · 잠정" : "Chưa chốt · Tạm tính")}</p> : null}
     </section>
 
     {error ? <section role="alert" className={`${styles.statusCard} ${styles.error}`}>{copy.error}</section> : null}
@@ -415,6 +425,9 @@ function LedgerDashboardContent() {
       copy={copy}
       lang={lang}
       fundsMode={dashboardState.current.fundsView.mode}
+      data={dashboardState.current}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
       report={report}
       month={month}
       detailEmoji={buildDashboardDetailEmoji(dashboardState.current)}
@@ -428,14 +441,15 @@ function LedgerDashboardContent() {
         return next;
       })}
     /> : null}
-  </main></Container>;
+  </main>;
 }
 
-function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, salesReceiptExplanation, operatingResult, accrual, expandedExpenses, onToggleExpense }: {
+function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, month, salesReceiptExplanation, operatingResult, accrual, expandedExpenses, onToggleExpense, activeTab, setActiveTab }: {
   detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>;
   copy: DashboardText;
   lang: "ko" | "vi";
   fundsMode: DashboardLedgerData["fundsView"]["mode"];
+  data: DashboardLedgerData;
   report: DashboardReportData;
   month: string;
   salesReceiptExplanation: DashboardLedgerData["salesReceiptExplanation"];
@@ -443,35 +457,207 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
   accrual: DashboardLedgerData["accrual"];
   expandedExpenses: Set<number>;
   onToggleExpense: (id: number) => void;
+  activeTab: "profit" | "cash";
+  setActiveTab: (tab: "profit" | "cash") => void;
 }) {
-  const [operatingDetailOpen, setOperatingDetailOpen] = useState(false);
-  const detailButtonRef = useRef<HTMLButtonElement>(null);
-  const detailButton = <button ref={detailButtonRef} type="button" className={styles.kpiDetailButton} aria-haspopup="dialog" onClick={() => setOperatingDetailOpen(true)}>{copy.detail} ›</button>;
+  type Sheet = "sales" | "profit" | "funds" | "cash" | "expense";
+  const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [expenseIndex, setExpenseIndex] = useState(0);
+  const returnFocusRef = useRef<HTMLButtonElement>(null);
+  const open = (target: Sheet, event: MouseEvent<HTMLButtonElement>) => {
+    returnFocusRef.current = event.currentTarget;
+    setSheet(target);
+  };
+  const close = () => setSheet(null);
+  const detailButton = <button type="button" className={styles.kpiDetailButton} aria-haspopup="dialog" onClick={event => open("profit", event)}>{copy.detail} ›</button>;
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  const { cashFlow } = report;
+  const periodAvailable = data.periodAvailable !== false;
+  const managementProfit = periodAvailable ? operatingResult.operatingProfit : null;
+  const closingLabel = fundsMode === "live" ? copy.balance : copy.monthEndBalance;
+  const salesLabel = label("당월 판매매출", "Doanh thu bán hàng tháng");
+  const changeLabel = label("당월 자금 증감", "Biến động quỹ trong tháng");
+  const salesAmount = periodAvailable ? data.summary.salesIncome ?? data.summary.income - data.summary.otherIncome : null;
+  const funds = data.accounts.filter(account => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing");
+  const hasFunds = periodAvailable && funds.length > 0 && funds.every(account => Number.isFinite(account.balance) && Number.isFinite(account.openingBalance));
+  const margin = managementProfit === null || operatingResult.recognizedRevenue <= 0 ? null
+    : managementProfit / operatingResult.recognizedRevenue * 100;
+  const percent = margin === null ? "—" : `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(margin)}%`;
+  const profitPending = operatingResult.mode === "provisional" || data.insuranceReview;
+  const neg = (amount: number | null) => amount === null ? null : -amount;
+  const cashSteps = [
+    { label: copy.openingBalance, amount: cashFlow.openingBalance, total: true },
+    { label: copy.receivedIncome, amount: cashFlow.receivedIncome },
+    { label: copy.cashExpense, amount: -cashFlow.actualCashOutflow },
+    ...(cashFlow.reclassifiedMovements ? [{ label: label("매출 재분류 자금", "Dòng tiền phân loại lại"), amount: cashFlow.reclassifiedMovements.incoming - cashFlow.reclassifiedMovements.outgoing }] : []),
+    { label: copy.investment, amount: cashFlow.investmentCashFlow },
+    { label: copy.otherAdjustment, amount: cashFlow.otherFundAdjustment },
+    { label: closingLabel, amount: cashFlow.closingBalance, total: true },
+  ];
+  const expenseRows = [
+    ...(accrual?.expenses ?? []).map(row => ({ label: categoryLabel(row.name, lang), amount: row.amount })),
+    ...(accrual?.technical.total ? [{ label: copy.technicalCorrections, amount: accrual.technical.total }] : []),
+    ...(operatingResult.cardAttributionAdjustment ? [{ label: copy.cardAttribution, amount: operatingResult.cardAttributionAdjustment }] : []),
+    ...(operatingResult.payrollAdjustment ? [{ label: copy.payrollAdjustment, amount: operatingResult.payrollAdjustment }] : []),
+    ...(operatingResult.estimatedCardFee ? [{ label: copy.cardFeeEstimate, amount: operatingResult.estimatedCardFee }] : []),
+  ];
+  const selectedExpense = expenseRows[expenseIndex];
+  const selectedGroup = accrual?.expenses[expenseIndex];
+  const cashReview = data.cashClassification?.status ?? (!data.cashClassification?.installed ? "unavailable" :
+    data.cashClassification.invalid > 0 ? "review_required" : data.cashClassification.applied > 0 ? "partial" : "unregistered");
+  const reviewLabel = {
+    unavailable: label("실제 수납·지급 분류 계약 미설치", "Chưa cài đặt phân loại thu chi thực tế."),
+    unregistered: label("분류 미등록 · 월 검토 대기", "Chưa đăng ký phân loại · Chờ rà soát tháng."),
+    partial: label("분류 일부 반영 · 월 검토 대기", "Đã áp dụng một phần phân loại · Chờ rà soát tháng."),
+    review_required: label("분류 증빙 또는 월 검토 상태 확인 필요", "Cần kiểm tra chứng từ phân loại hoặc trạng thái rà soát tháng."),
+    complete: label("수납·지급 분류 검토 완료", "Đã rà soát phân loại thu chi."),
+    not_required: label("월 검토 완료 · 추가 분류 없음", "Đã rà soát tháng · Không cần phân loại bổ sung."),
+  }[cashReview];
+  const footer = <button type="button" className={styles.sheetCloseButton} onClick={close}>{copy.close}</button>;
   return <>
     <section className={styles.kpiGrid} aria-label="KPI">
-      <KpiCard icon="📈" label={copy.cashDifference} amount={report.kpis.cashDifference} {...signedTrend(report.kpis.cashDifferenceChange, copy)} />
-      <KpiCard icon="📊" label={copy.managementProfit} amount={operatingResult.operatingProfit} formatAmount={exactMoney}
-        note={operatingResult.payroll.status === "loading" ? copy.checking : operatingResult.needsCheck ? copy.needsCheck : operatingResult.mode === "provisional" ? copy.provisional : undefined}
-        action={detailButton} />
+      <KpiCard icon="📈" label={salesLabel} amount={salesAmount} onClick={periodAvailable ? event => open("sales", event) : undefined} />
+      <KpiCard icon="📊" label={copy.managementProfit} amount={managementProfit}
+        note={operatingResult.payroll.status === "loading" ? copy.checking : operatingResult.operatingProfit === null ? copy.needsCheck : profitPending ? copy.provisional : undefined}
+        onClick={periodAvailable ? event => open("profit", event) : undefined} />
+      <KpiCard icon="💵" label={closingLabel} amount={hasFunds ? cashFlow.closingBalance : null} onClick={hasFunds ? event => open("funds", event) : undefined} />
+      <KpiCard icon="↕" label={changeLabel} amount={hasFunds ? cashFlow.closingBalance - cashFlow.openingBalance : null} signed
+        onClick={periodAvailable ? event => open("cash", event) : undefined} />
     </section>
 
-    <OperatingResidualCard month={month} lang={lang} operatingProfit={operatingResult.operatingProfit} />
+    <nav className={styles.tabs} aria-label={label("장부 대시보드", "Bảng điều hành sổ quỹ")}>
+      <button type="button" aria-pressed={activeTab === "profit"} onClick={() => setActiveTab("profit")}>{label("경영 손익", "Kết quả kinh doanh")}</button>
+      <button type="button" aria-pressed={activeTab === "cash"} onClick={() => setActiveTab("cash")}>{copy.cashFlow}</button>
+    </nav>
 
-    {operatingDetailOpen ? <OperatingProfitSheet copy={copy} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={detailButtonRef} onClose={() => setOperatingDetailOpen(false)} /> : null}
+    <div hidden={activeTab !== "profit"} className={styles.tabPanel}>
+      <div className={styles.charts}>
+        <Waterfall title={copy.managementProfit} rows={[
+          { label: label("총 발생수입", "Tổng thu nhập dồn tích"), amount: periodAvailable ? operatingResult.recognizedRevenue : null, total: true },
+          { label: copy.ledgerExpense, amount: periodAvailable ? neg(operatingResult.recognizedExpense) : null },
+          ...(operatingResult.payrollAdjustment !== 0 ? [{ label: copy.payrollAdjustment, amount: neg(operatingResult.payrollAdjustment) }] : []),
+          ...(operatingResult.estimatedCardFee !== null ? [{ label: copy.cardFeeEstimate, amount: -operatingResult.estimatedCardFee }] : []),
+          { label: copy.managementProfit, amount: managementProfit, total: true },
+        ]} />
+        <Composition title={label("발생 비용 구성", "Cơ cấu chi phí dồn tích")} rows={expenseRows.map((row, index) => ({
+          ...row, onClick: event => { setExpenseIndex(index); open("expense", event); },
+        }))} empty={copy.empty} />
+      </div>
+      <div className={styles.charts}>
+        <section className={styles.reportCard}>
+          <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{label("손익률", "Biên lợi nhuận")}</h2><strong>{percent}</strong>{periodAvailable ? detailButton : null}</div>
+          <p className={styles.sectionNote}>{label("월별 매출·손익 추이는 동일 기준 확인 후 제공", "Xu hướng doanh thu và lợi nhuận sẽ hiển thị khi có cùng cơ sở so sánh.")}</p>
+        </section>
+        <OperatingResidualCard month={month} lang={lang} operatingProfit={managementProfit} />
+      </div>
+      {periodAvailable && accrual ? <AccrualCheckCard copy={copy} lang={lang} accrual={accrual} managementProfit={managementProfit} /> : null}
+    </div>
 
+    {activeTab === "cash" ? <div className={styles.tabPanel}>
+      <div className={styles.charts}>
+        <Waterfall title={copy.cashFlow} rows={hasFunds ? cashSteps : cashSteps.map(row => ({ ...row, amount: null }))} />
+        <Composition title={label("계좌별 보유금", "Số dư theo tài khoản")} rows={(hasFunds ? funds : []).map(account => ({
+          label: account.display_name ?? account.code ?? account.type, amount: account.balance,
+        }))} empty={copy.empty} />
+      </div>
+      <div className={styles.charts}>
+        <section className={styles.reportCard}>
+          <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{copy.cashDifference}</h2>
+            {periodAvailable ? <button type="button" className={styles.kpiDetailButton} aria-haspopup="dialog" onClick={event => open("cash", event)}>{copy.detail} ›</button> : null}
+          </div>
+          <p className={styles.chartLabel}><strong>{compactLedgerMoney(periodAvailable ? report.kpis.cashDifference : null)}</strong></p>
+          {hasFunds && Math.abs(cashFlow.reconciliationDifference) >= 0.0005
+            ? <p className={styles.sectionNote}>{copy.reconciliationWarning} {signedMoney(cashFlow.reconciliationDifference)}</p> : null}
+          {data.cardDepositDifference ? <p className={styles.sectionNote}>{label("카드 입금 자금 이동과 정산기록 차이", "Chênh lệch tiền thẻ giữa sổ quỹ và đối soát")}</p> : null}
+          <AccrualLine label={label("월말 카드 정산대기", "Dư thẻ chờ đối soát cuối tháng")} value={compactLedgerMoney(periodAvailable ? data.cardPending?.monthEnd : null)} />
+          <AccrualLine label={label("현재 당월 매출 미정산 원금", "Gốc doanh thu thẻ tháng này còn chờ đối soát")} value={compactLedgerMoney(periodAvailable ? data.cardPending?.outstanding : null)} />
+        </section>
+        <Composition title={label("월별 마감 보유금", "Số dư quỹ đã chốt theo tháng")}
+          rows={(data.cashTrend ?? []).map(point => ({ label: point.month, amount: point.balance }))}
+          empty={label("비교 가능한 마감 보유금 없음", "Chưa có số dư đã chốt để so sánh")} />
+      </div>
+    </div> : null}
+
+    {!periodAvailable ? <p className={styles.statusCard}>{label("조회 가능한 월 자료가 없습니다.", "Chưa có dữ liệu cho tháng đã chọn.")}</p> : null}
+    {periodAvailable && (data.insuranceReview || profitPending || data.cashClassification) ? <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{!data.insuranceReview && !profitPending && (cashReview === "complete" || cashReview === "not_required")
+        ? label("수납·지급 분류 상태", "Trạng thái phân loại thu chi") : copy.needsCheck}</h2>
+      <ul className={styles.reviewList}>
+        {data.insuranceReview ? <li>{label("보험 귀속월 확인 필요 · 납부액 유지, 비용 상계 미반영", "Cần xác nhận tháng bảo hiểm. Khoản chi được giữ nguyên, chưa bù trừ chi phí.")}</li> : null}
+        {profitPending && operatingResult.cardStatus !== "settled" ? <li>{copy.cardFeePendingNote}</li> : null}
+        {operatingResult.payroll.status === "review_required" || operatingResult.payroll.status === "unavailable" ? <li>{copy.payrollReview}</li> : null}
+        {data.cashClassification ? <li data-cash-review={cashReview}>{reviewLabel}</li> : null}
+        {data.cashClassification?.revenueConflicts ? <li>{label("매출 재분류와 실제 자금 이동 불일치", "Phân loại lại doanh thu chưa khớp dòng tiền thực tế.")}</li> : null}
+      </ul>
+    </section> : null}
+
+    {sheet === "profit" ? <OperatingProfitSheet copy={copy} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close} /> : null}
+
+    {sheet === "sales" ? <BarSheet kind="full" compact trapFocus title={salesLabel} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <ReportValue label={label("POS 판매매출", "Doanh thu bán hàng POS")} amount={data.salesBreakdown?.pos ?? null} />
+      <ReportValue label={label("추가 판매매출", "Doanh thu bán hàng bổ sung")} amount={data.salesBreakdown?.additional ?? null} />
+      <ReportValue label={label("판매매출 재분류", "Doanh thu bán hàng đã phân loại lại")} amount={data.salesBreakdown?.reclassified ?? null} />
+      <ReportValue label={salesLabel} amount={salesAmount} total />
+      {accrual?.revenueAdjustments.map(row => <ReportValue key={row.id} label={row.name} amount={row.amount} />)}
+    </BarSheet> : null}
+    {sheet === "funds" ? <BarSheet kind="full" compact trapFocus title={closingLabel} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      {funds.map((account, index) => <ReportValue key={account.code ?? index} label={account.display_name ?? account.code ?? account.type} amount={account.balance} />)}
+      <ReportValue label={closingLabel} amount={cashFlow.closingBalance} total />
+    </BarSheet> : null}
+    {sheet === "expense" && selectedExpense ? <BarSheet kind="full" compact trapFocus title={selectedExpense.label} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <ReportValue label={selectedExpense.label} amount={selectedExpense.amount} total />
+      {selectedGroup ? <ExpenseCompositionDetail group={selectedGroup} lang={lang} month={month} /> :
+        selectedExpense.label === copy.technicalCorrections ? accrual?.technical.items.map(item =>
+          <ReportValue key={item.id} label={item.name} amount={item.amount} />) :
+          <div className={styles.comparisonList}>
+            <ReportValue label={copy.payrollCompanyTotal} amount={operatingResult.payroll.amount} />
+            <ReportValue label={copy.payrollRecognized} amount={operatingResult.payroll.recognizedAmount} />
+            <ReportValue label={copy.payrollAdjustment} amount={operatingResult.payrollAdjustment} />
+            <ReportValue label={copy.cardAttribution} amount={operatingResult.cardAttributionAdjustment} />
+            <ReportValue label={copy.cardFeeEstimate} amount={operatingResult.estimatedCardFee} />
+          </div>}
+    </BarSheet> : null}
+    {sheet === "cash" ? <BarSheet kind="full" compact trapFocus title={copy.cashFlow} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
     <BreakdownCard icon="📊" title={copy.incomeComposition} total={report.kpis.income} rows={report.income} detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={report.kpis.incomeChange} month={month} salesReceiptExplanation={salesReceiptExplanation} />
 
     <section className={styles.reportCard}>
       <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">📉</span>{copy.expenseComposition}<CompositionChange change={report.kpis.expenseChange} /></h2><strong className={styles.sectionTotal}>{money(report.kpis.expense)}</strong></div>
       {report.expenses.length ? <div className={styles.breakdownList}>{report.expenses.map((row) => <ExpenseRow detailEmoji={detailEmoji} key={row.id} row={row} total={report.kpis.expense} lang={lang} newLabel={copy.newItem} expanded={expandedExpenses.has(row.id)} onToggle={() => onToggleExpense(row.id)} />)}</div> : <p className={styles.empty}>{copy.empty}</p>}
     </section>
+    {data.cashReceiptEvidence?.length ? <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("수납·지급 제외 근거", "Chứng từ loại trừ khỏi thu chi")}</h2>
+      {data.cashReceiptEvidence.map(row => <div key={row.transactionId}>
+        <ReportValue label={`${row.kind === "noncash_writeoff" ? label("비현금 외상포기", "Xóa nợ phi tiền mặt") : label("정산 할인", "Chiết khấu thanh toán")} #${row.transactionId} ↔ #${row.relatedId} · ${label("감사", "Kiểm toán")} #${row.auditId}`}
+          amount={-row.amount} />
+        {row.paymentBeforeDiscount !== undefined
+          ? <ReportValue label={label("할인 후 실제 지급", "Đã chi sau chiết khấu")} amount={row.paymentBeforeDiscount - row.amount} />
+          : <ReportValue label={label("실제 수납·지급", "Thực thu và thực chi")} amount={0} />}
+      </div>)}
+    </section> : null}
+    {data.cardPending ? <section className={styles.reportCard}>
+      <ReportValue label={label("월말 카드 정산대기", "Dư thẻ chờ đối soát cuối tháng")} amount={data.cardPending.monthEnd} />
+      <ReportValue label={label("현재 당월 매출 미정산 원금", "Gốc doanh thu thẻ tháng này còn chờ đối soát")} amount={data.cardPending.outstanding} />
+    </section> : null}
+    {data.cardDepositDifference ? <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("카드 입금 차이 확인", "Kiểm tra chênh lệch tiền thẻ")}</h2>
+      <ReportValue label={label("장부 자금 이동", "Tiền thực nhận theo sổ quỹ")} amount={data.cardDepositDifference.movement} />
+      <ReportValue label={label("카드 정산 기록", "Tiền theo hồ sơ đối soát")} amount={data.cardDepositDifference.reconciliation} />
+    </section> : null}
+    {data.cashClassification?.applied && data.cashReport.reclassifiedFundMovements ? <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("매출 재분류 산출 근거", "Cơ sở phân loại lại doanh thu")}</h2>
+      <p className={styles.sectionNote}>{[
+        copy.reclassifiedSalesNote(money(data.summary.reclassifiedFundSales ?? 0)),
+        data.summary.paymentSwitchReceipts ? copy.paymentSwitchNote(money(data.summary.paymentSwitchReceipts)) : null,
+        data.summary.balanceAdjustmentRemainder ? copy.balanceAdjustmentNote(signedMoney(data.summary.balanceAdjustmentRemainder)) : null,
+      ].filter(Boolean).join(" · ")}</p>
+    </section> : null}
 
     <section className={styles.reportCard}>
       <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">💵</span>{copy.cashFlow}</h2></div>
       <div className={styles.cashFlow}>
         <div className={styles.cashBalance}><span>{copy.openingBalance}</span><strong>{money(report.cashFlow.openingBalance)}</strong></div>
         <div className={styles.cashArrow}>↓</div>
-        <CashLine sign="+" label={copy.receivedIncome} amount={report.cashFlow.receivedIncome} positive />
+        <CashLine sign={report.cashFlow.receivedIncome < 0 ? "−" : "+"} label={copy.receivedIncome} amount={Math.abs(report.cashFlow.receivedIncome)} positive={report.cashFlow.receivedIncome >= 0} />
         {report.cashFlow.reclassifiedMovements ? <>
           <CashLine sign="+" label={copy.reclassifiedIncoming} amount={report.cashFlow.reclassifiedMovements.incoming} positive />
           {report.cashFlow.reclassifiedMovements.outgoing > 0 ? <CashLine sign="−" label={copy.reclassifiedOutgoing} amount={report.cashFlow.reclassifiedMovements.outgoing} /> : null}
@@ -481,25 +667,18 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, report, month, sa
             report.cashFlow.balanceAdjustmentRemainder ? copy.balanceAdjustmentNote(money(report.cashFlow.balanceAdjustmentRemainder)) : null,
           ].filter(Boolean).join(" · ")}</p>
         </> : null}
-        <CashLine sign="−" label={copy.cashExpense} amount={report.cashFlow.actualCashOutflow} />
+        <CashLine sign={report.cashFlow.actualCashOutflow < 0 ? "+" : "−"} label={copy.cashExpense} amount={Math.abs(report.cashFlow.actualCashOutflow)} />
+        <ReportValue label={copy.cashDifference} amount={report.kpis.cashDifference} />
         <CashLine sign={report.cashFlow.investmentCashFlow < 0 ? "−" : "+"} label={copy.investment} amount={Math.abs(report.cashFlow.investmentCashFlow)} positive={report.cashFlow.investmentCashFlow >= 0} />
         <CashLine sign={report.cashFlow.otherFundAdjustment < 0 ? "−" : "+"} label={copy.otherAdjustment} amount={Math.abs(report.cashFlow.otherFundAdjustment)} positive={report.cashFlow.otherFundAdjustment >= 0} />
-        {Math.abs(report.cashFlow.reconciliationDifference) >= 0.5 ? <CashLine sign={report.cashFlow.reconciliationDifference < 0 ? "−" : "+"} label={copy.reconciliationWarning} amount={Math.abs(report.cashFlow.reconciliationDifference)} positive={false} /> : <CashLine sign="" label={copy.cashFlowMatched} amount={0} positive />}
+        {Math.abs(report.cashFlow.reconciliationDifference) >= 0.0005 ? <CashLine sign={report.cashFlow.reconciliationDifference < 0 ? "−" : "+"} label={copy.reconciliationWarning} amount={Math.abs(report.cashFlow.reconciliationDifference)} positive={false} /> : <CashLine sign="" label={copy.cashFlowMatched} amount={0} positive />}
         <div className={styles.cashArrow}>↓</div>
         <div className={styles.cashBalance}><span>{fundsMode === "live" ? copy.balance : copy.monthEndBalance}</span><strong>{money(report.cashFlow.closingBalance)}</strong></div>
       </div>
     </section>
 
-    {accrual ? <AccrualCheckCard copy={copy} lang={lang} accrual={accrual} managementProfit={operatingResult.operatingProfit} /> : null}
+    </BarSheet> : null}
   </>;
-}
-
-function signedTrend(change: DashboardReportData["kpis"]["cashDifferenceChange"], copy: DashboardText) {
-  return {
-    change: change.percent,
-    trendLabel: change.transition === "deficit_to_surplus" ? copy.deficitToSurplus : change.transition === "surplus_to_deficit" ? copy.surplusToDeficit : undefined,
-    trendDirection: change.transition === "deficit_to_surplus" ? "up" as const : change.transition === "surplus_to_deficit" ? "down" as const : undefined,
-  };
 }
 
 function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef, onClose }: {
@@ -523,7 +702,7 @@ function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef,
   const payrollNote = payroll.reason === "PAYROLL_RECOGNITION_MISMATCH" ? copy.payrollMismatch
     : payroll.reason === "PAYROLL_BATCH_COST_UNAVAILABLE" ? copy.payrollBatchCostUnavailable
       : payroll.reason === "PAYROLL_CALCULATION_UNAVAILABLE" ? copy.payrollCalculationFailed : null;
-  return <BarSheet kind="full" compact title={copy.managementProfit} closeLabel={copy.close} onClose={onClose} returnFocusRef={returnFocusRef}
+  return <BarSheet kind="full" compact trapFocus title={copy.managementProfit} closeLabel={copy.close} onClose={onClose} returnFocusRef={returnFocusRef}
     footer={<button type="button" className={styles.sheetCloseButton} onClick={onClose}>{copy.close}</button>}>
     <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
     <div className={styles.comparisonList}>
@@ -547,11 +726,33 @@ function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef,
   </BarSheet>;
 }
 
-function KpiCard({ icon, label, amount, change, note, trendLabel, trendDirection, action, amountClass = "", formatAmount = money }: { icon: string; label: string; amount: number | null; change?: number | null; note?: string; trendLabel?: string; trendDirection?: "up" | "down"; action?: ReactNode; amountClass?: string; formatAmount?: (amount: number) => string }) {
-  const unchanged = change === 0;
-  const trend = change == null || unchanged ? "-" : `${change > 0 ? "▲" : "▼"} ${Math.abs(change).toFixed(1)}%`;
-  const trendClass = trendDirection ? (trendDirection === "up" ? styles.trendUp : styles.trendDown) : change == null || unchanged ? "" : change > 0 ? styles.trendUp : styles.trendDown;
-  return <article className={styles.kpiCard}><span className={styles.kpiLabel}><span className={styles.titleEmoji} aria-hidden="true">{icon}</span>{label}</span><strong className={`${styles.kpiAmount} ${amountClass}`}>{amount === null ? "-" : formatAmount(amount)}</strong><span className={styles.kpiMetaRow}><span className={`${styles.kpiMeta} ${trendClass}`}>{note ?? trendLabel ?? trend}</span>{action}</span></article>;
+function KpiCard({ icon, label, amount, note, signed, onClick }: { icon: string; label: string; amount: number | null; note?: string; signed?: boolean; onClick?: MouseEventHandler<HTMLButtonElement> }) {
+  const content = <><span className={styles.kpiLabel}><span className={styles.titleEmoji} aria-hidden="true">{icon}</span>{label}</span>
+    <strong className={styles.kpiAmount} title={amount == null || !Number.isFinite(amount) ? undefined : money(amount)}>
+      {signed && amount !== null && amount > 0 ? "+" : ""}{compactLedgerMoney(amount)}
+    </strong>{note ? <span className={styles.kpiMeta}>{note}</span> : null}</>;
+  return <article className={styles.kpiCard}>{onClick ?
+    <button type="button" className={styles.kpiCardButton} aria-haspopup="dialog" onClick={onClick}>{content}</button> : content}</article>;
+}
+
+function ExpenseCompositionDetail({ group, lang, month }: {
+  group: NonNullable<DashboardLedgerData["accrual"]>["expenses"][number];
+  lang: "ko" | "vi";
+  month: string;
+}) {
+  const transactions = group.transactions ?? [];
+  return <>
+    {group.details.map(detail => <ReportValue key={detail.id} label={categoryLabel(detail.name, lang)} amount={detail.amount} />)}
+    {transactions.length > 0 ? <details className={styles.accrualDisclosure}>
+      <summary>{lang === "ko" ? "관련 전표" : "Chứng từ liên quan"} ({transactions.length})</summary>
+      {transactions.map(row => <div className={styles.comparisonRow} key={row.id}>
+        <a className={styles.comparisonName} href={`/admin/ledger/entries?month=${row.businessDate?.slice(0, 7) ?? month}&transactionId=${row.id}`}>
+          #{row.id}{row.businessDate ? ` · ${row.businessDate}` : ""}
+        </a>
+        <strong className={styles.comparisonAmount}>{signedMoney(row.amount)}</strong>
+      </div>)}
+    </details> : null}
+  </>;
 }
 
 type ResidualInputs = { month: string; rentRecognized: number; newReserve: number };
@@ -562,21 +763,26 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
   const [inputs, setInputs] = useState<ResidualInputs | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    void loadOptionalMonthBody(`/api/admin/ledger/rent-contracts?month=${month}`, month, controller.signal, body => body.residual as ResidualInputs)
-      .then(value => { if (!controller.signal.aborted) setInputs(value); });
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      void loadOptionalMonthBody(`/api/admin/ledger/rent-contracts?month=${month}&scope=residual`, month, controller.signal, body => body.residual as ResidualInputs)
+        .then(value => { if (!controller.signal.aborted) setInputs(value); });
+    });
     return () => controller.abort();
   }, [month]);
-  if (!inputs || inputs.month !== month) return null;
   const copy = rentText[lang];
-  const result = calculateOperatingResidual({ operatingProfit, rentRecognized: inputs.rentRecognized, newReserve: inputs.newReserve });
+  const result = inputs?.month === month ? calculateOperatingResidual({ operatingProfit, rentRecognized: inputs.rentRecognized, newReserve: inputs.newReserve }) : null;
   return <section className={styles.reportCard} aria-label={copy.residualTitle} data-operating-residual>
-    <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">🧾</span>{copy.residualTitle}</h2><strong className={styles.sectionTotal}>{result ? exactMoney(result.residual) : "-"}</strong></div>
+    <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}><span className={styles.titleEmoji} aria-hidden="true">🧾</span>{copy.residualTitle}</h2><strong className={styles.sectionTotal} title={result ? exactMoney(result.residual) : undefined}>{compactLedgerMoney(result?.residual)}</strong></div>
+    <details className={styles.accrualDisclosure}><summary>{text[lang].detail}</summary>
     <p className={styles.sectionNote}>{copy.residualNote}</p>
     <div className={styles.comparisonList}>
       <ReportValue label={text[lang].managementProfit} amount={operatingProfit} fallback={copy.residualUnavailable} />
-      <ReportValue label={lang === "vi" ? "+ Chi phí thuê tháng (cộng lại)" : "+ 임대료 월 비용 (되더함)"} amount={inputs.rentRecognized} />
-      <ReportValue label={lang === "vi" ? "− Quỹ dự phòng mới trong tháng" : "− 이번 달 신규 준비금"} amount={inputs.newReserve} expense />
+      <ReportValue label={lang === "vi" ? "+ Chi phí thuê tháng (cộng lại)" : "+ 임대료 월 비용 (되더함)"} amount={inputs?.rentRecognized ?? null} />
+      <ReportValue label={lang === "vi" ? "− Quỹ dự phòng mới trong tháng" : "− 이번 달 신규 준비금"} amount={inputs?.newReserve ?? null} expense />
+      <ReportValue label={copy.residualTitle} amount={result?.residual ?? null} fallback={copy.residualUnavailable} total />
     </div>
+    </details>
   </section>;
 }
 
@@ -607,7 +813,13 @@ function IncomeRow({ detailEmoji, row, total, lang, newLabel, expanded, onToggle
 }
 
 function ExpenseRow({ detailEmoji, row, total, lang, newLabel, expanded, onToggle }: { detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>; row: DashboardReportData["expenses"][number]; total: number; lang: "ko" | "vi"; newLabel: string; expanded: boolean; onToggle: () => void }) {
-  return <CategoryRow name={categoryLabel(row.name, lang)} change={<MonthChange change={row.change} increaseIsGood={false} newLabel={newLabel} />} amount={row.amount} total={total} barClass={styles.barFillExpense} details={row.details} detailEmoji={(detail) => detailEmoji(detail, "expense", row.id)} detailName={(name) => categoryLabel(name, lang)} expandable expanded={expanded} onToggle={onToggle} />;
+  return <CategoryRow name={categoryLabel(row.name, lang)} change={<MonthChange change={row.change} increaseIsGood={false} newLabel={newLabel} />} amount={row.amount} total={total} barClass={styles.barFillExpense} details={row.details} detailEmoji={(detail) => detailEmoji(detail, "expense", row.id)} detailName={(name) => categoryLabel(name, lang)} expandable={row.details.length > 0} expanded={expanded} onToggle={onToggle}
+    expandedContent={row.details.map(detail => <div key={detail.id}>
+      <DashboardDetailRow emoji={detailEmoji(detail, "expense", row.id)} name={categoryLabel(detail.name, lang)} amount={money(detail.amount)} />
+      {detail.evidence?.map(evidence => <AccrualLine key={evidence.transactionId} sub
+        label={`#${evidence.transactionId}${evidence.relatedId ? ` ↔ #${evidence.relatedId}` : ""}${evidence.auditId ? ` · ${lang === "vi" ? "Kiểm toán" : "감사"} #${evidence.auditId}` : ""}`}
+        value={signedMoney(evidence.amount)} />)}
+    </div>)} />;
 }
 
 // Shared income/expense category row: same chevron, column, spacing and click area.
@@ -639,7 +851,7 @@ function CashLine({ sign, label, amount, positive = false }: { sign: string; lab
 const shortDate = (date: string) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
 // Ledger amounts keep up to 3 decimals (e.g. 551.657.006,5 ₫), so the accrual view
 // shows them exactly instead of rounding like the cash report.
-const exactMoney = (amount: number) => `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(amount)} ₫`;
+const exactMoney = money;
 const signedMoney = (amount: number) => `${amount > 0 ? "+" : amount < 0 ? "−" : ""}${exactMoney(Math.abs(amount))}`;
 
 // Accrual check card under the cash flow: a compact summary plus its own read-only
@@ -659,7 +871,7 @@ function AccrualCheckCard({ copy, lang, accrual, managementProfit }: { managemen
     </> : null}
     <AccrualLine label={copy.postCorrectionExpense} value={exactMoney(accrual.totalExpense)} strong />
     {accrual.close ? <AccrualLine label={copy.ledgerChangeAfterClose} value={signedMoney(accrual.close.ledgerChange)} tone={accrual.close.drift ? "warn" : undefined} /> : null}
-    {open ? <BarSheet kind="full" compact title={`🧾 ${copy.accrualCheck}`} closeLabel={copy.close} onClose={() => setOpen(false)} returnFocusRef={buttonRef}
+    {open ? <BarSheet kind="full" compact trapFocus title={`🧾 ${copy.accrualCheck}`} closeLabel={copy.close} onClose={() => setOpen(false)} returnFocusRef={buttonRef}
       footer={<button type="button" className={styles.sheetCloseButton} onClick={() => setOpen(false)}>{copy.close}</button>}>
       <AccrualDetails copy={copy} lang={lang} accrual={accrual} managementProfit={managementProfit} />
     </BarSheet> : null}
@@ -733,5 +945,5 @@ function AccrualLine({ label, value, sub = false, strong = false, tone }: { labe
 }
 
 export default function LedgerDashboardPage() {
-  return <Suspense fallback={<Container noPaddingTop><div className={styles.skeleton} /></Container>}><LedgerDashboardContent /></Suspense>;
+  return <Suspense fallback={<main className={styles.page}><div className={styles.skeleton} /></main>}><LedgerDashboardContent /></Suspense>;
 }

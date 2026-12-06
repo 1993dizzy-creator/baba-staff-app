@@ -12,6 +12,8 @@ export type CashOutflowTransaction = {
   source_key?: string | null;
   source_snapshot?: Record<string, unknown> | null;
   memo?: string | null;
+  amount?: number | string;
+  economic_effect_sign?: number | string | null;
   movements?: readonly CashMovement[];
 };
 
@@ -90,6 +92,7 @@ export function listActualCashOutflowItems(
   transactions: readonly CashOutflowTransaction[],
   businessFundAccountIds: ReadonlySet<number>,
   month: string,
+  overrides: ReadonlyMap<string, { amount: number }> = new Map(),
 ): ActualCashOutflowItem[] {
   // Cash KPIs and category breakdowns share the same payment movements in every
   // month. Legacy sheet totals are non-cash evidence, never payment overrides.
@@ -100,9 +103,14 @@ export function listActualCashOutflowItems(
 
   return transactions.flatMap((row): ActualCashOutflowItem[] => {
     if (row.business_date < start || row.business_date >= end || (row.status != null && row.status !== "confirmed")) return [];
+    const override = overrides.get(String(row.id));
+    if (override) return override.amount === 0 ? [] : [{ transaction: row, amount: override.amount }];
+    const transactionNet = businessFundMovementNet(row, businessFundAccountIds);
+    if (row.type === "payroll_payment" && row.source_type === "payroll_advance_payment_reversal") {
+      return transactionNet > 0 ? [{ transaction: row, amount: -transactionNet }] : [];
+    }
     if (isTechnicalCashAdjustment(row)) return [];
 
-    const transactionNet = businessFundMovementNet(row, businessFundAccountIds);
     let included = false;
     if (row.type === "balance_adjustment") {
       included = isOperatingBalanceAdjustment(row, transactionNet);
