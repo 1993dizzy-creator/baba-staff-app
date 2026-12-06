@@ -200,6 +200,116 @@ test("B2 actual partner writers, receipt evidence, policy continuity and every d
   } finally { await db.close(); }
 });
 
+test("FINAL-2 native PostgreSQL: reversed commit order and evidence loss without another receipt",{
+  skip: !process.env.QA_POSTGRES_BIN || !process.env.SUPPLIER_WORK_QA_ROOT,
+},async context => {
+  const cwd=process.cwd();
+  let cluster;
+  try { process.chdir(process.env.SUPPLIER_WORK_QA_ROOT); cluster=await nativeInventoryPostgres({testContext:context}); }
+  finally { process.chdir(cwd); }
+  try {
+    const db=await fixture(cluster.Database);
+    const peer=await cluster.connect(db.name);
+    await db.exec("create sequence qa_supplier_inventory_ids start 2000; alter table inventory alter column id set default nextval('qa_supplier_inventory_ids')");
+    await db.exec(read("20261030170000_inventory_create_with_receipt.sql"));
+    const historical=await aliasId(db,"QA Before FINAL-2 Install");
+    await db.exec(migration);
+    await db.exec(`create function public.qa_b2_drop_evidence() returns trigger language plpgsql as $$begin
+      if current_setting('qa.b2_drop_evidence',true)='yes' then raise exception 'QA drop %',tg_table_name; end if;
+      return new;
+    end $$;
+    create trigger qa_drop_work before insert or update on notification_private.supplier_alias_work
+      for each row execute function public.qa_b2_drop_evidence();
+    create trigger qa_drop_capture before insert or update on notification_private.supplier_alias_capture
+      for each row execute function public.qa_b2_drop_evidence();
+    create trigger qa_drop_proof before insert on notification_private.supplier_alias_use_proof
+      for each row execute function public.qa_b2_drop_evidence();`);
+    const failures=(connection,value)=>connection.query("select set_config('qa.b2_drop_evidence',$1,false)",[value]);
+    const purchase=async (connection,name,code)=>{
+      const saved=await rpc(connection,"inventory_create_with_receipt_v1",JSON.stringify({
+        item_name:`QA FINAL-2 ${code}`,supplier:name,supplier_partner_id:null,part:"bar",category:"Drinks",
+        unit:"can",quantity:1,purchase_price:20000,code,
+      }),"purchase","2026-10-11",1);
+      assert.equal(saved.status,"ok",JSON.stringify(saved));
+      return saved.inventoryLogId;
+    };
+    const proofCount=async id=>Number((await one(db,"select count(*) n from notification_private.supplier_alias_use_proof where alias_id=$1",[id])).n);
+    const diagnostic=async id=>(await candidates(db,null,id-1)).diagnostics.find(row=>row.alias_id===id);
+
+    const raceName="QA Reversed Commit Order";
+    const race=await aliasId(db,raceName);
+    await peer.query("begin");
+    const aStarted=(await one(peer,"select now() started")).started;
+    await failures(db,"yes");
+    const b=await purchase(db,raceName,"FIRST-COMMIT");
+    await failures(db,"no");
+    assert.equal((await state(db,race)).occurred_at,null);
+    assert.equal(await proofCount(race),0);
+    assert.equal((await diagnostic(race)).reason,"receipt_evidence_unavailable");
+    assert.equal((await policy(db,true)).status,"ok");
+    const a=await purchase(peer,raceName,"DELAYED-COMMIT");
+    assert.equal(await one(db,"select id from inventory_logs where id=$1",[a]),undefined);
+    await peer.query("commit");
+    const timeline=await one(db,`select a.created_at a_started,b.created_at b_started,a.created_at<b.created_at reverse_time
+      from inventory_logs a,inventory_logs b where a.id=$1 and b.id=$2`,[a,b]);
+    assert.deepEqual(timeline.a_started,aStarted);
+    assert.equal(timeline.reverse_time,true);
+    const raced=await state(db,race);
+    assert.equal(Number(raced.log_id),Number(a));
+    assert.equal(raced.context.eligible,true);
+    assert.deepEqual(await sync(db,race,raced.generation),{status:"unknown",reason:"first_receipt_unproven"});
+    assert.equal(await event(db,race),undefined);
+    console.log("FINAL-2 reversed order: A started first, B committed OFF without proofs, A committed ON; no event");
+
+    const known=await aliasId(db,"QA Committed Predecessor");
+    await peer.query("begin");
+    const first=await purchase(db,"QA Committed Predecessor","KNOWN-FIRST");
+    const next=await purchase(peer,"QA Committed Predecessor","KNOWN-LATER");
+    await peer.query("commit");
+    const witness=await one(db,"select committed_predecessor from notification_private.supplier_alias_use_proof where log_id=$1",[next]);
+    assert.equal(Number(witness.committed_predecessor),Number(first));
+    assert.equal((await sync(db,known,(await state(db,known)).generation)).status,"created");
+
+    await failures(db,"yes");
+    const noGeneration=await aliasId(db,"QA Missing Transition Rows");
+    await failures(db,"no");
+    assert.equal(await state(db,noGeneration),undefined);
+    assert.equal(await one(db,"select alias_id from notification_private.supplier_alias_capture where alias_id=$1",[noGeneration]),undefined);
+    const missing=(await diagnostic(noGeneration));
+    assert.equal(missing.reason,"generation_unavailable");
+    assert.equal(missing.status,"unknown");
+    assert.equal((await sync(db,noGeneration,missing.generation)).status,"unknown");
+    assert.equal(await aliasId(db,"QA Missing Transition Rows"),noGeneration);
+    const noReopen=await aliasId(db,"QA Missing Official Reopen");
+    assert.equal((await review(db,noReopen,"ignore")).status,"reviewed");
+    await failures(db,"yes");
+    assert.equal((await review(db,noReopen,"reopen")).status,"reviewed");
+    await failures(db,"no");
+    const reopenMissing=await diagnostic(noReopen);
+    assert.equal(reopenMissing.reason,"generation_unavailable");
+    assert.equal((await sync(db,noReopen,reopenMissing.generation)).status,"unknown");
+    assert.equal(await event(db,noReopen),undefined);
+
+    const noUse=await aliasId(db,"QA Missing Receipt Proofs");
+    await failures(peer,"yes");
+    await purchase(peer,"QA Missing Receipt Proofs","ONLY-RECEIPT");
+    await failures(peer,"no");
+    assert.equal(await proofCount(noUse),0);
+    const lost=(await diagnostic(noUse));
+    assert.deepEqual(lost,{alias_id:noUse,generation:Number((await state(db,noUse)).generation),status:"unknown",reason:"receipt_evidence_unavailable"});
+    assert.deepEqual(await sync(db,noUse,lost.generation),{status:"unknown",reason:"receipt_evidence_unavailable"});
+    assert.equal(await event(db,noUse),undefined);
+    assert.equal((await state(db,noUse)).completed,false);
+    const idle=await aliasId(db,"QA Unused Control");
+    assert.deepEqual((await candidates(db,idle)).diagnostics,[]);
+    assert.deepEqual((await candidates(db,historical)).diagnostics,[]);
+    const list=await rows(db,"select id from business_partner_supplier_aliases where status='pending' and id=any($1::bigint[]) order by id",[[noGeneration,noUse,idle]]);
+    assert.deepEqual(list.map(row=>Number(row.id)),[noGeneration,noUse,idle]);
+    console.log("FINAL-2 no later receipt: missing generation and total proof loss are unknown; pending list, historic and unused controls preserved");
+    await db.close();
+  } finally { assert.equal((await cluster.stop()).status,"stopped"); }
+});
+
 test("native B2 concurrent resolver, first-use recovery and rollback use real PostgreSQL sessions",{
   skip: !process.env.QA_POSTGRES_BIN || !process.env.SUPPLIER_WORK_QA_ROOT,
 },async context => {
