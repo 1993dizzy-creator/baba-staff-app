@@ -38,10 +38,29 @@ create table notification_private.supplier_alias_use_proof (
   context jsonb not null,
   primary key (alias_id,generation,occurred_at,log_id)
 );
+-- Kept independently of work materialization and the primary receipt proof.
+-- No policy context is reconstructed during recovery.
+create table notification_private.supplier_alias_capture (
+  alias_id bigint primary key,
+  generation bigint not null,
+  reopen boolean not null,
+  occurred_at timestamptz,
+  log_id bigint,
+  context jsonb,
+  unknown boolean not null default false
+);
 alter table notification_private.supplier_alias_work enable row level security;
 alter table notification_private.supplier_alias_use_proof enable row level security;
-revoke all on notification_private.supplier_alias_work,notification_private.supplier_alias_use_proof
+alter table notification_private.supplier_alias_capture enable row level security;
+revoke all on notification_private.supplier_alias_work,notification_private.supplier_alias_use_proof,
+  notification_private.supplier_alias_capture
   from public,anon,authenticated,service_role;
+
+-- Find an earlier use even when every notification evidence write failed.
+-- Probe one supplier's history from the authoritative alias transition only.
+create index inventory_logs_supplier_alias_evidence_idx
+  on public.inventory_logs(lower(btrim(new_supplier)),created_at,id)
+  where reason='purchase' and purchase_supplier_partner_id is null and new_supplier is not null;
 
 create function notification_private.supplier_alias_policy_context() returns jsonb
 language sql stable set search_path=pg_catalog,public as $$
@@ -85,6 +104,7 @@ returns void language plpgsql set search_path=pg_catalog,public set lock_timeout
 declare a public.business_partner_supplier_alias_audit_logs;
   live public.business_partner_supplier_aliases;
   ctx jsonb;
+  observed_at timestamptz;
 begin
   select * into a from notification_private.supplier_alias_latest_audit(p_alias);
   select * into live from public.business_partner_supplier_aliases where id=p_alias;
@@ -99,18 +119,35 @@ begin
   if live.status is distinct from 'pending' or live.business_partner_id is not null then return; end if;
   if p_reopen and a.action='candidate_reopened' and a.before_snapshot->>'status'='ignored'
       and notification_private.is_policy_admin(a.actor_user_id) then
-    ctx:=notification_private.supplier_alias_policy_context();
+    observed_at:=clock_timestamp();
+    begin
+      ctx:=notification_private.supplier_alias_policy_context();
+    exception when others then
+      raise warning 'Supplier alias reopen context unavailable (alias %, state %)',p_alias,SQLSTATE;
+    end;
   elsif p_reopen or (a.action='candidate_created' and a.before_snapshot is not null)
       or (a.action='candidate_reactivated' and a.before_snapshot->>'status' is distinct from 'archived')
       or a.action not in ('candidate_created','candidate_reactivated') then
     return;
   end if;
-  insert into notification_private.supplier_alias_work(alias_id,generation,active,occurred_at,context,completed)
-  values(p_alias,p_audit,true,case when p_reopen then clock_timestamp() end,ctx,
-    p_reopen and coalesce(ctx->>'eligible','false')<>'true')
-  on conflict(alias_id) do update set generation=excluded.generation,active=true,occurred_at=excluded.occurred_at,
-    log_id=null,context=excluded.context,completed=excluded.completed
-  where supplier_alias_work.generation<excluded.generation;
+  begin
+    insert into notification_private.supplier_alias_capture(alias_id,generation,reopen,occurred_at,context,unknown)
+    values(p_alias,p_audit,p_reopen,observed_at,ctx,p_reopen and ctx is null)
+    on conflict(alias_id) do update set generation=excluded.generation,reopen=excluded.reopen,
+      occurred_at=excluded.occurred_at,log_id=null,context=excluded.context,unknown=excluded.unknown
+    where supplier_alias_capture.generation<excluded.generation;
+  exception when others then
+    raise warning 'Supplier alias notification capture unavailable (alias %, state %)',p_alias,SQLSTATE;
+  end;
+  begin
+    insert into notification_private.supplier_alias_work(alias_id,generation,active,occurred_at,context,completed)
+    values(p_alias,p_audit,true,observed_at,ctx,p_reopen and (ctx->>'eligible'='false') is true)
+    on conflict(alias_id) do update set generation=excluded.generation,active=true,occurred_at=excluded.occurred_at,
+      log_id=null,context=excluded.context,completed=excluded.completed
+    where supplier_alias_work.generation<excluded.generation;
+  exception when others then
+    raise warning 'Supplier alias notification work deferred (alias %, state %)',p_alias,SQLSTATE;
+  end;
 exception when others then
   raise warning 'Supplier alias notification transition unavailable (alias %, state %)',p_alias,SQLSTATE;
 end $$;
@@ -128,46 +165,139 @@ create trigger supplier_alias_notification_audit
 
 create function notification_private.supplier_alias_materialize_use(p_alias bigint,p_generation bigint)
 returns void language plpgsql set search_path=pg_catalog,public set lock_timeout='400ms' as $$
-declare proof notification_private.supplier_alias_use_proof;
+declare proof record;
 begin
   perform 1 from notification_private.supplier_alias_work
   where alias_id=p_alias and generation=p_generation and active and occurred_at is null for update nowait;
   if not found then return; end if;
-  select p.* into proof from notification_private.supplier_alias_use_proof p
-  where p.alias_id=p_alias and p.generation=p_generation order by p.occurred_at,p.log_id limit 1;
+  select p.* into proof from (
+    (select log_id,occurred_at,context from notification_private.supplier_alias_use_proof
+      where alias_id=p_alias and generation=p_generation order by occurred_at,log_id limit 1)
+    union all
+    select log_id,occurred_at,context from notification_private.supplier_alias_capture
+    where alias_id=p_alias and generation=p_generation and log_id is not null
+  ) p order by p.occurred_at,p.log_id limit 1;
   if not found then return; end if;
   update notification_private.supplier_alias_work
     set occurred_at=proof.occurred_at,log_id=proof.log_id,context=proof.context,
-      completed=coalesce(proof.context->>'eligible','false')<>'true'
+      completed=proof.context->>'eligible'='false' is true
     where alias_id=p_alias and generation=p_generation;
 end $$;
 
--- At commit, only an actual purchase receipt (including an explicitly linked
--- receipt edit) can introduce use. No arbitrary inventory master snapshot qualifies.
-create function notification_private.supplier_alias_inventory_use_trigger() returns trigger
-language plpgsql security definer set search_path=pg_catalog,public as $$
-declare w notification_private.supplier_alias_work; ctx jsonb; observed_at timestamptz;
+-- Use the receipt writer's quantity sum and latest-child supplier. Bound the
+-- linked family lookup, and fail closed on malformed or unusually long history.
+create function notification_private.supplier_alias_receipt_evidence(
+  p_log bigint,p_name text,p_introduction boolean,p_lock boolean,p_as_of boolean default false
+) returns boolean language plpgsql set search_path=pg_catalog,public as $$
+declare evidence public.inventory_logs; root public.inventory_logs; family record;
 begin
-  select s.* into w from public.business_partner_supplier_aliases a
-  join notification_private.supplier_alias_work s on s.alias_id=a.id
-  where a.normalized_name=lower(btrim(new.new_supplier)) and a.status='pending'
-    and a.business_partner_id is null and s.active and s.occurred_at is null;
+  select * into evidence from public.inventory_logs where id=p_log;
+  if not found or evidence.reason is distinct from 'purchase' or evidence.purchase_supplier_partner_id is not null
+    or lower(btrim(evidence.new_supplier)) is distinct from p_name then return false; end if;
+  select * into root from public.inventory_logs where id=coalesce(evidence.correction_of_inventory_log_id,evidence.id);
+  if not found or root.reason is distinct from 'purchase' or root.correction_of_inventory_log_id is not null
+    or root.item_id is distinct from evidence.item_id or coalesce(root.change_quantity,0)<=0 then return null; end if;
+  if p_lock then
+    perform 1 from public.inventory_logs where id=root.id for share nowait;
+    if not found then return false; end if;
+  end if;
+  with children as materialized (
+    select id,item_id,reason,change_quantity,new_supplier,purchase_supplier_partner_id,created_at
+    from public.inventory_logs where correction_of_inventory_log_id=root.id
+      and (not p_as_of or id<=evidence.id or created_at=evidence.created_at)
+    order by id limit 129
+  ), prior as (
+    select * from children where id<evidence.id and created_at is distinct from evidence.created_at
+  )
+  select (select count(*) from children) as size,
+    (select count(*) from children where item_id is distinct from root.item_id
+      or reason is distinct from 'purchase' or change_quantity is null) as invalid,
+    root.change_quantity+coalesce((select sum(change_quantity) from children),0) as quantity,
+    root.change_quantity+coalesce((select sum(change_quantity) from prior),0) as prior_quantity,
+    coalesce((select jsonb_build_array(lower(btrim(new_supplier)),purchase_supplier_partner_id)
+      from children order by id desc limit 1),jsonb_build_array(lower(btrim(root.new_supplier)),root.purchase_supplier_partner_id)) as supplier,
+    coalesce((select jsonb_build_array(lower(btrim(new_supplier)),purchase_supplier_partner_id)
+      from prior order by id desc limit 1),jsonb_build_array(lower(btrim(root.new_supplier)),root.purchase_supplier_partner_id)) as prior_supplier
+  into family;
+  if family.size>128 or family.invalid>0 then return null; end if;
+  return family.quantity>0 and family.supplier=jsonb_build_array(p_name,null::bigint)
+    and (not p_introduction or evidence.id=root.id or family.prior_quantity<=0
+      or family.prior_supplier<>family.supplier);
+end $$;
+
+create function notification_private.supplier_alias_first_receipt_proven(
+  p_alias bigint,p_generation bigint,p_log bigint,p_name text
+) returns boolean language sql stable set search_path=pg_catalog,public as $$
+  with earlier as materialized (
+    select l.id from public.business_partner_supplier_alias_audit_logs a
+    join public.inventory_logs first on first.id=p_log
+    join public.inventory_logs l on lower(btrim(l.new_supplier))=p_name
+      and l.created_at>=a.created_at and (l.created_at,l.id)<(first.created_at,first.id)
+    where a.id=p_generation and a.supplier_alias_id=p_alias and l.reason='purchase'
+      and l.new_supplier is not null and l.purchase_supplier_partner_id is null
+    order by l.created_at,l.id limit 9
+  )
+  select exists(select 1 from public.inventory_logs where id=p_log and created_at is not null)
+    and (select count(*)<=8 from earlier)
+    and not exists(select 1 from earlier e
+      where notification_private.supplier_alias_receipt_evidence(e.id,p_name,true,false,true) is distinct from false)
+$$;
+
+create function notification_private.supplier_alias_inventory_use_trigger() returns trigger
+language plpgsql security definer set search_path=pg_catalog set lock_timeout='400ms' as $$
+declare a public.business_partner_supplier_aliases; generation_id bigint;
+  ctx jsonb; observed_at timestamptz; captured boolean:=false;
+begin
+  select * into a from public.business_partner_supplier_aliases where normalized_name=lower(btrim(new.new_supplier))
+    and status='pending' and business_partner_id is null;
   if not found then return null; end if;
-  if not exists(select 1 from public.inventory_logs l where l.id=new.id and l.reason='purchase'
-      and l.purchase_supplier_partner_id is null and l.new_supplier is not distinct from new.new_supplier
-      and (l.change_quantity>0 or exists(select 1 from public.inventory_logs r
-        where r.id=l.correction_of_inventory_log_id and r.reason='purchase'
-          and r.change_quantity>0 and r.correction_of_inventory_log_id is null and r.item_id=l.item_id)))
-    or (notification_private.supplier_alias_latest_audit(w.alias_id)).id is distinct from w.generation then
+  generation_id:=(notification_private.supplier_alias_latest_audit(a.id)).id;
+  if not exists(select 1 from notification_private.supplier_alias_capture c
+    where c.alias_id=a.id and c.generation=generation_id and not c.reopen and not c.unknown)
+    and not exists(select 1 from notification_private.supplier_alias_work w
+      where w.alias_id=a.id and w.generation=generation_id and w.active and w.occurred_at is null) then
     return null;
   end if;
-  select clock_timestamp(),notification_private.supplier_alias_policy_context() into observed_at,ctx;
-  insert into notification_private.supplier_alias_use_proof(alias_id,generation,log_id,occurred_at,context)
-  values(w.alias_id,w.generation,new.id,observed_at,ctx);
+  if exists(select 1 from notification_private.supplier_alias_work w
+    where w.alias_id=a.id and w.generation=generation_id and w.completed)
+    or notification_private.supplier_alias_receipt_evidence(new.id,a.normalized_name,true,false) is distinct from true then
+    return null;
+  end if;
+  observed_at:=clock_timestamp();
   begin
-    perform notification_private.supplier_alias_materialize_use(w.alias_id,w.generation);
+    ctx:=notification_private.supplier_alias_policy_context();
   exception when others then
-    raise warning 'Supplier alias notification materialization deferred (alias %, state %)',w.alias_id,SQLSTATE;
+    raise warning 'Supplier alias receipt context unavailable (log %, state %)',new.id,SQLSTATE;
+  end;
+  begin
+    insert into notification_private.supplier_alias_use_proof(alias_id,generation,log_id,occurred_at,context)
+    values(a.id,generation_id,new.id,observed_at,ctx);
+  exception when others then
+    raise warning 'Supplier alias notification receipt proof deferred (log %, state %)',new.id,SQLSTATE;
+    -- Preserve the original context even when the primary proof write failed.
+    begin
+      update notification_private.supplier_alias_capture
+        set occurred_at=observed_at,log_id=new.id,context=ctx,unknown=ctx is null
+        where alias_id=a.id and generation=generation_id and not reopen and occurred_at is null;
+      captured:=found or exists(select 1 from notification_private.supplier_alias_capture
+        where alias_id=a.id and generation=generation_id and occurred_at is not null);
+    exception when others then
+      raise warning 'Supplier alias receipt fallback unavailable (log %, state %)',new.id,SQLSTATE;
+    end;
+    if not captured then
+      -- If only work storage is available, preserve the source without letting
+      -- later receipts substitute policy for an unrecorded earlier receipt.
+      perform 1 from notification_private.supplier_alias_work where alias_id=a.id
+        and generation=generation_id and occurred_at is null for update nowait;
+      update notification_private.supplier_alias_work
+        set occurred_at=observed_at,log_id=new.id,context=null
+        where alias_id=a.id and generation=generation_id and occurred_at is null;
+    end if;
+  end;
+  begin
+    perform notification_private.supplier_alias_materialize_use(a.id,generation_id);
+  exception when others then
+    raise warning 'Supplier alias notification materialization deferred (alias %, state %)',a.id,SQLSTATE;
   end;
   return null;
 exception when others then
@@ -190,9 +320,31 @@ language sql immutable set search_path=pg_catalog as $$
     'subjectType','supplier_alias','subjectId',p_alias::text,'href','/admin/partners/candidates/'||p_alias)
 $$;
 
+-- The earliest evidence fixes occurrence policy. Another bounded, committed
+-- receipt can prove current use if the original family was subsequently edited.
+create function notification_private.supplier_alias_current_receipt(
+  p_alias bigint,p_generation bigint,p_first_log bigint,p_name text
+) returns boolean language plpgsql set search_path=pg_catalog,public as $$
+declare proof record;
+begin
+  if notification_private.supplier_alias_receipt_evidence(p_first_log,p_name,false,true) then return true; end if;
+  for proof in select p.log_id from (
+    (select log_id,occurred_at from notification_private.supplier_alias_use_proof
+      where alias_id=p_alias and generation=p_generation and log_id<>p_first_log
+      order by occurred_at desc,log_id desc limit 7)
+    union all
+    select log_id,occurred_at from notification_private.supplier_alias_capture
+      where alias_id=p_alias and generation=p_generation and log_id<>p_first_log
+  ) p order by occurred_at desc,log_id desc limit 7
+  loop
+    if notification_private.supplier_alias_receipt_evidence(proof.log_id,p_name,false,true) then return true; end if;
+  end loop;
+  return false;
+end $$;
+
 -- Both common RPCs validate the exact generation even for direct service_role calls.
 create function notification_private.supplier_alias_can_write(p_key text,p_payload jsonb,p_at timestamptz) returns boolean
-language sql stable set search_path=pg_catalog,public as $$
+language sql volatile set search_path=pg_catalog,public as $$
   select exists(select 1 from notification_private.supplier_alias_work s
     join public.business_partner_supplier_aliases a on a.id=s.alias_id
     where s.alias_id=case when p_payload->>'subjectId' ~ '^[1-9][0-9]{0,15}$'
@@ -200,12 +352,10 @@ language sql stable set search_path=pg_catalog,public as $$
       and a.status='pending' and a.business_partner_id is null and s.active and not s.completed
       and s.occurred_at=p_at and notification_private.supplier_alias_key(s.alias_id,s.generation)=p_key
       and (notification_private.supplier_alias_latest_audit(s.alias_id)).id=s.generation
-      and (s.log_id is null or exists(select 1 from public.inventory_logs l
-        where l.id=s.log_id and l.reason='purchase' and l.purchase_supplier_partner_id is null
-          and lower(btrim(l.new_supplier))=a.normalized_name
-          and (l.change_quantity>0 or exists(select 1 from public.inventory_logs r
-            where r.id=l.correction_of_inventory_log_id and r.reason='purchase'
-              and r.change_quantity>0 and r.correction_of_inventory_log_id is null and r.item_id=l.item_id))))
+      and not exists(select 1 from notification_private.supplier_alias_capture c
+        where c.alias_id=s.alias_id and c.generation=s.generation and c.unknown)
+      and (s.log_id is null or notification_private.supplier_alias_current_receipt(s.alias_id,s.generation,
+        s.log_id,a.normalized_name))
       and p_payload=notification_private.supplier_alias_payload(a.id,a.supplier_name)
       and notification_private.supplier_alias_policy_steady(s.context))
 $$;
@@ -230,6 +380,7 @@ $$;
 create function public.supplier_alias_notification_sync_v1(p_alias bigint,p_generation bigint,p_event bigint default null)
 returns jsonb language plpgsql security definer set search_path=pg_catalog,public set lock_timeout='400ms' as $$
 declare s notification_private.supplier_alias_work;
+  c notification_private.supplier_alias_capture;
   a public.business_partner_supplier_aliases; k text; payload jsonb; result jsonb;
   t constant text := 'partner.supplier_registration_pending';
 begin
@@ -242,20 +393,39 @@ begin
   if p_event is not null then
     return public.notification_resolve_v1(p_event,t,k,'supplier_alias_no_longer_pending',null);
   end if;
+  if a.status<>'pending' or a.business_partner_id is not null
+    or (notification_private.supplier_alias_latest_audit(p_alias)).id is distinct from p_generation then
+    return jsonb_build_object('status','obsolete');
+  end if;
+  select * into c from notification_private.supplier_alias_capture where alias_id=p_alias and generation=p_generation;
+  if c.unknown then return jsonb_build_object('status','unknown','reason','occurrence_context_unavailable'); end if;
+  if c.generation is not null and not exists(select 1 from notification_private.supplier_alias_work
+    where alias_id=p_alias and generation=p_generation) then
+    insert into notification_private.supplier_alias_work(alias_id,generation,active,occurred_at,context,completed)
+    values(p_alias,p_generation,true,case when c.reopen then c.occurred_at end,
+      case when c.reopen then c.context end,c.reopen and (c.context->>'eligible'='false') is true)
+    on conflict(alias_id) do update set generation=excluded.generation,active=true,occurred_at=excluded.occurred_at,
+      log_id=null,context=excluded.context,completed=excluded.completed
+    where supplier_alias_work.generation<excluded.generation;
+  end if;
   perform notification_private.supplier_alias_materialize_use(p_alias,p_generation);
   select * into s from notification_private.supplier_alias_work where alias_id=p_alias and generation=p_generation for update nowait;
-  if not found or not s.active or s.completed or s.occurred_at is null then return jsonb_build_object('status','obsolete'); end if;
+  if not found then return jsonb_build_object('status','unknown','reason','generation_unavailable'); end if;
+  if not s.active or s.completed or s.occurred_at is null then return jsonb_build_object('status','obsolete'); end if;
+  if s.context is null then return jsonb_build_object('status','unknown','reason','occurrence_context_unavailable'); end if;
   perform 1 from notification_private.policies where type_code=t for share nowait;
   if not notification_private.supplier_alias_policy_steady(s.context) then
     update notification_private.supplier_alias_work set completed=true where alias_id=p_alias and generation=p_generation;
     return jsonb_build_object('status','disabled');
   end if;
   payload:=notification_private.supplier_alias_payload(a.id,a.supplier_name);
-  if not notification_private.supplier_alias_can_write(k,payload,s.occurred_at) then return jsonb_build_object('status','obsolete'); end if;
   if exists(select 1 from notification_private.notifications n where n.type_code=t and n.subject_id=p_alias::text
             and n.status='open' and n.dedupe_key<>k) then return jsonb_build_object('status','busy'); end if;
   if not pg_try_advisory_xact_lock(20261126,1) then return jsonb_build_object('status','busy'); end if;
   result:=public.notification_upsert_v2(t,k,payload,s.occurred_at);
+  if result->>'status'='obsolete' and s.log_id is not null then
+    return jsonb_build_object('status','unknown','reason','current_receipt_unproven');
+  end if;
   if result->>'status' in ('created','observed') then
     update notification_private.supplier_alias_work set completed=true where alias_id=p_alias and generation=p_generation;
   end if;
@@ -267,14 +437,25 @@ end $$;
 create function public.supplier_alias_notification_candidates_v1(
   p_after_alias bigint,p_after_event bigint,p_alias bigint default null
 ) returns jsonb language sql stable security definer set search_path=pg_catalog,public as $$
-  with state_page as materialized (
-    select s.alias_id,s.generation,s.occurred_at,s.active,s.completed from notification_private.supplier_alias_work s
-    where s.alias_id>p_after_alias and (p_alias is null or s.alias_id=p_alias)
-    order by s.alias_id limit 16
+  with alias_page as materialized (
+    (select alias_id from notification_private.supplier_alias_work
+      where alias_id>p_after_alias and (p_alias is null or alias_id=p_alias) order by alias_id limit 16)
+    union
+    (select alias_id from notification_private.supplier_alias_capture
+      where alias_id>p_after_alias and (p_alias is null or alias_id=p_alias) order by alias_id limit 16)
+    order by alias_id limit 16
+  ), state_page as materialized (
+    select p.alias_id,greatest(s.generation,c.generation) as generation,s.occurred_at as work_at,
+      c.occurred_at as capture_at,c.unknown,coalesce(s.active and not s.completed,false) as pending,
+      s.generation as work_generation,c.generation as capture_generation
+    from alias_page p join public.business_partner_supplier_aliases a on a.id=p.alias_id and a.status='pending'
+    left join notification_private.supplier_alias_work s on s.alias_id=p.alias_id
+    left join notification_private.supplier_alias_capture c on c.alias_id=p.alias_id
   ), opens as materialized (
     select s.alias_id,s.generation,null::bigint event_id from state_page s
-    where s.active and not s.completed
-      and (s.occurred_at is not null or exists(select 1 from notification_private.supplier_alias_use_proof p
+    where ((s.work_generation=s.generation and s.pending) or s.work_generation is distinct from s.generation)
+      and (s.unknown or s.capture_at is not null or (s.work_generation=s.generation and s.work_at is not null)
+        or exists(select 1 from notification_private.supplier_alias_use_proof p
         where p.alias_id=s.alias_id and p.generation=s.generation limit 1 offset 0))
     order by s.alias_id limit 2
   ), open_page as materialized (
@@ -290,7 +471,7 @@ create function public.supplier_alias_notification_candidates_v1(
   )
   select jsonb_build_object('items',coalesce((select jsonb_agg(to_jsonb(x) order by x.event_id nulls last,x.alias_id)
     from (select * from closures union all select * from opens) x),'[]'::jsonb),
-    'afterAlias',coalesce((select max(alias_id) from opens having count(*)=2),(select max(alias_id) from state_page),0),
+    'afterAlias',coalesce((select max(alias_id) from opens having count(*)=2),(select max(alias_id) from alias_page),0),
     'afterEvent',coalesce((select max(event_id) from open_page),0))
 $$;
 
@@ -330,6 +511,12 @@ begin
     perform 1 from notification_private.policies p where p.type_code=p_type_code for share nowait;
     if not notification_private.supplier_alias_can_write(p_dedupe_key,p_payload,p_occurred_at) then
       return jsonb_build_object('status','obsolete');
+    end if;
+    if exists(select 1 from notification_private.supplier_alias_work s
+      join public.business_partner_supplier_aliases a on a.id=s.alias_id
+      where s.alias_id=(p_payload->>'subjectId')::bigint and s.log_id is not null
+        and not notification_private.supplier_alias_first_receipt_proven(s.alias_id,s.generation,s.log_id,a.normalized_name)) then
+      return jsonb_build_object('status','unknown','reason','first_receipt_unproven');
     end if;
     if exists(select 1 from notification_private.notifications n
       where n.type_code=p_type_code and n.subject_id=p_payload->>'subjectId' and
@@ -376,6 +563,9 @@ revoke all on function notification_private.supplier_alias_policy_context(),
   notification_private.supplier_alias_policy_steady(jsonb),notification_private.supplier_alias_key(bigint,bigint),
   notification_private.supplier_alias_latest_audit(bigint),notification_private.supplier_alias_observe_transition(bigint,bigint,boolean),
   notification_private.supplier_alias_audit_trigger(),notification_private.supplier_alias_materialize_use(bigint,bigint),
+  notification_private.supplier_alias_receipt_evidence(bigint,text,boolean,boolean,boolean),
+  notification_private.supplier_alias_first_receipt_proven(bigint,bigint,bigint,text),
+  notification_private.supplier_alias_current_receipt(bigint,bigint,bigint,text),
   notification_private.supplier_alias_inventory_use_trigger(),notification_private.supplier_alias_payload(bigint,text),
   notification_private.supplier_alias_can_write(text,jsonb,timestamptz),notification_private.supplier_alias_can_resolve(text,text)
   from public,anon,authenticated,service_role;

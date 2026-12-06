@@ -4,6 +4,7 @@ import test from "node:test";
 import { billedFixture } from "./helpers/inventory-billed-amount-fixture.mjs";
 import { nativeInventoryPostgres } from "./helpers/native-postgres-lifecycle.mjs";
 import { currentNotificationMigration } from "./helpers/notification-fixture.mjs";
+import { installStandaloneJournal } from "./helpers/inventory-writer-integration-fixture.mjs";
 
 const read = name => readFileSync("supabase/migrations/" + name, "utf8");
 const migration = read("20261206120638_supplier_alias_work_notifications.sql");
@@ -211,8 +212,9 @@ test("native B2 concurrent resolver, first-use recovery and rollback use real Po
     const peer=await cluster.connect(db.name);
     await db.exec("create sequence qa_supplier_inventory_ids start 2000; alter table inventory alter column id set default nextval('qa_supplier_inventory_ids')");
     await db.exec(read("20261030170000_inventory_create_with_receipt.sql"));
-    const createReceipt=async name=>rpc(db,"inventory_create_with_receipt_v1",JSON.stringify({
-      item_name:name+" item",supplier:name,supplier_partner_id:null,part:"bar",category:"Drinks",unit:"can",quantity:1,purchase_price:20000,code:name,
+    let itemNumber=0;
+    const createReceipt=async (name,quantity=1)=>rpc(db,"inventory_create_with_receipt_v1",JSON.stringify({
+      item_name:`${name} item ${++itemNumber}`,supplier:name,supplier_partner_id:null,part:"bar",category:"Drinks",unit:"can",quantity,purchase_price:20000,code:`B2-${itemNumber}`,
     }),"purchase","2026-10-11",1);
     await aliasId(db,"QA Before Install");
     const startBefore=performance.now();
@@ -277,6 +279,172 @@ test("native B2 concurrent resolver, first-use recovery and rollback use real Po
     assert.equal((await sync(peer,first,gen,current)).status,"busy");
     await db.exec("commit");
     assert.equal((await sync(peer,first,gen,current)).status,"resolved");
+
+    await db.exec(`create function public.qa_b2_fail() returns trigger language plpgsql as $$begin
+      if tg_table_name=any(string_to_array(current_setting('qa.b2_fail',true),',')) then
+        raise exception 'QA failed %',tg_table_name;
+      end if;
+      return new;
+    end $$;
+      create trigger qa_fail_work before insert or update on notification_private.supplier_alias_work
+        for each row execute function public.qa_b2_fail();
+      create trigger qa_fail_proof before insert on notification_private.supplier_alias_use_proof
+        for each row execute function public.qa_b2_fail();
+      create trigger qa_fail_capture before insert or update on notification_private.supplier_alias_capture
+        for each row execute function public.qa_b2_fail();`);
+    const fail=table=>db.query("select set_config('qa.b2_fail',$1,false)",[table]);
+    const captured=id=>one(db,"select * from notification_private.supplier_alias_capture where alias_id=$1",[id]);
+    const open=async id=>{
+      const found=(await candidates(peer,id)).items.find(x=>x.event_id===null);
+      assert.ok(found,`discovery for ${id}`);
+      return sync(peer,id,found.generation);
+    };
+    await fail("supplier_alias_work");
+    const lostCreate=await aliasId(db,"QA Lost Create State");
+    assert.equal(await state(peer,lostCreate),undefined);
+    assert.equal((await createReceipt("QA Lost Create State")).status,"ok");
+    assert.equal((await open(lostCreate)).status,"created");
+    await fail("");
+
+    const reactivated=await aliasId(db,"QA Lost Reactivated State");
+    assert.equal((await rpc(db,"business_partner_archive_supplier_alias_v1",reactivated,2)).status,"archived");
+    const archivedGeneration=(await state(peer,reactivated)).generation;
+    await fail("supplier_alias_work");
+    assert.equal(await aliasId(db,"QA Lost Reactivated State"),reactivated);
+    assert.equal((await state(peer,reactivated)).generation,archivedGeneration);
+    assert.notEqual((await captured(reactivated)).generation,archivedGeneration);
+    assert.equal((await createReceipt("QA Lost Reactivated State")).status,"ok");
+    assert.equal((await open(reactivated)).status,"created");
+    await fail("");
+
+    const reopened=await aliasId(db,"QA Lost Reopen State");
+    assert.equal((await review(db,reopened,"ignore")).status,"reviewed");
+    const ignoredGeneration=(await state(peer,reopened)).generation;
+    await fail("supplier_alias_work");
+    assert.equal((await review(db,reopened,"reopen")).status,"reviewed");
+    assert.equal((await state(peer,reopened)).generation,ignoredGeneration);
+    const reopenCapture=await captured(reopened);
+    assert.equal(reopenCapture.reopen,true);
+    assert.equal((await open(reopened)).status,"created");
+    assert.deepEqual((await event(peer,reopened)).occurred_at,reopenCapture.occurred_at);
+    await fail("");
+
+    const lostProof=await aliasId(db,"QA Lost Receipt Proof");
+    await fail("supplier_alias_use_proof");
+    assert.equal((await createReceipt("QA Lost Receipt Proof")).status,"ok");
+    assert.equal((await one(peer,"select count(*) n from notification_private.supplier_alias_use_proof where alias_id=$1",[lostProof])).n,"0");
+    assert.ok((await captured(lostProof)).log_id);
+    assert.equal((await open(lostProof)).status,"created");
+
+    const offProof=await aliasId(db,"QA Off Receipt Proof");
+    assert.equal((await policy(db,false)).status,"ok");
+    assert.equal((await createReceipt("QA Off Receipt Proof")).status,"ok");
+    assert.equal((await captured(offProof)).context.eligible,false);
+    assert.equal((await policy(db,true)).status,"ok");
+    assert.equal((await createReceipt("QA Off Receipt Proof",2)).status,"ok");
+    assert.equal(await event(peer,offProof),undefined);
+    await fail("");
+    const unknown=await aliasId(db,"QA Unknown First Receipt");
+    assert.equal((await policy(db,false)).status,"ok");
+    await fail("supplier_alias_use_proof,supplier_alias_capture");
+    assert.equal((await createReceipt("QA Unknown First Receipt")).status,"ok");
+    const unknownWork=await state(peer,unknown);
+    assert.equal(unknownWork.context,null);
+    assert.equal(unknownWork.completed,false);
+    await fail("");
+    assert.equal((await policy(db,true)).status,"ok");
+    assert.equal((await createReceipt("QA Unknown First Receipt",2)).status,"ok");
+    assert.deepEqual(await open(unknown),{status:"unknown",reason:"occurrence_context_unavailable"});
+    assert.equal(await event(peer,unknown),undefined);
+    const allUnavailable=await aliasId(db,"QA All Evidence Writes Unavailable");
+    assert.equal((await policy(db,false)).status,"ok");
+    await fail("supplier_alias_use_proof,supplier_alias_capture,supplier_alias_work");
+    assert.equal((await createReceipt("QA All Evidence Writes Unavailable")).status,"ok");
+    assert.equal((await state(peer,allUnavailable)).occurred_at,null);
+    await fail("");
+    assert.equal((await policy(db,true)).status,"ok");
+    assert.equal((await createReceipt("QA All Evidence Writes Unavailable",2)).status,"ok");
+    assert.deepEqual(await open(allUnavailable),{status:"unknown",reason:"first_receipt_unproven"});
+    assert.equal(await event(peer,allUnavailable),undefined);
+    console.log("B2 real PostgreSQL: transition INSERT failure (create/reactivate/reopen), separate receipt proof INSERT failure, OFF replay blocked");
+
+    await db.exec(read("20261030180000_inventory_receipt_supplier_all_staff.sql"));
+    await installStandaloneJournal(db);
+    const contract=read("20261102142849_pos_signed_projection_epochs_and_handoff.sql");
+    await db.exec("create schema pos_signed_private");
+    await db.exec(contract.slice(contract.indexOf("create table pos_signed_private.rpc_successors"),
+      contract.indexOf("do $$ declare n text;begin\n foreach n in array array['epochs'")));
+    await db.exec(contract.slice(contract.indexOf("-- Update only the contract resolver"),
+      contract.indexOf("create function public.pos_signed_compare")));
+    for (const name of ["20261104170000_inventory_receipt_edit_month_and_paid_billed.sql",
+      "20261105120000_inventory_paid_receipt_billed_increase.sql","20261108170000_inventory_receipt_edit_writer_successor.sql"]) {
+      await db.exec(read(name));
+    }
+    const edit=async (purchase,supplier,quantity,note="QA edited receipt",partner=null,expected="ok")=>{
+      const inventory=(await one(db,"select to_jsonb(i) item from inventory i where id=$1",[purchase.item.id])).item;
+      const edited=await rpc(db,"inventory_apply_purchase_receipt_edit_v1",purchase.item.id,purchase.inventoryLogId,
+        inventory.quantity,JSON.stringify(inventory),JSON.stringify({quantity,purchase_price:20000,supplier,
+          supplier_partner_id:partner,note,reason:"QA review"}),"2026-10-11",1);
+      assert.equal(edited.status,expected,JSON.stringify(edited));
+      return edited;
+    };
+    const older=await createReceipt("QA Historic Receipt",4);
+    assert.equal(older.status,"ok");
+    const metadataAlias=await aliasId(db,"QA Historic Receipt");
+    await edit(older,"QA Historic Receipt",4,"QA metadata-only change");
+    await edit(older,"QA Historic Receipt",3,"QA adjustment still uses original supplier");
+    assert.deepEqual((await candidates(peer,metadataAlias)).items,[]);
+    const currentSupplier=await aliasId(db,"QA Actual Replacement");
+    await edit(older,"QA Actual Replacement",3);
+    assert.ok((await state(peer,currentSupplier)).log_id);
+    await edit(older,"QA Actual Replacement",2,"QA negative adjustment");
+    assert.equal((await open(currentSupplier)).status,"created");
+    await edit(older,"QA Actual Replacement",0,"QA rejected unmapped cancellation",null,"purchase_correction_review_required");
+    const existing=(await event(peer,currentSupplier)).id;
+    assert.equal((await sync(peer,currentSupplier,(await state(peer,currentSupplier)).generation,existing)).status,"obsolete");
+    assert.equal((await event(peer,currentSupplier)).status,"open");
+
+    const booked={item:{id:1},inventoryLogId:100};
+    await edit(booked,"Won Mart",0,"QA full cancellation");
+    const cancelled=await one(peer,`select sum(change_quantity) as quantity, max(id) as latest
+      from inventory_logs where id=100 or correction_of_inventory_log_id=100`);
+    assert.equal(Number(cancelled.quantity),0);
+    assert.equal((await one(peer,"select purchase_supplier_partner_id from inventory_logs where id=$1",[cancelled.latest])).purchase_supplier_partner_id,null);
+    assert.equal((await one(peer,"select notification_private.supplier_alias_receipt_evidence($1,'won mart',false,false) as valid",[cancelled.latest])).valid,false);
+    const oldSupplier=await aliasId(db,"QA Old Receipt Supplier");
+    const replacement=await aliasId(db,"QA New Receipt Supplier");
+    const changed=await createReceipt("QA Old Receipt Supplier",4);
+    await db.exec("begin");
+    await edit(changed,"QA New Receipt Supplier",4);
+    assert.equal((await open(oldSupplier)).status,"busy");
+    await db.exec("commit");
+    assert.equal((await open(oldSupplier)).reason,"current_receipt_unproven");
+    assert.equal((await open(replacement)).status,"created");
+
+    const intermediate=await aliasId(db,"QA Intermediate Supplier");
+    const final=await aliasId(db,"QA Final Supplier");
+    const rolledBack=await aliasId(db,"QA Rolled Back Supplier");
+    const multiple=await createReceipt("QA Original Supplier",4);
+    await db.exec("begin");
+    await edit(multiple,"QA Intermediate Supplier",3);
+    await edit(multiple,"QA Final Supplier",2);
+    await db.exec("commit");
+    assert.deepEqual((await candidates(peer,intermediate)).items,[]);
+    await db.exec("begin");
+    await edit(multiple,"QA Rolled Back Supplier",1);
+    await db.exec("set constraints all immediate; rollback");
+    assert.deepEqual((await candidates(peer,rolledBack)).items,[]);
+    assert.equal((await open(final)).status,"created");
+    const preexistingReceipt=await createReceipt("QA Roundtrip Original",4);
+    const preexistingName=await aliasId(db,"QA Roundtrip Original");
+    const temporary=await aliasId(db,"QA Roundtrip Temporary");
+    await db.exec("begin");
+    await edit(preexistingReceipt,"QA Roundtrip Temporary",3);
+    await edit(preexistingReceipt,"QA Roundtrip Original",2);
+    await db.exec("commit");
+    assert.deepEqual((await candidates(peer,preexistingName)).items,[]);
+    assert.deepEqual((await candidates(peer,temporary)).items,[]);
+    console.log("B2 actual receipt writer: metadata, partial reduction, full cancellation, supplier change, multiple same-transaction edits and rollback");
     await db.close();
   } finally { assert.equal((await cluster.stop()).status,"stopped"); }
 });
