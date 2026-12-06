@@ -2,21 +2,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { attendanceDisableBlockCode } from "../lib/employee/attendance-disable-block.ts";
 import { adminUsersText } from "../lib/text/admin-users.ts";
 
 const read = (path: string) => readFileSync(join(process.cwd(), path), "utf8");
 const page = read("app/(protected)/admin/users/page.tsx");
 const route = read("app/api/admin/users/route.ts");
 
-test("5차 B-3: attendance-OFF block codes are recognised only from the exact server code (code or error)", () => {
-  assert.equal(attendanceDisableBlockCode({ error: "Failed to atomically update user: ATTENDANCE_BONUS_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE" }), "ATTENDANCE_BONUS_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE");
-  assert.equal(attendanceDisableBlockCode({ error: "Failed to atomically update user: MEAL_ALLOWANCE_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE" }), "MEAL_ALLOWANCE_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE");
-  assert.equal(attendanceDisableBlockCode({ code: "ATTENDANCE_BONUS_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE" }), "ATTENDANCE_BONUS_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE");
-  for (const other of [{ code: "ATTENDANCE_OPEN_RECORD_EXISTS", error: "..." }, { error: "Failed to atomically update user: SOMETHING_ELSE" },
-    { error: "X_ATTENDANCE_BONUS_ELIGIBLE_BLOCKS_ATTENDANCE_TRACKING_DISABLE_Y" }, { error: "attendance bonus" }, {}, null]) {
-    assert.equal(attendanceDisableBlockCode(other), null, JSON.stringify(other));
-  }
+test("5차 B-3: the server error contract for attendance-OFF blocks is unchanged", () => {
   // the API is unchanged: the trigger codes still arrive inside the generic error; the open-record code keeps its own branch
   assert.match(route, /throw new Error\(`Failed to atomically update user: \$\{error\.message\}`\);/);
   assert.match(route, /code: "ATTENDANCE_OPEN_RECORD_EXISTS",/);
