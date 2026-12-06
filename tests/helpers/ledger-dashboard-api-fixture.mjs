@@ -14,7 +14,7 @@ const cardCode = compile('lib/ledger/card-settlement-data.ts');
 function queryKind(table, columns, filters) {
   const is = (key, value) => filters.some(([op, name, expected]) => op === 'eq' && name === key && expected === value);
   if (table === 'ledger_transactions') {
-    if ((columns === 'type,amount,economic_effect_sign,category_id' || columns === 'type,amount,economic_effect_sign,category_id,source_type') || columns === 'id,type,amount,economic_effect_sign,category_id,source_type')
+    if (['type,amount,economic_effect_sign,category_id', 'type,amount,economic_effect_sign,category_id,source_type', 'id,type,amount,economic_effect_sign,category_id,source_type,business_date'].includes(columns))
       return is('type', 'expense_recognition') ? 'recognition' : 'profit';
     if (columns.startsWith('id,amount,economic_effect_sign')) return 'paidRoots';
     if (columns.startsWith('correction_of_id,amount')) return 'paidCorrections';
@@ -89,7 +89,7 @@ export function dashboardApi(tables, { failKind, source = readFileSync('app/api/
         rpcCalls.push({ name, args });
         return cashEvidence === undefined
           ? { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${name}(p_from, p_end) in the schema cache` } }
-          : { data: cashEvidence, error: null };
+          : { data: Array.isArray(cashEvidence) ? { records: cashEvidence, invalid: 0, review: "pending" } : cashEvidence, error: null };
       }
       assert.equal(name, 'ledger_revenue_reclass_projection_v1', 'Only the read-only revenue projection is allowed');
       rpcCalls.push({ name, args });

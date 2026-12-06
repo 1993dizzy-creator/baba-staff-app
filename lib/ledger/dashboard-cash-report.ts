@@ -5,6 +5,7 @@ import {
   type CashOutflowTransaction,
 } from "./cash-outflow.ts";
 import type { DashboardCashClassification } from "./dashboard-cash-classification.ts";
+import type { RevenueReclassProjection } from "./effective-revenue.ts";
 
 export type CashReportCategory = {
   id: number | string;
@@ -38,6 +39,8 @@ export type DashboardCashReport = {
   operatingIncomeMovement: number;
   actualCashOutflowMovement?: number;
   reclassifiedFundMovements?: { incoming: number; outgoing: number };
+  receipts?: { salesReceipts: number; otherCashIncome: number; netReceipts: number; cardDeposits: number;
+    incomeRows: Array<{ transaction: CashReportTransaction; amount: number }>; conflicts: number };
 };
 
 const FALLBACK = {
@@ -267,9 +270,89 @@ export function buildDashboardCashReport(
   balanceAccountIds: ReadonlySet<number> = businessFundAccountIds,
   reclassifiedFundTransactionIds: ReadonlySet<string> = new Set(),
   classifications?: DashboardCashClassification,
+  revenueProjection?: readonly RevenueReclassProjection[],
 ): DashboardCashReport {
+  if (revenueProjection) {
+    return buildMovementCashReport(transactions, categories, allocations, balanceAccountIds, month, classifications, revenueProjection);
+  }
   return {
     expenseBreakdown: buildActualCashExpenseBreakdown(transactions, categories, allocations, businessFundAccountIds, month, classifications),
     ...computeDashboardFundFlows(transactions, balanceAccountIds, month, reclassifiedFundTransactionIds, classifications),
+  };
+}
+
+function buildMovementCashReport(
+  transactions: readonly CashReportTransaction[],
+  categories: readonly CashReportCategory[],
+  allocations: readonly PayableAllocationCategory[],
+  accounts: ReadonlySet<number>,
+  month: string,
+  classifications: DashboardCashClassification | undefined,
+  revenueProjection: readonly RevenueReclassProjection[],
+) {
+  const rows = transactions.filter(row => row.business_date >= `${month}-01` && row.business_date < monthEnd(month) && row.status === "confirmed");
+  const byId = new Map(rows.map(row => [String(row.id), row]));
+  const net = (row: CashReportTransaction) => businessFundMovementNet(row, accounts);
+  const revenueById = new Map<string, { sales: number; remainder: number }>();
+  let conflicts = 0;
+  for (const evidence of revenueProjection) {
+    if (evidence.businessDate.slice(0, 7) !== month) continue;
+    const id = String(evidence.transactionId);
+    const ids = [id, ...(evidence.linked ?? []).map(leg => String(leg.transactionId))];
+    const source = byId.get(id);
+    const linkedRows = ids.flatMap(key => {
+      const row = byId.get(key);
+      return row ? [row] : [];
+    });
+    const sales = Number(evidence.salesAmount);
+    const observed = roundLedgerMoney(linkedRows.reduce((sum, row) => sum + net(row), 0));
+    const expectedRemainder = Number(evidence.originalType === "income" ? evidence.remainingAmount : evidence.reconciliationDifference ?? evidence.remainingAmount);
+    const remaining = roundLedgerMoney(observed - sales);
+    const incoming = linkedRows.reduce((sum, row) => sum + Math.max(net(row), 0), 0);
+    if (source?.type !== evidence.originalType || linkedRows.length !== ids.length || new Set(ids).size !== ids.length ||
+      ids.some(key => revenueById.has(key)) || sales < 0 || sales > incoming || remaining !== roundLedgerMoney(expectedRemainder)) {
+      conflicts += 1;
+      continue;
+    }
+    revenueById.set(id, { sales, remainder: remaining });
+    for (const linkedId of ids.slice(1)) revenueById.set(linkedId, { sales: 0, remainder: 0 });
+  }
+
+  const ordinaryRows = rows.filter(row => !revenueById.has(String(row.id)));
+  const payments = listActualCashOutflowItems(ordinaryRows, accounts, month, classifications?.outflow);
+  const paymentRows = new Set(payments.map(item => item.transaction));
+  const incomeRows: Array<{ transaction: CashReportTransaction; amount: number }> = [];
+  let salesReceipts = -(classifications?.salesReduction ?? 0);
+  let cardDeposits = 0;
+  let investmentCashFlow = 0;
+  let otherFundAdjustment = 0;
+  for (const row of rows) {
+    const id = String(row.id);
+    const classifiedRevenue = revenueById.get(id);
+    if (classifiedRevenue) {
+      salesReceipts += classifiedRevenue.sales;
+      if (row.type === "income" && classifiedRevenue.remainder !== 0) incomeRows.push({ transaction: row, amount: classifiedRevenue.remainder });
+      if (row.type !== "income") otherFundAdjustment += classifiedRevenue.remainder;
+      continue;
+    }
+    if (paymentRows.has(row) || classifications?.outflow.has(id)) continue;
+    const amount = net(row);
+    if (row.type === "opening" || amount === 0) continue;
+    if (isInvestmentCashMovement(row)) investmentCashFlow += amount;
+    else if (row.type === "sales") salesReceipts += amount;
+    else if (row.type === "card_settlement_deposit") cardDeposits += amount;
+    else if (row.type === "income") incomeRows.push({ transaction: row, amount });
+    else otherFundAdjustment += amount;
+  }
+  salesReceipts = roundLedgerMoney(salesReceipts + cardDeposits);
+  const otherCashIncome = roundLedgerMoney(incomeRows.reduce((sum, row) => sum + row.amount, 0));
+  return {
+    expenseBreakdown: buildActualCashExpenseBreakdown(ordinaryRows, categories, allocations, accounts, month, classifications),
+    actualCashOutflowMovement: roundLedgerMoney(payments.reduce((sum, item) => sum + item.amount, 0)),
+    investmentCashFlow: roundLedgerMoney(investmentCashFlow),
+    otherFundAdjustment: roundLedgerMoney(otherFundAdjustment),
+    operatingIncomeMovement: roundLedgerMoney(salesReceipts + otherCashIncome),
+    receipts: { salesReceipts, otherCashIncome, netReceipts: roundLedgerMoney(salesReceipts + otherCashIncome),
+      cardDeposits: roundLedgerMoney(cardDeposits), incomeRows, conflicts },
   };
 }

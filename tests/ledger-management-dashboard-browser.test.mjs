@@ -136,6 +136,7 @@ test("ledger management and card balances render in both languages and viewports
       await page.screenshot({ path: `${prefix}-november-cash-detail.png`, fullPage: true });
       await page.keyboard.press("Escape");
       await page.locator('input[type="month"]').fill(october);
+      await page.getByRole("navigation", { name: lang === "ko" ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button").first().click();
       await page.locator('[data-operating-residual]').getByText("176,31 tr", { exact: true }).waitFor();
       await detailButton.click();
       detail = page.getByRole("dialog");

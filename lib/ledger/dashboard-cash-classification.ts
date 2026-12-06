@@ -9,6 +9,7 @@ export type CashClassification = {
   amount: number | string;
   evidence_audit_id: number | string;
 };
+export type CashClassificationProjection = { records: CashClassification[]; invalid: number; review: "pending" | "confirmed" | "stale" };
 
 type ProjectionReader = {
   rpc(name: string, args: { p_from: string; p_end: string }): PromiseLike<{
@@ -25,12 +26,24 @@ export async function readDashboardCashClassifications(db: ProjectionReader, sta
   if (error?.code === "PGRST202" && error.message.startsWith(`Could not find the function public.${rpc}(`)) return null;
   if (error?.code === "42883" && error.message === `function public.${rpc}(date, date) does not exist`) return null;
   if (error) throw error;
-  if (!Array.isArray(data) || !data.every((row: CashClassification) => row && isId(row.id) && isId(row.transaction_id) &&
+  // The earlier array contract cannot attest audit linkage or source integrity.
+  if (Array.isArray(data)) return null;
+  const projection = data as CashClassificationProjection | null;
+  if (!projection || !Array.isArray(projection.records) || !Number.isSafeInteger(projection.invalid) || projection.invalid < 0 ||
+    !["pending", "confirmed", "stale"].includes(projection.review) ||
+    !projection.records.every((row: CashClassification) => row && isId(row.id) && isId(row.transaction_id) &&
     (row.related_transaction_id === null || isId(row.related_transaction_id)) && isId(row.evidence_audit_id) &&
     kinds.includes(row.kind) && Number.isFinite(Number(row.amount)) && Number(row.amount) !== 0)) {
     throw new Error("INVALID_DASHBOARD_CASH_PROJECTION");
   }
-  return data as CashClassification[];
+  return projection as CashClassificationProjection;
+}
+
+export function cashClassificationStatus(projection: CashClassificationProjection | null, applied: number, invalid: number) {
+  if (!projection) return "unavailable" as const;
+  if (invalid > 0 || projection.review === "stale") return "review_required" as const;
+  if (projection.review === "confirmed") return applied > 0 ? "complete" as const : "not_required" as const;
+  return applied > 0 ? "partial" as const : "unregistered" as const;
 }
 
 export function classifyDashboardCash(
@@ -45,7 +58,6 @@ export function classifyDashboardCash(
     }
   }
   const outflow = new Map<string, { amount: number; kind: CashClassification["kind"]; evidence: CashClassification }>();
-  const incomeReduction = new Map<string, number>();
   let salesReduction = 0;
   let invalid = 0;
   let applied = 0;
@@ -71,7 +83,6 @@ export function classifyDashboardCash(
     } else if (record.kind === "settlement_discount" && amount > 0 && row.type === "income" &&
         net === amount && signedIncome === amount && related?.type === "payable_payment" && relatedNet <= -amount) {
       outflow.set(id, { amount: -amount, kind: record.kind, evidence: record });
-      incomeReduction.set(id, amount);
     } else if (record.related_transaction_id === null && net === -amount &&
         ((["balance_adjustment", "expense"].includes(row.type) &&
           (record.kind === "supplier_difference" || (amount > 0 && record.kind === "supplier_payment"))) ||
@@ -84,7 +95,7 @@ export function classifyDashboardCash(
     }
     applied += 1;
   }
-  return { outflow, incomeReduction, salesReduction, applied, invalid, installed: evidence !== null };
+  return { outflow, salesReduction, applied, invalid, installed: evidence !== null };
 }
 
 export type DashboardCashClassification = ReturnType<typeof classifyDashboardCash>;

@@ -90,8 +90,8 @@ test("November GET keeps recognized amounts and reconciles actual receipts, paym
   const api = dashboardApi(tables, { ...options, cashEvidence: evidence });
   const after = await read(api);
   const report = buildDashboardReport(after);
-  assert.deepEqual(before.cashClassification, { installed: false, applied: 0, invalid: 0 });
-  assert.deepEqual(after.cashClassification, { installed: true, applied: 10, invalid: 0 });
+  assert.deepEqual(before.cashClassification, { installed: false, applied: 0, invalid: 0, status: "unavailable", revenueConflicts: 0 });
+  assert.deepEqual(after.cashClassification, { installed: true, applied: 10, invalid: 0, status: "partial", revenueConflicts: 0 });
   assert.equal(before.summary.receivedIncome, 779_999_402);
   assert.equal(before.summary.actualCashOutflow, 509_554_527);
   assert.equal(after.summary.salesReceipts, 775_099_771);
@@ -128,13 +128,13 @@ test("Unconfirmed evidence and deleted or duplicate classifications cannot doubl
   const options = { businessDate: "2026-12-06" };
   const malformed = [{ ...evidence[0], amount: 1 }, evidence[1], { ...evidence[1], id: 9 }];
   const invalid = await read(dashboardApi(tables, { ...options, cashEvidence: malformed }));
-  assert.deepEqual(invalid.cashClassification, { installed: true, applied: 0, invalid: 3 });
+  assert.deepEqual(invalid.cashClassification, { installed: true, applied: 0, invalid: 3, status: "review_required", revenueConflicts: 0 });
   assert.equal(invalid.summary.actualCashOutflow, 509_554_527);
   const revoked = await read(dashboardApi(tables, { ...options, cashEvidence: [] }));
   assert.equal(revoked.summary.actualCashOutflow, invalid.summary.actualCashOutflow);
 });
 
-test("Existing revenue reclassification preserves its residual and a separate 13,561 card bridge difference", async () => {
+test("Revenue reclassification preserves a verified residual and a synthetic card bridge difference unrelated to the sheet gap", async () => {
   const { tables, evidence, add } = november();
   const cashSale = tables.ledger_transactions.find(row => row.id === 101);
   const cashSaleMovement = tables.ledger_movements.find(row => row.id === 101);
@@ -145,19 +145,55 @@ test("Existing revenue reclassification preserves its residual and a separate 13
   existingAdjustment.amount -= 6_000;
   existingAdjustment.movements[0].amount += 6_000;
   tables.ledger_movements.find(row => row.id === 113).amount += 6_000;
-  add(114, "balance_adjustment", 94_000, 94_000);
+  add(114, "balance_adjustment", 100_000, 100_000);
+  add(115, "balance_adjustment", 6_000, -6_000);
   tables.ledger_card_reconciliations[0].deposit_amount += 13_561;
   tables.ledger_movements.find(row => row.id === 103).amount += 13_561;
   tables.ledger_transactions.find(row => row.id === 103).movements[0].amount += 13_561;
   const after = await read(dashboardApi(tables, { businessDate: "2026-12-06", cashEvidence: evidence, revenueProjection: [{
     id: 114, transactionId: 114, originalType: "balance_adjustment", businessDate: "2026-11-20", recognitionMonth: "2026-11-01",
     salesAmount: 100_000, paymentSwitchAmount: 0, remainingAmount: -6_000, reconciliationDifference: -6_000,
+    linked: [{ transactionId: 115 }],
   }] }));
   assert.equal(after.summary.salesIncome, 788_225_520);
   assert.equal(after.salesReceiptExplanation.allocationDifference, 13_561);
   const { cashFlow } = buildDashboardReport(after);
   assert.equal(cashFlow.otherFundAdjustment, -74_439);
   assert.equal(cashFlow.reconciliationDifference, 0);
+});
+
+test("Movement-based receipts exclude accrual-only income, isolate deposit-month cash, and flag unverified reclassification", async () => {
+  const { tables, evidence, add } = november();
+  add(120, "income", 8_000, 0);
+  add(121, "sales", 14_000, 0, { source_type: "ledger_correction", economic_effect_sign: -1 });
+  add(122, "income", 10_000, 12_000, { recognition_month: "2026-10-01" });
+  add(123, "balance_adjustment", 94_000, 94_000);
+  tables.ledger_card_reconciliations[0].deposit_amount += 500;
+  const data = await read(dashboardApi(tables, { businessDate: "2026-12-06", cashEvidence: evidence, revenueProjection: [{
+    id: 123, transactionId: 123, originalType: "balance_adjustment", businessDate: "2026-11-20", recognitionMonth: "2026-11-01",
+    salesAmount: 100_000, paymentSwitchAmount: 0, remainingAmount: -6_000, reconciliationDifference: -6_000,
+  }] }));
+  const actual = buildDashboardReport(data);
+  assert.equal(data.summary.salesReceipts, 775_099_771);
+  assert.equal(data.summary.otherCashIncome, 304_711);
+  assert.equal(actual.income.reduce((sum, row) => sum + row.amount, 0), 775_404_482);
+  assert.equal(actual.cashFlow.otherFundAdjustment, 19_561);
+  assert.equal(actual.cashFlow.reconciliationDifference, 0);
+  assert.equal(data.cashClassification.status, "review_required");
+  assert.equal(data.cashClassification.revenueConflicts, 1);
+  assert.deepEqual(data.cardDepositDifference, { movement: 279_545_551, reconciliation: 279_546_051 });
+});
+
+test("Only an explicit valid monthly review can report completion or no classification required", async () => {
+  const { tables, evidence } = november();
+  for (const [records, review, invalid, expected] of [
+    [[], "pending", 0, "unregistered"], [[evidence[0]], "pending", 0, "partial"],
+    [evidence, "confirmed", 0, "complete"], [[], "confirmed", 0, "not_required"],
+    [evidence, "stale", 0, "review_required"], [evidence, "confirmed", 1, "review_required"],
+  ]) {
+    const api = dashboardApi(tables, { cashEvidence: { records, review, invalid }, businessDate: "2026-12-06" });
+    assert.equal((await read(api)).cashClassification.status, expected);
+  }
 });
 
 test("Insurance review and approved offset scenarios use the same payroll, fee and cash contracts", async () => {

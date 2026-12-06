@@ -68,7 +68,11 @@ export type DashboardLedgerData = {
   transactions?: DashboardIncomeDetailTransaction[];
   // Dashboard scope only: display-only accrual view (lib/ledger/accrual-report.ts).
   accrual?: AccrualReport;
-  cashClassification?: { installed: boolean; applied: number; invalid: number };
+  cashClassification?: { installed: boolean; applied: number; invalid: number; revenueConflicts?: number;
+    status?: "unavailable" | "unregistered" | "partial" | "review_required" | "complete" | "not_required" };
+  cashBasis?: "movement" | "legacy";
+  cardDepositDifference?: { movement: number; reconciliation: number };
+  salesBreakdown?: { pos: number; additional: number; reclassified: number };
   cashReceiptEvidence?: Array<{ kind: string; transactionId: string; auditId: string; relatedId: string; amount: number; paymentBeforeDiscount?: number }>;
   insuranceReview?: boolean;
   cardPending?: { monthEnd: number; outstanding: number };
@@ -326,13 +330,13 @@ export function buildDashboardReport(
   const cashDifference = netReceipts - current.summary.actualCashOutflow;
   const cashFlowOutflow = current.cashReport.actualCashOutflowMovement ?? current.summary.actualCashOutflow;
   const previousCashDifference = previousNetReceipts - previousSummary.actualCashOutflow;
-  const normalized = (current.cashClassification?.applied ?? 0) > 0;
+  const normalized = current.cashBasis === "movement" || (current.cashBasis === undefined && (current.cashClassification?.applied ?? 0) > 0);
   const receivedIncome = normalized ? netReceipts :
     current.summary.netReceipts === undefined ? current.summary.receivedIncome : current.cashReport.operatingIncomeMovement;
   const reclassifiedMovements = current.cashReport.reclassifiedFundMovements;
   const reclassifiedNet = !normalized && reclassifiedMovements ? reclassifiedMovements.incoming - reclassifiedMovements.outgoing : 0;
   const otherFundAdjustment = numberValue(current.cashReport.otherFundAdjustment) +
-    (normalized ? numberValue(current.summary.balanceAdjustmentRemainder) : 0);
+    (normalized && current.cashBasis !== "movement" ? numberValue(current.summary.balanceAdjustmentRemainder) : 0);
   return {
     kpis: {
       income: netReceipts,

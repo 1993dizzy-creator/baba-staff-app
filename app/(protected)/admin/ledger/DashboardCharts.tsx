@@ -1,7 +1,8 @@
+import type { MouseEventHandler } from "react";
 import { compactLedgerMoney } from "@/lib/ledger/dashboard-money";
 import styles from "./ledger-dashboard.module.css";
 
-type Row = { label: string; amount: number | null; total?: boolean };
+type Row = { label: string; amount: number | null; total?: boolean; onClick?: MouseEventHandler<HTMLButtonElement> };
 
 export function Waterfall({ title, rows }: { title: string; rows: Row[] }) {
   let running: number | null = 0;
@@ -34,10 +35,13 @@ export function Composition({ title, rows, empty }: { title: string; rows: Row[]
   const max = Math.max(1, ...rows.map(row => Math.abs(row.amount ?? 0)));
   return <section className={styles.reportCard}>
     <h2 className={styles.sectionTitle}>{title}</h2>
-    {rows.length ? <ul className={styles.chartList}>{rows.map(({ label, amount }, index) => <li key={index}>
-      <div className={styles.chartLabel}><span>{label}</span><strong>{compactLedgerMoney(amount)}</strong></div>
-      <div className={styles.chartTrack} aria-hidden="true"><span data-tone={amount !== null && amount < 0 ? "down" : "total"}
-        style={{ width: `${Math.abs(amount ?? 0) / max * 100}%` }} /></div>
-    </li>)}</ul> : <p className={styles.empty}>{empty}</p>}
+    {rows.length ? <ul className={styles.chartList}>{rows.map(({ label, amount, onClick }, index) => {
+      const bar = <>
+        <span className={styles.chartLabel}><span>{label}</span><strong>{compactLedgerMoney(amount)}</strong></span>
+        <span className={styles.chartTrack} aria-hidden="true"><span data-tone={amount !== null && amount < 0 ? "down" : "total"}
+          style={{ width: `${Math.abs(amount ?? 0) / max * 100}%` }} /></span>
+      </>;
+      return <li key={index}>{onClick ? <button className={styles.chartButton} type="button" aria-haspopup="dialog" onClick={onClick}>{bar}</button> : bar}</li>;
+    })}</ul> : <p className={styles.empty}>{empty}</p>}
   </section>;
 }

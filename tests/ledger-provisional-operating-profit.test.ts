@@ -173,7 +173,7 @@ test("KPI, shared detail sheet, and residual use the same management result", ()
   assert.match(dashboardCompact, /label=\{copy\.managementProfit\}amount=\{managementProfit\}/);
   assert.match(dashboardCompact, /<OperatingResidualCard[^>]*operatingProfit=\{managementProfit\}/);
   assert.doesNotMatch(dashboardPage, /signedTrend\(report\.kpis\.operatingProfitChange|inputs\.closed/);
-  assert.match(dashboardCompact, /<BarSheetkind="full"compacttitle=\{copy\.managementProfit\}/);
+  assert.match(dashboardCompact, /<BarSheetkind="full"compacttrapFocustitle=\{copy\.managementProfit\}/);
   assert.match(dashboardPage, /amount=\{payroll\.recognizedAmount\}/);
   assert.match(dashboardPage, /amount=\{operatingResult\.payrollAdjustment\}/);
   assert.match(dashboardPage, /amount=\{operatingResult\.estimatedCardFee\}/);

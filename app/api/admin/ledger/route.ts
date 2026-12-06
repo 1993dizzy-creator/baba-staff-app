@@ -14,7 +14,7 @@ import { businessFundMovementNet, computeActualCashOutflow } from "@/lib/ledger/
 import { getBusinessDate, getBusinessMonthEndBoundary } from "@/lib/common/business-time";
 import { buildFundAccountView, fundAccountViewMode, fundMovementInScope, fundOpeningBoundaries, normalizeFundMovementRows, type FundAccountReservePlan, type FundAccountViewMode, type FundMovement, type FundMovementSourceRow } from "@/lib/ledger/fund-account-view";
 import { buildDashboardCashReport, type PayableAllocationCategory } from "@/lib/ledger/dashboard-cash-report";
-import { classifyDashboardCash, readDashboardCashClassifications } from "@/lib/ledger/dashboard-cash-classification";
+import { cashClassificationStatus, classifyDashboardCash, readDashboardCashClassifications } from "@/lib/ledger/dashboard-cash-classification";
 import { prepaymentApplicationDate } from "@/lib/ledger/supplier-prepayments";
 import { buildAccrualReport, type AccrualCloseSnapshot, type AccrualCorrectionRow } from "@/lib/ledger/accrual-report";
 import { aggregateEffectiveRevenue, calculateEffectiveReceipts } from "@/lib/ledger/effective-revenue";
@@ -212,7 +212,7 @@ export async function GET(request: Request) {
       return respond({ ok: true, month, scope: "accounts", fundsView: { month, mode: fundsViewMode, asOf: fundsViewMode === "live" ? now.toISOString() : monthEndCutoffAt, businessDateExclusive: fundsViewMode === "live" ? null : nextMonth }, accounts });
     }
     const profitPromise = dashboardOnly
-      ? loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id,source_type").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales", "expense_recognition"]).order("id", { ascending: true }).range(from, to))
+      ? loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("id,type,amount,economic_effect_sign,category_id,source_type,business_date").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales", "expense_recognition"]).order("id", { ascending: true }).range(from, to))
       : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales"]).order("id", { ascending: true }).range(from, to));
     const recognitionProfitPromise = dashboardOnly ? Promise.resolve(EMPTY_ROWS) : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).eq("type", "expense_recognition").order("id", { ascending: true }).range(from, to));
     // Card gross sales: this month's POS card-bucket sales (business_date scoped), before card-company fees.
@@ -302,11 +302,11 @@ export async function GET(request: Request) {
     const balanceAccountIds = new Set((accountsResult.data ?? [])
       .filter((account) => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing")
       .map((account) => Number(account.id)));
-    const classified = classifyDashboardCash(businessMonthRows, cashEvidence, balanceAccountIds, new Set([
+    const classified = classifyDashboardCash(businessMonthRows, cashEvidence?.records ?? null, balanceAccountIds, new Set([
       ...(effective?.reclassifiedFundTransactionIds ?? []),
       ...(effective?.cashIncomeRemainders.keys() ?? []),
     ]));
-    const useBusinessDate = Boolean(effective) || classified.applied > 0;
+    const useBusinessDate = Boolean(effective) || cashEvidence !== null;
     const baseCashIncome = useBusinessDate ? businessMonthRows.filter(row => row.type === "income").reduce((sum, row) => sum + signedAmount(row), 0) : originalOtherIncome;
     const baseCashSales = useBusinessDate ? businessMonthRows.filter(row => row.type === "sales").reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
     const posSalesRows = businessMonthRows.filter(row => row.type === "sales" && row.source_type === "pos_sales_daily_payment");
@@ -322,17 +322,6 @@ export async function GET(request: Request) {
         salesOperatingProfit, incomeInclusiveProfit: recognizedIncome - expense,
       } : {}),
     };
-    const actualSalesReceipts = cardMoney((receipts?.salesReceipts ??
-      (useBusinessDate ? computeReceivedIncome(baseCashSales, cardGrossSales, actualCardDeposits) : receivedIncome - otherIncome)) - classified.salesReduction);
-    const actualOtherReceipts = cardMoney((receipts?.otherCashIncome ?? baseCashIncome) -
-      [...classified.incomeReduction.values()].reduce((total, amount) => total + amount, 0));
-    const salesReceiptExplanation = calculateSalesReceiptExplanation({
-      posSales: receiptPosSales, otherSalesReceipts: useBusinessDate ? baseCashSales - receiptPosSales + (effective?.salesReceipts ?? 0) : undefined,
-      noncashWriteoff: classified.salesReduction,
-      actualSalesReceipts,
-      monthEndUnsettledCardSales: cardGross.monthlyUnreconciledGross,
-      allocations: priorMonthCardDepositAllocations as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
-    });
     const actualCashOutflow = computeActualCashOutflow(transactions, businessFundAccountIds, month);
     mark("cash_processing");
     const [payableAllocationCategories, prepaidCategoryIds] = entriesOnly
@@ -356,7 +345,7 @@ export async function GET(request: Request) {
         source_snapshot: { ...(row.source_snapshot ?? {}), categoryId },
       };
     });
-    const cashReport = entriesOnly ? null : buildDashboardCashReport(
+    const cashReportResult = entriesOnly ? null : buildDashboardCashReport(
       cashTransactions,
       categoriesResult.data ?? [],
       payableAllocationCategories,
@@ -364,8 +353,18 @@ export async function GET(request: Request) {
       month,
       balanceAccountIds,
       effective?.reclassifiedFundTransactionIds,
-      classified.applied ? classified : undefined,
+      cashEvidence ? classified : undefined,
+      cashEvidence ? revenueProjection ?? [] : undefined,
     );
+    const { receipts: movementReceipts, ...cashReportParts } = cashReportResult ?? { receipts: undefined };
+    const cashReport = entriesOnly ? null : cashReportParts;
+    const salesReceiptExplanation = calculateSalesReceiptExplanation({
+      posSales: receiptPosSales, otherSalesReceipts: useBusinessDate ? baseCashSales - receiptPosSales + (effective?.salesReceipts ?? 0) : undefined,
+      noncashWriteoff: classified.salesReduction,
+      actualSalesReceipts: movementReceipts?.salesReceipts ?? receipts?.salesReceipts ?? receivedIncome - otherIncome,
+      monthEndUnsettledCardSales: cardGross.monthlyUnreconciledGross,
+      allocations: priorMonthCardDepositAllocations as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
+    });
     const reserveEntryRows = reserveEntriesResult.data ?? [];
     const accounts = buildLedgerFundAccounts({
       month, fundsViewMode, now, accountRows: accountsResult.data ?? [], openingRows: openingResult.data ?? [], priorConfirmedMovements,
@@ -410,8 +409,8 @@ export async function GET(request: Request) {
       const matchedDepositGross = sumCardMoney(actualCardDepositsResult.filter(row => row.status === "matched").map(row => "matched_gross_amount" in row ? Number(row.matched_gross_amount ?? 0) : 0));
       const fifoSaleAllocations = lines.some(line => line.reconciliation?.status === "auto_allocated");
       const currentSummary = { ...reportingSummary, salesIncome, recognizedPayroll,
-        ...(classified.applied ? { salesReceipts: actualSalesReceipts, otherCashIncome: actualOtherReceipts,
-          receivedIncome: cardMoney(actualSalesReceipts + actualOtherReceipts), netReceipts: cardMoney(actualSalesReceipts + actualOtherReceipts) } : {}),
+        ...(movementReceipts ? { salesReceipts: movementReceipts.salesReceipts, otherCashIncome: movementReceipts.otherCashIncome,
+          receivedIncome: movementReceipts.netReceipts, netReceipts: movementReceipts.netReceipts } : {}),
         cardFeePending: cardFeePending && (fifoSaleAllocations || currentGross.monthlyCardGross > currentGross.monthlySettledGross),
         cardAttributionAdjustment: attributed === null ? null : cardMoney(attributed - recognizedDifference) };
       const cardEstimateInputs = {
@@ -434,9 +433,10 @@ export async function GET(request: Request) {
         closeSnapshot: closureResult.data?.summary_snapshot as AccrualCloseSnapshot,
         closeRevision: closureResult.data?.revision == null ? null : Number(closureResult.data.revision),
       });
-      const cashIncomeRows = effective || classified.applied ? businessMonthRows.filter(row => row.type === "income")
+      const incomeMovementById = movementReceipts && new Map(movementReceipts.incomeRows.map(({ transaction, amount }) => [String(transaction.id), amount]));
+      const cashIncomeRows = effective || movementReceipts ? businessMonthRows.filter(row => row.type === "income")
         .map(row => {
-          const remaining = classified.incomeReduction.has(String(row.id)) ? 0 : effective?.cashIncomeRemainders.get(String(row.id));
+          const remaining = incomeMovementById ? incomeMovementById.get(String(row.id)) ?? 0 : effective?.cashIncomeRemainders.get(String(row.id));
           return remaining === undefined ? row : { ...row, amount: remaining, economic_effect_sign: 1 };
         }).filter(row => signedAmount(row) !== 0) : null;
       const trendRows = (await cashTrendPromise)?.data ?? [];
@@ -450,6 +450,9 @@ export async function GET(request: Request) {
         return [{ month: String(date).slice(0, 7), balance: cardMoney(included.reduce((sum, balance) => sum + balance, 0)) }];
       });
       const discountPayments = new Map(businessMonthRows.filter(row => row.type === "payable_payment").map(row => [String(row.id), row]));
+      const invalid = classified.invalid + (cashEvidence?.invalid ?? 0) + (movementReceipts?.conflicts ?? 0);
+      const recognizedPos = cardMoney(recognizedCosts.filter(row => row.type === "sales" && row.source_type === "pos_sales_daily_payment")
+        .reduce((sum, row) => sum + signedAmount(row), 0));
       // The report helpers receive the same cash/profit/balance inputs. Detail
       // rows below are only the income drilldown; every transaction above was
       // retained when calculating cash flows, including reversals/corrections.
@@ -459,8 +462,15 @@ export async function GET(request: Request) {
           (businessMonthRows.length > 0 || profitRows.length > 0)),
         fundsView: { month, mode: fundsViewMode, asOf: fundsViewMode === "live" ? now.toISOString() : monthEndCutoffAt, businessDateExclusive: fundsViewMode === "live" ? null : nextMonth },
         salesReceiptExplanation,
-        summary: { ...currentSummary, actualCashOutflow: cashReport?.expenseBreakdown.reduce((total, row) => total + row.amount, 0) ?? actualCashOutflow }, cardEstimateInputs,
-        cashClassification: { installed: classified.installed, applied: classified.applied, invalid: classified.invalid },
+        summary: { ...currentSummary, actualCashOutflow: (movementReceipts ? cashReportResult?.actualCashOutflowMovement :
+          cashReportResult?.expenseBreakdown.reduce((total, row) => total + row.amount, 0)) ?? actualCashOutflow }, cardEstimateInputs,
+        cashBasis: movementReceipts ? "movement" : "legacy",
+        ...(movementReceipts && movementReceipts.cardDeposits !== actualCardDeposits ? {
+          cardDepositDifference: { movement: movementReceipts.cardDeposits, reconciliation: actualCardDeposits },
+        } : {}),
+        salesBreakdown: { pos: recognizedPos, additional: cardMoney(originalSales - recognizedPos), reclassified: effective?.reclassifiedSales ?? 0 },
+        cashClassification: { installed: classified.installed, applied: classified.applied, invalid,
+          status: cashClassificationStatus(cashEvidence, classified.applied, invalid), revenueConflicts: movementReceipts?.conflicts ?? 0 },
         cashReceiptEvidence: [...classified.outflow.values()].filter(row => row.kind === "noncash_writeoff" || row.kind === "settlement_discount")
           .map(({ evidence }) => {
             const relatedId = String(evidence.related_transaction_id);
