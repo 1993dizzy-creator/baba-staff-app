@@ -72,6 +72,115 @@ const failureTrigger = `create function public.qa_fail_candidate() returns trigg
   begin return new; end $$;
   create trigger qa_fail_candidate before insert on ledger_candidates for each row execute function public.qa_fail_candidate();`;
 
+test("FINAL-2: the projector preserves valid exclusions and exposes committed failures after exclusions expire", {
+  skip: !process.env.QA_POSTGRES_BIN || !process.env.INVENTORY_WORK_QA_ROOT,
+}, async context => {
+  const cwd=process.cwd();
+  let cluster;
+  try {
+    process.chdir(process.env.INVENTORY_WORK_QA_ROOT);
+    cluster=await nativeInventoryPostgres({testContext:context});
+  } finally { process.chdir(cwd); }
+  try {
+    const db=await fixture(cluster.Database);
+    const candidate = async id => (await rows(db,`select to_jsonb(c) record from ledger_candidates c
+      where source_key='inventory-log:'||$1::bigint order by id desc limit 1`,[id]))[0].record;
+    const exclude = async (id,date="2026-10-12") => {
+      await receipt(db,id,date,null);
+      assert.equal((await project(db,id)).status,"pending");
+      const row=await candidate(id);
+      assert.equal((await rpc(db,"ledger_resolve_inventory_candidate_v1",row.id,"dismiss",
+        null,null,null,null,null,"Fixture owner exclusion",2)).status,"dismissed");
+      return candidate(id);
+    };
+    const correction = (root,id,price=23000,quantity=0,date="2026-10-12") => db.query(`
+      insert into inventory_logs(id,item_id,item_name,category,unit,change_quantity,new_purchase_price,new_supplier,
+        business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id,correction_of_inventory_log_id,prev_supplier)
+      select $2::bigint,item_id,item_name,category,unit,$4::numeric,$3::numeric,new_supplier,$5::date,'edit_form','purchase',
+        purchase_supplier_partner_id,1,id,new_supplier from inventory_logs where id=$1`,[root,id,price,quantity,date]);
+
+    await db.exec(failureTrigger);
+    await exclude(630);
+    await correction(630,631);
+    await failProjection(db,630);
+    await db.exec(final);
+    await policy(db,true);
+    assert.equal(await workState(db,630),"failed");
+    assert.equal(await witness(db,630),undefined);
+    await failProjection(db,630);
+    assert.equal(await witness(db,630),undefined);
+
+    const unchanged=await exclude(600);
+    assert.equal((await project(db,600)).code,"DISMISSED_SOURCE");
+    assert.equal(await workState(db,600),"clear");
+    await db.exec("update inventory_logs set item_name='Display change only' where id=600");
+    await failProjection(db,600);
+    assert.equal(await workState(db,600),"clear");
+    assert.deepEqual(await candidate(600),unchanged);
+    assert.equal(await witness(db,600),undefined);
+
+    const superseded=await exclude(610);
+    await project(db,610);
+    await correction(610,611);
+    assert.equal(await workState(db,610),"review");
+    assert.equal((await project(db,610)).status,"pending");
+    const replacement=await candidate(610);
+    assert.notEqual(replacement.id,superseded.id);
+    assert.equal(replacement.status,"pending");
+    assert.equal(Number(replacement.proposed_amount),230000);
+    assert.equal(await workState(db,610),"pending");
+    assert.equal(await witness(db,610),undefined);
+
+    const stale=await exclude(620);
+    await correction(620,621);
+    await failProjection(db,620);
+    assert.deepEqual(await candidate(620),stale);
+    assert.equal(await workState(db,620),"failed");
+    const occurrence=await witness(db,620);
+    assert.ok(occurrence?.active);
+    assert.equal((await sync(db,occurrence)).status,"created");
+    assert.equal((await sync(db,occurrence)).status,"observed");
+    assert.ok((await work(db)).groups.failed.targets.some(target=>target.rootId===620));
+
+    const cancellation=await correct(db,await snapshot(db),{quantity:0});
+    assert.equal(cancellation.ledgerSync.status,"synced");
+    const cancelled=await candidate(100);
+    assert.equal(cancelled.dismissal_reason,"Inventory purchase fully cancelled");
+    assert.equal(await workState(db,100),"clear");
+    const reversal = () => rows(db,"select to_jsonb(t) record from ledger_transactions t where source_type='inventory_purchase_reversal' order by id");
+    const reversals=await reversal();
+    assert.equal(reversals.length,1);
+    await correction(100,1641,20000,1);
+    assert.equal(await workState(db,100),"review");
+    await failProjection(db,100);
+    assert.equal(await workState(db,100),"failed");
+    assert.deepEqual(await candidate(100),cancelled);
+    assert.deepEqual(await reversal(),reversals);
+    assert.ok((await witness(db,100))?.active);
+
+    await exclude(650,"2026-11-12");
+    await correction(650,651,24000,0,"2026-11-12");
+    await db.exec("insert into ledger_month_closures(month) values ('2026-11-01')");
+    assert.equal((await project(db,650)).code,"MONTH_CLOSED");
+    assert.equal(await workState(db,650),"protected");
+    assert.equal(await witness(db,650),undefined);
+
+    await exclude(660);
+    await db.exec("begin");
+    await correction(660,661);
+    await failProjection(db,660);
+    assert.ok((await witness(db,660))?.active);
+    await db.exec("rollback");
+    assert.equal(await workState(db,660),"clear");
+    assert.equal(await witness(db,660),undefined);
+    assert.equal((await rows(db,"select id from inventory_logs where id=661")).length,0);
+    assert.deepEqual((await events(db)).map(event=>Number(event.subject_id)),[620]);
+    await db.close();
+  } finally {
+    assert.equal((await cluster.stop()).status,"stopped");
+  }
+});
+
 async function supplierCorrection(db,root,id) {
   await db.query(`insert into inventory_logs(id,item_id,item_name,category,unit,change_quantity,new_purchase_price,new_supplier,
     business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id,correction_of_inventory_log_id,prev_supplier)

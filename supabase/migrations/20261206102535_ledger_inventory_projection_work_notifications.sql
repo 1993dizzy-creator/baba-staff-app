@@ -144,13 +144,15 @@ begin
     or t.source_type='inventory_purchase_rebook' and t.source_snapshot->>'inventory_log_id'=p_root::text
        and t.correction_of_id is not null)
     and t.source_fingerprint=c.source_fingerprint;
-  if c.status='dismissed' then
-    -- Existing owner exclusion/reversal remains an intentional accounting decision.
-    state := case when nullif(btrim(c.dismissal_reason),'') is not null then 'clear' else 'review' end;
+  if c.status='dismissed' and nullif(btrim(c.dismissal_reason),'') is not null and matches_source then
+    -- Like the projector, reuse the exclusion only for the same source economics.
+    state := 'clear';
   elsif c.status='confirmed' and t.status='confirmed' and matches_transaction and matches_source then
     -- Keep intentional manual amounts, payment modes, allocations and display drift.
     state := 'clear';
-  elsif quantity=0 and c.id is null and cardinality(family)>0 then state := 'clear';
+  elsif quantity=0 and cardinality(family)>0
+        and (c.id is null or (c.status='dismissed' and c.dismissal_reason='Inventory purchase fully cancelled')) then
+    state := 'clear';
   elsif public.ledger_month_is_closed_v1(date_trunc('month',r.business_date)::date)
       or (c.proposed_recognition_month is not null and public.ledger_month_is_closed_v1(c.proposed_recognition_month))
       or (t.recognition_month is not null and public.ledger_month_is_closed_v1(t.recognition_month))
@@ -167,6 +169,10 @@ begin
         and not (c.status is not distinct from 'confirmed' and t.amount is distinct from c.proposed_amount) then
     state := 'failed';
     focus_id := s.inventory_log_id;
+  elsif c.status='dismissed' then
+    -- A cached DISMISSED_SOURCE or PURCHASE_CANCELLED cannot clear a changed purchase.
+    state := case when candidate_economics is null then 'unknown' else 'review' end;
+    focus_id := coalesce(s.inventory_log_id,p_root);
   elsif s.status in ('review_required','failed') or c.status in ('confirmed','pending') then
     state := case when s.code in ('DISMISSED_SOURCE','PURCHASE_CANCELLED') then 'clear' else 'review' end;
     focus_id := coalesce(s.inventory_log_id,p_root);
