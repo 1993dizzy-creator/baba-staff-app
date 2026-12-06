@@ -8,6 +8,7 @@ create table public.ledger_dashboard_cash_classifications (
   kind text not null check (kind in ('supplier_payment','supplier_difference','payroll_advance','noncash_writeoff','settlement_discount','insurance_payment')),
   amount numeric(18,3) not null check (amount <> 0 and amount <> 'NaN'::numeric),
   evidence_audit_id bigint not null references public.ledger_audit_logs(id),
+  legacy_evidence jsonb,
   source_digest text not null,
   registered_by bigint not null references public.users(id),
   registered_at timestamptz not null default now(),
@@ -22,6 +23,9 @@ create unique index ledger_dashboard_cash_classifications_active
   on public.ledger_dashboard_cash_classifications(transaction_id) where revoked_at is null;
 create unique index ledger_dashboard_cash_classifications_evidence
   on public.ledger_dashboard_cash_classifications(evidence_audit_id) where revoked_at is null;
+create unique index ledger_dashboard_cash_classifications_pos_payment
+  on public.ledger_dashboard_cash_classifications((legacy_evidence->>'paymentId'))
+  where kind='noncash_writeoff' and legacy_evidence is not null and revoked_at is null;
 create index ledger_dashboard_cash_classifications_related
   on public.ledger_dashboard_cash_classifications(related_transaction_id) where related_transaction_id is not null and revoked_at is null;
 create index ledger_dashboard_cash_classifications_month on public.ledger_dashboard_cash_classifications(month) where revoked_at is null;
@@ -75,11 +79,72 @@ language sql stable set search_path=pg_catalog as $$
   where m.transaction_id=p_id and f.is_business_fund and f.type<>'card_clearing' and f.code<>'card_clearing'
 $$;
 
+-- Legacy audits are retained verbatim. An explicit reviewed link is accepted
+-- only when the transaction facts corroborate the referenced source.
+create function ledger_dashboard_cash_private.legacy_link_matches(
+  p_kind text, p_primary public.ledger_transactions, p_related public.ledger_transactions,
+  p_audit public.ledger_audit_logs, p_proof jsonb
+) returns boolean language plpgsql stable set search_path=pg_catalog as $$
+declare
+  v_receipt bigint;
+  v_payment bigint;
+begin
+  if jsonb_typeof(p_proof) is distinct from 'object'
+    or coalesce(p_audit.after_snapshot ? 'relatedTransactionId',false) then return false; end if;
+  if p_kind='noncash_writeoff' then
+    if jsonb_typeof(p_proof->'receiptId') is distinct from 'number'
+      or jsonb_typeof(p_proof->'paymentId') is distinct from 'number'
+      or p_proof->>'receiptId' !~ '^[1-9][0-9]{0,18}$'
+      or p_proof->>'paymentId' !~ '^[1-9][0-9]{0,18}$' then return false; end if;
+    v_receipt := (p_proof->>'receiptId')::bigint;
+    v_payment := (p_proof->>'paymentId')::bigint;
+    return p_proof=jsonb_build_object('receiptId',v_receipt,'paymentId',v_payment)
+      and p_related.source_type='pos_sales_daily_payment'
+      and p_related.source_key='pos:'||to_char(p_related.business_date,'YYYY-MM-DD')||':cash'
+      and p_related.source_snapshot->>'bucket'='cash'
+      and p_related.source_snapshot @> jsonb_build_object('payments',jsonb_build_array(
+        jsonb_build_object('receiptId',v_receipt,'paymentId',v_payment,'paymentAmount',p_primary.amount)
+      ))
+      and exists (
+        select 1 from public.pos_sales_receipts r join public.pos_sales_receipt_payments p on p.receipt_id=r.id
+        where r.id=v_receipt and p.id=v_payment and r.business_date=p_related.business_date
+          and p.business_date=r.business_date and r.payment_status=3 and r.is_canceled is not true
+          and r.receive_amount=0 and p.amount=p_primary.amount
+      );
+  elsif p_kind='settlement_discount' then
+    if p_proof is distinct from jsonb_build_object('originalPaymentAmount',p_related.amount)
+      or p_primary.party_id is null or p_primary.party_id is distinct from p_related.party_id
+      or p_primary.business_date is distinct from p_related.business_date then return false; end if;
+    return exists (
+      select 1 from public.ledger_movements m
+      join public.ledger_movements paid on paid.transaction_id=p_related.id and paid.fund_account_id=m.fund_account_id
+      join public.ledger_fund_accounts f on f.id=m.fund_account_id and f.is_business_fund and f.type='cash'
+      where m.transaction_id=p_primary.id and m.amount=p_primary.amount and paid.amount=-p_related.amount
+        and (select count(*) from public.ledger_movements where transaction_id=m.transaction_id)=1
+        and (select count(*) from public.ledger_movements where transaction_id=paid.transaction_id)=1
+    ) and (
+      select count(distinct t.id)=1 and coalesce(bool_or(t.id=p_related.id),false)
+      from regexp_matches(concat_ws(' ',p_audit.reason,p_audit.before_snapshot::text,p_audit.after_snapshot::text),
+        '#([0-9]+)', 'g') ref
+      join public.ledger_transactions t on t.id::text=ref[1] and t.type='payable_payment' and t.status='confirmed'
+        and t.party_id=p_primary.party_id and t.business_date=p_primary.business_date
+    );
+  end if;
+  return false;
+end $$;
+
 create function ledger_dashboard_cash_private.valid(c public.ledger_dashboard_cash_classifications) returns boolean
 language sql stable set search_path=pg_catalog as $$
   select c.source_digest=ledger_dashboard_cash_private.source_digest(array[c.transaction_id,c.related_transaction_id])
     and not ledger_dashboard_cash_private.reversed(array[c.transaction_id,c.related_transaction_id])
     and not exists(select 1 from ledger_revenue_private.claims r where r.transaction_id in (c.transaction_id,c.related_transaction_id))
+    and (c.legacy_evidence is null or exists(
+      select 1 from public.ledger_transactions t
+      join public.ledger_transactions related on related.id=c.related_transaction_id
+      join public.ledger_audit_logs a on a.id=c.evidence_audit_id and a.entity_type='transaction' and a.entity_id=t.id
+      where t.id=c.transaction_id
+        and ledger_dashboard_cash_private.legacy_link_matches(c.kind,t,related,a,c.legacy_evidence)
+    ))
 $$;
 
 -- The two write paths share the revenue month/transaction locks. Reject a new
@@ -103,6 +168,7 @@ declare
   v_primary public.ledger_transactions%rowtype;
   v_related public.ledger_transactions%rowtype;
   v_target public.ledger_dashboard_cash_classifications%rowtype;
+  v_audit public.ledger_audit_logs%rowtype;
   v_id bigint;
   v_ids bigint[];
   v_expected bigint[];
@@ -110,6 +176,7 @@ declare
   v_net numeric;
   v_related_net numeric;
   v_evidence bigint;
+  v_legacy jsonb;
   v_kind text;
   v_reason text;
   v_result jsonb;
@@ -136,6 +203,7 @@ begin
   if p_action='register' then
     v_ids := array[(p_payload->>'transactionId')::bigint,(p_payload->>'relatedTransactionId')::bigint];
     v_evidence := (p_payload->>'auditId')::bigint;
+    v_legacy := p_payload->'legacyEvidence';
     v_kind := p_payload->>'kind';
     v_amount := (p_payload->>'amount')::numeric;
     if v_ids[1] is null or v_ids[1]=v_ids[2] or v_kind is null or v_kind not in
@@ -162,10 +230,24 @@ begin
       or exists(select 1 from public.ledger_dashboard_cash_classifications where revoked_at is null
         and (transaction_id=any(v_ids) or related_transaction_id=any(v_ids) or evidence_audit_id=v_evidence))
       then raise exception 'CASH_SOURCE_UNAVAILABLE'; end if;
-    if not exists(select 1 from public.ledger_audit_logs a where a.id=v_evidence and a.entity_type='transaction'
+    select * into v_audit from public.ledger_audit_logs a where a.id=v_evidence and a.entity_type='transaction'
       and a.entity_id=v_primary.id and a.action not in ('dashboard_cash_register','dashboard_cash_revoke','dashboard_cash_review')
-      and (v_ids[2] is null or a.after_snapshot->>'relatedTransactionId'=v_ids[2]::text))
-      then raise exception 'CASH_AUDIT_SOURCE_MISMATCH'; end if;
+      for share nowait;
+    if not found then raise exception 'CASH_AUDIT_SOURCE_MISMATCH'; end if;
+    if v_legacy is not null then
+      if not coalesce(ledger_dashboard_cash_private.legacy_link_matches(v_kind,v_primary,v_related,v_audit,v_legacy),false)
+        then raise exception 'CASH_LEGACY_EVIDENCE_MISMATCH'; end if;
+      if v_kind='noncash_writeoff' then
+        -- Take the same receipt -> payment order as POS corrections. Verify
+        -- again after locking so a concurrent source update cannot sneak in.
+        perform 1 from public.pos_sales_receipts where id=(v_legacy->>'receiptId')::bigint for share nowait;
+        perform 1 from public.pos_sales_receipt_payments where id=(v_legacy->>'paymentId')::bigint for share nowait;
+        if not coalesce(ledger_dashboard_cash_private.legacy_link_matches(v_kind,v_primary,v_related,v_audit,v_legacy),false)
+          then raise exception 'CASH_LEGACY_EVIDENCE_MISMATCH'; end if;
+      end if;
+    elsif v_ids[2] is not null and v_audit.after_snapshot->>'relatedTransactionId' is distinct from v_ids[2]::text then
+      raise exception 'CASH_AUDIT_SOURCE_MISMATCH';
+    end if;
     v_net := ledger_dashboard_cash_private.fund_net(v_ids[1]);
     v_related_net := ledger_dashboard_cash_private.fund_net(v_ids[2]);
     if not coalesce(case v_kind
@@ -180,8 +262,8 @@ begin
         select 1 from public.ledger_categories where id=v_primary.category_id and kind='expense' and name='보험')
       else v_primary.type in ('balance_adjustment','expense') and v_net=-v_amount
       end,false) then raise exception 'CASH_INELIGIBLE_MOVEMENT'; end if;
-    insert into public.ledger_dashboard_cash_classifications(month,transaction_id,related_transaction_id,kind,amount,evidence_audit_id,source_digest,registered_by)
-    values(p_month,v_ids[1],v_ids[2],v_kind,v_amount,v_evidence,ledger_dashboard_cash_private.source_digest(v_ids),p_actor_user_id)
+    insert into public.ledger_dashboard_cash_classifications(month,transaction_id,related_transaction_id,kind,amount,evidence_audit_id,legacy_evidence,source_digest,registered_by)
+    values(p_month,v_ids[1],v_ids[2],v_kind,v_amount,v_evidence,v_legacy,ledger_dashboard_cash_private.source_digest(v_ids),p_actor_user_id)
     returning id into v_id;
     v_result := jsonb_build_object('status','registered','classificationId',v_id::text);
   elsif p_action='revoke' then

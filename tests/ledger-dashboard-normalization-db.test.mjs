@@ -147,6 +147,94 @@ test("Classification review enforces audit linkage, two-way revenue exclusion, s
     (select count(*)::int from ledger_audit_logs where action like 'dashboard_cash_%') as audit_count`);
   assert.deepEqual(access,{ user_write: false, service_rpc: true, direct_write: false, audit_count: 4 });
 });
+
+test("Legacy audit links register a zero-receipt POS writeoff and a corroborated cash discount atomically", async t => {
+  const db = await database(t);
+  // Model the observed legacy audit shape: the entity is correct and the
+  // paired ledger ID is absent as a structured field. POS payments use the
+  // deployed bucket snapshot keys from lib/ledger/pos-sales-source.ts.
+  await db.exec(`
+    create table public.pos_sales_receipts(id bigint primary key,business_date date,payment_status int,is_canceled boolean,receive_amount numeric);
+    create table public.pos_sales_receipt_payments(id bigint primary key,receipt_id bigint references pos_sales_receipts(id),business_date date,amount numeric);
+    insert into pos_sales_receipts values(8796,'2026-11-07',3,false,0);
+    insert into pos_sales_receipt_payments values(9722,8796,'2026-11-07',4604920);
+    insert into ledger_fund_accounts(id,code,type,display_name,active_from) values(2,'store_cash','cash','QA Cash','2026-08-01');
+    insert into ledger_parties(id,name,type) values(12,'Phương','supplier'),(13,'Other supplier','supplier');
+    insert into ledger_transactions(id,operation_id,occurred_at,type,business_date,recognition_month,amount,category_id,
+      source_type,source_key,source_snapshot,source_fingerprint,source_synced_at,created_by,confirmed_by)
+    select id,gen_random_uuid(),business_date::timestamptz,'sales',business_date,'2026-11-01',9927920,6,
+      'pos_sales_daily_payment','pos:'||business_date||':cash',
+      '{"bucket":"cash","receiptCount":2,"payments":[{"receiptId":8796,"paymentId":9722,"paymentAmount":4604920,"paymentMethod":"Tiền mặt","receiptFinalAmount":4604920},{"receiptId":8797,"paymentId":9723,"paymentAmount":5323000}]}',
+      'fixture',now(),1,1 from (values(4776,date '2026-11-07'),(4777,date '2026-11-08')) sample(id,business_date);
+    insert into ledger_transactions(id,operation_id,occurred_at,type,business_date,recognition_month,amount,category_id,party_id,created_by,confirmed_by)
+    values(5159,gen_random_uuid(),'2026-11-20','expense','2026-11-20','2026-11-01',4604920,75,null,1,1),
+      (5428,gen_random_uuid(),'2026-11-27','payable_payment','2026-11-27',null,5372000,null,12,1,1),
+      (5429,gen_random_uuid(),'2026-11-27','payable_payment','2026-11-27',null,5372000,null,12,1,1),
+      (5430,gen_random_uuid(),'2026-11-27','payable_payment','2026-11-27',null,5372000,null,13,1,1),
+      (5615,gen_random_uuid(),'2026-11-27','income','2026-11-27','2026-11-01',2000,6,12,1,1);
+    insert into ledger_movements(transaction_id,fund_account_id,amount)
+      values(4776,2,9927920),(4777,2,9927920),(5159,2,-4604920),(5428,2,-5372000),(5429,2,-5372000),(5430,2,-5372000),(5615,2,2000);
+    insert into ledger_audit_logs(id,actor_user_id,action,entity_type,entity_id,after_snapshot,reason)
+      values(9158,1,'manual_transaction_created','transaction',5159,'{"id":5159,"amount":4604920}','외상포기 POS 영수증 #8796'),
+      (9934,1,'manual_transaction_created','transaction',5615,'{"id":5615,"amount":2000,"memo":"Phương #5428 할인 상쇄"}','Phương 정산 할인 2,000₫');
+  `);
+  const before = (await db.query(`select to_jsonb(a) from ledger_audit_logs a where id in (9158,9934) order by id`)).rows;
+  const ledger = () => db.query(`select (select jsonb_agg(to_jsonb(t) order by id) from ledger_transactions t) as transactions,
+    (select jsonb_agg(to_jsonb(m) order by id) from ledger_movements m) as movements`).then(result => result.rows);
+  const ledgerBefore = await ledger();
+  const writeoff = { transactionId: 5159, relatedTransactionId: 4776, auditId: 9158, kind: "noncash_writeoff", amount: 4_604_920,
+    legacyEvidence: { receiptId: 8796, paymentId: 9722 }, reason: "Confirmed zero collection against POS source" };
+  const discount = { transactionId: 5615, relatedTransactionId: 5428, auditId: 9934, kind: "settlement_discount", amount: 2_000,
+    legacyEvidence: { originalPaymentAmount: 5_372_000 }, reason: "Matched legacy audit, supplier, date and cash account" };
+  assert.deepEqual(await projection(db), { records: [], invalid: 0, review: "pending" });
+  assert.equal((await review(db, "register", 50, writeoff, 2)).status, "forbidden");
+  await assert.rejects(review(db, "register", 50, { ...writeoff, auditId: 9934 }), /CASH_AUDIT_SOURCE_MISMATCH/);
+  await assert.rejects(review(db, "register", 50, { ...writeoff, relatedTransactionId: 4777 }), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await assert.rejects(review(db, "register", 50, { ...writeoff, legacyEvidence: { receiptId: 8796, paymentId: 9723 } }), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await assert.rejects(review(db, "register", 50, { ...writeoff, amount: 4_604_919 }), /CASH_SOURCE_UNAVAILABLE/);
+  await db.exec("update pos_sales_receipts set receive_amount=1 where id=8796");
+  await assert.rejects(review(db, "register", 50, writeoff), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await db.exec("update pos_sales_receipts set receive_amount=0 where id=8796");
+  await db.exec("update pos_sales_receipt_payments set amount=4604919 where id=9722");
+  await assert.rejects(review(db, "register", 50, writeoff), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await db.exec("update pos_sales_receipt_payments set amount=4604920 where id=9722");
+  for (const relatedTransactionId of [5429, 5430]) {
+    await assert.rejects(review(db, "register", 51, { ...discount, relatedTransactionId }), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  }
+  await assert.rejects(review(db, "register", 51, { ...discount, legacyEvidence: { originalPaymentAmount: 5_370_000 } }), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await assert.rejects(review(db, "register", 51, { ...discount, legacyEvidence: undefined }), /CASH_AUDIT_SOURCE_MISMATCH/);
+  await db.exec("update ledger_movements set fund_account_id=1 where transaction_id=5428");
+  await assert.rejects(review(db, "register", 51, discount), /CASH_LEGACY_EVIDENCE_MISMATCH/);
+  await db.exec("update ledger_movements set fund_account_id=2 where transaction_id=5428");
+  await db.exec(closedInsert);
+  await assert.rejects(review(db, "register", 50, writeoff), /LEDGER_MONTH_CLOSED/);
+  await assert.rejects(review(db, "register", 51, discount), /LEDGER_MONTH_CLOSED/);
+  await db.exec("delete from ledger_month_closures where month='2026-11-01'");
+  await db.exec(`alter table ledger_audit_logs add constraint qa_block_legacy_audit check (action<>'dashboard_cash_register')`);
+  await assert.rejects(review(db, "register", 50, writeoff), /qa_block_legacy_audit/);
+  assert.equal((await projection(db)).records.length, 0);
+  assert.equal((await db.query("select count(*)::int as n from ledger_dashboard_cash_review_events")).rows[0].n, 0);
+  await db.exec("alter table ledger_audit_logs drop constraint qa_block_legacy_audit");
+
+  for (const [key, input] of [[50, writeoff], [51, discount]]) {
+    const added = await review(db, "register", key, input);
+    assert.equal(added.status, "registered");
+    assert.deepEqual(await review(db, "register", key, input), added);
+    await assert.rejects(review(db, "register", key, { ...input, reason: "Changed reason for existing request ID" }), /CASH_REQUEST_CONFLICT/);
+    await assert.rejects(review(db, "register", key + 10, input), /CASH_SOURCE_UNAVAILABLE/);
+  }
+  const projected = (await projection(db)).records;
+  assert.deepEqual(projected.map(record => [record.transaction_id, record.related_transaction_id, record.evidence_audit_id, record.amount]),
+    [["5159", "4776", "9158", 4_604_920], ["5615", "5428", "9934", 2_000]]);
+  const audits = (await db.query("select actor_user_id,after_snapshot->'submission' as submission from ledger_audit_logs where action='dashboard_cash_register' order by id")).rows;
+  assert.deepEqual(audits, [{ actor_user_id: 1, submission: writeoff }, { actor_user_id: 1, submission: discount }]);
+  assert.deepEqual((await db.query(`select to_jsonb(a) from ledger_audit_logs a where id in (9158,9934) order by id`)).rows, before);
+  assert.deepEqual(await ledger(), ledgerBefore);
+  await db.exec("update pos_sales_receipts set receive_amount=1 where id=8796");
+  const invalid = await projection(db);
+  assert.equal(invalid.invalid, 1);
+  assert.deepEqual(invalid.records.map(record => record.transaction_id), ["5615"]);
+});
 test("Insurance correction verifies authority, open month and entire remittance, then writes only costs and audit", async t => {
   const db = await database(t);
   const call = async (ids = [20, 21], actor = 1, evidence = "Owner confirmed remittance statement") => {

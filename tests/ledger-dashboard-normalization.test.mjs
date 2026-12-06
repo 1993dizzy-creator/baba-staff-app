@@ -45,7 +45,11 @@ function november() {
     evidence.push({ id, transaction_id: id, related_transaction_id: related, kind, amount, evidence_audit_id: audit });
   }
   add(100, "opening", 314_195_186, 314_195_186, { business_date: "2026-11-01" });
-  add(101, "sales", 500_159_140, 500_159_140, { source_type: "pos_sales_daily_payment", source_key: "pos:2026-11-20:cash" });
+  add(101, "sales", 490_231_220, 490_231_220, { source_type: "pos_sales_daily_payment", source_key: "pos:2026-11-20:cash" });
+  add(4776, "sales", 9_927_920, 9_927_920, {
+    business_date: "2026-11-07", source_type: "pos_sales_daily_payment", source_key: "pos:2026-11-07:cash",
+    source_snapshot: { bucket: "cash", payments: [{ receiptId: 8796, paymentId: 9722, paymentAmount: 4_604_920 }] },
+  });
   const cardSale = add(102, "sales", 288_066_380, 288_066_380, { source_type: "pos_sales_daily_payment", source_key: "pos:2026-11-20:card" }, card);
   for (const [id, date, deposit] of [[103, "2026-11-25", 279_545_551], [104, "2026-12-01", 3_895_216]]) {
     const reconciliation = { id, status: "auto_allocated", deposit_date: date, deposit_amount: deposit, matched_gross_amount: deposit, difference_amount: 0 };
@@ -55,7 +59,7 @@ function november() {
   }
   add(105, "income", 292_711, 292_711);
   add(5159, "expense", 4_604_920, -4_604_920);
-  classify(5159, "noncash_writeoff", 4_604_920, 101, 9158);
+  classify(5159, "noncash_writeoff", 4_604_920, 4776, 9158);
   add(5428, "payable_payment", 5_372_000, -5_372_000);
   add(5615, "income", 2_000, 2_000);
   classify(5615, "settlement_discount", 2_000, 5428, 9934);
@@ -112,6 +116,7 @@ test("November GET keeps recognized amounts and reconciles actual receipts, paym
   assert.equal(detailTotals("전월 급여 지급"), 168_027_323);
   assert.equal(detailTotals("정산 할인"), -2_000);
   assert.equal(after.cashReceiptEvidence.find(row => row.kind === "noncash_writeoff").amount, 4_604_920);
+  assert.equal(after.cashReceiptEvidence.find(row => row.kind === "noncash_writeoff").relatedId, "4776");
   assert.equal(after.cashReceiptEvidence.find(row => row.kind === "settlement_discount").paymentBeforeDiscount, 5_372_000);
   assert.equal(after.salesReceiptExplanation.noncashWriteoff, 4_604_920);
   assert.equal(after.summary.expense, 443_975_716);
