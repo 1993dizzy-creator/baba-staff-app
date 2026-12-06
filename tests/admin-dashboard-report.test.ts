@@ -205,20 +205,19 @@ test("operating profit KPI reuses the summary value and the sign-safe month comp
   assert.equal(report.cashFlow.closingBalance, sumBusinessFundBalances(current.accounts, "balance"));
 });
 
-test("dashboard KPI shows operating profit instead of the fund balance, which stays in the cash-flow card", () => {
+test("dashboard shares sales, management profit, holdings and fund change across tabs", () => {
   const kpiSection = dashboardCompact.match(/<sectionclassName=\{styles\.kpiGrid\}.*?<\/section>/)![0];
-  assert.match(kpiSection, /<KpiCardicon="📊"label=\{copy\.managementProfit\}amount=\{operatingResult\.operatingProfit\}/);
-  assert.doesNotMatch(kpiSection, /operatingProfitChange/);
-  assert.match(kpiSection, /\{\.\.\.signedTrend\(report\.kpis\.cashDifferenceChange,copy\)\}/);
-  assert.doesNotMatch(kpiSection, /🏦|copy\.balance|businessFundBalance/);
-  assert.match(dashboardCompact, /<span>\{fundsMode==="live"\?copy\.balance:copy\.monthEndBalance\}<\/span><strong>\{money\(report\.cashFlow\.closingBalance\)\}/);
+  assert.equal((kpiSection.match(/<KpiCard/g) ?? []).length, 4);
+  assert.match(kpiSection, /<KpiCardicon="📊"label=\{copy\.managementProfit\}amount=\{managementProfit\}/);
+  assert.match(kpiSection, /label=\{closingLabel\}amount=\{hasFunds\?cashFlow\.closingBalance:null\}/);
+  assert.match(kpiSection, /cashFlow\.closingBalance-cashFlow\.openingBalance/);
+  assert.doesNotMatch(kpiSection, /operatingProfitChange|cashDifference/);
+  assert.match(dashboardCompact, /closingLabel=fundsMode==="live"\?copy\.balance:copy\.monthEndBalance/);
   assert.match(dashboardCompact, /label=\{copy\.accrualSales\}amount=\{operatingResult\.recognizedRevenue-operatingResult\.otherIncome\}/);
   assert.match(dashboardCompact, /label=\{copy\.ledgerExpense\}amount=\{operatingResult\.bookedExpense\}/);
   assert.match(dashboardCompact, /label=\{copy\.currentLedgerProfit\}amount=\{operatingResult\.ledgerProfit\}/);
   assert.doesNotMatch(dashboardPage, /손익 현황|회계상 수익|회계상 비용|Doanh thu kế toán|Chi phí kế toán|📋/);
   assert.match(dashboardStylesCompact, /\.sectionNote\{[^}]*color:#9ca3af;[^}]*font-size:11px;/);
-  const order = ["copy.managementProfit}amount={operatingResult.operatingProfit}", "copy.incomeComposition}", "copy.expenseComposition}", "copy.cashFlow}"].map((marker) => dashboardCompact.indexOf(marker));
-  assert.ok(order.every((index, position) => index > 0 && (position === 0 || index > order[position - 1])), order.join(","));
 });
 
 test("ledger API exposes the same recognition-month profit rows used by summary calculations", () => {
@@ -256,16 +255,17 @@ test("month selection uses the BABA business date, URL month query and stale-res
   assert.match(dashboardCompact, /selectedLedgerMonth\(searchParams\.get\("month"\),getBusinessDate\(\)\.slice\(0,7\)\)/);
   assert.doesNotMatch(dashboardPage, /Intl\.DateTimeFormat/);
   assert.match(dashboardCompact, /router\.push\(ledgerMonthHref\(pathname,searchParams\.toString\(\),nextMonth\)/);
-  assert.match(dashboardCompact, /Promise\.all\(\[fetch\(`\/api\/admin\/ledger\?month=\$\{month\}&scope=dashboard`/);
+  assert.match(dashboardCompact, /awaitfetch\(`\/api\/admin\/ledger\?month=\$\{month\}&scope=dashboard`/);
   assert.match(dashboardCompact, /requestSequence!==requestSequenceRef\.current/);
-  assert.match(dashboardCompact, /currentBody\.month!==month\|\|previousBody\.month!==previousMonth/);
+  assert.match(dashboardCompact, /currentBody\.month!==month/);
+  assert.match(dashboardCompact, /loadOptionalMonthBody\(`\/api\/admin\/ledger\?month=\$\{previousMonth\}&scope=card-rate`,previousMonth/);
   assert.doesNotMatch(dashboardPage, /periodNetChange|investmentsBody/);
   assert.match(dashboardCompact, /controller\.abort\(\);requestSequenceRef\.current\+=1/);
 });
 
 test("ledger dashboard uses the compact entries-style month control and direction-only trend colors", () => {
-  assert.match(dashboardCompact, /<ContainernoPaddingTop>/);
-  assert.match(dashboardStylesCompact, /\.page\{display:grid;gap:10px;padding:8px024px;/);
+  assert.match(dashboardCompact, /<mainclassName=\{styles\.page\}>/);
+  assert.match(dashboardStylesCompact, /\.page\{display:grid;gap:10px;width:100%;max-width:1180px;/);
   assert.match(dashboardStylesCompact, /\.monthNavigation\{display:grid;grid-template-columns:autominmax\(0,1fr\)auto;/);
   assert.match(dashboardStylesCompact, /\.monthButton\{min-height:36px;padding:9px10px;/);
   assert.match(dashboardStylesCompact, /\.monthButton\{[^}]*border:1pxsolid#111827;[^}]*background:#111827;[^}]*color:#fff;/);
@@ -316,10 +316,9 @@ test("income composition folds 예금이자 into 영업수입 and still totals r
   assert.equal(report.income.find((row) => row.id === -1)!.details.length, 0, "실제 매출입금 does not expand");
 });
 
-test("dashboard UI: KPI amount colors, adjacent detail button, shared category chevrons, no expense ledger link, red cost amounts in the modal", () => {
-  assert.match(dashboardCompact, /<strongclassName=\{`\$\{styles\.kpiAmount\}\$\{amountClass\}`\}>/);
-  assert.doesNotMatch(dashboardCompact, /<KpiCardicon="📈"[^>]*amountClass/);
-  assert.ok(dashboardStylesCompact.indexOf(".trendUp{") > dashboardStylesCompact.indexOf(".kpiAmount{"), "trend color overrides the KPI amount color");
+test("dashboard UI uses compact KPIs and shares category chevrons and exact sheet amounts", () => {
+  assert.match(dashboardCompact, /<strongclassName=\{styles\.kpiAmount\}/);
+  assert.match(dashboardCompact, /compactLedgerMoney\(amount\)/);
 
   // Income and expense rows share one CategoryRow with the same ▶/▼ chevron column and toggle button.
   assert.match(dashboardCompact, /functionIncomeRow\([^]*?return<CategoryRow[^]*?expandable=\{row\.id===-1\|\|row\.details\.length>0\}/);

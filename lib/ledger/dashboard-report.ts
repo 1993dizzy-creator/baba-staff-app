@@ -33,6 +33,7 @@ export type DashboardAccount = {
   is_business_fund: boolean;
   balance: number;
   openingBalance: number;
+  display_name?: string | null;
 };
 
 export type DashboardSummary = {
@@ -67,6 +68,12 @@ export type DashboardLedgerData = {
   transactions?: DashboardIncomeDetailTransaction[];
   // Dashboard scope only: display-only accrual view (lib/ledger/accrual-report.ts).
   accrual?: AccrualReport;
+  cashClassification?: { installed: boolean; applied: number; invalid: number };
+  cashReceiptEvidence?: Array<{ kind: string; transactionId: string; auditId: string; relatedId: string; amount: number; paymentBeforeDiscount?: number }>;
+  insuranceReview?: boolean;
+  cardPending?: { monthEnd: number; outstanding: number };
+  cashTrend?: Array<{ month: string; balance: number }>;
+  periodAvailable?: boolean;
   cashReport: {
     expenseBreakdown: ExpenseBreakdownRow[];
     investmentCashFlow: number;
@@ -88,7 +95,7 @@ export type IncomeBreakdownRow = BreakdownRow & {
 };
 
 export type ExpenseBreakdownRow = BreakdownRow & {
-  details: BreakdownRow[];
+  details: Array<BreakdownRow & { evidence?: Array<{ transactionId: string; auditId?: string; relatedId?: string | null; amount: number }> }>;
 };
 
 export type BreakdownChange =
@@ -98,6 +105,7 @@ export type BreakdownChange =
 
 const INCOME_TYPES = new Set(["sales", "income"]);
 const EXPENSE_TYPES = new Set(["expense", "expense_recognition"]);
+const UNCATEGORIZED_INCOME = { id: -2, name: "분류 미지정" };
 
 const numberValue = (value: number | string | null | undefined) => {
   const parsed = Number(value ?? 0);
@@ -166,12 +174,13 @@ export function buildIncomeBreakdown(
   };
   const amounts = new Map<number, BreakdownRow>();
   for (const transaction of transactions) {
-    if (!INCOME_TYPES.has(transaction.type) || transaction.category_id == null) continue;
+    if (!INCOME_TYPES.has(transaction.type)) continue;
     const category = byId.get(Number(transaction.category_id));
     const top = topLevel(Number(transaction.category_id));
-    if (!category || category.kind !== "income" || !top) continue;
-    const id = Number(top.id);
-    const row = amounts.get(id) ?? { id, name: top.name, amount: 0 };
+    const group = category?.kind === "income" && top ? top : transaction.type === "income" ? UNCATEGORIZED_INCOME : null;
+    if (!group) continue;
+    const id = Number(group.id);
+    const row = amounts.get(id) ?? { id, name: group.name, amount: 0 };
     row.amount += transactionAmount(transaction);
     amounts.set(id, row);
   }
@@ -182,19 +191,17 @@ export function buildIncomeBreakdown(
     const top = topLevel(categoryId);
     if (
       transaction.type !== "income" ||
-      !category ||
-      !top ||
-      category.kind !== "income" ||
       (month && transaction.recognition_month?.slice(0, 7) !== month)
     ) continue;
-    const memoName = incomeDetailName(transaction.memo, category.name);
+    const group = category?.kind === "income" && top ? top : UNCATEGORIZED_INCOME;
+    const memoName = incomeDetailName(transaction.memo, category?.name ?? group.name);
     const detail: BreakdownRow = {
       id: Number(transaction.id),
       // Keep the source category visible for child-category details.
-      name: category.id === top.id || memoName === category.name ? memoName : `${category.name} · ${memoName}`,
+      name: !category || category.id === group.id || memoName === category.name ? memoName : `${category.name} · ${memoName}`,
       amount: transactionAmount(transaction),
     };
-    detailsByCategory.set(Number(top.id), [...(detailsByCategory.get(Number(top.id)) ?? []), detail]);
+    detailsByCategory.set(Number(group.id), [...(detailsByCategory.get(Number(group.id)) ?? []), detail]);
   }
   return [...amounts.values()]
     .map((row): IncomeBreakdownRow => {
@@ -202,7 +209,7 @@ export function buildIncomeBreakdown(
       const detailTotal = details.reduce((sum, detail) => sum + detail.amount, 0);
       return {
         ...row,
-        details: details.length > 1 && Math.abs(detailTotal - row.amount) < 0.001
+        details: details.length > 0 && Math.abs(detailTotal - row.amount) < 0.001
           ? details.sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name))
           : [],
       };
@@ -307,28 +314,35 @@ function buildReceivedIncomeRows(data: DashboardLedgerData): IncomeBreakdownRow[
 
 export function buildDashboardReport(
   current: DashboardLedgerData,
-  previous: DashboardLedgerData,
+  previous?: DashboardLedgerData,
 ) {
-  const income = withMonthChange(buildReceivedIncomeRows(current), buildReceivedIncomeRows(previous));
-  const expenses = withMonthChange(current.cashReport.expenseBreakdown, previous.cashReport.expenseBreakdown);
+  const income = previous ? withMonthChange(buildReceivedIncomeRows(current), buildReceivedIncomeRows(previous))
+    : buildReceivedIncomeRows(current).map(row => ({ ...row, change: { kind: "none" as const } }));
+  const expenses = previous ? withMonthChange(current.cashReport.expenseBreakdown, previous.cashReport.expenseBreakdown)
+    : current.cashReport.expenseBreakdown.map(row => ({ ...row, change: { kind: "none" as const } }));
   const netReceipts = current.summary.netReceipts ?? current.summary.receivedIncome;
-  const previousNetReceipts = previous.summary.netReceipts ?? previous.summary.receivedIncome;
+  const previousSummary = previous?.summary ?? current.summary;
+  const previousNetReceipts = previousSummary.netReceipts ?? previousSummary.receivedIncome;
   const cashDifference = netReceipts - current.summary.actualCashOutflow;
   const cashFlowOutflow = current.cashReport.actualCashOutflowMovement ?? current.summary.actualCashOutflow;
-  const previousCashDifference = previousNetReceipts - previous.summary.actualCashOutflow;
-  const receivedIncome = current.summary.netReceipts === undefined ? current.summary.receivedIncome : current.cashReport.operatingIncomeMovement;
+  const previousCashDifference = previousNetReceipts - previousSummary.actualCashOutflow;
+  const normalized = (current.cashClassification?.applied ?? 0) > 0;
+  const receivedIncome = normalized ? netReceipts :
+    current.summary.netReceipts === undefined ? current.summary.receivedIncome : current.cashReport.operatingIncomeMovement;
   const reclassifiedMovements = current.cashReport.reclassifiedFundMovements;
-  const reclassifiedNet = reclassifiedMovements ? reclassifiedMovements.incoming - reclassifiedMovements.outgoing : 0;
+  const reclassifiedNet = !normalized && reclassifiedMovements ? reclassifiedMovements.incoming - reclassifiedMovements.outgoing : 0;
+  const otherFundAdjustment = numberValue(current.cashReport.otherFundAdjustment) +
+    (normalized ? numberValue(current.summary.balanceAdjustmentRemainder) : 0);
   return {
     kpis: {
       income: netReceipts,
       expense: current.summary.actualCashOutflow,
       cashDifference,
       operatingProfit: current.summary.operatingProfit,
-      incomeChange: percentageChange(netReceipts, previousNetReceipts),
-      expenseChange: percentageChange(current.summary.actualCashOutflow, previous.summary.actualCashOutflow),
+      incomeChange: previous ? percentageChange(netReceipts, previousNetReceipts) : null,
+      expenseChange: previous ? percentageChange(current.summary.actualCashOutflow, previousSummary.actualCashOutflow) : null,
       cashDifferenceChange: cashDifferenceChange(cashDifference, previousCashDifference),
-      operatingProfitChange: cashDifferenceChange(current.summary.operatingProfit, previous.summary.operatingProfit),
+      operatingProfitChange: cashDifferenceChange(current.summary.operatingProfit, previousSummary.operatingProfit),
     },
     profitAndLoss: {
       income: current.summary.income,
@@ -341,20 +355,20 @@ export function buildDashboardReport(
     cashFlow: {
       openingBalance: sumBusinessFundBalances(current.accounts, "openingBalance"),
       receivedIncome,
-      ...(reclassifiedMovements ? {
+      ...(!normalized && reclassifiedMovements ? {
         reclassifiedMovements,
         paymentSwitchReceipts: current.summary.paymentSwitchReceipts,
         reclassifiedFundSales: current.summary.reclassifiedFundSales,
         balanceAdjustmentRemainder: current.summary.balanceAdjustmentRemainder,
       } : {}),
       investmentCashFlow: numberValue(current.cashReport.investmentCashFlow),
-      otherFundAdjustment: numberValue(current.cashReport.otherFundAdjustment),
-      actualCashOutflow: cashFlowOutflow,
+      otherFundAdjustment,
+      actualCashOutflow: normalized ? current.summary.actualCashOutflow : cashFlowOutflow,
       closingBalance: sumBusinessFundBalances(current.accounts, "balance"),
       reconciliationDifference: numberValue(sumBusinessFundBalances(current.accounts, "balance")) -
         (numberValue(sumBusinessFundBalances(current.accounts, "openingBalance")) +
-          receivedIncome - cashFlowOutflow + reclassifiedNet +
-          numberValue(current.cashReport.investmentCashFlow) + numberValue(current.cashReport.otherFundAdjustment)),
+          receivedIncome - (normalized ? current.summary.actualCashOutflow : cashFlowOutflow) + reclassifiedNet +
+          numberValue(current.cashReport.investmentCashFlow) + otherFundAdjustment),
     },
   };
 }

@@ -159,17 +159,19 @@ test("a failed Payroll or card source marks the provisional profit as needs-chec
   assert.equal(buildProvisionalOperatingProfit({ ...input, previousCard: null }).needsCheck, false);
 });
 
-test("dashboard loads payroll independently and reuses the two scoped ledger reads for card inputs", () => {
+test("dashboard loads payroll independently and requests the previous rate on demand", () => {
   assert.match(dashboardPage, /void payrollPromise\.then/);
   assert.doesNotMatch(dashboardPage, /await payrollPromise|\/api\/admin\/ledger\/card-settlements/);
   assert.match(dashboardPage, /requestSequence !== requestSequenceRef\.current/);
   assert.match(dashboardPage, /controller\.abort/);
   assert.match(dashboardPage, /dashboardState\.current\.cardEstimateInputs/);
+  assert.match(dashboardPage, /cardStatus === "rate_unavailable"/);
+  assert.match(dashboardPage, /scope=card-rate/);
 });
 
 test("KPI, shared detail sheet, and residual use the same management result", () => {
-  assert.match(dashboardCompact, /label=\{copy\.managementProfit\}amount=\{operatingResult\.operatingProfit\}/);
-  assert.match(dashboardCompact, /<OperatingResidualCard[^>]*operatingProfit=\{operatingResult\.operatingProfit\}/);
+  assert.match(dashboardCompact, /label=\{copy\.managementProfit\}amount=\{managementProfit\}/);
+  assert.match(dashboardCompact, /<OperatingResidualCard[^>]*operatingProfit=\{managementProfit\}/);
   assert.doesNotMatch(dashboardPage, /signedTrend\(report\.kpis\.operatingProfitChange|inputs\.closed/);
   assert.match(dashboardCompact, /<BarSheetkind="full"compacttitle=\{copy\.managementProfit\}/);
   assert.match(dashboardPage, /amount=\{payroll\.recognizedAmount\}/);

@@ -1,7 +1,11 @@
 .page {
   display: grid;
   gap: 10px;
-  padding: 8px 0 24px;
+  width: 100%;
+  max-width: 1180px;
+  margin-inline: auto;
+  padding: 8px 16px 24px;
+  box-sizing: border-box;
 }
 
 .monthCard,
@@ -87,12 +91,10 @@
 
 .kpiLabel {
   display: block;
-  overflow: hidden;
   color: #6b7280;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 800;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .kpiAmount {
@@ -100,7 +102,7 @@
   margin-top: 4px;
   overflow: hidden;
   color: #111827;
-  font-size: 16px;
+  font-size: clamp(17px, 3.5vw, 26px);
   font-weight: 900;
   font-variant-numeric: tabular-nums;
   line-height: 1.15;
@@ -121,19 +123,17 @@
 .kpiMeta {
   display: block;
   min-width: 0;
-  overflow: hidden;
   color: #6b7280;
   font-size: 10px;
   font-weight: 800;
   line-height: 1.4;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin-top: 4px;
 }
 
 /* 18px visual height; the negative margin keeps the 16px meta row so KPI cards do not grow. */
 .kpiDetailButton {
   flex-shrink: 0;
-  height: 18px;
+  min-height: 36px;
   margin: -1px 0;
   padding: 0 8px;
   border: 1px solid #374151;
@@ -145,6 +145,116 @@
   line-height: 16px;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.monthStatus {
+  margin: 8px 0 0;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.tabs {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #f1f5f9;
+}
+
+.tabs button {
+  flex: 1;
+  min-height: 42px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.tabs button[aria-pressed="true"] {
+  background: #111827;
+  color: #fff;
+}
+
+.tabPanel,
+.charts {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tabPanel[hidden] {
+  display: none;
+}
+
+.charts > * {
+  min-width: 0;
+}
+
+.chartList {
+  display: grid;
+  gap: 12px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chartLabel {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  color: #334155;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.chartLabel strong {
+  flex: none;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+}
+
+.chartTrack {
+  position: relative;
+  height: 9px;
+  margin-top: 4px;
+  border-radius: 4px;
+  background: #eef2f7;
+}
+
+.chartTrack::before {
+  position: absolute;
+  inset-block: -1px;
+  inset-inline-start: var(--zero, 0%);
+  border-inline-start: 1px solid #94a3b8;
+  content: "";
+}
+
+.chartTrack span {
+  position: absolute;
+  inset-block: 0;
+  border-radius: 4px;
+  background: #315a86;
+}
+
+.chartTrack span[data-tone="up"] { background: #16805a; }
+.chartTrack span[data-tone="down"] { background: #bd5449; }
+
+.reviewList {
+  margin: 8px 0 0;
+  padding-inline-start: 18px;
+  color: #684a18;
+  font-size: 12px;
+}
+
+@media (min-width: 850px) {
+  .page .kpiGrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .charts { grid-template-columns: 1.2fr 1fr; }
 }
 
 .trendUp {

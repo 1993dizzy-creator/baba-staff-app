@@ -1,4 +1,4 @@
-import { getBusinessDate } from "@/lib/common/business-time";
+import { getBusinessDate, getBusinessMonthEndBoundary } from "@/lib/common/business-time";
 import { monthNewReserve, monthRentRecognized } from "@/lib/ledger/operating-residual";
 import { reserveCurrentAmount } from "@/lib/ledger/reserve-balances";
 import { buildRentUsageSchedule, parseRentContractPayload, rentPaymentSummary, rentReserveOutlook, type RentContract, type RentPayment, type RentRecognition } from "@/lib/ledger/rent-contracts";
@@ -18,9 +18,29 @@ export async function GET(request: Request) {
   const auth = await requireLedgerActor();
   if (auth.response) return auth.response;
   const currentMonth = getBusinessDate().slice(0, 7);
-  const month = new URL(request.url).searchParams.get("month") ?? currentMonth;
+  const params = new URL(request.url).searchParams;
+  const month = params.get("month") ?? currentMonth;
   if (!MONTH.test(month)) return ledgerJson({ ok: false, code: "INVALID_MONTH" }, 400);
   try {
+    if (params.get("scope") === "residual") {
+      const start = `${month}-01`;
+      const end = getBusinessMonthEndBoundary(month).cutoffAt;
+      const [contracts, plans, recognitions, reserves] = await Promise.all([
+        supabaseServer.from("ledger_rent_contracts").select("recurring_plan_id"),
+        supabaseServer.from("ledger_recurring_expense_plans").select("id,source_key_prefix"),
+        supabaseServer.from("ledger_transactions").select("recognition_month,amount,economic_effect_sign,source_key")
+          .eq("status", "confirmed").eq("type", "expense_recognition").eq("source_type", "recurring_expense").eq("recognition_month", start),
+        supabaseServer.from("ledger_reserve_entries").select("entry_type,amount,occurred_at,allocation_kind,attribution_month").eq("entry_type", "allocate")
+          .or(`attribution_month.eq.${start},and(attribution_month.is.null,occurred_at.gte.${start}T03:00:00+07:00,occurred_at.lt.${end})`),
+      ]);
+      const failure = [contracts, plans, recognitions, reserves].find(result => result.error);
+      if (failure) throw failure.error;
+      return ledgerJson({ ok: true, month, residual: {
+        month,
+        rentRecognized: monthRentRecognized(rentRows(contracts.data ?? [], plans.data ?? [], recognitions.data ?? []), month),
+        newReserve: monthNewReserve(reserves.data ?? [], month),
+      } });
+    }
     const [contractResult, paymentResult, planResult, recognitionResult, openingResult, reservePlanResult, reserveEntryResult, scheduleResult, accountResult] = await Promise.all([
       supabaseServer.from("ledger_rent_contracts").select("*").order("period_start"),
       supabaseServer.from("ledger_rent_contract_payments")
@@ -79,9 +99,7 @@ export async function GET(request: Request) {
       };
     });
 
-    const rentPrefixes = new Set(contracts.map(contract => prefixOf(contract.recurring_plan_id == null ? null : Number(contract.recurring_plan_id))).filter((prefix): prefix is string => prefix !== null));
-    if (!rentPrefixes.size) rentPrefixes.add(DEFAULT_RENT_PREFIX);
-    const rentRecognized = monthRentRecognized([...rentPrefixes].flatMap(recognitionsForPrefix), month);
+    const rentRecognized = monthRentRecognized(rentRows(contracts, plans, recognitionResult.data ?? []), month);
     const newReserve = monthNewReserve(entries, month);
     return ledgerJson({
       ok: true, month, currentMonth, ledgerStart,
@@ -95,6 +113,18 @@ export async function GET(request: Request) {
     console.error("[LEDGER_RENT_CONTRACTS_GET_FAILED]", error);
     return ledgerJson({ ok: false, code: "RENT_CONTRACTS_LOAD_FAILED" }, 500);
   }
+}
+
+function rentRows<T extends { source_key: string | null }>(
+  contracts: ReadonlyArray<{ recurring_plan_id: number | string | null }>,
+  plans: ReadonlyArray<{ id: number | string; source_key_prefix: string | null }>,
+  recognitions: readonly T[],
+) {
+  const linkedIds = new Set(contracts.filter(contract => contract.recurring_plan_id !== null).map(contract => Number(contract.recurring_plan_id)));
+  const prefixes = new Set(plans.filter(plan => linkedIds.has(Number(plan.id)) && plan.source_key_prefix !== null).map(plan => plan.source_key_prefix));
+  if (!prefixes.size) prefixes.add(DEFAULT_RENT_PREFIX);
+  const planIds = new Set(plans.filter(plan => prefixes.has(plan.source_key_prefix)).map(plan => Number(plan.id)));
+  return recognitions.filter(row => planIds.has(Number(String(row.source_key ?? "").split(":")[1])));
 }
 
 // action=save | link | pre_ledger. Each runs one validated RPC; none books a ledger

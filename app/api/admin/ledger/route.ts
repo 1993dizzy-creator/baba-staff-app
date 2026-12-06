@@ -10,10 +10,11 @@ import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { computePaidExpenseTotal, calculatePurchaseSettlement, confirmedAllocationsThroughMonth, type PayablePayment } from "@/lib/ledger/payables";
 import { reservesByFundAccount } from "@/lib/ledger/reserve-balances";
 import { computeDisplayedExpense, computeReceivedIncome } from "@/lib/ledger/summary";
-import { computeActualCashOutflow } from "@/lib/ledger/cash-outflow";
+import { businessFundMovementNet, computeActualCashOutflow } from "@/lib/ledger/cash-outflow";
 import { getBusinessDate, getBusinessMonthEndBoundary } from "@/lib/common/business-time";
 import { buildFundAccountView, fundAccountViewMode, fundMovementInScope, fundOpeningBoundaries, normalizeFundMovementRows, type FundAccountReservePlan, type FundAccountViewMode, type FundMovement, type FundMovementSourceRow } from "@/lib/ledger/fund-account-view";
 import { buildDashboardCashReport, type PayableAllocationCategory } from "@/lib/ledger/dashboard-cash-report";
+import { classifyDashboardCash, readDashboardCashClassifications } from "@/lib/ledger/dashboard-cash-classification";
 import { prepaymentApplicationDate } from "@/lib/ledger/supplier-prepayments";
 import { buildAccrualReport, type AccrualCloseSnapshot, type AccrualCorrectionRow } from "@/lib/ledger/accrual-report";
 import { aggregateEffectiveRevenue, calculateEffectiveReceipts } from "@/lib/ledger/effective-revenue";
@@ -115,6 +116,7 @@ export async function GET(request: Request) {
   // scope=accounts: 장부설정 자금계정 only needs balances, not the month ledger.
   const accountsOnly = url.searchParams.get("scope") === "accounts";
   const dashboardOnly = url.searchParams.get("scope") === "dashboard";
+  const cardRateOnly = url.searchParams.get("scope") === "card-rate";
   const entriesOnly = url.searchParams.get("scope") === "entries";
   if (!MONTH.test(month)) return respond({ ok: false, code: "INVALID_MONTH" }, 400);
   if (entriesOnly) diagnostics = createEntriesDiagnostics();
@@ -126,6 +128,21 @@ export async function GET(request: Request) {
   const monthStartCutoffAt = `${monthStart}T03:00:00+07:00`;
 
   try {
+    if (cardRateOnly) {
+      const [sales, deposits] = await Promise.all([
+        loadCardSales(monthStart, nextMonth),
+        loadCardRows((from, to) => supabaseServer.from("ledger_card_reconciliations")
+          .select("difference_amount,status,matched_gross_amount").neq("status", "cancelled")
+          .gte("deposit_date", monthStart).lt("deposit_date", nextMonth).order("id").range(from, to)),
+      ]);
+      const lines = await loadCardAllocationLines(sales.map(row => Number(row.id)));
+      const matched = deposits.filter(row => row.status === "matched");
+      const gross = sumCardMoney(matched.map(row => row.matched_gross_amount));
+      return respond({ ok: true, month, cardEstimateInputs: {
+        actualDifferenceRate: gross > 0 ? sumCardMoney(matched.map(row => row.difference_amount)) / gross : null,
+        hasFifo: deposits.some(row => row.status === "auto_allocated") || lines.some(line => line.reconciliation?.status === "auto_allocated"),
+      } });
+    }
     const now = new Date();
     const currentBusinessDate = getBusinessDate(now);
     const closureResult = month === currentBusinessDate.slice(0, 7)
@@ -139,6 +156,9 @@ export async function GET(request: Request) {
     diagnostics?.startBaseReads();
     if (closureResult.error) throw closureResult.error;
     const fundsViewMode = fundAccountViewMode(month, currentBusinessDate, Boolean(closureResult.data));
+    const cashTrendPromise = dashboardOnly && month >= "2026-08" ? Promise.resolve(supabaseServer.from("ledger_month_closures")
+      .select("month,funds:summary_snapshot->funds->accounts").eq("status", "closed")
+      .gte("month", "2026-08-01").lt("month", nextMonth).order("month")).catch(() => null) : null;
     const accountsPromise = supabaseServer.from("ledger_fund_accounts").select("id,code,type,holder_name,display_name,is_active,is_business_fund,sort_order").order("sort_order");
     const categoriesPromise = supabaseServer.from("ledger_categories").select("id,name,kind,parent_id,cost_behavior,is_active,parent:ledger_categories!parent_id(name)").eq("is_active", true).order("kind").order("name");
     const partiesPromise = dashboardOnly || entriesOnly ? Promise.resolve(EMPTY_ROWS) : supabaseServer.from("ledger_parties").select("id,name,type,is_active").eq("is_active", true).order("name");
@@ -231,11 +251,12 @@ export async function GET(request: Request) {
     ]) : null;
     // Awaited in the dashboard branch; a failure before that must not be unhandled.
     accrualInputsPromise?.catch(() => undefined);
-    const [accountsResult, categoriesResult, partiesResult, partnerResult, partnerSubtypeResult, bridgeResult, profitResult, recognitionProfitResult, movementsResult, openingResult, cardGrossSalesResult, actualCardDepositsResult, reservesResult, reserveEntriesResult, paidExpenseRootsResult, paidExpenseCorrectionsResult, confirmedMealCandidatesResult, transactions, candidates, priorMonthCardDepositAllocations, revenueProjection] = await Promise.all([
+    const [accountsResult, categoriesResult, partiesResult, partnerResult, partnerSubtypeResult, bridgeResult, profitResult, recognitionProfitResult, movementsResult, openingResult, cardGrossSalesResult, actualCardDepositsResult, reservesResult, reserveEntriesResult, paidExpenseRootsResult, paidExpenseCorrectionsResult, confirmedMealCandidatesResult, transactions, candidates, priorMonthCardDepositAllocations, revenueProjection, cashEvidence] = await Promise.all([
       tracked("ref", accountsPromise), tracked("ref", categoriesPromise), partiesPromise, tracked("ref", partnerPromise), tracked("ref", partnerSubtypePromise), tracked("ref", bridgePromise), tracked("prof", profitPromise),
       tracked("prof", recognitionProfitPromise), fundsViewMode === "closed_snapshot" ? movementsPromise : tracked("fund", movementsPromise), tracked("fund", openingPromise), tracked("card", cardGrossSalesPromise), tracked("card", actualCardDepositsPromise), tracked("fund", reservesPromise), tracked("fund", reserveEntriesPromise), tracked("pexp", paidExpenseRootsPromise), tracked("pcor", paidExpenseCorrectionsPromise),
       tracked("cand", confirmedMealCandidatesPromise), dashboardOnly ? loadDashboardTransactions(monthStart, nextMonth) : loadMonthTransactions(monthStart, nextMonth, diagnostics), dashboardOnly ? Promise.resolve([] as CandidateRow[]) : tracked("cand", loadPendingInventoryCandidates(monthStart, nextMonth)), tracked("card", priorMonthCardDepositsPromise),
       readRevenueReclassification(supabaseServer, monthStart, nextMonth),
+      dashboardOnly ? readDashboardCashClassifications(supabaseServer, monthStart, nextMonth) : null,
     ]);
     diagnostics?.endBaseReads();
     mark("base_reads");
@@ -276,19 +297,22 @@ export async function GET(request: Request) {
     const cardSettlementDifference = sumCardMoney(actualCardDepositsResult.filter(row => row.status === "matched").map(row => row.difference_amount ?? 0));
     const unsettledCardGross = unreconciledCardGross;
     const receivedIncome = computeReceivedIncome(originalSales + originalOtherIncome, cardGrossSales, actualCardDeposits);
-    const businessMonthRows = effective ? transactions.filter(row => row.business_date >= monthStart && row.business_date < nextMonth) : [];
-    const baseCashIncome = effective ? businessMonthRows.filter(row => row.type === "income").reduce((sum, row) => sum + signedAmount(row), 0) : originalOtherIncome;
-    const baseCashSales = effective ? businessMonthRows.filter(row => row.type === "sales").reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
+    const businessMonthRows = transactions.filter(row => row.business_date >= monthStart && row.business_date < nextMonth);
+    const businessFundAccountIds = new Set((accountsResult.data ?? []).filter(account => account.is_business_fund).map(account => Number(account.id)));
+    const balanceAccountIds = new Set((accountsResult.data ?? [])
+      .filter((account) => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing")
+      .map((account) => Number(account.id)));
+    const classified = classifyDashboardCash(businessMonthRows, cashEvidence, balanceAccountIds, new Set([
+      ...(effective?.reclassifiedFundTransactionIds ?? []),
+      ...(effective?.cashIncomeRemainders.keys() ?? []),
+    ]));
+    const useBusinessDate = Boolean(effective) || classified.applied > 0;
+    const baseCashIncome = useBusinessDate ? businessMonthRows.filter(row => row.type === "income").reduce((sum, row) => sum + signedAmount(row), 0) : originalOtherIncome;
+    const baseCashSales = useBusinessDate ? businessMonthRows.filter(row => row.type === "sales").reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
     const posSalesRows = businessMonthRows.filter(row => row.type === "sales" && row.source_type === "pos_sales_daily_payment");
-    const receiptPosSales = effective ? posSalesRows.reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
+    const receiptPosSales = useBusinessDate ? posSalesRows.reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
     const posSales = posSalesRows.filter(row => row.recognition_month === monthStart).reduce((sum, row) => sum + signedAmount(row), 0);
     const receipts = effective && calculateEffectiveReceipts(computeReceivedIncome(baseCashSales, cardGrossSales, actualCardDeposits), baseCashIncome, effective);
-    const salesReceiptExplanation = calculateSalesReceiptExplanation({
-      posSales: receiptPosSales, otherSalesReceipts: effective ? baseCashSales - receiptPosSales + effective.salesReceipts : undefined,
-      actualSalesReceipts: receipts?.salesReceipts ?? receivedIncome - otherIncome,
-      monthEndUnsettledCardSales: cardGross.monthlyUnreconciledGross,
-      allocations: priorMonthCardDepositAllocations as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
-    });
     const reportingSummary = {
       income: recognizedIncome, otherIncome, receivedIncome, expense, operatingProfit: recognizedIncome - expense, cardFeePending,
       ...(effective && receipts ? {
@@ -298,10 +322,17 @@ export async function GET(request: Request) {
         salesOperatingProfit, incomeInclusiveProfit: recognizedIncome - expense,
       } : {}),
     };
-    const businessFundAccountIds = new Set((accountsResult.data ?? []).filter(account => account.is_business_fund).map(account => Number(account.id)));
-    const balanceAccountIds = new Set((accountsResult.data ?? [])
-      .filter((account) => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing")
-      .map((account) => Number(account.id)));
+    const actualSalesReceipts = cardMoney((receipts?.salesReceipts ??
+      (useBusinessDate ? computeReceivedIncome(baseCashSales, cardGrossSales, actualCardDeposits) : receivedIncome - otherIncome)) - classified.salesReduction);
+    const actualOtherReceipts = cardMoney((receipts?.otherCashIncome ?? baseCashIncome) -
+      [...classified.incomeReduction.values()].reduce((total, amount) => total + amount, 0));
+    const salesReceiptExplanation = calculateSalesReceiptExplanation({
+      posSales: receiptPosSales, otherSalesReceipts: useBusinessDate ? baseCashSales - receiptPosSales + (effective?.salesReceipts ?? 0) : undefined,
+      noncashWriteoff: classified.salesReduction,
+      actualSalesReceipts,
+      monthEndUnsettledCardSales: cardGross.monthlyUnreconciledGross,
+      allocations: priorMonthCardDepositAllocations as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
+    });
     const actualCashOutflow = computeActualCashOutflow(transactions, businessFundAccountIds, month);
     mark("cash_processing");
     const [payableAllocationCategories, prepaidCategoryIds] = entriesOnly
@@ -333,6 +364,7 @@ export async function GET(request: Request) {
       month,
       balanceAccountIds,
       effective?.reclassifiedFundTransactionIds,
+      classified.applied ? classified : undefined,
     );
     const reserveEntryRows = reserveEntriesResult.data ?? [];
     const accounts = buildLedgerFundAccounts({
@@ -377,7 +409,9 @@ export async function GET(request: Request) {
       const currentGross = calculateCardGross(cardGrossSalesResult, lines, monthStart, nextMonth);
       const matchedDepositGross = sumCardMoney(actualCardDepositsResult.filter(row => row.status === "matched").map(row => "matched_gross_amount" in row ? Number(row.matched_gross_amount ?? 0) : 0));
       const fifoSaleAllocations = lines.some(line => line.reconciliation?.status === "auto_allocated");
-      const currentSummary = { ...reportingSummary, recognizedPayroll,
+      const currentSummary = { ...reportingSummary, salesIncome, recognizedPayroll,
+        ...(classified.applied ? { salesReceipts: actualSalesReceipts, otherCashIncome: actualOtherReceipts,
+          receivedIncome: cardMoney(actualSalesReceipts + actualOtherReceipts), netReceipts: cardMoney(actualSalesReceipts + actualOtherReceipts) } : {}),
         cardFeePending: cardFeePending && (fifoSaleAllocations || currentGross.monthlyCardGross > currentGross.monthlySettledGross),
         cardAttributionAdjustment: attributed === null ? null : cardMoney(attributed - recognizedDifference) };
       const cardEstimateInputs = {
@@ -400,21 +434,49 @@ export async function GET(request: Request) {
         closeSnapshot: closureResult.data?.summary_snapshot as AccrualCloseSnapshot,
         closeRevision: closureResult.data?.revision == null ? null : Number(closureResult.data.revision),
       });
-      const cashIncomeRows = effective ? businessMonthRows.filter(row => row.type === "income")
+      const cashIncomeRows = effective || classified.applied ? businessMonthRows.filter(row => row.type === "income")
         .map(row => {
-          const remaining = effective.cashIncomeRemainders.get(String(row.id));
+          const remaining = classified.incomeReduction.has(String(row.id)) ? 0 : effective?.cashIncomeRemainders.get(String(row.id));
           return remaining === undefined ? row : { ...row, amount: remaining, economic_effect_sign: 1 };
         }).filter(row => signedAmount(row) !== 0) : null;
+      const trendRows = (await cashTrendPromise)?.data ?? [];
+      const cashTrend = trendRows.flatMap(({ month: date, funds }) => {
+        if (!Array.isArray(funds)) return [];
+        const included = funds.flatMap(account => {
+          if (account === null || typeof account !== "object" || Array.isArray(account) || !balanceAccountIds.has(Number(account.id))) return [];
+          return [account.balance == null ? NaN : Number(account.balance)];
+        });
+        if (!included.length || included.some(balance => !Number.isFinite(balance))) return [];
+        return [{ month: String(date).slice(0, 7), balance: cardMoney(included.reduce((sum, balance) => sum + balance, 0)) }];
+      });
+      const discountPayments = new Map(businessMonthRows.filter(row => row.type === "payable_payment").map(row => [String(row.id), row]));
       // The report helpers receive the same cash/profit/balance inputs. Detail
       // rows below are only the income drilldown; every transaction above was
       // retained when calculating cash flows, including reversals/corrections.
       return respond({
         ok: true, month, scope: "dashboard", accrual,
+        periodAvailable: Boolean(closureResult.data) || (month <= currentBusinessDate.slice(0, 7) &&
+          (businessMonthRows.length > 0 || profitRows.length > 0)),
         fundsView: { month, mode: fundsViewMode, asOf: fundsViewMode === "live" ? now.toISOString() : monthEndCutoffAt, businessDateExclusive: fundsViewMode === "live" ? null : nextMonth },
         salesReceiptExplanation,
-        summary: { ...currentSummary, actualCashOutflow }, cardEstimateInputs,
+        summary: { ...currentSummary, actualCashOutflow: cashReport?.expenseBreakdown.reduce((total, row) => total + row.amount, 0) ?? actualCashOutflow }, cardEstimateInputs,
+        cashClassification: { installed: classified.installed, applied: classified.applied, invalid: classified.invalid },
+        cashReceiptEvidence: [...classified.outflow.values()].filter(row => row.kind === "noncash_writeoff" || row.kind === "settlement_discount")
+          .map(({ evidence }) => {
+            const relatedId = String(evidence.related_transaction_id);
+            const payment = evidence.kind === "settlement_discount" ? discountPayments.get(relatedId) : undefined;
+            return { kind: evidence.kind, transactionId: String(evidence.transaction_id), auditId: String(evidence.evidence_audit_id),
+              relatedId, amount: Number(evidence.amount),
+              ...(payment ? { paymentBeforeDiscount: -businessFundMovementNet(payment, balanceAccountIds) } : {}) };
+          }),
+        insuranceReview: accrual.expenses.some(row => row.details.some(detail => detail.name === "보험" && detail.amount > 0))
+          && businessMonthRows.some(row => row.type === "expense" && Number(row.amount) > 0 &&
+            (reportCategoriesResult.data ?? []).some(category => category.id === row.category?.id && category.name === "보험")
+            && row.movements?.some(movement => Number(movement.amount) < 0)),
+        cardPending: { monthEnd: cardGross.monthlyUnreconciledGross, outstanding: currentGross.monthlyUnreconciledGross },
+        cashTrend,
         cashReport,
-        accounts: accounts.map(({ code, type, is_business_fund, balance, openingBalance }) => ({ code, type, is_business_fund, balance, openingBalance })),
+        accounts: accounts.map(({ code, type, display_name, is_business_fund, balance, openingBalance }) => ({ code, type, display_name, is_business_fund, balance, openingBalance })),
         categories: (categoriesResult.data ?? []).map(({ id, name, kind, parent_id }) => ({ id, name, kind, parent_id })),
         profitTransactions: cashIncomeRows?.map(({ type, amount, economic_effect_sign, category }) => ({ type, amount, economic_effect_sign, category_id: category?.id })) ?? profitRows.filter(row => row.type === "income"),
         partners: partners.map(({ ledgerPartyId, emoji }) => ({ ledgerPartyId, emoji })),

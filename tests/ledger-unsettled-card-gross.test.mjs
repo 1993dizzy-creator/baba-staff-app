@@ -68,6 +68,7 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
       if (name === "@/lib/ledger/accrual-report") return require("../lib/ledger/accrual-report.ts");
       if (name === "@/lib/ledger/effective-revenue") return require("../lib/ledger/effective-revenue.ts");
       if (name === "@/lib/ledger/effective-revenue-read") return require("../lib/ledger/effective-revenue-read.ts");
+      if (name === "@/lib/ledger/dashboard-cash-classification") return require("../lib/ledger/dashboard-cash-classification.ts");
       if (name === "@/lib/ledger/manual-entry-policy") return require("../lib/ledger/manual-entry-policy.ts");
       if (name === "@/lib/partners/emoji") return require("../lib/partners/emoji.ts");
       if (name === "@/lib/supabase/server") return { supabaseServer: db };
