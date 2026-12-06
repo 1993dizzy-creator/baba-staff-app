@@ -11,7 +11,7 @@ import {
   NOTIFICATION_RULE_ROLES,
   previewRecipients,
 } from "@/lib/notifications/rules";
-import { NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
+import { isInAppOnlyNotification, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
   NotificationPushScope,
@@ -47,7 +47,7 @@ const NOT_INSTALLED: NotificationPushScopes = { available: false, reason: "not_i
 const toDraft = (type: NotificationTypePolicy): Draft => ({
   enabled: type.enabled,
   inAppEnabled: type.inAppEnabled,
-  ...(typeof type.pushEnabled === "boolean" ? { pushEnabled: type.pushEnabled } : {}),
+  ...(typeof type.pushEnabled === "boolean" && !isInAppOnlyNotification(type.code) ? { pushEnabled: type.pushEnabled } : {}),
   groups: (type.rules.groups ?? []).map((group) => ({
     roles: [...(group.roles ?? [])], parts: [...(group.parts ?? [])],
   })),
@@ -226,7 +226,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   const scopeList = pushScopes.available ? pushScopes.scopes : [];
   const scopeOf = (code: string) => scopeList.find((scope) => scope.code === code);
   const allScope = scopeOf("ALL");
-  const areaOfType = (code: string): string | null => (pushScopes.available
+  const areaOfType = (code: string): string | null => (pushScopes.available && !isInAppOnlyNotification(code)
     ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
     : NOTIFICATION_TYPE_AREAS[code] ?? null);
   const pushPausedBy = (code: string): "all" | "area" | "unmapped" | null => {
@@ -344,7 +344,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                         {t.push}
                       </label>
                     ) : (
-                      <span style={styles.mutedNote}>{t.pushPending}</span>
+                      <span style={styles.mutedNote}>{isInAppOnlyNotification(type.code) ? t.inAppOnly : t.pushPending}</span>
                     )}
                   </div>
                   {typeof draft.pushEnabled === "boolean" ? <p style={styles.mutedNote}>{t.pushNote}</p> : null}

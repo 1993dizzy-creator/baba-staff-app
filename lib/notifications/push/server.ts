@@ -6,6 +6,7 @@ import { getPushConfig } from "./config.ts";
 import { isAllowedPushEndpoint } from "./endpoint.ts";
 import { buildPushPayload, buildTestPushPayload, PUSH_TEST_TOPIC, pushTopic } from "./messages.ts";
 import { pushDeviceArgs, pushDeviceHash, type PushDevice } from "./device.ts";
+import { isInAppOnlyNotification } from "../types.ts";
 
 // Web Push sender + device storage access (01-B).
 //
@@ -187,6 +188,9 @@ async function report(item: Claimed, result: PushReport) {
 const SEND_DEADLINE = Symbol("send_deadline");
 
 async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushConfig>, { ok: true }>, now: () => number): Promise<PushReport> {
+  if (isInAppOnlyNotification(item.typeCode)) {
+    return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "in_app_only" };
+  }
   if (!isAllowedPushEndpoint(item.endpoint)) {
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
   }

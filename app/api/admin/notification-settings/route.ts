@@ -1,6 +1,6 @@
 import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse } from "@/lib/notifications/server";
 import { isValidRules } from "@/lib/notifications/rules";
-import { isNotificationTypeCode } from "@/lib/notifications/types";
+import { isInAppOnlyNotification, isNotificationTypeCode } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
 
@@ -44,6 +44,9 @@ export async function PUT(request: Request) {
     }
     const auth = await requireNotificationActor({ policyAdmin: true });
     if (auth.response) return auth.response;
+    if (isInAppOnlyNotification(body.typeCode) && body.pushEnabled === true) {
+      return notificationJson({ ok: false, code: "INVALID_INPUT" }, 400);
+    }
     const outcome = await notificationRpc.policyUpdate(auth.actor.id, body.typeCode, body.expectedRevision as number,
       { enabled: body.enabled, inAppEnabled: body.inAppEnabled, rules: body.rules,
         ...(typeof body.pushEnabled === "boolean" ? { pushEnabled: body.pushEnabled } : {}) });

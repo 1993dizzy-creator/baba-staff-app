@@ -6,6 +6,8 @@ type SupplierResolution = {
   status?: string;
   supplierName?: string | null;
   supplierPartnerId?: number | null;
+  supplierAliasId?: number;
+  aliasStatus?: string;
 };
 
 export async function resolveInventorySupplier(params: {
@@ -46,6 +48,7 @@ export async function resolveInventorySupplier(params: {
   return {
     supplier: result.supplierName ?? null,
     supplier_partner_id: result.supplierPartnerId ?? null,
+    ...(result.aliasStatus === "pending" && result.supplierAliasId ? { pendingAliasId: result.supplierAliasId } : {}),
   };
 }
 

@@ -5,6 +5,7 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   NOTIFICATION_PAGE_SIZE,
   NOTIFICATION_SEVERITIES,
+  isInAppOnlyNotification,
   isNotificationDedupeKey,
   isNotificationId,
   isNotificationTypeCode,
@@ -151,7 +152,7 @@ export async function upsertNotification(
   if (outcome.kind === "missing") return { status: "not_installed" };
   if (outcome.kind === "failed") return { status: "failed" };
   const result = outcome.data as NotificationWriteResult;
-  if (result.status === "created" && options.push !== "none") {
+  if (result.status === "created" && options.push !== "none" && !isInAppOnlyNotification(input.typeCode)) {
     try { schedulePushDispatch(result.id); } catch { /* push is best effort; recovery re-claims */ }
   }
   return result;

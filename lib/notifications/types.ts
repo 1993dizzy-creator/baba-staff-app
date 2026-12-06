@@ -8,9 +8,11 @@ export const NOTIFICATION_FILTERS = ["all", "unread", "open", "resolved"] as con
 export type NotificationFilter = (typeof NOTIFICATION_FILTERS)[number];
 
 export const NOTIFICATION_DOMAINS = [
-  "attendance", "inventory", "sales", "pos", "tables", "reservations", "payroll", "ledger", "system",
+  "attendance", "inventory", "sales", "pos", "tables", "reservations", "payroll", "ledger", "system", "partner",
 ] as const;
 export type NotificationDomain = (typeof NOTIFICATION_DOMAINS)[number];
+export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_pending";
+export const isInAppOnlyNotification = (typeCode: string) => typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE;
 
 export const NOTIFICATION_PAGE_SIZE = 30;
 export const NOTIFICATION_UNREAD_CAP = 100;
@@ -67,6 +69,7 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "attendance.leave_request_pending": "ATT",
   "inventory.pos_deduction_pending": "INV",
   "ledger.inventory_projection_failed": "LEDGER",
+  [SUPPLIER_ALIAS_NOTIFICATION_TYPE]: "PARTNER",
 };
 
 export type NotificationPushScope = {

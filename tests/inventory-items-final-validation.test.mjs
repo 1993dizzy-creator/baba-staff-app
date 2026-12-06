@@ -50,6 +50,8 @@ function setup({role='owner',authenticated=true,inactive=false,race=false,closed
  '@/lib/inventory/price-logs':{insertInventoryPriceLog:async()=>{}},
  '@/lib/ledger/inventory-projection':{projectInventoryPurchaseLog:async(id,actor)=>{projections.push({id,actor});return {status:'synced',code:'REBOOKED',inventoryLogId:id};}},
  '@/lib/inventory/supplier-partners-server':{resolveInventorySupplier:async()=>{calls.push('supplier-resolve');return null;},applyResolvedInventorySupplier:p=>p},
+ '@/lib/notifications/supplier-alias':{scheduleSupplierAliasNotifications(){}},
+ '@/lib/notifications/inventory-projection':{scheduleCommittedProjectionResult(){}},
  '@/lib/partners/select-options':partnerSelectOptionsModule,
  '@/lib/inventory/reasons':load('lib/inventory/reasons.ts'),
  '@/lib/inventory/parts':load('lib/inventory/parts.ts'),

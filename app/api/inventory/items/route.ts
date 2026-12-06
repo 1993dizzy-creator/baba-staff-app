@@ -28,6 +28,7 @@ import { parseBilledAmountRequest, type BilledAmountRequest } from "@/lib/invent
 import { projectInventoryPurchaseLog } from "@/lib/ledger/inventory-projection";
 import { scheduleCommittedProjectionResult } from "@/lib/notifications/inventory-projection";
 import { applyResolvedInventorySupplier, resolveInventorySupplier } from "@/lib/inventory/supplier-partners-server";
+import { scheduleSupplierAliasNotifications } from "@/lib/notifications/supplier-alias";
 import { PARTNER_OPTION_COLUMNS, PARTNER_SUBTYPE_EMOJI_COLUMNS, partnerSelectOptions } from "@/lib/partners/select-options";
 import {
   getReasonByRegistrationType,
@@ -478,6 +479,9 @@ export async function POST(req: Request) {
       return jsonError(code, "Item was not saved.", status);
     }
     scheduleCommittedProjectionResult(Number(created.inventoryLogId), created.ledgerSync);
+    if (logReason === "purchase" && supplierResolution?.pendingAliasId) {
+      scheduleSupplierAliasNotifications(supplierResolution.pendingAliasId);
+    }
     return NextResponse.json({ ok: true, data: created.item, ledgerSync: created.ledgerSync ?? undefined });
   } catch (error) {
     const contractResponse = writerContractResponse(error);
@@ -988,6 +992,7 @@ export async function PATCH(req: Request) {
       }
       // v3 commits the inventory correction and its projection together. Never
       // retry via a second RPC if this operation or the local migration is missing.
+      if (supplierResolution?.pendingAliasId) scheduleSupplierAliasNotifications(supplierResolution.pendingAliasId);
       return NextResponse.json({ok:true,mode,ledgerSync:correction.ledgerSync});
     }
 
@@ -1023,6 +1028,9 @@ export async function PATCH(req: Request) {
       ? await projectInventoryPurchaseLog(Number(saved.inventoryLogId), actor.id)
       : undefined);
     if (saved.ledgerSync) scheduleCommittedProjectionResult(Number(saved.inventoryLogId), saved.ledgerSync);
+    if (logReason === "purchase" && supplierResolution?.pendingAliasId) {
+      scheduleSupplierAliasNotifications(supplierResolution.pendingAliasId);
+    }
     return NextResponse.json({ ok: true, mode, ledgerSync, inventoryLogId: saved.inventoryLogId }, {
       headers: { "Server-Timing": `inventory-write;dur=${writeDuration.toFixed(1)}, inventory-patch;dur=${(performance.now() - requestStarted).toFixed(1)}` },
     });

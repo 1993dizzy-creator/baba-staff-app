@@ -217,6 +217,7 @@ function itemSetup({createFailure=null,correctionFailure=false,role='staff',dupl
     '@/lib/notifications/inventory-projection': notificationFollowUp,
   });
   const route = load('app/api/inventory/items/route.ts', {
+    '@/lib/notifications/supplier-alias': { scheduleSupplierAliasNotifications() {} },
     'next/server': { NextResponse: { json: (body, options) => Response.json(body, options) } },
     '@supabase/supabase-js': { createClient: () => supabase },
     '@/lib/auth/server-auth': { getAuthenticatedActor: async () => ({ ok: true, actor: { id: 7, username: role, name: role, role } }) },

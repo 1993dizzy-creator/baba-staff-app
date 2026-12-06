@@ -124,6 +124,7 @@ export const notificationSettingsText = {
     tab: "알림설정",
     intro: "알림 유형별로 받을 사람을 정합니다. 업무 화면에 접근할 수 없는 직원에게는 설정과 관계없이 표시되지 않습니다.",
     typeNames: {
+      "partner.supplier_registration_pending": "거래처 등록대기",
       "attendance.leave_request_pending": "휴무 신청 대기",
       "inventory.pos_deduction_pending": "POS 재고 미차감",
     } as Record<string, string>,
@@ -132,6 +133,7 @@ export const notificationSettingsText = {
     pushLater: "Web Push (다음 단계 예정)",
     push: "기기 푸시",
     pushPending: "기기 푸시 (푸시 DB 적용 후 사용 가능)",
+    inAppOnly: "앱 내 알림 전용",
     pushNote: "기기 푸시는 각 직원이 알림 화면에서 켠 기기로만 보내며, 잠금화면에는 일반 안내 문구만 표시됩니다.",
     accessCeiling: "업무 접근 가능 권한",
     groups: "조건 그룹",
@@ -209,6 +211,7 @@ export const notificationSettingsText = {
     tab: "Thông báo",
     intro: "Chọn người nhận cho từng loại thông báo. Nhân viên không có quyền vào màn hình nghiệp vụ sẽ không thấy, dù cài đặt thế nào.",
     typeNames: {
+      "partner.supplier_registration_pending": "Nhà cung cấp chờ đăng ký",
       "attendance.leave_request_pending": "Đơn nghỉ chờ duyệt",
       "inventory.pos_deduction_pending": "POS chưa trừ kho",
     } as Record<string, string>,
@@ -217,6 +220,7 @@ export const notificationSettingsText = {
     pushLater: "Web Push (giai đoạn sau)",
     push: "Đẩy tới thiết bị",
     pushPending: "Đẩy tới thiết bị (dùng được sau khi áp dụng CSDL đẩy)",
+    inAppOnly: "Chỉ thông báo trong ứng dụng",
     pushNote: "Chỉ gửi tới thiết bị mà nhân viên đã bật trong màn hình Thông báo; màn hình khóa chỉ hiện nội dung chung.",
     accessCeiling: "Quyền truy cập nghiệp vụ",
     groups: "Nhóm điều kiện",

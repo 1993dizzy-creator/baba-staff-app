@@ -90,6 +90,7 @@ function harness(db) {
   const push = loadTs('lib/notifications/push/server.ts', {
     'server-only': {}, 'next/server': nextServer, 'web-push': webpush, '@/lib/supabase/server': { supabaseServer },
     './config.ts': config, './endpoint.ts': endpoint, './messages.ts': messages, './device.ts': deviceMod,
+    '../types.ts': types,
   });
   const server = loadTs('lib/notifications/server.ts', {
     'server-only': {}, 'next/server': { NextResponse }, '@/lib/auth/server-auth': h.auth, '@/lib/supabase/server': { supabaseServer },

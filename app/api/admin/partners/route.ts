@@ -1,6 +1,7 @@
 import { parsePartnerInput } from "@/lib/partners/policy";
 import { duplicatePartnerResponse, findDuplicatePartnerByName, loadPartnerData, loadSupplierAliases, partnerJson, requirePartnerManager } from "@/lib/partners/server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleSupplierAliasNotifications } from "@/lib/notifications/supplier-alias";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +10,7 @@ export async function GET() {
   if (auth.response) return auth.response;
   try {
     const [partnerData, supplierAliases] = await Promise.all([loadPartnerData(), loadSupplierAliases()]);
+    scheduleSupplierAliasNotifications();
     return partnerJson({ ok: true, ...partnerData, supplierAliases });
   } catch (error) {
     console.error("[BUSINESS_PARTNERS_LOAD_FAILED]", error);

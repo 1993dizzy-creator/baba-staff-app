@@ -1,6 +1,7 @@
 import { parsePartnerInput } from "@/lib/partners/policy";
 import { duplicatePartnerResponse, findDuplicatePartnerByName, loadPartnerData, loadSupplierAliasInventory, loadSupplierAliases, partnerJson, requirePartnerManager } from "@/lib/partners/server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleSupplierAliasNotifications } from "@/lib/notifications/supplier-alias";
 
 const parseId = (value: string) => {
   const id = Number(value);
@@ -17,6 +18,7 @@ export async function GET(_request: Request, context: { params: Promise<{ id: st
     const alias = aliases.find(row => row.id === id);
     if (!alias) return partnerJson({ ok: false, code: "ALIAS_NOT_FOUND" }, 404);
     const inventoryItems = await loadSupplierAliasInventory(alias.supplierName);
+    scheduleSupplierAliasNotifications(id);
     return partnerJson({ ok: true, alias, partners: partnerData.partners, fundAccounts: partnerData.fundAccounts, partnerSubtypes: partnerData.partnerSubtypes, inventoryItems });
   } catch (error) {
     console.error("[SUPPLIER_ALIAS_LOAD_FAILED]", error);
@@ -45,6 +47,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         const status = result.status === "not_found" ? 404 : result.status === "forbidden" ? 403 : result.status === "candidate_in_use" ? 409 : 400;
         return partnerJson({ ok: false, code: String(result.status ?? "ARCHIVE_FAILED").toUpperCase() }, status);
       }
+      scheduleSupplierAliasNotifications(id);
       return partnerJson({ ok: true, result });
     } catch (error) {
       console.error("[SUPPLIER_ALIAS_ARCHIVE_FAILED]", error);
@@ -79,6 +82,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       const status = result.status === "not_found" ? 404 : result.status === "forbidden" ? 403 : result.status === "duplicate_name" ? 409 : 400;
       return partnerJson({ ok: false, code: String(result.status ?? "REVIEW_FAILED").toUpperCase() }, status);
     }
+    scheduleSupplierAliasNotifications(id);
     return partnerJson({ ok: true, result });
   } catch (error) {
     console.error("[SUPPLIER_ALIAS_REVIEW_FAILED]", error);
