@@ -1,3 +1,4 @@
+import { chooseLedgerDashboardMonth, ledgerDashboardMonthPicker } from "./helpers/ledger-dashboard-month-picker.mjs";
 ﻿import test from 'node:test';import assert from 'node:assert/strict';import{createRequire}from'node:module';import{mkdirSync,writeFileSync}from'node:fs';
 import{dashboardApi}from'./helpers/ledger-dashboard-api-fixture.mjs';import{dashboardTables}from'./helpers/ledger-dashboard-tables.mjs';
 const require=createRequire(import.meta.url),enabled=!!process.env.PLAYWRIGHT_MODULE_PATH&&!!process.env.QA_UI_BASE_URL;
@@ -35,8 +36,8 @@ test('full/light real GET → dashboard: KO/VI desktop/mobile, 3 months, expand/
    assert.deepEqual(snapshots[1],snapshots[0]);
   }
   // URL month change and a real reload must keep the compact scope and selected month.
-  requests=[];await page.locator('input[type="month"]').fill('2026-09');await page.waitForURL('**month=2026-09');await page.locator('[class*="cashFlow"]').first().waitFor();
-  await page.reload();await page.locator('[class*="cashFlow"]').first().waitFor();assert.equal(await page.locator('input[type="month"]').inputValue(),'2026-09');
+  requests=[];await chooseLedgerDashboardMonth(page, '2026-09');await page.waitForURL('**month=2026-09');await page.locator('[class*="cashFlow"]').first().waitFor();
+  await page.reload();await page.locator('[class*="cashFlow"]').first().waitFor();await ledgerDashboardMonthPicker(page).getByText(lang==='ko'?'2026년 9월':'Tháng 9/2026',{exact:true}).waitFor();
   assert.ok(requests.some(p=>p==='/api/admin/ledger?month=2026-09&scope=dashboard'));assert.deepEqual(errors,[]);await context.close();
  }}finally{await browser.close();}
  writeFileSync(out+'/requests.json',JSON.stringify(measurements,null,2));

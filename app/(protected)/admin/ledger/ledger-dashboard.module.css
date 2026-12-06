@@ -27,6 +27,7 @@
 .monthNavigation {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
+  position: relative;
   align-items: center;
   gap: 8px;
 }
@@ -55,6 +56,7 @@
   color: #111827;
   font-size: 13px;
   font-weight: 700;
+  cursor: pointer;
 }
 
 .statusCard {
@@ -610,19 +612,36 @@
   gap: 12px;
   font-variant-numeric: tabular-nums;
 }
-.monthField { position: relative; min-width: 0; }
-.monthField > span {
+.monthField { min-width: 0; }
+.monthEditor {
   position: absolute;
-  inset: 0 34px 0 10px;
-  display: flex;
-  align-items: center;
-  pointer-events: none;
+  inset-inline: 0;
+  top: calc(100% + 4px);
+  z-index: 2;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.12);
   font-size: 13px;
-  font-weight: 750;
   color: #17263c;
 }
-.monthField:focus-within > span { display: none; }
-.monthField:not(:focus-within) input::-webkit-datetime-edit { color: transparent; }
+.monthEditor label { display: grid; gap: 4px; }
+.monthEditor input, .monthEditor select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  box-sizing: border-box;
+  padding: 4px 6px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+}
 .monthInput:focus-visible, .kpiDetailButton:focus-visible { outline: 2px solid var(--ledger-base); outline-offset: 2px; }
 .kpiGrid { gap: 8px; }
 .kpiCard { padding: 0; }

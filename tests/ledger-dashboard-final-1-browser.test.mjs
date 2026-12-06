@@ -1,8 +1,10 @@
+import { chooseLedgerDashboardMonth, ledgerDashboardMonthPicker } from "./helpers/ledger-dashboard-month-picker.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { offlineUiBase } from "./helpers/offline-ui-base.mjs";
+import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 
 const require = createRequire(import.meta.url);
 const enabled = Boolean(process.env.PLAYWRIGHT_MODULE_PATH && process.env.QA_UI_BASE_URL);
@@ -10,6 +12,83 @@ const { createServerSessionToken } = require("../lib/auth/session-token.ts");
 const output = ".local/ledger-dashboard-02e-ui-final/captures";
 // The viewport captures show the fixed nav. Hide it during full-page capture so it cannot cover a chart.
 const fullPageStyle = 'nav[style*="position: fixed"] { visibility: hidden !important; }';
+
+test("Ledger month picker shows a single localized date and supports touch and keyboard", {
+  skip: !process.env.PLAYWRIGHT_MODULE_PATH,
+}, async () => {
+  const directory = "app/(protected)/admin/ledger";
+  const fixture = await maintenanceFixture(`${directory}/page.tsx`, {
+    "./ledger-dashboard.module.css": `module.exports=new Proxy({},{get:(_,key)=>key==='__esModule'?false:key});`,
+    "@/components/ledger/DashboardDetailRow": "module.exports=()=>null;",
+    "@/components/ledger/SalesReceiptDetails": "module.exports=()=>null;",
+    "@/lib/common/business-time": 'exports.getBusinessDate=()=>"2026-12-04";',
+  }, { css: readFileSync(`${directory}/ledger-dashboard.module.css`, "utf8") });
+  try {
+    const { page } = fixture;
+    const client = await page.context().newCDPSession(page);
+    for (const lang of ["ko", "vi"]) for (const width of [320, 1280]) {
+      const mobile = width === 320;
+      const ko = lang === "ko";
+      const monthText = (year, month) => ko ? `${year}년 ${month}월` : `Tháng ${month}/${year}`;
+      await client.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile });
+      await client.send("Emulation.setTouchEmulationEnabled", { enabled: mobile });
+      await page.reload();
+      await page.evaluate(language => {
+        window.qa.lang = language;
+        window.qa.pathname = "/admin/ledger";
+        window.qa.query = "month=2026-11";
+        window.qa.router.push = window.qa.router.replace;
+        window.fetch = window.qa.fetch;
+        window.mount({});
+      }, lang);
+      const picker = ledgerDashboardMonthPicker(page);
+      const summary = picker.locator("summary");
+      const year = picker.locator('input[name="year"]');
+      const month = picker.locator('select[name="month"]');
+      await summary.getByText(monthText(2026, 11), { exact: true }).waitFor();
+      assert.equal(await picker.getByText(monthText(2026, 11), { exact: true }).count(), 1);
+      assert.equal(await picker.locator('input[type="month"]').count(), 0);
+      assert.equal(await year.isVisible(), false);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (mobile) {
+        const { x, y, width: w, height: h } = await summary.boundingBox();
+        await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x + w / 2, y: y + h / 2 }] });
+        await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await summary.press("Enter");
+        await page.keyboard.press("Tab");
+        assert.equal(await year.evaluate(element => element === document.activeElement), true);
+      }
+      await year.waitFor();
+      assert.equal(await picker.getByText(monthText(2026, 11), { exact: true }).count(), 1);
+      await year.fill("2024");
+      await year.press("Escape");
+      await year.waitFor({ state: "hidden" });
+      assert.equal(await summary.evaluate(element => element === document.activeElement), true);
+      await summary.press("Space");
+      assert.equal(await year.inputValue(), "2026");
+      await year.fill("2025");
+      if (mobile) await month.selectOption("03");
+      else {
+        await month.press("Home");
+        await month.press("ArrowDown");
+        await month.press("ArrowDown");
+        assert.equal(await month.inputValue(), "03");
+      }
+      await picker.getByRole("button", { name: ko ? "조회" : "Xem báo cáo" }).press("Enter");
+      await summary.getByText(monthText(2025, 3), { exact: true }).waitFor();
+      assert.equal(await summary.evaluate(element => element === document.activeElement), true);
+      await page.waitForFunction(() => window.qa.requests.some(request => request.url === "/api/admin/ledger?month=2025-03&scope=dashboard"));
+      const region = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo", exact: true });
+      await region.getByRole("button", { name: ko ? "이전 달" : "Tháng trước" }).click();
+      await summary.getByText(monthText(2025, 2), { exact: true }).waitFor();
+      await region.getByRole("button", { name: ko ? "다음 달" : "Tháng sau" }).click();
+      await summary.getByText(monthText(2025, 3), { exact: true }).waitFor();
+    }
+  } finally {
+    await fixture.close();
+  }
+});
 
 function dashboard(month) {
   const open = month === "2026-11";
@@ -120,7 +199,7 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
       await kpis.nth(1).getByText("153tr110k", { exact: true }).waitFor();
       assert.equal(await kpis.count(), 4);
       await kpis.nth(1).getByText(/19,42%/).waitFor();
-      await page.locator('[aria-hidden="true"]').getByText(lang === "ko" ? "2026년 11월" : /tháng 11.*2026/i).first().waitFor();
+      await ledgerDashboardMonthPicker(page).getByText(lang === "ko" ? "2026년 11월" : "Tháng 11/2026", { exact: true }).waitFor();
       const profitWaterfall = page.locator("[data-waterfall]:visible");
       assert.deepEqual(await profitWaterfall.locator("[data-end]").evaluateAll(nodes => nodes.map(node => Number(node.dataset.end))), [788520231, 344544515, 153113889, 153113889]);
       await profitWaterfall.getByText(lang === "ko" ? "예상" : "Ước tính", { exact: true }).waitFor();
@@ -206,19 +285,18 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
         assert.equal(await button.evaluate(element => document.activeElement === element), true);
       }
       assert.equal(requests.length, 3);
-      await page.locator('input[type="month"]').fill("2026-10");
+      await chooseLedgerDashboardMonth(page, "2026-10");
       await page.locator('[data-cash-review="not_required"]').waitFor();
       assert.equal(await cashTab.getAttribute("aria-pressed"), "true");
-      assert.equal(await page.locator('input[type="month"]').inputValue(), "2026-10");
+      await ledgerDashboardMonthPicker(page).getByText(lang === "ko" ? "2026년 10월" : "Tháng 10/2026", { exact: true }).waitFor();
       await page.getByText(lang === "ko" ? "월마감 완료" : "Đã chốt tháng", { exact: true }).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       if (lang === "ko" && mobile) {
         await page.setViewportSize({ width: 320, height: 780 });
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        const monthInput = page.locator('input[type="month"]');
-        await monthInput.fill("2026-09");
+        await chooseLedgerDashboardMonth(page, "2026-09");
         await staleStarted;
-        await monthInput.fill("2026-08");
+        await chooseLedgerDashboardMonth(page, "2026-08");
         await page.locator('[data-distribution="signed"]:visible').first().waitFor();
         releaseStale();
         await page.locator('[data-distribution="signed"]:visible').getByText("-100.000.000 ₫", { exact: true }).waitFor();
@@ -226,10 +304,10 @@ test("Final dashboard charts, four KPI sheets, focus and month isolation in KO/V
         await profitTab.click();
         await page.locator('[data-distribution="signed"]:visible').getByText("−0,03k", { exact: true }).waitFor();
         await page.locator('[aria-label="KPI"] [title="0 ₫"]').first().waitFor();
-        assert.equal((await monthInput.inputValue()), "2026-08");
-        await monthInput.fill("2026-07");
+        await ledgerDashboardMonthPicker(page).getByText("2026년 8월", { exact: true }).waitFor();
+        await chooseLedgerDashboardMonth(page, "2026-07");
         await page.getByRole("alert").waitFor();
-        await monthInput.fill("2026-06");
+        await chooseLedgerDashboardMonth(page, "2026-06");
         await page.getByText("조회 가능한 월 자료가 없습니다.", { exact: true }).waitFor();
         assert.equal(await page.locator('[aria-label="KPI"] strong').filter({ hasText: "—" }).count(), 4);
         t.diagnostic("320px layout, delayed previous response discarded, signed distribution, exact zero, fetch error and empty month PASS");
@@ -305,7 +383,6 @@ test("UI-FINAL-1 month status, signed shares and cost coverage in KO and VI", { 
       });
 
       await page.goto(base + "/admin/ledger?month=2026-11", { timeout: 90_000 });
-      const month = page.locator('input[type="month"]');
       const top = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo" });
       const donut = page.locator('[data-distribution="donut"]');
       const dialog = page.getByRole("dialog");
@@ -328,48 +405,48 @@ test("UI-FINAL-1 month status, signed shares and cost coverage in KO and VI", { 
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
 
-      await month.fill("2026-08");
+      await chooseLedgerDashboardMonth(page, "2026-08");
       await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
       for (const value of [">100%", ">−0,1%", "-1 ₫"]) await dialog.getByText(value, { exact: true }).waitFor();
       if (ko) await screenshot(dialog, "signed-shares");
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
-      await month.fill("2026-02");
+      await chooseLedgerDashboardMonth(page, "2026-02");
       await page.locator('[data-distribution="signed"]:visible').getByRole("button").first().tap();
       assert.equal(await dialog.getByText("—", { exact: true }).count(), 2);
       await page.keyboard.press("Escape");
       await dialog.waitFor({ state: "hidden" });
 
-      await month.fill("2026-10");
+      await chooseLedgerDashboardMonth(page, "2026-10");
       await top.getByText(ko ? "월마감 완료" : "Đã chốt tháng", { exact: true }).waitFor();
       await tabs.first().tap();
       await donut.getByText(ko ? "총비용" : "Tổng chi phí", { exact: true }).waitFor();
       await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
 
-      await month.fill("2026-05");
+      await chooseLedgerDashboardMonth(page, "2026-05");
       await donut.getByText(ko ? "발생비용 구성 자료 없음" : "Thiếu dữ liệu cơ cấu chi phí dồn tích").waitFor();
       await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
       await donut.locator('[class*="donutCenter"] [title="191.430.626 ₫"]').waitFor();
 
-      await month.fill("2026-04");
+      await chooseLedgerDashboardMonth(page, "2026-04");
       await donut.getByText(ko ? "급여 산출 불가" : "Không tính được chi phí lương", { exact: true }).waitFor();
       await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
       await donut.locator('[class*="donutCenter"] [title="443.975.716 ₫"]').waitFor();
       if (ko) await screenshot(donut, "missing-payroll");
 
-      await month.fill("2026-03");
+      await chooseLedgerDashboardMonth(page, "2026-03");
       await donut.getByText(ko ? "비용 구성 합계가 잠정비용과 다름" : "Tổng cơ cấu khác chi phí tạm tính").waitFor();
 
-      await month.fill("2026-12");
+      await chooseLedgerDashboardMonth(page, "2026-12");
       await donut.getByText(ko ? "카드 정산 자료 조회 불가" : "Không tải được dữ liệu đối soát thẻ").waitFor();
       await donut.getByText(ko ? "표시 비용" : "Chi phí hiển thị", { exact: true }).waitFor();
 
-      await month.fill("2026-07");
+      await chooseLedgerDashboardMonth(page, "2026-07");
       const loadError = page.getByRole("alert").filter({ hasText: ko ? "월간 경영 리포트를 불러오지 못했습니다." : "Không thể tải báo cáo quản trị tháng." });
       await loadError.waitFor();
       const closeStatus = ko ? /월마감 완료|미마감 · 잠정/ : /Đã chốt tháng|Chưa chốt · Tạm tính/;
       assert.equal(await top.getByText(closeStatus).count(), 0);
-      await month.fill("2026-06");
+      await chooseLedgerDashboardMonth(page, "2026-06");
       await top.getByText(ko ? "조회 가능한 월 자료가 없습니다." : "Chưa có dữ liệu cho tháng đã chọn.", { exact: true }).waitFor();
       assert.equal(await top.getByText(closeStatus).count(), 0);
       assert.equal(await loadError.count(), 0);
@@ -452,7 +529,6 @@ test("UI-FINAL-2 compact amounts, close readiness and stable expense colors", { 
       const summary = readiness.locator("summary");
       const dialog = page.getByRole("dialog");
       const donut = page.locator('[data-distribution="donut"]:visible');
-      const month = page.getByRole("region", { name: ko ? "조회 월" : "Tháng báo cáo" }).locator('input[type="month"]');
       const colour = (row) => row.locator('[aria-hidden="true"][style*="background"]').evaluate(marker => getComputedStyle(marker).backgroundColor);
       const photo = (name, fullPage = false) => page.screenshot({ path: captures + "/" + lang + "-" + width + "-" + name + ".png", fullPage, style: fullPage ? fullPageStyle : undefined });
       const purchase = donut.getByRole("button", { name: ko ? /식자재/ : /Nguyên liệu/ });
@@ -505,32 +581,32 @@ test("UI-FINAL-2 compact amounts, close readiness and stable expense colors", { 
       await photo("cash", true);
       await tabs.first().click();
 
-      await month.fill("2026-10");
+      await chooseLedgerDashboardMonth(page, "2026-10");
       await donut.getByRole("button").first().getByText(ko ? "임대료" : "Tiền thuê mặt bằng", { exact: true }).waitFor();
       await donut.getByText(ko ? "총비용" : "Tổng chi phí", { exact: true }).waitFor();
       assert.deepEqual([await colour(purchase), await colour(rent)], colors);
       assert.equal(await readiness.count(), 0);
       if (mobile && ko) {
-        await month.fill("2026-09");
+        await chooseLedgerDashboardMonth(page, "2026-09");
         await readiness.and(page.locator('[data-cash-review="unavailable"]')).locator("summary").click();
         await readiness.getByText(/분류 기능 미설치/).waitFor();
-        await month.fill("2026-08");
+        await chooseLedgerDashboardMonth(page, "2026-08");
         await readiness.and(page.locator('[data-cash-review="unregistered"]')).locator("summary").click();
         await readiness.getByText(/분류 미등록/).waitFor();
-        await month.fill("2026-07");
+        await chooseLedgerDashboardMonth(page, "2026-07");
         await page.getByRole("alert").filter({ hasText: /월간 경영 리포트/ }).waitFor();
         assert.equal(await readiness.count(), 0);
-        await month.fill("2026-06");
+        await chooseLedgerDashboardMonth(page, "2026-06");
         await page.getByText("조회 가능한 월 자료가 없습니다.", { exact: true }).waitFor();
         assert.equal(await readiness.count(), 0);
-        await month.fill("2026-05");
+        await chooseLedgerDashboardMonth(page, "2026-05");
         const more = donut.locator("summary");
         await more.waitFor();
         assert.equal(await colour(donut.locator("li").filter({ hasText: "나머지 항목" })), "rgb(102, 114, 129)");
         assert.equal(await colour(donut.getByRole("button", { name: /공과금/ })), "rgb(24, 121, 82)");
         await more.click();
         await donut.getByRole("button", { name: /보험/ }).waitFor();
-        await month.fill("2026-04");
+        await chooseLedgerDashboardMonth(page, "2026-04");
         await readiness.locator("summary").click();
         await readiness.getByText("인건비 검토 필요", { exact: true }).waitFor();
         assert.equal(await readiness.getByText(/예상 급여 반영/).count(), 0);

@@ -1,3 +1,4 @@
+import { chooseLedgerDashboardMonth, ledgerDashboardMonthPicker } from "./helpers/ledger-dashboard-month-picker.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -135,7 +136,7 @@ test("ledger management and card balances render in both languages and viewports
       for (const amount of [/168\.027\.323/, /10\.000\.000/, /14\.060\.000/]) await page.getByRole("dialog").getByText(amount).first().waitFor();
       await page.screenshot({ path: `${prefix}-november-cash-detail.png`, fullPage: true });
       await page.keyboard.press("Escape");
-      await page.locator('input[type="month"]').fill(october);
+      await chooseLedgerDashboardMonth(page, october);
       await page.getByRole("navigation", { name: lang === "ko" ? "장부 대시보드" : "Bảng điều hành sổ quỹ" }).getByRole("button").first().click();
       await page.locator('[data-operating-residual]').getByText("176,31 tr", { exact: true }).waitFor();
       await detailButton.click();
@@ -147,11 +148,11 @@ test("ledger management and card balances render in both languages and viewports
 
       let release;
       holdNovember = new Promise(resolve => { release = resolve; });
-      await page.locator('input[type="month"]').fill(november);
-      await page.waitForFunction(() => document.querySelector('input[type="month"]')?.value === "2026-11");
+      await chooseLedgerDashboardMonth(page, november);
+      await ledgerDashboardMonthPicker(page).getByText(lang === "ko" ? "2026년 11월" : "Tháng 11/2026", { exact: true }).waitFor();
       await page.getByText(lang === "ko" ? "확인 중" : "Đang kiểm tra", { exact: true }).waitFor();
       assert.ok(novemberRequested);
-      await page.locator('input[type="month"]').fill(october);
+      await chooseLedgerDashboardMonth(page, october);
       release();
       holdNovember = null;
       await page.waitForURL(`**month=${october}`);

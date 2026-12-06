@@ -32,6 +32,9 @@ import styles from "./ledger-dashboard.module.css";
 const text = {
   ko: {
     monthInput: "조회 월",
+    monthYear: "연도",
+    monthPart: "월",
+    monthApply: "조회",
     previousMonth: "이전 달",
     nextMonth: "다음 달",
     loading: "월간 경영 리포트를 불러오는 중입니다.",
@@ -134,6 +137,9 @@ const text = {
   },
   vi: {
     monthInput: "Tháng báo cáo",
+    monthYear: "Năm",
+    monthPart: "Tháng",
+    monthApply: "Xem báo cáo",
     previousMonth: "Tháng trước",
     nextMonth: "Tháng sau",
     loading: "Đang tải báo cáo quản trị tháng.",
@@ -325,6 +331,10 @@ function LedgerDashboardContent() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const month = selectedLedgerMonth(searchParams.get("month"), getBusinessDate().slice(0, 7));
+  const [year, monthPart] = month.split("-");
+  const monthLabel = lang === "ko" ? `${year}년 ${Number(monthPart)}월` : `Tháng ${Number(monthPart)}/${year}`;
+  const monthPickerRef = useRef<HTMLDetailsElement>(null);
+  const monthSummaryRef = useRef<HTMLElement>(null);
   const previousMonth = previousLedgerMonth(month);
   const isCurrentMonth = month === getBusinessDate().slice(0, 7);
   const [dashboardState, setDashboardState] = useState<DashboardState | null>(null);
@@ -403,6 +413,8 @@ function LedgerDashboardContent() {
 
   function selectMonth(nextMonth: string) {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(nextMonth)) return;
+    if (monthPickerRef.current) monthPickerRef.current.open = false;
+    if (nextMonth === month) return;
     setLoading(true);
     setExpandedExpenses(new Set());
     router.push(ledgerMonthHref(pathname, searchParams.toString(), nextMonth), { scroll: false });
@@ -419,10 +431,29 @@ function LedgerDashboardContent() {
     <section className={styles.monthCard} aria-label={copy.monthInput}>
       <div className={styles.monthNavigation}>
         <button type="button" className={styles.monthButton} onClick={() => selectMonth(shiftLedgerMonth(month, -1))} aria-label={copy.previousMonth}>{lang === "vi" ? "Trước" : "이전"}</button>
-        <div className={styles.monthField}>
-          <input className={styles.monthInput} lang={lang} aria-label={copy.monthInput} type="month" value={month} onChange={(event) => selectMonth(event.target.value)} />
-          <span aria-hidden="true">{displayMonth(month, lang)}</span>
-        </div>
+        <details ref={monthPickerRef} className={styles.monthField} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.preventDefault();
+          event.currentTarget.open = false;
+          monthSummaryRef.current?.focus();
+        }}>
+          <summary ref={monthSummaryRef} className={styles.monthInput} aria-label={`${copy.monthInput}, ${monthLabel}`} onClick={() => {
+            const picker = monthPickerRef.current;
+            if (picker && !picker.open) picker.querySelector("form")?.reset();
+          }}>{monthLabel}</summary>
+          <form key={month} className={styles.monthEditor} onSubmit={(event) => {
+            event.preventDefault();
+            const fields = new FormData(event.currentTarget);
+            selectMonth(`${fields.get("year")}-${fields.get("month")}`);
+            monthSummaryRef.current?.focus();
+          }}>
+            <label>{copy.monthYear}<input name="year" type="text" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} required defaultValue={year} /></label>
+            <label>{copy.monthPart}<select name="month" defaultValue={monthPart}>
+              {Array.from({ length: 12 }, (_, index) => <option key={index} value={String(index + 1).padStart(2, "0")}>{index + 1}</option>)}
+            </select></label>
+            <button type="submit" className={styles.monthButton}>{copy.monthApply}</button>
+          </form>
+        </details>
         <button type="button" className={styles.monthButton} onClick={() => selectMonth(shiftLedgerMonth(month, 1))} aria-label={copy.nextMonth}>{lang === "vi" ? "Sau" : "다음"}</button>
       </div>
       {monthStatus ? <p className={styles.monthStatus}>{monthStatus}</p> : null}
