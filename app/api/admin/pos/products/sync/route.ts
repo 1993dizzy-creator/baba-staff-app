@@ -11,15 +11,16 @@ async function readJson(res: Response) {
 }
 
 export async function POST(req: Request) {
-  const auth = await requireRole(["owner", "master", "manager"]);
-  if (!auth.ok) {
-    return NextResponse.json(
-      { ok: false, error: auth.code, code: auth.code },
-      { status: auth.status }
-    );
-  }
-  const actor = auth.actor;
   try {
+    const auth = await requireRole(["owner", "master", "manager"]);
+    if (!auth.ok) {
+      return NextResponse.json(
+        { ok: false, error: auth.code, code: auth.code },
+        { status: auth.status }
+      );
+    }
+    const actor = auth.actor;
+
     const secret = process.env.POS_ADMIN_SECRET?.trim();
 
     if (!secret) {
