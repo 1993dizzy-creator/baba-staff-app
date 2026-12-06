@@ -424,7 +424,7 @@ export default function AttendanceUserDetailPage() {
             const result = await response.json();
             if (!response.ok || !result.ok) throw new Error(result.message || t.correctionFailed);
             committed = true;
-            if (body.action === "cancel_leave" || body.action === "set_leave") {
+            if (body.action === "cancel_leave" || result.leaveWorkChanged) {
                 window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
             }
             invalidateMonthlyAttendanceSummary(workDate.slice(0, 7));

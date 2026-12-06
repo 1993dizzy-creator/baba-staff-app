@@ -51,6 +51,40 @@ type Action =
 const MUTATION_RECORD_FIELDS =
   "id,user_id,work_date,status,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,note,approval_status,approved_by,approved_at,is_staff_direct_leave,created_at,updated_at";
 
+type ObservedAttendance = {
+  id: number;
+  user_id: number;
+  work_date: string;
+  status: string;
+  approval_status: string | null;
+  leave_state_version: string | null;
+};
+
+function mutateObservedAttendance(record: ObservedAttendance, payload: Record<string, unknown> | null) {
+  const records = supabaseServer.from("attendance_records");
+  const mutation = (payload === null ? records.delete() : records.update(payload))
+    .eq("id", record.id).eq("user_id", record.user_id).eq("work_date", record.work_date)
+    .eq("status", record.status);
+  if (record.approval_status === null) mutation.is("approval_status", null);
+  else mutation.eq("approval_status", record.approval_status);
+  return record.leave_state_version === null
+    ? mutation.is("leave_state_version", null)
+    : mutation.eq("leave_state_version", record.leave_state_version);
+}
+
+function leaveStateConflict(lang: "ko" | "vi") {
+  return NextResponse.json({
+    ok: false, code: "LEAVE_REQUEST_STATE_CHANGED", message: leaveStateChangedMessage[lang === "vi" ? "vi" : "ko"],
+  }, { status: 409 });
+}
+
+function resolveReplacedPendingLeave(record: ObservedAttendance | null) {
+  if (record?.status !== ATTENDANCE_STATUS.LEAVE ||
+      (record.approval_status !== null && record.approval_status !== APPROVAL_STATUS.PENDING)) return false;
+  scheduleLeaveNotification(record.id, record.leave_state_version);
+  return true;
+}
+
 // 선택한 월과 무관하게, 이전 영업일부터 남아있는 미퇴근 기록을 관리자 화면에서 바로 확인할 수 있도록
 // 별도 조회 엔드포인트로 제공한다. 직원 수만큼 반복 조회하지 않도록 단일 쿼리로 처리한다.
 export async function GET(req: Request) {
@@ -520,7 +554,7 @@ export async function POST(req: Request) {
 
       const { data: targetRecord, error: targetError } = await supabaseServer
         .from("attendance_records")
-        .select("id, user_id")
+        .select("id,user_id,work_date,status,approval_status,leave_state_version")
         .eq("id", attendance_id)
         .maybeSingle();
 
@@ -583,10 +617,9 @@ export async function POST(req: Request) {
         );
       }
 
-      const { error: deleteError } = await supabaseServer
-        .from("attendance_records")
-        .delete()
-        .eq("id", attendance_id);
+      const { data: deleted, error: deleteError } = await mutateObservedAttendance(targetRecord, null)
+        .select("id")
+        .maybeSingle();
 
       if (deleteError) {
         return NextResponse.json(
@@ -601,7 +634,9 @@ export async function POST(req: Request) {
         );
       }
 
-      return NextResponse.json({ ok: true, deleted_id: attendance_id });
+      if (!deleted) return leaveStateConflict(lang);
+      const leaveWorkChanged = resolveReplacedPendingLeave(targetRecord);
+      return NextResponse.json({ ok: true, deleted_id: attendance_id, leaveWorkChanged });
     }
 
     // 🔥 유저 조회
@@ -933,12 +968,10 @@ export async function POST(req: Request) {
       };
 
       const { data, error } = existing
-        ? await supabaseServer
-          .from("attendance_records")
-          .update(payload)
-          .eq("id", existing.id)
+        ? await mutateObservedAttendance(existing, payload)
+          .is("check_in_at", null)
           .select(MUTATION_RECORD_FIELDS + ",leave_state_version")
-          .single()
+          .maybeSingle()
         : await supabaseServer
           .from("attendance_records")
           .insert(payload)
@@ -958,10 +991,9 @@ export async function POST(req: Request) {
         );
       }
 
-      if (existing?.status === ATTENDANCE_STATUS.LEAVE) {
-        scheduleLeaveNotification(existing.id, existing.leave_state_version);
-      }
-      return NextResponse.json({ ok: true, record: data });
+      if (!data) return leaveStateConflict(lang);
+      const leaveWorkChanged = resolveReplacedPendingLeave(existing);
+      return NextResponse.json({ ok: true, record: data, leaveWorkChanged });
     }
 
     if (action === "update_record") {
@@ -1241,8 +1273,9 @@ export async function POST(req: Request) {
           .from("attendance_records")
           .update(recordPayload)
           .eq("id", existing.id)
+          .neq("status", ATTENDANCE_STATUS.LEAVE)
           .select(MUTATION_RECORD_FIELDS)
-          .single();
+          .maybeSingle();
 
       if (error) {
         return NextResponse.json(
@@ -1257,6 +1290,7 @@ export async function POST(req: Request) {
         );
       }
 
+      if (!data) return leaveStateConflict(lang);
       await recordAttendanceAuditLog({
         attendanceRecordId: data.id,
         sourceAttendanceRecordId: existing?.id ?? data.id,
@@ -1402,6 +1436,7 @@ export async function POST(req: Request) {
         })
         .eq("id", existing.id)
         .is("check_out_at", null)
+        .neq("status", ATTENDANCE_STATUS.LEAVE)
         .select(MUTATION_RECORD_FIELDS)
         .maybeSingle();
 
@@ -1536,12 +1571,9 @@ export async function POST(req: Request) {
       };
 
       const { data, error } = existing
-        ? await supabaseServer
-          .from("attendance_records")
-          .update(payload)
-          .eq("id", existing.id)
+        ? await mutateObservedAttendance(existing, payload)
           .select(MUTATION_RECORD_FIELDS)
-          .single()
+          .maybeSingle()
         : await supabaseServer
           .from("attendance_records")
           .insert(payload)
@@ -1561,6 +1593,8 @@ export async function POST(req: Request) {
         );
       }
 
+      if (!data) return leaveStateConflict(lang);
+      const leaveWorkChanged = resolveReplacedPendingLeave(existing);
       await recordAttendanceAuditLog({
         attendanceRecordId: data.id,
         sourceAttendanceRecordId: existing?.id ?? data.id,
@@ -1573,7 +1607,7 @@ export async function POST(req: Request) {
         reason: note?.trim() || null,
       });
 
-      return NextResponse.json({ ok: true, record: data });
+      return NextResponse.json({ ok: true, record: data, leaveWorkChanged });
     }
 
     // 🔥 퇴근 수정 (핵심)
@@ -1658,8 +1692,9 @@ export async function POST(req: Request) {
           updated_at: nowIso,
         })
         .eq("id", existing.id)
+        .neq("status", ATTENDANCE_STATUS.LEAVE)
         .select(MUTATION_RECORD_FIELDS)
-        .single();
+        .maybeSingle();
 
       if (error) {
         return NextResponse.json(
@@ -1674,6 +1709,7 @@ export async function POST(req: Request) {
         );
       }
 
+      if (!data) return leaveStateConflict(lang);
       await recordAttendanceAuditLog({
         attendanceRecordId: data.id,
         sourceAttendanceRecordId: existing.id,

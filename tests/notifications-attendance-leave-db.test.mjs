@@ -9,6 +9,7 @@ const read = (file) => readFileSync(new URL("../supabase/migrations/" + file, im
 const finalMigration = read("20261204180000_attendance_leave_work_notifications.sql");
 const pos = read("20261204153851_pos_inventory_work_status.sql");
 const paidGuard = read("20261001061230_add_early_leave_admin_selection.sql");
+const paymentSafety = read("20261114132205_payroll_selected_employee_payment_safety.sql");
 const type = "attendance.leave_request_pending";
 const schema = `
 create table public.attendance_records(
@@ -49,6 +50,12 @@ const insert = async (db, date, approval = "pending", extra = false) =>
   (await rows(db,`insert into attendance_records(user_id,work_date,status,approval_status,note,is_staff_direct_leave)
     values (8,$1,'leave',$2,'private synthetic note',$3) returning *`,[date,approval,extra]))[0];
 const sync = (db, row) => call(db,"attendance_sync_leave_notification_v1",Number(row.id),row.leave_state_version);
+const directUpdate = (db, row, status, guarded = true) => rows(db, `
+  update attendance_records set status=$2,approval_status='approved',
+    is_staff_direct_leave=($2='leave'),check_in_at=case when $2='working' then now() end
+  where id=$1${guarded ? ` and user_id=$3 and work_date=$4 and status=$5
+    and approval_status is not distinct from $6 and leave_state_version is not distinct from $7` : ""}
+  returning *`, guarded ? [row.id,status,row.user_id,row.work_date,row.status,row.approval_status,row.leave_state_version] : [row.id,status]);
 const change = (db,row,action,actor=U.owner) => call(db,"attendance_change_leave_v1",
   Number(row.id),row.leave_state_version,row.approval_status,actor,action);
 const policy = async (db, enabled, pushEnabled = true) => {
@@ -71,7 +78,7 @@ const addDevice = async (db,id) => db.query(`insert into notification_private.pu
   values($1::bigint,1790000000,repeat($1::bigint::text,43),1,'https://fcm.googleapis.com/fcm/send/synthetic-'||$1::bigint,
     'B'||repeat('A',86),repeat('C',22),now()+interval '2 days')`,[id]);
 
-test("03 native: competing approve/cancel sessions, nonblocking notification and summary cost", {
+test("03 native: direct writers, leave RPCs, payroll contention, migration rollback and recovery cost", {
   skip: !process.env.QA_POSTGRES_BIN || !process.env.LEAVE_QA_ROOT,
 }, async (context) => {
   const cwd = process.cwd();
@@ -84,13 +91,104 @@ test("03 native: competing approve/cancel sessions, nonblocking notification and
     const db = await setup(new cluster.Database());
     const first = await insert(db,"2026-12-07",null);
     await assert.rejects(rows(db, "select leave_state_version from attendance_records"), { code:"42703" });
-    await db.exec(finalMigration);
-    await policy(db,true);
-    const oldWriter = await rows(db, "update attendance_records set approval_status='approved' where id=$1 returning leave_state_version",[first.id]);
-    assert.ok(oldWriter[0].leave_state_version);
-
     const other = await cluster.connect(db.name);
     const notificationSession = await cluster.connect(db.name);
+
+    await other.query("begin; lock table attendance_records in access share mode");
+    const lockStarted = performance.now();
+    await assert.rejects(db.exec(finalMigration), { code:"55P03" });
+    assert.ok(performance.now() - lockStarted >= 4500);
+    await db.exec("rollback");
+    await other.query("commit");
+    await assert.rejects(db.exec(finalMigration.replace(/commit;\s*$/i,"select 1/0; commit;")), { code:"22012" });
+    await db.exec("rollback");
+    await assert.rejects(rows(db,"select leave_state_version from attendance_records"), { code:"42703" });
+    assert.equal((await rows(db,"select to_regprocedure('public.attendance_sync_leave_notification_v1(bigint,uuid)') fn"))[0].fn,null);
+    await db.exec(finalMigration);
+    const off = await insert(db,"2026-12-06");
+    const offCandidates = await call(db,"attendance_leave_notification_candidates_v1");
+    assert.deepEqual(offCandidates.items,[]);
+    assert.deepEqual(await rows(db,"select id from notification_private.notifications"),[]);
+    assert.ok(off.leave_state_version);
+    await policy(db,true);
+    const oldWriter = await directUpdate(db,first,"leave",false);
+    assert.ok(oldWriter[0].leave_state_version);
+
+    const blocker = await cluster.connect(db.name);
+    await db.exec("set statement_timeout='4s'");
+    await other.query("set statement_timeout='4s'");
+    const dbPid = (await rows(db,"select pg_backend_pid() pid"))[0].pid;
+    const otherPid = (await rows(other,"select pg_backend_pid() pid"))[0].pid;
+    const waitUntilBlocked = async pid => {
+      for (let attempt=0; attempt<100; attempt++) {
+        const [row] = await rows(blocker,"select cardinality(pg_blocking_pids($1)) waiting",[pid]);
+        if (row.waiting > 0) return;
+        await new Promise(resolve => setTimeout(resolve,10));
+      }
+      assert.fail(`Session ${pid} did not wait on the expected lock`);
+    };
+    for (const [date, approval, targetStatus, guarded] of [
+      ["2026-12-13","pending","leave",true],
+      ["2026-12-14","approved","working",false],
+    ]) {
+      const record = await insert(db,date,approval);
+      const event = approval === "pending" ? await sync(db,record) : null;
+      await blocker.query("begin; select pg_advisory_xact_lock(82119,8)");
+      const rpc = approval === "pending" ? change(db,record,"approve") :
+        call(db,"attendance_admin_cancel_leave_v2",record.id,record.leave_state_version,8,date,U.owner,"QA");
+      await waitUntilBlocked(dbPid);
+      const direct = directUpdate(other,record,targetStatus,guarded);
+      await waitUntilBlocked(otherPid);
+      await blocker.query("commit");
+      assert.equal((await rpc).status,"record_changed");
+      const [changed] = await direct;
+      assert.equal(changed.status,targetStatus);
+      assert.notEqual(changed.leave_state_version,record.leave_state_version);
+      if (event) {
+        assert.equal(event.status,"created");
+        await sync(db,record);
+        assert.equal((await rows(db,"select status from notification_private.notifications where id=$1",[event.id]))[0].status,"resolved");
+      }
+    }
+
+    const replaced = await insert(db,"2026-12-15");
+    await db.exec("begin");
+    assert.equal((await change(db,replaced,"approve")).status,"ok");
+    const [approved] = await rows(db,"select * from attendance_records where id=$1",[replaced.id]);
+    const reopened = await change(db,approved,"cancel-approval");
+    const staleWriter = directUpdate(other,replaced,"working");
+    await waitUntilBlocked(otherPid);
+    await db.exec("commit");
+    assert.deepEqual(await staleWriter,[]);
+    assert.equal((await sync(db,replaced)).status,"obsolete");
+    const current = { id: replaced.id, leave_state_version: reopened.record.leave_state_version };
+    assert.equal((await sync(db,current)).status,"created");
+    assert.equal((await directUpdate(db,{...replaced,...current},"working")).length,1);
+    await sync(db,current);
+
+    const cancelled = await insert(db,"2026-12-16");
+    await db.exec("begin");
+    assert.equal((await change(db,cancelled,"cancel-request")).status,"ok");
+    const cancelledWriter = directUpdate(other,cancelled,"leave");
+    await waitUntilBlocked(otherPid);
+    await db.exec("commit");
+    assert.deepEqual(await cancelledWriter,[]);
+
+    const paid = await insert(db,"2027-01-03");
+    await db.exec(paymentSafety.slice(paymentSafety.indexOf("create function public.payroll_lock_months_v1"),paymentSafety.indexOf("do $safety$")));
+    await blocker.query(`begin; select public.payroll_lock_months_v1(array[date '2027-01-01',date '2027-02-01']);
+      select pg_advisory_xact_lock(82119,8);
+      insert into payroll_payment_batches values(501,'2027-01-01');
+      insert into payroll_employee_payments values(501,8,'paid');`);
+    const paidWriter = assert.rejects(directUpdate(other,paid,"working"), {
+      code:"55000",message:"PAYROLL_ATTENDANCE_LOCKED_FOR_PAID_EMPLOYEE",
+    });
+    await waitUntilBlocked(otherPid);
+    await blocker.query("commit");
+    await paidWriter;
+    assert.equal((await rows(db,"select leave_state_version from attendance_records where id=$1",[paid.id]))[0].leave_state_version,paid.leave_state_version);
+    await sync(db,paid);
+
     {
       for (const [date, winner, loser, loserActor] of [
         ["2026-12-08","approve","cancel",U.staffBar],
@@ -135,6 +233,39 @@ test("03 native: competing approve/cancel sessions, nonblocking notification and
         console.log(JSON.stringify({mode,rows:2803,returned:result.length,bytes:Buffer.byteLength(JSON.stringify(result)),
           medianSqlMs:samples[3],fixtureMs:Math.round(performance.now()-start)}));
       }
+      const oldest = [
+        await insert(db,"2026-12-18"),
+        await insert(db,"2026-12-19"),
+        await insert(db,"2026-12-20"),
+      ];
+      const candidates = (afterMissing = 0, afterObsolete = 0) =>
+        call(db,"attendance_leave_notification_candidates_v1",afterMissing,afterObsolete);
+      const prior = await candidates();
+      for (const item of prior.items) await sync(db,{ id: item.id, leave_state_version: item.version });
+      const obsolete = [];
+      for (const date of ["2026-12-21","2026-12-22","2026-12-23"]) {
+        const record = await insert(db,date);
+        const event = await sync(db,record);
+        assert.equal(event.status,"created");
+        assert.equal((await directUpdate(db,record,"working",false)).length,1);
+        obsolete.push(record);
+      }
+      const oldestIds = oldest.slice(0,2).map(row=>row.id);
+      const obsoleteIds = obsolete.slice(0,2).map(row=>row.id);
+      await other.query("begin");
+      await rows(other,"select id from attendance_records where id=any($1::bigint[]) for update",[[...oldestIds,...obsoleteIds]]);
+      const batch = await candidates();
+      assert.deepEqual(batch.items.map(row=>row.id).sort((a,b)=>a-b),[...oldestIds,...obsoleteIds].map(Number));
+      for (const row of [...oldest.slice(0,2),...obsolete.slice(0,2)]) assert.equal((await sync(db,row)).status,"busy");
+      const next = await candidates(batch.afterMissing,batch.afterObsolete);
+      assert.deepEqual(next.items.map(row=>row.id).sort((a,b)=>a-b),[Number(oldest[2].id),Number(obsolete[2].id)]);
+      assert.equal((await sync(db,oldest[2])).status,"created");
+      assert.equal((await sync(db,obsolete[2])).status,"resolved");
+      const sql = finalMigration.split("create function public.attendance_leave_notification_candidates_v1(")[1]
+        .split("as $$")[1].split("$$;")[0].replaceAll("p_after_missing","0").replaceAll("p_after_obsolete","0");
+      const [plan] = await rows(db,"explain (analyze, buffers, format json) "+sql);
+      console.log(JSON.stringify({ recoveryReturned: batch.items.length, recoveryPlan: plan["QUERY PLAN"][0] }));
+      await other.query("commit");
     }
     await db.close();
   } finally {

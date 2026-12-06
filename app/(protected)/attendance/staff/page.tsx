@@ -351,6 +351,7 @@ export default function AttendanceStaffPage() {
         return;
       }
 
+      if (result.leaveWorkChanged) window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
       if (result.record) {
         applyAttendanceRecord(result.record as AttendanceRecord);
       } else {
@@ -439,7 +440,7 @@ export default function AttendanceStaffPage() {
         return;
       }
 
-      window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
+      if (result.leaveWorkChanged) window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
       if (result.record) {
         applyAttendanceRecord(result.record as AttendanceRecord);
       } else {

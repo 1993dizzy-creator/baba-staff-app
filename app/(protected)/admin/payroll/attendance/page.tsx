@@ -11,6 +11,7 @@ import { commonText, attendanceText } from "@/lib/text";
 import { getPartMeta, getPartKey } from "@/lib/common/parts";
 import { getEmployeeRoleLabel, getEmployeeRoleRank } from "@/lib/common/roles";
 import { attendanceFetch } from "@/lib/auth/client-session";
+import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
 import EmployeeNameWithLevel from "@/components/employee/EmployeeNameWithLevel";
 import type { EmployeeLevelInfo } from "@/lib/employee-level/types";
 import { getNextLevelSchedule } from "@/lib/employee-level/next-level-schedule";
@@ -407,6 +408,7 @@ export default function AttendanceOverviewPage() {
                 return;
             }
 
+            if (result.leaveWorkChanged) window.dispatchEvent(new Event(LEAVE_WORK_CHANGED));
             setUnresolvedOpenRecords((prev) => prev.filter((item) => item.id !== record.id));
             await refreshAfterSave(record.work_date);
         } catch (err) {

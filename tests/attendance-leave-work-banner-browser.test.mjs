@@ -63,7 +63,53 @@ test("leave work banner at 320px in KO and VI: exact target, stale result, scope
       await failure.waitFor({state:"hidden"});
       assert.equal(await pending.count(), 0);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 5);
+      await page.evaluate(() => { window.qa.pathname = "/inventory"; window.mount(); });
+      await settle(5, 1);
+      await pending.waitFor();
+      await page.evaluate(() => { window.qa.pathname = "/admin/payroll"; window.mount(); });
+      await settle(6, 0);
+      await pending.waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 7);
     }
+  } finally { await fixture.close(); }
+});
+
+test("attendance navigation shares an active summary read and waits for the verified session", options, async () => {
+  const fixture = await maintenanceFixture("app/(protected)/attendance/layout.tsx", {
+    "./WorkBanner.module.css": "module.exports=new Proxy({}, {get:(_,key)=>key==='__esModule'?false:key});",
+    "@/lib/supabase/auth": "exports.getUser=()=>window.qa.user;exports.isAdmin=()=>window.qa.user?.role==='owner';",
+  }, { css });
+  try {
+    const { page } = fixture;
+    const navigate = pathname => page.evaluate(pathname => {
+      window.qa.pathname = pathname;
+      window.mount();
+    }, pathname);
+    const respond = (index, body) => page.evaluate(({index, body}) => {
+      window.qa.requests[index].resolve(Response.json(body));
+    }, {index, body});
+    await page.evaluate(() => {
+      window.qa.user = { id: 1, role: "owner" };
+      window.fetch = window.qa.fetch;
+    });
+    await navigate("/attendance");
+    await page.waitForFunction(() => window.qa.requests.length === 1);
+    await navigate("/attendance/staff");
+    assert.deepEqual(await page.evaluate(() => window.qa.requests.map(req => req.url)), ["/api/session"]);
+    await respond(0, { authenticated: true, user: { id: 1, role: "owner", name: "QA", username: "qa" } });
+    await page.waitForFunction(() => window.qa.requests.length === 2);
+    await navigate("/attendance/leave");
+    await navigate("/attendance/staff");
+    await respond(1, { ok: true, pendingCount: 1 });
+    const pending = page.locator('[data-work-banner="pending"]');
+    await pending.waitFor();
+    assert.equal(await page.evaluate(() => window.qa.requests.length), 2);
+    await navigate("/attendance/leave");
+    await page.waitForFunction(() => window.qa.requests.length === 3);
+    await respond(2, { ok: true, pendingCount: 0 });
+    await pending.waitFor({ state: "hidden" });
+    assert.deepEqual(await page.evaluate(() => window.qa.requests.map(req => req.url)),
+      ["/api/session", "/api/attendance/leave-pending-summary", "/api/attendance/leave-pending-summary"]);
   } finally { await fixture.close(); }
 });
 

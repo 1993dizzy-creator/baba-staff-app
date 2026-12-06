@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { isValidAttendanceDate } from "@/lib/attendance/api-policy";
@@ -55,6 +56,7 @@ function readSummary(scope: string) {
 }
 
 export function LeavePendingBanner() {
+  const pathname = usePathname();
   const scope = useWorkBannerScope();
   const { lang } = useLanguage();
   const t = copy[lang];
@@ -71,7 +73,7 @@ export function LeavePendingBanner() {
       if (mounted && generation === mutationGeneration.current && readWorkBannerScope() === scope) setResult(data);
     });
     return () => { mounted = false; };
-  }, [allowed, scope, revision]);
+  }, [allowed, pathname, scope, revision]);
 
   useEffect(() => {
     const refresh = () => {

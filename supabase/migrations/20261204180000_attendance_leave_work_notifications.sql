@@ -1,5 +1,8 @@
 begin;
 
+set local lock_timeout = '5s';
+set local statement_timeout = '60s';
+
 alter table public.attendance_records
   add column leave_state_version uuid,
   add column leave_pending_since timestamptz,
@@ -48,9 +51,8 @@ create trigger attendance_leave_state_stamp
 before insert or update on public.attendance_records
 for each row execute function notification_private.stamp_leave_state();
 
--- All interactive leave state changes use the established month -> employee -> row
--- order before the original payroll trigger runs. The read before the locks is
--- just a locator; the changed row is compared again under lock.
+-- These RPCs take month -> employee -> row. Legacy UPDATE takes the row before
+-- its payroll trigger takes the advisory locks. Never wait on that row here.
 create function public.attendance_change_leave_v1(
   p_record_id bigint,p_version uuid,p_approval text,p_actor_user_id bigint,p_action text
 ) returns jsonb language plpgsql security definer set search_path = pg_catalog, public as $$
@@ -73,10 +75,14 @@ begin
   select * into r from public.attendance_records where id = p_record_id and status = 'leave';
   if not found then return jsonb_build_object('status','record_changed'); end if;
   if p_action = 'cancel' and r.user_id <> p_actor_user_id then return jsonb_build_object('status','forbidden'); end if;
-  perform pg_advisory_xact_lock(82118,extract(year from r.work_date)::integer * 100 + extract(month from r.work_date)::integer);
-  perform pg_advisory_xact_lock(82119,r.user_id::integer);
-  select * into changed from public.attendance_records where id = r.id and user_id = r.user_id
-    and work_date = r.work_date and status = 'leave' for update;
+  begin
+    perform pg_advisory_xact_lock(82118,extract(year from r.work_date)::integer * 100 + extract(month from r.work_date)::integer);
+    perform pg_advisory_xact_lock(82119,r.user_id::integer);
+    select * into changed from public.attendance_records where id = r.id and user_id = r.user_id
+      and work_date = r.work_date and status = 'leave' for update nowait;
+  exception when lock_not_available then
+    return jsonb_build_object('status','record_changed');
+  end;
   if not found or changed.leave_state_version is distinct from p_version or changed.approval_status is distinct from p_approval
     or (p_action in ('approve','cancel-request') and p_approval is not null and p_approval <> 'pending')
     or (p_action = 'cancel-approval' and p_approval is distinct from 'approved') then
@@ -109,10 +115,14 @@ begin
   if not notification_private.is_policy_admin(p_actor_user_id) then
     return jsonb_build_object('status','forbidden');
   end if;
-  perform pg_advisory_xact_lock(82118,extract(year from p_work_date)::integer * 100 + extract(month from p_work_date)::integer);
-  perform pg_advisory_xact_lock(82119,p_target_user_id::integer);
-  select * into r from public.attendance_records where id = p_record_id
-    and user_id = p_target_user_id and work_date = p_work_date for update;
+  begin
+    perform pg_advisory_xact_lock(82118,extract(year from p_work_date)::integer * 100 + extract(month from p_work_date)::integer);
+    perform pg_advisory_xact_lock(82119,p_target_user_id::integer);
+    select * into r from public.attendance_records where id = p_record_id
+      and user_id = p_target_user_id and work_date = p_work_date for update nowait;
+  exception when lock_not_available then
+    return jsonb_build_object('status','record_changed');
+  end;
   if not found or r.leave_state_version is distinct from p_version then
     return jsonb_build_object('status','record_changed');
   end if;
@@ -207,12 +217,15 @@ exception when lock_not_available then
 end $$;
 
 -- Recovery discovery only. No old unstamped rows, and at most four items per existing
--- authorized summary read. Each follow-up uses its own bounded transaction.
-create function public.attendance_leave_notification_candidates_v1() returns jsonb
+-- recovery run. The caller advances each cursor even when a candidate is busy.
+create function public.attendance_leave_notification_candidates_v1(
+  p_after_missing bigint default 0, p_after_obsolete bigint default 0
+) returns jsonb
 language sql stable security definer set search_path = pg_catalog, public as $$
   with missing as (
     select r.id, r.leave_state_version version from public.attendance_records r
-    where r.status = 'leave' and (r.approval_status = 'pending' or r.approval_status is null)
+    where r.id > p_after_missing
+      and r.status = 'leave' and (r.approval_status = 'pending' or r.approval_status is null)
       and r.leave_pending_since is not null and r.leave_state_version is not null
       and exists (select 1 from notification_private.policies
         where type_code = 'attendance.leave_request_pending' and enabled)
@@ -220,11 +233,11 @@ language sql stable security definer set search_path = pg_catalog, public as $$
       and not exists (select 1 from notification_private.notifications n
         where n.type_code = 'attendance.leave_request_pending'
           and n.dedupe_key = notification_private.leave_event_key(r.id,r.leave_state_version))
-    order by r.leave_pending_since,r.id limit 2
+    order by r.id limit 2
   ), obsolete as (
-    select split_part(n.dedupe_key,':',2)::bigint id,split_part(n.dedupe_key,':',3)::uuid version
+    select split_part(n.dedupe_key,':',2)::bigint id,split_part(n.dedupe_key,':',3)::uuid version,n.id cursor
     from notification_private.notifications n
-    where n.type_code = 'attendance.leave_request_pending' and n.status = 'open'
+    where n.id > p_after_obsolete and n.type_code = 'attendance.leave_request_pending' and n.status = 'open'
       and n.dedupe_key ~ '^leave:[1-9][0-9]{0,15}:[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
       and not exists (
         select 1 from public.attendance_records r
@@ -233,8 +246,12 @@ language sql stable security definer set search_path = pg_catalog, public as $$
           and n.dedupe_key = notification_private.leave_event_key(r.id,r.leave_state_version))
     order by n.id limit 2
   )
-  select jsonb_build_object('items',coalesce((select jsonb_agg(to_jsonb(c))
-    from (select * from obsolete union all select * from missing) c),'[]'));
+  select jsonb_build_object(
+    'items',coalesce((select jsonb_agg(to_jsonb(c))
+      from (select id,version from obsolete union all select id,version from missing) c),'[]'),
+    'afterMissing',coalesce((select max(id) from missing),0),
+    'afterObsolete',coalesce((select max(cursor) from obsolete),0)
+  );
 $$;
 
 -- A leave delivery is checked once more right before the network call. No client-supplied
@@ -292,12 +309,12 @@ revoke all on function notification_private.stamp_leave_state(),
   from public,anon,authenticated,service_role;
 revoke all on function public.attendance_sync_leave_notification_v1(bigint,uuid),
   public.attendance_change_leave_v1(bigint,uuid,text,bigint,text),
-  public.attendance_leave_notification_candidates_v1(),
+  public.attendance_leave_notification_candidates_v1(bigint,bigint),
   public.attendance_admin_cancel_leave_v2(bigint,uuid,bigint,date,bigint,text),
   public.notification_leave_push_ready_v1(bigint,uuid) from public,anon,authenticated;
 grant execute on function public.attendance_sync_leave_notification_v1(bigint,uuid),
   public.attendance_change_leave_v1(bigint,uuid,text,bigint,text),
-  public.attendance_leave_notification_candidates_v1(),
+  public.attendance_leave_notification_candidates_v1(bigint,bigint),
   public.attendance_admin_cancel_leave_v2(bigint,uuid,bigint,date,bigint,text),
   public.notification_leave_push_ready_v1(bigint,uuid) to service_role;
 
