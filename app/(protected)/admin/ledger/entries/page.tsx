@@ -367,7 +367,7 @@ function LedgerEntriesContent() {
   useLayoutEffect(() => {
     editViewRef.current = { month, selectionId: selected?.id ?? null, version: editViewRef.current.version + 1 };
     editRefreshControllerRef.current?.abort();
-  }, [month, selected?.id]);
+  }, [month, selected?.id, workScope]);
   useEffect(() => () => { editRefreshControllerRef.current?.abort(); }, []);
   const load = useCallback(
     async (signal?: AbortSignal, { silent = false }: { silent?: boolean } = {}) => {
@@ -1523,16 +1523,27 @@ function LedgerEntriesContent() {
             })()}
             onConfirmedEdited={async (transactionId, successMessage, financial = true) => {
               const view = editViewRef.current;
-              if (view.month !== month || view.selectionId !== selected.id) return;
               const requestedScope = readWorkBannerScope();
+              if (view.month !== month || view.selectionId !== selected.id || requestedScope !== workScope) return;
               const controller = new AbortController();
               editRefreshControllerRef.current?.abort();
               editRefreshControllerRef.current = controller;
               const sequence = ++loadRequestSequenceRef.current;
-              const current = () => !controller.signal.aborted && sequence === loadRequestSequenceRef.current &&
-                editViewRef.current.version === view.version && editViewRef.current.month === month &&
-                readWorkBannerScope() === requestedScope;
+              const latestForMonth = () => sequence === loadRequestSequenceRef.current && editViewRef.current.month === month;
+              const current = () => !controller.signal.aborted && latestForMonth() &&
+                editViewRef.current.version === view.version && readWorkBannerScope() === requestedScope;
+              const markPayablesUnavailable = () => {
+                if (latestForMonth()) setAuxiliaryStatus({ month, payables: "error" });
+              };
+              if (financial) {
+                // The edit has committed. The old balance and period work are no longer current.
+                setPayables(null);
+                setPayablesScope(null);
+                setAuxiliaryStatus({ month, payables: "loading" });
+                controller.signal.addEventListener("abort", markPayablesUnavailable, { once: true });
+              }
               let fresh: LedgerData;
+              let payablesRestored = false;
               try {
                 const result = await readEditedLedger<LedgerData, PayablesSummary>(month, financial, controller.signal);
                 if (!current()) return;
@@ -1542,6 +1553,7 @@ function LedgerEntriesContent() {
                 if (result.payables) {
                   setPayablesScope(requestedScope);
                   setAuxiliaryStatus({ month, payables: "ready" });
+                  payablesRestored = true;
                 }
                 if (result.payables) setPayables(result.payables);
                 if (financial) bumpInvestmentsVersion();
@@ -1549,6 +1561,11 @@ function LedgerEntriesContent() {
               } catch {
                 if (!current()) return;
                 throw new Error("LEDGER_REFRESH_FAILED");
+              } finally {
+                if (financial) {
+                  controller.signal.removeEventListener("abort", markPayablesUnavailable);
+                  if (!payablesRestored && !controller.signal.aborted) markPayablesUnavailable();
+                }
               }
               const refreshed = fresh.entries.find((entry) =>
                 entry.transactionId === transactionId ||

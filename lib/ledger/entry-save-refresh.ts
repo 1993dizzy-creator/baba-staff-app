@@ -16,8 +16,8 @@ export async function readEditedLedger<Ledger extends { month: string }, Payable
   const [ledger, payables] = await Promise.all([
     ledgerResponse.json(), payableResponse?.json() ?? null,
   ]);
-  if (!ledgerResponse.ok || (payableResponse && !payableResponse.ok) ||
-      ledger?.month !== month || (payables && payables.month !== month)) {
+  if (!ledgerResponse.ok || ledger?.month !== month ||
+      (financial && (!payableResponse?.ok || payables?.month !== month))) {
     throw new Error("LEDGER_REFRESH_FAILED");
   }
   return { ledger: ledger as Ledger, payables: payables as Payables | null };

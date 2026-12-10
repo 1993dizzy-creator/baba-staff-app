@@ -23,32 +23,38 @@ function compile(node, bindings) {
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture({ entries = [], selected = { id: 'entry-81', transactionId: 81, items: [] }, fail = false, ledgerReplies = [] } = {}) {
-  const events = { loading: [], errors: [], selected: [], notice: [], data: [], payables: [], detail: [], requests: [], invalidations: 0 };
+function fixture({ entries = [], selected = { id: 'entry-81', transactionId: 81, items: [] }, fail = false,
+  failPayables = false, ledgerReplies = [], payableReplies = [] } = {}) {
+  const events = { loading: [], errors: [], selected: [], notice: [], data: [], payables: [], payableScopes: [],
+    auxiliary: [], detail: [], requests: [], invalidations: 0 };
   let current = selected;
   const month = '2026-10';
   const sequence = { current: 0 }, controller = { current: null };
   const view = { current: { month, selectionId: selected.id, version: 1 } };
+  const scope = { current: 'scope' };
   async function fetcher(url, options) {
     events.requests.push({ url, options });
     const ledger = url.startsWith('/api/admin/ledger?month=');
+    const payables = url.includes('/payables?');
     const body = ledger ? await (ledgerReplies.length ? ledgerReplies.shift() : { month, entries })
+      : payables && payableReplies.length ? await payableReplies.shift()
       : url.includes('/investments?') ? { month, configured: true } : { month, state: 'open' };
-    return { ok: !(ledger && fail), async json() { return body; } };
+    return { ok: !((ledger && fail) || (payables && failPayables)), async json() { return body; } };
   }
   const bindings = {
     month, vi: false, selected, editViewRef: view, editRefreshControllerRef: controller, loadRequestSequenceRef: sequence,
     setLoading: value => events.loading.push(value), setError: value => events.errors.push(value),
     setData: value => events.data.push(value), setPayables: value => events.payables.push(value),
     setMonthCloseState() {}, setInvestmentSummary() {}, bumpInvestmentsVersion() { events.invalidations++; },
-    readWorkBannerScope: () => "scope", setPayablesScope() {}, setAuxiliaryStatus() {}, refreshInventoryWork() {},
+    workScope: scope.current, readWorkBannerScope: () => scope.current, setPayablesScope: value => events.payableScopes.push(value),
+    setAuxiliaryStatus: value => events.auxiliary.push(value), refreshInventoryWork() {},
     loadLanguageRef: { current: false },
     setSelected(value) { current = typeof value === 'function' ? value(current) : value; events.selected.push(current); },
     setNotice: value => events.notice.push(value), setDetailMessage: value => events.detail.push(value),
     fetch: fetcher,
     readEditedLedger: (month, financial, signal) => readEditedLedger(month, financial, signal, fetcher),
   };
-  return { load: compile(loadArrow, bindings), edited: compile(editedArrow, bindings), events, view, sequence, controller, selected: () => current };
+  return { load: compile(loadArrow, bindings), edited: compile(editedArrow, bindings), events, view, scope, sequence, controller, selected: () => current };
 }
 
 test('normal and silent load keep original loading and abort policies', async () => {
@@ -69,16 +75,27 @@ test('display edit refreshes ledger only and keeps the selected detail, amounts 
   // Same lightweight contract as the first load; the full ledger payload is never refetched.
   assert.deepEqual(ui.events.requests.map(request => request.url), ['/api/admin/ledger?month=2026-10&scope=entries']);
   assert.equal(ui.events.payables.length, 0);
+  assert.deepEqual(ui.events.payableScopes, []);
+  assert.deepEqual(ui.events.auxiliary, []);
   assert.equal(ui.events.invalidations, 0);
   assert.equal(ui.events.notice.length, 1);
   assert.match(source, /key=\{`\$\{month\}:\$\{selected\.id\}`\}/);
 });
 
 test('financial edit refreshes ledger and payables, keeps server balances and invalidates expanded investment cache once', async () => {
-  const ui = fixture({ entries: [{ id: 'entry-81', transactionId: 81, amount: 150, items: [] }] });
-  await ui.edited(81);
+  const pending = deferred();
+  const ui = fixture({ entries: [{ id: 'entry-81', transactionId: 81, amount: 150, items: [] }], payableReplies: [pending.promise] });
+  const refresh = ui.edited(81);
+  assert.deepEqual(ui.events.payables, [null]);
+  assert.deepEqual(ui.events.payableScopes, [null]);
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading']);
+  const fresh = { month: '2026-10', parties: [], totalOutstanding: 0 };
+  pending.resolve(fresh);
+  await refresh;
   assert.equal(ui.events.requests.length, 2);
-  assert.equal(ui.events.payables.length, 1);
+  assert.deepEqual(ui.events.payables, [null, fresh]);
+  assert.deepEqual(ui.events.payableScopes, [null, 'scope']);
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'ready']);
   assert.equal(ui.events.invalidations, 1);
   assert.ok(ui.events.requests.every(request => request.options.cache === 'no-store'));
 });
@@ -97,6 +114,39 @@ test('refresh failure retains selected detail and reports committed-save refresh
   assert.equal(ui.selected(), selected);
   assert.equal(ui.events.notice.length, 0);
   assert.equal(ui.events.data.length, 0);
+  assert.deepEqual(ui.events.payables, [null]);
+  assert.deepEqual(ui.events.payableScopes, [null]);
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'error']);
+});
+
+for (const [kind, options] of [
+  ['HTTP error', { failPayables: true }],
+  ['missing response body', { payableReplies: [null] }],
+  ['wrong response month', { payableReplies: [{ month: '2026-09' }] }],
+]) {
+  test(`payables refresh ${kind} cannot restore work or paint a successful refresh`, async () => {
+    const ui = fixture(options);
+    await assert.rejects(ui.edited(81), /LEDGER_REFRESH_FAILED/);
+    assert.deepEqual(ui.events.payables, [null]);
+    assert.deepEqual(ui.events.payableScopes, [null]);
+    assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'error']);
+    assert.deepEqual(ui.events.notice, []);
+    assert.equal(ui.events.requests.length, 2);
+  });
+}
+
+test('the existing page reload restores work after a failed edit refresh with the fresh month and scope', async () => {
+  const fresh = { month: '2026-10', totalOutstanding: 100, parties: [] };
+  const ui = fixture({ payableReplies: [null, fresh] });
+  await assert.rejects(ui.edited(81), /LEDGER_REFRESH_FAILED/);
+  await ui.load();
+  await flush();
+  assert.deepEqual(ui.events.payables, [null, null, fresh]);
+  assert.deepEqual(ui.events.payableScopes, [null, 'scope']);
+  assert.deepEqual(ui.events.auxiliary.filter(action => action.payables).map(action => action.payables), [
+    'loading', 'error', 'loading', 'ready',
+  ]);
+  assert.equal(ui.events.requests.length, 6);
 });
 
 test('a missing refreshed row retains the sheet instead of closing it', async () => {
@@ -109,11 +159,16 @@ test('closing the detail during refresh never reopens it or paints a success', a
   const pending = deferred(), ui = fixture({ ledgerReplies: [pending.promise] });
   const saving = ui.edited(81); await flush();
   ui.view.current = { month: '2026-10', selectionId: null, version: 2 };
+  ui.controller.current.abort();
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'error']);
   pending.resolve({ month: '2026-10', entries: [{ id: 'entry-81', transactionId: 81, items: [] }] });
   await saving;
   assert.equal(ui.events.selected.length, 0);
   assert.equal(ui.events.notice.length, 0);
   assert.equal(ui.events.data.length, 0);
+  assert.deepEqual(ui.events.payables, [null]);
+  assert.deepEqual(ui.events.payableScopes, [null]);
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'error']);
 });
 
 test('month navigation before and during completion cannot overwrite another month, including returning to the same month', async () => {
@@ -124,9 +179,33 @@ test('month navigation before and during completion cannot overwrite another mon
   pending.resolve({ month: '2026-10', entries: [{ id: 'entry-81', transactionId: 81, items: [] }] });
   await saving;
   assert.equal(ui.events.data.length, 0);
+  assert.deepEqual(ui.events.payables, [null]);
+  assert.deepEqual(ui.events.payableScopes, [null]);
   const moved = fixture(); moved.view.current.month = '2026-09';
   await moved.edited(81);
   assert.equal(moved.events.requests.length, 0);
+});
+
+test('an account switch and return keep a delayed refresh from restoring a previous work scope', async () => {
+  const pending = deferred(), ui = fixture({ payableReplies: [pending.promise] });
+  const saving = ui.edited(81); await flush();
+  ui.scope.current = 'other-account';
+  ui.scope.current = 'same-account-new-generation';
+  pending.resolve({ month: '2026-10', parties: [], totalOutstanding: 100 });
+  await saving;
+  assert.deepEqual(ui.events.payables, [null]);
+  assert.deepEqual(ui.events.payableScopes, [null]);
+  assert.deepEqual(ui.events.auxiliary.map(action => action.payables), ['loading', 'error']);
+  assert.deepEqual(ui.events.notice, []);
+});
+
+test('a committed edit callback from a previous scope does not start a refresh or clear newer work', async () => {
+  const ui = fixture();
+  ui.scope.current = 'same-account-new-generation';
+  await ui.edited(81);
+  assert.deepEqual(ui.events.requests, []);
+  assert.deepEqual(ui.events.payables, []);
+  assert.deepEqual(ui.events.auxiliary, []);
 });
 
 test('reversed refresh responses keep the newest row and abort the previous refresh', async () => {
@@ -136,10 +215,15 @@ test('reversed refresh responses keep the newest row and abort the previous refr
   const old = ui.edited(81); await flush();
   const oldSignal = ui.events.requests[0].options.signal;
   await ui.edited(81);
+  const workAfterNewest = [...ui.events.payables];
+  const statusAfterNewest = [...ui.events.auxiliary];
   first.resolve({ month: '2026-10', entries: [{ ...newest, amount: 100 }] }); await old;
   assert.equal(oldSignal.aborted, true);
   assert.equal(ui.selected().amount, 200);
   assert.equal(ui.events.data.length, 1);
+  assert.deepEqual(ui.events.payables, workAfterNewest);
+  assert.deepEqual(ui.events.auxiliary, statusAfterNewest);
+  assert.equal(ui.events.auxiliary.at(-1)?.payables, 'ready');
 });
 
 test('wrong month API response never updates data or selected detail', async () => {
