@@ -11,6 +11,7 @@
 // - A registration answer that arrives after the cached user changed is undone immediately.
 
 import { readCachedUserKey } from "./client.ts";
+import { isSessionLogoutInProgress, registerSessionCheck } from "../auth/session-logout-fence.ts";
 
 export type PushSupport = "supported" | "unsupported" | "needs_install";
 export type PushServerState = { available: boolean; reason: string | null; publicKey: string | null; activeDevices: number; canTest: boolean };
@@ -87,17 +88,32 @@ async function rawPost(body: Record<string, unknown>) {
  * `stillCurrent` is checked right before EVERY POST (first try and retry): an operation started for
  * an earlier account / superseded by a newer operation never sends anything with the browser's
  * current cookies. The body also names the expected account (expectUserId), which the server checks.
+ * While this tab is logging out nothing is sent (the logout itself revokes and unsubscribes), and
+ * the retry runs only after the session check really answered 200: a cancelled or failed check is
+ * not a device initialisation (DB-PERF-05-A-FINAL-3).
  */
 async function postDevice(body: Record<string, unknown>, stillCurrent: () => boolean) {
   const skipped = { status: 0, json: null as Record<string, unknown> | null, skipped: true };
-  if (!stillCurrent()) return skipped;
-  let result = { ...(await rawPost(body)), skipped: false };
-  if (result.status === 409 && result.json?.code === "PUSH_DEVICE_INIT") {
-    await fetch("/api/session", { cache: "no-store", credentials: "same-origin" }).catch(() => null);
-    if (!stillCurrent()) return skipped;
-    result = { ...(await rawPost(body)), skipped: false };
+  const mayPost = () => stillCurrent() && !isSessionLogoutInProgress();
+  if (!mayPost()) return skipped;
+  const result = { ...(await rawPost(body)), skipped: false };
+  if (result.status !== 409 || result.json?.code !== "PUSH_DEVICE_INIT") return result;
+  if (!mayPost()) return skipped;
+  // Registered so a logout cancels it before the cookie is cleared (DB-PERF-05-A-FINAL-2).
+  const sessionCheck = new AbortController();
+  const releaseSessionCheck = registerSessionCheck(sessionCheck);
+  let initialised = false;
+  try {
+    const response = await fetch("/api/session", { cache: "no-store", credentials: "same-origin", signal: sessionCheck.signal });
+    initialised = response.ok && !sessionCheck.signal.aborted;
+  } catch {
+    initialised = false;
+  } finally {
+    releaseSessionCheck();
   }
-  return result;
+  if (!mayPost()) return skipped;
+  if (!initialised) return result;
+  return { ...(await rawPost(body)), skipped: false };
 }
 
 export async function fetchPushServerState(signal?: AbortSignal): Promise<PushServerState | "denied" | "error"> {

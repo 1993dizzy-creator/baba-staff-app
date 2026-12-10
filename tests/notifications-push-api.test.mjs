@@ -932,7 +932,8 @@ test('01B-FINAL-3 client: a stale disable re-checks the account before the PUSH_
     return Response.json({ ok: false, code: 'PUSH_DEVICE_INIT' }, { status: 409 });
   };
   try {
-    const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => cachedUser } });
+    const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => cachedUser },
+      '../auth/session-logout-fence.ts': loadTs('lib/auth/session-logout-fence.ts') });
     const result = await client.disablePushOnThisDevice();
     assert.equal(posts.length, 1, 'no retry once the account changed');
     assert.equal(posts[0].expectUserId, 8, 'the POST named the account it acted for');
@@ -942,4 +943,110 @@ test('01B-FINAL-3 client: a stale disable re-checks the account before the PUSH_
     globalThis.window = saved.window; globalThis.fetch = saved.fetch;
     if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator); else delete globalThis.navigator;
   }
+});
+
+// DB-PERF-05-A-FINAL-3: offline account switch on one browser. Several /api/session checks of the new
+// session re-issue the device cookie from the same previous cookie (common refresher, push recovery,
+// a reload that drops a response after the DB floor moved). Response order is fixed by the test:
+// each re-issue is processed by the real route (DB floor moves), then the test chooses which cookie
+// the browser ends with. The previous account's row must be revoked by the next sync, whatever the
+// order; other sessions/generations stay refused; the new account is never registered implicitly.
+test('05-A-FINAL-3 account switch: concurrent or lost /api/session re-issues never leave the previous account subscribed', () => withEnv(PUSH_ON, async () => {
+  const db = await database();
+  try {
+    await enablePushPolicy(db, 'system.test_all', { rules: { groups: [], userIds: [U.leaderBar] } });
+    const decode = cookie => JSON.parse(Buffer.from(cookie.split('.')[0], 'base64url').toString('utf8'));
+    const switchSession = (a, id, role, iat) => { a.h.setActor({ id, role, is_active: true, app_login_enabled: true }); a.h.setToken(a.h.tokens.createServerSessionToken(id, iat)); };
+    // One /api/session processed by the server with `cookie`; returns the re-issued cookie (the jar is left alone).
+    const reissue = async (a, cookie) => {
+      const keep = a.jar.device; a.jar.set.length = 0;
+      const r = await a.send('session', 'GET', { headers: { cookie: `baba_push_device=${cookie}` } });
+      assert.equal(r.status, 200);
+      const issued = a.jar.set.includes('baba_push_device') ? a.jar.device : null; a.jar.device = keep;
+      return issued;
+    };
+    const post = (a, cookie, body) => a.send('push', 'POST', { body, headers: { cookie: `baba_push_device=${cookie}` } });
+    const activeOwners = async endpoint => (await rows(db, "select user_id::int u from notification_private.push_subscriptions where endpoint=$1 and status='active' order by id", [endpoint])).map(r => r.u);
+    const results = {};
+    // keep: which re-issued cookie the browser ends with (index into the processed order).
+    const orders = { 'two checks, browser keeps the second': [2, 1], 'two checks, browser keeps the first': [2, 0],
+      'reload drops the first response, a later check re-issues': [2, 1], 'three overlapping checks': [3, 1] };
+    let second = Math.floor(Date.now() / 1000) - 3000;
+    for (const [name, [count, keep]] of Object.entries(orders)) {
+      const a = harness(db);
+      a.login(U.leaderBar, 'leader');
+      const dev = device();
+      assert.equal((await a.register(dev)).status, 200);
+      assert.deepEqual(await activeOwners(dev.json.endpoint), [U.leaderBar]);
+      const previous = a.jar.device;
+      switchSession(a, U.owner, 'owner', (second += 10)); // offline switch: session cookie only
+      const first = await post(a, previous, { action: 'sync', endpoint: dev.json.endpoint, expectUserId: U.owner });
+      assert.deepEqual([first.status, first.body.code], [409, 'PUSH_DEVICE_INIT'], 'old cookie belongs to the previous session');
+      const issued = [];
+      for (let i = 0; i < count; i++) issued.push(await reissue(a, previous));
+      const ids = issued.map(c => { const v = decode(c); return [v.d, v.g, v.n, v.u, v.i].join('|'); });
+      const browser = issued[keep];
+      const sync = await post(a, browser, { action: 'sync', endpoint: dev.json.endpoint, expectUserId: U.owner });
+      const owners = await activeOwners(dev.json.endpoint);
+      results[name] = { sameGeneration: new Set(ids).size === 1, sync: sync.body.device ?? sync.body.code, activeOwners: owners };
+      // Delivery to the previous account: nothing reaches this endpoint.
+      const evt = await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: `final3:${name}`, titleKo: 'x', titleVi: 'x' });
+      await a.push.dispatchPushDeliveries({ notificationId: evt.id }); a.afterQueue.length = 0;
+      results[name].sentToEndpoint = a.sent.filter(s => s.endpoint === dev.json.endpoint).length;
+      // The new account was never registered implicitly; the next sync with the kept cookie is stable.
+      results[name].ownerRows = (await rows(db, 'select count(*)::int n from notification_private.push_subscriptions where endpoint=$1 and user_id=$2', [dev.json.endpoint, U.owner]))[0].n;
+      results[name].nextSync = (await post(a, browser, { action: 'sync', endpoint: dev.json.endpoint, expectUserId: U.owner })).body.device;
+    }
+    console.log('FINAL3_ACCOUNT_SWITCH', JSON.stringify(results));
+    for (const [name, r] of Object.entries(results)) {
+      assert.equal(r.sameGeneration, true, `${name}: one session's re-issues are the same generation`);
+      assert.equal(r.sync, 'foreign', `${name}: previous account's row found and revoked`);
+      assert.deepEqual(r.activeOwners, [], `${name}: no active row left`);
+      assert.equal(r.sentToEndpoint, 0, `${name}: previous account's alerts excluded`);
+      assert.equal(r.ownerRows, 0, `${name}: new account not registered without consent`);
+      assert.equal(r.nextSync, 'not_registered', `${name}: stable afterwards`);
+    }
+
+    // Protection kept: another session's re-issue of the same generation, a request of the previous
+    // session, and a re-issue after a newer login are all refused; the newest account's row survives.
+    const b = harness(db);
+    b.login(U.leaderBar, 'leader');
+    const shared = device();
+    assert.equal((await b.register(shared)).status, 200);
+    const leaderCookie = b.jar.device; const leaderToken = b.h.token();
+    switchSession(b, U.owner, 'owner', (second += 10));
+    const ownerCookie = await reissue(b, leaderCookie);
+    const ownerToken = b.h.token();
+    // Concurrent re-issue for ANOTHER session from the same previous cookie: different nonce, refused.
+    switchSession(b, U.staffBar, 'staff', (second += 10));
+    const otherCookie = await reissue(b, leaderCookie);
+    assert.notEqual(decode(otherCookie).n, decode(ownerCookie).n, 'no nonce shared across sessions');
+    const other = await post(b, otherCookie, { action: 'sync', endpoint: shared.json.endpoint, expectUserId: U.staffBar });
+    assert.equal(other.body.device, 'superseded');
+    // Previous session's delayed request (its own cookie + still-signed token): refused, no change.
+    b.h.setActor({ id: U.leaderBar, role: 'leader', is_active: true, app_login_enabled: true }); b.h.setToken(leaderToken);
+    assert.equal((await post(b, leaderCookie, { action: 'sync', endpoint: shared.json.endpoint, expectUserId: U.leaderBar })).body.device, 'superseded');
+    assert.deepEqual(await activeOwners(shared.json.endpoint), [U.leaderBar], 'refused requests changed nothing');
+    // The owner (current session) revokes the previous row, then turns push on explicitly.
+    b.h.setActor({ id: U.owner, role: 'owner', is_active: true, app_login_enabled: true }); b.h.setToken(ownerToken);
+    assert.equal((await post(b, ownerCookie, { action: 'sync', endpoint: shared.json.endpoint, expectUserId: U.owner })).body.device, 'foreign');
+    assert.equal((await b.register(shared, 'ko', { cookie: ownerCookie, expectUserId: U.owner })).status, 200);
+    assert.deepEqual(await activeOwners(shared.json.endpoint), [U.owner]);
+    // Late previous-account requests cannot touch the newest account's row.
+    b.h.setActor({ id: U.leaderBar, role: 'leader', is_active: true, app_login_enabled: true }); b.h.setToken(leaderToken);
+    assert.equal((await post(b, leaderCookie, { action: 'sync', endpoint: shared.json.endpoint, expectUserId: U.leaderBar })).body.device, 'superseded');
+    assert.equal((await post(b, leaderCookie, { action: 'unsubscribe', endpoint: shared.json.endpoint, expectUserId: U.leaderBar })).body.code, 'PUSH_SUPERSEDED');
+    // A late re-issue for the owner's session after a NEWER real login (random login nonce, g+1): refused.
+    b.jar.device = ownerCookie; b.login(U.staffHall, 'staff');
+    // As the login route does (the harness login only issues the cookie): the floor moves to the login's generation.
+    assert.equal(await b.push.advancePushDeviceOnLogin(decode(ownerCookie), decode(b.jar.device)), true);
+    b.h.setActor({ id: U.owner, role: 'owner', is_active: true, app_login_enabled: true }); b.h.setToken(ownerToken);
+    assert.equal((await post(b, ownerCookie, { action: 'unsubscribe', endpoint: shared.json.endpoint, expectUserId: U.owner })).body.code, 'PUSH_SUPERSEDED');
+    assert.deepEqual(await activeOwners(shared.json.endpoint), [U.owner], "newest account's subscription kept");
+  } finally { await db.close(); }
+}));
+
+test('05-A-FINAL-3 static: only /api/session uses the session-stable nonce; login and logout keep a random one', () => {
+  assert.match(readFileSync('app/api/session/route.ts', 'utf8'), /nextPushDeviceForSession\(pushPrevious, \{ uid: auth\.actor\.id, iat: auth\.session\.iat \}\)/);
+  for (const file of ['app/api/login/route.ts', 'app/api/logout/route.ts']) assert.doesNotMatch(readFileSync(file, 'utf8'), /nextPushDeviceForSession/, file);
 });
