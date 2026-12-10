@@ -97,6 +97,33 @@ async function measureReconciliation(db) {
 }
 
 function receiptWriter(db, calls, { missing = false } = {}) {
+  const from = table => {
+    assert.equal(table,'pos_sales_receipts');
+    let operation='select', refs=[], values=[];
+    const builder={
+      select(){return builder;},
+      eq(){return builder;},
+      in(key,items){assert.equal(key,'ref_id');refs=items;return builder;},
+      insert(rows){operation='insert';values=rows;return builder;},
+      update(){assert.fail('paging fixture must retain the receipt header');},
+      then(resolve,reject){
+        const result = operation==='select'
+          ? db.query("select to_jsonb(r) row from pos_sales_receipts r where source='cukcuk' and ref_id=any($1)",[refs])
+              .then(result=>({data:result.rows.map(r=>r.row)}))
+          : db.query(`insert into pos_sales_receipts(id,revision,source,branch_id,branch_code,branch_name,ref_id,
+              ref_no,business_date,ref_date,payment_status,is_canceled,total_amount,discount_amount,vat_amount,
+              final_amount,receive_amount,return_amount,customer_name,table_name,raw_json,synced_at,updated_at)
+              select nextval('qa_receipt_id'),0,r.source,r.branch_id,r.branch_code,r.branch_name,r.ref_id,
+              r.ref_no,r.business_date,r.ref_date,r.payment_status,r.is_canceled,r.total_amount,r.discount_amount,
+              r.vat_amount,r.final_amount,r.receive_amount,r.return_amount,r.customer_name,r.table_name,r.raw_json,
+              r.synced_at,r.updated_at
+              from jsonb_populate_recordset(null::pos_sales_receipts,$1) r returning id,ref_id`,
+              [JSON.stringify(values)]).then(result=>({data:result.rows}));
+        return result.then(resolve,reject);
+      },
+    };
+    return builder;
+  };
   const rpc = (name,args) => {
     calls.push(name);
     const call = async () => {
@@ -112,7 +139,7 @@ function receiptWriter(db, calls, { missing = false } = {}) {
     return { then(resolve,reject){return call().then(resolve,reject);}, abortSignal:call };
   };
   const dependencies = {
-    '@/lib/supabase/server': {supabaseServer:{rpc}},
+    '@/lib/supabase/server': {supabaseServer:{rpc,from}},
     '@/lib/pos/cukcuk/product-vat-observation': {},
     '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange,
     '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
@@ -135,6 +162,39 @@ async function startRun(db,id,date) {
 async function finishRun(db,id,success) {
   await db.query(`update pos_sales_sync_runs set status=$2,source_complete=$3,finished_at=clock_timestamp()
     where id=$1`,[id,success?'success':'failed',success]);
+}
+
+async function pageCollection(db,writer,{run,date,ref,amount,name='Tiền mặt',alternateShape=false,beforeReconcile}) {
+  await startRun(db,run,date);
+  const paymentRow={Amount:amount,PaymentType:name==='Tiền mặt'?1:3,PaymentName:name,SAInvoicePaymentID:'stable-id'};
+  const detail={RefID:ref,RefNo:ref,FinalAmount:100,PaymentStatus:3,BranchId:'paging-branch',SAInvoiceDetails:[],
+    ...(alternateShape?{Payments:[{...paymentRow,DisplayLabel:'equivalent'}]}:{SAInvoicePayments:[paymentRow]})};
+  const savedFetch=globalThis.fetch;
+  let collected;
+  try {
+    globalThis.fetch=async url=>{
+      assert.match(url,/paging-with-detail$/);
+      return Response.json({Success:true,Total:1,Data:[detail]});
+    };
+    collected=await writer.fetchSaInvoicesPagingWithDetail({accessToken:'synthetic',companyCode:'synthetic',
+      branchId:'paging-branch',fromDate:date+'T00:00:00+07:00',toDate:date+'T23:00:00+07:00',limit:100});
+  } finally { globalThis.fetch=savedFetch; }
+  const time=(await db.query('select clock_timestamp() now')).rows[0].now.toISOString();
+  const [invoice]=collected.invoices;
+  const header=writer.buildReceiptRow({invoice,detailPayload:invoice,businessDate:date,syncedAt:time});
+  const saved=await writer.saveReceipts([header],{ignoreRawJsonOnlyChanges:true});
+  const receiptId=saved.receiptIdMap.get(ref);
+  const rows=writer.getPaymentsFromInvoicePayload(invoice).map(payment=>writer.buildPaymentRow({receiptId,receiptRefId:ref,
+    businessDate:date,refDate:header.ref_date,syncedAt:time,payment}));
+  await beforeReconcile?.(receiptId);
+  let result,error;
+  try {
+    result=await writer.savePayments(rows,[ref],{syncRunId:run,collectionComplete:true,
+      retainedPaymentHeaders:saved.retainedPaymentHeaders});
+  } catch (caught) { error=caught; }
+  if (!error) await sqlSource(db,date);
+  await finishRun(db,run,!error);
+  return {receiptId,saved,result,error};
 }
 
 async function saveCollectionHeader(db,writer,{id,date,amounts,ids}) {
@@ -199,7 +259,7 @@ test('Sales notifications on disposable native PostgreSQL', {
   // The shared runtime writes under .qa-review. Keep this invocation's cluster and
   // logs in this task's protected local folder.
   const repo = process.cwd();
-  const work = resolve('.local/notification-05-c-final');
+  const work = resolve('.local/notification-05-c-final-2');
   mkdirSync(work,{recursive:true});
   process.chdir(work);
   const runtimePromise = nativeInventoryPostgres({ testContext:t });
@@ -214,7 +274,12 @@ test('Sales notifications on disposable native PostgreSQL', {
     alter table users add column part text, add column position text, add column name text, add column full_name text;
     insert into users(id,username,role,is_active,app_login_enabled) values
       (5,'master','master',true,true),(6,'leader','leader',true,true),(7,'staff','staff',true,true);
-    alter table pos_sales_receipts add column raw_json jsonb default '{}', add column synced_at timestamptz;
+    alter table pos_sales_sync_runs add column branch_id text default 'paging-branch';
+    create sequence qa_receipt_id start 13000;
+    alter table pos_sales_receipts add column raw_json jsonb default '{}', add column synced_at timestamptz,
+      add column branch_id text, add column branch_code text, add column branch_name text,
+      add column total_amount numeric, add column discount_amount numeric, add column vat_amount numeric,
+      add column customer_name text, add column table_name text;
     update pos_sales_receipt_payments p set receipt_ref_id=r.ref_id from pos_sales_receipts r where r.id=p.receipt_id;
   `);
   // Use the existing versioned writer body. Its guard pins the live predecessor
@@ -223,6 +288,17 @@ test('Sales notifications on disposable native PostgreSQL', {
   await db.exec(currentNotificationMigration);
   // Verify an application on the prior DB sees only the optional send RPC missing.
   await assert.rejects(db.query('select public.notification_sales_push_ready_v1(1,null)'), { code:'42883' });
+  const oldDbWriter=receiptWriter(db,[]);
+  const oldDbFirst=await pageCollection(db,oldDbWriter,{run:11490,date:'2026-08-28',ref:'old-db-paging',amount:100});
+  assert.ok(oldDbFirst.result);
+  const oldDbRepeat=await pageCollection(db,oldDbWriter,{run:11491,date:'2026-08-28',ref:'old-db-paging',amount:100,
+    alternateShape:true});
+  assert.equal(oldDbRepeat.saved.updatedCount,0);
+  assert.ok(oldDbRepeat.result);
+  const oldDbFailed=await pageCollection(db,oldDbWriter,{run:11492,date:'2026-08-28',ref:'old-db-paging',amount:80});
+  assert.equal(oldDbFailed.saved.updatedCount,0);
+  assert.match(oldDbFailed.error.message,/payment_snapshot_amount_mismatch/);
+  t.diagnostic('Prior database: unchanged paging header reconciled successfully; optional witness RPC absent on rejected repeat');
   const before=await measureReconciliation(db);
   await db.query('delete from pos_sales_receipt_payments where receipt_id between 10000 and 10099');
   await db.query('delete from pos_sales_receipts where id between 10000 and 10099');
@@ -582,5 +658,63 @@ test('Sales notifications on disposable native PostgreSQL', {
     assert.equal(carrying.status,'open');
     await ledgerAmount(-1);
     assert.equal((await rows()).at(-1).status,'resolved');
+  });
+
+  await t.test('paging-with-detail retains the header across OFF, recovery, relapse and a real method drift',async()=>{
+    const day='2026-08-27',ref='paging-no-header-write';
+    const writer=receiptWriter(db,[]);
+    const collect=(run,amount,options={})=>pageCollection(db,writer,{run,date:day,ref,amount,...options});
+    await setPolicy(db,close,true);
+    await setPolicy(db,payment,true);
+    const first=await collect(13101,100);
+    assert.equal(first.saved.createdCount,1);
+    await addManualSale(db,day,13110);
+    assert.equal((await closeAfterSync(db,day,{run:13101})).status,'closed');
+    const readHeader=async()=>(await db.query(`select raw_json,synced_at,updated_at,xmin::text version
+      from pos_sales_receipts where id=$1`,[first.receiptId])).rows[0];
+    const original=await readHeader();
+    const originalFingerprint=(await sqlSource(db,day)).sourceFingerprint;
+    const readEvents=async()=>(await events(db,payment)).filter(e=>e.subject_id===String(first.receiptId));
+    const repeat=await collect(13102,100,{alternateShape:true});
+    assert.equal(repeat.saved.updatedCount,0);
+    assert.deepEqual(await readHeader(),original);
+    assert.equal((await sqlSource(db,day)).sourceFingerprint,originalFingerprint);
+    assert.equal(await probe(db,day),null);
+    await setPolicy(db,payment,false);
+    for(const run of [13103,13104]) {
+      const bad=await collect(run,80);
+      assert.equal(bad.saved.updatedCount,0);
+      assert.match(bad.error.message,/payment_snapshot_amount_mismatch/);
+      assert.deepEqual(await readEvents(),[]);
+      await setPolicy(db,payment,true);
+    }
+    const recovered=await collect(13105,100);
+    assert.ok(recovered.result);
+    assert.deepEqual(await readEvents(),[]);
+    const relapse=await collect(13106,75);
+    assert.match(relapse.error.message,/payment_snapshot_amount_mismatch/);
+    assert.deepEqual((await readEvents()).map(e=>e.status),['open']);
+    await db.query('update sales_work_private.payment_baselines set expected=null where receipt_id=13110');
+    const changed=await collect(13107,100,{name:'Chuyển khoản'});
+    assert.equal(changed.saved.updatedCount,0);
+    assert.ok(changed.result);
+    assert.deepEqual(await readHeader(),original);
+    assert.deepEqual((await readEvents()).map(e=>e.status),['resolved']);
+    const confirmed=(await db.query('select expected from sales_work_private.payment_baselines where receipt_id=$1',
+      [first.receiptId])).rows[0].expected.map(Number);
+    assert.deepEqual(confirmed,[100,0,100,0,0]);
+    await db.query('update sales_work_private.payment_baselines set expected=null where receipt_id=$1',[first.receiptId]);
+    await observe(db,day,await probe(db,day),(await sqlSource(db,day)).sourceSnapshot);
+    assert.deepEqual((await events(db,close)).filter(e=>e.subject_id===day),[]);
+    const restored=await collect(13109,100,{name:'Chuyển khoản',alternateShape:true});
+    assert.equal(restored.saved.updatedCount,0);
+    assert.ok(restored.result);
+    await observe(db,day,await probe(db,day),(await sqlSource(db,day)).sourceSnapshot);
+    assert.deepEqual((await events(db,close)).filter(e=>e.subject_id===day).map(e=>e.status),['open']);
+    assert.equal((await closeAfterSync(db,day,{run:13107,reclose:true})).status,'reclosed');
+    const stale=await collect(13108,80,{beforeReconcile:id=>db.query(
+      'update pos_sales_receipts set updated_at=clock_timestamp() where id=$1',[id])});
+    assert.match(stale.error.message,/payment_snapshot_amount_mismatch/);
+    assert.deepEqual((await readEvents()).map(e=>e.status),['resolved']);
   });
 });

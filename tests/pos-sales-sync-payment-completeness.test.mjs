@@ -55,6 +55,7 @@ async function harness(invoices, options, work) {
         insert(data) { operation = 'insert'; values = data; return query; },
         update(data) { operation = 'update'; values = data; return query; },
         select() { return query; }, eq(key, value) { filters[key] = value; return query; },
+        in(key, value) { filters[key] = value; return query; },
         gte(key, value) { filters.from = [key, value]; return query; },
         lte(key, value) { filters.to = [key, value]; return query; }, order() { return query; }, limit() { return query; },
         async single() {
@@ -71,6 +72,19 @@ async function harness(invoices, options, work) {
           return { data: rows.slice(from, truncateSourcePages ? from + 1 : to + 1), count: countUnavailable ? null : rows.length, error: null };
         },
         then(resolve, reject) {
+          if (options.realReceiptWriter && table === 'pos_sales_receipts') {
+            if (operation === 'select') {
+              const data = filters.ref_id.map(id => receipts.get(id)).filter(Boolean);
+              return Promise.resolve({data}).then(resolve,reject);
+            }
+            assert.equal(operation,'insert','paging repeats must leave the existing receipt unchanged');
+            const data = values.map(row => {
+              const id = nextReceiptId++;
+              receipts.set(row.ref_id,{...row,id,revision:1});
+              return {id,ref_id:row.ref_id};
+            });
+            return Promise.resolve({data}).then(resolve,reject);
+          }
           assert.equal(table, 'pos_sales_sync_runs'); assert.equal(operation, 'update');
           Object.assign(run, values, { finished_at: new Date(Date.parse(cutoffAt) + 2 * 60000).toISOString() });
           return Promise.resolve({ error: null }).then(resolve, reject);
@@ -88,7 +102,8 @@ async function harness(invoices, options, work) {
       };
       assert.equal(name, 'reconcile_sales_receipt_payments_v1');
       const { p_snapshots } = args;
-      if (options.rpcError) return Promise.resolve({ data: null, error: options.rpcError });
+      const rpcError=options.rpcErrorFor?.(p_snapshots) ?? options.rpcError;
+      if (rpcError) return Promise.resolve({ data: null, error: rpcError });
       reconciliationSnapshots.push(structuredClone(p_snapshots));
       let createdCount = 0, deletedCount = 0;
       for (const snapshot of p_snapshots) {
@@ -123,7 +138,8 @@ async function harness(invoices, options, work) {
         const row = receiptSync.buildReceiptRow(params);
         return normalizedCanceledRefs.includes(row.ref_id) ? { ...row, is_canceled: true } : row;
       },
-      async saveReceipts(rows) {
+      async saveReceipts(rows, saveOptions) {
+        if (options.realReceiptWriter) return receiptSync.saveReceipts(rows,saveOptions);
         const receiptIdMap = new Map();
         for (const row of rows) {
           const id = receipts.get(row.ref_id)?.id ?? nextReceiptId++;
@@ -360,6 +376,38 @@ test('malformed detail payments preserve old rows and report partial incomplete 
 // paging-with-detail collection (POS_CUKCUK_PAGING_WITH_DETAIL=enabled, default off)
 // ---------------------------------------------------------------------------
 const withLines = row => ({ ...row, BranchId: 'c39228ba-a452-4cf9-bf34-424ffb151fb8', SAInvoiceDetails: [] });
+
+test('paging route passes retained header evidence through the real receipt and payment writers', async()=>{
+  let total=100;
+  const source=()=>withLines(invoice('retained',100,3,[
+    {...payment(total,'Tiền mặt',1),SAInvoicePaymentID:'provider-payment'},
+  ]));
+  await harness([],{
+    realReceiptWriter:true,
+    pagingWithDetail:body=>pagesOf([source()])(body),
+    rpcErrorFor:body=>body[0].payments[0].amount===80?{code:'22023',details:JSON.stringify({
+      receiptRefId:'retained',failureType:'payment_snapshot_amount_mismatch',
+    })}:null,
+  },async h=>{
+    assert.equal((await h.sync()).status,200);
+    const original=structuredClone(h.receipts.get('retained'));
+    total=80;
+    assert.equal((await h.sync()).status,500);
+    assert.equal(h.getRun().status,'failed');
+    const [{status,args}]=h.rejectedEvidence;
+    assert.equal(status,'running');
+    assert.deepEqual(args.p_collection,{
+      receiptId:original.id,updatedAt:original.updated_at,observedAt:args.p_rows[0].synced_at,finalAmount:100,runId:2,
+    });
+    assert.deepEqual(h.receipts.get('retained'),original);
+    assert.equal(h.getPayments()[0].amount,100);
+    total=100;
+    assert.equal((await h.sync()).status,200);
+    assert.equal(h.getRun().source_complete,true);
+    assert.deepEqual(h.receipts.get('retained'),original);
+  });
+});
+
 const pagesOf = (rows, total = rows.length) => body =>
   ({ Success: true, Code: 200, Total: total, Data: rows.slice((body.Page - 1) * body.Limit, body.Page * body.Limit) });
 

@@ -42,8 +42,6 @@ create table sales_work_private.payment_baselines (
   header_tag text
 );
 alter table sales_work_private.payment_baselines enable row level security;
-create index sales_work_incomplete_payment_idx on sales_work_private.payment_baselines(business_date)
-  where expected is null;
 
 create table sales_work_private.collection_payment_evidence (
   run_id bigint not null references public.pos_sales_sync_runs(id) on delete cascade,
@@ -51,6 +49,7 @@ create table sales_work_private.collection_payment_evidence (
   header_tag text not null,
   source_synced_at timestamptz,
   rejected boolean not null,
+  superseded_at timestamptz,
   occurred_at timestamptz not null,
   policy_revision integer,
   audience jsonb,
@@ -58,7 +57,7 @@ create table sales_work_private.collection_payment_evidence (
 );
 alter table sales_work_private.collection_payment_evidence enable row level security;
 create index sales_work_collection_receipt_idx on sales_work_private.collection_payment_evidence(receipt_id,run_id desc)
-  where rejected;
+  where rejected and superseded_at is null;
 
 create table sales_work_private.collection_epochs (
   run_id bigint primary key references public.pos_sales_sync_runs(id) on delete cascade,
@@ -110,17 +109,15 @@ begin
     or r.inventory_deduction_processing_error='admin_edit_failed'
     or (not p_running_ok and exists(select 1 from public.pos_sales_sync_runs where business_date=r.business_date
       and source='cukcuk' and status='running')) then return null; end if;
-  select b.expected into expected from sales_work_private.payment_baselines b where b.receipt_id=p_receipt
-    and b.header_tag=sales_work_private.receipt_header(r);
-  if expected is null then
-    if not p_running_ok and r.source='cukcuk' and r.is_modified is not true and exists(
+  if not p_running_ok and r.source='cukcuk' and r.is_modified is not true and exists(
       select 1 from sales_work_private.collection_payment_evidence e
       join public.pos_sales_sync_runs run on run.id=e.run_id and run.status='failed'
       where e.receipt_id=r.id and e.header_tag=sales_work_private.receipt_header(r) and e.rejected
-        and e.source_synced_at is not distinct from r.synced_at
-    ) then return true; end if;
-    return null;
-  end if;
+        and e.superseded_at is null and e.source_synced_at is not distinct from r.synced_at
+  ) then return true; end if;
+  select b.expected into expected from sales_work_private.payment_baselines b where b.receipt_id=p_receipt
+    and b.header_tag=sales_work_private.receipt_header(r);
+  if expected is null then return null; end if;
   select coalesce(jsonb_agg(jsonb_build_object('payment_type',p.payment_type,'payment_name',p.payment_name,
     'card_name',p.card_name,'amount',p.amount)),'[]'::jsonb),
     bool_or(p.business_date is distinct from r.business_date) into rows,wrong_date
@@ -259,17 +256,44 @@ execute function sales_work_private.capture_collection_epoch();
 create function sales_work_private.stamp_collection(p_run bigint,p_receipt bigint,p_tag text,p_rejected boolean)
 returns void language sql set search_path=pg_catalog set lock_timeout='40ms' as $$
   insert into sales_work_private.collection_payment_evidence
-  select p_run,p_receipt,p_tag,r.synced_at,p_rejected,run.started_at,e.revision,e.audience
+  select p_run,p_receipt,p_tag,r.synced_at,p_rejected,null,run.started_at,e.revision,e.audience
   from public.pos_sales_sync_runs run left join sales_work_private.collection_epochs e on e.run_id=p_run
   join public.pos_sales_receipts r on r.id=p_receipt
   where run.id=p_run and run.status='running' and run.started_at is not null and p_tag is not null
   on conflict do nothing;
 $$;
 
+-- The paging writer can retain the old raw invoice. Bind its independently
+-- normalized payment snapshot to the exact retained header and running branch.
+-- No expectation is derived from the rows that reconciliation just wrote.
+create function sales_work_private.retained_collection_current(
+  r public.pos_sales_receipts,p_rows jsonb,p_collection jsonb
+) returns boolean language sql stable set search_path=pg_catalog as $$
+  select coalesce(
+    p_collection->>'receiptId'=r.id::text
+    and (p_collection->>'updatedAt')::timestamptz=r.updated_at
+    and (p_collection->>'finalAmount')::numeric=r.final_amount
+    and r.source='cukcuk' and r.is_modified is not true
+    and r.payment_status=3 and r.is_canceled is not true
+    and exists(select 1 from public.pos_sales_sync_runs run
+      where run.id=(p_collection->>'runId')::bigint and run.status='running'
+        and run.source='cukcuk' and run.business_date=r.business_date
+        and lower(run.branch_id::text)=lower(r.branch_id::text)
+        and run.started_at>=now()-interval '15 minutes'
+        and r.synced_at<=run.started_at
+        and (p_collection->>'observedAt')::timestamptz between run.started_at and clock_timestamp())
+    and jsonb_array_length(p_rows) between 1 and 64
+    and not exists(select 1 from jsonb_array_elements(p_rows) p where
+      p->>'source' is distinct from 'cukcuk' or p->>'receipt_id' is distinct from r.id::text
+      or p->>'receipt_ref_id' is distinct from r.ref_id or p->>'business_date' is distinct from r.business_date::text
+      or p->>'synced_at' is distinct from p_collection->>'observedAt'
+    ),false)
+$$;
+
 -- Called separately after the ordinary RPC has rolled back. The error only
 -- selects a candidate. Re-prove the economics from the committed receipt and
 -- strongly identified native rows before accepting a witness for the running run.
-create function public.sales_work_record_collection_rejection_v1(p_run bigint,p_ref text,p_rows jsonb)
+create function public.sales_work_record_collection_rejection_v1(p_run bigint,p_ref text,p_rows jsonb,p_collection jsonb default null)
 returns void language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
 declare run public.pos_sales_sync_runs%rowtype; r public.pos_sales_receipts%rowtype;
   native_rows jsonb; supplied_rows jsonb; values_by_bucket numeric[]; native_final text;
@@ -280,8 +304,13 @@ begin
   if not found or run.started_at<now()-interval '15 minutes' then return; end if;
   select * into strict r from public.pos_sales_receipts where source='cukcuk' and ref_id=p_ref
     and business_date=run.business_date and payment_status=3 and is_canceled is not true
-    and is_modified is not true and synced_at>=run.started_at for share nowait;
+    and is_modified is not true for share nowait;
   if r.final_amount is null or r.final_amount<0 or r.final_amount<>trunc(r.final_amount) then return; end if;
+  if p_collection is not null then
+    if p_collection->>'runId' is distinct from p_run::text
+      or not sales_work_private.retained_collection_current(r,p_rows,p_collection) then return; end if;
+  else
+  if r.synced_at is null or r.synced_at<run.started_at then return; end if;
   native_final:=coalesce(r.raw_json->>'FinalAmount',r.raw_json->>'TotalAmount');
   if native_final is null or native_final !~ '^[0-9]{1,15}(\.0{1,6})?$'
     or native_final::numeric<>r.final_amount then return; end if;
@@ -292,11 +321,12 @@ begin
   if native_rows is distinct from supplied_rows or exists(select 1 from jsonb_each(r.raw_json) f
     where key in ('SAInvoicePayments','saInvoicePayments','Payments','payments') and value<>native_rows)
   then return; end if;
+  end if;
   if exists(
     select 1 from jsonb_array_elements(p_rows) x
     cross join lateral (select coalesce(x#>>'{raw_json,Amount}',x#>>'{raw_json,amount}') raw_amount) a
     where x->>'receipt_ref_id' is distinct from p_ref or x->>'source' is distinct from 'cukcuk'
-      or (x->>'synced_at')::timestamptz is distinct from r.synced_at
+      or (p_collection is null and (x->>'synced_at')::timestamptz is distinct from r.synced_at)
       or case when a.raw_amount ~ '^[0-9]{1,15}(\.0{1,6})?$'
         then a.raw_amount::numeric is distinct from (x->>'amount')::numeric else true end
       or (x#>>'{raw_json,Amount}' is not null and x#>>'{raw_json,amount}' is not null
@@ -328,8 +358,8 @@ begin
 exception when others then
   raise warning 'Sales collection rejection evidence unavailable (%)',sqlstate;
 end $$;
-revoke all on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb) from public,anon,authenticated;
-grant execute on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb) to service_role;
+revoke all on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb,jsonb) from public,anon,authenticated;
+grant execute on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb,jsonb) to service_role;
 
 create function sales_work_private.recipient_current(p_type text,p_subject text,p_key text,p_user bigint,p_epoch text)
 returns boolean language sql stable set search_path=pg_catalog as $$
@@ -440,15 +470,19 @@ begin
   end if;
 end $$;
 
-create function sales_work_private.capture_payment(p_receipt bigint,p_snapshot jsonb,p_native jsonb) returns void
+create function sales_work_private.capture_payment(p_receipt bigint,p_snapshot jsonb,p_native jsonb,p_collection jsonb) returns void
 language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
-declare v_expected numeric[]; native_rows jsonb; supplied_rows jsonb; v_date date; tag text;
+declare v_expected numeric[]; native_rows jsonb; supplied_rows jsonb; r public.pos_sales_receipts%rowtype;
+  tag text; cleared boolean:=false;
 begin
-  select r.business_date,sales_work_private.receipt_header(r) into v_date,tag from public.pos_sales_receipts r where r.id=p_receipt
-    and r.raw_json=p_native and r.source='cukcuk' and r.is_modified is not true
-    and r.payment_status=3 and r.is_canceled is not true;
+  select r0.* into r from public.pos_sales_receipts r0 where r0.id=p_receipt
+    and r0.raw_json=p_native and r0.source='cukcuk' and r0.is_modified is not true
+    and r0.payment_status=3 and r0.is_canceled is not true;
   if not found then return; end if;
-  if jsonb_array_length(p_snapshot)<=64 then
+  tag:=sales_work_private.receipt_header(r);
+  if p_collection is not null and sales_work_private.retained_collection_current(r,p_snapshot,p_collection) then
+    v_expected:=sales_work_private.payment_buckets(p_snapshot);
+  elsif jsonb_array_length(p_snapshot)<=64 then
     native_rows:=coalesce(p_native->'SAInvoicePayments',p_native->'saInvoicePayments',p_native->'Payments',p_native->'payments');
     select coalesce(jsonb_agg(value->'raw_json' order by ordinal),'[]'::jsonb) into supplied_rows
     from jsonb_array_elements(p_snapshot) with ordinality as x(value,ordinal);
@@ -457,15 +491,22 @@ begin
       where key in ('SAInvoicePayments','saInvoicePayments','Payments','payments') and value<>native_rows
     ) then v_expected:=sales_work_private.payment_buckets(p_snapshot); end if;
   end if;
+  if v_expected is not null then
+    update sales_work_private.collection_payment_evidence set superseded_at=clock_timestamp()
+    where receipt_id=p_receipt and rejected and superseded_at is null
+      and occurred_at<=coalesce((p_snapshot#>>'{0,synced_at}')::timestamptz,r.synced_at);
+    cleared:=found;
+  end if;
   if exists(select 1 from sales_work_private.payment_baselines b where b.receipt_id=p_receipt
-    and b.business_date=v_date and b.header_tag=tag and b.expected is not distinct from v_expected) then return; end if;
+    and b.business_date=r.business_date and b.header_tag=tag and b.expected is not distinct from v_expected) and not cleared
+  then return; end if;
   insert into sales_work_private.payment_baselines(receipt_id,business_date,expected,header_tag)
-  values (p_receipt,v_date,v_expected,tag)
+  values (p_receipt,r.business_date,v_expected,tag)
   on conflict(receipt_id) do update set expected=excluded.expected,business_date=excluded.business_date,
     header_tag=excluded.header_tag;
   if v_expected is not null then
-    perform sales_work_private.resolve_pending_if_clear(v_date);
-    perform sales_work_private.queue_payment(p_receipt,v_date,true);
+    perform sales_work_private.resolve_pending_if_clear(r.business_date);
+    perform sales_work_private.queue_payment(p_receipt,r.business_date,true);
   end if;
 exception when others then
   raise warning 'Sales reconciliation evidence unavailable (%)',sqlstate;
@@ -622,7 +663,7 @@ begin
     and e.source_synced_at is not distinct from r.synced_at
   join public.pos_sales_sync_runs run on run.id=e.run_id
     and (e.rejected and run.status='failed' or not e.rejected and run.status='success' and run.source_complete is true)
-  where e.receipt_id=p_receipt and not exists (
+  where e.receipt_id=p_receipt and e.superseded_at is null and not exists (
     select 1 from sales_work_private.incidents s where s.type_code='sales.payment_mismatch'
       and s.subject_id=p_receipt::text and s.resolved_at>=e.occurred_at
   ) order by e.run_id limit 1;
@@ -814,14 +855,27 @@ language sql stable set search_path=pg_catalog as $$
         'card_name',value->'cardName','amount',value->'amount'))) buckets
     from item group by 1,2
   ), changed as (
-    select coalesce(c.receipt_id,a.receipt_id) receipt_id,c.buckets before,a.buckets after
+    select coalesce(c.receipt_id,a.receipt_id) receipt_id,c.buckets before,a.buckets after,
+      (c.receipt_id is not null and c.buckets is null) or (a.receipt_id is not null and a.buckets is null) invalid
     from (select * from allocations where not live) c
     full join (select * from allocations where live) a using(receipt_id)
     where c.buckets is distinct from a.buckets or c.buckets is null or a.buckets is null
   )
-  select coalesce(bool_and(coalesce(changed.before=b.expected and changed.after[1]=b.expected[1]
-      and sales_work_private.payment_fact(changed.receipt_id) is true,false)),false)
-  from changed left join sales_work_private.payment_baselines b using(receipt_id)
+  select case when bool_or(same_cause is false) then false
+    when count(*)=0 or bool_or(same_cause is null) then null else true end
+  from (
+    select case
+      when changed.invalid then null
+      when (changed.before is null or changed.after is null) and b.receipt_id is not null
+        and b.expected is null then null
+      when changed.before[1] is distinct from changed.after[1] then false
+      when coalesce(changed.before=b.expected and changed.after[1]=b.expected[1] and fact.value is true,false)
+        then true
+      when b.receipt_id is not null and fact.value is null then null
+      else false end same_cause
+    from changed left join sales_work_private.payment_baselines b using(receipt_id)
+    cross join lateral (select sales_work_private.payment_fact(changed.receipt_id) value) fact
+  ) causes
 $$;
 
 -- Use the validated source already available to the close writer. A stale check
@@ -844,7 +898,7 @@ end $$;
 create function sales_work_private.check_close(p_date date,p_result text,p_snapshot jsonb,p_closure bigint,
   p_fence pg_snapshot default null,p_sync_run bigint default null,p_close_check bigint default null)
 returns void language plpgsql set search_path=pg_catalog set lock_timeout='40ms' as $$
-declare closed_snapshot jsonb; actual numeric[]; expected numeric[]; problem boolean;
+declare closed_snapshot jsonb; actual numeric[]; expected numeric[]; problem boolean; same_cause boolean;
   kind text; t constant text:='sales.business_day_close_blocked';
   v_since timestamptz; v_revision integer; v_audience jsonb; v_delta numeric[];
 begin
@@ -864,19 +918,22 @@ begin
     end if;
     return;
   end if;
-  if exists(select 1 from sales_work_private.payment_baselines b where b.business_date=p_date and b.expected is null)
-    or sales_work_private.sync_running(p_date)
-  then return; end if;
+  if sales_work_private.sync_running(p_date) then return; end if;
   select c.source_snapshot into closed_snapshot from public.pos_sales_business_day_closures c where c.id=p_closure;
   expected:=sales_work_private.amounts(closed_snapshot); actual:=sales_work_private.amounts(p_snapshot);
   if expected is null or actual is null then return; end if;
   problem:=sales_work_private.ledger_fact(p_date,p_closure);
   if actual<>expected then
-    if actual[1]=expected[1] and jsonb_array_length(closed_snapshot->'payments')<=512
-      and jsonb_array_length(p_snapshot->'payments')<=512
-      and sales_work_private.same_payment_cause(closed_snapshot,p_snapshot) then
-      perform sales_work_private.clear_financial(p_date,p_closure,false,problem);
-      return;
+    if actual[1]=expected[1] then
+      if jsonb_typeof(closed_snapshot->'payments') is distinct from 'array'
+        or jsonb_typeof(p_snapshot->'payments') is distinct from 'array'
+        or jsonb_array_length(closed_snapshot->'payments')>512 or jsonb_array_length(p_snapshot->'payments')>512 then return; end if;
+      same_cause:=sales_work_private.same_payment_cause(closed_snapshot,p_snapshot);
+      if same_cause is null then return; end if;
+      if same_cause then
+        perform sales_work_private.clear_financial(p_date,p_closure,false,problem);
+        return;
+      end if;
     end if;
     kind:='financial_drift';
     -- For historical closures the committed deltas must explain the entire
@@ -1091,7 +1148,7 @@ begin
     ('public.reconcile_sales_receipt_payments_v1(jsonb)',
       $old$    if v_created + v_updated + v_deleted = v_change_count_before then$old$,
       $new$    if v_receipt.payment_status=3 and v_receipt.is_canceled is not true then
-      perform sales_work_private.capture_payment(v_receipt.id,v_snapshot->'payments',v_receipt.raw_json);
+      perform sales_work_private.capture_payment(v_receipt.id,v_snapshot->'payments',v_receipt.raw_json,v_snapshot->'collection');
     end if;
     if v_created + v_updated + v_deleted = v_change_count_before then$new$),
     ('public.sales_close_business_day_after_sync_v1(date,text,jsonb,jsonb,bigint,text,boolean,bigint)',
@@ -1176,4 +1233,4 @@ revoke all on all functions in schema sales_work_private from public,anon,authen
 -- Existing reconciliation is SECURITY INVOKER. Only this evidence entry point
 -- requires service_role access, and the reconciliation signature is unchanged.
 grant usage on schema sales_work_private to service_role;
-grant execute on function sales_work_private.capture_payment(bigint,jsonb,jsonb) to service_role;
+grant execute on function sales_work_private.capture_payment(bigint,jsonb,jsonb,jsonb) to service_role;

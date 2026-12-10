@@ -786,7 +786,11 @@ export async function POST(req: Request) {
     const paymentSaveResult = await savePayments(
       paymentRows,
       authoritativePaymentDetails.map((item) => item.refId),
-      { syncRunId, collectionComplete: !limitReached && failedDetails.length === 0 && invoiceDetailsComplete }
+      {
+        syncRunId,
+        collectionComplete: !limitReached && failedDetails.length === 0 && invoiceDetailsComplete,
+        retainedPaymentHeaders: receiptSaveResult.retainedPaymentHeaders,
+      }
     );
     await markReceiptsInventoryDeductionEligible(
       Array.from(

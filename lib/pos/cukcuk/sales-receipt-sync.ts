@@ -646,6 +646,13 @@ function isEqualValue(left: unknown, right: unknown) {
 // field must still match, so real amount/item/quantity/status changes still save.
 export type SyncSaveOptions = { ignoreRawJsonOnlyChanges?: boolean };
 
+type RetainedPaymentHeader = {
+  receiptId: number;
+  updatedAt: string;
+  observedAt: string;
+  finalAmount: number;
+};
+
 function hasReceiptChanged(existing: ExistingReceiptRow, next: ReceiptRow, options: SyncSaveOptions = {}) {
   const compareKeys: (keyof ReceiptRow)[] = [
     "source",
@@ -1236,6 +1243,7 @@ export async function saveReceipts(rows: ReceiptRow[], options: SyncSaveOptions 
   if (rows.length === 0) {
     return {
       receiptIdMap: new Map<string, number>(),
+      retainedPaymentHeaders: new Map<string, RetainedPaymentHeader>(),
       createdCount: 0,
       updatedCount: 0,
       statusChangedCount: 0,
@@ -1251,9 +1259,21 @@ export async function saveReceipts(rows: ReceiptRow[], options: SyncSaveOptions 
 
   const compareStartedAt = Date.now();
   const inserts = rows.filter((row) => !existingMap.has(row.ref_id));
+  const retainedPaymentHeaders = new Map<string, RetainedPaymentHeader>();
   const updates = rows.filter((row) => {
     const existing = existingMap.get(row.ref_id);
-    return existing && !existing.is_modified ? hasReceiptChanged(existing, row, options) : false;
+    if (!existing || existing.is_modified) return false;
+    const changed = hasReceiptChanged(existing, row, options);
+    if (!changed && options.ignoreRawJsonOnlyChanges && row.payment_status === 3 && !row.is_canceled
+      && existing.updated_at) {
+      const finalAmount = getNumber(row.raw_json, ["FinalAmount", "TotalAmount"]);
+      if (finalAmount !== null && finalAmount === row.final_amount && Number.isSafeInteger(finalAmount)) {
+        retainedPaymentHeaders.set(row.ref_id, {
+          receiptId: existing.id, updatedAt: existing.updated_at, observedAt: row.synced_at, finalAmount,
+        });
+      }
+    }
+    return changed;
   });
   const protectedStatusCandidates = rows.filter((row) => {
     const existing = existingMap.get(row.ref_id);
@@ -1371,6 +1391,7 @@ export async function saveReceipts(rows: ReceiptRow[], options: SyncSaveOptions 
 
   return {
     receiptIdMap: finalReceiptIdMap,
+    retainedPaymentHeaders,
     createdCount: inserts.length,
     updatedCount: updates.length + protectedStatusUpdates.length,
     statusChangedCount,
@@ -1680,7 +1701,11 @@ export async function savePayments(
   snapshotReceiptRefIds = Array.from(
     new Set(rows.map((row) => row.receipt_ref_id))
   ),
-  context: { syncRunId?: number | null; collectionComplete?: boolean } = {}
+  context: {
+    syncRunId?: number | null;
+    collectionComplete?: boolean;
+    retainedPaymentHeaders?: ReadonlyMap<string, RetainedPaymentHeader>;
+  } = {}
 ) {
   const emptyTiming = {
     reconcilePaymentsMs: 0,
@@ -1706,10 +1731,14 @@ export async function savePayments(
     current.push(row);
   }
 
-  const snapshots = receiptRefIds.map((receiptRefId) => ({
-    receiptRefId,
-    payments: rowsByReceiptRefId.get(receiptRefId) || [],
-  }));
+  const snapshots = receiptRefIds.map((receiptRefId) => {
+    const payments = rowsByReceiptRefId.get(receiptRefId) || [];
+    const header = context.retainedPaymentHeaders?.get(receiptRefId);
+    const collection = context.collectionComplete && context.syncRunId && header
+      ? { ...header, runId: context.syncRunId }
+      : undefined;
+    return { receiptRefId, payments, ...(collection && { collection }) };
+  });
   const reconcileStartedAt = Date.now();
   const { data, error } = await supabaseServer.rpc(
     "reconcile_sales_receipt_payments_v1",
@@ -1741,11 +1770,13 @@ export async function savePayments(
       && diagnostic.failureType === "payment_snapshot_amount_mismatch" && diagnostic.receiptRefId) {
       const rejected = rowsByReceiptRefId.get(diagnostic.receiptRefId);
       if (rejected?.length && rejected.length <= 64) {
+        const collection = snapshots.find(({ receiptRefId }) => receiptRefId === diagnostic.receiptRefId)?.collection;
         try {
           // A separate transaction can persist a witness after reconciliation
           // rolled back. The database verifies the original source independently.
           await supabaseServer.rpc("sales_work_record_collection_rejection_v1", {
             p_run: context.syncRunId, p_ref: diagnostic.receiptRefId, p_rows: rejected,
+            ...(collection && { p_collection: collection }),
           }).abortSignal(AbortSignal.timeout(350));
         } catch { /* Preserve the original sync failure, including on older DBs. */ }
       }
