@@ -778,11 +778,15 @@ export async function POST(req: Request) {
 
     const getReceiptPaymentSourcesMs = 0;
     const paymentRows = detailPaymentRows;
+    const invoiceDetailsComplete = validDetails.length === invoicesInRange.length
+      && receiptRows.length === validDetails.length
+      && validDetails.every((item) => receiptSaveResult.receiptIdMap.has(item.refId))
+      && paymentSnapshotUnavailableCount === 0;
 
     const paymentSaveResult = await savePayments(
       paymentRows,
       authoritativePaymentDetails.map((item) => item.refId),
-      { syncRunId }
+      { syncRunId, collectionComplete: !limitReached && failedDetails.length === 0 && invoiceDetailsComplete }
     );
     await markReceiptsInventoryDeductionEligible(
       Array.from(
@@ -810,10 +814,7 @@ export async function POST(req: Request) {
     const noChange =
       changedCount === 0 && statusChangedCount === 0 && failedDetails.length === 0;
 
-    let receiptPaymentSourceComplete =
-      validDetails.length === invoicesInRange.length && receiptRows.length === validDetails.length
-      && validDetails.every((item) => receiptSaveResult.receiptIdMap.has(item.refId))
-      && paymentSnapshotUnavailableCount === 0;
+    let receiptPaymentSourceComplete = invoiceDetailsComplete;
     if (receiptPaymentSourceComplete && !limitReached) {
       try {
         // Reuse the counted/paginated close source and its receipt/payment/bucket checks.

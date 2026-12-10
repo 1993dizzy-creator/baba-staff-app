@@ -44,7 +44,7 @@ async function harness(invoices, options, work) {
   let nextPaymentId = Math.max(0, ...payments.map(row => row.id)) + 1;
   let run = null;
   let nextRunId = 1;
-  const warnings = [], reconciliationSnapshots = [], pages = [];
+  const warnings = [], reconciliationSnapshots = [], pages = [], rejectedEvidence = [];
   const cutoffAt = new Date(Date.parse(businessDate + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10) + 'T03:00:00+07:00';
   const now = new Date(Date.parse(cutoffAt) + 10 * 60000);
   const supabase = {
@@ -78,9 +78,17 @@ async function harness(invoices, options, work) {
       };
       return query;
     },
-    async rpc(name, { p_snapshots }) {
+    rpc(name, args) {
+      if (name === 'sales_work_record_collection_rejection_v1') return {
+        async abortSignal(signal) {
+          assert.equal(signal.aborted,false);
+          rejectedEvidence.push({ status:run.status, args });
+          return { error:{ code:'PGRST202' } };
+        },
+      };
       assert.equal(name, 'reconcile_sales_receipt_payments_v1');
-      if (options.rpcError) return { data: null, error: options.rpcError };
+      const { p_snapshots } = args;
+      if (options.rpcError) return Promise.resolve({ data: null, error: options.rpcError });
       reconciliationSnapshots.push(structuredClone(p_snapshots));
       let createdCount = 0, deletedCount = 0;
       for (const snapshot of p_snapshots) {
@@ -88,7 +96,7 @@ async function harness(invoices, options, work) {
         payments = payments.filter(row => row.receipt_ref_id !== snapshot.receiptRefId);
         for (const row of snapshot.payments) { payments.push({ ...row, id: nextPaymentId++ }); createdCount++; }
       }
-      return { data: { createdCount, updatedCount: 0, deletedCount }, error: null };
+      return Promise.resolve({ data: { createdCount, updatedCount: 0, deletedCount }, error: null });
     },
   };
   const serverDependency = { '@/lib/supabase/server': { supabaseServer: supabase } };
@@ -168,7 +176,7 @@ async function harness(invoices, options, work) {
   });
   try {
     await work({ sync, manual, final, getRun: () => run, source: () => sourceApi.loadPosBusinessDaySource(businessDate),
-      receipts, getPayments: () => payments, warnings, reconciliationSnapshots, pages, pagingWithDetailBodies, detailCalls });
+      receipts, getPayments: () => payments, warnings, reconciliationSnapshots, rejectedEvidence, pages, pagingWithDetailBodies, detailCalls });
   } finally {
     globalThis.fetch = originalFetch; console.warn = originalWarn; console.log = originalLog; console.error = originalError;
     if (previousPagingWithDetail === undefined) delete process.env.POS_CUKCUK_PAGING_WITH_DETAIL;
@@ -311,6 +319,29 @@ test('legacy PostgreSQL failing-row DETAIL never leaks into server errors', asyn
   await harness([invoice('paid')], {rpcError:{code:'23505',message:'PRIVATE CUSTOMER',details:'Failing row contains PRIVATE PHONE'}}, async h => {
     const response=await h.sync();const data=await response.json();assert.equal(response.status,500);
     assert.ok(data.error.includes('payment_unique_conflict'));assert.ok(!data.error.includes('PRIVATE'));
+  });
+});
+
+test('paid source rejection makes a bounded optional witness call before marking the run failed', async () => {
+  const mismatch = {rpcError:{code:'22023',details:JSON.stringify({
+    receiptRefId:'paid',failureType:'payment_snapshot_amount_mismatch',
+  })}};
+  await harness([invoice('paid',100,3,[payment(80)])],mismatch,async h=>{
+    const response=await h.sync();
+    assert.equal(response.status,500);
+    assert.equal(h.getRun().status,'failed');
+    assert.equal(h.getRun().source_complete,false);
+    assert.ok((await response.json()).error.includes('payment_snapshot_amount_mismatch'));
+    assert.equal(h.rejectedEvidence.length,1);
+    const [{status,args}]=h.rejectedEvidence;
+    assert.equal(status,'running');
+    assert.equal(args.p_run,1);
+    assert.equal(args.p_ref,'paid');
+    assert.deepEqual(args.p_rows.map(p=>p.amount),[80]);
+  });
+  await harness([invoice('paid',100,3,[payment(80)]),invoice('missing',100,3,null)],mismatch,async h=>{
+    assert.equal((await h.sync()).status,500);
+    assert.deepEqual(h.rejectedEvidence,[]);
   });
 });
 

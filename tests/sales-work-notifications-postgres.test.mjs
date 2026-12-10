@@ -3,6 +3,11 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import test from 'node:test';
+import ts from 'typescript';
+import * as snapshots from '../lib/pos/cukcuk/payment-snapshot.ts';
+import * as inventoryChange from '../lib/pos/cukcuk/sales-receipt-inventory-change.ts';
+import * as syncCompare from '../lib/pos/cukcuk/sales-receipt-sync-compare.ts';
+import * as customReceiptLine from '../lib/sales/custom-receipt-line.ts';
 import { nativeInventoryPostgres } from './helpers/inventory-native-postgres.mjs';
 import { initializePosFinalDatabase, finalCheck } from './helpers/pos-business-day-final-fixture.mjs';
 import { addPendingReceipt, installPendingPaymentMigration, resolvePending } from './helpers/pos-pending-payment-fixture.mjs';
@@ -22,10 +27,10 @@ async function setPolicy(db, type, enabled, pushEnabled = false) {
   assert.equal(rows[0].result.status, 'ok');
 }
 
-async function closeAfterSync(db, date, { reclose = false, user = 1 } = {}) {
+async function closeAfterSync(db, date, { reclose = false, user = 1, run = 100 } = {}) {
   return (await db.query(`select sales_close_business_day_after_sync_v1($1,source->>'sourceFingerprint',
-    source->'sourceSnapshot',source->'rows',$2,'manual',$3,100) result
-    from pos_sales_close_private.build_source($1) source`, [date,user,reclose])).rows[0].result;
+    source->'sourceSnapshot',source->'rows',$2,'manual',$3,$4) result
+    from pos_sales_close_private.build_source($1) source`, [date,user,reclose,run])).rows[0].result;
 }
 
 const events = async (db, type) => (await db.query(`select n.id::int,n.subject_id,n.status,n.dedupe_key,n.href,
@@ -91,13 +96,110 @@ async function measureReconciliation(db) {
   return {firstMs:Math.round(first*100)/100,repeatedMedianMs:Math.round(times[2]*100)/100};
 }
 
+function receiptWriter(db, calls, { missing = false } = {}) {
+  const rpc = (name,args) => {
+    calls.push(name);
+    const call = async () => {
+      try {
+        if (name==='sales_work_record_collection_rejection_v1' && missing) return {error:{code:'PGRST202'}};
+        const values=Object.values(args).map(v=>typeof v==='object'?JSON.stringify(v):v);
+        const bindings=Object.keys(args).map((key,i)=>`${key}=>$${i+1}`).join(',');
+        return {data:(await db.query(`select public.${name}(${bindings}) result`,values)).rows[0].result};
+      } catch (error) {
+        return {error:{code:error.code,details:error.detail}};
+      }
+    };
+    return { then(resolve,reject){return call().then(resolve,reject);}, abortSignal:call };
+  };
+  const dependencies = {
+    '@/lib/supabase/server': {supabaseServer:{rpc}},
+    '@/lib/pos/cukcuk/product-vat-observation': {},
+    '@/lib/pos/cukcuk/sales-receipt-inventory-change': inventoryChange,
+    '@/lib/pos/cukcuk/sales-receipt-sync-compare': syncCompare,
+    '@/lib/pos/cukcuk/payment-snapshot': snapshots,
+    '@/lib/sales/custom-receipt-line': customReceiptLine,
+  };
+  const testModule={exports:{}};
+  const compiled=ts.transpileModule(readFileSync('lib/pos/cukcuk/sales-receipt-sync.ts','utf8'),{
+    compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022},
+  }).outputText;
+  new Function('require','module','exports',compiled)(name=>dependencies[name],testModule,testModule.exports);
+  return testModule.exports;
+}
+
+async function startRun(db,id,date) {
+  await db.query(`insert into pos_sales_sync_runs(id,business_date,source,status,started_at)
+    values($1,$2,'cukcuk','running',date_trunc('milliseconds',clock_timestamp()))`, [id,date]);
+}
+
+async function finishRun(db,id,success) {
+  await db.query(`update pos_sales_sync_runs set status=$2,source_complete=$3,finished_at=clock_timestamp()
+    where id=$1`,[id,success?'success':'failed',success]);
+}
+
+async function saveCollectionHeader(db,writer,{id,date,amounts,ids}) {
+  const ref=`collection-${id}`;
+  const time=(await db.query('select clock_timestamp() now')).rows[0].now.toISOString();
+  const detail={RefID:ref,RefNo:ref,FinalAmount:100,PaymentStatus:3,
+    SAInvoicePayments:amounts.map((amount,i)=>({Amount:amount,PaymentType:i+1,
+      PaymentName:i===0?'Tiền mặt':'Chuyển khoản',SAInvoicePaymentID:ids?.[i]??`provider-${i}`}))};
+  const row=writer.buildReceiptRow({invoice:detail,detailPayload:detail,businessDate:date,syncedAt:time});
+  await db.query(`insert into pos_sales_receipts(id,ref_id,business_date,payment_status,is_canceled,final_amount,revision,raw_json,synced_at)
+    values($1,$2,$3,$4,$5,$6,1,$7,$8)
+    on conflict(id) do update set raw_json=excluded.raw_json,synced_at=excluded.synced_at,
+      final_amount=excluded.final_amount`,[id,ref,date,row.payment_status,row.is_canceled,row.final_amount,row.raw_json,time]);
+  return {ref,rows:detail.SAInvoicePayments.map(payment=>writer.buildPaymentRow({receiptId:id,receiptRefId:ref,
+    businessDate:date,refDate:null,syncedAt:time,payment}))};
+}
+
+async function historicalClose(db,date,id) {
+  await addManualSale(db,date,id);
+  await startRun(db,id,date);
+  await finishRun(db,id,true);
+  assert.equal((await closeAfterSync(db,date,{run:id})).status,'closed');
+}
+
+async function measureWriterBoundaries(db, firstRun) {
+  const day='2026-08-26';
+  const samples={movements:[],movementCommit:[],collectionFinish:[]};
+  for (let i=0;i<7;i++) {
+    await db.query('begin');
+    const start=performance.now();
+    await db.query("update ledger_movements set amount=amount+1 where transaction_id in (select id from ledger_transactions where memo='qa-final-perf')");
+    const changed=performance.now();
+    await db.query('commit');
+    samples.movements.push(changed-start);
+    samples.movementCommit.push(performance.now()-changed);
+    await startRun(db,firstRun+i,day);
+    const finishing=performance.now();
+    await finishRun(db,firstRun+i,true);
+    samples.collectionFinish.push(performance.now()-finishing);
+  }
+  return Object.fromEntries(Object.entries(samples).map(([key,values])=>[
+    key,Math.round(values.sort((a,b)=>a-b)[3]*100)/100,
+  ]));
+}
+
+async function ledgerChange(db,date,update) {
+  await db.query('begin');
+  try {
+    await db.query('insert into pos_sales_close_private.projection_permissions values(txid_current(),$1,1)',[date]);
+    await update();
+    await db.query('delete from pos_sales_close_private.projection_permissions where transaction_id=txid_current()');
+    await db.query('commit');
+  } catch (error) {
+    await db.query('rollback');
+    throw error;
+  }
+}
+
 test('Sales notifications on disposable native PostgreSQL', {
   skip: !process.env.QA_POSTGRES_BIN && 'Set QA_POSTGRES_BIN to local PostgreSQL binaries', timeout: 120000,
 }, async t => {
   // The shared runtime writes under .qa-review. Keep this invocation's cluster and
   // logs in this task's protected local folder.
   const repo = process.cwd();
-  const work = resolve('.local/notification-05-c');
+  const work = resolve('.local/notification-05-c-final');
   mkdirSync(work,{recursive:true});
   process.chdir(work);
   const runtimePromise = nativeInventoryPostgres({ testContext:t });
@@ -124,7 +226,21 @@ test('Sales notifications on disposable native PostgreSQL', {
   const before=await measureReconciliation(db);
   await db.query('delete from pos_sales_receipt_payments where receipt_id between 10000 and 10099');
   await db.query('delete from pos_sales_receipts where id between 10000 and 10099');
+  const historical={clean:'2026-08-20',oldDrift:'2026-08-21',ledger:'2026-08-22',off:'2026-08-24',oldLedger:'2026-08-25'};
+  for (const [i,oldDate] of Object.values(historical).entries()) await historicalClose(db,oldDate,11000+i);
+  await addManualSale(db,historical.oldDrift,11101);
+  await ledgerChange(db,historical.oldLedger,()=>db.query(`update ledger_transactions set amount=amount+1
+    where source_key=$1`,[`pos:${historical.oldLedger}:cash`]));
+  await db.query(`with tx as (
+    insert into ledger_transactions(operation_id,type,occurred_at,business_date,amount,memo,created_by,confirmed_by)
+    select gen_random_uuid(),'opening',now(),'2026-08-26',100,'qa-final-perf',1,1 from generate_series(1,300) returning id
+  ) insert into ledger_movements(transaction_id,fund_account_id,amount)
+  select tx.id,f.id,100 from tx cross join ledger_fund_accounts f where f.code='store_cash'`);
+  const oldWriters=await measureWriterBoundaries(db,11500);
   await db.exec(salesMigration);
+  const newWriters=await measureWriterBoundaries(db,11510);
+  t.diagnostic(JSON.stringify({measurements:'median ms, 7 samples',ordinaryLedgerMovements:300,
+    writerBoundaries:{before:oldWriters,after:newWriters}}));
   const after=await measureReconciliation(db);
   t.diagnostic(JSON.stringify({reconciliationRows:100,rpcCalls:[1,1],before,after}));
   assert.equal((await db.query(`select count(*)::int n from notification_private.policies
@@ -243,9 +359,20 @@ test('Sales notifications on disposable native PostgreSQL', {
     const mutate=()=>db.query(`update pos_sales_receipt_payments set amount=39000 where receipt_id=1 and payment_name='Tiền mặt'`);
     await mutate();
     const first=(await events(db,payment)).at(-1);
-    const [{result: {items:[claim]}}]=(await db.query(
-      'select notification_push_claim_v1($1,1,120) result',[first.id])).rows;
+    const [{result: {items:[originalClaim]}}]=(await db.query(
+      'select notification_push_claim_v1(null,1,120) result')).rows;
+    assert.ok(originalClaim);
+    assert.equal(Number(originalClaim.notificationId),first.id);
+    assert.deepEqual((await db.query('select notification_push_claim_v1(null,1,120) result')).rows[0].result.items,[]);
+    await db.query(`select notification_push_report_v1($1,$2,'retry',503,30,'push_service_error')`,
+      [originalClaim.deliveryId,originalClaim.claimToken]);
+    await db.query("update notification_private.push_runtime set recovery_started_at='-infinity'");
+    assert.deepEqual((await db.query('select notification_push_claim_v1(null,1,120) result')).rows[0].result.items,[]);
+    await db.query("update notification_private.push_deliveries set next_attempt_at=now() where id=$1",[originalClaim.deliveryId]);
+    const [{result: {items:[claim]}}]=(await db.query('select notification_push_claim_v1(null,1,120) result')).rows;
     assert.ok(claim);
+    assert.equal(claim.deliveryId,originalClaim.deliveryId);
+    assert.notEqual(claim.claimToken,originalClaim.claimToken);
     const ready=async()=> (await db.query('select notification_sales_push_ready_v1($1,$2) result',
       [claim.deliveryId,claim.claimToken])).rows[0].result.send;
     assert.equal(await ready(),true);
@@ -290,5 +417,170 @@ test('Sales notifications on disposable native PostgreSQL', {
       await a.query('rollback');
       await b.query('rollback');
     }
+  });
+
+  await t.test('real CUKCUK savePayments keeps rollback and independently proves a rejected batch', async () => {
+    const calls=[];
+    const writer=receiptWriter(db,calls);
+    const day='2000-05-01';
+    const receiptEvents=async id=>(await events(db,payment)).filter(e=>e.subject_id===String(id));
+    await startRun(db,12001,day);
+    let snapshot=await saveCollectionHeader(db,writer,{id:12001,date:day,amounts:[30,40]});
+    assert.deepEqual(await receiptEvents(12001),[]);
+    await assert.rejects(writer.savePayments(snapshot.rows,[snapshot.ref],{syncRunId:12001,collectionComplete:true}),
+      /payment_snapshot_amount_mismatch/);
+    assert.deepEqual(calls,['reconcile_sales_receipt_payments_v1','sales_work_record_collection_rejection_v1']);
+    assert.deepEqual((await db.query('select amount from pos_sales_receipt_payments where receipt_id=12001')).rows,[]);
+    assert.deepEqual(await receiptEvents(12001),[]);
+    await finishRun(db,12001,false);
+    assert.deepEqual((await receiptEvents(12001)).map(e=>e.status),['open']);
+    await startRun(db,12002,day);
+    snapshot=await saveCollectionHeader(db,writer,{id:12001,date:day,amounts:[60,40]});
+    await writer.savePayments(snapshot.rows,[snapshot.ref],{syncRunId:12002,collectionComplete:true});
+    assert.equal((await receiptEvents(12001))[0].status,'open');
+    await finishRun(db,12002,true);
+    assert.deepEqual((await receiptEvents(12001)).map(e=>e.status),['resolved']);
+    await startRun(db,12003,day);
+    snapshot=await saveCollectionHeader(db,writer,{id:12001,date:day,amounts:[50,40]});
+    await assert.rejects(writer.savePayments(snapshot.rows,[snapshot.ref],{syncRunId:12003,collectionComplete:true}),
+      /payment_snapshot_amount_mismatch/);
+    assert.equal((await db.query('select sum(amount)::int n from pos_sales_receipt_payments where receipt_id=12001')).rows[0].n,100);
+    await finishRun(db,12003,false);
+    assert.deepEqual((await receiptEvents(12001)).map(e=>e.status),['resolved','open']);
+
+    for (const scenario of ['ambiguous','partial','old-db','OFF','witness-failed']) {
+      const id=12010+['ambiguous','partial','old-db','OFF','witness-failed'].indexOf(scenario);
+      if (scenario==='OFF') await setPolicy(db,payment,false);
+      if (scenario==='witness-failed') await db.exec(`create function sales_work_private.qa_fail() returns trigger language plpgsql
+        as $$ begin raise exception 'synthetic unavailable witness'; end $$;
+        create trigger qa_fail before insert on sales_work_private.collection_payment_evidence
+        for each row execute function sales_work_private.qa_fail()`);
+      await startRun(db,id,day);
+      snapshot=await saveCollectionHeader(db,writer,{id,date:day,amounts:[30,40],
+        ids:scenario==='ambiguous'?['duplicate','duplicate']:undefined});
+      if (scenario==='OFF') await setPolicy(db,payment,true);
+      const client=scenario==='old-db'?receiptWriter(db,[],{missing:true}):writer;
+      await assert.rejects(client.savePayments(snapshot.rows,[snapshot.ref],{syncRunId:id,collectionComplete:scenario!=='partial'}),
+        /payment_snapshot_amount_mismatch/);
+      await finishRun(db,id,false);
+      assert.deepEqual(await receiptEvents(id),[],scenario);
+      if (scenario==='witness-failed') await db.exec('drop trigger qa_fail on sales_work_private.collection_payment_evidence');
+    }
+  });
+
+  await t.test('successful collection promotes a newly verified candidate and coalesces the deferred checks',async()=>{
+    const id=12020, day='2000-05-02';
+    const writer=receiptWriter(db,[]);
+    await startRun(db,id,day);
+    const snapshot=await saveCollectionHeader(db,writer,{id,date:day,amounts:[60,40]});
+    await writer.savePayments(snapshot.rows,[snapshot.ref],{syncRunId:id,collectionComplete:true});
+    await db.query('begin');
+    await db.query(`update pos_sales_receipt_payments set payment_name='Khác' where receipt_id=$1`,[id]);
+    await db.query(`update pos_sales_receipt_payments set payment_type=7 where receipt_id=$1`,[id]);
+    assert.equal((await db.query('select count(*)::int n from sales_work_private.payment_checks')).rows[0].n,1);
+    await db.query('commit');
+    assert.equal((await events(db,payment)).some(e=>e.subject_id===String(id)),false);
+    await finishRun(db,id,true);
+    assert.equal((await events(db,payment)).find(e=>e.subject_id===String(id)).status,'open');
+  });
+
+  await t.test('pre-install closures require a witnessed new financial or Ledger variance',async()=>{
+    const dayEvents=async day=>(await events(db,close)).filter(e=>e.subject_id===day);
+    const openDate=async day=>observe(db,day,await probe(db,day),(await sqlSource(db,day)).sourceSnapshot);
+    for(const day of Object.values(historical)) {
+      assert.equal(await probe(db,day),null);
+      assert.deepEqual(await dayEvents(day),[]);
+    }
+    await db.query(`update pos_sales_receipts set updated_at=now() where id=11000`);
+    assert.equal(await probe(db,historical.clean),null);
+    const cashKey=day=>`pos:${day}:cash`;
+    await db.query(`update pos_sales_receipt_payments set payment_name='Chuyển khoản' where receipt_id=11000`);
+    await openDate(historical.clean);
+    assert.deepEqual((await dayEvents(historical.clean)).map(e=>e.status),['open']);
+    const staleFence=await probe(db,historical.clean);
+    await db.query(`update pos_sales_receipt_payments set payment_name='Tiền mặt' where receipt_id=11000`);
+    const clearedSource=(await sqlSource(db,historical.clean)).sourceSnapshot;
+    await openDate(historical.clean);
+    await addManualSale(db,historical.clean,12201);
+    await openDate(historical.clean);
+    await observe(db,historical.clean,staleFence,clearedSource);
+    assert.deepEqual((await dayEvents(historical.clean)).map(e=>e.status),['resolved','open']);
+    await addManualSale(db,historical.oldDrift,12202);
+    await openDate(historical.oldDrift);
+    assert.deepEqual(await dayEvents(historical.oldDrift),[]);
+    await setPolicy(db,close,false);
+    await addManualSale(db,historical.off,12203);
+    await setPolicy(db,close,true);
+    await openDate(historical.off);
+    assert.deepEqual(await dayEvents(historical.off),[]);
+    await ledgerChange(db,historical.ledger,async()=>{
+      await db.query(`update ledger_transactions set source_fingerprint=repeat('b',64) where source_key=$1`,[cashKey(historical.ledger)]);
+      assert.equal((await db.query('select count(*)::int n from sales_work_private.ledger_checks')).rows[0].n,0);
+      await db.query(`update ledger_movements set amount=amount-1 where transaction_id=(
+        select id from ledger_transactions where source_key=$1)`,[cashKey(historical.ledger)]);
+      await db.query(`update ledger_transactions set amount=amount-1 where source_key=$1`,[cashKey(historical.ledger)]);
+      assert.equal((await db.query('select count(*)::int n from sales_work_private.ledger_checks')).rows[0].n,1);
+    });
+    assert.deepEqual((await dayEvents(historical.ledger)).map(e=>e.status),['open']);
+    await ledgerChange(db,historical.oldLedger,()=>db.query(`update ledger_transactions set amount=amount+1
+      where source_key=$1`,[cashKey(historical.oldLedger)]));
+    assert.deepEqual(await dayEvents(historical.oldLedger),[]);
+  });
+
+  await t.test('native advisory contention drops an unproven onset, then recovery keeps a proven generation',async()=>{
+    const block=await connect(db.name);
+    const id=12220, day='2000-05-03';
+    await addManualSale(db,day,id);
+    const rows=async()=>(await events(db,payment)).filter(e=>e.subject_id===String(id));
+    const set=amount=>db.query('update pos_sales_receipt_payments set amount=$1 where receipt_id=$2',[amount,id]);
+    try {
+      await block.query('begin');
+      await block.query(`select pg_advisory_xact_lock(hashtextextended('sales.payment_mismatch:'||$1::bigint,0))`,[id]);
+      await set(600);
+      await block.query('commit');
+      await set(610);
+      assert.deepEqual(await rows(),[]);
+      await set(700);
+      await db.exec(`create function sales_work_private.qa_drop_incident() returns trigger language plpgsql
+        as $$ begin raise exception 'synthetic unavailable incident'; end $$;
+        create trigger qa_drop_incident before insert on sales_work_private.incidents
+        for each row execute function sales_work_private.qa_drop_incident()`);
+      await set(615);
+      await db.exec('drop trigger qa_drop_incident on sales_work_private.incidents');
+      await set(617);
+      assert.deepEqual(await rows(),[]);
+      await set(700);
+      await block.query('begin');
+      await block.query('select pg_advisory_xact_lock(20261126,1)');
+      await set(620);
+      assert.deepEqual(await rows(),[]);
+      const [{generation}]=(await db.query(`select generation from sales_work_private.incidents where
+        type_code=$1 and subject_id=$2 and resolved_at is null`,[payment,String(id)])).rows;
+      await block.query('commit');
+      await set(630);
+      assert.match((await rows())[0].dedupe_key,new RegExp(generation+'$'));
+      await set(700);
+      await set(640);
+      assert.deepEqual((await rows()).map(e=>e.status),['resolved','open']);
+    } finally {
+      await block.query('rollback');
+    }
+  });
+
+  await t.test('new Ledger reason stays in the existing day generation until both reasons clear',async()=>{
+    const day=historical.clean;
+    const rows=async()=>(await events(db,close)).filter(e=>e.subject_id===day);
+    const key=`pos:${day}:cash`;
+    const ledgerAmount=sign=>ledgerChange(db,day,()=>db.query(
+      'update ledger_transactions set amount=amount+$2 where source_key=$1',[key,sign]));
+    const last=(await rows()).at(-1);
+    await ledgerAmount(1);
+    await db.query('update pos_sales_receipts set is_canceled=true where id=12201');
+    await observe(db,day,await probe(db,day),(await sqlSource(db,day)).sourceSnapshot);
+    const carrying=(await rows()).at(-1);
+    assert.equal(carrying.id,last.id);
+    assert.equal(carrying.status,'open');
+    await ledgerAmount(-1);
+    assert.equal((await rows()).at(-1).status,'resolved');
   });
 });

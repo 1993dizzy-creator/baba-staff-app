@@ -1680,7 +1680,7 @@ export async function savePayments(
   snapshotReceiptRefIds = Array.from(
     new Set(rows.map((row) => row.receipt_ref_id))
   ),
-  context: { syncRunId?: number | null } = {}
+  context: { syncRunId?: number | null; collectionComplete?: boolean } = {}
 ) {
   const emptyTiming = {
     reconcilePaymentsMs: 0,
@@ -1737,6 +1737,19 @@ export async function savePayments(
       uniqueConflict: error.code === "23505",
       sqlState: /^[A-Z0-9]{5}$/.test(error.code || "") ? error.code : null,
     };
+    if (context.collectionComplete && context.syncRunId && diagnostic.sqlState === "22023"
+      && diagnostic.failureType === "payment_snapshot_amount_mismatch" && diagnostic.receiptRefId) {
+      const rejected = rowsByReceiptRefId.get(diagnostic.receiptRefId);
+      if (rejected?.length && rejected.length <= 64) {
+        try {
+          // A separate transaction can persist a witness after reconciliation
+          // rolled back. The database verifies the original source independently.
+          await supabaseServer.rpc("sales_work_record_collection_rejection_v1", {
+            p_run: context.syncRunId, p_ref: diagnostic.receiptRefId, p_rows: rejected,
+          }).abortSignal(AbortSignal.timeout(350));
+        } catch { /* Preserve the original sync failure, including on older DBs. */ }
+      }
+    }
     throw new Error(`Failed to reconcile sales payments: ${JSON.stringify(diagnostic)}`);
   }
 

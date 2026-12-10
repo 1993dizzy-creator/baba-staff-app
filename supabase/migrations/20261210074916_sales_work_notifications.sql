@@ -45,6 +45,28 @@ alter table sales_work_private.payment_baselines enable row level security;
 create index sales_work_incomplete_payment_idx on sales_work_private.payment_baselines(business_date)
   where expected is null;
 
+create table sales_work_private.collection_payment_evidence (
+  run_id bigint not null references public.pos_sales_sync_runs(id) on delete cascade,
+  receipt_id bigint not null references public.pos_sales_receipts(id) on delete cascade,
+  header_tag text not null,
+  source_synced_at timestamptz,
+  rejected boolean not null,
+  occurred_at timestamptz not null,
+  policy_revision integer,
+  audience jsonb,
+  primary key(run_id,receipt_id)
+);
+alter table sales_work_private.collection_payment_evidence enable row level security;
+create index sales_work_collection_receipt_idx on sales_work_private.collection_payment_evidence(receipt_id,run_id desc)
+  where rejected;
+
+create table sales_work_private.collection_epochs (
+  run_id bigint primary key references public.pos_sales_sync_runs(id) on delete cascade,
+  revision integer not null,
+  audience jsonb not null
+);
+alter table sales_work_private.collection_epochs enable row level security;
+
 create function sales_work_private.is_sales_type(p_type text) returns boolean
 language sql immutable set search_path=pg_catalog as $$
   select coalesce(p_type in ('sales.payment_mismatch','sales.business_day_close_blocked'),false)
@@ -76,7 +98,7 @@ language sql stable set search_path=pg_catalog as $$
     r.raw_json->'Payments',r.raw_json->'payments')::text,'UTF8')),'hex')
 $$;
 
-create function sales_work_private.payment_fact(p_receipt bigint) returns boolean
+create function sales_work_private.payment_fact(p_receipt bigint,p_running_ok boolean default false) returns boolean
 language plpgsql stable set search_path=pg_catalog as $$
 declare r public.pos_sales_receipts%rowtype; expected numeric[]; actual numeric[]; rows jsonb; wrong_date boolean;
 begin
@@ -86,11 +108,19 @@ begin
   if r.payment_status is distinct from 3 or r.final_amount is null or r.final_amount<0
     or r.final_amount<>trunc(r.final_amount) or r.inventory_deduction_processing_paused is true
     or r.inventory_deduction_processing_error='admin_edit_failed'
-    or exists(select 1 from public.pos_sales_sync_runs where business_date=r.business_date
-      and source='cukcuk' and status='running') then return null; end if;
+    or (not p_running_ok and exists(select 1 from public.pos_sales_sync_runs where business_date=r.business_date
+      and source='cukcuk' and status='running')) then return null; end if;
   select b.expected into expected from sales_work_private.payment_baselines b where b.receipt_id=p_receipt
     and b.header_tag=sales_work_private.receipt_header(r);
-  if expected is null then return null; end if;
+  if expected is null then
+    if not p_running_ok and r.source='cukcuk' and r.is_modified is not true and exists(
+      select 1 from sales_work_private.collection_payment_evidence e
+      join public.pos_sales_sync_runs run on run.id=e.run_id and run.status='failed'
+      where e.receipt_id=r.id and e.header_tag=sales_work_private.receipt_header(r) and e.rejected
+        and e.source_synced_at is not distinct from r.synced_at
+    ) then return true; end if;
+    return null;
+  end if;
   select coalesce(jsonb_agg(jsonb_build_object('payment_type',p.payment_type,'payment_name',p.payment_name,
     'card_name',p.card_name,'amount',p.amount)),'[]'::jsonb),
     bool_or(p.business_date is distinct from r.business_date) into rows,wrong_date
@@ -151,12 +181,14 @@ create table sales_work_private.day_changes (
   occurred_at timestamptz not null,
   policy_revision integer,
   audience jsonb,
+  delta numeric[],
   primary key (business_date,changed_xid)
 );
 alter table sales_work_private.day_changes enable row level security;
 alter table sales_work_private.incidents add column checked_xid xid8,
   add column checked_snapshot pg_snapshot, add column audience jsonb,
-  add column recovery_attempted boolean not null default false, add column source_change_xid xid8;
+  add column recovery_attempted boolean not null default false, add column source_change_xid xid8,
+  add column ledger_proved boolean not null default false, add column clean_source boolean not null default false;
 create index sales_work_incidents_date_idx on sales_work_private.incidents(type_code,business_date,subject_id)
   where resolved_at is null;
 create index sales_work_day_changes_closure_idx on sales_work_private.day_changes(closure_id,changed_xid);
@@ -170,7 +202,7 @@ begin
     return not sales_work_private.sync_running(s.business_date) and sales_work_private.has_pending(s.business_date);
   end if;
   if s.reason='ledger_amount' then return sales_work_private.ledger_fact(s.business_date,s.closure_id); end if;
-  if sales_work_private.ledger_fact(s.business_date,s.closure_id) is true then return true; end if;
+  if s.ledger_proved and sales_work_private.ledger_fact(s.business_date,s.closure_id) is true then return true; end if;
   return s.checked_snapshot is not null and exists(select 1 from sales_work_private.day_changes d
       where d.business_date=s.business_date and d.closure_id=s.closure_id and d.changed_xid=s.source_change_xid)
     and not exists(select 1 from sales_work_private.day_changes d
@@ -203,6 +235,101 @@ language sql stable set search_path=pg_catalog as $$
       and notification_private.can_see(nt.access_roles,true,true,p.rules,a.id,a.role,a.part)
     limit 129) recipients
 $$;
+
+create function sales_work_private.capture_collection_epoch() returns trigger
+language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
+declare revision integer; recipients jsonb;
+begin
+  select p.revision into revision from notification_private.policies p
+  where p.type_code='sales.payment_mismatch' and p.enabled
+    and p.updated_at<=transaction_timestamp() for share nowait;
+  if revision is not null then recipients:=sales_work_private.audience_for('sales.payment_mismatch'); end if;
+  if recipients is not null then
+    insert into sales_work_private.collection_epochs values(new.id,revision,recipients);
+  end if;
+  return null;
+exception when others then
+  raise warning 'Sales collection policy epoch unavailable (%)',sqlstate;
+  return null;
+end $$;
+create trigger sales_work_capture_collection_epoch after insert on public.pos_sales_sync_runs
+for each row when (new.status='running' and new.source='cukcuk')
+execute function sales_work_private.capture_collection_epoch();
+
+create function sales_work_private.stamp_collection(p_run bigint,p_receipt bigint,p_tag text,p_rejected boolean)
+returns void language sql set search_path=pg_catalog set lock_timeout='40ms' as $$
+  insert into sales_work_private.collection_payment_evidence
+  select p_run,p_receipt,p_tag,r.synced_at,p_rejected,run.started_at,e.revision,e.audience
+  from public.pos_sales_sync_runs run left join sales_work_private.collection_epochs e on e.run_id=p_run
+  join public.pos_sales_receipts r on r.id=p_receipt
+  where run.id=p_run and run.status='running' and run.started_at is not null and p_tag is not null
+  on conflict do nothing;
+$$;
+
+-- Called separately after the ordinary RPC has rolled back. The error only
+-- selects a candidate. Re-prove the economics from the committed receipt and
+-- strongly identified native rows before accepting a witness for the running run.
+create function public.sales_work_record_collection_rejection_v1(p_run bigint,p_ref text,p_rows jsonb)
+returns void language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
+declare run public.pos_sales_sync_runs%rowtype; r public.pos_sales_receipts%rowtype;
+  native_rows jsonb; supplied_rows jsonb; values_by_bucket numeric[]; native_final text;
+begin
+  if jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) not between 1 and 64
+    or pg_column_size(p_rows)>131072 then return; end if;
+  select * into run from public.pos_sales_sync_runs where id=p_run and status='running' and source='cukcuk';
+  if not found or run.started_at<now()-interval '15 minutes' then return; end if;
+  select * into strict r from public.pos_sales_receipts where source='cukcuk' and ref_id=p_ref
+    and business_date=run.business_date and payment_status=3 and is_canceled is not true
+    and is_modified is not true and synced_at>=run.started_at for share nowait;
+  if r.final_amount is null or r.final_amount<0 or r.final_amount<>trunc(r.final_amount) then return; end if;
+  native_final:=coalesce(r.raw_json->>'FinalAmount',r.raw_json->>'TotalAmount');
+  if native_final is null or native_final !~ '^[0-9]{1,15}(\.0{1,6})?$'
+    or native_final::numeric<>r.final_amount then return; end if;
+  native_rows:=coalesce(r.raw_json->'SAInvoicePayments',r.raw_json->'saInvoicePayments',
+    r.raw_json->'Payments',r.raw_json->'payments');
+  select jsonb_agg(value->'raw_json' order by ordinal) into supplied_rows
+  from jsonb_array_elements(p_rows) with ordinality as x(value,ordinal);
+  if native_rows is distinct from supplied_rows or exists(select 1 from jsonb_each(r.raw_json) f
+    where key in ('SAInvoicePayments','saInvoicePayments','Payments','payments') and value<>native_rows)
+  then return; end if;
+  if exists(
+    select 1 from jsonb_array_elements(p_rows) x
+    cross join lateral (select coalesce(x#>>'{raw_json,Amount}',x#>>'{raw_json,amount}') raw_amount) a
+    where x->>'receipt_ref_id' is distinct from p_ref or x->>'source' is distinct from 'cukcuk'
+      or (x->>'synced_at')::timestamptz is distinct from r.synced_at
+      or case when a.raw_amount ~ '^[0-9]{1,15}(\.0{1,6})?$'
+        then a.raw_amount::numeric is distinct from (x->>'amount')::numeric else true end
+      or (x#>>'{raw_json,Amount}' is not null and x#>>'{raw_json,amount}' is not null
+        and x#>>'{raw_json,Amount}' is distinct from x#>>'{raw_json,amount}')
+  ) then return; end if;
+  -- Restrict rejection evidence to explicit, unique provider identities. The
+  -- original reconciler continues handling its broader legacy identity contract.
+  if exists(
+    with incoming as (
+      select lower(btrim(coalesce(x#>>'{raw_json,SAInvoicePaymentID}',x#>>'{raw_json,SAInvoicePaymentId}',
+        x#>>'{raw_json,saInvoicePaymentID}',x#>>'{raw_json,saInvoicePaymentId}'))) id,
+        coalesce((x->>'payment_type')::integer,-1) method,
+        coalesce(x->>'payment_name','') name,coalesce(x->>'card_name','') card
+      from jsonb_array_elements(p_rows) x
+    ), existing as (
+      select source,lower(btrim(coalesce(raw_json->>'SAInvoicePaymentID',raw_json->>'SAInvoicePaymentId',
+        raw_json->>'saInvoicePaymentID',raw_json->>'saInvoicePaymentId'))) id
+      from public.pos_sales_receipt_payments where receipt_id=r.id limit 65
+    )
+    select 1 from incoming group by id having id is null or id='' or count(*)>1
+    union all select 1 from incoming group by method,name,card having count(*)>1
+    union all select 1 from existing where source is distinct from 'cukcuk' or id is null or id=''
+    union all select 1 from existing group by id having count(*)>1
+    union all select 1 from existing having count(*)>64
+  ) then return; end if;
+  values_by_bucket:=sales_work_private.payment_buckets(p_rows);
+  if values_by_bucket is null or values_by_bucket[1]=r.final_amount then return; end if;
+  perform sales_work_private.stamp_collection(p_run,r.id,sales_work_private.receipt_header(r),true);
+exception when others then
+  raise warning 'Sales collection rejection evidence unavailable (%)',sqlstate;
+end $$;
+revoke all on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb) from public,anon,authenticated;
+grant execute on function public.sales_work_record_collection_rejection_v1(bigint,text,jsonb) to service_role;
 
 create function sales_work_private.recipient_current(p_type text,p_subject text,p_key text,p_user bigint,p_epoch text)
 returns boolean language sql stable set search_path=pg_catalog as $$
@@ -242,10 +369,12 @@ begin
   end if;
   if s.generation is not null then
     -- Follow the latest proof within the same unresolved economic incident.
-    if s.reason is distinct from 'financial_drift' or p_reason is distinct from 'ledger_amount' then
+    if s.reason='financial_drift' and p_reason='ledger_amount' then
+      update sales_work_private.incidents set ledger_proved=true where generation=s.generation returning * into s;
+    else
       update sales_work_private.incidents set checked_xid=pg_current_xact_id(),
         checked_snapshot=coalesce(p_snapshot,pg_current_snapshot()),closure_id=p_closure,reason=p_reason,
-        source_change_xid=proof
+        source_change_xid=proof,ledger_proved=ledger_proved or p_reason='ledger_amount'
         where generation=s.generation returning * into s;
     end if;
     if s.notification_id is not null or s.recovery_attempted or s.policy_revision is null
@@ -266,11 +395,11 @@ begin
     recipients:=case when p_since is null then sales_work_private.audience_for(p_type) else p_audience end;
   end if;
   insert into sales_work_private.incidents(type_code,subject_id,business_date,occurred_at,reason,closure_id,
-    policy_revision,checked_xid,checked_snapshot,audience,close_sync_run_id,close_check_id,source_change_xid)
+    policy_revision,checked_xid,checked_snapshot,audience,close_sync_run_id,close_check_id,source_change_xid,ledger_proved)
   values(p_type,p_subject,p_date,coalesce(p_since,transaction_timestamp()),p_reason,p_closure,
     case when policy.enabled and policy.updated_at<=coalesce(p_since,transaction_timestamp())
       and recipients is not null and (p_since is null or p_revision=policy.revision) then policy.revision end,
-    pg_current_xact_id(),coalesce(p_snapshot,pg_current_snapshot()),recipients,p_sync_run,p_close_check,proof)
+    pg_current_xact_id(),coalesce(p_snapshot,pg_current_snapshot()),recipients,p_sync_run,p_close_check,proof,p_reason='ledger_amount')
   returning * into s;
   end if;
   if s.policy_revision is null then return; end if;
@@ -334,18 +463,28 @@ begin
   values (p_receipt,v_date,v_expected,tag)
   on conflict(receipt_id) do update set expected=excluded.expected,business_date=excluded.business_date,
     header_tag=excluded.header_tag;
-  if v_expected is not null then perform sales_work_private.resolve_pending_if_clear(v_date); end if;
+  if v_expected is not null then
+    perform sales_work_private.resolve_pending_if_clear(v_date);
+    perform sales_work_private.queue_payment(p_receipt,v_date,true);
+  end if;
 exception when others then
   raise warning 'Sales reconciliation evidence unavailable (%)',sqlstate;
 end $$;
 
-create function sales_work_private.mark_day(p_date date) returns void
+create function sales_work_private.add_amounts(a numeric[],b numeric[],p_sign integer default 1)
+returns numeric[] language sql immutable strict set search_path=pg_catalog as $$
+  select array[a[1]+b[1]*p_sign,a[2]+b[2]*p_sign,a[3]+b[3]*p_sign,a[4]+b[4]*p_sign,a[5]+b[5]*p_sign]
+$$;
+
+create function sales_work_private.mark_day(p_date date,p_delta numeric[]) returns void
 language plpgsql set search_path=pg_catalog as $$
 declare v_close bigint; revision integer; audience jsonb;
 begin
   v_close:=sales_work_private.latest_close(p_date);
-  if v_close is null or exists(select 1 from sales_work_private.day_changes
-    where business_date=p_date and changed_xid=pg_current_xact_id_if_assigned()) then return; end if;
+  if v_close is null then return; end if;
+  update sales_work_private.day_changes set delta=sales_work_private.add_amounts(delta,p_delta)
+  where business_date=p_date and changed_xid=pg_current_xact_id_if_assigned();
+  if found then return; end if;
   begin
     select p.revision into revision from notification_private.policies p
       where p.type_code='sales.business_day_close_blocked' and p.enabled
@@ -356,13 +495,28 @@ begin
   exception when lock_not_available then revision:=null;
   end;
   insert into sales_work_private.day_changes values
-    (p_date,pg_current_xact_id(),v_close,transaction_timestamp(),revision,audience);
+    (p_date,pg_current_xact_id(),v_close,transaction_timestamp(),revision,audience,p_delta);
 end
+$$;
+
+create function sales_work_private.receipt_amounts(r public.pos_sales_receipts) returns numeric[]
+language sql stable set search_path=pg_catalog as $$
+  select case when r.payment_status is distinct from 3 or r.is_canceled is true then array[0,0,0,0,0]::numeric[]
+    when r.final_amount is not null and v is not null and not wrong_date
+      then array[r.final_amount,v[2],v[3],v[4],v[5]]
+    end
+  from (
+    select sales_work_private.payment_buckets(coalesce(jsonb_agg(jsonb_build_object(
+      'amount',p.amount,'payment_type',p.payment_type,'payment_name',p.payment_name,'card_name',p.card_name)),'[]')) v,
+      coalesce(bool_or(p.business_date is distinct from r.business_date),false) wrong_date
+    from (select * from public.pos_sales_receipt_payments where receipt_id=r.id limit 65) p
+  ) current
 $$;
 
 create function sales_work_private.receipt_change() returns trigger
 language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
-declare r public.pos_sales_receipts%rowtype;
+declare r public.pos_sales_receipts%rowtype; amount_delta numeric[];
+  zero constant numeric[]:=array[0,0,0,0,0]::numeric[];
 begin
   r:=case when tg_op='DELETE' then old else new end;
   if tg_op='UPDATE' and
@@ -372,8 +526,24 @@ begin
     (new.business_date,new.payment_status,new.is_canceled,new.final_amount,new.revision,new.is_modified,
       new.raw_json->'SAInvoicePayments',new.raw_json->'saInvoicePayments',new.raw_json->'Payments',new.raw_json->'payments')
     then return null; end if;
-  if tg_op='UPDATE' then
-    if old.business_date is distinct from new.business_date then perform sales_work_private.mark_day(old.business_date); end if;
+  if tg_op='UPDATE' and old.business_date is not distinct from new.business_date
+    and (old.payment_status=3 and old.is_canceled is not true) is not distinct from
+      (new.payment_status=3 and new.is_canceled is not true) then
+    amount_delta:=case when r.payment_status=3 and r.is_canceled is not true then
+      array[new.final_amount-old.final_amount,0,0,0,0] else zero end;
+    if amount_delta[1] is null then amount_delta:=null; end if;
+    perform sales_work_private.mark_day(r.business_date,amount_delta);
+  else
+    if tg_op<>'INSERT' and sales_work_private.latest_close(old.business_date) is not null then
+      -- On receipt deletion, cascading payment deletes may already have run.
+      -- Without the former paid allocation the historical proof stays unknown.
+      perform sales_work_private.mark_day(old.business_date,sales_work_private.add_amounts(zero,
+        case when tg_op='DELETE' and old.payment_status=3 and old.is_canceled is not true
+          then null else sales_work_private.receipt_amounts(old) end,-1));
+    end if;
+    if tg_op<>'DELETE' and sales_work_private.latest_close(new.business_date) is not null then
+      perform sales_work_private.mark_day(new.business_date,sales_work_private.receipt_amounts(new));
+    end if;
   end if;
   if tg_op<>'DELETE' and r.payment_status=3 and r.is_canceled is not true then
     insert into sales_work_private.payment_baselines(receipt_id,business_date,expected)
@@ -382,7 +552,6 @@ begin
   elsif tg_op='UPDATE' then
     delete from sales_work_private.payment_baselines where receipt_id=r.id;
   end if;
-  perform sales_work_private.mark_day(r.business_date);
   if tg_op='DELETE' or r.is_canceled is true then
     perform sales_work_private.observe('sales.payment_mismatch',r.id::text,r.business_date,'payment',null,false);
   end if;
@@ -397,19 +566,34 @@ exception when others then
   return null;
 end $$;
 
+create function sales_work_private.movement_amounts(p public.pos_sales_receipt_payments) returns numeric[]
+language sql stable set search_path=pg_catalog as $$
+  select case when r.payment_status is distinct from 3 or r.is_canceled is true then array[0,0,0,0,0]::numeric[]
+    when r.business_date=p.business_date and bucket is not null and p.amount is not null and p.amount>=0 then
+      array[0,case when bucket='cash' then p.amount else 0 end,
+        case when bucket='transfer' then p.amount else 0 end,case when bucket='card' then p.amount else 0 end,
+        case when bucket='other' then p.amount else 0 end]
+    end
+  from public.pos_sales_receipts r
+  cross join lateral (select pos_sales_close_private.payment_bucket(p.payment_type,p.payment_name,p.card_name) bucket) b
+  where r.id=p.receipt_id
+$$;
+
 create function sales_work_private.payment_changed() returns trigger
 language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
-declare p public.pos_sales_receipt_payments%rowtype;
+declare zero constant numeric[]:=array[0,0,0,0,0]::numeric[];
 begin
   if tg_op='UPDATE' and
     (old.receipt_id,old.business_date,old.amount,pos_sales_close_private.payment_bucket(old.payment_type,old.payment_name,old.card_name))
     is not distinct from
     (new.receipt_id,new.business_date,new.amount,pos_sales_close_private.payment_bucket(new.payment_type,new.payment_name,new.card_name))
     then return null; end if;
-  p:=case when tg_op='DELETE' then old else new end;
-  perform sales_work_private.mark_day(p.business_date);
-  if tg_op='UPDATE' and old.business_date is distinct from new.business_date then
-    perform sales_work_private.mark_day(old.business_date);
+  if tg_op<>'INSERT' and sales_work_private.latest_close(old.business_date) is not null then
+    perform sales_work_private.mark_day(old.business_date,
+      sales_work_private.add_amounts(zero,sales_work_private.movement_amounts(old),-1));
+  end if;
+  if tg_op<>'DELETE' and sales_work_private.latest_close(new.business_date) is not null then
+    perform sales_work_private.mark_day(new.business_date,sales_work_private.movement_amounts(new));
   end if;
   return null;
 exception when others then
@@ -417,28 +601,94 @@ exception when others then
   return null;
 end $$;
 
-create function sales_work_private.check_payment(p_receipt bigint,p_date date) returns void
+create function sales_work_private.check_payment(p_receipt bigint,p_date date,p_allow_new boolean default true) returns void
 language plpgsql set search_path=pg_catalog set lock_timeout='40ms' as $$
+declare run_id bigint; known sales_work_private.collection_payment_evidence%rowtype; tag text;
 begin
-  if not exists(select 1 from sales_work_private.payment_baselines where receipt_id=p_receipt) then return; end if;
+  if sales_work_private.sync_running(p_date) then
+    if p_allow_new and sales_work_private.payment_fact(p_receipt,true) is true then
+      select case when count(*)=1 then min(id) end into run_id from (
+        select id from public.pos_sales_sync_runs where business_date=p_date and source='cukcuk' and status='running' limit 2
+      ) running;
+      if run_id is not null then
+        select sales_work_private.receipt_header(r) into tag from public.pos_sales_receipts r where id=p_receipt;
+        perform sales_work_private.stamp_collection(run_id,p_receipt,tag,false);
+      end if;
+    end if;
+    return;
+  end if;
+  select e.* into known from sales_work_private.collection_payment_evidence e
+  join public.pos_sales_receipts r on r.id=e.receipt_id and e.header_tag=sales_work_private.receipt_header(r)
+    and e.source_synced_at is not distinct from r.synced_at
+  join public.pos_sales_sync_runs run on run.id=e.run_id
+    and (e.rejected and run.status='failed' or not e.rejected and run.status='success' and run.source_complete is true)
+  where e.receipt_id=p_receipt and not exists (
+    select 1 from sales_work_private.incidents s where s.type_code='sales.payment_mismatch'
+      and s.subject_id=p_receipt::text and s.resolved_at>=e.occurred_at
+  ) order by e.run_id limit 1;
+  if not p_allow_new and known.run_id is null and not exists(
+    select 1 from sales_work_private.incidents where type_code='sales.payment_mismatch'
+      and subject_id=p_receipt::text and resolved_at is null
+  ) then return; end if;
   perform sales_work_private.observe('sales.payment_mismatch',p_receipt::text,p_date,'payment',null,
-    sales_work_private.payment_fact(p_receipt));
+    sales_work_private.payment_fact(p_receipt),known.occurred_at,known.policy_revision,known.audience,
+    p_sync_run=>known.run_id);
 exception when others then
   raise warning 'Sales payment work check unavailable (%)',sqlstate;
 end $$;
 
-create function sales_work_private.payment_committed() returns trigger
+create table sales_work_private.payment_checks (
+  writer xid8 not null,
+  receipt_id bigint not null,
+  business_date date not null,
+  allow_new boolean not null,
+  primary key(writer,receipt_id)
+);
+alter table sales_work_private.payment_checks enable row level security;
+
+create function sales_work_private.queue_payment(p_receipt bigint,p_date date,p_authoritative boolean default false)
+returns void language plpgsql set search_path=pg_catalog set lock_timeout='40ms' as $$
+begin
+  if p_receipt is null or p_date is null then return; end if;
+  if p_authoritative then
+    update sales_work_private.payment_checks set allow_new=true
+    where writer=pg_current_xact_id_if_assigned() and receipt_id=p_receipt;
+    if found then return; end if;
+  elsif exists(select 1 from sales_work_private.payment_checks
+    where writer=pg_current_xact_id_if_assigned() and receipt_id=p_receipt) then return;
+  elsif not exists(select 1 from sales_work_private.payment_baselines where receipt_id=p_receipt and expected is not null)
+    and not exists(select 1 from sales_work_private.incidents where type_code='sales.payment_mismatch'
+      and subject_id=p_receipt::text and resolved_at is null) then return;
+  end if;
+  if not pg_try_advisory_xact_lock(hashtextextended('sales.payment_mismatch:'||p_receipt,0)) then return; end if;
+  insert into sales_work_private.payment_checks values(pg_current_xact_id(),p_receipt,p_date,
+    p_authoritative or sales_work_private.payment_fact(p_receipt,true) is false);
+exception when others then
+  raise warning 'Sales payment precursor unavailable (%)',sqlstate;
+end $$;
+
+create function sales_work_private.payment_before() returns trigger
 language plpgsql security definer set search_path=pg_catalog as $$
 begin
   if tg_op='UPDATE' and
     (old.receipt_id,old.business_date,old.amount,pos_sales_close_private.payment_bucket(old.payment_type,old.payment_name,old.card_name))
     is not distinct from
     (new.receipt_id,new.business_date,new.amount,pos_sales_close_private.payment_bucket(new.payment_type,new.payment_name,new.card_name))
-    then return null; end if;
-  if tg_op<>'INSERT' then perform sales_work_private.check_payment(old.receipt_id,old.business_date); end if;
+    then return new; end if;
+  if tg_op<>'INSERT' then perform sales_work_private.queue_payment(old.receipt_id,old.business_date); end if;
   if tg_op='INSERT' or (tg_op='UPDATE' and old.receipt_id is distinct from new.receipt_id) then
-    perform sales_work_private.check_payment(new.receipt_id,new.business_date);
+    perform sales_work_private.queue_payment(new.receipt_id,new.business_date);
   end if;
+  return case when tg_op='DELETE' then old else new end;
+end $$;
+
+create function sales_work_private.payment_committed() returns trigger
+language plpgsql security definer set search_path=pg_catalog as $$
+declare allowed boolean;
+begin
+  delete from sales_work_private.payment_checks where writer=new.writer and receipt_id=new.receipt_id
+  returning allow_new into allowed;
+  if found then perform sales_work_private.check_payment(new.receipt_id,new.business_date,allowed); end if;
   return null;
 end $$;
 
@@ -447,7 +697,9 @@ create trigger sales_work_receipt_change after insert or delete or
 for each row execute function sales_work_private.receipt_change();
 create trigger sales_work_payment_change after insert or update or delete on public.pos_sales_receipt_payments
 for each row execute function sales_work_private.payment_changed();
-create constraint trigger sales_work_payment_committed after insert or update or delete on public.pos_sales_receipt_payments
+create trigger sales_work_payment_before before insert or update or delete on public.pos_sales_receipt_payments
+for each row execute function sales_work_private.payment_before();
+create constraint trigger sales_work_payment_committed after insert on sales_work_private.payment_checks
 deferrable initially deferred for each row execute function sales_work_private.payment_committed();
 
 create function sales_work_private.amounts(p_snapshot jsonb) returns numeric[]
@@ -522,12 +774,20 @@ create function sales_work_private.reconcile_open_payments() returns trigger
 language plpgsql security definer set search_path=pg_catalog as $$
 declare work record;
 begin
-  perform sales_work_private.resolve_pending_if_clear(new.business_date);
+  if new.status='success' and new.source_complete is true then
+    perform sales_work_private.resolve_pending_if_clear(new.business_date);
+  end if;
+  for work in select receipt_id from sales_work_private.collection_payment_evidence
+    where run_id=new.id and rejected=(new.status='failed') order by receipt_id limit 8
+  loop
+    perform sales_work_private.check_payment(work.receipt_id,new.business_date,false);
+  end loop;
+  if new.status<>'success' or new.source_complete is not true then return null; end if;
   for work in select subject_id from sales_work_private.incidents
     where type_code='sales.payment_mismatch' and business_date=new.business_date and resolved_at is null
     order by subject_id limit 8
   loop
-    perform sales_work_private.check_payment(work.subject_id::bigint,new.business_date);
+    perform sales_work_private.check_payment(work.subject_id::bigint,new.business_date,false);
   end loop;
   return null;
 exception when others then
@@ -535,8 +795,8 @@ exception when others then
   return null;
 end $$;
 create trigger sales_work_sync_completed after update of status on public.pos_sales_sync_runs
-for each row when (old.status='running' and new.status='success' and new.source='cukcuk'
-  and new.source_complete is true and new.error_message is null)
+for each row when (old.status='running' and new.source='cukcuk' and
+  (new.status='failed' or new.status='success' and new.source_complete is true and new.error_message is null))
 execute function sales_work_private.reconcile_open_payments();
 
 -- If each changed receipt's closure allocation equals the independent reconciled
@@ -566,12 +826,27 @@ $$;
 
 -- Use the validated source already available to the close writer. A stale check
 -- or a supplied error string cannot create an occurrence.
+create function sales_work_private.clear_financial(p_date date,p_close bigint,p_clean boolean,p_ledger boolean)
+returns void language plpgsql set search_path=pg_catalog as $$
+declare s sales_work_private.incidents%rowtype;
+begin
+  select * into s from sales_work_private.incidents where type_code='sales.business_day_close_blocked'
+    and subject_id=p_date::text and closure_id=p_close and reason='financial_drift' and resolved_at is null;
+  if not found then return; end if;
+  update sales_work_private.incidents set clean_source=p_clean where generation=s.generation;
+  if s.ledger_proved and p_ledger is true then
+    update sales_work_private.incidents set reason='ledger_amount',source_change_xid=null where generation=s.generation;
+  elsif not s.ledger_proved or p_ledger is false then
+    perform sales_work_private.observe(s.type_code,p_date::text,p_date,'financial_drift',p_close,false);
+  end if;
+end $$;
+
 create function sales_work_private.check_close(p_date date,p_result text,p_snapshot jsonb,p_closure bigint,
   p_fence pg_snapshot default null,p_sync_run bigint default null,p_close_check bigint default null)
 returns void language plpgsql set search_path=pg_catalog set lock_timeout='40ms' as $$
 declare closed_snapshot jsonb; actual numeric[]; expected numeric[]; problem boolean;
   kind text; t constant text:='sales.business_day_close_blocked';
-  v_since timestamptz; v_revision integer; v_audience jsonb;
+  v_since timestamptz; v_revision integer; v_audience jsonb; v_delta numeric[];
 begin
   if p_result='pending_payment' then
     if sales_work_private.latest_close(p_date) is null and sales_work_private.has_pending(p_date)
@@ -582,6 +857,7 @@ begin
     return;
   end if;
   if p_closure is null or p_closure is distinct from sales_work_private.latest_close(p_date) then return; end if;
+  if not pg_try_advisory_xact_lock(hashtextextended(t||':'||p_date,0)) then return; end if;
   if p_result in ('closed','reclosed','already_closed') then
     if sales_work_private.ledger_fact(p_date,p_closure) is false then
       perform sales_work_private.observe(t,p_date::text,p_date,'ledger_amount',p_closure,false);
@@ -591,19 +867,21 @@ begin
   if exists(select 1 from sales_work_private.payment_baselines b where b.business_date=p_date and b.expected is null)
     or sales_work_private.sync_running(p_date)
   then return; end if;
-  select c.source_snapshot into closed_snapshot from public.pos_sales_business_day_closures c
-    join notification_private.types nt on nt.code=t and c.closed_at>=nt.created_at where c.id=p_closure;
+  select c.source_snapshot into closed_snapshot from public.pos_sales_business_day_closures c where c.id=p_closure;
   expected:=sales_work_private.amounts(closed_snapshot); actual:=sales_work_private.amounts(p_snapshot);
   if expected is null or actual is null then return; end if;
   problem:=sales_work_private.ledger_fact(p_date,p_closure);
   if actual<>expected then
-    if problem is false and actual[1]=expected[1] and jsonb_array_length(closed_snapshot->'payments')<=512
+    if actual[1]=expected[1] and jsonb_array_length(closed_snapshot->'payments')<=512
       and jsonb_array_length(p_snapshot->'payments')<=512
-      and sales_work_private.same_payment_cause(closed_snapshot,p_snapshot) then return; end if;
+      and sales_work_private.same_payment_cause(closed_snapshot,p_snapshot) then
+      perform sales_work_private.clear_financial(p_date,p_closure,false,problem);
+      return;
+    end if;
     kind:='financial_drift';
-    -- Only post-install closures provide a clean baseline. Conservatively pin
-    -- eligibility to all economic writers since that baseline. A delayed check
-    -- has no authority to reconstruct a missing audience or policy revision.
+    -- For historical closures the committed deltas must explain the entire
+    -- variance from the closed amounts. A preexisting variance stays unknown.
+    -- A delayed check never reconstructs missing policy or audience.
     with changes as materialized (
       select * from sales_work_private.day_changes where closure_id=p_closure
         and occurred_at>greatest(coalesce((
@@ -613,7 +891,7 @@ begin
           order by checked_at desc,id desc limit 1
         ),'-infinity'::timestamptz),coalesce((
           select max(resolved_at) from sales_work_private.incidents
-          where closure_id=p_closure and type_code=t and subject_id=p_date::text and reason='financial_drift'
+          where closure_id=p_closure and type_code=t and subject_id=p_date::text and clean_source and resolved_at is not null
         ),'-infinity'::timestamptz))
       order by changed_xid limit 33
     ), first_change as (
@@ -621,13 +899,23 @@ begin
     )
     select f.occurred_at,case when (select count(*)<=32 and bool_and(
       c.policy_revision is not distinct from f.policy_revision and c.audience=f.audience
-    ) from changes c) then f.policy_revision end,f.audience
-    into v_since,v_revision,v_audience from first_change f;
+    ) from changes c) then f.policy_revision end,f.audience,
+      (select case when count(*)<=32 and count(c.delta)=count(*) then
+        array[sum(c.delta[1]),sum(c.delta[2]),sum(c.delta[3]),sum(c.delta[4]),sum(c.delta[5])] end from changes c)
+    into v_since,v_revision,v_audience,v_delta from first_change f;
     if v_since is null then return; end if;
-  elsif problem then
+    if sales_work_private.add_amounts(actual,v_delta,-1) is distinct from expected then return; end if;
+  else
+    perform sales_work_private.clear_financial(p_date,p_closure,true,problem);
+    if problem is false then
+      perform sales_work_private.observe(t,p_date::text,p_date,'ledger_amount',p_closure,false);
+      return;
+    end if;
+    -- A view may confirm a ledger incident but cannot date an otherwise
+    -- unobserved projection variance. The ledger writer supplies onset proof.
+    if problem is not true or not exists(select 1 from sales_work_private.incidents where type_code=t and subject_id=p_date::text
+      and reason='ledger_amount' and resolved_at is null) then return; end if;
     kind:='ledger_amount';
-  elsif problem is false then
-    perform sales_work_private.observe(t,p_date::text,p_date,'financial_drift',p_closure,false);
   end if;
   if kind is not null then
     perform sales_work_private.observe(t,p_date::text,p_date,kind,p_closure,true,v_since,v_revision,v_audience,
@@ -643,7 +931,6 @@ create function public.sales_work_close_fence_v1(p_actor bigint,p_date date)
 returns jsonb language sql stable security definer set search_path=pg_catalog as $$
   select jsonb_build_object('closureId',c.id::text,'snapshot',pg_current_snapshot()::text)
   from public.pos_sales_business_day_closures c
-  join notification_private.types nt on nt.code='sales.business_day_close_blocked' and c.closed_at>=nt.created_at
   where notification_private.is_policy_admin(p_actor) and c.id=sales_work_private.latest_close(p_date)
     and (exists(select 1 from sales_work_private.day_changes d where d.closure_id=c.id)
       or exists(select 1 from sales_work_private.incidents s where s.type_code='sales.business_day_close_blocked'
@@ -672,37 +959,50 @@ revoke all on function public.sales_work_close_fence_v1(bigint,date),
 grant execute on function public.sales_work_close_fence_v1(bigint,date),
   public.sales_work_close_observe_v1(bigint,date,bigint,pg_snapshot,jsonb) to service_role;
 
+create table sales_work_private.ledger_checks (
+  writer xid8 not null,
+  business_date date not null,
+  closure_id bigint not null,
+  prior_problem boolean,
+  primary key(writer,business_date)
+);
+alter table sales_work_private.ledger_checks enable row level security;
+
+create function sales_work_private.mark_ledger(p_date date) returns void
+language plpgsql set search_path=pg_catalog set lock_timeout='40ms' as $$
+declare close_id bigint;
+begin
+  if exists(select 1 from sales_work_private.ledger_checks where writer=pg_current_xact_id_if_assigned()
+    and business_date=p_date) then return; end if;
+  close_id:=sales_work_private.latest_close(p_date);
+  if close_id is null or not pg_try_advisory_xact_lock(hashtextextended(
+    'sales.business_day_close_blocked:'||p_date,0)) then return; end if;
+  insert into sales_work_private.ledger_checks values
+    (pg_current_xact_id(),p_date,close_id,sales_work_private.ledger_fact(p_date,close_id));
+exception when others then
+  raise warning 'Sales ledger precursor unavailable (%)',sqlstate;
+end $$;
+
 create function sales_work_private.ledger_change_committed() returns trigger
 language plpgsql security definer set search_path=pg_catalog set lock_timeout='40ms' as $$
-declare t public.ledger_transactions%rowtype; v_date date; close_id bigint; problem boolean;
+declare v_date date:=new.business_date; close_id bigint:=new.closure_id; problem boolean;
+  existing sales_work_private.incidents%rowtype;
 begin
-  if tg_table_name='ledger_transactions' then
-    t:=case when tg_op='DELETE' then old else new end;
-    if tg_op='UPDATE' and (old.amount,old.status,old.source_key,old.business_date)
-      is not distinct from (new.amount,new.status,new.source_key,new.business_date) then return null; end if;
-  else
-    if tg_op='UPDATE' and (old.amount,old.transaction_id) is not distinct from (new.amount,new.transaction_id) then return null; end if;
-    select * into t from public.ledger_transactions
-    where id=case when tg_op='DELETE' then old.transaction_id else new.transaction_id end;
-  end if;
-  if t.source_type is distinct from 'pos_sales_daily_payment' then return null; end if;
-  v_date:=t.business_date;
-  close_id:=sales_work_private.latest_close(v_date);
-  if close_id is null or not exists(
-    select 1 from public.pos_sales_business_day_closures c join notification_private.types nt
-    on nt.code='sales.business_day_close_blocked' and c.closed_at>=nt.created_at where c.id=close_id
-  ) then return null; end if;
+  delete from sales_work_private.ledger_checks where writer=new.writer and business_date=v_date;
+  if close_id is distinct from sales_work_private.latest_close(v_date) then return null; end if;
+  select * into existing from sales_work_private.incidents where
+    type_code='sales.business_day_close_blocked' and subject_id=v_date::text and resolved_at is null;
   problem:=sales_work_private.ledger_fact(v_date,close_id);
-  if problem is false and not exists(select 1 from sales_work_private.incidents where
-    type_code='sales.business_day_close_blocked' and subject_id=v_date::text and reason='ledger_amount'
-    and resolved_at is null) then return null; end if;
-  if problem is false and exists (
-    select 1 from sales_work_private.incidents s where s.type_code='sales.business_day_close_blocked'
-      and s.subject_id=v_date::text and s.closure_id=close_id and s.resolved_at is null
-      and exists(select 1 from sales_work_private.day_changes d where d.business_date=v_date
-        and d.changed_xid>=pg_snapshot_xmin(s.checked_snapshot)
-        and not pg_visible_in_snapshot(d.changed_xid,s.checked_snapshot))
-  ) then return null; end if;
+  if problem is true and new.prior_problem is not false then return null; end if;
+  if problem is false and existing.reason='financial_drift' then
+    update sales_work_private.incidents set ledger_proved=false where generation=existing.generation;
+    return null;
+  end if;
+  if problem is false and (existing.reason is distinct from 'ledger_amount' or exists(
+    select 1 from sales_work_private.day_changes d where d.business_date=v_date
+      and d.changed_xid>=pg_snapshot_xmin(existing.checked_snapshot)
+      and not pg_visible_in_snapshot(d.changed_xid,existing.checked_snapshot)
+  )) then return null; end if;
   perform sales_work_private.observe('sales.business_day_close_blocked',v_date::text,
     v_date,'ledger_amount',close_id,problem);
   return null;
@@ -711,16 +1011,7 @@ exception when others then
   return null;
 end $$;
 
-create constraint trigger sales_work_ledger_transaction_insert after insert on public.ledger_transactions
-deferrable initially deferred for each row when (new.source_type='pos_sales_daily_payment')
-execute function sales_work_private.ledger_change_committed();
-create constraint trigger sales_work_ledger_transaction_update after update on public.ledger_transactions
-deferrable initially deferred for each row when (new.source_type='pos_sales_daily_payment' or old.source_type='pos_sales_daily_payment')
-execute function sales_work_private.ledger_change_committed();
-create constraint trigger sales_work_ledger_transaction_delete after delete on public.ledger_transactions
-deferrable initially deferred for each row when (old.source_type='pos_sales_daily_payment')
-execute function sales_work_private.ledger_change_committed();
-create constraint trigger sales_work_ledger_movement after insert or update or delete on public.ledger_movements
+create constraint trigger sales_work_ledger_commit after insert on sales_work_private.ledger_checks
 deferrable initially deferred for each row execute function sales_work_private.ledger_change_committed();
 
 create function public.notification_sales_push_ready_v1(p_delivery_id bigint,p_claim_token uuid)
@@ -757,6 +1048,46 @@ do $install$
 declare change record; definition text;
 begin
   for change in select * from (values
+    ('pos_sales_close_private.transaction_guard()',
+      $old$    perform pos_sales_close_private.assert_projection_allowed(old.business_date);$old$,
+      $new$    perform pos_sales_close_private.assert_projection_allowed(old.business_date);
+    if tg_op='DELETE' or (old.amount,old.status,old.source_key,old.business_date,old.source_type)
+      is distinct from (new.amount,new.status,new.source_key,new.business_date,new.source_type) then
+      perform sales_work_private.mark_ledger(old.business_date);
+    end if;$new$),
+    ('pos_sales_close_private.transaction_guard()',
+      $old$    perform pos_sales_close_private.assert_projection_allowed(new.business_date);$old$,
+      $new$    perform pos_sales_close_private.assert_projection_allowed(new.business_date);
+    if tg_op='INSERT' or (old.amount,old.status,old.source_key,old.business_date,old.source_type)
+      is distinct from (new.amount,new.status,new.source_key,new.business_date,new.source_type) then
+      perform sales_work_private.mark_ledger(new.business_date);
+    end if;$new$),
+    ('pos_sales_close_private.movement_guard()',
+      $old$    select business_date into v_date from public.ledger_transactions where id = v_id and source_type = 'pos_sales_daily_payment';
+    if found then perform pos_sales_close_private.assert_projection_allowed(v_date); end if;
+  end if;
+  if tg_op <> 'DELETE' then$old$,
+      $new$    select business_date into v_date from public.ledger_transactions where id = v_id and source_type = 'pos_sales_daily_payment';
+    if found then
+      perform pos_sales_close_private.assert_projection_allowed(v_date);
+      if tg_op='DELETE' or (old.amount,old.transaction_id) is distinct from (new.amount,new.transaction_id) then
+        perform sales_work_private.mark_ledger(v_date);
+      end if;
+    end if;
+  end if;
+  if tg_op <> 'DELETE' then$new$),
+    ('pos_sales_close_private.movement_guard()',
+      $old$    if found then perform pos_sales_close_private.assert_projection_allowed(v_date); end if;
+  end if;
+  return case$old$,
+      $new$    if found then
+      perform pos_sales_close_private.assert_projection_allowed(v_date);
+      if tg_op='INSERT' or (old.amount,old.transaction_id) is distinct from (new.amount,new.transaction_id) then
+        perform sales_work_private.mark_ledger(v_date);
+      end if;
+    end if;
+  end if;
+  return case$new$),
     ('public.reconcile_sales_receipt_payments_v1(jsonb)',
       $old$    if v_created + v_updated + v_deleted = v_change_count_before then$old$,
       $new$    if v_receipt.payment_status=3 and v_receipt.is_canceled is not true then
