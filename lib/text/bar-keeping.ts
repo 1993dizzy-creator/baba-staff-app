@@ -25,6 +25,23 @@ export const keepingExpiryText = {
   },
 } as const;
 
+export const keepingReadText = {
+  ko: {
+    listFailed: "키핑 목록을 불러오지 못했습니다.",
+    listForbidden: "키핑 목록을 볼 권한이 없습니다.",
+    countsFailed: "키핑 건수를 불러오지 못했습니다.",
+    countsForbidden: "키핑 건수를 볼 권한이 없습니다.",
+    retryCounts: "건수 다시 조회",
+  },
+  vi: {
+    listFailed: "Không thể tải danh sách rượu giữ.",
+    listForbidden: "Bạn không có quyền xem danh sách rượu giữ.",
+    countsFailed: "Không thể tải số lượng rượu giữ.",
+    countsForbidden: "Bạn không có quyền xem số lượng rượu giữ.",
+    retryCounts: "Tải lại số lượng",
+  },
+} as const;
+
 export const keepingDetailText = {
   ko: { photoSelected: "사진 선택 완료", contact: "연락처", customerFeature: "고객 특징", zoneChange: "보관 구역 변경", currentZone: "현재", liquorUse: "키핑 사용", keepingClose: "키핑 종료", useHelp: "실제 사용 후 남은 잔량을 입력합니다.", correctionHelp: "사용 처리 없이 잘못 기록된 잔량만 수정합니다.", photoChange: "사진 변경", photoView: "사진 보기", useCount: (count: number) => `사용 ${count}회` },
   vi: { photoSelected: "Đã chọn ảnh", contact: "Liên hệ", customerFeature: "Đặc điểm khách", zoneChange: "Đổi khu vực", currentZone: "Hiện tại", liquorUse: "Sử dụng rượu gửi", keepingClose: "Kết thúc giữ rượu", useHelp: "Nhập lượng còn lại sau khi sử dụng thực tế.", correctionHelp: "Chỉ sửa lượng đã ghi sai, không xử lý sử dụng.", photoChange: "Thay ảnh", photoView: "Xem ảnh", useCount: (count: number) => `Đã dùng ${count} lần` },

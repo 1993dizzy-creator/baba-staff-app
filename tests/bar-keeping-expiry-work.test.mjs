@@ -60,6 +60,8 @@ test("actual routes count and filter PostgreSQL dates beyond a page and preserve
     let authFailure = 0;
     let failWork = false;
     let failLegacy = false;
+    let commitBetweenExpiryReads = null;
+    let expiredRead;
     let signs = 0;
     const calls = [];
     const supabaseServer = {
@@ -91,10 +93,19 @@ test("actual routes count and filter PostgreSQL dates beyond a page and preserve
             calls.push({ head, columns, whereSql, range });
             const failed = head && (where.length > 1 ? failWork : failLegacy);
             const sql = `select ${head ? "count(*)::int count" : "*"} from bar_keepings${whereSql}${ordering.length ? " order by " + ordering.join(",") : ""}${range ?? ""}`;
-            const result = failed ? Promise.resolve({ error: new Error("fixture failed"), count: null }) :
-              db.query(sql, values).then(({ rows }) => head ? { count: rows[0].count } : {
+            const perform = () => db.query(sql, values).then(({ rows }) => head ? { count: rows[0].count } : {
                 data: rows.map(row => ({ ...row, expires_at: row.expires_at instanceof Date ? row.expires_at.toISOString().slice(0, 10) : row.expires_at, use_count: 0 })),
               });
+            let result;
+            if (failed) result = Promise.resolve({ error: new Error("fixture failed"), count: null });
+            else if (commitBetweenExpiryReads && head && values[1] === keeping.KEEPING_MIN_EXPIRY_DATE) {
+              result = expiredRead = perform().then(async count => {
+                await db.exec(commitBetweenExpiryReads);
+                return count;
+              });
+            } else if (commitBetweenExpiryReads && head && values[1] === today) {
+              result = expiredRead.then(perform);
+            } else result = perform();
             return result.then(resolve, reject);
           },
         };
@@ -144,6 +155,18 @@ test("actual routes count and filter PostgreSQL dates beyond a page and preserve
     failLegacy = true;
     assert.equal((await getCounts()).status, 500);
     failLegacy = false;
+
+    // Force a commit after the expired statement and before the soon statement.
+    commitBetweenExpiryReads = "update bar_keepings set expires_at='2026-12-10' where id in (1,2)";
+    calls.length = 0;
+    assert.deepEqual(await read(), { ok: true, counts, expiryWork: null });
+    assert.equal(calls.length, 5, "inconsistent totals do not add a retry");
+    await db.exec("update bar_keepings set expires_at='2026-12-09' where id in (1,2)");
+    commitBetweenExpiryReads = "update bar_keepings set expires_at='2026-12-10' where id=1";
+    assert.deepEqual((await read()).expiryWork, { expired: 25, soon: 3, unknown: 2 });
+    commitBetweenExpiryReads = "update bar_keepings set expires_at='2026-12-09' where id=1";
+    assert.deepEqual((await read()).expiryWork, { expired: 24, soon: 2, unknown: 2 });
+    commitBetweenExpiryReads = null;
 
     const first = await list("status=active&expiry=expired&sort=expiry_soon");
     assert.equal(first.items.length, 20);

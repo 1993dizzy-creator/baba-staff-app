@@ -10,13 +10,17 @@ import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-
 import type { BarKeepingListItem } from "@/lib/bar/keeping-types";
 import { fetchBarApi, handleBarApiUnauthorized } from "@/lib/bar/client-auth";
 import { useLanguage } from "@/lib/language-context";
-import { keepingExpiryText, keepingText } from "@/lib/text/bar-keeping";
+import { keepingExpiryText, keepingReadText, keepingText } from "@/lib/text/bar-keeping";
 import { keepingNewText } from "@/lib/text/bar-keeping-new";
 import { ui } from "@/lib/styles/ui";
 
 type Result = { items: BarKeepingListItem[]; hasMore: boolean; nextCursor: string | null; capabilities: { manage: boolean } };
 type ExpiryWork = { expired: number; soon: number; unknown: number };
 type ExpiryFilter = "expired" | "soon";
+type Counts = { active: number; closed: number };
+type CountsRead = { status: "loading" | "failed" | "forbidden" | "signed-out" }
+  | { status: "ready"; counts: Counts; expiryWork?: ExpiryWork | null };
+type ListFailure = { kind: "failed"; cursor?: string } | { kind: "forbidden" };
 
 export default function BarKeepingPage() {
   const scope = useWorkBannerScope();
@@ -28,20 +32,20 @@ function KeepingList({ scope }: { scope: string | null }) {
   const t = keepingText[lang];
   const nt = keepingNewText[lang];
   const et = keepingExpiryText[lang];
+  const rt = keepingReadText[lang];
   const router = useRouter();
   const pathname = usePathname();
   const params = useSearchParams();
   const queryKey = params.toString();
   const [items, setItems] = useState<BarKeepingListItem[]>([]);
+  const [listQuery, setListQuery] = useState<string | null>(null);
   const [next, setNext] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(false);
   const [loading, setLoading] = useState(true);
   const [more, setMore] = useState(false);
-  const [error, setError] = useState("");
-  const [failedCursor, setFailedCursor] = useState<string | undefined>(undefined);
+  const [listFailure, setListFailure] = useState<ListFailure | null>(null);
   const [manage, setManage] = useState(false);
-  const [counts, setCounts] = useState({ active: 0, closed: 0 });
-  const [expiryWork, setExpiryWork] = useState<ExpiryWork | "unavailable" | null | false>();
+  const [countsRead, setCountsRead] = useState<CountsRead>({ status: "loading" });
   const urlSearch = params.get("q") ?? "";
   const [searchSource, setSearchSource] = useState(urlSearch);
   const [search, setSearch] = useState(urlSearch);
@@ -67,7 +71,6 @@ function KeepingList({ scope }: { scope: string | null }) {
     const query = nextParams.toString();
     if (query === queryKey) return;
     activeRequestRef.current?.abort();
-    activeRequestRef.current = null;
     setNext(null);
     setLoading(true);
     const href = query ? `${pathname}?${query}` : pathname;
@@ -92,12 +95,13 @@ function KeepingList({ scope }: { scope: string | null }) {
     const isCurrent = () => activeRequestRef.current === controller && !controller.signal.aborted && readWorkBannerScope() === scope;
     if (cursor) setMore(true); else setLoading(true);
     if (!cursor) {
+      setListQuery(queryKey);
+      setItems([]);
       setMore(false);
       setNext(null);
       setManage(false);
     }
-    setError("");
-    setFailedCursor(undefined);
+    setListFailure(null);
     try {
       const requestParams = new URLSearchParams(queryKey);
       requestParams.set("sort", sort);
@@ -106,18 +110,27 @@ function KeepingList({ scope }: { scope: string | null }) {
       else requestParams.delete("expiry");
       if (cursor) requestParams.set("cursor", cursor);
       const response = await fetchBarApi(`/api/bar/keepings?${requestParams}`, { cache: "no-store", signal: controller.signal });
-      if (!isCurrent()) return;
-      if (await handleBarApiUnauthorized(response)) return;
-      if (!response.ok) throw new Error(t.error);
+      if (!isCurrent() || await handleBarApiUnauthorized(response)) return;
+      if (!isCurrent() || response.status === 401) return;
+      if (response.status === 403) {
+        setItems([]);
+        setNext(null);
+        setManage(false);
+        setListFailure({ kind: "forbidden" });
+        return;
+      }
+      if (!response.ok) throw new Error("KEEPING_LIST_READ_FAILED");
       const result = await response.json() as Result;
       if (!isCurrent()) return;
+      if (!Array.isArray(result?.items) || typeof result.capabilities?.manage !== "boolean") {
+        throw new Error("KEEPING_LIST_INCOMPLETE");
+      }
       setItems((current) => cursor ? [...current, ...result.items] : result.items);
       setNext(result.hasMore ? result.nextCursor : null);
       setManage(result.capabilities.manage);
     } catch (caught) {
       if (isCurrent() && !(caught instanceof DOMException && caught.name === "AbortError")) {
-        setError(caught instanceof Error ? caught.message : t.error);
-        setFailedCursor(cursor);
+        setListFailure({ kind: "failed", cursor });
       }
     } finally {
       if (isCurrent()) {
@@ -127,7 +140,7 @@ function KeepingList({ scope }: { scope: string | null }) {
         setInitialized(true);
       }
     }
-  }, [expiry, queryKey, scope, sort, t.error]);
+  }, [expiry, queryKey, scope, sort]);
 
   useEffect(() => {
     void load(undefined);
@@ -143,26 +156,28 @@ function KeepingList({ scope }: { scope: string | null }) {
     const controller = new AbortController();
     countsRequestRef.current = controller;
     const isCurrent = () => countsRequestRef.current === controller && !controller.signal.aborted && readWorkBannerScope() === scope;
-    setExpiryWork(undefined);
+    setCountsRead({ status: "loading" });
     try {
       const response = await fetchBarApi("/api/bar/keepings/counts", { cache: "no-store", signal: controller.signal });
       if (!isCurrent() || await handleBarApiUnauthorized(response)) return;
       if (!isCurrent()) return;
       if (response.status === 401 || response.status === 403) {
-        setExpiryWork(false);
+        setCountsRead({ status: response.status === 403 ? "forbidden" : "signed-out" });
         return;
       }
       if (!response.ok) throw new Error("KEEPING_COUNTS_READ_FAILED");
       const result = await response.json();
       if (!isCurrent()) return;
-      if (!result?.ok || !result.counts) throw new Error("KEEPING_COUNTS_INCOMPLETE");
-      setCounts({ active: Number(result.counts.active) || 0, closed: Number(result.counts.closed) || 0 });
+      const counts = result?.counts;
+      if (!result?.ok || !counts || ![counts.active, counts.closed].every(count => Number.isSafeInteger(count) && count >= 0)) {
+        throw new Error("KEEPING_COUNTS_INCOMPLETE");
+      }
       const work = result.expiryWork;
-      if (!scope || work === undefined) setExpiryWork(false);
-      else if (work && [work.expired, work.soon, work.unknown].every(count => Number.isSafeInteger(count) && count >= 0)) setExpiryWork(work);
-      else setExpiryWork("unavailable");
+      const expiryWork = !scope || work === undefined ? undefined
+        : work && [work.expired, work.soon, work.unknown].every(count => Number.isSafeInteger(count) && count >= 0) ? work : null;
+      setCountsRead({ status: "ready", counts, expiryWork });
     } catch {
-      if (isCurrent()) setExpiryWork(null);
+      if (isCurrent()) setCountsRead({ status: "failed" });
     }
   }, [scope]);
 
@@ -177,7 +192,12 @@ function KeepingList({ scope }: { scope: string | null }) {
   }
 
   const workItems: WorkBannerItem[] = [];
-  if (expiryWork && expiryWork !== "unavailable") {
+  const counts = countsRead.status === "ready" ? countsRead.counts : null;
+  const currentList = listQuery === queryKey;
+  const waiting = loading || !currentList;
+  const failure = currentList && !waiting ? listFailure : null;
+  const expiryWork = countsRead.status === "ready" && failure?.kind !== "forbidden" ? countsRead.expiryWork : undefined;
+  if (expiryWork) {
     for (const filter of ["expired", "soon"] as const) {
       if (expiryWork[filter] === 0) continue;
       workItems.push({
@@ -187,14 +207,18 @@ function KeepingList({ scope }: { scope: string | null }) {
       });
     }
     if (expiryWork.unknown > 0) workItems.push({ id: "unknown", kind: "follow-up", title: et.unknownDate, description: et.unknownHelp(expiryWork.unknown) });
-  } else if (scope && (expiryWork === "unavailable" || (manage && expiryWork !== false))) {
-    workItems.push(expiryWork === null || expiryWork === "unavailable"
-      ? { id: "failure", kind: "failure", title: et.unavailable, announce: "alert", sideAction: <button type="button" onClick={() => void loadCounts()} style={secondaryButtonStyle}>{t.retry}</button> }
-      : { id: "loading", kind: "info", title: et.loading, announce: "status" });
+  } else if (expiryWork === null) {
+    workItems.push({ id: "expiry-failure", kind: "failure", title: et.unavailable, announce: "alert", sideAction: <button type="button" onClick={() => void loadCounts()} style={secondaryButtonStyle}>{t.retry}</button> });
+  } else if (countsRead.status === "failed") {
+    workItems.push({ id: "counts-failure", kind: "failure", title: rt.countsFailed, announce: "alert", sideAction: <button type="button" onClick={() => void loadCounts()} style={secondaryButtonStyle}>{rt.retryCounts}</button> });
+  } else if (countsRead.status === "forbidden" && failure?.kind !== "forbidden") {
+    workItems.push({ id: "counts-forbidden", kind: "info", title: rt.countsForbidden, announce: "status" });
+  } else if (scope && currentList && manage && countsRead.status === "loading") {
+    workItems.push({ id: "loading", kind: "info", title: et.loading, announce: "status" });
   }
 
-  const initialLoading = !initialized && loading;
-  const empty = initialized && !loading && !error && items.length === 0;
+  const initialLoading = !initialized && waiting;
+  const empty = initialized && !waiting && !failure && items.length === 0;
   const detailSuffix = useMemo(() => queryKey ? `?from=${encodeURIComponent(`/bar/keeping?${queryKey}`)}` : "", [queryKey]);
   const hasFilter = Boolean(urlSearch || zone || expiry);
 
@@ -209,8 +233,8 @@ function KeepingList({ scope }: { scope: string | null }) {
 
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 104px", alignItems: "stretch", gap: 8, marginBottom: 8 }}>
         <div role="tablist" aria-label={lang === "vi" ? "Trạng thái" : "보관 상태"} style={{ ...ui.card, padding: 4, marginBottom: 0, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4 }}>
-          <button type="button" role="tab" aria-selected={status === "active"} aria-label={lang === "vi" ? `${counts.active} chai đang được lưu giữ` : `보관 중 키핑 ${counts.active}건`} onClick={() => replace({ status: "active", closeReason: null })} style={statusButton(status === "active")}><span>{t.active}</span><CountBadge count={counts.active} active={status === "active"} /></button>
-          <button type="button" role="tab" aria-selected={status === "closed"} aria-label={lang === "vi" ? `${counts.closed} chai đã kết thúc lưu giữ` : `종료 키핑 ${counts.closed}건`} onClick={() => replace({ status: "closed", expiry: null })} style={statusButton(status === "closed")}><span>{t.closed}</span><CountBadge count={counts.closed} active={status === "closed"} /></button>
+          <button type="button" role="tab" aria-selected={status === "active"} aria-label={counts ? (lang === "vi" ? `${counts.active} chai đang được lưu giữ` : `보관 중 키핑 ${counts.active}건`) : t.active} onClick={() => replace({ status: "active", closeReason: null })} style={statusButton(status === "active")}><span>{t.active}</span>{counts && <CountBadge count={counts.active} active={status === "active"} />}</button>
+          <button type="button" role="tab" aria-selected={status === "closed"} aria-label={counts ? (lang === "vi" ? `${counts.closed} chai đã kết thúc lưu giữ` : `종료 키핑 ${counts.closed}건`) : t.closed} onClick={() => replace({ status: "closed", expiry: null })} style={statusButton(status === "closed")}><span>{t.closed}</span>{counts && <CountBadge count={counts.closed} active={status === "closed"} />}</button>
         </div>
         <select aria-label={lang === "vi" ? "Sắp xếp" : "정렬"} value={sort} onChange={(event) => replace({ sort: event.target.value })} style={{ width: "100%", minWidth: 0, minHeight: 44, padding: "0 7px", border: "1px solid #d1d5db", borderRadius: 10, background: "#fff", color: "#4b5563", fontSize: 12, fontWeight: 700 }}>
           <option value="recent_activity">{nt.recentSort}</option>
@@ -221,26 +245,27 @@ function KeepingList({ scope }: { scope: string | null }) {
 
       {zone ? <div style={{ minHeight: 34, marginBottom: 8, padding: "6px 9px", borderRadius: 8, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "#374151", fontSize: 12, fontWeight: 700 }}><span>{zone} {lang === "vi" ? "· khu vực" : "구역 키핑"}</span><button type="button" onClick={() => replace({ zone: null })} style={{ minHeight: 28, padding: "3px 8px", border: "1px solid #d1d5db", borderRadius: 7, background: "#fff", color: "#4b5563", fontSize: 11 }}>{lang === "vi" ? "Bỏ" : "해제"}</button></div> : null}
 
-      {manage ? <Link href="/bar/keeping/new" style={{ ...primaryButtonStyle, display: "block", textAlign: "center", textDecoration: "none", marginBottom: 10, fontSize: 14, fontWeight: 700, letterSpacing: "-0.2px" }}>{t.newKeeping}</Link> : null}
+      {currentList && !waiting && manage ? <Link href="/bar/keeping/new" style={{ ...primaryButtonStyle, display: "block", textAlign: "center", textDecoration: "none", marginBottom: 10, fontSize: 14, fontWeight: 700, letterSpacing: "-0.2px" }}>{t.newKeeping}</Link> : null}
       <div className="bar-keeping-scroll">
       {workItems.length > 0 && <div style={{ marginBottom: 8 }}><WorkBannerGroup items={workItems} lang={lang} /></div>}
       {expiry && <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 8, fontSize: 13 }}>
         <strong>{t.expiryFilter} · {et[expiry]}</strong>
         <button type="button" onClick={() => replace({ expiry: null }, true)} style={secondaryButtonStyle}>{et.clear}</button>
       </div>}
-      {error ? <State message={failedCursor ? (lang === "vi" ? "Không thể tải thêm danh sách giữ rượu. Danh sách hiện tại được giữ nguyên." : "추가 키핑을 불러오지 못했습니다. 기존 목록은 유지됩니다.") : error} action={<button disabled={loading || more} onClick={() => void load(failedCursor)} style={secondaryButtonStyle}>{t.retry}</button>} /> : null}
-        <div aria-busy={loading} style={{ display: "grid", gap: 8 }}>
-          {initialLoading ? [0, 1, 2, 3].map((index) => <KeepingSkeleton key={index} />) : initialized && loading ? <div role="status" aria-live="polite" style={{ minHeight: 150, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 700 }}><span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><span aria-hidden="true" style={{ width: 16, height: 16, border: "2px solid #d1d5db", borderTopColor: "#374151", borderRadius: "50%", animation: "bar-keeping-spin .8s linear infinite" }} />{t.loading}</span><style>{`@keyframes bar-keeping-spin{to{transform:rotate(360deg)}}`}</style></div> : items.map((item) => <KeepingListCard key={item.id} item={item} lang={lang} href={`/bar/keeping/${item.id}${detailSuffix}`} />)}
+      {failure?.kind === "forbidden" && <State role="alert" message={rt.listForbidden} />}
+      {failure?.kind === "failed" && <State role="alert" message={failure.cursor ? (lang === "vi" ? "Không thể tải thêm danh sách giữ rượu. Danh sách hiện tại được giữ nguyên." : "추가 키핑을 불러오지 못했습니다. 기존 목록은 유지됩니다.") : rt.listFailed} action={<button disabled={more} onClick={() => void load(failure.cursor)} style={secondaryButtonStyle}>{t.retry}</button>} />}
+        <div aria-busy={waiting} style={{ display: "grid", gap: 8 }}>
+          {initialLoading ? [0, 1, 2, 3].map((index) => <KeepingSkeleton key={index} />) : waiting ? <div role="status" aria-live="polite" style={{ minHeight: 150, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 700 }}><span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><span aria-hidden="true" style={{ width: 16, height: 16, border: "2px solid #d1d5db", borderTopColor: "#374151", borderRadius: "50%", animation: "bar-keeping-spin .8s linear infinite" }} />{t.loading}</span><style>{`@keyframes bar-keeping-spin{to{transform:rotate(360deg)}}`}</style></div> : items.map((item) => <KeepingListCard key={item.id} item={item} lang={lang} href={`/bar/keeping/${item.id}${detailSuffix}`} />)}
         </div>
       {empty ? <State message={hasFilter ? t.noResults : status === "active" ? t.noActive : t.noClosed} action={hasFilter ? <button onClick={() => { setSearch(""); replace({ q: null, zone: null, expiry: null }); }} style={secondaryButtonStyle}>{t.reset}</button> : undefined} /> : null}
-      {next && !error ? <button disabled={more} onClick={() => void load(next)} style={{ ...secondaryButtonStyle, width: "100%", marginTop: 10 }}>{more ? t.loading : t.loadMore}</button> : null}
+      {next && !waiting && !failure ? <button disabled={more} onClick={() => void load(next)} style={{ ...secondaryButtonStyle, width: "100%", marginTop: 10 }}>{more ? t.loading : t.loadMore}</button> : null}
       </div>
     </div>
   );
 }
 
-function State({ message, action }: { message: string; action?: React.ReactNode }) {
-  return <section style={{ padding: 20, border: "1px solid #e5e7eb", borderRadius: 16, textAlign: "center", color: "#6b7280", fontSize: 13 }}><p style={{ margin: action ? "0 0 10px" : 0 }}>{message}</p>{action}</section>;
+function State({ message, action, role }: { message: string; action?: React.ReactNode; role?: "alert" }) {
+  return <section role={role} style={{ padding: 20, border: "1px solid #e5e7eb", borderRadius: 16, textAlign: "center", color: "#6b7280", fontSize: 13 }}><p style={{ margin: action ? "0 0 10px" : 0 }}>{message}</p>{action}</section>;
 }
 
 function statusButton(active: boolean): React.CSSProperties {

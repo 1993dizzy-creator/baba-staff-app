@@ -9,13 +9,16 @@ export async function GET() {
     const { actor, response } = await getBarServerActor();
     if (response || !actor) return response;
     if (!canViewBar(actor)) return NextResponse.json({ ok: false, error: "Forbidden" }, { status: 403 });
-    const [activeResult, closedResult, expiryWork] = await Promise.all([
+    const [activeResult, closedResult, expiryCounts] = await Promise.all([
       supabaseServer.from("bar_keepings").select("id", { count: "exact", head: true }).eq("status", "active"),
       supabaseServer.from("bar_keepings").select("id", { count: "exact", head: true }).eq("status", "closed"),
       canManageBarKeeping(actor) ? loadExpiryWork() : undefined,
     ]);
     if (activeResult.error) throw activeResult.error;
     if (closedResult.error) throw closedResult.error;
+    // These reads can see separate snapshots. Reject an impossible total without retrying.
+    const expiryWork = expiryCounts && (activeResult.count === null ||
+      expiryCounts.expired + expiryCounts.soon + expiryCounts.unknown > activeResult.count) ? null : expiryCounts;
     return NextResponse.json({ ok: true, counts: { active: activeResult.count ?? 0, closed: closedResult.count ?? 0 }, expiryWork });
   } catch (error) {
     console.error("[KEEPING_COUNTS_ERROR]", error);

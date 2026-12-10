@@ -155,3 +155,101 @@ test("known zero, partial evidence, errors and authorization remain distinct acr
     await fixture.close();
   }
 });
+
+test("failed expiry filters hide the previous list and a failed next page retains the current list", options, async () => {
+  const fixture = await maintenanceFixture(pagePath, stubs, { css });
+  try {
+    const { page } = fixture;
+    await start(page, "ko");
+    await respond(page, "list", 0, list(1, "old-cursor"));
+    await respond(page, "counts", 0, verified(3, 2));
+    const cards = page.locator("[data-item]");
+    const listError = page.getByRole("alert").filter({ hasText: "키핑 목록을 불러오지 못했습니다." });
+    await cards.first().waitFor();
+    await page.getByRole("button", { name: "만료 키핑 · 확인", exact: true }).click();
+    assert.match(await respond(page, "list", 1, { ok: false }, 500), /expiry=expired/);
+    await listError.waitFor();
+    assert.equal(await cards.count(), 0);
+    assert.equal(await page.getByText("검색 조건에 맞는 키핑술이 없습니다.").count(), 0);
+    await listError.getByRole("button", { name: "다시 시도" }).click();
+    const expiredRetry = await respond(page, "list", 2, list(2));
+    assert.match(expiredRetry, /expiry=expired/);
+    assert.doesNotMatch(expiredRetry, /cursor=/);
+    await cards.filter({ hasText: "2" }).waitFor();
+
+    await page.getByRole("button", { name: "만료 예정 키핑 · 확인", exact: true }).click();
+    assert.match(await respond(page, "list", 3, { ok: false }, 500), /expiry=soon/);
+    await listError.waitFor();
+    assert.equal(await cards.count(), 0);
+    await listError.getByRole("button", { name: "다시 시도" }).click();
+    const soonRetry = await respond(page, "list", 4, list(3, "soon-next"));
+    assert.match(soonRetry, /expiry=soon/);
+    assert.doesNotMatch(soonRetry, /cursor=/);
+    await cards.filter({ hasText: "3" }).waitFor();
+
+    await page.getByRole("button", { name: "더 보기", exact: true }).click();
+    assert.match(await respond(page, "list", 5, { ok: false }, 500), /expiry=soon.*cursor=soon-next/);
+    const pageError = page.getByRole("alert").filter({ hasText: "추가 키핑을 불러오지 못했습니다." });
+    await pageError.waitFor();
+    assert.deepEqual(await cards.allTextContents(), ["3"]);
+    await pageError.getByRole("button", { name: "다시 시도" }).click();
+    assert.match(await respond(page, "list", 6, list(4)), /expiry=soon.*cursor=soon-next/);
+    await cards.filter({ hasText: "4" }).waitFor();
+    assert.deepEqual(await cards.allTextContents(), ["3", "4"]);
+    assert.equal(await page.evaluate(() => window.qa.requests.filter(r => r.url.endsWith("/counts")).length), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("independent list and counts failures can be retried without inferring management permission", options, async () => {
+  const fixture = await maintenanceFixture(pagePath, stubs, { css });
+  try {
+    const { page } = fixture;
+    await start(page, "ko");
+    await respond(page, "counts", 0, { ok: false }, 500);
+    const countsAlert = page.getByRole("alert").filter({ hasText: "키핑 건수를 불러오지 못했습니다." });
+    await countsAlert.waitFor();
+    assert.equal(await page.getByRole("tab", { name: /0건/ }).count(), 0);
+    await respond(page, "list", 0, { ok: false }, 500);
+    const listAlert = page.getByRole("alert").filter({ hasText: "키핑 목록을 불러오지 못했습니다." });
+    await listAlert.waitFor();
+    assert.equal(await page.getByText("만료 업무를 확인할 수 없습니다.").count(), 0);
+    assert.equal(await page.locator("[data-work-banner=pending]").count(), 0);
+
+    await listAlert.getByRole("button", { name: "다시 시도" }).click();
+    await respond(page, "list", 1, list(7, null, false));
+    await page.locator('[data-item="7"]').waitFor();
+    await countsAlert.waitFor();
+    await page.getByRole("button", { name: "건수 다시 조회" }).click();
+    await respond(page, "counts", 1, { ok: false }, 403);
+    await page.getByText("키핑 건수를 볼 권한이 없습니다.").waitFor();
+    assert.equal(await countsAlert.count(), 0);
+    assert.equal(await page.getByRole("button", { name: "건수 다시 조회" }).count(), 0);
+    assert.equal(await page.getByText("만료 업무를 확인할 수 없습니다.").count(), 0);
+    assert.equal(await page.locator("[data-work-banner=pending]").count(), 0);
+    await page.getByRole("combobox").selectOption("old_activity");
+    await respond(page, "list", 2, { ok: false }, 403);
+    await page.getByRole("alert").filter({ hasText: "키핑 목록을 볼 권한이 없습니다." }).waitFor();
+    assert.equal(await page.locator("[data-item]").count(), 0);
+    assert.equal(await listAlert.count(), 0);
+
+    await start(page, "ko");
+    await respond(page, "counts", 0, { ok: false }, 500);
+    await respond(page, "list", 0, list(8, null, false));
+    await page.getByRole("button", { name: "건수 다시 조회" }).click();
+    await respond(page, "counts", 1, { ok: true, counts: { active: 0, closed: 0 } });
+    await page.getByRole("tab", { name: "보관 중 키핑 0건" }).waitFor();
+    assert.equal(await page.locator("[data-work-banner]").count(), 0);
+    assert.equal(await page.getByRole("link", { name: /새 키핑 등록/ }).count(), 0);
+
+    await start(page, "ko");
+    await respond(page, "counts", 0, verified(4, 1));
+    await page.getByText("만료 키핑 · 4건", { exact: true }).waitFor();
+    await respond(page, "list", 0, { ok: false }, 403);
+    await page.getByRole("alert").filter({ hasText: "키핑 목록을 볼 권한이 없습니다." }).waitFor();
+    assert.equal(await page.locator("[data-work-banner=pending]").count(), 0);
+  } finally {
+    await fixture.close();
+  }
+});
