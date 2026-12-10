@@ -23,7 +23,8 @@ test("zone counts use one active keeping query and zone summaries are bounded th
 test("status tabs use unfiltered exact counts instead of page row lengths", () => {
   const counts = read("app/api/bar/keepings/counts/route.ts");
   const page = read("app/(protected)/bar/keeping/page.tsx");
-  assert.equal((counts.match(/head: true/g) ?? []).length, 2);
+  const statusCounts = counts.slice(0, counts.indexOf("async function loadExpiryWork"));
+  assert.equal((statusCounts.match(/head: true/g) ?? []).length, 2);
   assert.match(counts, /eq\("status", "active"\)/);
   assert.match(counts, /eq\("status", "closed"\)/);
   assert.doesNotMatch(counts, /customer_name|image_path|thumbnail_path/);

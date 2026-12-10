@@ -107,12 +107,12 @@ export async function keepingInventoryNames(ids: Array<number | null | undefined
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function mapKeeping(row: Record<string, any>, includeDetail: boolean): Promise<BarKeeping> {
   const zone = Array.isArray(row.bar_zones) ? row.bar_zones[0] : row.bar_zones;
+  const expiryState = keepingExpiryState(row.expires_at);
   const names = (await keepingInventoryNames([row.inventory_item_id])).get(Number(row.inventory_item_id));
-  const { isExpirySoon, isExpired } = keepingExpiryState(row.expires_at);
   return { id:Number(row.id), customerName:row.customer_name, customerContact:row.customer_contact, customerIdentifier:row.customer_identifier, liquorName:row.liquor_name, liquorNameKo:names?.ko ?? null, liquorNameVi:names?.vi ?? null, liquorSource:row.liquor_source, inventoryItemId:row.inventory_item_id == null ? null : Number(row.inventory_item_id), useCount:Number(row.use_count ?? 0), note:row.note,
     zoneCode:row.zone_code, zoneLabelKo:row.zone_code, zoneLabelVi:row.zone_code, zoneIsActive:zone?.is_active === true, status:row.status,
     closeReason:row.close_reason, closeNote:row.close_note, remainingPercent:row.remaining_percent,
     imageUrl:includeDetail ? await signedUrl(row.image_path) : null, thumbnailUrl:await signedUrl(row.thumbnail_path), imageUpdatedAt:row.image_updated_at,
     storedAt:row.stored_at, lastUsedAt:row.last_used_at, expiresAt:row.expires_at, closedAt:row.closed_at, version:row.version,
-    createdAt:row.created_at, updatedAt:row.updated_at, isExpirySoon, isExpired };
+    createdAt:row.created_at, updatedAt:row.updated_at, ...expiryState };
 }

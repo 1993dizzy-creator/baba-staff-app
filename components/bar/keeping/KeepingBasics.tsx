@@ -4,7 +4,7 @@ import Link from "next/link";
 import { keepingLiquorName, type BarKeepingListItem } from "@/lib/bar/keeping-types";
 import type { KeepingCloseReason, KeepingStatus } from "@/lib/bar/keeping";
 import { keepingRemainingDays } from "@/lib/bar/keeping";
-import { keepingListText, keepingText } from "@/lib/text/bar-keeping";
+import { keepingExpiryText, keepingListText, keepingText } from "@/lib/text/bar-keeping";
 
 export function KeepingStatusBadge({ status, reason, lang }: { status: KeepingStatus; reason: KeepingCloseReason | null; lang: "ko" | "vi" }) {
   const t = keepingText[lang];
@@ -15,7 +15,8 @@ export function KeepingStatusBadge({ status, reason, lang }: { status: KeepingSt
 export function KeepingListCard({ item, lang, href }: { item: BarKeepingListItem; lang: "ko" | "vi"; href: string }) {
   const t = keepingText[lang];
   const listText = keepingListText[lang];
-  const period = item.status === "closed" ? closedLabel(item.closedAt, lang) : remainingLabel(item.expiresAt, lang);
+  const days = item.remainingDays === undefined ? keepingRemainingDays(item.expiresAt) : item.remainingDays;
+  const period = item.status === "closed" ? closedLabel(item.closedAt, lang) : remainingLabel(days, lang);
   return (
     <Link href={href} style={{ minHeight: 102, padding: 11, border: "1px solid #dcdfe4", borderRadius: 16, background: "#fff", boxShadow: "0 4px 14px rgba(0,0,0,.035)", display: "flex", gap: 11, color: "inherit", textDecoration: "none" }}>
       <div style={{ width: 64, height: 78, flex: "0 0 auto", borderRadius: 10, overflow: "hidden", background: "#f3f4f6", display: "grid", placeItems: "center" }}>
@@ -39,7 +40,7 @@ export function KeepingListCard({ item, lang, href }: { item: BarKeepingListItem
         <div style={{ minWidth: 68, flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "flex-end", justifyContent: "space-between", textAlign: "right" }}>
           <KeepingStatusBadge status={item.status} reason={item.closeReason} lang={lang} />
           <strong style={{ fontSize: 14 }}>{item.remainingPercent}%</strong>
-          <span style={{ color: item.status === "active" && item.expiresAt && keepingRemainingDays(item.expiresAt) < 0 ? "#b91c1c" : "#6b7280", fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" }}>{period}</span>
+          <span style={{ color: item.status === "active" && days !== null && days < 0 ? "#b91c1c" : "#6b7280", fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" }}>{period}</span>
         </div>
       </div>
     </Link>
@@ -50,9 +51,8 @@ export function KeepingSourceBadge({ source, label }: { source: "inventory" | "e
   return <span style={{ height: 18, padding: "0 5px", borderRadius: 999, background: source === "inventory" ? "#eff6ff" : "#fff7ed", color: source === "inventory" ? "#3b5f8a" : "#9a5b24", display: "inline-flex", alignItems: "center", flexShrink: 0, fontSize: 10, fontWeight: 700, lineHeight: 1, whiteSpace: "nowrap" }}>{label}</span>;
 }
 
-function remainingLabel(expiresAt: string | null, lang: "ko" | "vi") {
-  if (!expiresAt) return "-";
-  const days = keepingRemainingDays(expiresAt);
+function remainingLabel(days: number | null, lang: "ko" | "vi") {
+  if (days === null) return keepingExpiryText[lang].unknownDate;
   if (days > 0) return lang === "vi" ? `Còn ${days} ngày` : `${days}일 남음`;
   if (days === 0) return lang === "vi" ? "Hết hạn hôm nay" : "오늘 만료";
   return lang === "vi" ? `Quá ${Math.abs(days)} ngày` : `${Math.abs(days)}일 지남`;

@@ -9,8 +9,9 @@ import KeepingRecentLogs from "@/components/bar/keeping/KeepingRecentLogs";
 import { fetchBarApi } from "@/lib/bar/client-auth";
 import { primaryButtonStyle, secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
 import { keepingLiquorName, type BarKeeping, type KeepingCapabilities } from "@/lib/bar/keeping-types";
+import { keepingRemainingDays } from "@/lib/bar/keeping";
 import { formatBarDateTime } from "@/lib/bar/log-format";
-import { keepingDetailText, keepingListText, keepingText } from "@/lib/text/bar-keeping";
+import { keepingDetailText, keepingExpiryText, keepingListText, keepingText } from "@/lib/text/bar-keeping";
 
 type Props = { item: BarKeeping; capabilities: KeepingCapabilities; lang: "ko" | "vi"; back: string; onRefresh: () => Promise<void> };
 
@@ -23,6 +24,7 @@ export default function KeepingDetail({ item, capabilities, lang, back, onRefres
   const canManagePhoto = capabilities.manage && (item.status === "active" || capabilities.editClosed);
   async function saved() { await onRefresh(); setRefreshKey(value => value + 1); }
   const displayLiquorName = keepingLiquorName(item, lang);
+  const expiryKnown = (item.remainingDays === undefined ? keepingRemainingDays(item.expiresAt) : item.remainingDays) !== null;
   useEffect(() => {
     if (!deleteOpen) return;
     const returnFocus = deleteRef.current;
@@ -43,7 +45,9 @@ export default function KeepingDetail({ item, capabilities, lang, back, onRefres
   }
 
   return <div style={{ padding: "0 0 20px" }}>
-    {item.isExpired ? <div style={warning("#fee2e2", "#991b1b")}>{t.expiryPassed}</div> : item.isExpirySoon ? <div style={warning("#fef3c7", "#92400e")}>{t.expirySoon}</div> : null}
+    {item.status === "active" && expiryKnown && (item.isExpired
+      ? <div style={warning("#fee2e2", "#991b1b")}>{t.expiryPassed}</div>
+      : item.isExpirySoon ? <div style={warning("#fef3c7", "#92400e")}>{t.expirySoon}</div> : null)}
     <section style={{ border: "1px solid #dcdfe4", borderRadius: 18, background: "#fff", overflow: "hidden", boxShadow: "0 6px 20px rgba(0,0,0,.04)" }}>
       <div style={{ position: "relative", background: "#f3f4f6" }}>
         {item.imageUrl ? <button ref={photoRef} type="button" onClick={() => setPreview(true)} aria-label={detailText.photoView} style={{ width: "100%", padding: 0, border: 0, background: "transparent", cursor: "zoom-in" }}><img src={item.imageUrl} alt={`${item.customerName} ${item.liquorName}`} style={{ display: "block", width: "100%", height: "clamp(210px,66vw,290px)", objectFit: "contain" }} /></button> : <div style={{ height: 210, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12 }}>{lang === "vi" ? "Không có ảnh" : "사진 없음"}</div>}
@@ -74,7 +78,7 @@ export default function KeepingDetail({ item, capabilities, lang, back, onRefres
         {item.status === "closed" && (capabilities.reactivate || capabilities.delete) ? <div style={{ display: "grid", gridTemplateColumns: capabilities.reactivate && capabilities.delete ? "minmax(0,1fr) minmax(0,1fr)" : "1fr", gap: 8, marginTop: 12 }}>{capabilities.reactivate ? <button ref={actionRef} onClick={() => setAction("reactivate")} style={primaryButtonStyle}>{t.reactivate}</button> : null}{capabilities.delete ? <button ref={deleteRef} type="button" onClick={() => setDeleteOpen(true)} style={{ ...secondaryButtonStyle, borderColor: "#fca5a5", color: "#b91c1c", background: "#fff7f7" }}>{lang === "vi" ? "Xóa" : "삭제"}</button> : null}</div> : null}
         <div style={{ marginTop: 16, padding: "12px 0", borderTop: "1px solid #e5e7eb", borderBottom: "1px solid #e5e7eb" }}>
           <h2 style={{ margin: "0 0 10px", fontSize: 13 }}>{item.status === "closed" ? (lang === "vi" ? "Thông tin kết thúc" : "종료 정보") : (lang === "vi" ? "Thông tin lưu giữ" : "보관 정보")}</h2>
-          <dl style={{ display: "grid", gridTemplateColumns: "96px minmax(0,1fr)", gap: "8px 10px", margin: 0, fontSize: 12 }}><DT>{t.storedAt}</DT><DD>{date(item.storedAt, lang)}</DD><DT>{t.lastUsed}</DT><DD>{item.lastUsedAt ? formatBarDateTime(item.lastUsedAt, lang) : "-"}</DD><DT>{t.expiresAt}</DT><DD>{item.expiresAt ? date(item.expiresAt, lang) : "-"}</DD>{item.status === "closed" ? <><DT>{t.closeReason}</DT><DD>{reason(item.closeReason, t)}</DD><DT>{t.closedAt}</DT><DD>{item.closedAt ? formatBarDateTime(item.closedAt, lang) : "-"}</DD>{item.closeNote ? <><DT>{t.closeNote}</DT><DD>{item.closeNote}</DD></> : null}</> : null}{item.note ? <><DT>{t.note}</DT><DD pre>{item.note}</DD></> : null}</dl>
+          <dl style={{ display: "grid", gridTemplateColumns: "96px minmax(0,1fr)", gap: "8px 10px", margin: 0, fontSize: 12 }}><DT>{t.storedAt}</DT><DD>{date(item.storedAt, lang)}</DD><DT>{t.lastUsed}</DT><DD>{item.lastUsedAt ? formatBarDateTime(item.lastUsedAt, lang) : "-"}</DD><DT>{t.expiresAt}</DT><DD>{expiryKnown && item.expiresAt ? date(item.expiresAt, lang) : keepingExpiryText[lang].unknownDate}</DD>{item.status === "closed" ? <><DT>{t.closeReason}</DT><DD>{reason(item.closeReason, t)}</DD><DT>{t.closedAt}</DT><DD>{item.closedAt ? formatBarDateTime(item.closedAt, lang) : "-"}</DD>{item.closeNote ? <><DT>{t.closeNote}</DT><DD>{item.closeNote}</DD></> : null}</> : null}{item.note ? <><DT>{t.note}</DT><DD pre>{item.note}</DD></> : null}</dl>
         </div>
         <KeepingRecentLogs id={item.id} lang={lang} refreshKey={refreshKey} />
       </div>

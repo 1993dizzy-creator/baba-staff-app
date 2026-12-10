@@ -1,4 +1,6 @@
 export const KEEPING_EXPIRY_WARNING_DAYS = 14;
+export const KEEPING_MIN_EXPIRY_DATE = "0001-01-01";
+export const KEEPING_MAX_EXPIRY_DATE = "9999-12-31";
 export const KEEPING_LIST_LIMIT = 20;
 export const KEEPING_LIST_MAX_LIMIT = 50;
 export const KEEPING_DETAIL_IMAGE_MAX_BYTES = 900 * 1024;
@@ -23,25 +25,40 @@ export function maskCustomerIdentifier(value: string | null) {
   return trimmed.length > 16 ? `${trimmed.slice(0, 16)}…` : trimmed;
 }
 
-export function keepingExpiryState(expiresAt: string | null, now = new Date()) {
-  if (!expiresAt) return { isExpirySoon: false, isExpired: false };
-  const end = new Date(`${expiresAt}T23:59:59+07:00`);
-  const diffDays = (end.getTime() - now.getTime()) / 86_400_000;
-  return { isExpired: diffDays < 0, isExpirySoon: diffDays >= 0 && diffDays <= KEEPING_EXPIRY_WARNING_DAYS };
+export function keepingExpiryState(expiresAt: string | null, today = vietnamToday()) {
+  const remainingDays = keepingRemainingDays(expiresAt, today);
+  return {
+    remainingDays,
+    isExpired: remainingDays !== null && remainingDays < 0,
+    isExpirySoon: remainingDays !== null && remainingDays >= 0 && remainingDays <= KEEPING_EXPIRY_WARNING_DAYS,
+  };
 }
 
-export function vietnamToday() {
-  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
-  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+const vietnamCalendar = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit",
+});
+
+export function vietnamToday(now = new Date()) {
+  const parts = vietnamCalendar.formatToParts(now);
+  const get = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)?.value ?? "";
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
 
-export function keepingRemainingDays(expiresAt: string, today = vietnamToday()) {
-  const toDayNumber = (value: string) => {
-    const [year, month, day] = value.slice(0, 10).split("-").map(Number);
-    return Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
-  };
-  return toDayNumber(expiresAt) - toDayNumber(today);
+export function keepingExpiryWindow(today = vietnamToday()) {
+  const end = new Date(`${today}T00:00:00Z`);
+  end.setUTCDate(end.getUTCDate() + KEEPING_EXPIRY_WARNING_DAYS);
+  return { today, through: end.toISOString().slice(0, 10) };
+}
+
+function calendarTime(value: string | null) {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < KEEPING_MIN_EXPIRY_DATE) return NaN;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().startsWith(`${value}T`) ? time : NaN;
+}
+
+export function keepingRemainingDays(expiresAt: string | null, today = vietnamToday()) {
+  const days = (calendarTime(expiresAt) - calendarTime(today)) / 86_400_000;
+  return Number.isFinite(days) ? days : null;
 }
 
 export function safeKeepingReturnPath(value: string | null | undefined) {

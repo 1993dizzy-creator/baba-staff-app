@@ -8,6 +8,23 @@ export const keepingListText = {
   vi: { soldProduct: "Hàng bán", outsideBottle: "Mang vào", zone: "Khu vực" },
 } as const;
 
+export const keepingExpiryText = {
+  ko: {
+    expired: "만료 키핑", soon: "만료 예정 키핑",
+    expiredHelp: "보관기간이 경과한 키핑을 확인해 주세요.", soonHelp: "14일 이내 보관기간 만료 예정입니다.",
+    open: "확인", clear: "만료 필터 해제", loading: "만료 업무 확인 중…",
+    unavailable: "만료 업무를 확인할 수 없습니다.", unknownDate: "만료일 확인 불가",
+    unknownHelp: (count: number) => `보관 중 ${count}건의 만료일을 확인할 수 없습니다.`,
+  },
+  vi: {
+    expired: "Rượu giữ đã hết hạn", soon: "Rượu giữ sắp hết hạn",
+    expiredHelp: "Hãy kiểm tra rượu đã quá hạn lưu giữ.", soonHelp: "Thời hạn lưu giữ sẽ kết thúc trong vòng 14 ngày.",
+    open: "Xem", clear: "Bỏ lọc theo hạn", loading: "Đang kiểm tra hạn lưu giữ…",
+    unavailable: "Không thể kiểm tra hạn lưu giữ.", unknownDate: "Chưa rõ ngày hết hạn",
+    unknownHelp: (count: number) => `Không xác định được ngày hết hạn của ${count} chai đang giữ.`,
+  },
+} as const;
+
 export const keepingDetailText = {
   ko: { photoSelected: "사진 선택 완료", contact: "연락처", customerFeature: "고객 특징", zoneChange: "보관 구역 변경", currentZone: "현재", liquorUse: "키핑 사용", keepingClose: "키핑 종료", useHelp: "실제 사용 후 남은 잔량을 입력합니다.", correctionHelp: "사용 처리 없이 잘못 기록된 잔량만 수정합니다.", photoChange: "사진 변경", photoView: "사진 보기", useCount: (count: number) => `사용 ${count}회` },
   vi: { photoSelected: "Đã chọn ảnh", contact: "Liên hệ", customerFeature: "Đặc điểm khách", zoneChange: "Đổi khu vực", currentZone: "Hiện tại", liquorUse: "Sử dụng rượu gửi", keepingClose: "Kết thúc giữ rượu", useHelp: "Nhập lượng còn lại sau khi sử dụng thực tế.", correctionHelp: "Chỉ sửa lượng đã ghi sai, không xử lý sử dụng.", photoChange: "Thay ảnh", photoView: "Xem ảnh", useCount: (count: number) => `Đã dùng ${count} lần` },

@@ -59,12 +59,13 @@ test('keeping latest response wins reversed initial/JSON completion; retry and u
     await settle(page,2,null,true);
     await page.getByRole('button',{name:'다시 시도',exact:true}).waitFor();
     await page.getByRole('button',{name:'다시 시도',exact:true}).evaluate(button=>{button.click();button.click();});
-    await count(page,5);
-    await settle(page,4,result('retried'));await page.locator('[data-item="retried"]').waitFor();
-    await settle(page,3,null,true);await page.waitForTimeout(30);
+    await count(page,4);
+    assert.match(await page.evaluate(()=>window.qa.requests.filter(r=>!r.url.includes('/counts'))[3].url),/cursor=latest-cursor/);
+    await settle(page,3,result('retried'));await page.locator('[data-item="retried"]').waitFor();
+    await count(page,4);
     assert.equal(await page.locator('[data-item="retried"]').count(),1);
-    await page.getByRole('combobox').selectOption('recent_activity');await count(page,6);
-    await page.evaluate(()=>window.unmount());await settle(page,5,result('unmounted'));
+    await page.getByRole('combobox').selectOption('recent_activity');await count(page,5);
+    await page.evaluate(()=>window.unmount());await settle(page,4,result('unmounted'));
     assert.equal(await page.locator('[data-item]').count(),0);
   } finally {await f.close();}
 });
