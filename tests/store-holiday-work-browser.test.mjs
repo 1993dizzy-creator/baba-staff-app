@@ -225,7 +225,7 @@ test("an old prepare callback cannot revive work after account and holiday tab r
     await retry.click();
     await request(9, yearUrl(2027));
     await reply(9, { ...prepared(2027), holidays: [] });
-    await page.getByText(/2027년 공휴일 상태를 확인할 수 없습니다/).waitFor();
+    await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).waitFor();
     assert.equal(await banner.count(), 0);
     await retry.click();
     await request(10, yearUrl(2027));
@@ -234,3 +234,104 @@ test("an old prepare callback cannot revive work after account and holiday tab r
     assert.equal(await count(), 11);
   });
 });
+
+const toggleYear = (year, selected = false) => ({
+  ...prepared(year),
+  holidays: ["09-01", "09-02"].map((date, index) => ({
+    id: 20 + index, holidayDate: `${year}-${date}`, holidayGroup: "NATIONAL_DAY",
+    nameKo: "국경일", nameVi: "Quốc khánh", internalPayMultiplier: selected && index === 0 ? 2 : null,
+  })),
+});
+
+test("an unknown toggle plus a failed reread stays locked until a current GET clears the error", options, async () => {
+  await run(async ({ page, request, reply, count, banner }) => {
+    await request(1, yearUrl(2026));
+    await request(2, yearUrl(2027));
+    await reply(1, toggleYear(2026));
+    await reply(2, missing(2027));
+    await banner.waitFor();
+    await page.getByTestId("holiday-policy-toggle").click();
+    const toggle = page.getByRole("button", { name: "09/01", exact: true });
+    const retry = page.getByRole("button", { name: "다시 조회", exact: true });
+    await toggle.click();
+    assert.deepEqual(await request(3, storeUrl + "/holidays", "POST"), { holidayId: 20, selected: true });
+    assert.equal(await toggle.count(), 0);
+    assert.equal(await retry.count(), 0);
+    assert.equal(await banner.count(), 1);
+    await page.evaluate(() => window.qa.requests[3].reject(new Error("QA response lost")));
+    await page.getByText(/저장 결과를 확인하지 못했습니다/).waitFor();
+    assert.equal(await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).count(), 0);
+    await retry.click();
+    await request(4, yearUrl(2026));
+    await reply(4, { ok: false }, 500);
+    await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).waitFor();
+    assert.equal(await toggle.count(), 0);
+    await retry.click();
+    await request(5, yearUrl(2026));
+    await reply(5, toggleYear(2026, true));
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "true");
+    assert.equal(await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).count(), 0);
+    assert.equal(await page.getByText(/저장 결과를 확인하지 못했습니다/).count(), 0);
+    assert.equal(await count(), 6);
+  });
+});
+
+test("a definite toggle rejection is kept separately from a verified reread", options, async () => {
+  await run(async ({ page, request, reply, count }) => {
+    await request(1, yearUrl(2026));
+    await request(2, yearUrl(2027));
+    await reply(1, toggleYear(2026));
+    await reply(2, prepared(2027));
+    await page.getByTestId("holiday-policy-toggle").click();
+    const toggle = page.getByRole("button", { name: "09/01", exact: true });
+    await toggle.click();
+    await request(3, storeUrl + "/holidays", "POST");
+    await reply(3, { ok: false, code: "FORBIDDEN" }, 403);
+    const rejected = page.getByText("공휴일 적용 변경이 거절되었습니다.", { exact: true });
+    await rejected.waitFor();
+    assert.equal(await page.getByText(/저장 결과를 확인하지 못했습니다/).count(), 0);
+    assert.equal(await count(), 4);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await request(4, yearUrl(2026));
+    await reply(4, toggleYear(2026));
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute("aria-pressed"), "false");
+    assert.equal(await rejected.count(), 1);
+    assert.equal(await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).count(), 0);
+    assert.equal(await count(), 5);
+  });
+});
+
+for (const transition of ["year", "account and tab"]) {
+  test(`a late rejected toggle cannot add an error after ${transition} changes`, options, async () => {
+    await run(async ({ page, request, reply, frame, count, next, account, holidays }) => {
+      await request(1, yearUrl(2026));
+      await request(2, yearUrl(2027));
+      await reply(1, toggleYear(2026));
+      await reply(2, prepared(2027));
+      await page.getByTestId("holiday-policy-toggle").click();
+      await page.getByRole("button", { name: "09/01", exact: true }).click();
+      await request(3, storeUrl + "/holidays", "POST");
+      if (transition === "year") {
+        await next.click();
+        await page.getByText("QA 2027", { exact: true }).waitFor();
+      } else {
+        await page.getByRole("button", { name: "운영시간", exact: true }).click();
+        await account([{ id: 2, role: "master" }]);
+        await holidays.click();
+        await request(4, yearUrl(2026));
+        await request(5, yearUrl(2027));
+        await reply(4, prepared(2026, "New account"));
+        await reply(5, prepared(2027));
+        await page.getByText("New account", { exact: true }).waitFor();
+      }
+      const before = await count();
+      await reply(3, { ok: false, code: "FORBIDDEN" }, 403);
+      await frame();
+      assert.equal(await page.getByText("공휴일 적용 변경이 거절되었습니다.", { exact: true }).count(), 0);
+      assert.equal(await page.getByText(/저장 결과를 확인하지 못했습니다/).count(), 0);
+      assert.equal(await count(), before);
+    });
+  });
+}

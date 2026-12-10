@@ -151,6 +151,8 @@ const copy = {
 
     holidaysTitle: "법정공휴일",
     holidaysFailed: "공휴일 정보를 불러오지 못했습니다.",
+    holidayToggleRejected: "공휴일 적용 변경이 거절되었습니다.",
+    holidayToggleUnknown: "공휴일 적용 변경의 저장 결과를 확인하지 못했습니다. 다시 조회해 주세요.",
     holidaysYearPrefix: "",
     holidaysYearSuffix: "년",
     operationPolicyTitle: "BABA 200% 적용일",
@@ -255,6 +257,8 @@ const copy = {
 
     holidaysTitle: "Ngày lễ hợp pháp",
     holidaysFailed: "Không thể tải thông tin ngày lễ.",
+    holidayToggleRejected: "Thay đổi áp dụng ngày lễ đã bị từ chối.",
+    holidayToggleUnknown: "Chưa thể xác nhận kết quả lưu thay đổi áp dụng ngày lễ. Vui lòng tải lại.",
     holidaysYearPrefix: "Năm ",
     holidaysYearSuffix: "",
     operationPolicyTitle: "Ngày áp dụng 200% nội bộ BABA",
@@ -946,6 +950,7 @@ type HolidayRead =
   | { status: "loading" | "unavailable"; revision: number }
   | { status: "ready"; revision: number; data: HolidaysApiData };
 type HolidayWrite = { pending: boolean; needsRead: boolean; revision: number };
+class HolidayToggleRejected extends Error {}
 
 // Only write freshness survives tab reentry. Calendar data stays in the scoped component.
 const holidayWrites = new Map<string, HolidayWrite>();
@@ -989,7 +994,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const requests = useRef(new Map<number, AbortController>());
   const verifiedReads = useRef(new Map<number, number>());
   const [busyHolidayId, setBusyHolidayId] = useState<number | null>(null);
-  const [writeError, setWriteError] = useState<{ year: number; code: string } | null>(null);
+  const [writeError, setWriteError] = useState<{ year: number; kind: "rejected" | "unknown" } | null>(null);
   const [prepareOpen, setPrepareOpen] = useState<number | null>(null);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [focusYear, setFocusYear] = useState<number | null>(null);
@@ -1102,7 +1107,9 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const targetWrite = writeStatus(year);
   const data = selected?.status === "ready" ? selected.data : null;
   const loading = selected?.status === "loading" || (!selected && !targetWrite?.needsRead);
-  const error = writeError?.year === year ? writeError.code : null;
+  const error = writeError?.year !== year ? null
+    : writeError.kind === "rejected" ? t.holidayToggleRejected
+    : targetWrite?.needsRead ? t.holidayToggleUnknown : null;
   const canMutate = data?.capabilities.mutate === true && !targetWrite?.needsRead;
 
   async function writeHoliday(targetYear: number, url: string, body: object) {
@@ -1125,7 +1132,15 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
       });
       if (currentScope() && requireFreshServerSession(response)) throw new Error("RELOGIN_REQUIRED");
       const payload = await response.json();
-      if (!response.ok || payload?.ok !== true) throw new Error(payload?.code || "HOLIDAY_SAVE_FAILED");
+      if (!response.ok || payload?.ok !== true) {
+        const code = payload?.code || "HOLIDAY_SAVE_FAILED";
+        if (url === "/api/admin/store-settings/holidays" && payload?.ok === false && (
+          (response.status === 400 && (code === "INVALID_HOLIDAY_REQUEST" || code === "INVALID_REQUEST")) ||
+          (response.status === 403 && code === "FORBIDDEN") ||
+          (response.status === 404 && code === "NOT_FOUND")
+        )) throw new HolidayToggleRejected(code);
+        throw new Error(code);
+      }
     } finally {
       write.pending = false;
       notifyHolidayWrites();
@@ -1143,8 +1158,10 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         holidayId: holiday.id,
         selected: holiday.internalPayMultiplier === null,
       });
-    } catch {
-      if (currentScope() && selection.current === startedIn) setWriteError({ year, code: t.holidaysFailed });
+    } catch (reason) {
+      if (!currentScope() || selection.current !== startedIn) return;
+      if (reason instanceof Error && ["HOLIDAY_VIEW_CHANGED", "RELOGIN_REQUIRED"].includes(reason.message)) return;
+      setWriteError({ year, kind: reason instanceof HolidayToggleRejected ? "rejected" : "unknown" });
     } finally {
       if (currentScope()) setBusyHolidayId(null);
     }
@@ -1240,13 +1257,14 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           </div>
         </div>
 
-        {error ? <p style={styles.error}>{error}</p> : null}
+        {error ? <p role="alert" style={styles.error}>{error}</p> : null}
 
         {loading ? (
           <p style={styles.holidayLoading}>{t.loading}</p>
         ) : !data ? (
-          <p role="status" style={styles.muted}>
-            {targetWrite?.pending ? t.operationPolicySaving : unavailableText(year)}{" "}
+          <p role={selected?.status === "unavailable" ? "alert" : "status"} style={styles.muted}>
+            <span>{targetWrite?.pending ? t.operationPolicySaving
+              : selected?.status === "unavailable" ? t.holidaysFailed : unavailableText(year)}</span>{" "}
             {!targetWrite?.pending ? <button type="button" style={styles.smallPrimary} onClick={() => void load(year)}>{t.reloadHolidays}</button> : null}
           </p>
         ) : holidayYearNotPrepared(data) ? (
