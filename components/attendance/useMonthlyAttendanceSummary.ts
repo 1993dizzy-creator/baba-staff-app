@@ -20,10 +20,6 @@ export function invalidateMonthlyAttendanceSummary(month: string) {
   window.dispatchEvent(new CustomEvent(invalidationEvent, { detail: month }));
 }
 
-export function currentVietnamMonth() {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7);
-}
-
 export function useMonthlyAttendanceSummary(month: string, refreshKey?: unknown, staffCurrent = false) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {

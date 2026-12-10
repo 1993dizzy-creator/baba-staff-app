@@ -1,9 +1,6 @@
 export const STORE_TIMEZONE = "Asia/Ho_Chi_Minh" as const;
 export const STORE_DEFAULT_CUTOFF = "03:00" as const;
 
-export type StoreLanguage = "ko" | "vi";
-export type StoreRole = "owner" | "master" | "manager" | "leader" | string;
-
 export type StoreBusinessHour = {
   weekday: number;
   isClosed: boolean;

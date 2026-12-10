@@ -102,10 +102,3 @@ export function shouldGenerateReserveSchedule(input: ReserveScheduleGenerateInpu
   if (reserveTargetReached(input.targetAmount, input.currentReserved)) return { generate: false, reason: "target_reached" };
   return { generate: true, reason: "ok" };
 }
-
-export const RESERVE_SCHEDULE_STATUS_LABELS: Record<string, string> = {
-  pending: "확정 대기",
-  confirmed: "확정됨",
-  skipped: "건너뜀",
-  superseded: "대체됨",
-};

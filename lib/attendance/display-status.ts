@@ -75,8 +75,3 @@ export function getRecentAttendanceDateKeys(monthKey: string, now = new Date()) 
     return date.toISOString().slice(0, 10);
   });
 }
-
-export function getDateKeyWeekdayIndex(dateKey: string) {
-  const [year, month, day] = dateKey.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-}

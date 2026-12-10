@@ -134,8 +134,3 @@ export const m = {
   save: { minHeight: 44, padding: "8px 12px", border: 0, borderRadius: 10, background: "#111827", color: "#fff", fontSize: 14, fontWeight: 800 },
   saveDisabled: { background: "#9ca3af", cursor: "not-allowed" },
 } satisfies Record<string, CSSProperties>;
-
-/** 참고 정보의 한 항목. */
-export function BenefitReferenceItem({ label, value }: { label: string; value: string }) {
-  return <div style={m.referenceItem}><span style={{ color: "#6b7280" }}>{label}</span><b>{value}</b></div>;
-}

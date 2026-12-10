@@ -51,15 +51,6 @@ export const INVENTORY_REASON_EMOJIS = {
   unclassified: "❔",
 } satisfies Record<InventoryReasonValue, string>;
 
-export const INVENTORY_REASON_META = {
-  purchase: { emoji: INVENTORY_REASON_EMOJIS.purchase },
-  stock_check: { emoji: INVENTORY_REASON_EMOJIS.stock_check },
-  service: { emoji: INVENTORY_REASON_EMOJIS.service },
-  other: { emoji: INVENTORY_REASON_EMOJIS.other },
-  sale_deduction: { emoji: INVENTORY_REASON_EMOJIS.sale_deduction },
-  unclassified: { emoji: INVENTORY_REASON_EMOJIS.unclassified },
-} satisfies Record<InventoryReasonValue, { emoji: string }>;
-
 export const INVENTORY_REASON_LABELS = {
   ko: {
     purchase: "구매입고",
@@ -92,24 +83,11 @@ export function normalizeInventoryReason(
     : fallback;
 }
 
-export function normalizeInventorySource(
-  value: unknown,
-  fallback: InventorySourceValue = "system"
-): InventorySourceValue {
-  return INVENTORY_SOURCE_VALUES.includes(value as InventorySourceValue)
-    ? (value as InventorySourceValue)
-    : fallback;
-}
-
 export function getReasonByRegistrationType(
   value: unknown
 ): InventoryReasonValue {
   if (value === "new_purchase") return "purchase";
   return "stock_check";
-}
-
-export function isPurchaseReason(value: unknown) {
-  return normalizeInventoryReason(value) === "purchase";
 }
 
 export function getCompactReasonLabel(

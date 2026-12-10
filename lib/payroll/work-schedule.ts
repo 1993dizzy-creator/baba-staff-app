@@ -22,7 +22,3 @@ export function scheduledMinutesPerDay(startTime: string, endTime: string, unpai
 export function schedulesActiveOn(rows: WorkScheduleVersion[], effectiveFrom: string) {
   return rows.filter((row) => row.effectiveFrom <= effectiveFrom && (!row.effectiveTo || row.effectiveTo > effectiveFrom));
 }
-
-export function formatScheduleTime(value: string) {
-  return value.slice(0, 5);
-}
