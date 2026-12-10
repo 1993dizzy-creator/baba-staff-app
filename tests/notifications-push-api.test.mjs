@@ -932,7 +932,8 @@ test('01B-FINAL-3 client: a stale disable re-checks the account before the PUSH_
     return Response.json({ ok: false, code: 'PUSH_DEVICE_INIT' }, { status: 409 });
   };
   try {
-    const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => cachedUser } });
+    const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => cachedUser },
+      '../auth/session-logout-fence.ts': loadTs('lib/auth/session-logout-fence.ts') });
     const result = await client.disablePushOnThisDevice();
     assert.equal(posts.length, 1, 'no retry once the account changed');
     assert.equal(posts[0].expectUserId, 8, 'the POST named the account it acted for');

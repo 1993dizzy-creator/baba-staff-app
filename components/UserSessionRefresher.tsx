@@ -7,6 +7,11 @@ import {
   handleSessionUnauthorized,
 } from "@/lib/auth/client-session";
 import { readWorkBannerIdentity } from "@/lib/auth/work-banner-scope";
+import {
+  BABA_LOGOUT_STARTED_EVENT,
+  isSessionLogoutInProgress,
+  registerSessionCheck,
+} from "@/lib/auth/session-logout-fence";
 
 type CachedUser = {
   language?: string | null;
@@ -90,9 +95,12 @@ export default function UserSessionRefresher() {
     };
     window.addEventListener("storage", handleStorage);
     window.addEventListener(BABA_SESSION_EXPIRED_EVENT, invalidate);
+    // Logout started in this tab: nothing earlier may restore the user or the cookie.
+    window.addEventListener(BABA_LOGOUT_STARTED_EVENT, invalidate);
     return () => {
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener(BABA_SESSION_EXPIRED_EVENT, invalidate);
+      window.removeEventListener(BABA_LOGOUT_STARTED_EVENT, invalidate);
       invalidate();
     };
   }, []);
@@ -113,6 +121,8 @@ export default function UserSessionRefresher() {
     async function refreshUserSession(reason: RefreshReason) {
       // One real request at a time; a later event re-evaluates after it settles.
       if (activeRequestRef.current) return;
+      // No new session check while this tab is logging out (it would re-issue the cookie).
+      if (isSessionLogoutInProgress()) return;
 
       const now = Date.now();
       if (reason === "navigation" && !navigationRefreshNeeded(now)) return;
@@ -125,6 +135,7 @@ export default function UserSessionRefresher() {
       const request: ActiveRequest = { id: ++requestSeqRef.current, controller: new AbortController() };
       activeRequestRef.current = request;
       lastAttemptAtRef.current = now;
+      const releaseSessionCheck = registerSessionCheck(request.controller);
       // Stale = the account changed in any tab, this instance unmounted, or the cached user
       // was replaced or removed in this tab (no storage event there) while waiting.
       const isStale = () =>
@@ -192,6 +203,7 @@ export default function UserSessionRefresher() {
           console.warn("Failed to refresh baba_user", error);
         }
       } finally {
+        releaseSessionCheck();
         // Only this request may release the slot (never a newer request's).
         if (activeRequestRef.current?.id === request.id) activeRequestRef.current = null;
       }

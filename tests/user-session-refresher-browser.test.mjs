@@ -18,6 +18,8 @@ const stubs = {
   "@/lib/auth/client-session": `exports.BABA_SESSION_EXPIRED_EVENT="baba_session_expired";
     exports.handleSessionUnauthorized=response=>{if(response.status!==401)return false;window.qa.unauthorized++;
       window.localStorage.removeItem("baba_user");window.dispatchEvent(new Event("baba_session_expired"));return true;};`,
+  // The real logout fence, exposed to the test page.
+  "@/lib/auth/session-logout-fence": `const fence=require("../lib/auth/session-logout-fence.ts");window.qa.fence=fence;module.exports=fence;`,
 };
 
 async function setup(component = "components/UserSessionRefresher.tsx") {
@@ -359,5 +361,52 @@ test("P1-2: same-tab and delayed account changes never restore or log out a diff
     await qa.go("/bar");
     assert.equal(await qa.count(), 11);
     await qa.respond(10);
+  } finally { await qa.close(); }
+});
+
+test("FINAL-2: logout cancels the check and blocks new ones until the next login", options, async () => {
+  const qa = await setup(component);
+  const fence = name => qa.page.evaluate(name => window.qa.fence[name](), name);
+  try {
+    await qa.mount();
+    await qa.respond(0);
+    await qa.advance(31 * MIN);
+    await qa.go("/tables");
+    assert.equal(await qa.count(), 2);
+    await fence("beginSessionLogout");
+    assert.equal(await qa.aborted(1), true, "logout start cancels the in-flight check");
+    // Focus, background return and navigation during the logout send nothing.
+    await qa.advance(2 * MIN);
+    await qa.focus();
+    await qa.visible();
+    await qa.go("/bar");
+    await qa.advance(31 * MIN);
+    await qa.go("/inventory");
+    assert.equal(await qa.count(), 2, "no session check while logging out");
+    await qa.respond(1);
+    assert.equal((await qa.user()).id, 7);
+    // Next login (same document) ends the fence; the new layout confirms at once.
+    await fence("endSessionLogout");
+    await qa.setCache(B);
+    await qa.remount();
+    assert.equal(await qa.count(), 3);
+    await qa.respond(2, { authenticated: true, user: actor(B) });
+    await qa.advance(31 * MIN);
+    await qa.go("/admin");
+    assert.equal(await qa.count(), 4, "refresh is not blocked after re-login");
+    // Headers already received (abort ineffective): a late success during logout is ignored.
+    await qa.page.evaluate(() => { window.qa.ignoreAbort = true; });
+    const before = await qa.raw();
+    await fence("beginSessionLogout");
+    await qa.respond(3, { authenticated: true, user: { ...actor(B), role: "staff" } });
+    assert.equal(await qa.raw(), before, "late success during logout does not touch the user");
+    // ...and a late 401 during logout does not run the relogin flow.
+    await fence("endSessionLogout");
+    await qa.remount();
+    assert.equal(await qa.count(), 5);
+    await fence("beginSessionLogout");
+    await qa.respond(4, { authenticated: false, code: "RELOGIN_REQUIRED" }, 401);
+    assert.equal(await qa.unauthorized(), 0, "late 401 during logout ignored");
+    await fence("endSessionLogout");
   } finally { await qa.close(); }
 });

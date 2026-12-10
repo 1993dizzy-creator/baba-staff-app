@@ -11,6 +11,7 @@
 // - A registration answer that arrives after the cached user changed is undone immediately.
 
 import { readCachedUserKey } from "./client.ts";
+import { registerSessionCheck } from "../auth/session-logout-fence.ts";
 
 export type PushSupport = "supported" | "unsupported" | "needs_install";
 export type PushServerState = { available: boolean; reason: string | null; publicKey: string | null; activeDevices: number; canTest: boolean };
@@ -93,7 +94,11 @@ async function postDevice(body: Record<string, unknown>, stillCurrent: () => boo
   if (!stillCurrent()) return skipped;
   let result = { ...(await rawPost(body)), skipped: false };
   if (result.status === 409 && result.json?.code === "PUSH_DEVICE_INIT") {
-    await fetch("/api/session", { cache: "no-store", credentials: "same-origin" }).catch(() => null);
+    // Registered so a logout cancels it before the cookie is cleared (DB-PERF-05-A-FINAL-2).
+    const sessionCheck = new AbortController();
+    const releaseSessionCheck = registerSessionCheck(sessionCheck);
+    await fetch("/api/session", { cache: "no-store", credentials: "same-origin", signal: sessionCheck.signal }).catch(() => null);
+    releaseSessionCheck();
     if (!stillCurrent()) return skipped;
     result = { ...(await rawPost(body)), skipped: false };
   }

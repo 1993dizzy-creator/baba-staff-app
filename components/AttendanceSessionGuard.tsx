@@ -10,6 +10,7 @@ import {
   saveAttendanceReturnPath,
   type AttendanceSessionGateState,
 } from "@/lib/auth/attendance-session-transition";
+import { registerSessionCheck } from "@/lib/auth/session-logout-fence";
 
 type SessionUser = {
   id: number;
@@ -99,6 +100,8 @@ export default function AttendanceSessionGuard({
     const requestId = ++requestIdRef.current;
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
+    // A logout cancels this check before the cookie is cleared (DB-PERF-05-A-FINAL-2).
+    const releaseSessionCheck = registerSessionCheck(abortController);
     if (mountedRef.current) setGate({ status: "checking" });
 
     try {
@@ -120,6 +123,7 @@ export default function AttendanceSessionGuard({
         setGate({ status: "error", reason: "network" });
       }
     } finally {
+      releaseSessionCheck();
       if (requestId === requestIdRef.current) {
         inFlightRef.current = false;
         abortControllerRef.current = null;

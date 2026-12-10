@@ -3,8 +3,10 @@
 // /api/logout and /api/me routes, real signed sessions, PGlite users + real notification/push
 // migrations. A local proxy between the browser and Next holds whole /api/session responses
 // (status, headers incl. Set-Cookie, body) until the test releases them, so the browser applies
-// cookies exactly when the test decides. Same scenarios run against the pre-change refresher
-// (origin/main 9ed3e7d7) and the current one; results are written for review.
+// cookies exactly when the test decides. Same scenarios run against the pre-change code
+// (origin/main 9ed3e7d7), the previous review commit (c6f8ccf5) and the current tree
+// (refresher, protected layout and attendance guard swapped per variant; the real login page);
+// results are written for review.
 // No repository .env, no external host, no production data.
 // Test binaries: npm.cmd --cache .local/npm-cache install --prefix .local/browser-qa --no-audit --no-fund playwright@1.65.0
 import test from 'node:test';
@@ -21,17 +23,20 @@ import { baseSql, currentNotificationMigration } from './helpers/notification-fi
 const enabled = existsSync(path.resolve('.local/browser-qa/node_modules/playwright/index.mjs'));
 const DAY = 24 * 60 * 60;
 const BASELINE = process.env.REFRESHER_BASELINE_REF || '9ed3e7d7c79b3c3ca6a39456f0a9737c3cb91e61';
+const PREVIOUS = 'c6f8ccf543697f85c0e32d958721089b866164d8';
+const show = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
 const decode = value => { try { return JSON.parse(Buffer.from(String(value).split('.')[0], 'base64url').toString('utf8')); } catch { return null; } };
 
-test('session refresh cookie races over real HTTP: baseline vs current refresher', { timeout: 900000, skip: !enabled }, async t => {
+test('session refresh cookie races over real HTTP: baseline, previous and current', { timeout: 1200000, skip: !enabled }, async t => {
   const root = process.cwd(); const work = path.resolve('.local/db-perf-05-a/cookie-race');
   mkdirSync(path.join(work, 'tmp'), { recursive: true });
+  const files = ['components/UserSessionRefresher.tsx', 'app/(protected)/layout.tsx', 'components/AttendanceSessionGuard.tsx'];
   const variants = {
-    baseline: execFileSync('git', ['show', `${BASELINE}:components/UserSessionRefresher.tsx`], { encoding: 'utf8' }),
-    current: readFileSync('components/UserSessionRefresher.tsx', 'utf8'),
+    baseline: files.map(file => show(BASELINE, file)),
+    previous: files.map(file => show(PREVIOUS, file)),
+    current: files.map(file => readFileSync(file, 'utf8')),
   };
-  const realLayout = readFileSync('app/(protected)/layout.tsx', 'utf8');
-  assert.match(realLayout, /import UserSessionRefresher from "@\/components\/UserSessionRefresher";/);
+  const attendanceLayout = readFileSync('app/(protected)/attendance/layout.tsx', 'utf8');
 
   const db = new PGlite();
   await db.exec(baseSql); await db.exec(currentNotificationMigration);
@@ -82,7 +87,7 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
   const results = {};
   let server = null, proxy = null;
   try {
-    for (const [variant, source] of Object.entries(variants)) {
+    for (const [variant, [refresher, layout, guard]] of Object.entries(variants)) {
       const preview = path.join(work, variant, 'preview');
       const put = (file, text) => { const target = path.join(preview, file); mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, text); };
       put('package.json', JSON.stringify({ name: `baba-session-race-${variant}`, private: true, version: '1.0.0' }));
@@ -93,13 +98,19 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
       put('postcss.config.mjs', readFileSync('postcss.config.mjs', 'utf8'));
       put('app/layout.tsx', `import {LanguageProvider} from '@/lib/language-context';import '@/app/globals.css';
         export default function Layout({children}:{children:React.ReactNode}){return <html><body><LanguageProvider>{children}</LanguageProvider></body></html>}`);
-      // The real protected layout; only the refresher import points at the variant under test.
-      put('app/(protected)/UserSessionRefresherVariant.tsx', source);
-      put('app/(protected)/layout.tsx', realLayout.replace('import UserSessionRefresher from "@/components/UserSessionRefresher";',
+      // The variant's protected layout, refresher and attendance guard; everything else is the current tree.
+      assert.match(layout, /import UserSessionRefresher from "@\/components\/UserSessionRefresher";/);
+      put('app/(protected)/UserSessionRefresherVariant.tsx', refresher);
+      put('app/(protected)/layout.tsx', layout.replace('import UserSessionRefresher from "@/components/UserSessionRefresher";',
         'import UserSessionRefresher from "./UserSessionRefresherVariant";'));
+      put('app/(protected)/attendance/AttendanceSessionGuardVariant.tsx', guard);
+      put('app/(protected)/attendance/layout.tsx', attendanceLayout.replace('import AttendanceSessionGuard from "@/components/AttendanceSessionGuard";',
+        'import AttendanceSessionGuard from "./AttendanceSessionGuardVariant";'));
+      put('app/(protected)/attendance/page.tsx', `export default function Attendance(){return <main style={{padding:16}}><h1>Attendance page</h1></main>}`);
+      put('app/(protected)/inventory/page.tsx', `export default function Inventory(){return <main style={{padding:16}}><h1>Inventory page</h1></main>}`);
       put('app/(protected)/work/page.tsx', `import Link from 'next/link';export default function Work(){return <main style={{padding:16}}><h1>Business page</h1><Link href="/work2">next</Link></main>}`);
       put('app/(protected)/work2/page.tsx', `export default function Work2(){return <main style={{padding:16}}><h1>Second page</h1></main>}`);
-      put('app/login/page.tsx', 'export default function Login(){return <main>Offline login boundary</main>}');
+      put('app/login/page.tsx', readFileSync('app/login/page.tsx', 'utf8'));
       for (const route of ['session/route.ts', 'login/route.ts', 'logout/route.ts', 'me/route.ts']) put('app/api/' + route, readFileSync('app/api/' + route, 'utf8'));
       if (!existsSync(path.join(preview, 'node_modules'))) symlinkSync(path.join(root, 'node_modules'), path.join(preview, 'node_modules'), 'junction');
       const buildLog = path.join(work, `${variant}-build.log`); const descriptor = openSync(buildLog, 'w');
@@ -113,11 +124,12 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
       server = spawn(process.execPath, [next, 'start', '--hostname', '127.0.0.1', '--port', String(nextPort)], { cwd: preview, env, windowsHide: true, stdio: ['ignore', serverLog, serverLog] });
       closeSync(serverLog);
       // Holding proxy (browser -> proxy -> Next).
-      const hold = { paths: new Set(), held: [], log: [] };
+      const hold = { paths: new Set(), fail: new Set(), held: [], log: [] };
       proxy = http.createServer((req, res) => {
         const pathname = new URL(req.url, 'http://x').pathname;
         const entry = { pathname, method: req.method, aborted: false, delivered: false, setCookie: [] };
         hold.log.push(entry);
+        if (hold.fail.has(pathname)) { entry.failed = true; req.socket.destroy(); return; }
         res.on('close', () => { if (!res.writableEnded) entry.aborted = true; });
         const upstream = http.request({ host: '127.0.0.1', port: nextPort, path: req.url, method: req.method, headers: req.headers }, upRes => {
           const chunks = []; upRes.on('data', c => chunks.push(c));
@@ -168,7 +180,13 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
         await page.getByRole('button', { name: '로그아웃' }).click();
         await page.waitForURL(/\/login$/, { timeout: 15000 });
       };
-      const reset = () => { hold.paths.clear(); hold.held.length = 0; hold.log.length = 0; };
+      const reset = () => { hold.paths.clear(); hold.fail.clear(); hold.held.length = 0; hold.log.length = 0; };
+      const sessionsSince = index => hold.log.slice(index).filter(e => e.pathname === '/api/session').length;
+      const cachedUserId = page => page.evaluate(() => JSON.parse(localStorage.getItem('baba_user') || 'null')?.id ?? null);
+      const openMenuAndLogout = async page => {
+        await page.locator('header svg').last().click();
+        await page.getByRole('button', { name: '로그아웃' }).click();
+      };
       const sessionRequests = () => hold.log.filter(e => e.pathname === '/api/session').length;
       const r = results[variant] = {};
 
@@ -223,15 +241,94 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
         const { context, page } = await open(1);
         await waitHeld(1, 'S4');
         hold.paths.add('/api/logout');
-        await page.locator('header svg').last().click();
-        await page.getByRole('button', { name: '로그아웃' }).click();
+        const mark = hold.log.length;
+        await openMenuAndLogout(page);
         await waitHeld(2, 'S4 logout');
         const logout = hold.held.find(e => e.pathname === '/api/logout'); const session = hold.held.find(e => e.pathname === '/api/session');
+        const abortedBeforeLogoutResponse = session.aborted;
         logout.send(); session.send();
         await page.waitForURL(/\/login$/, { timeout: 15000 }).catch(() => {});
         await sleep(300);
-        r.S4 = { refresherRequestAborted: session.aborted, lateResponseDelivered: session.delivered,
+        r.S4 = { refresherRequestAborted: abortedBeforeLogoutResponse, lateResponseDelivered: session.delivered,
+          sessionCookieAfterLogout: Boolean(await sessionCookie(context)), meAfterLogout: await meId(context),
+          cachedUserAfter: await cachedUserId(page), newSessionRequestsDuringLogout: sessionsSince(mark) };
+        await context.close();
+      });
+
+      // S4r: reversed order: the session response is released first, then the logout response.
+      await t.test(`${variant} S4r session response then logout response`, async () => {
+        reset(); hold.paths.add('/api/session');
+        const { context, page } = await open(1);
+        await waitHeld(1, 'S4r');
+        hold.paths.add('/api/logout');
+        await openMenuAndLogout(page);
+        await waitHeld(2, 'S4r logout');
+        const logout = hold.held.find(e => e.pathname === '/api/logout'); const session = hold.held.find(e => e.pathname === '/api/session');
+        const aborted = session.aborted;
+        session.send(); await sleep(150); logout.send();
+        await page.waitForURL(/\/login$/, { timeout: 15000 }).catch(() => {});
+        await sleep(300);
+        r.S4r = { refresherRequestAborted: aborted, lateResponseDelivered: session.delivered,
+          sessionCookieAfterLogout: Boolean(await sessionCookie(context)), meAfterLogout: await meId(context), cachedUserAfter: await cachedUserId(page) };
+        await context.close();
+      });
+
+      // S4d: the logout request is slow; focus, background return and in-app navigation happen
+      // while it is pending (the earlier check already completed).
+      await t.test(`${variant} S4d focus, visibility and navigation during a slow logout`, async () => {
+        reset();
+        const { context, page } = await open(1);
+        await sleep(600);
+        hold.paths.add('/api/logout'); hold.paths.add('/api/session');
+        const mark = hold.log.length;
+        await openMenuAndLogout(page);
+        await waitHeld(1, 'S4d logout');
+        await page.evaluate(() => { window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); });
+        await page.evaluate(() => document.querySelector('a[href="/work2"]')?.click());
+        await page.waitForURL(/work2/, { timeout: 5000 }).catch(() => {});
+        await sleep(400);
+        const during = sessionsSince(mark);
+        hold.held.filter(e => e.pathname === '/api/session').forEach(e => e.send());
+        hold.held.find(e => e.pathname === '/api/logout').send();
+        await page.waitForURL(/\/login$/, { timeout: 15000 }).catch(() => {});
+        await sleep(300);
+        r.S4d = { newSessionRequestsDuringLogout: during, sessionCookieAfterLogout: Boolean(await sessionCookie(context)),
+          meAfterLogout: await meId(context), cachedUserAfter: await cachedUserId(page) };
+        await context.close();
+      });
+
+      // S4f: the logout request fails (network error): local cleanup and the move to /login still
+      // happen (existing contract); the server never cleared the cookie in this case.
+      await t.test(`${variant} S4f logout request network failure`, async () => {
+        reset(); hold.paths.add('/api/session');
+        const { context, page } = await open(1);
+        await waitHeld(1, 'S4f');
+        hold.fail.add('/api/logout');
+        const mark = hold.log.length;
+        await openMenuAndLogout(page);
+        await page.waitForURL(/\/login$/, { timeout: 15000 }).catch(() => {});
+        const aborted = hold.held[0].aborted; hold.held[0].send(); await sleep(300);
+        r.S4f = { onLoginPage: new URL(page.url()).pathname === '/login', cachedUserAfter: await cachedUserId(page),
+          refresherRequestAborted: aborted, newSessionRequestsDuringLogout: sessionsSince(mark),
           sessionCookieAfterLogout: Boolean(await sessionCookie(context)), meAfterLogout: await meId(context) };
+        await context.close();
+      });
+
+      // S4g: attendance guard check in flight; logout and guard responses arrive back-to-back.
+      await t.test(`${variant} S4g attendance guard check and logout`, async () => {
+        reset(); hold.paths.add('/api/session');
+        const { context, page } = await open(1, { target: '/attendance' });
+        await waitHeld(1, 'S4g');
+        hold.paths.add('/api/logout');
+        await openMenuAndLogout(page);
+        await waitHeld(2, 'S4g logout');
+        const logout = hold.held.find(e => e.pathname === '/api/logout'); const guard = hold.held.find(e => e.pathname === '/api/session');
+        const aborted = guard.aborted;
+        logout.send(); guard.send();
+        await page.waitForURL(/\/login$/, { timeout: 15000 }).catch(() => {});
+        await sleep(300);
+        r.S4g = { guardRequestAborted: aborted, lateResponseDelivered: guard.delivered,
+          sessionCookieAfterLogout: Boolean(await sessionCookie(context)), meAfterLogout: await meId(context), cachedUserAfter: await cachedUserId(page) };
         await context.close();
       });
 
@@ -271,6 +368,24 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
         await context.close();
       });
 
+      // S6b: logout, then re-login through the real login page in the same document (no reload):
+      // the new protected layout confirms the session (the logout fence must not stay closed).
+      await t.test(`${variant} S6b same-document re-login through the login page`, async () => {
+        reset();
+        const { context, page } = await open(8);
+        await sleep(600);
+        await logoutViaUi(page);
+        const mark = hold.log.length;
+        await page.locator('input').nth(0).fill('u8');
+        await page.locator('input').nth(1).fill('pw8');
+        await page.locator('input').nth(1).press('Enter');
+        await page.waitForURL(/\/inventory$/, { timeout: 15000 });
+        await sleep(800);
+        const navigations = await page.evaluate(() => performance.getEntriesByType('navigation').length);
+        r.S6b = { sessionRequestsAfterLogin: sessionsSince(mark), serverActor: await meId(context), documentNavigations: navigations };
+        await context.close();
+      });
+
       // Navigation count over real HTTP (same account, within 30 minutes).
       await t.test(`${variant} N1 in-app navigation requests`, async () => {
         reset();
@@ -304,8 +419,22 @@ test('session refresh cookie races over real HTTP: baseline vs current refresher
   assert.equal(c.S3.refresherRequestAborted, true); assert.equal(c.S3.serverActorAfter, 5); assert.equal(c.S3.cachedUserId, 5);
   assert.equal(c.S5.refresherRequestAborted, false); assert.equal(c.S5.deviceMatchesSession, true); assert.equal(c.S5.afterStatus, 200);
   assert.equal(c.S6.serverActor, 1); assert.ok(c.S6.sessionRequestsAfterRelogin >= 1);
-  // Never worse than the baseline in any scenario.
-  for (const key of ['S1', 'S4']) assert.ok(!c[key].sessionCookieAfterLogout || results.baseline[key].sessionCookieAfterLogout, `${key} not worse than baseline`);
+  // FINAL-2: logout never lets an earlier session response restore the cookie or the user.
+  for (const key of ['S4', 'S4r', 'S4d', 'S4g']) {
+    assert.equal(c[key].sessionCookieAfterLogout, false, `${key} cookie`);
+    assert.equal(c[key].meAfterLogout, 401, `${key} /api/me`);
+    assert.equal(c[key].cachedUserAfter, null, `${key} cached user`);
+  }
+  assert.equal(c.S4.refresherRequestAborted, true);
+  assert.equal(c.S4.newSessionRequestsDuringLogout, 0, 'no new check after the logout started');
+  assert.equal(c.S4r.refresherRequestAborted, true);
+  assert.equal(c.S4d.newSessionRequestsDuringLogout, 0, 'no new check during the logout');
+  assert.equal(c.S4g.guardRequestAborted, true);
+  assert.equal(c.S4f.onLoginPage, true); assert.equal(c.S4f.cachedUserAfter, null); assert.equal(c.S4f.refresherRequestAborted, true);
+  assert.equal(c.S4f.newSessionRequestsDuringLogout, 0);
+  assert.equal(c.S6b.serverActor, 8); assert.ok(c.S6b.sessionRequestsAfterLogin >= 1, 'refresh works again after re-login');
+  assert.equal(c.S6b.documentNavigations, 1, 'same document (no reload)');
+  assert.equal(c.N1.sessionRequests, 1);
   assert.ok(c.N1.sessionRequests <= results.baseline.N1.sessionRequests);
 });
 

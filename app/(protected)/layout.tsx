@@ -13,6 +13,7 @@ import NotificationBell from "@/components/notifications/NotificationBell";
 import PushDeviceSync from "@/components/notifications/PushDeviceSync";
 import { resetNotificationSummary } from "@/lib/notifications/client";
 import { cleanupPushOnLogout } from "@/lib/notifications/push-client";
+import { beginSessionLogout } from "@/lib/auth/session-logout-fence";
 
 function ProtectedLayoutContent({
   children,
@@ -88,6 +89,9 @@ function ProtectedLayoutContent({
   }, [router]);
 
   const handleLogout = async () => {
+    // Cancel in-flight /api/session checks and block new ones before the cookie is cleared,
+    // so a late session response cannot restore it (DB-PERF-05-A-FINAL-2).
+    beginSessionLogout();
     try {
       await fetch("/api/logout", { method: "POST" });
     } catch (error) {

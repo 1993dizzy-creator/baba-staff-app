@@ -7,6 +7,7 @@ import Image from "next/image";
 import { ui } from "@/lib/styles/ui";
 import { isAdmin } from "@/lib/supabase/auth";
 import { takeAttendanceReturnPath } from "@/lib/auth/attendance-session-transition";
+import { endSessionLogout } from "@/lib/auth/session-logout-fence";
 
 export default function LoginPage() {
     const { lang } = useLanguage();
@@ -51,6 +52,8 @@ export default function LoginPage() {
             }
 
             localStorage.setItem("baba_user", JSON.stringify(result.user));
+            // A new login ends any earlier logout fence in this document (DB-PERF-05-A-FINAL-2).
+            endSessionLogout();
 
             const returnPath = takeAttendanceReturnPath(window.sessionStorage);
             router.replace(returnPath || (isAdmin(result.user) ? "/admin" : "/inventory"));
