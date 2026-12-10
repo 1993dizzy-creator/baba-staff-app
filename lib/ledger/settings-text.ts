@@ -218,3 +218,26 @@ const vi: typeof ko = {
 
 export const ledgerSettingsText = { ko, vi };
 export type LedgerSettingsCopy = typeof ko;
+
+export const reserveWorkText = {
+  ko: {
+    title: "준비금 확정대기",
+    previous: "이전 월 대기",
+    current: "현재 월 대기",
+    openPanel: "확정 패널 보기",
+    unavailable: "준비금 확정대기 전체 건수 확인 불가",
+    loading: "준비금 조회 중",
+    refresh: "페이지를 새로고침하여 최신 상태를 확인해 주세요.",
+    saveUnknown: "저장 결과를 확인하지 못했습니다.",
+  },
+  vi: {
+    title: "Quỹ dự phòng chờ xác nhận",
+    previous: "Chờ từ các tháng trước",
+    current: "Chờ trong tháng hiện tại",
+    openPanel: "Xem mục xác nhận",
+    unavailable: "Chưa xác định được tổng số mục quỹ dự phòng chờ xác nhận",
+    loading: "Đang tải quỹ dự phòng",
+    refresh: "Hãy tải lại trang để kiểm tra trạng thái mới nhất.",
+    saveUnknown: "Chưa xác định được kết quả lưu.",
+  },
+};

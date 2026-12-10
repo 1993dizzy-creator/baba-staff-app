@@ -1,9 +1,13 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useEffectEvent, useMemo, useState, type FormEvent } from "react";
+import { Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PartnerSettingsPanel from "@/components/partners/PartnerSettingsPanel";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { getBusinessDate } from "@/lib/common/business-time";
+import { isAdmin } from "@/lib/supabase/auth";
 import { useLanguage } from "@/lib/language-context";
 import { LEDGER_SETTINGS_TABS, ledgerSettingsHref, ledgerSettingsTabText, parseLedgerSettingsTab, parsePartnerSettingsView, type LedgerSettingsTab } from "@/lib/partners/settings-view";
 import { ownerCompositionStartMonth } from "@/lib/ledger/owner-settings-view";
@@ -11,7 +15,8 @@ import { shortLedgerAccountName } from "@/lib/ledger/entry-display-account";
 import { reserveKindLabel } from "@/lib/ledger/reserve-text";
 import { RESERVE_MANUAL_KINDS, restorableReleases, type ReserveManualKind } from "@/lib/ledger/reserve-entry-request";
 import ReserveEntryHistoryList from "@/components/ledger/ReserveEntryHistoryList";
-import { ledgerSettingsText, type LedgerSettingsCopy } from "@/lib/ledger/settings-text";
+import { classifyReserveWork, reserveSchedulePanelId, type ReservePendingSchedule } from "@/lib/ledger/reserve-work";
+import { ledgerSettingsText, reserveWorkText, type LedgerSettingsCopy } from "@/lib/ledger/settings-text";
 import styles from "../ledger-settings.module.css";
 import RentManagementPanel from "./RentManagementPanel";
 
@@ -22,6 +27,8 @@ type ReserveRecurring = { monthlyAmount: number; recurringDay: number; startMont
 type ReserveSchedule = { id: number; scheduledMonth: string; scheduledDate: string; plannedAmount: number; status: string; skipReason: string | null; reserveEntryId: number | null; resolvedAt: string | null };
 type Reserve = { id: number; name: string; target_amount: number; target_date: string | null; is_active: boolean; memo: string | null; fund_account_id: number | null; fundAccount: ReserveFundAccount | null; currentAmount: number; remainingAmount: number; entries: ReserveEntry[] | null; recurring: ReserveRecurring | null; pendingSchedule: ReserveSchedule | null; recentSchedules: ReserveSchedule[] | null; targetReached: boolean };
 type EligibleAccount = { id: number; code: string; displayName: string; type: string };
+type ReserveSnapshot = { plans: Array<Reserve & { pendingSchedules?: ReservePendingSchedule[] }>; eligibleAccounts: EligibleAccount[]; pendingSchedulesComplete?: boolean };
+type ReserveRead = { status: "loading" | "ready" | "uncertain" } | { status: "error"; code: string };
 type User = { id: number; name?: string; full_name?: string; username?: string };
 type Participant = { id: number; user_id: number; sort_order: number; effective_from: string };
 type OwnerData = { users: User[]; participants: Participant[]; settings: { tracking_start_month?: string; opening_undistributed_profit?: number } | null; policy: { effective_month: string; revision: number; lines: Array<{ participant_id: number; settlement_rate: string }> } | null };
@@ -75,8 +82,6 @@ function LedgerSettingsContent() {
   const activeTab = parseLedgerSettingsTab(searchParams.get("tab"));
   const partnerView = parsePartnerSettingsView(searchParams.get("view"));
   const [ledger, setLedger] = useState<LedgerData | null>(null);
-  const [reserves, setReserves] = useState<Reserve[]>([]);
-  const [eligibleAccounts, setEligibleAccounts] = useState<EligibleAccount[]>([]);
   const [owners, setOwners] = useState<OwnerData | null>(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -85,8 +90,6 @@ function LedgerSettingsContent() {
   const [ownerSettlementOpen, setOwnerSettlementOpen] = useState(true);
   const [participantEditorOpen, setParticipantEditorOpen] = useState(false);
   const [policyEditorOpen, setPolicyEditorOpen] = useState(false);
-  const [reserveFormOpen, setReserveFormOpen] = useState(false);
-  const [reserve, setReserve] = useState({ name: "", targetAmount: "", targetDate: "", fundAccountId: "", memo: "" });
   const [participantEffectiveMonth, setParticipantEffectiveMonth] = useState("");
   const [policyEffectiveMonth, setPolicyEffectiveMonth] = useState(month);
   const [selectedUsers, setSelectedUsers] = useState<string[]>([]);
@@ -107,19 +110,12 @@ function LedgerSettingsContent() {
     setSelectedUsers((bodies[1].participants as Participant[]).map(row => String(row.user_id)));
     setRates(Object.fromEntries((bodies[1].policy?.lines ?? []).map((line: { participant_id: number; settlement_rate: string }) => [line.participant_id, String(Number(line.settlement_rate) * 100)])));
   }, [month]);
-  const loadReserves = useCallback(async () => {
-    const response = await fetch("/api/admin/ledger/reserves", { cache: "no-store" });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body?.code ?? "LOAD_FAILED");
-    setReserves(body.plans); setEligibleAccounts(body.eligibleAccounts ?? []);
-  }, []);
-  const load = activeTab === "reserves" ? loadReserves : loadBasic;
   // Localized errors use the current language without refetching data on locale changes.
   const onLoadError = useEffectEvent((cause: unknown) => setError(copy.loadFailed((cause as Error).message)));
   useEffect(() => {
-    if (activeTab === "partners") return;
-    void load().catch(cause => onLoadError(cause));
-  }, [activeTab, load]);
+    if (activeTab !== "basic") return;
+    void loadBasic().catch(cause => onLoadError(cause));
+  }, [activeTab, loadBasic]);
 
   function selectTab(tab: LedgerSettingsTab) {
     setMessage(""); setError("");
@@ -128,18 +124,10 @@ function LedgerSettingsContent() {
 
   async function mutate(url: string, body: Record<string, unknown>, method = "POST") {
     setWorking(true); setError(""); setMessage("");
-    try { const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); const result = await response.json(); if (!response.ok) throw new Error(result.code); setMessage(copy.saved); await load(); return true; }
+    try { const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); const result = await response.json(); if (!response.ok) throw new Error(result.code); setMessage(copy.saved); await loadBasic(); return true; }
     catch (cause) { setError(copy.saveFailed((cause as Error).message)); return false; }
     finally { setWorking(false); }
   }
-  // Creating a plan only records a target and (optionally) where the money will be kept.
-  // It never books an allocate entry — actual reserved money grows only via the entry controls below.
-  async function createReserve(event: FormEvent) { event.preventDefault(); await mutate("/api/admin/ledger/reserves", { name: reserve.name, targetAmount: Number(reserve.targetAmount), targetDate: reserve.targetDate || null, linkedRecurringPlanId: null, fundAccountId: reserve.fundAccountId ? Number(reserve.fundAccountId) : null, memo: reserve.memo }); setReserve({ name: "", targetAmount: "", targetDate: "", fundAccountId: "", memo: "" }); }
-  async function saveReservePlan(id: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/${id}`, body, "PATCH"); }
-  async function addReserveEntry(id: number, body: Record<string, unknown>) { return mutate(`/api/admin/ledger/reserves/${id}/entries`, body); }
-  async function saveReserveRecurring(id: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/${id}/recurring`, body, "PUT"); }
-  async function generateReserveSchedule() { await mutate("/api/admin/ledger/reserves/schedule", { month }); }
-  async function resolveReserveSchedule(scheduleId: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/schedule/${scheduleId}`, body); }
 
   const userFundAccounts = (ledger?.accounts ?? []).filter(isUserFundAccount);
   const activeAccountCount = userFundAccounts.filter(row => row.is_active).length;
@@ -212,20 +200,152 @@ function LedgerSettingsContent() {
       <PartnerSettingsPanel lang={lang} view={partnerView} onViewChange={view => router.replace(ledgerSettingsHref("partners", view), { scroll: false })} />
     </section> : null}
 
-    {activeTab === "reserves" ? <section className={styles.sectionStack} role="tabpanel">
-      <RentManagementPanel lang={lang} eligibleAccounts={eligibleAccounts} />
-      <section className={styles.card}><div className={styles.cardHeader}><div><h2>{copy.reserves}</h2></div><button type="button" className={`${styles.secondarySmall} ${styles.reserveAddButton}`} aria-expanded={reserveFormOpen} onClick={() => setReserveFormOpen(value => !value)}>{reserveFormOpen ? copy.closeAdd : copy.addReserve}</button></div><div className={`${styles.infoPanel} ${styles.compactInfo}`}>{copy.reserveInfo}</div>{reserveFormOpen ? <form className={styles.formGrid} onSubmit={createReserve}><label>{copy.reserveName}<input required className={styles.input} value={reserve.name} onChange={event => setReserve({ ...reserve, name: event.target.value })} /></label><label>{copy.targetAmount}<input required type="number" min="0.001" step="0.001" className={styles.input} value={reserve.targetAmount} onChange={event => setReserve({ ...reserve, targetAmount: event.target.value })} /></label><label>{copy.targetDate}<input type="date" className={styles.input} value={reserve.targetDate} onChange={event => setReserve({ ...reserve, targetDate: event.target.value })} /></label><label>{copy.linkedAccount}<select className={styles.input} value={reserve.fundAccountId} onChange={event => setReserve({ ...reserve, fundAccountId: event.target.value })}><option value="">{copy.unlinked}</option>{eligibleAccounts.map(account => <option key={account.id} value={account.id}>{account.displayName}</option>)}</select></label><label className={styles.spanTwo}>{copy.memo}<input className={styles.input} value={reserve.memo} onChange={event => setReserve({ ...reserve, memo: event.target.value })} /></label><p className={`${styles.infoPanel} ${styles.spanTwo}`}>{copy.createPlanHelp}</p><button className={styles.primary} disabled={working}>{copy.createPlan}</button></form> : null}<div className={styles.reserveList}>{reserves.map(row => <ReservePlanCard key={row.id} row={row} month={month} lang={lang} copy={copy} eligibleAccounts={eligibleAccounts} working={working} savePlan={saveReservePlan} addEntry={addReserveEntry} saveRecurring={saveReserveRecurring} generateSchedule={generateReserveSchedule} resolveSchedule={resolveReserveSchedule} />)}</div></section>
-    </section> : null}
+    {activeTab === "reserves" ? <ScopedReserveSettings month={month} lang={lang} /> : null}
   </main></Container>;
 }
 
-function ReservePlanCard({ row, month, lang, copy, eligibleAccounts, working, savePlan, addEntry, saveRecurring, generateSchedule, resolveSchedule }: {
+function ScopedReserveSettings({ month, lang }: { month: string; lang: "ko" | "vi" }) {
+  const scope = useWorkBannerScope();
+  if (scope === null || !isAdmin()) return null;
+  return <ReserveSettings key={scope} scope={scope} month={month} lang={lang} />;
+}
+
+const emptyReserveForm = { name: "", targetAmount: "", targetDate: "", fundAccountId: "", memo: "" };
+
+function ReserveSettings({ scope, month, lang }: { scope: string; month: string; lang: "ko" | "vi" }) {
+  const copy = ledgerSettingsText[lang];
+  const workCopy = reserveWorkText[lang];
+  const [snapshot, setSnapshot] = useState<ReserveSnapshot | null>(null);
+  const [read, setRead] = useState<ReserveRead>({ status: "loading" });
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [reserveFormOpen, setReserveFormOpen] = useState(false);
+  const [reserve, setReserve] = useState(emptyReserveForm);
+  const mounted = useRef(false);
+  const readRequest = useRef<AbortController | null>(null);
+  const writeInProgress = useRef(false);
+  const currentScope = useCallback(() => mounted.current && readWorkBannerScope() === scope, [scope]);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      readRequest.current?.abort();
+    };
+  }, []);
+
+  const loadReserves = useCallback(async () => {
+    if (!currentScope()) return;
+    readRequest.current?.abort();
+    const request = new AbortController();
+    readRequest.current = request;
+    const current = () => !request.signal.aborted && currentScope();
+    setRead({ status: "loading" });
+    try {
+      const response = await fetch("/api/admin/ledger/reserves", { cache: "no-store", signal: request.signal });
+      if (!current()) return;
+      if (response.status === 401 || response.status === 403) setSnapshot(null);
+      const body = await response.json();
+      if (!current()) return;
+      if (!response.ok || body?.ok !== true || !Array.isArray(body.plans)) throw new Error(body?.code ?? "LOAD_FAILED");
+      setSnapshot({ plans: body.plans, eligibleAccounts: body.eligibleAccounts ?? [], pendingSchedulesComplete: body.pendingSchedulesComplete });
+      setRead({ status: "ready" });
+    } catch (cause) {
+      if (current()) setRead({ status: "error", code: cause instanceof Error ? cause.message : "LOAD_FAILED" });
+    }
+  }, [currentScope]);
+
+  useEffect(() => { void loadReserves(); }, [loadReserves]);
+
+  async function mutate(url: string, body: Record<string, unknown>, method = "POST") {
+    if (read.status !== "ready" || writeInProgress.current || !currentScope()) return false;
+    writeInProgress.current = true;
+    setSaving(true);
+    setSaved(false);
+    setSaveError("");
+    try {
+      const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      if (!currentScope()) return false;
+      const denied = response.status === 401 || response.status === 403;
+      if (denied) setSnapshot(null);
+      const result = await response.json();
+      if (!currentScope()) return false;
+      if (!response.ok || result?.ok !== true) {
+        if (response.status >= 400 && response.status < 500 && result?.ok === false && typeof result.code === "string") {
+          if (denied) setRead({ status: "error", code: result.code });
+          else setSaveError(result.code);
+        } else {
+          setRead({ status: "uncertain" });
+        }
+        return false;
+      }
+      setSaved(true);
+      await loadReserves();
+      return currentScope();
+    } catch {
+      if (currentScope()) setRead({ status: "uncertain" });
+      return false;
+    } finally {
+      writeInProgress.current = false;
+      if (currentScope()) setSaving(false);
+    }
+  }
+
+  async function createReserve(event: FormEvent) {
+    event.preventDefault();
+    const created = await mutate("/api/admin/ledger/reserves", { name: reserve.name, targetAmount: Number(reserve.targetAmount), targetDate: reserve.targetDate || null, linkedRecurringPlanId: null, fundAccountId: reserve.fundAccountId ? Number(reserve.fundAccountId) : null, memo: reserve.memo });
+    if (created) setReserve(emptyReserveForm);
+  }
+  async function saveReservePlan(id: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/${id}`, body, "PATCH"); }
+  async function addReserveEntry(id: number, body: Record<string, unknown>) { return mutate(`/api/admin/ledger/reserves/${id}/entries`, body); }
+  async function saveReserveRecurring(id: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/${id}/recurring`, body, "PUT"); }
+  async function generateReserveSchedule() { await mutate("/api/admin/ledger/reserves/schedule", { month }); }
+  async function resolveReserveSchedule(scheduleId: number, body: Record<string, unknown>) { await mutate(`/api/admin/ledger/reserves/schedule/${scheduleId}`, body); }
+
+  const reserves = snapshot?.plans ?? [];
+  const eligibleAccounts = snapshot?.eligibleAccounts ?? [];
+  const working = saving || read.status !== "ready";
+  const work = working ? null : classifyReserveWork(reserves, snapshot?.pendingSchedulesComplete, getBusinessDate());
+  const count = work ? work.previous.length + work.current.length : null;
+  const details = work && (["previous", "current"] as const).map(period => work[period].length > 0 && <div key={period}>
+    <strong>{workCopy[period]} ? {copy.itemCount(work[period].length)}</strong>
+    <ul>{work[period].map(item => <li key={item.id}>
+      <span>{item.planName} ? {copy.pendingPlanned(monthLabel(item.scheduledMonth), money(item.plannedAmount))}</span>
+      {item.panelId && <button type="button" className={styles.secondarySmall} onClick={() => {
+        if (!item.panelId || !currentScope() || writeInProgress.current) return;
+        const panel = document.getElementById(item.panelId);
+        panel?.scrollIntoView({ block: "center" });
+        panel?.focus({ preventScroll: true });
+      }}>{workCopy.openPanel}</button>}
+    </li>)}</ul>
+  </div>);
+
+  return <section className={styles.sectionStack} role="tabpanel">
+    {saved ? <p role="status" className={styles.notice}>{copy.saved}</p> : null}
+    {saveError ? <p role="alert" className={styles.error}>{copy.saveFailed(saveError)}</p> : null}
+    {read.status === "error" ? <p role="alert" className={styles.error}>{copy.loadFailed(read.code)} {workCopy.refresh}</p> : null}
+    {read.status === "uncertain" ? <p role="alert" className={styles.error}>{workCopy.saveUnknown} {workCopy.refresh}</p> : null}
+    <RentManagementPanel lang={lang} eligibleAccounts={eligibleAccounts} />
+      <section className={styles.card}><div className={styles.cardHeader}><div><h2>{copy.reserves}</h2></div><button type="button" className={`${styles.secondarySmall} ${styles.reserveAddButton}`} aria-expanded={reserveFormOpen} onClick={() => setReserveFormOpen(value => !value)}>{reserveFormOpen ? copy.closeAdd : copy.addReserve}</button></div>
+      {read.status === "loading" ? <p role="status" className={styles.mutedHelp}>{workCopy.loading}</p> : null}
+      {!working && (count === null ? <WorkBanner lang={lang} kind="info" title={workCopy.unavailable} />
+        : <WorkBanner lang={lang} kind="pending" title={workCopy.title} count={count}
+          description={work && <>{workCopy.previous} {copy.itemCount(work.previous.length)} ? {workCopy.current} {copy.itemCount(work.current.length)}</>}
+          details={details} />)}
+      <div className={`${styles.infoPanel} ${styles.compactInfo}`}>{copy.reserveInfo}</div>{reserveFormOpen ? <form className={styles.formGrid} onSubmit={createReserve}><label>{copy.reserveName}<input required className={styles.input} value={reserve.name} onChange={event => setReserve({ ...reserve, name: event.target.value })} /></label><label>{copy.targetAmount}<input required type="number" min="0.001" step="0.001" className={styles.input} value={reserve.targetAmount} onChange={event => setReserve({ ...reserve, targetAmount: event.target.value })} /></label><label>{copy.targetDate}<input type="date" className={styles.input} value={reserve.targetDate} onChange={event => setReserve({ ...reserve, targetDate: event.target.value })} /></label><label>{copy.linkedAccount}<select className={styles.input} value={reserve.fundAccountId} onChange={event => setReserve({ ...reserve, fundAccountId: event.target.value })}><option value="">{copy.unlinked}</option>{eligibleAccounts.map(account => <option key={account.id} value={account.id}>{account.displayName}</option>)}</select></label><label className={styles.spanTwo}>{copy.memo}<input className={styles.input} value={reserve.memo} onChange={event => setReserve({ ...reserve, memo: event.target.value })} /></label><p className={`${styles.infoPanel} ${styles.spanTwo}`}>{copy.createPlanHelp}</p><button className={styles.primary} disabled={working}>{copy.createPlan}</button></form> : null}
+      <div className={styles.reserveList}>{reserves.map(row => <ReservePlanCard key={row.id} row={row} month={month} lang={lang} copy={copy} eligibleAccounts={eligibleAccounts} working={working} showPending={read.status === "ready"} savePlan={saveReservePlan} addEntry={addReserveEntry} saveRecurring={saveReserveRecurring} generateSchedule={generateReserveSchedule} resolveSchedule={resolveReserveSchedule} />)}</div></section>
+  </section>;
+}
+
+function ReservePlanCard({ row, month, lang, copy, eligibleAccounts, working, showPending, savePlan, addEntry, saveRecurring, generateSchedule, resolveSchedule }: {
   row: Reserve;
   month: string;
   lang: "ko" | "vi";
   copy: LedgerSettingsCopy;
   eligibleAccounts: EligibleAccount[];
   working: boolean;
+  showPending: boolean;
   savePlan: (id: number, body: Record<string, unknown>) => Promise<void>;
   addEntry: (id: number, body: Record<string, unknown>) => Promise<boolean>;
   saveRecurring: (id: number, body: Record<string, unknown>) => Promise<void>;
@@ -259,7 +379,7 @@ function ReservePlanCard({ row, month, lang, copy, eligibleAccounts, working, sa
     <article className={styles.reserveCard}>
       <header className={styles.reserveHeader}><div><span className={styles.overline}>{copy.planOverline}</span><h3>{row.name}</h3><div className={styles.reserveMeta}><span>🏦 {row.fundAccount?.displayName ?? copy.accountNotSet}</span><span className={row.recurring ? styles.statusActive : styles.statusInactive}>{row.recurring ? copy.recurringOn : copy.recurringOff}</span></div></div></header>
       <div className={styles.reserveSummary}><div><span>{copy.targetAmount}</span><strong>{money(Number(row.target_amount))}</strong></div><div className={styles.currentReserveRow}><span>{copy.currentAmount}</span><strong>{money(row.currentAmount)}</strong></div><div><span aria-label={copy.shortfallAria}>{copy.remainingAmount}</span><strong>{money(row.remainingAmount)}</strong></div></div>
-      {pending ? <div className={styles.pendingPanel}><div><span>{copy.pendingTitle}</span><strong>{copy.pendingPlanned(monthLabel(pending.scheduledMonth), money(pending.plannedAmount))}</strong><small>{copy.pendingHelp}</small></div><div className={styles.buttonRow}><button className={styles.confirmButton} disabled={working} onClick={() => void resolveSchedule(pending.id, { action: "confirm" })}>{copy.confirmAllocation}</button><button className={styles.secondary} disabled={working} onClick={() => { const reason = window.prompt(copy.skipReasonPrompt); if (reason && reason.trim()) void resolveSchedule(pending.id, { action: "skip", reason: reason.trim() }); }}>{copy.skip}</button></div></div> : null}
+      {showPending && pending ? <div id={reserveSchedulePanelId(pending.id)} tabIndex={-1} className={styles.pendingPanel}><div><span>{copy.pendingTitle}</span><strong>{copy.pendingPlanned(monthLabel(pending.scheduledMonth), money(pending.plannedAmount))}</strong><small>{copy.pendingHelp}</small></div><div className={styles.buttonRow}><button className={styles.confirmButton} disabled={working} onClick={() => void resolveSchedule(pending.id, { action: "confirm" })}>{copy.confirmAllocation}</button><button className={styles.secondary} disabled={working} onClick={() => { const reason = window.prompt(copy.skipReasonPrompt); if (reason && reason.trim()) void resolveSchedule(pending.id, { action: "skip", reason: reason.trim() }); }}>{copy.skip}</button></div></div> : null}
       <div className={styles.reserveNav}>{([[
         "plan", copy.sectionPlan], ["recurring", copy.sectionRecurring], ["entry", copy.sectionEntry], ["history", copy.sectionHistory]] as const).map(([value, label]) => <button type="button" key={value} className={openSection === value ? styles.reserveNavActive : undefined} onClick={() => setOpenSection(current => current === value ? null : value)} aria-expanded={openSection === value}><span>{label}</span><span aria-hidden>{openSection === value ? "⌃" : "›"}</span></button>)}</div>
       {openSection === "plan" ? <section className={styles.detailBody}>

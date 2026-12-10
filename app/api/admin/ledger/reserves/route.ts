@@ -3,6 +3,7 @@ import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { fundMovementInScope } from "@/lib/ledger/fund-account-view";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { loadCardRows } from "@/lib/ledger/card-settlement-data";
+import { RESERVE_SCHEDULE_READ_LIMIT } from "@/lib/ledger/reserve-work";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +23,7 @@ export async function GET() {
         .then(data => ({ data, error: null })),
       supabaseServer.from("ledger_reserve_scheduled_allocations")
         .select("id,reserve_plan_id,scheduled_month,scheduled_date,planned_amount,status,skip_reason,reserve_entry_id,resolved_at")
-        .order("scheduled_month", { ascending: false }).order("id", { ascending: false }).limit(120),
+        .order("scheduled_month", { ascending: false }).order("id", { ascending: false }).limit(RESERVE_SCHEDULE_READ_LIMIT),
     ]);
     if (planResult.error || accountResult.error || movementResult.error || scheduleResult.error) throw planResult.error ?? accountResult.error ?? movementResult.error ?? scheduleResult.error;
     const accountById = new Map((accountResult.data ?? []).map((account) => [Number(account.id), account]));
@@ -65,11 +66,13 @@ export async function GET() {
         reserveEntryId: row.reserve_entry_id == null ? null : Number(row.reserve_entry_id),
         resolvedAt: row.resolved_at ?? null,
       }));
-      const pendingSchedule = schedules
+      const pending = schedules
         .filter((row) => row.status === "pending")
-        .sort((a, b) => String(a.scheduledMonth).localeCompare(String(b.scheduledMonth)))[0] ?? null;
+        .sort((a, b) => String(a.scheduledMonth).localeCompare(String(b.scheduledMonth)));
+      const pendingSchedule = pending[0] ?? null;
+      const pendingSchedules = pending.map(({ id, scheduledMonth, plannedAmount, status }) => ({ id, scheduledMonth, plannedAmount, status }));
       const targetReached = currentAmount >= targetAmount;
-      return { ...plan, entries, currentAmount, remainingAmount, remainingMonths, monthlyRequired, fundAccount, recurring, pendingSchedule, recentSchedules: schedules.slice(0, 6), targetReached };
+      return { ...plan, entries, currentAmount, remainingAmount, remainingMonths, monthlyRequired, fundAccount, recurring, pendingSchedule, pendingSchedules, recentSchedules: schedules.slice(0, 6), targetReached };
     });
     const eligibleAccounts = (accountResult.data ?? [])
       .filter((account) => isReserveEligibleFundAccount(account))
@@ -86,7 +89,8 @@ export async function GET() {
       ))
       .reduce((sum, movement) => sum + Number(movement.amount), 0);
     const activeReserve = plans.reduce((sum, plan) => sum + plan.currentAmount, 0);
-    return ledgerJson({ ok: true, plans, eligibleAccounts, liquidFunds, activeReserve, freeCash: liquidFunds - activeReserve });
+    const pendingSchedulesComplete = Array.isArray(planResult.data) && Array.isArray(scheduleResult.data) && scheduleResult.data.length < RESERVE_SCHEDULE_READ_LIMIT;
+    return ledgerJson({ ok: true, plans, eligibleAccounts, liquidFunds, activeReserve, freeCash: liquidFunds - activeReserve, pendingSchedulesComplete });
   } catch (error) {
     console.error("[LEDGER_RESERVES_GET_FAILED]", error);
     return ledgerJson({ ok: false, code: "RESERVES_LOAD_FAILED" }, 500);
