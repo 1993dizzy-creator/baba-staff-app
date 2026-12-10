@@ -75,7 +75,25 @@ export function nextPushDevice(previous: PushDevice | null, owner: { uid: number
   };
 }
 
-export const pushDeviceMatchesSession = (device: PushDevice | null, uid: number, iat: number | undefined): device is PushDevice =>
+/**
+ * Next generation issued by /api/session (DB-PERF-05-A-FINAL-3). Several checks of ONE session can
+ * re-issue from the same previous cookie at once (common refresher, push recovery, another tab, a
+ * reload that drops a response after the DB floor moved). With a random nonce each would mint a
+ * competing copy of the same generation: the floor keeps the first, the browser the last cookie it
+ * receives, and every later push request of that session is refused as stale. Here the nonce is
+ * derived (HMAC, server secret) from the device id, generation and session, so those re-issues are
+ * the same generation. A different session or generation still gets a different nonce, so the
+ * floor's ordering contract is unchanged. Login and logout keep their random nonce.
+ */
+export function nextPushDeviceForSession(previous: PushDevice | null, owner: { uid: number; iat: number }, nowMs = Date.now()): PushDevice {
+  const next = nextPushDevice(previous, owner, nowMs);
+  const key = secret();
+  if (!previous || !key) return next; // new identity: nothing to collide with
+  const n = createHmac("sha256", key).update(`${TAG}session-nonce|${next.d}|${next.g}|${owner.uid}|${owner.iat}`).digest("base64url").slice(0, 22);
+  return { ...next, n };
+}
+
+export const pushDeviceMatchesSession =(device: PushDevice | null, uid: number, iat: number | undefined): device is PushDevice =>
   !!device && device.u === uid && typeof iat === "number" && device.i === iat;
 
 export const pushDeviceHash = (device: PushDevice) => createHash("sha256").update(device.d, "utf8").digest("base64url");

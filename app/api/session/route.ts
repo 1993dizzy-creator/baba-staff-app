@@ -5,7 +5,7 @@ import {
   refreshServerSessionCookie,
 } from "@/lib/auth/server-session";
 import { advancePushDeviceOnLogin, schedulePushSessionTouch } from "@/lib/notifications/push/server";
-import { nextPushDevice, pushDeviceCookie, pushDeviceMatchesSession, readPushDevice } from "@/lib/notifications/push/device";
+import { nextPushDeviceForSession, pushDeviceCookie, pushDeviceMatchesSession, readPushDevice } from "@/lib/notifications/push/device";
 
 export const dynamic = "force-dynamic";
 
@@ -33,11 +33,12 @@ export async function GET(request: Request) {
     );
     // 01-B: a browser whose push device cookie is missing or belongs to another session (e.g. a
     // login made before this cookie existed) gets its next generation here (cookie; the DB floor moves
-    // only for a browser already known to push).
+    // only for a browser already known to push). Concurrent or repeated checks of this session from
+    // the same previous cookie re-issue the SAME generation (DB-PERF-05-A-FINAL-3).
     const pushPrevious = readPushDevice(request);
     let pushCurrent = pushPrevious;
     if (auth.session.v === 2 && !pushDeviceMatchesSession(pushPrevious, auth.actor.id, auth.session.iat)) {
-      pushCurrent = nextPushDevice(pushPrevious, { uid: auth.actor.id, iat: auth.session.iat });
+      pushCurrent = nextPushDeviceForSession(pushPrevious, { uid: auth.actor.id, iat: auth.session.iat });
       const pushDevice = pushDeviceCookie(pushCurrent);
       // Same contract as the login: the floor moves before this response (bounded, never fails it).
       if (pushDevice) { response.cookies.set(pushDevice); await advancePushDeviceOnLogin(pushPrevious, pushCurrent); }

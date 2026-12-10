@@ -26,7 +26,7 @@ test('fence aborts registered checks before logout, refuses new ones, and a logi
   } finally { globalThis.window = saved; }
 });
 
-test('push PUSH_DEVICE_INIT recovery: an in-flight /api/session is cancelled by logout; none is sent during logout', async () => {
+test('push PUSH_DEVICE_INIT recovery: cancelled by logout and never retried; nothing is posted during logout; a failed check is no initialisation', async () => {
   const subscription = { endpoint: 'https://fcm.googleapis.com/fcm/send/fence', unsubscribe: async () => true, toJSON: () => ({}) };
   const store = new Map();
   const localStorage = { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
@@ -35,33 +35,47 @@ test('push PUSH_DEVICE_INIT recovery: an in-flight /api/session is cancelled by 
     matchMedia: () => ({ matches: false }), dispatchEvent: () => true };
   Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/140', maxTouchPoints: 0,
     serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }) } }, configurable: true });
-  const sessions = []; let posts = 0;
+  // Test-controlled server: every push POST answers PUSH_DEVICE_INIT until a session check answered 200.
+  const sessions = []; const posts = []; let initialised = false; let sessionMode = 'hold';
   globalThis.fetch = (url, init) => {
     if (url === '/api/session') {
       const entry = { aborted: Boolean(init?.signal?.aborted) }; sessions.push(entry);
       return new Promise((resolve, reject) => {
         if (entry.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
         init.signal.addEventListener('abort', () => { entry.aborted = true; reject(new DOMException('aborted', 'AbortError')); });
-        entry.resolve = () => resolve(new Response('{}'));
+        entry.resolve = status => { if (status === 200) initialised = true; resolve(new Response('{}', { status })); };
+        if (sessionMode !== 'hold') entry.resolve(sessionMode);
       });
     }
-    posts++;
-    return Promise.resolve(Response.json({ ok: false, code: 'PUSH_DEVICE_INIT' }, { status: 409 }));
+    posts.push(JSON.parse(init.body).action);
+    return Promise.resolve(initialised ? Response.json({ ok: true, available: true, revoked: 1 })
+      : Response.json({ ok: false, code: 'PUSH_DEVICE_INIT' }, { status: 409 }));
   };
+  const until = async cond => { for (let i = 0; i < 100 && !cond(); i++) await new Promise(r => setTimeout(r, 2)); };
   try {
     const fence = loadTs('lib/auth/session-logout-fence.ts');
     const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => '8' }, '../auth/session-logout-fence.ts': fence });
+    // 1) Logout while the recovery check is in flight: cancelled, and the push POST is NOT retried.
     const pending = client.disablePushOnThisDevice();
-    for (let i = 0; i < 50 && sessions.length === 0; i++) await new Promise(r => setTimeout(r, 2));
-    assert.equal(sessions.length, 1, 'recovery /api/session started');
+    await until(() => sessions.length === 1);
     fence.beginSessionLogout();
-    assert.equal(sessions[0].aborted, true, 'logout cancelled the recovery check before its response');
+    assert.equal(sessions[0].aborted, true, 'logout cancelled the recovery check');
     await pending;
-    const postsBefore = posts;
+    assert.deepEqual(posts, ['unsubscribe'], 'no retry after the cancelled check');
+    // 2) During logout nothing is posted and no check is started.
     await client.disablePushOnThisDevice();
-    assert.equal(sessions.length, 2);
-    assert.equal(sessions[1].aborted, true, 'during logout the recovery check is aborted before it is sent');
-    assert.ok(posts > postsBefore);
+    await client.syncPushDevice('ko', true);
+    assert.deepEqual([posts.length, sessions.length], [1, 1], 'no push POST or session check while logging out');
+    // 3) After the next login: a failed check (500) is not an initialisation, so no retry either.
+    fence.endSessionLogout();
+    sessionMode = 500;
+    await client.disablePushOnThisDevice();
+    assert.deepEqual([posts.length, sessions.length], [2, 2], 'failed check: no retry');
+    // 4) A check that answered 200 initialises the device: exactly one retry, which succeeds.
+    sessionMode = 200;
+    assert.equal(await client.disablePushOnThisDevice(), 'off');
+    assert.deepEqual(posts.slice(2), ['unsubscribe', 'unsubscribe'], 'one retry after a real initialisation');
+    assert.equal(sessions.length, 3);
   } finally {
     globalThis.window = saved.window; globalThis.fetch = saved.fetch;
     if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator); else delete globalThis.navigator;
