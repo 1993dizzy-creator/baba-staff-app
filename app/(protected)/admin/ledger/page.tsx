@@ -88,7 +88,7 @@ const text = {
     close: "닫기",
     estimateUnavailable: "예상 불가",
     openingBalance: "월초 보유금",
-    receivedIncome: "실제 유입",
+    receivedIncome: "실제 수입",
     reclassifiedIncoming: "매출 재분류 거래의 실제 입금",
     reclassifiedOutgoing: "매출 재분류 거래의 실제 출금",
     reclassifiedSalesNote: (amount: string) => `재분류 거래 중 매출 ${amount}`,
@@ -100,7 +100,7 @@ const text = {
     surplusToDeficit: "흑자 → 적자",
     reconciliationWarning: "확인 필요 차이",
     cashFlowMatched: "잔액 대조 차이",
-    cashExpense: "실제 현금지출",
+    cashExpense: "실제 지출",
     empty: "표시할 내역이 없습니다.",
     newItem: "신규",
     accrualCheck: "발생 기준 점검",
@@ -497,7 +497,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const salesLabel = label("판매매출", "Doanh thu bán hàng");
   const changeLabel = label("자금 증감", "Biến động quỹ");
   const profitLabel = label("관리용 손익", "Lợi nhuận quản trị");
-  const cashDifferenceLabel = label("수납·지급 차액", "Chênh lệch thực thu và thực chi");
+  const cashDifferenceLabel = label("수입·지출 차액", "Chênh lệch thực thu và thực chi");
   const salesAmount = periodAvailable ? data.summary.salesIncome ?? data.summary.income - data.summary.otherIncome : null;
   const funds = data.accounts.filter(account => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing");
   const hasFunds = periodAvailable && funds.length > 0 && funds.every(account => Number.isFinite(account.balance) && Number.isFinite(account.openingBalance));
@@ -515,8 +515,8 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const neg = (amount: number | null) => amount === null ? null : -amount;
   const cashSteps = [
     { label: copy.openingBalance, shortLabel: label("월초", "Đầu tháng"), amount: cashFlow.openingBalance, total: true },
-    { label: copy.receivedIncome, shortLabel: label("수납", "Thực thu"), amount: cashFlow.receivedIncome },
-    { label: copy.cashExpense, shortLabel: label("지급", "Thực chi"), amount: -cashFlow.actualCashOutflow },
+    { label: copy.receivedIncome, shortLabel: label("수입", "Thực thu"), amount: cashFlow.receivedIncome },
+    { label: copy.cashExpense, shortLabel: label("지출", "Thực chi"), amount: -cashFlow.actualCashOutflow },
     ...(cashFlow.reclassifiedMovements ? [{ label: label("매출 재분류 자금", "Dòng tiền phân loại lại"), shortLabel: label("재분류", "Phân loại lại"), amount: cashFlow.reclassifiedMovements.incoming - cashFlow.reclassifiedMovements.outgoing }] : []),
     { label: copy.investment, shortLabel: label("투자금", "Vốn"), amount: cashFlow.investmentCashFlow },
     { label: copy.otherAdjustment, shortLabel: label("기타 조정", "Điều chỉnh"), amount: cashFlow.otherFundAdjustment },
@@ -564,7 +564,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
       data.cashClassification?.revenueConflicts
         ? { text: label("매출 재분류와 실제 자금 이동 불일치", "Phân loại lại doanh thu chưa khớp dòng tiền thực tế") } : null,
       cashReview === "review_required"
-        ? { text: label("수납·지급 분류 증빙 또는 월 검토 필요", "Cần rà soát chứng từ phân loại thu chi hoặc trạng thái của tháng") } : null,
+        ? { text: label("수입·지출 분류 증빙 또는 월 검토 필요", "Cần rà soát chứng từ phân loại thu chi hoặc trạng thái của tháng") } : null,
     ] },
     { title: label("확정 대기", "Chờ xác nhận"), items: [
       payroll.status === "predicted"
@@ -578,11 +578,11 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
       payrollLoadFailed ? { text: label("급여 비용 조회 실패", "Không tải được chi phí lương"), sheet: "profit" } : null,
       cardDataUnavailable ? { text: label("카드 정산 비용 자료 조회 불가", "Không tải được dữ liệu chi phí đối soát thẻ"), href: cardHref } : null,
       !data.cashClassification ? null : cashReview === "unavailable"
-        ? { text: label("수납·지급 분류 기능 미설치 또는 버전 미지원", "Chưa cài hoặc phiên bản chưa hỗ trợ phân loại thu chi") }
+        ? { text: label("수입·지출 분류 기능 미설치 또는 버전 미지원", "Chưa cài hoặc phiên bản chưa hỗ trợ phân loại thu chi") }
         : cashReview === "unregistered"
-          ? { text: label("수납·지급 분류 미등록 · 월 검토 대기", "Chưa đăng ký phân loại thu chi · chờ rà soát tháng") }
+          ? { text: label("수입·지출 분류 미등록 · 월 검토 대기", "Chưa đăng ký phân loại thu chi · chờ rà soát tháng") }
           : cashReview === "partial"
-            ? { text: label("수납·지급 분류 일부 반영 · 월 검토 대기", "Đã áp dụng một phần phân loại thu chi · chờ rà soát tháng") } : null,
+            ? { text: label("수입·지출 분류 일부 반영 · 월 검토 대기", "Đã áp dụng một phần phân loại thu chi · chờ rà soát tháng") } : null,
     ] },
   ];
   const activeCloseGroups = closeGroups.map(group => ({
@@ -653,11 +653,11 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
     </div>
 
     {activeTab === "cash" ? <div className={styles.tabPanel}>
-      <CashComparison title={label("실제 수납·지급", "Thực thu và thực chi")} detail={detail("cash")} rows={[
+      <CashComparison title={label("실제 수입·지출", "Thực thu và thực chi")} detail={detail("cash")} rows={[
         { label: copy.receivedIncome, amount: periodAvailable ? report.kpis.income : null },
         { label: copy.cashExpense, amount: periodAvailable ? report.kpis.expense : null },
       ]} difference={periodAvailable ? report.kpis.cashDifference : null} differenceLabel={cashDifferenceLabel}
-        note={label("수납에서 지급을 뺀 금액", "Thực thu trừ thực chi")} />
+        note={label("실제 수입에서 실제 지출을 뺀 금액", "Thực thu trừ thực chi")} />
       <div className={styles.charts}>
         <div className={styles.tabPanel}>
           <Waterfall title={label("월간 보유금 변화", "Biến động số dư trong tháng")} detail={hasFunds ? detail("cash") : undefined}
@@ -759,13 +759,13 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
       </section> : null}
       {sheet === "cash" ? <>
         {data.cashReceiptEvidence?.length ? <section className={styles.reportCard}>
-          <h2 className={styles.sectionTitle}>{label("수납·지급 제외 근거", "Chứng từ loại trừ khỏi thu chi")}</h2>
+          <h2 className={styles.sectionTitle}>{label("수입·지출 제외 근거", "Chứng từ loại trừ khỏi thu chi")}</h2>
           {data.cashReceiptEvidence.map(row => <div key={row.transactionId}>
             <ReportValue label={`${row.kind === "noncash_writeoff" ? label("비현금 외상포기", "Xóa nợ phi tiền mặt") : label("정산 할인", "Chiết khấu thanh toán")} #${row.transactionId} ↔ #${row.relatedId} · ${label("감사", "Kiểm toán")} #${row.auditId}`}
               amount={-row.amount} />
             {row.paymentBeforeDiscount !== undefined
-              ? <ReportValue label={label("할인 후 실제 지급", "Đã chi sau chiết khấu")} amount={row.paymentBeforeDiscount - row.amount} />
-              : <ReportValue label={label("실제 수납·지급", "Thực thu và thực chi")} amount={0} />}
+              ? <ReportValue label={label("할인 후 실제 지출", "Đã chi sau chiết khấu")} amount={row.paymentBeforeDiscount - row.amount} />
+              : <ReportValue label={label("실제 수입·지출", "Thực thu và thực chi")} amount={0} />}
           </div>)}
         </section> : null}
         {data.cardPending ? <section className={styles.reportCard}>
