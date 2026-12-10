@@ -19,6 +19,8 @@ type SessionResponse = {
   code?: string;
 };
 
+type ActiveRequest = { id: number; controller: AbortController };
+
 // focus·visibilitychange: duplicate-event throttle (counted from the last attempt).
 const REFRESH_THROTTLE_MS = 60 * 1000;
 // Ordinary in-app navigation: minimum gap after the last SUCCESSFUL check (DB-PERF-05-A).
@@ -29,9 +31,16 @@ const USER_UPDATED_EVENT = "baba_user_updated";
 
 type RefreshReason = "force" | "navigation" | "event";
 
-function readCachedUser() {
+function readCachedUserRaw() {
   try {
-    const raw = window.localStorage.getItem("baba_user");
+    return window.localStorage.getItem("baba_user");
+  } catch {
+    return null;
+  }
+}
+
+function parseCachedUser(raw: string | null) {
+  try {
     return raw ? (JSON.parse(raw) as CachedUser) : null;
   } catch {
     return null;
@@ -42,12 +51,23 @@ function isAttendancePath(pathname: string) {
   return pathname.startsWith("/attendance");
 }
 
+// elapsed < 0 means the clock moved backwards: never let that suppress a check.
+function elapsedAtLeast(now: number, since: number, minimum: number) {
+  const elapsed = now - since;
+  return elapsed < 0 || elapsed >= minimum;
+}
+
 export default function UserSessionRefresher() {
   const pathname = usePathname();
-  const lastRefreshAtRef = useRef(0);
+  const lastAttemptAtRef = useRef(0);
+  // 0 = no confirmed success that can cover a navigation (never, failed, or invalidated).
   const lastSuccessAtRef = useRef(0);
-  const lastSuccessIdentityRef = useRef<string | null>(null);
-  const inFlightRef = useRef(false);
+  // The exact cached user written by the last success. Any other value (another login,
+  // another account, logout) is never covered by that success.
+  const lastSuccessCacheRef = useRef<string | null>(null);
+  // The single real network request of this instance (null = none in progress).
+  const activeRequestRef = useRef<ActiveRequest | null>(null);
+  const requestSeqRef = useRef(0);
   // Bumped when the account in this browser may have changed or this instance unmounts:
   // a response started before that can no longer restore an earlier user.
   const epochRef = useRef(0);
@@ -57,8 +77,12 @@ export default function UserSessionRefresher() {
     const invalidate = () => {
       epochRef.current += 1;
       lastSuccessAtRef.current = 0;
-      lastSuccessIdentityRef.current = null;
-      inFlightRef.current = false;
+      lastSuccessCacheRef.current = null;
+      // Cancel the earlier account's request: before its response arrives the browser drops
+      // it (including Set-Cookie); after that, the epoch check discards its result.
+      const active = activeRequestRef.current;
+      activeRequestRef.current = null;
+      active?.controller.abort();
     };
     const handleStorage = (event: StorageEvent) => {
       // Another tab logged in, out or switched accounts (shared session cookie).
@@ -82,32 +106,45 @@ export default function UserSessionRefresher() {
 
     function navigationRefreshNeeded(now: number) {
       if (lastSuccessAtRef.current === 0) return true;
-      if (lastSuccessIdentityRef.current !== readWorkBannerIdentity()) return true;
-      const elapsed = now - lastSuccessAtRef.current;
-      // A clock moved backwards must not suppress refreshes indefinitely.
-      return elapsed < 0 || elapsed >= NAVIGATION_REFRESH_MIN_INTERVAL_MS;
+      if (lastSuccessCacheRef.current !== readCachedUserRaw()) return true;
+      return elapsedAtLeast(now, lastSuccessAtRef.current, NAVIGATION_REFRESH_MIN_INTERVAL_MS);
     }
 
     async function refreshUserSession(reason: RefreshReason) {
-      if (inFlightRef.current) return;
+      // One real request at a time; a later event re-evaluates after it settles.
+      if (activeRequestRef.current) return;
 
       const now = Date.now();
       if (reason === "navigation" && !navigationRefreshNeeded(now)) return;
-      if (reason === "event" && now - lastRefreshAtRef.current < REFRESH_THROTTLE_MS) {
+      if (reason === "event" && !elapsedAtLeast(now, lastAttemptAtRef.current, REFRESH_THROTTLE_MS)) {
         return;
       }
 
       const epoch = epochRef.current;
-      inFlightRef.current = true;
-      lastRefreshAtRef.current = now;
+      const startIdentity = readWorkBannerIdentity();
+      const request: ActiveRequest = { id: ++requestSeqRef.current, controller: new AbortController() };
+      activeRequestRef.current = request;
+      lastAttemptAtRef.current = now;
+      // Stale = the account changed in any tab, this instance unmounted, or the cached user
+      // was replaced or removed in this tab (no storage event there) while waiting.
+      const isStale = () =>
+        epoch !== epochRef.current || readWorkBannerIdentity() !== startIdentity;
+      const markFailed = () => {
+        // A failed check never counts as success: the next navigation confirms again.
+        if (epoch === epochRef.current) {
+          lastSuccessAtRef.current = 0;
+          lastSuccessCacheRef.current = null;
+        }
+      };
 
       try {
         const sessionResponse = await fetch("/api/session", {
           cache: "no-store",
+          signal: request.controller.signal,
         });
-        // Stale: the account changed or this instance unmounted while waiting.
-        if (epoch !== epochRef.current) return;
+        if (isStale()) return;
         if (sessionResponse.status === 401) {
+          markFailed();
           handleSessionUnauthorized(sessionResponse);
           return;
         }
@@ -115,12 +152,13 @@ export default function UserSessionRefresher() {
         const sessionResult = (await sessionResponse
           .json()
           .catch(() => null)) as SessionResponse | null;
-        if (epoch !== epochRef.current) return;
+        if (isStale()) return;
 
         const succeeded = Boolean(
           sessionResult?.authenticated === true
         );
         if (!sessionResponse.ok || !succeeded || !sessionResult?.user) {
+          markFailed();
           console.warn(
             "Failed to refresh baba_user",
             sessionResult?.code
@@ -128,7 +166,7 @@ export default function UserSessionRefresher() {
           return;
         }
 
-        const cachedUser = readCachedUser();
+        const cachedUser = parseCachedUser(readCachedUserRaw());
         // Logged out in this tab while waiting: never write the user back.
         if (!cachedUser) return;
         const nextUser = {
@@ -144,12 +182,18 @@ export default function UserSessionRefresher() {
         if (previousJson !== nextJson) {
           window.dispatchEvent(new Event(USER_UPDATED_EVENT));
         }
-        lastSuccessAtRef.current = Date.now();
-        lastSuccessIdentityRef.current = readWorkBannerIdentity();
+        if (epoch === epochRef.current) {
+          lastSuccessAtRef.current = Date.now();
+          lastSuccessCacheRef.current = readCachedUserRaw();
+        }
       } catch (error) {
-        console.warn("Failed to refresh baba_user", error);
+        if (!isStale()) {
+          markFailed();
+          console.warn("Failed to refresh baba_user", error);
+        }
       } finally {
-        if (epoch === epochRef.current) inFlightRef.current = false;
+        // Only this request may release the slot (never a newer request's).
+        if (activeRequestRef.current?.id === request.id) activeRequestRef.current = null;
       }
     }
 
