@@ -10,6 +10,7 @@ function load(path,deps){const testModule={exports:{}};const code=ts.transpileMo
 for(const role of ['owner','master','manager','staff','leader'])test('trusted manual service actor '+role+' refreshes before closing',async()=>{
  const calls=[];
  const service=load('lib/sales/pos-business-day-final.ts',{
+  '@/lib/notifications/sales-work':{},
   'server-only':{},'@/lib/auth/server-auth':{getAuthenticatedActor:async()=>{calls.push('session');return {ok:true,actor:{id:55,role}};}},
   '@/lib/supabase/server':{},'@/lib/ledger/pos-sales':{},'./pos-business-day-close':{
    getPosBusinessDayManualCloseTime:async()=>{calls.push('time');return {allowed:true};},
@@ -45,6 +46,19 @@ test('force helper sends force:true and requires a complete successful persisted
   payload={ok:true,warning:'limit reached',result:{syncRunId:100}};await assert.rejects(helper.forceRefreshPosBusinessDay('http://localhost','2026-09-11'),/SOURCE_INVALID/);
   payload={ok:true,result:{syncRunId:100}};saved={...saved,source_complete:null};await assert.rejects(helper.forceRefreshPosBusinessDay('http://localhost','2026-09-11'),/SOURCE_INVALID/);
  }finally{globalThis.fetch=original;if(previous===undefined)delete process.env.POS_ADMIN_SECRET;else process.env.POS_ADMIN_SECRET=previous;}
+});
+test('optional Sales RPCs on an older DB preserve the close read and its request budget',async()=>{
+ const calls=[];
+ const unsupported={data:null,error:{code:'PGRST202'}};
+ const helper=load('lib/notifications/sales-work.ts',{
+  'server-only':{},'next/server':{after:()=>assert.fail('missing DB must not schedule an observation')},
+  '@/lib/supabase/server':{supabaseServer:{rpc(name,args){
+   calls.push({name,args});
+   return {async abortSignal(signal){assert.equal(signal.aborted,false);return unsupported;}};
+  }}},
+ });
+ assert.equal(await helper.loadSalesCloseNotificationFence(1,'2026-09-11'),null);
+ assert.deepEqual(calls,[{name:'sales_work_close_fence_v1',args:{p_actor:1,p_date:'2026-09-11'}}]);
 });
 test('cron guard runs before orchestration and failures never expose internal errors',async()=>{
  let calls=0,deny=true;

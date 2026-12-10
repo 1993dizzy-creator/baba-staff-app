@@ -11,6 +11,7 @@ import { loadBusinessTimeAdapter } from '@/lib/store-settings/business-time-adap
 import { addStoreDays } from '@/lib/store-settings/business-time-core';
 import { isPosFinalCheckPending } from './pos-business-day-close-view';
 import { loadPendingCloseHoldDates,loadPendingPaymentReceipts } from './pos-pending-payment';
+import { loadSalesCloseNotificationFence, scheduleSalesCloseNotificationObservation } from '@/lib/notifications/sales-work';
 export async function manualClosePosBusinessDay(origin:string,date:string,reclose=false,expectedSourceFingerprint?:string){
   const auth=await getAuthenticatedActor();if(!auth.ok)throw Error(auth.code);
   if(!validPosBusinessDate(date))throw Error('INVALID_POS_BUSINESS_DATE');
@@ -50,8 +51,11 @@ export async function getPosBusinessDayCloseView(date:string,now=new Date()){
   const auth=await getAuthenticatedActor();if(!auth.ok)throw Error(auth.code);
   if(!['owner','master','manager','leader'].includes(auth.actor.role))throw Error('POS_CLOSE_FORBIDDEN');
   if(!validPosBusinessDate(date))throw Error('INVALID_POS_BUSINESS_DATE');
-  const [source,time,latest,check,month,run,ledger,pending,holdDates]=await Promise.all([
-    loadPosBusinessDaySource(date).catch(()=>null),getPosBusinessDayManualCloseTime(date,now),
+  const fencePromise=['owner','master'].includes(auth.actor.role)
+    ? loadSalesCloseNotificationFence(auth.actor.id,date) : Promise.resolve(null);
+  const sourcePromise=fencePromise.then(()=>loadPosBusinessDaySource(date)).catch(()=>null);
+  const [source,time,latest,check,month,run,ledger,pending,holdDates,fence]=await Promise.all([
+    sourcePromise,getPosBusinessDayManualCloseTime(date,now),
     supabaseServer.from('pos_sales_business_day_closures').select('id,revision,close_method,closed_at,closed_by,source_fingerprint,source_snapshot,actor:users!closed_by(name,full_name,username)')
       .eq('business_date',date).order('revision',{ascending:false}).limit(1).maybeSingle(),
     supabaseServer.from('pos_sales_business_day_close_checks').select('id,closure_id,result,checked_at,closed_total,current_total,total_delta,closed_buckets,current_buckets,bucket_delta')
@@ -60,10 +64,13 @@ export async function getPosBusinessDayCloseView(date:string,now=new Date()){
     loadLatestPosSyncRun(date),
     supabaseServer.from('ledger_transactions').select('source_key,amount,status,source_fingerprint,movements:ledger_movements(amount)')
       .eq('source_type','pos_sales_daily_payment').eq('business_date',date),
-    loadPendingPaymentReceipts(date,now),loadPendingCloseHoldDates(),
+    loadPendingPaymentReceipts(date,now),loadPendingCloseHoldDates(),fencePromise,
   ]);
   for(const result of [latest,check,month,ledger])if(result.error)throw result.error;
   const closure=latest.data;
+  if (source && fence && String(closure?.id)===fence.closureId) {
+    scheduleSalesCloseNotificationObservation(auth.actor.id,date,fence,source);
+  }
   const totals=source?{total:source.receiptTotal,cash:source.cash,transfer:source.transfer,card:source.card,other:source.other}:null;
   const closedTotals=closure?posSnapshotTotals(closure.source_snapshot):null;
   const delta=totals&&closedTotals?{total:totals.total-closedTotals.total,cash:totals.cash-closedTotals.cash,

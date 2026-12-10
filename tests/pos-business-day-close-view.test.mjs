@@ -55,6 +55,7 @@ function service({ closedAt = '2026-10-06T23:30:00+07:00', method = 'manual', ch
     rpc() { assert.fail('view must never mutate the database'); },
   };
   return load('lib/sales/pos-business-day-final.ts', {
+    '@/lib/notifications/sales-work': { loadSalesCloseNotificationFence: async () => null },
     'server-only': {}, '@/lib/auth/server-auth': { getAuthenticatedActor: async () => ({ ok: true, actor: { role: 'owner' } }) },
     '@/lib/supabase/server': { supabaseServer: supabase }, '@/lib/ledger/pos-sales': { loadPosBusinessDaySource: async () => current },
     './pos-business-day-close': { getPosBusinessDayManualCloseTime: async () => ({ allowed: true, phase: 'closeable', closeAt: '2026-10-07T01:00:00+07:00', cutoffAt: '2026-10-07T03:00:00+07:00' }) },
@@ -169,6 +170,7 @@ test('03:05 cron on October 8 still targets October 7 independently of the late 
   const dates = [];
   const now = new Date('2026-10-08T03:05:00+07:00');
   const api = load('lib/sales/pos-business-day-final.ts', {
+    '@/lib/notifications/sales-work': {},
     'server-only': {}, '@/lib/auth/server-auth': {}, '@/lib/supabase/server': {}, '@/lib/ledger/pos-sales': {},
     './pos-business-day-close-view': closeViewPolicy, './pos-pending-payment': {},
     './pos-business-day-close': { resolvePosCloseSystemActor: async () => ({ id: 2 }), getPosBusinessDayCloseTime: async date => {

@@ -44,6 +44,7 @@ function service(time, closure = null) {
     then: (resolve, reject) => Promise.resolve({ data: tables[table], error: null }).then(resolve, reject) }; return q; },
   rpc() { assert.fail('view must never mutate the database'); } };
   return load('lib/sales/pos-business-day-final.ts', {
+    '@/lib/notifications/sales-work': { loadSalesCloseNotificationFence: async () => null },
     'server-only': {}, '@/lib/auth/server-auth': { getAuthenticatedActor: async () => ({ ok: true, actor: { role: 'owner' } }) },
     [`@/lib/${serverClient}/server`]: { [`${serverClient}Server`]: client }, '@/lib/ledger/pos-sales': { loadPosBusinessDaySource: async () => source() },
     './pos-business-day-close': { getPosBusinessDayManualCloseTime: async () => time },

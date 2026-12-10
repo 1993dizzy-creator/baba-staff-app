@@ -13,6 +13,8 @@ export const NOTIFICATION_DOMAINS = [
 export type NotificationDomain = (typeof NOTIFICATION_DOMAINS)[number];
 export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_pending";
 export const isInAppOnlyNotification = (typeCode: string) => typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE;
+export const isSalesWorkNotification = (typeCode: string) =>
+  typeCode === "sales.payment_mismatch" || typeCode === "sales.business_day_close_blocked";
 
 export const NOTIFICATION_PAGE_SIZE = 30;
 export const NOTIFICATION_UNREAD_CAP = 100;
@@ -68,6 +70,8 @@ export const isNotificationPushScopeCode = (value: unknown): value is Notificati
 export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "attendance.leave_request_pending": "ATT",
   "inventory.pos_deduction_pending": "INV",
+  "sales.payment_mismatch": "SALES",
+  "sales.business_day_close_blocked": "SALES",
   "ledger.inventory_projection_failed": "LEDGER",
   [SUPPLIER_ALIAS_NOTIFICATION_TYPE]: "PARTNER",
 };

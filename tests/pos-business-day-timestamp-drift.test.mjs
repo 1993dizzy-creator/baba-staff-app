@@ -187,6 +187,7 @@ function view({ closed, current, revision = 1, role = 'owner', check = null, mon
     return query;
   }, rpc() { assert.fail('view must never mutate the database'); } };
   const api = load('lib/sales/pos-business-day-final.ts', {
+    '@/lib/notifications/sales-work': { loadSalesCloseNotificationFence: async () => null },
     'server-only': {}, '@/lib/auth/server-auth': { getAuthenticatedActor: async () => ({ ok: true, actor: { role } }) },
     '@/lib/supabase/server': { supabaseServer: supabase }, '@/lib/ledger/pos-sales': { loadPosBusinessDaySource: async () => current },
     './pos-business-day-close': { getPosBusinessDayManualCloseTime: async () => ({ allowed: true, closeAt: null, cutoffAt: '2026-10-22T03:00:00+07:00' }) },

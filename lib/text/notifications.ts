@@ -124,6 +124,8 @@ export const notificationSettingsText = {
     tab: "알림설정",
     intro: "알림 유형별로 받을 사람을 정합니다. 업무 화면에 접근할 수 없는 직원에게는 설정과 관계없이 표시되지 않습니다.",
     typeNames: {
+      "sales.payment_mismatch": "POS 결제 불일치",
+      "sales.business_day_close_blocked": "영업 마감 확인 필요",
       "partner.supplier_registration_pending": "거래처 등록대기",
       "attendance.leave_request_pending": "휴무 신청 대기",
       "inventory.pos_deduction_pending": "POS 재고 미차감",
@@ -211,6 +213,8 @@ export const notificationSettingsText = {
     tab: "Thông báo",
     intro: "Chọn người nhận cho từng loại thông báo. Nhân viên không có quyền vào màn hình nghiệp vụ sẽ không thấy, dù cài đặt thế nào.",
     typeNames: {
+      "sales.payment_mismatch": "Thanh toán POS không khớp",
+      "sales.business_day_close_blocked": "Cần kiểm tra chốt ngày",
       "partner.supplier_registration_pending": "Nhà cung cấp chờ đăng ký",
       "attendance.leave_request_pending": "Đơn nghỉ chờ duyệt",
       "inventory.pos_deduction_pending": "POS chưa trừ kho",

@@ -6,7 +6,7 @@ import { getPushConfig } from "./config.ts";
 import { isAllowedPushEndpoint } from "./endpoint.ts";
 import { buildPushPayload, buildTestPushPayload, PUSH_TEST_TOPIC, pushTopic } from "./messages.ts";
 import { pushDeviceArgs, pushDeviceHash, type PushDevice } from "./device.ts";
-import { isInAppOnlyNotification } from "../types.ts";
+import { isInAppOnlyNotification, isSalesWorkNotification } from "../types.ts";
 
 // Web Push sender + device storage access (01-B).
 //
@@ -196,14 +196,18 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   }
   const isLeave = item.typeCode === "attendance.leave_request_pending";
   const isInventoryProjection = item.typeCode === "ledger.inventory_projection_failed";
-  if (isLeave || isInventoryProjection) {
-    const check = await callPushRpc(isLeave ? "notification_leave_push_ready_v1" : "notification_inventory_projection_push_ready_v1", {
+  const isSalesWork = isSalesWorkNotification(item.typeCode);
+  const readiness = isLeave ? { rpc: "notification_leave_push_ready_v1", error: "leave_send_unverified" }
+    : isInventoryProjection ? { rpc: "notification_inventory_projection_push_ready_v1", error: "inventory_projection_send_unverified" }
+    : isSalesWork ? { rpc: "notification_sales_push_ready_v1", error: "sales_send_unverified" } : null;
+  if (readiness) {
+    const check = await callPushRpc(readiness.rpc, {
       p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
     }, 600);
     if (check.kind !== "ok" || check.data.send !== true) {
       return {
         outcome: check.kind === "failed" ? "retry" : "failed",
-        httpStatus: null, retryAfterSeconds: null, errorCode: isLeave ? "leave_send_unverified" : "inventory_projection_send_unverified",
+        httpStatus: null, retryAfterSeconds: null, errorCode: readiness.error,
       };
     }
   }
@@ -219,7 +223,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
-    deadlineMs: isLeave || isInventoryProjection ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
+    deadlineMs: readiness ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
   }, config);
 }
 
