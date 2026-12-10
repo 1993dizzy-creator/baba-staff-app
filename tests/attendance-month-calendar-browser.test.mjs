@@ -28,7 +28,7 @@ test('month cards reuse fetched records, show states, preserve footer and naviga
     '@/lib/auth/client-session': 'exports.attendanceFetch=(...args)=>window.qa.fetch(...args);',
     '@/components/attendance/AttendanceBonusProgressBadge': 'module.exports=()=>null;',
   });
-  const artifacts = '.qa-review/attendance-month-calendar'; mkdirSync(artifacts, {recursive:true});
+  const artifacts = '.local/attendance-month-calendar'; mkdirSync(artifacts, {recursive:true});
   try {
     for (const lang of ['ko','vi']) for (const width of [320,390,1280]) {
       const {page} = f, t = copy[lang];
@@ -42,7 +42,7 @@ test('month cards reuse fetched records, show states, preserve footer and naviga
       await page.evaluate(({users,rows}) => {
         for(const r of window.qa.requests) r.resolve(Response.json(r.url.includes('/users?') ? {ok:true,users} :
           r.url.includes('/records?') ? {ok:true,records:rows.map(({day,...row},i)=>({id:i+1,user_id:1,work_date:`2026-11-${String(day).padStart(2,'0')}`,
-            check_in_at:'2026-11-01T09:00:00Z',check_out_at:'2026-11-01T18:00:00Z',...row}))} : {ok:true}));
+            check_in_at:'2026-11-01T09:00:00Z',check_out_at:'2026-11-01T18:00:00Z',...row}))} : {ok:true,unresolvedOpenRecords:[],earlyLeaveReviewRecords:[]}));
       },{users,rows});
       const first=page.getByRole('button').filter({hasText:'Calendar Employee'});
       await first.click();

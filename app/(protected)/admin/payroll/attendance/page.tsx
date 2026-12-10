@@ -7,6 +7,8 @@ import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import Container from "@/components/Container";
 import { useLanguage } from "@/lib/language-context";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
+import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { commonText, attendanceText } from "@/lib/text";
 import { getPartMeta, getPartKey } from "@/lib/common/parts";
 import { getEmployeeRoleLabel, getEmployeeRoleRank } from "@/lib/common/roles";
@@ -190,6 +192,24 @@ function formatElapsedSince(
 }
 
 export default function AttendanceOverviewPage() {
+    const scope = useWorkBannerScope();
+    useEffect(() => {
+        if (scope && !isAdmin(getUser())) window.location.href = "/attendance";
+    }, [scope]);
+    return scope && isAdmin(getUser()) ? <AttendanceOverview key={scope} /> : null;
+}
+
+function uniqueReviewDays<T extends { user_id: number; work_date: string }>(records: T[]) {
+    const seen = new Set<string>();
+    return records.filter(record => {
+        const key = `${record.user_id}:${record.work_date}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+}
+
+function AttendanceOverview() {
     const router = useRouter();
     const searchParams = useSearchParams();
     const { lang } = useLanguage();
@@ -207,10 +227,9 @@ export default function AttendanceOverviewPage() {
     const [isLoading, setIsLoading] = useState(true);
     const [loadError, setLoadError] = useState(false);
     const [reviewError, setReviewError] = useState(false);
+    const [reviewLoading, setReviewLoading] = useState(true);
     const [unresolvedOpenRecords, setUnresolvedOpenRecords] = useState<UnresolvedOpenRecord[]>([]);
-    const [isUnresolvedOpen, setIsUnresolvedOpen] = useState(false);
     const [earlyLeaveReviewRecords, setEarlyLeaveReviewRecords] = useState<EarlyLeaveReviewRecord[]>([]);
-    const [isEarlyLeaveReviewOpen, setIsEarlyLeaveReviewOpen] = useState(false);
     const [processingRecordId, setProcessingRecordId] = useState<number | null>(null);
     const [processingAction, setProcessingAction] = useState<"auto" | "delete" | null>(null);
     const monthlyOverviewRequestRef = useRef(0);
@@ -224,18 +243,20 @@ export default function AttendanceOverviewPage() {
 
             const result = await res.json();
 
-            if (!res.ok || !result.ok) {
+            if (!res.ok || !result?.ok || !Array.isArray(result.unresolvedOpenRecords) || !Array.isArray(result.earlyLeaveReviewRecords)) {
                 throw new Error("ATTENDANCE_REVIEW_READ_FAILED");
             }
             if (requestId !== reviewRequestRef.current) return false;
 
-            setUnresolvedOpenRecords((result.unresolvedOpenRecords || []) as UnresolvedOpenRecord[]);
-            setEarlyLeaveReviewRecords((result.earlyLeaveReviewRecords || []) as EarlyLeaveReviewRecord[]);
+            setUnresolvedOpenRecords(uniqueReviewDays<UnresolvedOpenRecord>(result.unresolvedOpenRecords));
+            setEarlyLeaveReviewRecords(uniqueReviewDays<EarlyLeaveReviewRecord>(result.earlyLeaveReviewRecords));
             setReviewError(false);
             return true;
         } catch {
             if (requestId === reviewRequestRef.current) setReviewError(true);
             return false;
+        } finally {
+            if (requestId === reviewRequestRef.current) setReviewLoading(false);
         }
     }, []);
 
@@ -572,14 +593,17 @@ export default function AttendanceOverviewPage() {
                 <button type="button" disabled={processingRecordId !== null} onClick={() => void fetchUnresolvedOpenRecords()}>{lang === "vi" ? "Thử lại" : "다시 조회"}</button>
             </div>}
 
-            {earlyLeaveReviewRecords.length > 0 && (
-                <div style={unresolvedBannerStyle}>
-                    <button type="button" style={unresolvedBannerHeaderStyle} aria-expanded={isEarlyLeaveReviewOpen}
-                        onClick={() => setIsEarlyLeaveReviewOpen(previous => !previous)}>
-                        <span style={unresolvedBannerTitleStyle}>⚠ {t.earlyLeaveReviewBanner.replace("{count}", String(earlyLeaveReviewRecords.length))}</span>
-                        <span style={unresolvedBannerChevronStyle}>{isEarlyLeaveReviewOpen ? "⌃" : "⌄"}</span>
-                    </button>
-                    {isEarlyLeaveReviewOpen && <div style={unresolvedListStyle}>
+            {reviewLoading && <div role="status" style={emptyStyle}>{c.loading}</div>}
+            {!reviewError && !reviewLoading && <WorkBanner
+                lang={lang} kind="pending"
+                title={lang === "vi" ? "Cần kiểm tra chấm công" : "근태 확인 필요"}
+                count={unresolvedOpenRecords.length + earlyLeaveReviewRecords.length}
+                description={lang === "vi"
+                    ? `Không giới hạn theo tháng đang chọn · Thiếu giờ ra ca ${unresolvedOpenRecords.length} · Về sớm ${earlyLeaveReviewRecords.length}`
+                    : `선택월과 별도 집계 · 미퇴근 ${unresolvedOpenRecords.length}건 · 조퇴 ${earlyLeaveReviewRecords.length}건`}
+                details={<div style={unresolvedListStyle}>
+                    {earlyLeaveReviewRecords.length > 0 && <div style={unresolvedListStyle}>
+                        <strong>{t.earlyLeaveReviewBanner.replace("{count}", String(earlyLeaveReviewRecords.length))}</strong>
                         {earlyLeaveReviewRecords.map(record => <div key={record.id} style={unresolvedItemStyle}>
                             <div style={unresolvedItemTopRowStyle}>
                                 <div style={earlyLeaveNameScheduleStyle}>
@@ -614,29 +638,9 @@ export default function AttendanceOverviewPage() {
                             </div>
                         </div>)}
                     </div>}
-                </div>
-            )}
-
-            {unresolvedOpenRecords.length > 0 && (
-                <div style={unresolvedBannerStyle}>
-                    <button
-                        type="button"
-                        style={unresolvedBannerHeaderStyle}
-                        onClick={() => setIsUnresolvedOpen((prev) => !prev)}
-                    >
-                        <span style={unresolvedBannerTitleStyle}>
-                            ⚠ {t.unresolvedOpenRecordsBanner.replace(
-                                "{count}",
-                                String(unresolvedOpenRecords.length)
-                            )}
-                        </span>
-                        <span style={unresolvedBannerChevronStyle}>
-                            {isUnresolvedOpen ? "⌃" : "⌄"}
-                        </span>
-                    </button>
-
-                    {isUnresolvedOpen && (
+                    {unresolvedOpenRecords.length > 0 && (
                         <div style={unresolvedListStyle}>
+                            <strong>{t.unresolvedOpenRecordsBanner.replace("{count}", String(unresolvedOpenRecords.length))}</strong>
                             {unresolvedOpenRecords.map((record) => {
                                 const isOrphan = record.user === null;
                                 const isInactive = record.user?.is_active === false;
@@ -735,8 +739,8 @@ export default function AttendanceOverviewPage() {
                             })}
                         </div>
                     )}
-                </div>
-            )}
+                </div>}
+            />}
 
             <div style={sectionStyle}>
                 {loadError ? (
@@ -949,42 +953,6 @@ const monthTitleStyle: CSSProperties = {
 const sectionStyle: CSSProperties = {
     display: "grid",
     gap: 12,
-};
-
-const unresolvedBannerStyle: CSSProperties = {
-    background: "#fef2f2",
-    border: "1px solid #fecaca",
-    borderRadius: 14,
-    padding: "10px 12px",
-    marginBottom: 12,
-    display: "grid",
-    gap: 8,
-};
-
-const unresolvedBannerHeaderStyle: CSSProperties = {
-    width: "100%",
-    display: "flex",
-    justifyContent: "space-between",
-    alignItems: "center",
-    gap: 8,
-    border: "none",
-    background: "transparent",
-    padding: 0,
-    cursor: "pointer",
-    textAlign: "left",
-};
-
-const unresolvedBannerTitleStyle: CSSProperties = {
-    fontSize: 13,
-    fontWeight: 900,
-    color: "#991b1b",
-};
-
-const unresolvedBannerChevronStyle: CSSProperties = {
-    fontSize: 14,
-    fontWeight: 900,
-    color: "#991b1b",
-    flexShrink: 0,
 };
 
 const unresolvedListStyle: CSSProperties = {

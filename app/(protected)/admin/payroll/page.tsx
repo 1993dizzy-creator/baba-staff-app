@@ -5,7 +5,10 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import LoadingState from "@/components/LoadingState";
-import { CompensationCard, CombinedPartTotal } from "@/components/payroll/CompensationCard";
+import { CompensationCard, CombinedPartTotal, payrollExtraWorkAnchorId } from "@/components/payroll/CompensationCard";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
+import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { isAdmin } from "@/lib/supabase/auth";
 import { EmployeeLevelDisabledBadgeScope } from "@/components/employee/EmployeeNameWithLevel";
 import { useLanguage } from "@/lib/language-context";
 import { getPartKey, getPartMeta } from "@/lib/common/parts";
@@ -29,6 +32,11 @@ function currentMonth() { return new Intl.DateTimeFormat("en-CA", { timeZone:"As
 function monthText(month:string, format:string) { return format.replace("{year}",month.slice(2,4)).replace("{month}",String(Number(month.slice(5)))); }
 
 export default function AdminPayrollPage() {
+  const scope = useWorkBannerScope();
+  return scope && isAdmin() ? <PayrollOverview key={scope} /> : null;
+}
+
+function PayrollOverview() {
   const { lang }=useLanguage(); const l=lang as PayrollUiLang; const vi=l==="vi";
   const attendance=attendanceText[lang]; const overviewText=payrollOverviewText[lang];
   // 표시 월: URL ?month=YYYY-MM(지급장부 복귀 등)이 올바르면 그 월, 없거나 잘못되면 현재 베트남 월.
@@ -40,11 +48,69 @@ export default function AdminPayrollPage() {
   // 화면에 반영하지 않는다(이전 월 응답이 새 월 자료를 덮어쓰지 않도록). 조회에 실패하면 이전 자료는
   // 남겨 두되 "최신 아님" 경고와 다시 조회 버튼을 보여주고, 그동안 급여 지급 조작은 막는다.
   const requestSeqRef=useRef(0);
-  const refresh=useCallback(async(signal?:AbortSignal)=>{const seq=++requestSeqRef.current;const requestedMonth=month;setLoading(true);setError("");try{const response=await fetch(`/api/admin/payroll/overview?month=${month}`,{cache:"no-store",signal});const data=await response.json().catch(()=>null) as (OverviewResponse|{ok:false;code?:string}|null);if(!response.ok||!data||data.ok!==true||data.month!==requestedMonth)throw new Error(data&&data.ok===false&&data.code?data.code:"PAYROLL_OVERVIEW_READ_FAILED");if(signal?.aborted||seq!==requestSeqRef.current)return false;setOverview(data);return true}catch(cause){if((cause as Error).name==="AbortError"||signal?.aborted||seq!==requestSeqRef.current)return false;setError(overviewText.loadError);return false}finally{if(seq===requestSeqRef.current)setLoading(false)}},[month,overviewText.loadError]);
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++requestSeqRef.current;
+    const stale = () => signal?.aborted || seq !== requestSeqRef.current;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/admin/payroll/overview?month=${month}`, { cache: "no-store", signal });
+      const data = await response.json().catch(() => null) as OverviewResponse | null;
+      if (stale()) return false;
+      if (!response.ok || data?.ok !== true || data.month !== month || !Array.isArray(data.employees) ||
+        data.employees.some(employee => !Array.isArray(employee?.partTimeExtraWork))) {
+        throw new Error("PAYROLL_OVERVIEW_READ_FAILED");
+      }
+      setOverview(data);
+      return true;
+    } catch {
+      if (!stale()) setError(overviewText.loadError);
+      return false;
+    } finally {
+      if (!stale()) setLoading(false);
+    }
+  }, [month, overviewText.loadError]);
   useEffect(()=>{const controller=new AbortController();setOverview(null);setExpandedUserId(null);void refresh(controller.signal);return()=>controller.abort()},[refresh]);
   const overviewUnreliable=loading||Boolean(error)||!overview||overview.month!==month;
   const [filter,setFilter]=useState<PayrollDashboardFilter>("all");
   const [expandedParts,setExpandedParts]=useState<Set<string>>(()=>new Set(DEFAULT_EXPANDED_PAYROLL_PARTS));
+  const [extraWorkTarget, setExtraWorkTarget] = useState<{ userId: number; month: string } | null>(null);
+  useEffect(() => {
+    if (extraWorkTarget?.month !== month) return;
+    const frame = requestAnimationFrame(() => {
+      const target = document.getElementById(payrollExtraWorkAnchorId(extraWorkTarget.userId));
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      setExtraWorkTarget(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [extraWorkTarget, month]);
+  function openExtraWork(employee: PayrollOverviewEmployee) {
+    setFilter("all");
+    setExpandedParts(parts => new Set([...parts, getPartKey(employee.part)]));
+    setExpandedUserId(employee.userId);
+    setExtraWorkTarget({ userId: employee.userId, month });
+  }
+  const extraWorkReviews = useMemo(() => {
+    if (overviewUnreliable || overview.future) return [];
+    return overview.employees.flatMap(employee => {
+      if (employee.payment?.payment_status === "paid" || !employee.contract || employee.contract.calculationBasis === "fixed_monthly") return [];
+      const candidates = new Map<number, "review_required" | "stale">();
+      for (const row of employee.partTimeExtraWork) {
+        if (row.status === "stale" || (row.status === "review_required" && !candidates.has(row.attendanceRecordId))) {
+          candidates.set(row.attendanceRecordId, row.status);
+        }
+      }
+      if (candidates.size === 0) return [];
+      const stale = [...candidates.values()].filter(status => status === "stale").length;
+      return [{ employee, pending: candidates.size - stale, stale }];
+    });
+  }, [overview, overviewUnreliable]);
+  const extraWorkPending = extraWorkReviews.reduce((total, row) => total + row.pending, 0);
+  const extraWorkStale = extraWorkReviews.reduce((total, row) => total + row.stale, 0);
+  const extraWorkSummary = (pending: number, stale: number) => vi
+    ? `Chưa duyệt ${pending} · Cần duyệt lại ${stale}`
+    : `미검토 ${pending}건 · 재검토 ${stale}건`;
   function togglePart(part:string){setExpandedParts(previous=>{const next=new Set(previous);if(next.has(part))next.delete(part);else next.add(part);return next})}
   const dashboardSummary=useMemo(()=>buildPayrollDashboardSummary(overview?.employees??[]),[overview]);
   const filterCounts=useMemo(()=>countPayrollDashboardFilters(overview?.employees??[]),[overview]);
@@ -66,6 +132,16 @@ export default function AdminPayrollPage() {
   return <Container noPaddingTop><section style={styles.page}>
     <div style={styles.monthHeader}><button type="button" style={styles.monthButton} onClick={()=>moveMonth(-1)} aria-label={vi?"Tháng trước":"이전 달"}>‹</button><div style={styles.monthTitle}>{monthText(month,attendance.monthFormat)}</div><button type="button" style={styles.monthButton} onClick={()=>moveMonth(1)} aria-label={vi?"Tháng sau":"다음 달"}>›</button></div>
     {overview&&<><PayrollDashboardSummary summary={dashboardSummary} paymentBatch={overview.paymentBatch} lang={lang}/>{overview.employees.length>0&&<PayrollDashboardFilters value={filter} counts={filterCounts} lang={lang} onChange={changeFilter}/>}</>}
+    {extraWorkReviews.length > 0 && <WorkBanner key={month} lang={lang} kind="pending"
+      title={vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요"}
+      count={extraWorkPending + extraWorkStale}
+      description={`${month} · ${extraWorkSummary(extraWorkPending, extraWorkStale)}`}
+      details={<div style={{ display: "grid", gap: 6 }}>{extraWorkReviews.map(({ employee, pending, stale }) =>
+        <button key={employee.userId} type="button" style={{ ...styles.retryButton, justifySelf: "stretch", textAlign: "start", overflowWrap: "anywhere" }} onClick={() => openExtraWork(employee)}>
+          <strong>{employee.name}</strong> · {extraWorkSummary(pending, stale)} →
+        </button>
+      )}</div>}
+    />}
     <section style={styles.overviewSection} aria-busy={loading}>
       {error&&overview?<div role="alert" style={styles.error}><span>{error} {vi?"Dữ liệu bên dưới là lần tải trước, có thể chưa phải mới nhất. Tạm khóa thao tác chi trả lương.":"아래 자료는 마지막으로 조회된 자료로 최신이 아닐 수 있습니다. 급여 지급 조작은 잠시 중지됩니다."}</span><button type="button" style={styles.retryButton} disabled={loading} onClick={()=>void refresh()}>{vi?"Tải lại":"다시 조회"}</button></div>:loading&&overview?<div role="status" style={styles.refreshing}>{vi?"Đang tải dữ liệu mới nhất…":"최신 자료를 조회하는 중입니다…"}</div>:null}
       {loading&&!overview?<LoadingState label={overviewText.loading} variant="page"/>:error&&!overview?<div role="alert" style={styles.error}><span>{error}</span><button type="button" style={styles.retryButton} disabled={loading} onClick={()=>void refresh()}>{vi?"Tải lại":"다시 조회"}</button></div>:groups.length===0?<div style={styles.state}>{overviewText.empty}</div>:visibleGroups.length===0?<div style={styles.state}>{vi?"Không có nhân viên phù hợp với bộ lọc.":"선택한 조건에 해당하는 직원이 없습니다."}</div>:visibleGroups.map(group=><section key={group.part} style={styles.partGroup}>

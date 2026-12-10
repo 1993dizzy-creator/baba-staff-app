@@ -17,6 +17,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
       exports.usePathname=()=>window.qa.pathname;
       exports.useSearchParams=()=>{const [query,setQuery]=React.useState(window.qa.query);window.qa.setQuery=setQuery;return React.useMemo(()=>new URLSearchParams(query),[query]);};`,
     '@/lib/language-context': 'exports.useLanguage=()=>({lang:window.qa.lang});',
+    './WorkBanner.module.css': 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
     '@/lib/styles/ui': 'exports.ui={};',
     '@/components/bar/keeping/KeepingBasics': `const React=require('react');exports.KeepingSkeleton=()=>null;
       exports.KeepingListCard=({item})=>React.createElement('div',{'data-item':item.id},item.id);`,
@@ -47,7 +48,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
     function load(id){if(!cache[id]){const m=cache[id]={exports:{}};modules[id](m,m.exports,load);}return cache[id].exports;}
     const React=load(${react}),root=load(${dom}).createRoot(document.getElementById('root'));
     window.qa={lang:'ko',pathname:'/',query:'',requests:[],router:{replace:path=>{
-      window.qa.query=path.split('?')[1]||'';window.qa.setQuery(window.qa.query);
+      window.qa.query=path.split('?')[1]||'';window.qa.setQuery?.(window.qa.query);
     }}};
     window.qa.fetch=(url,init)=>new Promise((resolve,reject)=>window.qa.requests.push({url,init,resolve,reject}));
     window.mount=props=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}],props));

@@ -56,8 +56,10 @@ const EMPTY: LoadedState = { userId: null, contracts: [], current: null, schedul
 export function usePayrollContracts(userId: number | null, { refreshOnReturn = false }: { refreshOnReturn?: boolean } = {}): PayrollContractsController {
   const [state, setState] = useState<LoadedState>(EMPTY);
   const userIdRef = useRef(userId);
+  const requestRef = useRef(0);
   const fetchFor = useCallback((id: number, signal?: AbortSignal): Promise<PayrollContractView[] | null> => {
-    const stale = () => signal?.aborted || userIdRef.current !== id;
+    const request = ++requestRef.current;
+    const stale = () => signal?.aborted || userIdRef.current !== id || requestRef.current !== request;
     const failed = (error?: unknown) => {
       if (stale() || (error instanceof Error && error.name === "AbortError")) return null;
       setState((previous) => ({ ...(previous.userId === id ? previous : { ...EMPTY, userId: id }), loading: false, loadFailed: true }));
@@ -68,9 +70,9 @@ export function usePayrollContracts(userId: number | null, { refreshOnReturn = f
         if (stale()) return null;
         const data = await response.json().catch(() => null);
         if (stale()) return null;
-        if (response.ok && data?.ok !== false && data) {
-          const history: PayrollContractView[] = data.history ?? [];
-          setState({ userId: id, contracts: history, current: data.current ?? null, scheduled: data.scheduled ?? null, workSchedules: data.workSchedules ?? [], loading: false, loadFailed: false });
+        if (response.ok && data?.ok === true && Array.isArray(data.history) && Array.isArray(data.workSchedules)) {
+          const history: PayrollContractView[] = data.history;
+          setState({ userId: id, contracts: history, current: data.current ?? null, scheduled: data.scheduled ?? null, workSchedules: data.workSchedules, loading: false, loadFailed: false });
           return history;
         }
         return failed();

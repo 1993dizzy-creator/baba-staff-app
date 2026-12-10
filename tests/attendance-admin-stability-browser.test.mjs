@@ -100,7 +100,7 @@ test('overview separates failed reads from empty; Jan 31 navigation reaches Febr
     await page.clock.install({time:new Date('2026-01-31T05:00:00Z')});
     await page.evaluate(() => { window.qa.query='month=2026-01'; window.mount(); });
     await page.waitForFunction(() => window.qa.requests.length === 3);
-    await page.evaluate(() => { for(const r of window.qa.requests) r.resolve(Response.json(r.url.endsWith('/admin')?{ok:true}:{ok:false},{status:r.url.endsWith('/admin')?200:500})); });
+    await page.evaluate(() => { for(const r of window.qa.requests) r.resolve(Response.json(r.url.endsWith('/admin')?{ok:true,unresolvedOpenRecords:[],earlyLeaveReviewRecords:[]}:{ok:false},{status:r.url.endsWith('/admin')?200:500})); });
     await page.getByRole('alert').waitFor();
     await page.getByRole('button',{name:'다시 조회',exact:true}).click();
     await page.waitForFunction(() => window.qa.requests.length === 5);

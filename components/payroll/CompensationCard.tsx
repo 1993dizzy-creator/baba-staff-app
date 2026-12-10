@@ -46,6 +46,10 @@ function age(date: string | null) {
     result--;
   return result;
 }
+export function payrollExtraWorkAnchorId(userId: number) {
+  return `payroll-extra-work-${userId}`;
+}
+
 export function CompensationCard({
   employee,
   expanded,
@@ -113,7 +117,7 @@ export function CompensationCard({
     : [];
   // 확인 필요 사유: overview 판정(calculationStatus·warningCodes)을 분류만 한다. 미래 월은 전원 "계산 전"이라 생략.
   const reviewReasons = future ? null : getPayrollReviewReasons(employee, false, lang);
-  const extraWorkAnchorId = `payroll-extra-work-${employee.userId}`;
+  const extraWorkAnchorId = payrollExtraWorkAnchorId(employee.userId);
   const [extraWorkScrollRequested, setExtraWorkScrollRequested] = useState(false);
   const [moreReasonsOpen, setMoreReasonsOpen] = useState(false);
   // 배지 클릭은 카드를 닫지 않는다: 접혀 있으면 펼친 뒤, 렌더된 추가근무 검토 섹션으로 스크롤한다.
@@ -244,7 +248,7 @@ export function CompensationCard({
                 />
               </CollapsibleDetailSection>
 
-              {employee.contract.calculationBasis !== "fixed_monthly" && <div id={extraWorkAnchorId} style={s.extraWorkAnchor}><PartTimeExtraWorkSection employee={employee} month={month} lang={lang} refresh={refresh} /></div>}
+              {employee.contract.calculationBasis !== "fixed_monthly" && <div id={extraWorkAnchorId} tabIndex={-1} style={s.extraWorkAnchor}><PartTimeExtraWorkSection employee={employee} month={month} lang={lang} refresh={refresh} /></div>}
 
               <DetailSection icon="🛡️" title={lang === "vi" ? "Tính thực nhận nhân viên" : "직원 지급 계산"}>
                 <Row label={t.preInsurancePayout} value={formatVnd(employee.amounts.preInsurancePayoutAmount)} highlight="subtotal" />

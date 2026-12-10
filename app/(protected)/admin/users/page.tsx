@@ -34,7 +34,11 @@ import { employeeLevelMonthCandidate } from "@/lib/employee-level/month-transiti
 import { isPayrollEligible } from "@/lib/payroll/eligibility";
 import EmployeePayrollSettingsPanel, { isDirectorManagedInsurance, type EmployeePayrollPanelOnly, type EmployeePayrollPanelUser } from "@/components/payroll/EmployeePayrollSettingsPanel";
 import { usePayrollContracts, type PayrollContractView, type PayrollContractsController } from "@/components/payroll/usePayrollContracts";
-import { resolveSettingsSummaryReference } from "@/lib/payroll/settings-summary";
+import { pickContract, pickWorkSchedule, resolveSettingsSummaryReference } from "@/lib/payroll/settings-summary";
+import { getVietnamDateKey } from "@/lib/employment/termination-policy";
+import { isAttendanceTrackingUser } from "@/lib/attendance/tracking-policy";
+import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import type { PayrollSettingFormRequest, PayrollSettingFormResult } from "@/components/payroll/settingFormRequest";
 import { useEmployeeBenefitStatus, type BenefitKey, type BenefitStatus } from "@/components/payroll/useEmployeeBenefitStatus";
 import { formatContractRate } from "@/lib/payroll/payroll-page-money";
@@ -485,6 +489,15 @@ function UserCard({
   // 근무·급여를 펼친 직원 1명의 계약만 조회한다(목록 전체 조회 없음). 계약 요약과 계약 모달이 이 결과를 함께 쓰고,
   // 다른 화면에서 돌아오면 다시 조회한다.
   const contracts = usePayrollContracts(isEditing && workVisited ? Number(user.id) : null, { refreshOnReturn: true });
+  const scheduleFieldRef = useRef<HTMLInputElement>(null);
+  const settingsReady = workOpen && contracts.userId === Number(user.id) && !contracts.loading && !contracts.loadFailed;
+  const settingsReference = settingsReady ? resolveSettingsSummaryReference(null, getVietnamDateKey()) : null;
+  const activeForSettings = settingsReference !== null && user.is_active === true && !user.termination_date &&
+    !user.is_system_account && (!user.hire_date || user.hire_date <= settingsReference.date);
+  const contractEvidence = activeForSettings && canManagePayroll ? pickContract(contracts.contracts, settingsReference) : null;
+  const scheduleEvidence = activeForSettings && isAttendanceTrackingUser(user) ? pickWorkSchedule(contracts.workSchedules, settingsReference) : null;
+  const missingContract = contractEvidence !== null && !contractEvidence.applied && !contractEvidence.overlap;
+  const missingSchedule = scheduleEvidence !== null && !scheduleEvidence.applied && !scheduleEvidence.overlap;
   // 복리후생 스위치 4개의 실제 적용 상태(기존 설정 GET 4회, 이 직원만). 레벨은 levelProgramPolicy로 판정한다.
   const benefits = useEmployeeBenefitStatus(isEditing && workVisited && canManagePayroll ? Number(user.id) : null);
   function toggleWork() {
@@ -703,11 +716,25 @@ function UserCard({
             </>
           ) : null}
           <CollapsibleSection tone="workPay" emoji="⏰" title={text.workPayInfo} open={workOpen} onToggle={toggleWork}>
+            {(missingContract || missingSchedule) && <WorkBanner
+              lang={lang} kind="pending"
+              title={lang === "vi" ? "Cần hoàn tất thiết lập nhân viên" : "직원 설정 확인 필요"}
+              count={1} countSuffix={lang === "vi" ? " người" : "명"}
+              description={[
+                missingContract && (lang === "vi" ? "Thiếu hợp đồng lương" : "급여계약 누락"),
+                missingSchedule && (lang === "vi" ? "Thiếu lịch làm việc" : "근무 스케줄 누락"),
+              ].filter(Boolean).join(" · ")}
+              action={<>
+                {missingContract && <button type="button" aria-haspopup="dialog" disabled={isSaving} onClick={() => openSheet("contract")} style={styles.payrollOpenButton}>{text.contractManage}</button>}
+                {missingSchedule && !isMasterUser && draft.attendance_tracking_enabled !== false && <button type="button" onClick={() => scheduleFieldRef.current?.focus()} style={styles.payrollOpenButton}>{lang === "vi" ? "Mở giờ làm việc" : "근무시간 설정"}</button>}
+              </>}
+            />}
             {!isMasterUser ? <>
               {draft.attendance_tracking_enabled !== false ? (
                 <div style={styles.fieldRow2}>
                   <Field label={text.workStartTime}>
                     <input
+                      ref={scheduleFieldRef}
                       type="time"
                       value={draft.work_start_time || ""}
                       onChange={(event) => update("work_start_time", emptyToNull(event.target.value))}
@@ -725,7 +752,10 @@ function UserCard({
                 </div>
               ) : null}
             </> : null}
-            <PayrollContractStatus user={user} text={text} lang={lang} contracts={contracts} canManage={canManagePayroll} isSaving={isSaving} onManage={() => openSheet("contract")} />
+            {!missingContract && <PayrollContractStatus user={user} text={text} lang={lang} contracts={contracts} canManage={canManagePayroll} isSaving={isSaving} onManage={() => openSheet("contract")} />}
+            {missingContract && contracts.scheduled && <span style={styles.modalMuted}>
+              {text.payrollContractScheduled} {contracts.scheduled.effectiveFrom} · {payrollContractLabel(contracts.scheduled, text)}
+            </span>}
           {hasLevelEditor || canManagePayroll ? <div style={styles.subsection}>
             <SubsectionTitle emoji="🎁">{text.benefits}</SubsectionTitle>
             <div style={styles.benefitGrid}>
@@ -1381,7 +1411,8 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 // ?userId=&section=&sheet= 딥링크는 useSearchParams로 읽는다(클라이언트 이동 직후에는 window.location이 아직 이전 주소일 수 있다).
 export default function AdminUsersPage() {
-  return <Suspense fallback={null}><AdminUsersContent /></Suspense>;
+  const scope = useWorkBannerScope();
+  return <Suspense fallback={null}><AdminUsersContent key={scope ?? "signed-out"} /></Suspense>;
 }
 
 function AdminUsersContent() {
