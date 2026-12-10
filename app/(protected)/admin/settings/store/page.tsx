@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties } from "react";
 import ChevronIcon from "@/components/ChevronIcon";
 import Container from "@/components/Container";
+import { WorkBanner } from "@/components/work-banner/WorkBanner";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import NotificationSettingsTab from "@/components/notifications/NotificationSettingsTab";
 import { getUser } from "@/lib/supabase/auth";
 import { isOwnerOrMasterRole } from "@/lib/common/roles";
@@ -13,6 +15,7 @@ import { getVietnamDateParts } from "@/lib/common/business-time";
 import {
   addStoreDays,
   calculateStoreBusinessDate,
+  isStoreDateKey,
 } from "@/lib/store-settings/business-time";
 import { groupStoreHours } from "@/lib/store-settings/hours-summary";
 import {
@@ -147,7 +150,6 @@ const copy = {
     modalConfirm: "예약하기",
 
     holidaysTitle: "법정공휴일",
-    holidaysEmpty: "등록된 공휴일이 없습니다.",
     holidaysFailed: "공휴일 정보를 불러오지 못했습니다.",
     holidaysYearPrefix: "",
     holidaysYearSuffix: "년",
@@ -165,8 +167,10 @@ const copy = {
     notPreparedSuffix: "년 공휴일이 준비되지 않았습니다.",
     prepareButtonPrefix: "",
     prepareButtonSuffix: "년 공휴일 준비",
-    reminderPrefix: "⚠️ ",
-    reminderSuffix: "년 공휴일 설정이 아직 없습니다.",
+    reminderTitle: "{year}년 공휴일 준비 필요",
+    checkHolidayYear: "공휴일 설정 확인",
+    holidayYearUnavailable: "{year}년 공휴일 상태를 확인할 수 없습니다.",
+    reloadHolidays: "다시 조회",
     prepareModalTitle: "공휴일 준비",
     hungKingsLabel: "흥왕기념일",
     tetStartLabel: "음력설 5일 선택",
@@ -250,7 +254,6 @@ const copy = {
     modalConfirm: "Đặt lịch",
 
     holidaysTitle: "Ngày lễ hợp pháp",
-    holidaysEmpty: "Chưa có ngày lễ nào.",
     holidaysFailed: "Không thể tải thông tin ngày lễ.",
     holidaysYearPrefix: "Năm ",
     holidaysYearSuffix: "",
@@ -269,8 +272,10 @@ const copy = {
     notPreparedSuffix: ".",
     prepareButtonPrefix: "Chuẩn bị ngày lễ năm ",
     prepareButtonSuffix: "",
-    reminderPrefix: "⚠️ Chưa có cài đặt ngày lễ năm ",
-    reminderSuffix: ".",
+    reminderTitle: "Cần chuẩn bị ngày lễ năm {year}",
+    checkHolidayYear: "Kiểm tra cài đặt ngày lễ",
+    holidayYearUnavailable: "Chưa thể xác nhận trạng thái ngày lễ năm {year}.",
+    reloadHolidays: "Tải lại",
     prepareModalTitle: "Chuẩn bị ngày lễ",
     hungKingsLabel: "Giỗ Tổ Hùng Vương",
     tetStartLabel: "Chọn 5 ngày nghỉ Tết",
@@ -937,111 +942,217 @@ function monthDay(dateKey: string) {
 // 공휴일은 store_setting_versions와 완전히 독립된 원본(store_holiday_calendars/
 // store_holidays)이라, 이 탭은 페이지 상단의 data/load()와 별도로 자체 fetch를
 // 관리한다 — 다른 탭의 로딩 실패가 이 탭에 영향을 주지 않고, 반대도 마찬가지다.
-function HolidaysTab(props: { lang: "ko" | "vi" }) {
+type HolidayRead =
+  | { status: "loading" | "unavailable"; revision: number }
+  | { status: "ready"; revision: number; data: HolidaysApiData };
+type HolidayWrite = { pending: boolean; needsRead: boolean; revision: number };
+
+// Only write freshness survives tab reentry. Calendar data stays in the scoped component.
+const holidayWrites = new Map<string, HolidayWrite>();
+const holidayWriteListeners = new Set<() => void>();
+function subscribeHolidayWrites(listener: () => void) {
+  holidayWriteListeners.add(listener);
+  return () => { holidayWriteListeners.delete(listener); };
+}
+function notifyHolidayWrites() {
+  holidayWriteListeners.forEach(listener => listener());
+}
+function holidayYearNotPrepared(data: HolidaysApiData) {
+  return data.calendar === null && data.holidays.length === 0;
+}
+function validHolidayRead(data: HolidaysApiData & { ok?: boolean }, year: number) {
+  if (data?.ok !== true || data.year !== year || typeof data.capabilities?.mutate !== "boolean" || !Array.isArray(data.holidays)) return false;
+  if (data.calendar === null) return data.holidays.length === 0;
+  return data.calendar?.year === year && data.calendar.countryCode === "VN" && data.holidays.length > 0 &&
+    data.holidays.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
+      isStoreDateKey(row.holidayDate) && row.holidayDate.startsWith(`${year}-`) &&
+      typeof row.nameKo === "string" && typeof row.nameVi === "string" && typeof row.holidayGroup === "string" &&
+      (row.internalPayMultiplier === null ||
+        (Number.isFinite(row.internalPayMultiplier) && row.internalPayMultiplier > 0)));
+}
+
+function HolidaysTab({ lang }: { lang: "ko" | "vi" }) {
+  const scope = useWorkBannerScope();
+  const accountId = Number(getUser()?.id);
+  return scope && Number.isSafeInteger(accountId) && accountId > 0
+    ? <ScopedHolidaysTab key={scope} lang={lang} scope={scope} accountId={accountId} />
+    : null;
+}
+
+function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId: number }) {
   const t = copy[props.lang];
-  const [year, setYear] = useState(() => new Date().getFullYear());
-  const [data, setData] = useState<HolidaysApiData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const storeToday = getVietnamDateParts();
+  const nextYear = storeToday.month >= 11 && storeToday.year < 2100 ? storeToday.year + 1 : null;
+  const [year, setYear] = useState(storeToday.year);
+  const selection = useRef({ year });
+  const [reads, setReads] = useState<Record<number, HolidayRead>>({});
+  const requests = useRef(new Map<number, AbortController>());
+  const verifiedReads = useRef(new Map<number, number>());
   const [busyHolidayId, setBusyHolidayId] = useState<number | null>(null);
+  const [writeError, setWriteError] = useState<{ year: number; code: string } | null>(null);
   const [prepareOpen, setPrepareOpen] = useState<number | null>(null);
-  // 11월 이후에만 확인하는 "다음 연도 준비 안내" — 지금 보고 있는 연도(year)와는
-  // 독립적이다(관리자가 2026년을 보고 있어도 2027년 데이터가 없으면 안내가 뜬다).
-  const [reminderYear, setReminderYear] = useState<number | null>(null);
   const [policyOpen, setPolicyOpen] = useState(false);
-  const holidaysFailedTextRef = useRef(t.holidaysFailed);
-  holidaysFailedTextRef.current = t.holidaysFailed;
+  const [focusYear, setFocusYear] = useState<number | null>(null);
+  const yearCard = useRef<HTMLElement>(null);
+  const mounted = useRef(false);
+  const currentScope = useCallback(() => mounted.current && readWorkBannerScope() === props.scope, [props.scope]);
+  const writeKey = useCallback((target: number) => `${props.accountId}:${target}`, [props.accountId]);
+  function writeStatus(target: number | null) {
+    return target === null ? undefined : holidayWrites.get(writeKey(target));
+  }
+  useSyncExternalStore(subscribeHolidayWrites, () => {
+    const snapshot = (target: number | null) => {
+      const state = writeStatus(target);
+      return state ? `${state.revision}:${state.pending}:${state.needsRead}` : "";
+    };
+    return `${snapshot(year)}|${snapshot(nextYear)}`;
+  }, () => "|");
 
-  const load = useCallback(
-    async (targetYear: number) => {
-      setLoading(true);
-      setError("");
-      try {
-        const response = await fetch(
-          `/api/admin/store-settings/holidays?year=${targetYear}`,
-          { cache: "no-store" }
-        );
-        if (requireFreshServerSession(response)) return;
-        const json = (await response.json()) as HolidaysApiData & { ok: boolean; code?: string };
-        if (!response.ok || !json.ok) throw new Error(json.code || "failed");
-        setData(json);
-      } catch {
-        setError(holidaysFailedTextRef.current);
-      } finally {
-        setLoading(false);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    void load(year);
-  }, [year, load]);
-
-  // 11월 1일 이후이고 다음 연도 calendar가 아직 없으면 안내를 띄운다. 실패해도
-  // 조용히 무시한다 — 이 안내는 비핵심 기능이라 탭 전체를 막지 않는다. cron 없이
-  // 탭을 열 때마다 확인한다.
-  //
-  // BABA 공식 시간대(Asia/Ho_Chi_Minh) 기준 달력 날짜로 판정한다 — new Date()의
-  // 브라우저 로컬 시간을 직접 쓰면 사용자가 다른 시간대에서 접속했을 때 11월
-  // 경계가 어긋난다. getVietnamDateParts는 영업일 03:00 cutoff를 적용하지 않는
-  // 순수 베트남 현지 달력 날짜라 이 용도에 맞는다(cutoff가 적용되는
-  // calculateStoreBusinessDate/getBusinessDate는 여기서 쓰지 않는다).
-  useEffect(() => {
-    const storeToday = getVietnamDateParts();
-    if (storeToday.month < 11) return;
-    const nextRealYear = storeToday.year + 1;
-    let cancelled = false;
-    (async () => {
-      try {
-        const response = await fetch(
-          `/api/admin/store-settings/holidays?year=${nextRealYear}`,
-          { cache: "no-store" }
-        );
-        if (!response.ok) return;
-        const json = await response.json();
-        if (!cancelled && json.ok) {
-          setReminderYear(json.calendar ? null : nextRealYear);
-        }
-      } catch {
-        // no-op
-      }
-    })();
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const active = requests.current;
+    const verified = verifiedReads.current;
     return () => {
-      cancelled = true;
+      mounted.current = false;
+      active.forEach(controller => controller.abort());
+      active.clear();
+      verified.clear();
     };
   }, []);
 
-  // 날짜 1개씩 즉시 저장한다(BABA 200% 적용 토글) — store_holidays 원본은
-  // 서버(store_toggle_holiday_operation_policy_v1)에서도 절대 지우지 않는다.
-  async function toggleHoliday(holiday: StoreHoliday) {
-    if (busyHolidayId !== null || !data?.capabilities.mutate) return;
-    setBusyHolidayId(holiday.id);
-    setError("");
+  const load = useCallback(async (targetYear: number) => {
+    if (!currentScope() || requests.current.has(targetYear)) return;
+    const key = writeKey(targetYear);
+    const write = holidayWrites.get(key);
+    if (write?.pending) return;
+    const revision = write?.revision ?? 0;
+    const controller = new AbortController();
+    requests.current.set(targetYear, controller);
+    verifiedReads.current.delete(targetYear);
+    const current = () => currentScope() && !controller.signal.aborted && (holidayWrites.get(key)?.revision ?? 0) === revision;
+    setReads(previous => ({ ...previous, [targetYear]: { status: "loading", revision } }));
     try {
-      const response = await fetch("/api/admin/store-settings/holidays", {
+      const response = await fetch(`/api/admin/store-settings/holidays?year=${targetYear}`, {
+        cache: "no-store", signal: controller.signal,
+      });
+      if (!current()) return;
+      if (requireFreshServerSession(response)) {
+        setReads(previous => ({ ...previous, [targetYear]: { status: "unavailable", revision } }));
+        return;
+      }
+      const payload = await response.json();
+      if (!current()) return;
+      if (!response.ok || !validHolidayRead(payload, targetYear)) throw new Error("STORE_HOLIDAYS_LOAD_FAILED");
+      verifiedReads.current.set(targetYear, revision);
+      setReads(previous => ({ ...previous, [targetYear]: { status: "ready", revision, data: payload } }));
+      if (write?.needsRead) {
+        write.needsRead = false;
+        notifyHolidayWrites();
+      }
+    } catch {
+      if (current()) setReads(previous => ({ ...previous, [targetYear]: { status: "unavailable", revision } }));
+    } finally {
+      if (requests.current.get(targetYear) === controller) requests.current.delete(targetYear);
+    }
+  }, [currentScope, writeKey]);
+
+  const readCurrentYear = useCallback((target: number) => {
+    const write = holidayWrites.get(writeKey(target));
+    if (!write?.needsRead && verifiedReads.current.get(target) !== (write?.revision ?? 0)) void load(target);
+  }, [load, writeKey]);
+  useEffect(() => { readCurrentYear(year); }, [year, readCurrentYear]);
+  useEffect(() => { if (nextYear !== null) readCurrentYear(nextYear); }, [nextYear, readCurrentYear]);
+
+  function selectYear(target: number) {
+    const previous = selection.current.year;
+    if (target === previous || target < 2020 || target > 2100) return;
+    selection.current = { year: target };
+    setFocusYear(null);
+    setPrepareOpen(null);
+    setWriteError(null);
+    if (previous !== nextYear) {
+      requests.current.get(previous)?.abort();
+      requests.current.delete(previous);
+      verifiedReads.current.delete(previous);
+      setReads(reads => {
+        const next = { ...reads };
+        delete next[previous];
+        return next;
+      });
+    }
+    setYear(target);
+  }
+
+  useEffect(() => {
+    if (focusYear !== year || selection.current.year !== year || !currentScope()) return;
+    yearCard.current?.focus({ preventScroll: true });
+    yearCard.current?.scrollIntoView({ block: "start" });
+    setFocusYear(null);
+  }, [currentScope, focusYear, year]);
+
+  function yearRead(target: number | null) {
+    if (target === null) return null;
+    const write = writeStatus(target);
+    if (write?.pending) return null;
+    const read = reads[target];
+    return read && read.revision === (write?.revision ?? 0) ? read : null;
+  }
+  const selected = yearRead(year);
+  const reminder = yearRead(nextYear);
+  const targetWrite = writeStatus(year);
+  const data = selected?.status === "ready" ? selected.data : null;
+  const loading = selected?.status === "loading" || (!selected && !targetWrite?.needsRead);
+  const error = writeError?.year === year ? writeError.code : null;
+  const canMutate = data?.capabilities.mutate === true && !targetWrite?.needsRead;
+
+  async function writeHoliday(targetYear: number, url: string, body: object) {
+    const startedIn = selection.current;
+    if (!currentScope() || startedIn.year !== targetYear || !canMutate) throw new Error("HOLIDAY_VIEW_CHANGED");
+    const key = writeKey(targetYear);
+    const previous = holidayWrites.get(key);
+    if (previous?.pending || previous?.needsRead) throw new Error("HOLIDAY_VIEW_CHANGED");
+    const write = { pending: true, needsRead: true, revision: (previous?.revision ?? 0) + 1 };
+    holidayWrites.set(key, write);
+    requests.current.get(targetYear)?.abort();
+    requests.current.delete(targetYear);
+    notifyHolidayWrites();
+
+    try {
+      const response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          holidayId: holiday.id,
-          selected: holiday.internalPayMultiplier === null,
-        }),
+        body: JSON.stringify(body),
       });
-      const json = await response.json();
-      if (!response.ok || !json.ok) throw new Error(json.code || "failed");
-      await load(year);
-    } catch {
-      setError(t.holidaysFailed);
+      if (currentScope() && requireFreshServerSession(response)) throw new Error("RELOGIN_REQUIRED");
+      const payload = await response.json();
+      if (!response.ok || payload?.ok !== true) throw new Error(payload?.code || "HOLIDAY_SAVE_FAILED");
     } finally {
-      setBusyHolidayId(null);
+      write.pending = false;
+      notifyHolidayWrites();
+    }
+    if (currentScope() && selection.current === startedIn) await load(targetYear);
+  }
+
+  async function toggleHoliday(holiday: StoreHoliday) {
+    if (busyHolidayId !== null || !canMutate) return;
+    const startedIn = selection.current;
+    setBusyHolidayId(holiday.id);
+    setWriteError(null);
+    try {
+      await writeHoliday(year, "/api/admin/store-settings/holidays", {
+        holidayId: holiday.id,
+        selected: holiday.internalPayMultiplier === null,
+      });
+    } catch {
+      if (currentScope() && selection.current === startedIn) setWriteError({ year, code: t.holidaysFailed });
+    } finally {
+      if (currentScope()) setBusyHolidayId(null);
     }
   }
 
-  function handlePrepareSuccess(preparedYear: number) {
-    setPrepareOpen(null);
-    if (preparedYear === year) void load(year);
-    if (preparedYear === reminderYear) setReminderYear(null);
-  }
+  const reminderData = reminder?.status === "ready" ? reminder.data : null;
+  const reminderActive = reminderData !== null && holidayYearNotPrepared(reminderData);
+  const unavailableText = (target: number) => t.holidayYearUnavailable.replace("{year}", String(target));
 
   const holidays = data?.holidays ?? [];
   // 200% 적용 여부(effective)는 holidays-policy.ts의 공통 함수로만 판정한다 —
@@ -1078,24 +1189,25 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
 
   return (
     <>
-      {reminderYear !== null ? (
-        <section style={styles.reminderBar}>
-          <p style={styles.reminderText}>
-            {t.reminderPrefix}
-            {reminderYear}
-            {t.reminderSuffix}
-          </p>
-          {data?.capabilities.mutate ? (
-            <button type="button" style={styles.smallPrimary} onClick={() => setPrepareOpen(reminderYear)}>
-              {t.prepareButtonPrefix}
-              {reminderYear}
-              {t.prepareButtonSuffix}
-            </button>
+      {reminderActive && reminderData ? (
+        <WorkBanner lang={props.lang} kind={reminderData.capabilities.mutate ? "pending" : "info"}
+          title={t.reminderTitle.replace("{year}", String(reminderData.year))}
+          action={reminderData.capabilities.mutate ? (
+            <button type="button" style={styles.smallPrimary} onClick={() => {
+              selectYear(reminderData.year);
+              setFocusYear(reminderData.year);
+            }}>{t.checkHolidayYear}</button>
           ) : null}
-        </section>
+        />
       ) : null}
+      {nextYear !== null && nextYear !== year && !writeStatus(nextYear)?.pending &&
+        (reminder?.status === "unavailable" || (!reminder && writeStatus(nextYear)?.needsRead)) ? (
+          <p role="status" style={styles.muted}>
+            {unavailableText(nextYear)} <button type="button" style={styles.smallPrimary} onClick={() => void load(nextYear)}>{t.reloadHolidays}</button>
+          </p>
+        ) : null}
 
-      <section style={styles.card}>
+      <section ref={yearCard} tabIndex={-1} style={styles.card}>
         <div style={{ ...styles.cardHeader, marginBottom: 8 }}>
           <CardTitle icon="📅">
             {t.holidaysTitle}
@@ -1108,7 +1220,7 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
               type="button"
               style={styles.yearNavButton}
               aria-label={t.prevYear}
-              onClick={() => setYear((value) => value - 1)}
+              onClick={() => selectYear(year - 1)}
             >
               ‹
             </button>
@@ -1121,7 +1233,7 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
               type="button"
               style={styles.yearNavButton}
               aria-label={t.nextYear}
-              onClick={() => setYear((value) => value + 1)}
+              onClick={() => selectYear(year + 1)}
             >
               ›
             </button>
@@ -1132,15 +1244,19 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
 
         {loading ? (
           <p style={styles.holidayLoading}>{t.loading}</p>
-        ) : !data?.calendar ? (
+        ) : !data ? (
+          <p role="status" style={styles.muted}>
+            {targetWrite?.pending ? t.operationPolicySaving : unavailableText(year)}{" "}
+            {!targetWrite?.pending ? <button type="button" style={styles.smallPrimary} onClick={() => void load(year)}>{t.reloadHolidays}</button> : null}
+          </p>
+        ) : holidayYearNotPrepared(data) ? (
           <div style={styles.holidayEmptyState}>
-            <span style={styles.emptyIcon} aria-hidden="true">🗓️</span>
-            <p style={styles.muted}>
+            {!(reminderActive && nextYear === year) ? <p style={styles.muted}>
               {t.notPreparedPrefix}
               {year}
               {t.notPreparedSuffix}
-            </p>
-            {data?.capabilities.mutate ? (
+            </p> : null}
+            {canMutate ? (
               <button type="button" style={ui.button} onClick={() => setPrepareOpen(year)}>
                 {t.prepareButtonPrefix}
                 {year}
@@ -1148,8 +1264,6 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
               </button>
             ) : null}
           </div>
-        ) : holidays.length === 0 ? (
-          <p style={styles.muted}>{t.holidaysEmpty}</p>
         ) : (
           <ul style={styles.holidayList} data-testid="holiday-list">
             {holidays.map((holiday) => {
@@ -1197,7 +1311,7 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
                     {groupEntry.items.map((holiday) => {
                       const active = isBabaPremiumHoliday(holiday, groupEntry.items.length);
                       const isBusy = busyHolidayId === holiday.id;
-                      const disabled = busyHolidayId !== null || !data?.capabilities.mutate;
+                      const disabled = busyHolidayId !== null || !canMutate;
                       return (
                         <button
                           key={holiday.id}
@@ -1229,7 +1343,14 @@ function HolidaysTab(props: { lang: "ko" | "vi" }) {
           lang={props.lang}
           year={prepareOpen}
           onCancel={() => setPrepareOpen(null)}
-          onSuccess={handlePrepareSuccess}
+          canSubmit={canMutate}
+          onPrepare={async (tetOption, nationalDayOption) => {
+            const startedIn = selection.current;
+            await writeHoliday(prepareOpen, "/api/admin/store-settings/holidays/prepare-year", {
+              year: prepareOpen, tetOption, nationalDayOption,
+            });
+            if (currentScope() && selection.current === startedIn) setPrepareOpen(null);
+          }}
         />
       ) : null}
     </>
@@ -1242,7 +1363,8 @@ function PrepareHolidayYearModal(props: {
   lang: "ko" | "vi";
   year: number;
   onCancel: () => void;
-  onSuccess: (year: number) => void;
+  canSubmit: boolean;
+  onPrepare: (tetOption: TetOption, nationalDayOption: NationalDayOption) => Promise<void>;
 }) {
   const t = copy[props.lang];
   const choices = getVietnamHolidayChoices(props.year);
@@ -1259,37 +1381,20 @@ function PrepareHolidayYearModal(props: {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  const canSubmit = tetOption !== "" && nationalDayOption !== "" && !submitting;
+  const canSubmit = props.canSubmit && tetOption !== "" && nationalDayOption !== "" && !submitting;
 
   async function submit() {
     if (!canSubmit) return;
     setSubmitting(true);
     setError("");
     try {
-      const response = await fetch("/api/admin/store-settings/holidays/prepare-year", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          year: props.year,
-          tetOption,
-          nationalDayOption,
-        }),
-      });
-      const json = await response.json();
-      if (!response.ok || !json.ok) {
-        const code = json.code as string | undefined;
-        setError(
-          code === "YEAR_ALREADY_EXISTS"
-            ? t.prepareYearExists
-            : code === "FORBIDDEN"
-              ? t.holidaysFailed
-              : t.prepareInvalid
-        );
-        return;
-      }
-      props.onSuccess(props.year);
-    } catch {
-      setError(t.prepareFailed);
+      await props.onPrepare(tetOption, nationalDayOption);
+    } catch (reason) {
+      const code = reason instanceof Error ? reason.message : "";
+      setError(code === "YEAR_ALREADY_EXISTS" ? t.prepareYearExists
+        : code === "FORBIDDEN" ? t.holidaysFailed
+        : code === "INVALID_PREPARE_REQUEST" || code === "INVALID_DATES" || code === "INVALID_NATIONAL_DAY_ADJACENT"
+          ? t.prepareInvalid : t.prepareFailed);
     } finally {
       setSubmitting(false);
     }
@@ -1813,7 +1918,6 @@ const styles: Record<string, CSSProperties> = {
     lineHeight: "18px",
   },
   legend: { margin: "6px 2px 0", color: "#6b7280", fontSize: 11, textAlign: "right" },
-  emptyIcon: { fontSize: 22, lineHeight: 1 },
   disclosureTitleCard: { display: "flex", alignItems: "center", gap: 6, fontSize: 15 },
   cardBody: { marginTop: 4 },
   pill: {
@@ -2262,26 +2366,6 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 11,
     fontWeight: 800,
     whiteSpace: "nowrap",
-  },
-  reminderBar: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    flexWrap: "wrap",
-    gap: 8,
-    marginBottom: 10,
-    padding: "8px 10px",
-    borderRadius: 12,
-    background: "#fffbeb",
-    border: "1px solid #fde68a",
-  },
-  reminderText: {
-    margin: 0,
-    minWidth: 0,
-    color: "#92400e",
-    fontSize: 12.5,
-    fontWeight: 700,
-    lineHeight: 1.4,
   },
   holidayGroupBlock: {
     display: "grid",

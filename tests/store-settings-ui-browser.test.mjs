@@ -241,6 +241,8 @@ test('store settings UI in a real browser: 4 tabs, KO/VI 320–1280 px, collapsi
       for (const el of main.querySelectorAll('h2, h3, strong, span, p, small')) {
         if (!visible(el)) continue;
         const cs = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 1 && rect.height <= 1 && cs.clipPath === 'inset(50%)') continue;
         if ((cs.overflowX === 'hidden' || cs.textOverflow === 'ellipsis') && el.scrollWidth > el.clientWidth + 1) problems.push(`truncated: "${el.textContent.trim().slice(0, 30)}"`);
       }
       return problems;
@@ -347,7 +349,7 @@ test('store settings UI in a real browser: 4 tabs, KO/VI 320–1280 px, collapsi
       await page.getByTestId('holiday-policy-body').getByRole('button', { name: '02/19', exact: true }).click();
       await page.waitForFunction(() => document.querySelectorAll('[data-testid="holiday-list"] li').length === 11 && !document.querySelectorAll('[data-testid="holiday-list"] li')[4].querySelector('[data-premium]'));
       await page.getByRole('button', { name: '다음 연도', exact: true }).click();
-      await page.getByText('아직 2027년 공휴일이 준비되지 않았습니다.').waitFor();
+      await page.getByText('2027년 공휴일 준비 필요', { exact: true }).waitFor();
       await page.screenshot({ path: path.join(shots, 'holidays-ko-390-empty-year.png'), fullPage: true });
       await page.locator('main').getByRole('button', { name: '2027년 공휴일 준비', exact: true }).last().click();
       const dialog = page.getByRole('dialog'); await dialog.waitFor();
@@ -356,7 +358,7 @@ test('store settings UI in a real browser: 4 tabs, KO/VI 320–1280 px, collapsi
       await dialog.getByRole('button', { name: '준비 완료', exact: true }).click();
       await page.getByTestId('holiday-list').waitFor();
       assert.ok(store.calendars.has(2027));
-      assert.equal(await page.getByText('2027년 공휴일 설정이 아직 없습니다.', { exact: false }).count(), 0, 'reminder cleared');
+      assert.equal(await page.getByText('2027년 공휴일 준비 필요', { exact: true }).count(), 0, 'reminder cleared');
       await context.close();
     });
 

@@ -33,16 +33,14 @@ test("store settings mutations still refresh while audit remains lazy", () => {
 });
 
 test("holiday language changes keep the latest fallback without refetching the selected year", () => {
-  assert.match(holidaysTab, /const holidaysFailedTextRef = useRef\(t\.holidaysFailed\);\s*holidaysFailedTextRef\.current = t\.holidaysFailed;/);
-  assert.match(holidaysTab, /catch \{\s*setError\(holidaysFailedTextRef\.current\);\s*\} finally/);
-  assert.match(holidaysTab, /\},\s*\[\]\s*\);/);
+  assert.match(holidaysTab, /\}, \[currentScope, writeKey\]\);/);
+  assert.match(holidaysTab, /t\.holidayYearUnavailable/);
   assert.doesNotMatch(holidaysTab, /\[t\.holidaysFailed\]/);
 });
 
 test("holiday year and mutations retain their required refreshes", () => {
-  assert.match(holidaysTab, /useEffect\(\(\) => \{\s*void load\(year\);\s*\}, \[year, load\]\);/);
-  assert.match(holidaysTab, /method: "POST"[\s\S]*?await load\(year\);/);
-  assert.match(holidaysTab, /if \(preparedYear === year\) void load\(year\);/);
-  assert.match(holidaysTab, /const storeToday = getVietnamDateParts\(\);/);
-  assert.match(holidaysTab, /if \(storeToday\.month < 11\) return;/);
+  assert.match(holidaysTab, /readCurrentYear\(year\)/);
+  assert.match(holidaysTab, /requests\.current\.has\(targetYear\)/);
+  assert.match(holidaysTab, /verifiedReads\.current\.get\(target\)/);
+  assert.match(holidaysTab, /if \(currentScope\(\) && selection\.current === startedIn\) await load\(targetYear\)/);
 });

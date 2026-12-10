@@ -64,30 +64,27 @@ test("page imports the shared holidays-policy judge functions (isBabaPremiumHoli
   );
 });
 
-test("HolidaysTab manages its own fetch (year, data, loading, error, busyHolidayId, prepareOpen, reminderYear) — it does not reuse the page-level ApiData/load()", () => {
+test("HolidaysTab owns its year reads and prepare state", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /const \[year, setYear\] = useState\(\(\) => new Date\(\)\.getFullYear\(\)\);/);
-  assert.match(fn, /const \[data, setData\] = useState<HolidaysApiData \| null>\(null\);/);
-  assert.match(fn, /const \[busyHolidayId, setBusyHolidayId\] = useState<number \| null>\(null\);/);
-  assert.match(fn, /const \[prepareOpen, setPrepareOpen\] = useState<number \| null>\(null\);/);
-  assert.match(fn, /const \[reminderYear, setReminderYear\] = useState<number \| null>\(null\);/);
-  assert.match(fn, /fetch\(\s*\n?\s*`\/api\/admin\/store-settings\/holidays\?year=\$\{targetYear\}`/);
+  assert.match(fn, /const \[reads, setReads\] = useState<Record<number, HolidayRead>>/);
+  assert.match(fn, /const \[busyHolidayId, setBusyHolidayId\]/);
+  assert.match(fn, /const \[prepareOpen, setPrepareOpen\]/);
+  assert.match(fn, /\/api\/admin\/store-settings\/holidays\?year=/);
   assert.doesNotMatch(fn, /props\.data\.overview/);
 });
 
-test("year navigation exists (‹ / ›) and re-fetches on change", () => {
+test("year navigation uses the scoped year read", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /onClick=\{\(\) => setYear\(\(value\) => value - 1\)\}/);
-  assert.match(fn, /onClick=\{\(\) => setYear\(\(value\) => value \+ 1\)\}/);
-  assert.match(fn, /useEffect\(\(\) => \{\s*\n\s*void load\(year\);\s*\n\s*\}, \[year, load\]\);/);
+  assert.match(fn, /selectYear\(year - 1\)/);
+  assert.match(fn, /selectYear\(year \+ 1\)/);
+  assert.match(fn, /readCurrentYear\(year\)/);
 });
 
 test("top section shows a 'not prepared' notice + prepare button (mutate-gated) when calendar is null, instead of just an empty-state message", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /: !data\?\.calendar \? \(/);
-  assert.match(fn, /\{t\.notPreparedPrefix\}\s*\n\s*\{year\}\s*\n\s*\{t\.notPreparedSuffix\}/);
-  assert.match(fn, /onClick=\{\(\) => setPrepareOpen\(year\)\}/);
-  assert.match(fn, /data\?\.capabilities\.mutate \? \(\s*\n\s*<button type="button" style=\{ui\.button\} onClick=\{\(\) => setPrepareOpen\(year\)\}>/);
+  assert.match(page, /data\.calendar === null && data\.holidays\.length === 0/);
+  assert.match(fn, /holidayYearNotPrepared\(data\)/);
+  assert.match(fn, /canMutate \? \(\s*<button type="button" style=\{ui\.button\} onClick=\{\(\) => setPrepareOpen\(year\)\}/);
 });
 
 test("top section renders the full legal holiday list from the server (MM/DD + localized name) only once calendar exists and holidays is non-empty, no status badge left over from the 202608080003 draft/confirmed concept", () => {
@@ -146,13 +143,10 @@ test("copy has the new BABA-internal-policy keys (ko/vi), and description text n
 
 test("copy has the not-prepared / prepare-button / November-reminder keys for both languages", () => {
   assert.match(page, /notPreparedPrefix: "아직 "/);
-  assert.match(page, /notPreparedSuffix: "년 공휴일이 준비되지 않았습니다\."/);
   assert.match(page, /prepareButtonSuffix: "년 공휴일 준비"/);
-  assert.match(page, /reminderPrefix: "⚠️ "/);
-  assert.match(page, /reminderSuffix: "년 공휴일 설정이 아직 없습니다\."/);
-  assert.match(page, /notPreparedPrefix: "Chưa chuẩn bị ngày lễ năm "/);
+  assert.match(page, /reminderTitle: "\{year\}년 공휴일 준비 필요"/);
+  assert.match(page, /reminderTitle: "Cần chuẩn bị ngày lễ năm \{year\}"/);
   assert.match(page, /prepareButtonPrefix: "Chuẩn bị ngày lễ năm "/);
-  assert.match(page, /reminderPrefix: "⚠️ Chưa có cài đặt ngày lễ năm "/);
 });
 
 test("groups with 2+ dates in the year get an individual per-date toggle grid; groups with exactly 1 date (New Year/Hung Kings/Reunification/Labor Day) get no selection UI at all", () => {
@@ -187,20 +181,15 @@ test("holidayToggleButtonActive reuses the existing black 'active' style (border
 
 test("clicking a toggle button saves immediately (POST {holidayId, selected}) and reloads — no batch dirty-state, no confirm dialog for a single-date toggle", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /if \(busyHolidayId !== null \|\| !data\?\.capabilities\.mutate\) return;/);
+  assert.match(fn, /if \(busyHolidayId !== null \|\| !canMutate\) return;/);
   assert.match(fn, /setBusyHolidayId\(holiday\.id\);/);
-  assert.match(fn, /method: "POST",/);
-  assert.match(
-    fn,
-    /body: JSON\.stringify\(\{\s*\n\s*holidayId: holiday\.id,\s*\n\s*selected: holiday\.internalPayMultiplier === null,\s*\n\s*\}\),/
-  );
-  assert.match(fn, /await load\(year\);/);
+  assert.match(fn, /writeHoliday\(year, "\/api\/admin\/store-settings\/holidays", \{\s*holidayId: holiday\.id,\s*selected: holiday\.internalPayMultiplier === null/);
+  assert.match(fn, /await load\(targetYear\);/);
   assert.doesNotMatch(fn, /window\.confirm/);
 });
 
 test("only one date can be in-flight at a time (busyHolidayId is a single id, not a Set) — every button is disabled while any save is in progress, matching the previous single-flight save pattern", () => {
-  const fn = holidaysTabFn();
-  assert.match(fn, /const disabled = busyHolidayId !== null \|\| !data\?\.capabilities\.mutate;/);
+  assert.match(holidaysTabFn(), /const disabled = busyHolidayId !== null \|\| !canMutate;/);
 });
 
 test("HolidaysTab never touches attendance_records, leave requests, or payroll — display/toggle-only per the design principle", () => {
@@ -221,11 +210,9 @@ test("mobile: the 3 tabs still share the existing flex:1 subNavTab layout — no
 test("November-onward reminder is judged on BABA's Asia/Ho_Chi_Minh calendar date (getVietnamDateParts), not the browser/server's local new Date() — month is 1-12 from that helper, so the check is >= 11 (not the 0-indexed >= 10 a raw Date.getMonth() would need)", () => {
   const fn = holidaysTabFn();
   assert.match(fn, /const storeToday = getVietnamDateParts\(\);/);
-  assert.match(fn, /if \(storeToday\.month < 11\) return;/);
-  assert.match(fn, /const nextRealYear = storeToday\.year \+ 1;/);
-  assert.match(fn, /`\/api\/admin\/store-settings\/holidays\?year=\$\{nextRealYear\}`/);
-  assert.match(fn, /setReminderYear\(json\.calendar \? null : nextRealYear\);/);
-  assert.doesNotMatch(fn, /now\.getMonth\(\)|now\.getFullYear\(\)|new Date\(\)\.getMonth/);
+  assert.match(fn, /storeToday\.month >= 11/);
+  assert.match(fn, /useState\(storeToday\.year\)/);
+  assert.doesNotMatch(fn, /new Date\(\)\.getFullYear/);
 });
 
 test("page imports getVietnamDateParts from the shared lib/common/business-time module — no new/duplicated timezone math written inline in the page", () => {
@@ -241,28 +228,26 @@ test("the reminder judgement does NOT use a business-day-cutoff-aware function (
   assert.doesNotMatch(effectBlock, /calculateStoreBusinessDate|getBusinessDate/);
 });
 
-test("reminder fetch failure is swallowed silently (non-critical banner) — it must not set an error/feedback state that blocks the rest of the tab", () => {
+test("reminder fetch failure remains separate from the selected year's read", () => {
   const fn = holidaysTabFn();
-  const effectBlock = fn.slice(
-    fn.indexOf("const storeToday = getVietnamDateParts();"),
-    fn.indexOf("// 날짜 1개씩 즉시 저장한다")
-  );
-  assert.match(effectBlock, /catch \{\s*\n\s*\/\/ no-op\s*\n\s*\}/);
-  assert.doesNotMatch(effectBlock, /setError\(/);
+  assert.match(fn, /requireFreshServerSession\(response\)/);
+  assert.match(fn, /reminder\?\.status === "unavailable"/);
+  assert.match(fn, /void load\(nextYear\)/);
 });
 
-test("reminder banner renders only when reminderYear is set, offers a prepare button (mutate-gated), and hides once the year is prepared (existing data ⇒ no banner)", () => {
+test("one reminder banner uses verified missing data and opens the existing year card", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /\{reminderYear !== null \? \(/);
-  assert.match(fn, /\{t\.reminderPrefix\}\s*\n\s*\{reminderYear\}\s*\n\s*\{t\.reminderSuffix\}/);
-  assert.match(fn, /onClick=\{\(\) => setPrepareOpen\(reminderYear\)\}/);
+  assert.match(fn, /reminderData !== null && holidayYearNotPrepared\(reminderData\)/);
+  assert.match(fn, /<WorkBanner/);
+  assert.match(fn, /action=\{reminderData\.capabilities\.mutate/);
+  assert.match(fn, /selectYear\(reminderData\.year\);\s*setFocusYear\(reminderData\.year\)/);
+  assert.doesNotMatch(fn, /setPrepareOpen\(reminderData\.year\)/);
 });
 
-test("handlePrepareSuccess reloads the currently browsed year only if it matches the prepared year, and clears the reminder only if the prepared year matches it — no unconditional double-reload", () => {
+test("a successful write only refreshes its current year view", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /function handlePrepareSuccess\(preparedYear: number\) \{/);
-  assert.match(fn, /if \(preparedYear === year\) void load\(year\);/);
-  assert.match(fn, /if \(preparedYear === reminderYear\) setReminderYear\(null\);/);
+  assert.match(fn, /if \(currentScope\(\) && selection\.current === startedIn\) await load\(targetYear\)/);
+  assert.match(fn, /if \(write\?\.needsRead\) \{\s*write\.needsRead = false/);
 });
 
 // ---------------------------------------------------------------------------
@@ -296,29 +281,17 @@ test("national day is a binary before/after option and both localized labels sho
 
 test("submit is disabled until one Tet option and one national-day option are selected", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /const canSubmit = tetOption !== "" && nationalDayOption !== "" && !submitting;/);
-  assert.match(fn, /disabled=\{!canSubmit\}/);
+  assert.match(fn, /const canSubmit = props\.canSubmit && tetOption !== "" && nationalDayOption !== "" && !submitting/);
+  assert.match(fn, /if \(!canSubmit\) return/);
 });
 
 test("submit posts option identifiers, not client-calculated final dates, and calls onSuccess on ok", () => {
-  const fn = prepareModalFn();
-  assert.match(fn, /fetch\("\/api\/admin\/store-settings\/holidays\/prepare-year", \{/);
-  assert.match(fn, /method: "POST",/);
-  assert.match(fn, /year: props\.year,/);
-  assert.match(fn, /tetOption,/);
-  assert.match(fn, /nationalDayOption,/);
-  const requestBody = fn.slice(fn.indexOf("body: JSON.stringify({"), fn.indexOf("}),", fn.indexOf("body: JSON.stringify({")));
-  assert.doesNotMatch(requestBody, /hungKingsDate|tetDates|nationalDayAdjacentDate/);
-  assert.doesNotMatch(requestBody, /sourceUrl|sourcePublishedAt/);
-  assert.match(fn, /props\.onSuccess\(props\.year\);/);
+  assert.match(prepareModalFn(), /await props\.onPrepare\(tetOption, nationalDayOption\)/);
+  assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen, "\/api\/admin\/store-settings\/holidays\/prepare-year", \{\s*year: prepareOpen, tetOption, nationalDayOption/);
 });
 
 test("YEAR_ALREADY_EXISTS is mapped to a distinct, clear conflict message (not the generic invalid message)", () => {
-  const fn = prepareModalFn();
-  assert.match(
-    fn,
-    /code === "YEAR_ALREADY_EXISTS"\s*\n\s*\? t\.prepareYearExists/
-  );
+  assert.match(prepareModalFn(), /code === "YEAR_ALREADY_EXISTS" \? t\.prepareYearExists/);
 });
 
 test("prepare modal has no source URL/published-at inputs in either language", () => {
