@@ -284,3 +284,96 @@ test("shared tax policy reasons show the affected count and link to cards withou
     assert.equal(await count(), 1);
   });
 });
+
+for (const reentry of ["account", "route"]) {
+  test(`outstanding write survives ${reentry} reentry and a pre-settlement Overview`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner, extra, openReview }) => {
+      const ownRows = [review(), employee(42, "Payment Employee")];
+      const foreign = review({ userId: 48, name: "Master account employee" });
+      await request(0, overviewUrl());
+      await reply(0, snapshot(ownRows));
+      await openReview();
+      const section = page.getByRole("region", { name: "추가근무" });
+      await section.getByRole("button", { name: /전체 내역 펼치기/ }).click();
+      await section.getByRole("button", { name: "승인", exact: true }).click();
+      await request(1, extraUrl, "POST");
+      let readIndex = 2;
+      const profile = profile => page.evaluate(profile => {
+        localStorage.setItem("baba_user", JSON.stringify(profile));
+        window.dispatchEvent(new Event("baba_user_updated"));
+      }, profile);
+      if (reentry === "account") {
+        await profile({ id: 2, role: "master" });
+        await request(readIndex, overviewUrl());
+        await reply(readIndex++, snapshot([foreign]));
+        await banner.locator("button[aria-expanded]").click();
+        await banner.getByText("Master account employee", { exact: false }).waitFor();
+        assert.equal(await banner.getByText("Review Employee", { exact: false }).count(), 0);
+        await profile({ id: 1, role: "owner" });
+      } else {
+        await page.evaluate(() => window.leave());
+        await page.getByRole("button", { name: "이전 달" }).waitFor({ state: "detached" });
+        await page.evaluate(() => window.mount());
+      }
+      await request(readIndex, overviewUrl());
+      await reply(readIndex++, snapshot(ownRows));
+      await page.getByRole("button", { name: /홀.*2/ }).click();
+      assert.equal(await page.getByRole("button", { name: /Master account employee/ }).count(), 0);
+      assert.equal(await banner.count(), 0);
+      assert.equal(await extra.count(), 0);
+      await page.getByRole("button", { name: /Payment Employee/ }).click();
+      assert.equal(await page.getByRole("button", { name: "목록 조회 후 지급 가능" }).isDisabled(), true);
+      await reply(1, { ok: true });
+      await page.getByRole("button", { name: "다시 조회", exact: true }).waitFor();
+      assert.equal(await count(), readIndex);
+      assert.equal(await banner.count(), 0);
+      assert.equal(await extra.count(), 0);
+      await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+      await request(readIndex, overviewUrl());
+      await reply(readIndex++, snapshot(ownRows));
+      await banner.waitFor();
+      await extra.waitFor();
+      assert.equal(await page.getByRole("button", { name: "급여 지급", exact: true }).isEnabled(), true);
+      assert.equal(await count(), readIndex);
+    });
+  });
+}
+
+test("discarded Overview after a write keeps both banners hidden and payment locked through reread failure", { skip }, async () => {
+  await run(async ({ page, request, reply, frame, count, banner, extra, openReview }) => {
+    const rows = [review(), employee(42, "Payment Employee")];
+    await request(0, overviewUrl());
+    await reply(0, snapshot(rows));
+    await openReview();
+    const section = page.getByRole("region", { name: "추가근무" });
+    await section.getByRole("button", { name: /전체 내역 펼치기/ }).click();
+    const approve = section.getByRole("button", { name: "승인", exact: true });
+    await approve.click();
+    await request(1, extraUrl, "POST");
+    assert.equal(await banner.count(), 0);
+    assert.equal(await extra.count(), 0);
+    await reply(1, { ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await request(2, overviewUrl());
+    await approve.click();
+    await request(3, extraUrl, "POST");
+    await reply(3, { ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
+    await section.getByText("PAYROLL_EXTRA_WORK_DECISION_FAILED", { exact: true }).waitFor();
+    await reply(2, snapshot(rows));
+    await page.getByRole("button", { name: "다시 조회", exact: true }).waitFor();
+    await page.getByRole("button", { name: /Payment Employee/ }).click();
+    const locked = page.getByRole("button", { name: "목록 조회 후 지급 가능" });
+    assert.equal(await locked.isDisabled(), true);
+    assert.equal(await banner.count(), 0);
+    assert.equal(await extra.count(), 0);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await request(4, overviewUrl());
+    await reply(4, { ok: false }, 500);
+    await page.getByText(/실시간 급여를 불러오지 못했습니다/).waitFor();
+    await frame();
+    assert.equal(await locked.isDisabled(), true);
+    assert.equal(await banner.count(), 0);
+    assert.equal(await extra.count(), 0);
+    assert.equal(await count(), 5);
+  });
+});

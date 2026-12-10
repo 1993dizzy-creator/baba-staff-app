@@ -37,10 +37,31 @@ test("paying batches use the stored payment membership and exclude paid employee
     employee(14, ["CONTRACT_OVERLAP"], { batchId: 1, payment: { user_id: 14, payment_status: "paid", difference_amount: 1 } }),
     employee(15, [], { batchId: 1, payment: { user_id: 15, payment_status: "unpaid" } }),
   ];
-  const options = { paymentBatch: { id: 1, status: "paying" } };
+  const options = { paymentBatch: { id: 1, status: "paying", target_employee_count: 4, paid_employee_count: 2 } };
   assert.deepEqual(work(rows, options).rows.map(row => row.employee.userId), [13]);
+  assert.deepEqual(work([...rows, rows[1]], options).rows.map(row => row.employee.userId), [13]);
   assert.equal(work([{ ...rows[1], batchId: 2 }], options), null);
   assert.equal(work([{ ...rows[1], payment: { user_id: 99, payment_status: "unpaid" } }], options), null);
+});
+
+test("paying batch requires the complete distinct unpaid roster and consistent paid evidence", () => {
+  const row = (userId, payment_status, batchId = 1) =>
+    employee(userId, ["CONTRACT_OVERLAP"], { batchId, payment: { user_id: userId, payment_status } });
+  const batch = (target_employee_count, paid_employee_count, id = 1) =>
+    ({ paymentBatch: { id, status: "paying", target_employee_count, paid_employee_count } });
+  assert.equal(work([row(13, "unpaid"), row(13, "unpaid")], batch(3, 1)), null);
+  assert.equal(work([row(13, "unpaid"), row(14, "unpaid")], batch(2, 1)), null);
+  assert.equal(work([row(13, "unpaid"), row(13, "paid")], batch(2, 1)), null);
+  assert.equal(work([row(13, "unpaid"), employee(13)], batch(2, 1)), null);
+  assert.equal(work([row(13, "unpaid"), row(14, "paid"), row(15, "paid")], batch(2, 1)), null);
+  assert.equal(work([row(13, "unpaid"), row(14, "paid", 2)], batch(2, 1)), null);
+  assert.equal(work([], batch(4, 3)), null);
+  assert.deepEqual(work([row(14, "paid")], batch(4, 4)), empty);
+  assert.deepEqual(work([], batch(4, 4)), empty);
+  for (const options of [batch(1, undefined), batch(undefined, 0), batch(1, 2), batch(-1, 0), batch(0, 0),
+    batch(1, -1), batch(1.5, 0), batch(1, 0, 0), batch(1, 0, -1), batch(1, 0, "1")]) {
+    assert.equal(work([row(13, "unpaid")], options), null);
+  }
 });
 
 test("excludes extra-work, attendance, leave, contract and schedule holds, generic fallback and tax non-issues", () => {

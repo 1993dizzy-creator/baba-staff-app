@@ -24,14 +24,27 @@ export function collectPayrollReviewWork(
   { employees, future, paymentBatch }: {
     employees: readonly ReviewWorkEmployee[];
     future: unknown;
-    paymentBatch?: { id?: number; status: "paying" | "completed" } | null;
+    paymentBatch?: {
+      id?: number;
+      status: "paying" | "completed";
+      target_employee_count?: number;
+      paid_employee_count?: number;
+    } | null;
   },
 ) {
   if (typeof future !== "boolean" || paymentBatch === undefined) return null;
   if (future || paymentBatch?.status === "completed") return { rows: [], commonTax: [] };
-  if (paymentBatch !== null && (paymentBatch?.status !== "paying" || !Number.isSafeInteger(paymentBatch.id))) return null;
+  let expectedUnpaid = 0;
+  if (paymentBatch !== null) {
+    const { id, target_employee_count: target, paid_employee_count: paid } = paymentBatch;
+    if (paymentBatch.status !== "paying" || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 ||
+      typeof target !== "number" || !Number.isSafeInteger(target) || target < 1 ||
+      typeof paid !== "number" || !Number.isSafeInteger(paid) || paid < 0 || paid > target) return null;
+    expectedUnpaid = target - paid;
+  }
   const rows = new Map<number, ReviewWork>();
   const paid = new Set<number>();
+  const batchPayments = new Map<number, "paid" | "unpaid" | null>();
   for (const employee of employees) {
     if (!employee || !Number.isSafeInteger(employee.userId) || employee.userId < 1 ||
       typeof employee.name !== "string" || !(employee.part === null || typeof employee.part === "string") ||
@@ -39,12 +52,17 @@ export function collectPayrollReviewWork(
       employee.payment === undefined ||
       (employee.payment !== null && (!["unpaid", "paid"].includes(employee.payment?.payment_status) ||
         employee.payment.user_id !== employee.userId))) return null;
-    if (employee.payment?.payment_status === "paid") {
+    const paymentStatus = employee.payment?.payment_status ?? null;
+    if (paymentBatch) {
+      if (paymentStatus && employee.batchId !== paymentBatch.id) return null;
+      if (batchPayments.has(employee.userId) && batchPayments.get(employee.userId) !== paymentStatus) return null;
+      batchPayments.set(employee.userId, paymentStatus);
+    }
+    if (paymentStatus === "paid") {
       paid.add(employee.userId);
       continue;
     }
-    if (paymentBatch && employee.payment === null) continue;
-    if (paymentBatch && employee.batchId !== paymentBatch.id) return null;
+    if (paymentBatch && paymentStatus === null) continue;
     if (employee.calculationStatus === "calculable") continue;
     if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string")) return null;
     for (const code of employee.warningCodes) {
@@ -58,6 +76,11 @@ export function collectPayrollReviewWork(
       row.codes.add(code as ReviewCode);
       rows.set(employee.userId, row);
     }
+  }
+  if (paymentBatch) {
+    const distinctUnpaid = [...batchPayments.values()].filter(status => status === "unpaid").length;
+    // Paid rows can disappear from the live roster. Every unpaid member must still be present.
+    if (distinctUnpaid !== expectedUnpaid || paid.size > (paymentBatch.paid_employee_count ?? 0)) return null;
   }
   for (const id of paid) rows.delete(id);
   const commonTax = new Map<ReviewCode, number>();

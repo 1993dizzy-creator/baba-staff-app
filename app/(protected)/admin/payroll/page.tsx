@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import Container from "@/components/Container";
@@ -9,7 +9,7 @@ import LoadingState from "@/components/LoadingState";
 import { CompensationCard, CombinedPartTotal, payrollExtraWorkAnchorId, payrollReviewAnchorId } from "@/components/payroll/CompensationCard";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
-import { isAdmin } from "@/lib/supabase/auth";
+import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { EmployeeLevelDisabledBadgeScope } from "@/components/employee/EmployeeNameWithLevel";
 import { useLanguage } from "@/lib/language-context";
 import { getPartKey, getPartMeta } from "@/lib/common/parts";
@@ -30,18 +30,36 @@ type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeIns
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
 type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null };
 type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; paymentBatch:Run|null };
-type MonthWrites = { revision: number; pending: number; needsRead: boolean };
+type MonthWrites = { revision: number; pending: number; needsRead: boolean; listeners: Set<() => void> };
 type WorkFreshness = "ready" | "writing" | "refresh";
+
+// This client page keeps only freshness metadata for each account and month in the current tab.
+const payrollWrites = new Map<string, MonthWrites>();
+function getMonthWrites(key: string): MonthWrites {
+  const writes = payrollWrites.get(key) ?? { revision: 0, pending: 0, needsRead: false, listeners: new Set<() => void>() };
+  payrollWrites.set(key, writes);
+  return writes;
+}
+function workFreshnessFor(key: string): WorkFreshness {
+  const writes = payrollWrites.get(key);
+  return writes?.pending ? "writing" : writes?.needsRead ? "refresh" : "ready";
+}
+function notifyMonthWrites(writes: MonthWrites) {
+  writes.listeners.forEach(listener => listener());
+}
 
 function currentMonth() { return new Intl.DateTimeFormat("en-CA", { timeZone:"Asia/Ho_Chi_Minh", year:"numeric", month:"2-digit" }).format(new Date()).slice(0, 7); }
 function monthText(month:string, format:string) { return format.replace("{year}",month.slice(2,4)).replace("{month}",String(Number(month.slice(5)))); }
 
 export default function AdminPayrollPage() {
   const scope = useWorkBannerScope();
-  return scope && isAdmin() ? <PayrollOverview key={scope} scope={scope} /> : null;
+  const user = getUser();
+  const accountId = Number(user?.id);
+  return scope && isAdmin(user) && Number.isSafeInteger(accountId) && accountId > 0
+    ? <PayrollOverview key={scope} scope={scope} accountId={accountId} /> : null;
 }
 
-function PayrollOverview({ scope }: { scope: string }) {
+function PayrollOverview({ scope, accountId }: { scope: string; accountId: number }) {
   const { lang }=useLanguage(); const l=lang as PayrollUiLang; const vi=l==="vi";
   const attendance=attendanceText[lang]; const overviewText=payrollOverviewText[lang];
   // 표시 월: URL ?month=YYYY-MM(지급장부 복귀 등)이 올바르면 그 월, 없거나 잘못되면 현재 베트남 월.
@@ -56,24 +74,20 @@ function PayrollOverview({ scope }: { scope: string }) {
   const view = useMemo(() => ({ month }), [month]);
   const activeView = useRef<typeof view | null>(null);
   const currentView = useCallback(() => activeView.current === view && readWorkBannerScope() === scope, [scope, view]);
-  const writesByMonth = useRef(new Map<string, MonthWrites>());
-  const monthWrites = useCallback(() => {
-    const writes = writesByMonth.current.get(month) ?? { revision: 0, pending: 0, needsRead: false };
-    writesByMonth.current.set(month, writes);
-    return writes;
-  }, [month]);
-  const [workFreshness, setWorkFreshness] = useState<WorkFreshness>("ready");
-  const syncWorkFreshness = useCallback((writes: MonthWrites) => {
-    if (activeView.current?.month === month && readWorkBannerScope() === scope) {
-      setWorkFreshness(writes.pending ? "writing" : writes.needsRead ? "refresh" : "ready");
-    }
-  }, [month, scope]);
+  const writeKey = `${accountId}:${month}`;
+  const monthWrites = useCallback(() => getMonthWrites(writeKey), [writeKey]);
+  const subscribeWrites = useCallback((listener: () => void) => {
+    const writes = monthWrites();
+    writes.listeners.add(listener);
+    return () => { writes.listeners.delete(listener); };
+  }, [monthWrites]);
+  const workFreshness = useSyncExternalStore(subscribeWrites, () => workFreshnessFor(writeKey), () => "ready");
   const requestWrite = useCallback<PayrollOverviewWrite>(async (url, init) => {
     if (!currentView()) throw new Error("PAYROLL_VIEW_CHANGED");
     const writes = monthWrites();
     writes.pending++;
     writes.revision++;
-    syncWorkFreshness(writes);
+    notifyMonthWrites(writes);
     let inputRejected = false;
     try {
       const response = await fetch(url, init);
@@ -88,9 +102,9 @@ function PayrollOverview({ scope }: { scope: string }) {
         writes.revision++;
         writes.needsRead = true;
       }
-      syncWorkFreshness(writes);
+      notifyMonthWrites(writes);
     }
-  }, [currentView, monthWrites, syncWorkFreshness]);
+  }, [currentView, monthWrites]);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     if (!currentView()) return false;
     const writes = monthWrites();
@@ -109,9 +123,9 @@ function PayrollOverview({ scope }: { scope: string }) {
         throw new Error("PAYROLL_OVERVIEW_READ_FAILED");
       }
       setOverview(data);
-      if (!writes.pending) {
+      if (!writes.pending && writes.needsRead) {
         writes.needsRead = false;
-        syncWorkFreshness(writes);
+        notifyMonthWrites(writes);
       }
       return true;
     } catch {
@@ -120,10 +134,9 @@ function PayrollOverview({ scope }: { scope: string }) {
     } finally {
       if (!superseded()) setLoading(false);
     }
-  }, [currentView, month, monthWrites, overviewText.loadError, syncWorkFreshness]);
+  }, [currentView, month, monthWrites, overviewText.loadError]);
   useLayoutEffect(() => {
     activeView.current = view;
-    syncWorkFreshness(monthWrites());
     const controller = new AbortController();
     setOverview(null);
     setExpandedUserId(null);
@@ -132,8 +145,8 @@ function PayrollOverview({ scope }: { scope: string }) {
       activeView.current = null;
       controller.abort();
     };
-  }, [view, monthWrites, refresh, syncWorkFreshness]);
-  const overviewUnreliable=loading||Boolean(error)||!overview||overview.month!==month;
+  }, [view, refresh]);
+  const overviewUnreliable=loading||Boolean(error)||!overview||overview.month!==month||workFreshness!=="ready";
   const [filter,setFilter]=useState<PayrollDashboardFilter>("all");
   const [expandedParts,setExpandedParts]=useState<Set<string>>(()=>new Set(DEFAULT_EXPANDED_PAYROLL_PARTS));
   const [workTarget, setWorkTarget] = useState<{ id: string; view: typeof view; request: number; revision: number } | null>(null);
@@ -149,7 +162,7 @@ function PayrollOverview({ scope }: { scope: string }) {
     return () => cancelAnimationFrame(frame);
   }, [workTarget, view, currentView, monthWrites, overviewUnreliable]);
   function openEmployeeWork(userId: number, kind: "review" | "extraWork") {
-    if (!currentView() || overviewUnreliable || (kind === "review" && workFreshness !== "ready")) return;
+    if (!currentView() || overviewUnreliable) return;
     const employee = overview.employees.find(row => row.userId === userId);
     if (!employee) return;
     if (kind === "extraWork" || !matchesPayrollDashboardFilter(employee, filter)) setFilter("all");
@@ -162,8 +175,8 @@ function PayrollOverview({ scope }: { scope: string }) {
       revision: monthWrites().revision,
     });
   }
-  const reviewWork = useMemo(() => overviewUnreliable || workFreshness !== "ready" ? null : collectPayrollReviewWork(overview),
-    [overview, overviewUnreliable, workFreshness]);
+  const reviewWork = useMemo(() => overviewUnreliable ? null : collectPayrollReviewWork(overview),
+    [overview, overviewUnreliable]);
   const extraWorkReviews = useMemo(() => {
     if (overviewUnreliable || overview.future) return [];
     return overview.employees.flatMap(employee => {
@@ -240,7 +253,7 @@ function PayrollOverview({ scope }: { scope: string }) {
         </button>
         )}</div>,
       },
-      !overviewUnreliable && workFreshness === "ready" && (reviewWork
+      !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
           description: `${month} · ${vi ? "Chỉ tính các lý do kiểm tra riêng của bảng lương." : "급여 고유 검토 사유가 있는 직원만 집계합니다."}`,
           details: reviewDetails }

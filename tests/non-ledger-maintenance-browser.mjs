@@ -52,6 +52,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
     }}};
     window.qa.fetch=(url,init)=>new Promise((resolve,reject)=>window.qa.requests.push({url,init,resolve,reject}));
     window.mount=props=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}],props));
+    window.leave=()=>root.render(null);
     window.unmount=()=>root.unmount();`;
   const server = createServer((req,res) => {
     res.setHeader('Content-Type', req.url === '/fixture.js' ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
