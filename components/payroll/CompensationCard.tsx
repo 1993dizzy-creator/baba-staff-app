@@ -29,6 +29,7 @@ import { lookupEmployeePaymentStatus } from "@/lib/payroll/payment-result-check"
 import { employeePayrollSettingsHref } from "@/lib/payroll/employee-settings-href";
 import { buildSalesIncentiveDisplay, salesIncentiveSummary, salesIncentiveTitle, type SalesIncentiveDisplay } from "@/lib/payroll/sales-incentive-display";
 import { getPayrollReviewReasons, payrollReviewCategoryHref, payrollReviewCategoryLabel, type PayrollReviewCategory, type PayrollReviewReasons } from "@/lib/payroll/review-reasons";
+import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
 // /admin/users의 🍚 배지와 동일한 문구를 쓴다 — 식대는 회사 부담 비용이며 net pay에 추가
 // 지급되는 항목이 아니므로, "지급"이 아니라 "대상"이라는 중립적 표현으로 통일한다.
 export function mealAllowanceBadgeLabel(lang: "ko" | "vi") {
@@ -50,6 +51,10 @@ export function payrollExtraWorkAnchorId(userId: number) {
   return `payroll-extra-work-${userId}`;
 }
 
+export function payrollReviewAnchorId(userId: number) {
+  return `payroll-review-${userId}`;
+}
+
 export function CompensationCard({
   employee,
   expanded,
@@ -60,6 +65,8 @@ export function CompensationCard({
   future,
   monthClosed,
   refresh,
+  requestWrite,
+  currentView,
   paymentLocked = false,
   mealAllowanceEligible = false,
   attendanceBonusEligible = false,
@@ -73,6 +80,8 @@ export function CompensationCard({
   future: boolean;
   monthClosed: boolean;
   refresh: () => Promise<boolean>;
+  requestWrite: PayrollOverviewWrite;
+  currentView: () => boolean;
   paymentLocked?: boolean;
   mealAllowanceEligible?: boolean;
   attendanceBonusEligible?: boolean;
@@ -106,17 +115,18 @@ export function CompensationCard({
   const extraWorkCount = employee.partTimeExtraWork.length;
   const extraWorkBadgeLabel = lang === "vi" ? `Làm thêm giờ: ${extraWorkCount} mục` : `추가근무 내역 ${extraWorkCount}건`;
   const paymentBadge = getPaymentBadgePresentation(lang, employee.payment?.difference_amount);
+  const warningCodes = Array.isArray(employee.warningCodes) ? employee.warningCodes.filter(code => typeof code === "string") : [];
   // 지급 불가 상태일 때, 급여카드를 만드는 과정에서 이미 확보한 지급 차단 원인(review/tax
   // warning code)을 사용자 친화적인 문구로 보여준다. 새로운 Source Export 요청은 하지 않는다.
   const paymentBlocked = !future && monthClosed && employee.payment?.payment_status !== "paid" && (employee.calculationStatus !== "calculable" || !employee.calculationHash);
   const blockingReasonLabels = paymentBlocked
     ? (() => {
-        const labels = [...new Set(employee.warningCodes.map((code) => reviewLabel(lang, code)))];
+        const labels = [...new Set(warningCodes.map((code) => reviewLabel(lang, code)))];
         return labels.length > 0 ? labels : [lang === "vi" ? "Chưa thể xác định kết quả tính lương." : "급여 계산 결과를 확정할 수 없습니다."];
       })()
     : [];
   // 확인 필요 사유: overview 판정(calculationStatus·warningCodes)을 분류만 한다. 미래 월은 전원 "계산 전"이라 생략.
-  const reviewReasons = future ? null : getPayrollReviewReasons(employee, false, lang);
+  const reviewReasons = future ? null : getPayrollReviewReasons({ ...employee, warningCodes }, false, lang);
   const extraWorkAnchorId = payrollExtraWorkAnchorId(employee.userId);
   const [extraWorkScrollRequested, setExtraWorkScrollRequested] = useState(false);
   const [moreReasonsOpen, setMoreReasonsOpen] = useState(false);
@@ -161,7 +171,7 @@ export function CompensationCard({
         </span>
       </button>
       {(!future || mealAllowanceEligible || (attendanceBonusEligible && employee.attendanceStanding?.perfectAttendanceCurrent === true)) && (
-        <div style={s.amountStrip}>
+        <div id={payrollReviewAnchorId(employee.userId)} tabIndex={-1} style={s.amountStrip}>
           <span style={s.applicabilityBadges} role="group" aria-label={lang === "vi" ? "Đối tượng áp dụng trong tháng" : "조회 월 적용 대상"}>
             {/* A closed month may retain the old perfect-attendance indicator
                 without an applied bonus. Keep that meaning, without duplicating it. */}
@@ -248,15 +258,15 @@ export function CompensationCard({
                 />
               </CollapsibleDetailSection>
 
-              {employee.contract.calculationBasis !== "fixed_monthly" && <div id={extraWorkAnchorId} tabIndex={-1} style={s.extraWorkAnchor}><PartTimeExtraWorkSection employee={employee} month={month} lang={lang} refresh={refresh} /></div>}
+              {employee.contract.calculationBasis !== "fixed_monthly" && <div id={extraWorkAnchorId} tabIndex={-1} style={s.extraWorkAnchor}><PartTimeExtraWorkSection employee={employee} month={month} lang={lang} refresh={refresh} requestWrite={requestWrite} /></div>}
 
               <DetailSection icon="🛡️" title={lang === "vi" ? "Tính thực nhận nhân viên" : "직원 지급 계산"}>
                 <Row label={t.preInsurancePayout} value={formatVnd(employee.amounts.preInsurancePayoutAmount)} highlight="subtotal" />
                 {(employee.insuranceEnrolled || employee.amounts.employeeInsuranceDeductionAmount > 0) && <Row label={t.employeeInsuranceDeduction} value={formatSignedVnd(employee.amounts.employeeInsuranceDeductionAmount, "-")} />}
                 {employee.amounts.advanceAmount > 0 && <Row label={t.advance} value={formatSignedVnd(employee.amounts.advanceAmount, "-")} />}
                 {employee.amounts.otherDeductionAmount > 0 && <details style={s.taxDetails}><summary style={s.taxDetailsSummary}>{lang === "vi" ? "Khoản trừ khác đã tính trong tổng trên" : "지급대상액에 이미 반영된 기타 공제"}</summary><Row label={t.otherDeduction} value={formatSignedVnd(employee.amounts.otherDeductionAmount, "-")} /></details>}
-              {(employee.tax.status === "requires_review" || employee.tax.taxMode === "resident_progressive") && <DetailSection icon="🧾" title={taxText.title}>
-                {employee.tax.status === "requires_review" ? <><p role="alert" style={s.error}>{taxText.requiresReview} ({employee.tax.warningCodes.join(", ")})</p><Link href={employeePayrollSettingsHref(employee.userId, "tax")}>{taxText.settings}</Link></> : <>
+              {(employee.tax?.status === "requires_review" || employee.tax?.taxMode === "resident_progressive") && <DetailSection icon="🧾" title={taxText.title}>
+                {employee.tax.status === "requires_review" ? <><p role="alert" style={s.error}>{taxText.requiresReview} {Array.isArray(employee.tax.warningCodes) && `(${employee.tax.warningCodes.join(", ")})`}</p><Link href={employeePayrollSettingsHref(employee.userId, "tax")}>{taxText.settings}</Link></> : <>
                   <Row label={employee.tax.taxBurdenMode === "company_bears" ? (lang === "vi" ? "Công ty chịu · Nhân viên khấu trừ" : "회사 부담 적용 · 직원 공제") : (lang === "vi" ? "Áp dụng · Nhân viên khấu trừ" : "적용 · 직원 공제")} value={formatVnd(employee.tax.employeePitDeductionAmount)} />
                   <details style={s.taxDetails}>
                     <summary style={s.taxDetailsSummary}>{taxText.details}</summary>
@@ -295,9 +305,10 @@ export function CompensationCard({
           lang={lang}
           close={() => setModal(null)}
           refresh={refresh}
+          requestWrite={requestWrite}
         />
       )}
-      {paymentOpen && <PaymentModal employee={employee} month={month} lang={lang} close={()=>setPaymentOpen(false)} refresh={refresh} paymentLocked={paymentLocked}/>}
+      {paymentOpen && <PaymentModal employee={employee} month={month} lang={lang} close={()=>setPaymentOpen(false)} refresh={refresh} requestWrite={requestWrite} currentView={currentView} paymentLocked={paymentLocked}/>}
     </article>
   );
 }
@@ -393,6 +404,7 @@ function AdjustmentModal({
   lang,
   close,
   refresh,
+  requestWrite,
 }: {
   employee: PayrollOverviewEmployee;
   month: string;
@@ -400,6 +412,7 @@ function AdjustmentModal({
   lang: "ko" | "vi";
   close: () => void;
   refresh: () => Promise<boolean>;
+  requestWrite: PayrollOverviewWrite;
 }) {
   const t = payrollOverviewText[lang];
   const [amount, setAmount] = useState("");
@@ -446,7 +459,7 @@ function AdjustmentModal({
     setBusy(true);
     let completed = false;
     try {
-      const response = await fetch("/api/admin/payroll/adjustments", {
+      const response = await requestWrite("/api/admin/payroll/adjustments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -483,7 +496,7 @@ function AdjustmentModal({
     setBusy(true);
     let completed = false;
     try {
-      const response = await fetch("/api/admin/payroll/adjustments", {
+      const response = await requestWrite("/api/admin/payroll/adjustments", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -736,7 +749,7 @@ function paymentOutcomeMessage(outcome:PaymentOutcome,vi:boolean){
   const head=outcome.kind==="alreadyPaid"?(vi?"Đã có bản ghi chi trả cho nhân viên này nên không chi trả trùng.":"이미 지급된 기록이 있어 중복 지급하지 않았습니다."):outcome.confirmed?(vi?"Đã xác nhận bản ghi chi trả. Chi trả lương đã hoàn tất.":"지급 기록이 확인되었습니다. 급여 지급이 완료되었습니다."):(vi?"Chi trả lương đã hoàn tất.":"급여 지급이 완료되었습니다.");
   return outcome.refreshed?head:`${head} ${vi?"Tuy nhiên chưa tải lại được danh sách lương. Đừng chi trả lại — hãy tải lại danh sách.":"다만 급여 목록을 다시 불러오지 못했습니다. 다시 지급하지 말고 목록을 다시 조회해주세요."}`;
 }
-function PaymentModal({employee,month,lang,close,refresh,paymentLocked}:{employee:PayrollOverviewEmployee;month:string;lang:"ko"|"vi";close:()=>void;refresh:()=>Promise<boolean>;paymentLocked:boolean}){
+function PaymentModal({employee,month,lang,close,refresh,requestWrite,currentView,paymentLocked}:{employee:PayrollOverviewEmployee;month:string;lang:"ko"|"vi";close:()=>void;refresh:()=>Promise<boolean>;requestWrite:PayrollOverviewWrite;currentView:()=>boolean;paymentLocked:boolean}){
   const vi=lang==="vi";const payment=employee.payment;const calculated=employee.amounts.netPayoutAmount;
   const [actual,setActual]=useState(String(payment?.actual_paid_amount??calculated));const [date,setDate]=useState(payment?.payment_date??new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Ho_Chi_Minh",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date()));const [reason,setReason]=useState(payment?.difference_reason??"");const[cancelMode,setCancelMode]=useState(false);const[cancelReason,setCancelReason]=useState("");const[busy,setBusy]=useState(false);const[error,setError]=useState("");
   const [fundAccounts,setFundAccounts]=useState<Array<{id:number;code:string;display_name:string}>>([]);
@@ -759,11 +772,11 @@ function PaymentModal({employee,month,lang,close,refresh,paymentLocked}:{employe
   // 지급 결과(outcome)가 정해지면 같은 지급 요청을 다시 보내지 않는다. 응답 유실 등으로 결과가 불확실하면
   // 기존 지급 기록을 조회해 처리 여부를 먼저 확인하고, 확인 전에는 지급 버튼 대신 "결과 다시 확인"만 제공한다.
   const [outcome,setOutcome]=useState<PaymentOutcome|null>(null);
-  async function confirmPaymentResult(){setOutcome({kind:"checking"});const status=await lookupEmployeePaymentStatus(month,employee.userId);if(status==="paid"){setOutcome({kind:"paid",confirmed:true,refreshed:await refresh()});return}if(status==="unpaid"){setOutcome(null);setError(vi?"Đã kiểm tra: chưa có bản ghi chi trả. Lương chưa được chi trả — hãy kiểm tra nội dung rồi chi trả lại.":"지급 기록을 확인한 결과 지급되지 않았습니다. 입력값을 확인한 뒤 다시 지급할 수 있습니다.");return}setOutcome({kind:"unknown"})}
+  async function confirmPaymentResult(){if(!currentView())return;setOutcome({kind:"checking"});const status=await lookupEmployeePaymentStatus(month,employee.userId,(url,init)=>{if(!currentView())return Promise.reject(new Error("PAYROLL_VIEW_CHANGED"));return fetch(url,init)});if(!currentView())return;if(status==="paid"){setOutcome({kind:"paid",confirmed:true,refreshed:await refresh()});return}if(status==="unpaid"){setOutcome(null);setError(vi?"Đã kiểm tra: chưa có bản ghi chi trả. Lương chưa được chi trả — hãy kiểm tra nội dung rồi chi trả lại.":"지급 기록을 확인한 결과 지급되지 않았습니다. 입력값을 확인한 뒤 다시 지급할 수 있습니다.");return}setOutcome({kind:"unknown"})}
   async function recheckPaymentResult(){if(busy)return;setBusy(true);setError("");try{await confirmPaymentResult()}finally{setBusy(false)}}
   async function reloadAfterPayment(){if(busy||!outcome||(outcome.kind!=="paid"&&outcome.kind!=="alreadyPaid"))return;setBusy(true);try{const refreshed=await refresh();setOutcome({...outcome,refreshed})}finally{setBusy(false)}}
-  async function submit(){if(busy||outcome||paymentLocked||!accountsLoaded||!fundAccountId||actualNumber<1||(difference!==0&&!reason.trim())||!employee.calculationHash)return;setBusy(true);setError("");try{let response:Response;try{response=await fetch("/api/admin/payroll/payments",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({month,userId:employee.userId,calculationHash:employee.calculationHash,actualPaidAmount:actualNumber,differenceReason:reason,paymentDate:date,fundAccountId})})}catch{await confirmPaymentResult();return}const data=await response.json().catch(()=>null);if(!data||typeof data!=="object"){await confirmPaymentResult();return}if(!response.ok){if(data.code==="PAYROLL_EMPLOYEE_ALREADY_PAID"){setOutcome({kind:"alreadyPaid",refreshed:await refresh()});return}if(data.code==="PAYROLL_CALCULATION_STALE")await refresh();const preflight=data.code==="PAYROLL_BATCH_PREFLIGHT_FAILED"&&Array.isArray(data.employees)?data.employees.map((item:{employeeName:string;reasonCodes:string[]})=>`${item.employeeName}: ${item.reasonCodes.join(", ")}`).join("\n"):null;throw new Error(preflight?`${vi?data.messageVi:data.message}\n${preflight}`:["PAYROLL_MONTH_NOT_CLOSED","PAYROLL_CALCULATION_STALE","PAYROLL_FUND_ACCOUNT_INVALID","PAYROLL_LEDGER_PROJECTION_FAILED","PAYROLL_SPECIAL_SETTLEMENT_COMPLETED"].includes(data.code)?(vi?data.messageVi:data.message):(vi?"Không thể xử lý chi trả.":"급여를 지급하지 못했습니다."))}const refreshed=await refresh();if(refreshed){close();return}setOutcome({kind:"paid",confirmed:false,refreshed:false})}catch(cause){setError(cause instanceof Error?cause.message:(vi?"Không thể xử lý chi trả.":"급여를 지급하지 못했습니다."))}finally{setBusy(false)}}
-  async function cancelPayment(){if(busy||!cancelReason.trim()||!employee.batchId)return;setBusy(true);setError("");try{const response=await fetch("/api/admin/payroll/payments",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({runId:employee.batchId,userId:employee.userId,reason:cancelReason})});if(!response.ok)throw new Error(vi?"Không thể hủy chi trả.":"지급을 취소하지 못했습니다.");await refresh();close()}catch(cause){setError(cause instanceof Error?cause.message:(vi?"Không thể hủy chi trả.":"지급을 취소하지 못했습니다."))}finally{setBusy(false)}}
+  async function submit(){if(busy||outcome||paymentLocked||!accountsLoaded||!fundAccountId||actualNumber<1||(difference!==0&&!reason.trim())||!employee.calculationHash)return;setBusy(true);setError("");try{let response:Response;try{response=await requestWrite("/api/admin/payroll/payments",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({month,userId:employee.userId,calculationHash:employee.calculationHash,actualPaidAmount:actualNumber,differenceReason:reason,paymentDate:date,fundAccountId})})}catch{await confirmPaymentResult();return}const data=await response.json().catch(()=>null);if(!data||typeof data!=="object"){await confirmPaymentResult();return}if(!response.ok){if(data.code==="PAYROLL_EMPLOYEE_ALREADY_PAID"){setOutcome({kind:"alreadyPaid",refreshed:await refresh()});return}if(data.code==="PAYROLL_CALCULATION_STALE")await refresh();const preflight=data.code==="PAYROLL_BATCH_PREFLIGHT_FAILED"&&Array.isArray(data.employees)?data.employees.map((item:{employeeName:string;reasonCodes:string[]})=>`${item.employeeName}: ${item.reasonCodes.join(", ")}`).join("\n"):null;throw new Error(preflight?`${vi?data.messageVi:data.message}\n${preflight}`:["PAYROLL_MONTH_NOT_CLOSED","PAYROLL_CALCULATION_STALE","PAYROLL_FUND_ACCOUNT_INVALID","PAYROLL_LEDGER_PROJECTION_FAILED","PAYROLL_SPECIAL_SETTLEMENT_COMPLETED"].includes(data.code)?(vi?data.messageVi:data.message):(vi?"Không thể xử lý chi trả.":"급여를 지급하지 못했습니다."))}const refreshed=await refresh();if(refreshed){close();return}setOutcome({kind:"paid",confirmed:false,refreshed:false})}catch(cause){setError(cause instanceof Error?cause.message:(vi?"Không thể xử lý chi trả.":"급여를 지급하지 못했습니다."))}finally{setBusy(false)}}
+  async function cancelPayment(){if(busy||!cancelReason.trim()||!employee.batchId)return;setBusy(true);setError("");try{const response=await requestWrite("/api/admin/payroll/payments",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({runId:employee.batchId,userId:employee.userId,reason:cancelReason})});if(!response.ok)throw new Error(vi?"Không thể hủy chi trả.":"지급을 취소하지 못했습니다.");await refresh();close()}catch(cause){setError(cause instanceof Error?cause.message:(vi?"Không thể hủy chi trả.":"지급을 취소하지 못했습니다."))}finally{setBusy(false)}}
   return <PayrollModal placement="top" title={payment?.payment_status==="paid"?(vi?"Chi tiết chi trả":"지급 내역"):(vi?"Chi trả lương":"급여 지급")} closeLabel={vi?"Đóng":"닫기"} onClose={()=>{if(!busy)close()}} footer={<div style={s.modalFooter}>{outcome?.kind==="checking"?<button type="button" style={{...s.primary,...s.modalAction}} disabled>{vi?"Đang kiểm tra kết quả…":"지급 결과 확인 중…"}</button>:outcome?.kind==="unknown"?<button type="button" style={{...s.primary,...s.modalAction}} disabled={busy} onClick={()=>void recheckPaymentResult()}>{vi?"Kiểm tra lại kết quả chi trả":"지급 결과 다시 확인"}</button>:outcome&&!outcome.refreshed?<button type="button" style={{...s.primary,...s.modalAction}} disabled={busy} onClick={()=>void reloadAfterPayment()}>{vi?"Tải lại danh sách lương":"급여 목록 다시 조회"}</button>:payment?.payment_status==="paid"?(employee.batchStatus==="paying"?<button type="button" style={{...s.danger,...s.modalAction}} disabled={busy||paymentLocked||cancelMode&&!cancelReason.trim()} onClick={()=>cancelMode?void cancelPayment():setCancelMode(true)}>{cancelMode?(vi?"Xác nhận hủy":"지급 취소 실행"):(vi?"Hủy chi trả":"지급 취소")}</button>:null):outcome?null:<button type="button" style={{...s.primary,...s.modalAction}} disabled={busy||!accountsLoaded||!fundAccountId||paymentLocked||actualNumber<1||(difference!==0&&!reason.trim())} onClick={()=>void submit()}>{vi?"Chi trả":"지급"}</button>}</div>}>
     <div style={s.paymentLayout}>
       <PaymentSalarySummary

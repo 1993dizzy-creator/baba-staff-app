@@ -8,7 +8,8 @@ const card = readFileSync(join(process.cwd(), "components/payroll/CompensationCa
 
 test("blocked payment card shows human-readable reasons drawn from data already on the employee", () => {
   // 이미 급여 overview에서 계산된 warningCodes(리뷰 + 세금)를 재사용한다.
-  assert.match(card, /employee\.warningCodes\.map\(\(code\) => reviewLabel\(lang, code\)\)/);
+  assert.match(card, /const warningCodes = Array\.isArray\(employee\.warningCodes\) \? employee\.warningCodes\.filter/);
+  assert.match(card, /warningCodes\.map\(\(code\) => reviewLabel\(lang, code\)\)/);
   assert.match(card, /지급 불가 사유/);
   assert.match(card, /Lý do chưa thể chi trả/);
   // 새로운 Source Export / source-export API 호출로 사유를 만들지 않는다.

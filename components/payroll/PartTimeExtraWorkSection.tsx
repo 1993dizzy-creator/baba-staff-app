@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
+import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import styles from "./PartTimeExtraWorkSection.module.css";
 
@@ -11,11 +12,12 @@ const formatTime = (value: string, lang: "ko" | "vi") => new Intl.DateTimeFormat
 const formatDate = (value: string) => value.slice(5).replace("-", ".");
 const hasValidDateTime = (value: string) => Boolean(value) && !Number.isNaN(Date.parse(value));
 
-export default function PartTimeExtraWorkSection({ employee, month, lang, refresh }: {
+export default function PartTimeExtraWorkSection({ employee, month, lang, refresh, requestWrite }: {
   employee: PayrollOverviewEmployee;
   month: string;
   lang: "ko" | "vi";
   refresh: () => Promise<boolean>;
+  requestWrite: PayrollOverviewWrite;
 }) {
   const vi = lang === "vi";
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -67,7 +69,7 @@ export default function PartTimeExtraWorkSection({ employee, month, lang, refres
     captureScrollPosition();
     setBusyId(attendanceRecordId); setError("");
     try {
-      const response = await fetch("/api/admin/payroll/part-time-extra-work", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, attendanceRecordId, decision, sourceHash }) });
+      const response = await requestWrite("/api/admin/payroll/part-time-extra-work", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, attendanceRecordId, decision, sourceHash }) });
       const body = await response.json().catch(() => ({})) as { code?: string };
       if (!response.ok) throw new Error(body.code === "PAYROLL_EXTRA_WORK_STALE" ? (vi ? "Dữ liệu đã thay đổi. Vui lòng kiểm tra lại." : "근태·계약·스케줄 또는 영업시간이 변경되었습니다. 다시 확인해주세요.") : body.code || (vi ? "Không thể lưu quyết định." : "승인 상태를 저장하지 못했습니다."));
       if (!(await refresh())) throw new Error(vi ? "Đã lưu nhưng không thể tải lại dữ liệu." : "저장했지만 급여 정보를 새로 불러오지 못했습니다.");
@@ -81,7 +83,7 @@ export default function PartTimeExtraWorkSection({ employee, month, lang, refres
     captureScrollPosition();
     setBusyId(attendanceRecordId); setError("");
     try {
-      const response = await fetch("/api/admin/payroll/part-time-extra-work", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ attendanceRecordId, cancellationReason: reason }) });
+      const response = await requestWrite("/api/admin/payroll/part-time-extra-work", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ attendanceRecordId, cancellationReason: reason }) });
       const body = await response.json().catch(() => ({})) as { code?: string };
       if (!response.ok) throw new Error(body.code || (vi ? "Không thể hủy quyết định." : "결정을 취소하지 못했습니다."));
       if (!(await refresh())) throw new Error(vi ? "Đã hủy nhưng không thể tải lại dữ liệu." : "취소했지만 급여 정보를 새로 불러오지 못했습니다.");

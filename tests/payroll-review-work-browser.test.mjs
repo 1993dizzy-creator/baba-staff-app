@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
+
+const css = ["components/work-banner/WorkBanner.module.css", "components/payroll/PartTimeExtraWorkSection.module.css"]
+  .map(file => readFileSync(file, "utf8")).join("\n");
+const stubs = {
+  "@/components/Container": "module.exports=({children})=>children;",
+  "@/components/LoadingState": "module.exports=()=>null;",
+  "@/components/employee/EmployeeNameWithLevel": `const React=require("react");exports.__esModule=true;
+    exports.default=({name})=>React.createElement("span",null,name);
+    exports.EmployeeLevelDisabledBadgeScope=({children})=>children;`,
+  "./PartTimeExtraWorkSection.module.css": 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
+};
+const skip = !process.env.PLAYWRIGHT_MODULE_PATH;
+const month = "2026-11";
+const overviewUrl = (monthValue = month) => `/api/admin/payroll/overview?month=${monthValue}`;
+const extraUrl = "/api/admin/payroll/part-time-extra-work";
+const paymentUrl = "/api/admin/payroll/payments";
+const candidate = {
+  attendanceRecordId: 11, businessDate: "2026-11-15", candidateMinutes: 60, candidateAmount: 100,
+  status: "review_required", sourceHash: "fixture-source",
+};
+const employee = (userId, name, extra = {}) => ({
+  userId, name, username: `fixture-${userId}`, part: "hall", position: null, role: "staff", birthDate: null,
+  levelInfo: { eligible: false }, levelApplication: { status: "not_applicable" },
+  contract: { payType: "hourly", calculationBasis: "attendance" },
+  amounts: {
+    combinedSalary: 1000, contractSalary: 1000, contractBaseSalary: 1000, contractMonthlyEquivalent: 1000,
+    fixedRaiseAmount: 0, levelRaiseAmount: 0, currentAmount: 1000, workAppliedAmount: 1000,
+    netPayoutAmount: 1000, preInsurancePayoutAmount: 1000, partTimeExtraWorkAmount: 0,
+    incentiveAmount: 0, incentiveCount: 0, penaltyAmount: 0, penaltyCount: 0, advanceAmount: 0, advanceCount: 0,
+  },
+  tax: { status: "not_applicable", warningCodes: [] },
+  recognizedMinutes: 60, recognizedWorkdays: 1, insuranceEnrolled: false,
+  adjustments: [], automaticIncentives: [], partTimeExtraWork: [], calculationStatus: "calculable",
+  payment: null, batchId: null, batchStatus: null, warningCodes: [], calculationHash: "qa-hash",
+  ...extra,
+});
+const review = (extra = {}) => employee(41, "Review Employee", {
+  warningCodes: ["CONTRACT_OVERLAP", "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"],
+  calculationStatus: "requires_review", partTimeExtraWork: [candidate], ...extra,
+});
+const snapshot = (employees, monthValue = month, fields = {}) =>
+  ({ ok: true, month: monthValue, future: false, monthClosed: true, employees, paymentBatch: null, ...fields });
+
+async function run(callback, lang = "ko") {
+  const { page, close } = await maintenanceFixture("app/(protected)/admin/payroll/page.tsx", stubs, { css });
+  try {
+    await page.setViewportSize({ width: 320, height: 820 });
+    await page.clock.setFixedTime(new Date("2026-12-10T06:00:00Z"));
+    await page.evaluate(({ lang, month }) => {
+      localStorage.setItem("baba_user", JSON.stringify({ id: 1, role: lang === "ko" ? "owner" : "master" }));
+      window.qa.lang = lang;
+      window.qa.query = `month=${month}`;
+      window.qa.pathname = "/admin/payroll";
+      window.fetch = window.qa.fetch;
+      window.mount();
+    }, { lang, month });
+    const request = async (index, url, method = "GET") => {
+      await page.waitForFunction(index => Boolean(window.qa.requests[index]), index);
+      const [actualUrl, actualMethod, body] = await page.evaluate(index => {
+        const req = window.qa.requests[index];
+        return [req.url, req.init?.method ?? "GET", req.init?.body ? JSON.parse(req.init.body) : null];
+      }, index);
+      assert.deepEqual([actualUrl, actualMethod], [url, method]);
+      return body;
+    };
+    const reply = (index, body, status = 200) => page.evaluate(({ index, body, status }) => {
+      window.qa.requests[index].resolve(Response.json(body, { status }));
+    }, { index, body, status });
+    const count = () => page.evaluate(() => window.qa.requests.length);
+    const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === "ko" ? "급여 검토 필요" : "Cần kiểm tra lương" });
+    const extra = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === "ko" ? "추가근무 확인 필요" : "Cần kiểm tra làm thêm giờ" });
+    const openReview = async () => {
+      await banner.locator("button[aria-expanded]").click();
+      await banner.getByRole("button", { name: /Review Employee/ }).press("Enter");
+      await page.waitForFunction(() => document.activeElement.id === "payroll-review-41");
+    };
+    await callback({ page, request, reply, count, frame, banner, extra, openReview });
+  } finally {
+    await close();
+  }
+}
+
+for (const lang of ["ko", "vi"]) {
+  test(`${lang} at 320px: both banners retain their units and keyboard navigation opens the employee card`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner, extra, openReview }) => {
+      await request(0, overviewUrl());
+      assert.equal(await banner.count(), 0);
+      const paid = employee(42, "Paid Employee", { payment: { user_id: 42, payment_status: "paid", actual_paid_amount: 1000 } });
+      await reply(0, snapshot([review(), paid]));
+      await banner.waitFor();
+      assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /1명/ : /1 người/);
+      assert.match(await extra.locator(".title").textContent(), lang === "ko" ? /1건/ : /1 mục/);
+      const filter = page.getByRole("button", { name: lang === "ko" ? /^확인 필요/ : /^Cần kiểm tra \d/ });
+      await filter.click();
+      await openReview();
+      assert.equal(await filter.getAttribute("aria-pressed"), "true");
+      assert.equal(await banner.locator("li").count(), 1);
+      assert.match(await banner.getByRole("link").getAttribute("href"), /userId=41/);
+      assert.doesNotMatch(await banner.getByRole("link").getAttribute("href"), /month=/i);
+      assert.equal(await banner.locator("button button, button a").count(), 0);
+      const box = await banner.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= 320);
+      assert.equal(await count(), 1);
+      assert.equal(await page.getByRole("dialog").count(), 0);
+    }, lang);
+  });
+}
+
+test("extra-work writes invalidate F3 and an earlier read cannot restore stale reasons", { skip }, async () => {
+  await run(async ({ page, request, reply, count, frame, banner, extra, openReview }) => {
+    await request(0, overviewUrl());
+    await reply(0, snapshot([review()]));
+    await openReview();
+    const section = page.getByRole("region", { name: "추가근무" });
+    await section.getByRole("button", { name: /전체 내역 펼치기/ }).click();
+    const approve = section.getByRole("button", { name: "승인", exact: true });
+    await approve.click();
+    assert.deepEqual(await request(1, extraUrl, "POST"), {
+      month, attendanceRecordId: 11, decision: "approved", sourceHash: "fixture-source",
+    });
+    assert.equal(await banner.count(), 0);
+    await reply(1, { ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await request(2, overviewUrl());
+    await approve.click();
+    await request(3, extraUrl, "POST");
+    await reply(3, { ok: true });
+    await request(4, overviewUrl());
+    await reply(2, snapshot([review()]));
+    await frame();
+    assert.equal(await banner.count(), 0);
+    await reply(4, snapshot([employee(41, "Review Employee", { partTimeExtraWork: [{ ...candidate, status: "approved" }] })]));
+    await extra.waitFor({ state: "detached" });
+    assert.equal(await banner.count(), 0);
+    const cancel = section.getByRole("button", { name: "결정 취소", exact: true });
+    page.once("dialog", dialog => dialog.accept("QA reason"));
+    await cancel.click();
+    assert.deepEqual(await request(5, extraUrl, "DELETE"), { attendanceRecordId: 11, cancellationReason: "QA reason" });
+    await reply(5, { ok: true });
+    await request(6, overviewUrl());
+    await reply(6, snapshot([review()]));
+    await banner.waitFor();
+    assert.equal(await count(), 7);
+  });
+});
+
+test("old month write cannot refresh a returned month; old account and malformed results stay out", { skip }, async () => {
+  await run(async ({ page, request, reply, count, frame, banner, openReview }) => {
+    await request(0, overviewUrl());
+    await reply(0, snapshot([review()]));
+    await openReview();
+    const section = page.getByRole("region", { name: "추가근무" });
+    await section.getByRole("button", { name: /전체 내역 펼치기/ }).click();
+    await section.getByRole("button", { name: "거절", exact: true }).click();
+    await request(1, extraUrl, "POST");
+    await page.getByRole("button", { name: "다음 달" }).click();
+    await request(2, overviewUrl("2026-12"));
+    await page.getByRole("button", { name: "이전 달" }).click();
+    await request(3, overviewUrl());
+    await reply(2, snapshot([review({ name: "Late month" })], "2026-12"));
+    await reply(3, snapshot([review()]));
+    await frame();
+    assert.equal(await banner.count(), 0);
+    await reply(1, { ok: true });
+    await frame();
+    assert.equal(await count(), 4);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await request(4, overviewUrl());
+    await page.evaluate(() => {
+      for (const profile of [{ id: 2, role: "master" }, { id: 1, role: "owner" }]) {
+        localStorage.setItem("baba_user", JSON.stringify(profile));
+        window.dispatchEvent(new Event("baba_user_updated"));
+      }
+    });
+    await request(5, overviewUrl());
+    await reply(5, snapshot([review({ warningCodes: undefined })]));
+    await page.getByText("급여 검토 업무 집계 확인 불가").waitFor();
+    await reply(4, snapshot([review({ name: "Late account" })]));
+    await frame();
+    assert.equal(await banner.count(), 0);
+    assert.equal(await page.getByText("Late account").count(), 0);
+    assert.equal(await count(), 6);
+  });
+});
+
+test("payment input correction and unknown result reuse existing checks and lock out old review work", { skip }, async () => {
+  await run(async ({ page, request, reply, count, banner }) => {
+    await request(0, overviewUrl());
+    const ready = employee(42, "Payment Employee");
+    await reply(0, snapshot([review(), ready]));
+    await banner.waitFor();
+    await page.getByRole("button", { name: /홀.*2/ }).click();
+    await page.getByRole("button", { name: /Payment Employee/ }).click();
+    await page.getByRole("button", { name: "급여 지급", exact: true }).click();
+    await request(1, "/api/admin/payroll/fund-accounts");
+    await reply(1, { accounts: [{ id: 1, code: "store_cash", display_name: "QA fund" }], defaultFundAccountId: 1 });
+    const submit = page.getByRole("button", { name: "지급", exact: true });
+    await submit.click();
+    const initial = await request(2, paymentUrl, "POST");
+    assert.equal(initial.userId, 42);
+    assert.equal(await banner.count(), 0);
+    await reply(2, { ok: false, code: "INVALID_PAYMENT" }, 400);
+    await banner.waitFor();
+    await submit.click();
+    assert.deepEqual(await request(3, paymentUrl, "POST"), initial);
+    await page.evaluate(() => window.qa.requests[3].reject(new Error("QA connection lost")));
+    await request(4, "/api/admin/payroll/runs");
+    await reply(4, { ok: true, runs: [{ id: 8, payroll_month: `${month}-01` }] });
+    await request(5, "/api/admin/payroll/runs/8");
+    await reply(5, { ok: true, employees: [{ user_id: 42, payment_status: "paid" }] });
+    await request(6, overviewUrl());
+    assert.equal(await banner.count(), 0);
+    await reply(6, { ok: false }, 500);
+    await page.getByRole("button", { name: "급여 목록 다시 조회", exact: true }).waitFor();
+    assert.equal(await submit.count(), 0);
+    assert.equal(await banner.count(), 0);
+    assert.equal(await count(), 7);
+  });
+});
+
+test("adjustment and payment cancellation keep their existing routes and each uses one fresh Overview", { skip }, async () => {
+  await run(async ({ page, request, reply, count, banner, openReview }) => {
+    const paymentBatch = { id: 8, status: "paying", target_employee_count: 2, paid_employee_count: 1 };
+    const pendingEmployee = review({ batchId: 8, batchStatus: "paying", payment: { user_id: 41, payment_status: "unpaid" } });
+    const paid = employee(42, "Paid Employee", {
+      batchId: 8, batchStatus: "paying",
+      payment: { user_id: 42, payment_status: "paid", actual_paid_amount: 1000, calculated_net_amount: 1000 },
+    });
+    const body = snapshot([pendingEmployee, paid], month, { paymentBatch });
+    await request(0, overviewUrl());
+    await reply(0, body);
+    await openReview();
+    await page.getByRole("button", { name: /^이번 달 반영/ }).click();
+    await page.getByRole("button", { name: /^인센티브/ }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel(/💰 금액/).fill("200");
+    await dialog.getByLabel(/사유 \(필수\)/).fill("QA reason");
+    await dialog.getByRole("button", { name: "인센티브 추가", exact: true }).click();
+    const adjustment = await request(1, "/api/admin/payroll/adjustments", "POST");
+    assert.equal(adjustment.userId, 41);
+    assert.equal(adjustment.month, month);
+    assert.equal(await banner.count(), 0);
+    await reply(1, { ok: true }, 201);
+    await request(2, overviewUrl());
+    await reply(2, body);
+    await banner.waitFor();
+    await dialog.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: /Paid Employee/ }).click();
+    await page.getByRole("button", { name: "지급 내역 확인", exact: true }).click();
+    await request(3, "/api/admin/payroll/fund-accounts");
+    await reply(3, { accounts: [] });
+    await dialog.getByRole("button", { name: "지급 취소", exact: true }).click();
+    await dialog.getByLabel(/취소 사유 \(필수\)/).fill("QA cancel");
+    await dialog.getByRole("button", { name: "지급 취소 실행", exact: true }).click();
+    assert.deepEqual(await request(4, paymentUrl, "PATCH"), { runId: 8, userId: 42, reason: "QA cancel" });
+    assert.equal(await banner.count(), 0);
+    await reply(4, { ok: true });
+    await request(5, overviewUrl());
+    await reply(5, body);
+    await banner.waitFor();
+    assert.equal(await count(), 6);
+  });
+});
+
+test("shared tax policy reasons show the affected count and link to cards without an unverified settings link", { skip }, async () => {
+  await run(async ({ page, request, reply, count, banner }) => {
+    const tax = { status: "requires_review", warningCodes: ["TAX_POLICY_MISSING"] };
+    await request(0, overviewUrl());
+    await reply(0, snapshot([
+      review({ warningCodes: tax.warningCodes, tax }),
+      review({ userId: 42, name: "Another Employee", warningCodes: tax.warningCodes, tax }),
+    ]));
+    await banner.locator("button[aria-expanded]").click();
+    await banner.getByText("공통 세무 정책", { exact: true }).waitFor();
+    assert.equal(await banner.getByText(/영향 2명/).count(), 1);
+    assert.equal(await banner.getByRole("link").count(), 0);
+    await banner.getByRole("button", { name: /Another Employee/ }).click();
+    await page.waitForFunction(() => document.activeElement.id === "payroll-review-42");
+    assert.equal(await count(), 1);
+  });
+});

@@ -1,0 +1,79 @@
+import type { PayrollOverviewEmployee } from "./overview.ts";
+
+export const PAYROLL_REVIEW_WORK_CODES = [
+  "CONTRACT_OVERLAP",
+  "EMPLOYEE_LEVEL_BASE_DATE_REQUIRED",
+  "INVALID_HOURLY_STANDARD_HOURS",
+  "FIRST_MONTH_POLICY_REVIEW_REQUIRED",
+  "CALCULATION_FAILED",
+  "TAX_PROFILE_REQUIRES_REVIEW",
+  "TAX_POLICY_MISSING",
+  "TAX_POLICY_INVALID",
+  "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW",
+] as const;
+
+type ReviewCode = typeof PAYROLL_REVIEW_WORK_CODES[number];
+const allowedCodes: ReadonlySet<string> = new Set(PAYROLL_REVIEW_WORK_CODES);
+export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
+
+type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax">;
+type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<ReviewCode> };
+
+// Only explicit Overview evidence is eligible. Card-only fallback reasons are not input.
+export function collectPayrollReviewWork(
+  { employees, future, paymentBatch }: {
+    employees: readonly ReviewWorkEmployee[];
+    future: unknown;
+    paymentBatch?: { id?: number; status: "paying" | "completed" } | null;
+  },
+) {
+  if (typeof future !== "boolean" || paymentBatch === undefined) return null;
+  if (future || paymentBatch?.status === "completed") return { rows: [], commonTax: [] };
+  if (paymentBatch !== null && (paymentBatch?.status !== "paying" || !Number.isSafeInteger(paymentBatch.id))) return null;
+  const rows = new Map<number, ReviewWork>();
+  const paid = new Set<number>();
+  for (const employee of employees) {
+    if (!employee || !Number.isSafeInteger(employee.userId) || employee.userId < 1 ||
+      typeof employee.name !== "string" || !(employee.part === null || typeof employee.part === "string") ||
+      !["calculable", "requires_review", "unavailable"].includes(employee.calculationStatus) ||
+      employee.payment === undefined ||
+      (employee.payment !== null && (!["unpaid", "paid"].includes(employee.payment?.payment_status) ||
+        employee.payment.user_id !== employee.userId))) return null;
+    if (employee.payment?.payment_status === "paid") {
+      paid.add(employee.userId);
+      continue;
+    }
+    if (paymentBatch && employee.payment === null) continue;
+    if (paymentBatch && employee.batchId !== paymentBatch.id) return null;
+    if (employee.calculationStatus === "calculable") continue;
+    if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string")) return null;
+    for (const code of employee.warningCodes) {
+      if (!allowedCodes.has(code)) continue;
+      if (code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW") {
+        const status = employee.tax?.status;
+        if (!status || !["requires_review", "calculated", "not_applicable"].includes(status)) return null;
+        if (status !== "requires_review") continue;
+      }
+      const row = rows.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
+      row.codes.add(code as ReviewCode);
+      rows.set(employee.userId, row);
+    }
+  }
+  for (const id of paid) rows.delete(id);
+  const commonTax = new Map<ReviewCode, number>();
+  for (const { codes } of rows.values()) {
+    for (const code of codes) {
+      if (isCommonPayrollTaxReview(code)) commonTax.set(code, (commonTax.get(code) ?? 0) + 1);
+    }
+  }
+  return { rows: [...rows.values()], commonTax: [...commonTax] };
+}
+
+export type PayrollOverviewWrite = (url: string, init: RequestInit) => Promise<Response>;
+
+// These validation failures reject the submitted input without making the Overview stale.
+export const PAYROLL_WRITE_INPUT_ERRORS: ReadonlySet<string> = new Set([
+  "INVALID_PAYMENT", "PAYROLL_FUND_ACCOUNT_INVALID", "PAYROLL_PAYMENT_REASON_REQUIRED",
+  "INVALID_PAYMENT_CANCELLATION", "INVALID_ADJUSTMENT", "INVALID_CANCELLATION",
+  "INVALID_EXTRA_WORK_DECISION", "INVALID_EXTRA_WORK_CANCELLATION",
+]);
