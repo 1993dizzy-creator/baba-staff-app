@@ -79,6 +79,8 @@ import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInvento
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
 import PurchaseSettlementDetails from "@/components/ledger/PurchaseSettlementDetails";
 import SettlementPeriodSummary from "@/components/ledger/SettlementPeriodSummary";
+import { SettlementWorkBanner } from "@/components/ledger/SettlementWorkBanner";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { groupDatesBySettlementPeriod, periodSelectionState, setDatesSelected, type SettlementPeriod, type SettlementPolicyValue } from "@/lib/ledger/settlement-periods";
 import { InventoryWorkBanner } from "@/components/ledger/InventoryWorkBanner";
 import { entryStatusReason } from "@/lib/ledger/entry-status-reason";
@@ -206,7 +208,7 @@ type DateGroup = {
   // Prepaid allocations listed that day: monthly P&L only, never in 지출.
   allocation: number;
 };
-type PayableParty = PayablePeriodSummary & { partyId:number; partyName:string; partnerType:string|null; outstandingAmount:number; partialPaidAmount:number; totalOpenAmount:number; openCount:number; oldestDate?:string; nearestDueDate?:string|null; recentPaymentDate?:string|null; settlementPolicy?:SettlementPolicyValue|null; settlementPeriods?:SettlementPeriod[]|null; settlementAsOf?:string; settlementMonth?:string };
+type PayableParty = PayablePeriodSummary & { partyId:number; partyName:string; partnerType:string|null; outstandingAmount:number; partialPaidAmount:number; totalOpenAmount:number; openCount:number; oldestDate?:string; nearestDueDate?:string|null; recentPaymentDate?:string|null; settlementPolicy?:SettlementPolicyValue|null; settlementPeriods?:SettlementPeriod[]|null; settlementAsOf?:string; settlementMonth?:string; balanceAnchors?:readonly unknown[] };
 type PayablesSummary = { month:string; summary:PayablePeriodSummary; totalOutstanding:number; parties:PayableParty[]; payables:PayableRow[]; verification?:Verification };
 type PayableRow = { id:number; party_id:number; original_amount:number; paidAmount?:number; outstandingAmount:number; settlementStatus?:"paid"|"partial"|"unpaid"; expense:{business_date:string;source_snapshot?:Record<string,unknown>|null;display_snapshot?:Record<string,unknown>|null;memo?:string|null}|null };
 type PayableHistoryRow = PayableRow & { paidAmount:number; settlementStatus:"paid"|"partial"|"unpaid" };
@@ -317,7 +319,7 @@ function LedgerEntriesContent() {
     [logAccountId, setLogAccountId] = useState<number | null>(null),
     [payableExpanded, setPayableExpanded] = useState(false),
     [payables, setPayables] = useState<PayablesSummary | null>(null),
-    [payableParty, setPayableParty] = useState<(PayableParty & {viewMonth:string}) | null>(null);
+    [payableParty, setPayableParty] = useState<(PayableParty & {viewMonth:string; workScope?:string; focusPeriodKey?:string}) | null>(null);
   const [saving, setSaving] = useState(false),
     [detailMessage, setDetailMessage] = useState(""),
     [posDetail, setPosDetail] = useState<Record<string, unknown> | null>(null),
@@ -352,6 +354,8 @@ function LedgerEntriesContent() {
   const payablesReady = payables?.month === month;
   const payablesFailed = auxiliaryStatus.month === month && auxiliaryStatus.payables === "error";
   const investmentSummaryFailed = auxiliaryStatus.month === month && auxiliaryStatus.investments === "error";
+  const workScope = useWorkBannerScope();
+  const [payablesScope, setPayablesScope] = useState<string | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null),
     closeButtonRef = useRef<HTMLButtonElement>(null),
     initializedMonthRef = useRef(""),
@@ -368,6 +372,7 @@ function LedgerEntriesContent() {
   const load = useCallback(
     async (signal?: AbortSignal, { silent = false }: { silent?: boolean } = {}) => {
       const requestedMonth = month;
+      const requestedScope = readWorkBannerScope();
       if (!signal) refreshInventoryWork();
       editRefreshControllerRef.current?.abort();
       const requestSequence = ++loadRequestSequenceRef.current;
@@ -385,11 +390,12 @@ function LedgerEntriesContent() {
             const response = await fetch(`/api/admin/ledger/payables?month=${requestedMonth}`, { cache: "no-store", signal });
             const body = await response.json();
             if (!response.ok || body?.month !== requestedMonth) throw new Error("PAYABLES_LOAD_FAILED");
-            if (!current()) return;
+            if (!current() || (requestedScope !== null && readWorkBannerScope() !== requestedScope)) return;
             setPayables(body);
+            setPayablesScope(requestedScope);
             setAuxiliaryStatus({ payables: "ready" });
           } catch {
-            if (current()) setAuxiliaryStatus({ payables: "error" });
+            if (current() && (requestedScope === null || readWorkBannerScope() === requestedScope)) setAuxiliaryStatus({ payables: "error" });
           }
         })();
         void (async () => {
@@ -1133,6 +1139,14 @@ function LedgerEntriesContent() {
                   <div className={styles.payableHeading}><h2 id="payable-summary-title">🧾 {vi ? "Tình hình công nợ" : "미납금 현황"} ({vi?`T${Number(month.slice(5,7))}`:`${Number(month.slice(5,7))}월`})</h2><strong aria-label={vi?"Công nợ cuối tháng":"월말 미납"}>{payablesReady ? money(payables.totalOutstanding) : payablesFailed ? (vi ? "Không thể tải" : "조회 실패") : (vi ? "Đang kiểm tra" : "확인 중")} <i aria-hidden>{payableExpanded ? "⌃" : "⌄"}</i></strong></div>
                 </button>
               {payablesFailed && !payableExpanded ? <p role="alert" className={styles.error}>{vi ? "Không thể tải công nợ. Vui lòng tải lại trang." : "미납금을 불러오지 못했습니다. 새로고침해주세요."}</p> : null}
+              {workScope && workScope === payablesScope && isAdmin() && payablesReady && !payablesFailed && month === businessMonth
+                ? <SettlementWorkBanner key={`${workScope}:${month}`} lang={lang} month={month} businessDate={todayKey} parties={payableDisplay.parties}
+                    onOpen={({ partyId, periodKey }) => {
+                      if (readWorkBannerScope() !== workScope || !isAdmin()) return;
+                      const party = payableDisplay.parties.find(row => row.partyId === partyId);
+                      if (party) setPayableParty({ ...party, viewMonth: month, workScope, focusPeriodKey: periodKey });
+                    }} />
+                : null}
               {payableExpanded ? <div className={styles.statusBody} id="payable-summary-body">
               {!payablesReady ? (payablesFailed ? <p role="alert" className={styles.error}>{vi ? "Không thể tải công nợ. Vui lòng tải lại trang." : "미납금을 불러오지 못했습니다. 새로고침해주세요."}</p> : <InventoryLoadingCard lang={lang} inline minHeight={56} label={vi ? "Đang tải công nợ…" : "미납금을 불러오는 중입니다…"} />) : <>
               <PayableMonthTotals summary={payables.summary} vi={vi} />
@@ -1510,12 +1524,14 @@ function LedgerEntriesContent() {
             onConfirmedEdited={async (transactionId, successMessage, financial = true) => {
               const view = editViewRef.current;
               if (view.month !== month || view.selectionId !== selected.id) return;
+              const requestedScope = readWorkBannerScope();
               const controller = new AbortController();
               editRefreshControllerRef.current?.abort();
               editRefreshControllerRef.current = controller;
               const sequence = ++loadRequestSequenceRef.current;
               const current = () => !controller.signal.aborted && sequence === loadRequestSequenceRef.current &&
-                editViewRef.current.version === view.version && editViewRef.current.month === month;
+                editViewRef.current.version === view.version && editViewRef.current.month === month &&
+                readWorkBannerScope() === requestedScope;
               let fresh: LedgerData;
               try {
                 const result = await readEditedLedger<LedgerData, PayablesSummary>(month, financial, controller.signal);
@@ -1523,6 +1539,10 @@ function LedgerEntriesContent() {
                 fresh = result.ledger;
                 setData(fresh);
                 refreshInventoryWork();
+                if (result.payables) {
+                  setPayablesScope(requestedScope);
+                  setAuxiliaryStatus({ month, payables: "ready" });
+                }
                 if (result.payables) setPayables(result.payables);
                 if (financial) bumpInvestmentsVersion();
                 setLoading(false);
@@ -1557,7 +1577,8 @@ function LedgerEntriesContent() {
             }}
           />
         ) : null}
-        {payableParty && data && payables?.month === month && payableParty.viewMonth === month ? (
+        {payableParty && data && payables?.month === month && payableParty.viewMonth === month &&
+          (!payableParty.workScope || (payableParty.workScope === workScope && isAdmin())) ? (
           month === currentMonth()
             ? <PayablePartySheet key={`${month}:${payableParty.partyId}`} lang={lang} party={payableParty} partyEmoji={ledgerPartyEmoji(partnerByLedgerParty.get(payableParty.partyId)?.emoji,payableParty.partnerType)} accounts={businessAccounts} onClose={() => setPayableParty(null)} onPaid={async () => { if (!await load()) throw new Error("PAYMENT_REFRESH_FAILED"); setPayableParty(null); setNotice(vi ? "Đã thanh toán các ngày đã chọn." : "선택 일자의 미납금을 결제했습니다."); }} />
             : <HistoricalPayablePartySheet key={`${month}:${payableParty.partyId}`} lang={lang} month={month} party={payableParty} onClose={() => setPayableParty(null)} />
@@ -2153,7 +2174,7 @@ function PayableDateGroups({rows,lang,selectedDates,onSelectDate,settlement}:{ro
     const collapsed=settlement.collapsed.has(period.key);
     const label=period.kind==="undated"?(vi?"Mua không rõ ngày":"날짜 없는 매입"):`${shortMonthDay(period.start!)}~${shortMonthDay(period.end!)} ${vi?"giao dịch":"거래분"}`;
     const meta=[period.referenceDate?`${vi?"Dự kiến chốt":"예상 기준일"} ${shortMonthDay(period.referenceDate)}(${weekdayShort(period.referenceDate,lang)})`:null,`${period.payableCount}${vi?" khoản":"건"}`,period.carriedFromMonth?(vi?`gồm nợ T${Number(period.carriedFromMonth.slice(5))}`:`${Number(period.carriedFromMonth.slice(5))}월 이월 포함`):null].filter(Boolean).join(" · ");
-    return <section key={period.key} id={`payable-period-${period.key}`} className={`${styles.payablePeriodGroup} ${period.carriedFromMonth?styles.payablePeriodCarried:""}`} data-period-key={period.key}>
+    return <section key={period.key} id={`payable-period-${period.key}`} tabIndex={-1} className={`${styles.payablePeriodGroup} ${period.carriedFromMonth?styles.payablePeriodCarried:""}`} data-period-key={period.key}>
       <div className={styles.payablePeriodHeader}>
         <input type="checkbox" checked={allSelected} aria-checked={allSelected?"true":selection==="some"?"mixed":"false"} aria-label={`${label} ${vi?"chọn tất cả":"전체 선택"}`} onChange={()=>settlement.onSetDates(dates,!allSelected)}/>
         <button type="button" aria-expanded={!collapsed} onClick={()=>settlement.onToggle(period.key)}>
@@ -2216,7 +2237,7 @@ function HistoricalPayablePartySheet({lang,month,party,onClose}:{lang:"ko"|"vi";
 }
 
 function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid }: {
-  lang:"ko"|"vi"; party:PayableParty; partyEmoji:string; accounts:Account[]; onClose:()=>void; onPaid:()=>Promise<void>;
+  lang:"ko"|"vi"; party:PayableParty & {focusPeriodKey?:string}; partyEmoji:string; accounts:Account[]; onClose:()=>void; onPaid:()=>Promise<void>;
 }) {
   const vi=lang==="vi", initial=localTime();
   const [detail,setDetail]=useState<PayableDetail|null>(null),[selectedDates,setSelectedDates]=useState<Set<string>>(()=>new Set()),[accountId,setAccountId]=useState(""),[date,setDate]=useState(initial.slice(0,10)),[time,setTime]=useState(initial.slice(11,16)),[memo,setMemo]=useState(""),[saving,setSaving]=useState(false),[error,setError]=useState("");
@@ -2233,6 +2254,13 @@ function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid 
     onSetDates:(dates,checked)=>setSelectedDates(current=>setDatesSelected(current,dates,checked))}),[party.settlementPolicy,party.settlementPeriods,viewMonth,collapsedPeriods]);
   const loadDetail=useCallback(async()=>{setError("");try{const response=await fetch(`/api/admin/ledger/payables/${party.partyId}`,{cache:"no-store"}),body=await response.json();if(!response.ok)throw new Error(body.code);setDetail(body)}catch{setError(vi?"Không thể tải chi tiết công nợ.":"미납 상세를 불러오지 못했습니다.")}},[party.partyId,vi]);
   useEffect(()=>{void loadDetail()},[loadDetail]);
+  const focusPeriodKey = party.focusPeriodKey;
+  useEffect(() => {
+    if (!detail || !focusPeriodKey) return;
+    const target = document.getElementById(`payable-period-${focusPeriodKey}`);
+    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    target?.focus({ preventScroll: true });
+  }, [detail, focusPeriodKey]);
   const groups=useMemo(()=>groupPayableRows(detail?.payables??[]),[detail]);
   const selectedGroups=groups.filter(group=>selectedDates.has(group.businessDate)),selectedTotal=selectedGroups.reduce((sum,group)=>sum+group.total,0),selectedPayables=selectedGroups.flatMap(group=>group.rows);
   // 부분 지급: amount is allocated oldest-first by buildOldestFirstAllocations(); the preview is exactly what is sent.

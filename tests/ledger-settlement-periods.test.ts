@@ -268,8 +268,9 @@ test("selected-date list renders period headers only for 정기정산, with sele
   assert.match(page, /onSetDates:\(dates,checked\)=>setSelectedDates\(current=>setDatesSelected\(current,dates,checked\)\)/);
   assert.match(page, /<b>\{money\(period\.remainingAmount\)\}<\/b>/);
   assert.match(page, /id=\{`payable-period-\$\{period\.key\}`\}/);
-  // the top summary is term-only now, so there is no jump from it to a group
-  assert.doesNotMatch(page, /focusPeriod|onSelectPeriod/);
+  // The term summary stays passive. The work banner only focuses the existing group.
+  assert.doesNotMatch(read("components/ledger/SettlementPeriodSummary.tsx"), /focusPeriod|onSelectPeriod/);
+  assert.ok(page.includes("target?.focus({ preventScroll: true })"));
   // 거래기간·예상 기준일·건수 stay in each group header (KO/VI)
   assert.match(page, /\$\{shortMonthDay\(period\.start!\)\}~\$\{shortMonthDay\(period\.end!\)\} \$\{vi\?"giao dịch":"거래분"\}/);
   assert.match(page, /\$\{vi\?"Dự kiến chốt":"예상 기준일"\} \$\{shortMonthDay\(period\.referenceDate\)\}/);
