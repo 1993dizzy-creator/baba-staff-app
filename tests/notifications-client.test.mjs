@@ -108,7 +108,7 @@ test('static UI contracts: header kept, bell isolated, center safe, leave work a
   assert.match(layout, /height: "calc\(54px \+ env\(safe-area-inset-top\)\)"/);
   assert.match(layout, /paddingTop: "env\(safe-area-inset-top\)"/);
   assert.match(layout, /onClick=\{handleToggleLanguage\}/);
-  assert.match(layout, /<LeavePendingBanner \/>/);
+  assert.match(layout, /<SharedLeavePendingBanner>\{children\}<\/SharedLeavePendingBanner>/);
   assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);
   assert.ok(layout.indexOf('<NotificationBell />') > layout.indexOf('handleToggleLanguage}'), 'bell sits after the language toggle');
   assert.ok(layout.indexOf('<NotificationBell />') < layout.indexOf('ref={menuRef}'), 'and before the user menu');

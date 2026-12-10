@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { CSSProperties } from "react";
 import Container from "@/components/Container";
+import { AdminWork } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth";
 import { ui } from "@/lib/styles/ui";
@@ -160,6 +161,8 @@ export default function AdminPage() {
         <h1 style={styles.title}>{text.title}</h1>
         <p style={styles.description}>{text.description}</p>
       </section>
+
+      <AdminWork lang={lang} />
 
       {permissionChecked && visibleMenus.length > 0 && (
         <section style={styles.menuList}>

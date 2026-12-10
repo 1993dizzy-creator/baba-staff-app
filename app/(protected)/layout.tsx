@@ -7,7 +7,7 @@ import Link from "next/link";
 import { useLanguage } from "@/lib/language-context";
 import { layoutText } from "@/lib/text/layout";
 import BottomNav from "@/components/BottomNav";
-import { LeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
+import { SharedLeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
 import UserSessionRefresher from "@/components/UserSessionRefresher";
 import NotificationBell from "@/components/notifications/NotificationBell";
 import PushDeviceSync from "@/components/notifications/PushDeviceSync";
@@ -98,6 +98,7 @@ function ProtectedLayoutContent({
     await cleanupPushOnLogout().catch(() => undefined);
     localStorage.removeItem("baba_user");
     resetNotificationSummary();
+    window.dispatchEvent(new Event("baba_user_updated"));
     alert(t.logoutDone);
     router.push("/login");
   };
@@ -303,8 +304,7 @@ function ProtectedLayoutContent({
         </div>
       </header>
 
-      {!pathname.startsWith("/attendance") && <LeavePendingBanner />}
-      {children}
+      <SharedLeavePendingBanner>{children}</SharedLeavePendingBanner>
 
       <BottomNav />
     </div>
