@@ -28,7 +28,7 @@ type ReserveSchedule = { id: number; scheduledMonth: string; scheduledDate: stri
 type Reserve = { id: number; name: string; target_amount: number; target_date: string | null; is_active: boolean; memo: string | null; fund_account_id: number | null; fundAccount: ReserveFundAccount | null; currentAmount: number; remainingAmount: number; entries: ReserveEntry[] | null; recurring: ReserveRecurring | null; pendingSchedule: ReserveSchedule | null; recentSchedules: ReserveSchedule[] | null; targetReached: boolean };
 type EligibleAccount = { id: number; code: string; displayName: string; type: string };
 type ReserveSnapshot = { plans: Array<Reserve & { pendingSchedules?: ReservePendingSchedule[] }>; eligibleAccounts: EligibleAccount[]; pendingSchedulesComplete?: boolean };
-type ReserveRead = { status: "loading" | "ready" | "uncertain" } | { status: "error"; code: string };
+type ReserveRead = { status: "loading" | "ready" | "stale" | "uncertain" } | { status: "error"; code: string };
 type User = { id: number; name?: string; full_name?: string; username?: string };
 type Participant = { id: number; user_id: number; sort_order: number; effective_from: string };
 type OwnerData = { users: User[]; participants: Participant[]; settings: { tracking_start_month?: string; opening_undistributed_profit?: number } | null; policy: { effective_month: string; revision: number; lines: Array<{ participant_id: number; settlement_rate: string }> } | null };
@@ -200,19 +200,20 @@ function LedgerSettingsContent() {
       <PartnerSettingsPanel lang={lang} view={partnerView} onViewChange={view => router.replace(ledgerSettingsHref("partners", view), { scroll: false })} />
     </section> : null}
 
-    {activeTab === "reserves" ? <ScopedReserveSettings month={month} lang={lang} /> : null}
+    <ScopedReserveSettings active={activeTab === "reserves"} month={month} lang={lang} />
   </main></Container>;
 }
 
-function ScopedReserveSettings({ month, lang }: { month: string; lang: "ko" | "vi" }) {
+function ScopedReserveSettings({ active, month, lang }: { active: boolean; month: string; lang: "ko" | "vi" }) {
   const scope = useWorkBannerScope();
   if (scope === null || !isAdmin()) return null;
-  return <ReserveSettings key={scope} scope={scope} month={month} lang={lang} />;
+  return <ReserveSettings key={scope} scope={scope} active={active} month={month} lang={lang} />;
 }
 
 const emptyReserveForm = { name: "", targetAmount: "", targetDate: "", fundAccountId: "", memo: "" };
+const staleReserveCodes = new Set(["NOT_PENDING", "NOT_FOUND", "INVALID_PLAN"]);
 
-function ReserveSettings({ scope, month, lang }: { scope: string; month: string; lang: "ko" | "vi" }) {
+function ReserveSettings({ scope, active, month, lang }: { scope: string; active: boolean; month: string; lang: "ko" | "vi" }) {
   const copy = ledgerSettingsText[lang];
   const workCopy = reserveWorkText[lang];
   const [snapshot, setSnapshot] = useState<ReserveSnapshot | null>(null);
@@ -223,6 +224,8 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
   const [reserveFormOpen, setReserveFormOpen] = useState(false);
   const [reserve, setReserve] = useState(emptyReserveForm);
   const mounted = useRef(false);
+  const activeTab = useRef(false);
+  const refreshOnEntry = useRef(false);
   const readRequest = useRef<AbortController | null>(null);
   const writeInProgress = useRef(false);
   const currentScope = useCallback(() => mounted.current && readWorkBannerScope() === scope, [scope]);
@@ -236,7 +239,8 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
   }, []);
 
   const loadReserves = useCallback(async () => {
-    if (!currentScope()) return;
+    if (!activeTab.current || !currentScope()) return;
+    refreshOnEntry.current = false;
     readRequest.current?.abort();
     const request = new AbortController();
     readRequest.current = request;
@@ -256,10 +260,24 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
     }
   }, [currentScope]);
 
-  useEffect(() => { void loadReserves(); }, [loadReserves]);
+  const openReserveTab = useEffectEvent(() => {
+    if (writeInProgress.current || read.status === "uncertain") return;
+    if (read.status === "stale") setSaveError("");
+    void loadReserves();
+  });
+  useLayoutEffect(() => {
+    if (!active) return;
+    activeTab.current = true;
+    openReserveTab();
+    return () => {
+      activeTab.current = false;
+      refreshOnEntry.current = true;
+      readRequest.current?.abort();
+    };
+  }, [active]);
 
   async function mutate(url: string, body: Record<string, unknown>, method = "POST") {
-    if (read.status !== "ready" || writeInProgress.current || !currentScope()) return false;
+    if (!activeTab.current || read.status !== "ready" || writeInProgress.current || !currentScope()) return false;
     writeInProgress.current = true;
     setSaving(true);
     setSaved(false);
@@ -273,16 +291,26 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
       if (!currentScope()) return false;
       if (!response.ok || result?.ok !== true) {
         if (response.status >= 400 && response.status < 500 && result?.ok === false && typeof result.code === "string") {
-          if (denied) setRead({ status: "error", code: result.code });
-          else setSaveError(result.code);
+          if (denied) {
+            setRead({ status: "error", code: result.code });
+          } else {
+            setSaveError(result.code);
+            if (staleReserveCodes.has(result.code)) {
+              setRead({ status: "stale" });
+            } else if (refreshOnEntry.current && activeTab.current) {
+              // Resume the tab's existing read after the outstanding write returns.
+              void loadReserves();
+            }
+          }
         } else {
           setRead({ status: "uncertain" });
         }
         return false;
       }
       setSaved(true);
-      await loadReserves();
-      return currentScope();
+      setRead({ status: "loading" });
+      void loadReserves();
+      return true;
     } catch {
       if (currentScope()) setRead({ status: "uncertain" });
       return false;
@@ -309,11 +337,11 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
   const work = working ? null : classifyReserveWork(reserves, snapshot?.pendingSchedulesComplete, getBusinessDate());
   const count = work ? work.previous.length + work.current.length : null;
   const details = work && (["previous", "current"] as const).map(period => work[period].length > 0 && <div key={period}>
-    <strong>{workCopy[period]} ? {copy.itemCount(work[period].length)}</strong>
+    <strong>{workCopy[period]} · {copy.itemCount(work[period].length)}</strong>
     <ul>{work[period].map(item => <li key={item.id}>
-      <span>{item.planName} ? {copy.pendingPlanned(monthLabel(item.scheduledMonth), money(item.plannedAmount))}</span>
+      <span>{item.planName} · {copy.pendingPlanned(monthLabel(item.scheduledMonth), money(item.plannedAmount))}</span>
       {item.panelId && <button type="button" className={styles.secondarySmall} onClick={() => {
-        if (!item.panelId || !currentScope() || writeInProgress.current) return;
+        if (!item.panelId || !activeTab.current || !currentScope() || writeInProgress.current) return;
         const panel = document.getElementById(item.panelId);
         panel?.scrollIntoView({ block: "center" });
         panel?.focus({ preventScroll: true });
@@ -321,17 +349,18 @@ function ReserveSettings({ scope, month, lang }: { scope: string; month: string;
     </li>)}</ul>
   </div>);
 
-  return <section className={styles.sectionStack} role="tabpanel">
+  // Keep the write lock and each entry form's request key across Settings tab changes.
+  return <section className={active ? styles.sectionStack : undefined} role="tabpanel" hidden={!active}>
     {saved ? <p role="status" className={styles.notice}>{copy.saved}</p> : null}
-    {saveError ? <p role="alert" className={styles.error}>{copy.saveFailed(saveError)}</p> : null}
+    {saveError ? <p role="alert" className={styles.error}>{copy.saveFailed(saveError)} {read.status === "stale" ? workCopy.refresh : null}</p> : null}
     {read.status === "error" ? <p role="alert" className={styles.error}>{copy.loadFailed(read.code)} {workCopy.refresh}</p> : null}
     {read.status === "uncertain" ? <p role="alert" className={styles.error}>{workCopy.saveUnknown} {workCopy.refresh}</p> : null}
-    <RentManagementPanel lang={lang} eligibleAccounts={eligibleAccounts} />
+    {active ? <RentManagementPanel lang={lang} eligibleAccounts={eligibleAccounts} /> : null}
       <section className={styles.card}><div className={styles.cardHeader}><div><h2>{copy.reserves}</h2></div><button type="button" className={`${styles.secondarySmall} ${styles.reserveAddButton}`} aria-expanded={reserveFormOpen} onClick={() => setReserveFormOpen(value => !value)}>{reserveFormOpen ? copy.closeAdd : copy.addReserve}</button></div>
-      {read.status === "loading" ? <p role="status" className={styles.mutedHelp}>{workCopy.loading}</p> : null}
+      {saving || read.status === "loading" ? <p role="status" className={styles.mutedHelp}>{saving ? workCopy.saving : workCopy.loading}</p> : null}
       {!working && (count === null ? <WorkBanner lang={lang} kind="info" title={workCopy.unavailable} />
         : <WorkBanner lang={lang} kind="pending" title={workCopy.title} count={count}
-          description={work && <>{workCopy.previous} {copy.itemCount(work.previous.length)} ? {workCopy.current} {copy.itemCount(work.current.length)}</>}
+          description={work && <>{workCopy.previous} {copy.itemCount(work.previous.length)} · {workCopy.current} {copy.itemCount(work.current.length)}</>}
           details={details} />)}
       <div className={`${styles.infoPanel} ${styles.compactInfo}`}>{copy.reserveInfo}</div>{reserveFormOpen ? <form className={styles.formGrid} onSubmit={createReserve}><label>{copy.reserveName}<input required className={styles.input} value={reserve.name} onChange={event => setReserve({ ...reserve, name: event.target.value })} /></label><label>{copy.targetAmount}<input required type="number" min="0.001" step="0.001" className={styles.input} value={reserve.targetAmount} onChange={event => setReserve({ ...reserve, targetAmount: event.target.value })} /></label><label>{copy.targetDate}<input type="date" className={styles.input} value={reserve.targetDate} onChange={event => setReserve({ ...reserve, targetDate: event.target.value })} /></label><label>{copy.linkedAccount}<select className={styles.input} value={reserve.fundAccountId} onChange={event => setReserve({ ...reserve, fundAccountId: event.target.value })}><option value="">{copy.unlinked}</option>{eligibleAccounts.map(account => <option key={account.id} value={account.id}>{account.displayName}</option>)}</select></label><label className={styles.spanTwo}>{copy.memo}<input className={styles.input} value={reserve.memo} onChange={event => setReserve({ ...reserve, memo: event.target.value })} /></label><p className={`${styles.infoPanel} ${styles.spanTwo}`}>{copy.createPlanHelp}</p><button className={styles.primary} disabled={working}>{copy.createPlan}</button></form> : null}
       <div className={styles.reserveList}>{reserves.map(row => <ReservePlanCard key={row.id} row={row} month={month} lang={lang} copy={copy} eligibleAccounts={eligibleAccounts} working={working} showPending={read.status === "ready"} savePlan={saveReservePlan} addEntry={addReserveEntry} saveRecurring={saveReserveRecurring} generateSchedule={generateReserveSchedule} resolveSchedule={resolveReserveSchedule} />)}</div></section>
@@ -390,7 +419,7 @@ function ReservePlanCard({ row, month, lang, copy, eligibleAccounts, working, sh
       </section> : null}
       {openSection === "entry" ? <section className={styles.detailBody}>
         <h4>{copy.sectionEntry}</h4>
-        <div className={styles.entryTypes}>{RESERVE_MANUAL_KINDS.map(value => <button type="button" key={value} className={entryKind === value ? styles.entryTypeActive : undefined} onClick={() => { setEntryKind(value); setRequestKey(crypto.randomUUID()); }}>{reserveKindLabel(value, lang)}</button>)}</div>
+        <div className={styles.entryTypes}>{RESERVE_MANUAL_KINDS.map(value => <button type="button" key={value} className={entryKind === value ? styles.entryTypeActive : undefined} disabled={working} onClick={() => { setEntryKind(value); setRequestKey(crypto.randomUUID()); }}>{reserveKindLabel(value, lang)}</button>)}</div>
         <p className={`${inflow ? styles.infoPanel : styles.warningPanel} ${styles.compactDetailInfo}`}>{copy.entryDescriptions[entryKind]} {copy.entryNowHelp}</p>
         <div className={styles.reserveFormGrid}>
           {entryKind === "restore" ? <label className={styles.reserveFullField}>↩️ {copy.restoreTarget}{restorable.length ? <select className={styles.input} value={restoreTarget} onChange={event => setRestoreTarget(event.target.value)}><option value="" />{restorable.map(item => <option key={item.id} value={item.id}>{copy.restoreOption(item.occurredAt.slice(0, 10), money(item.remaining))}</option>)}</select> : <span className={styles.mutedHelp}>{copy.noRestorable}</span>}</label> : null}

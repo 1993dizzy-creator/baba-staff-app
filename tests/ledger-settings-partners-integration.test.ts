@@ -84,14 +84,14 @@ test("D: old /admin/partners URLs redirect into 장부설정 > 거래처 and kee
 
 test("E: each tab loads only its own data and price history stays lazy", () => {
   const loadBasic = settings.slice(settings.indexOf("const loadBasic"), settings.indexOf("const onLoadError"));
-  const loadReserves = settings.slice(settings.indexOf("const loadReserves"), settings.indexOf("useEffect(() => { void loadReserves();"));
+  const loadReserves = settings.slice(settings.indexOf("const loadReserves"), settings.indexOf("const openReserveTab"));
   assert.match(loadBasic, /\/api\/admin\/ledger\?month=/);
   assert.match(loadBasic, /\/api\/admin\/ledger\/owners\?throughMonth=/);
   assert.doesNotMatch(loadBasic, /reserves|partners|price-changes/);
   assert.match(loadReserves, /\/api\/admin\/ledger\/reserves/);
   assert.doesNotMatch(loadReserves, /owners|partners|\?month=/);
   assert.match(settings, /if \(activeTab !== "basic"\) return;/);
-  assert.match(settings, /\{activeTab === "reserves" \? <ScopedReserveSettings/);
+  assert.match(settings, /<ScopedReserveSettings active=\{activeTab === "reserves"\}/);
   // The partner panel is mounted only on its tab and makes one list read; no price history.
   assert.match(settings, /\{activeTab === "partners" \? <section[^>]*>\s*<PartnerSettingsPanel/);
   assert.equal((panel.match(/fetch\("\/api\/admin\/partners", \{ cache: "no-store" \}\)/g) ?? []).length, 1);

@@ -81,10 +81,11 @@ for (const [lang, role] of [["ko", "owner"], ["vi", "master"]]) {
       await reply(0, snapshot());
       await pending.getByText(work.title, { exact: false }).waitFor();
       assert.match(await pending.innerText(), new RegExp(`2${lang === "ko" ? "건" : " mục"}`));
+      assert.match(await pending.innerText(), / · /);
       await pending.locator("button[aria-expanded]").click();
       const details = await pending.locator("li").allTextContents();
       assert.equal(details.length, 2);
-      assert.match(details[0], /2026-11/);
+      assert.match(details[0], /QA Reserve · .*2026-11/);
       assert.match(details[1], /2026-12/);
       assert.doesNotMatch(details.join("\n"), /2027-01/);
       const action = pending.getByRole("button", { name: work.openPanel });
@@ -129,7 +130,7 @@ test("confirmed and skipped work is replaced only by its one successful reread; 
 });
 
 test("old payload, complete zero, permission rejection, and uncertain save remain separate", { skip }, async () => {
-  await runFixture(async ({ page, tab, request, reply, frame, requestCount, pending, copy, work }) => {
+  await runFixture(async ({ page, tab, request, reply, frame, requestCount, switchProfiles, pending, copy, work }) => {
     await request(0, reservesUrl);
     const legacy = snapshot();
     delete legacy.pendingSchedulesComplete;
@@ -156,6 +157,11 @@ test("old payload, complete zero, permission rejection, and uncertain save remai
     await pending.waitFor();
     await page.getByRole("button", { name: copy.confirmAllocation, exact: true }).click();
     await request(4, `${reservesUrl}/schedule/3`, "POST", { action: "confirm" });
+    await tab("partners").click();
+    await tab("reserves").click();
+    await page.getByText(work.saving, { exact: true }).waitFor();
+    await frame();
+    assert.equal(await requestCount(), 5);
     await reply(4, { ok: false, code: "QA_UNCERTAIN" }, 500);
     await page.getByRole("alert").getByText(work.saveUnknown, { exact: false }).waitFor();
     assert.equal(await pending.count(), 0);
@@ -165,6 +171,10 @@ test("old payload, complete zero, permission rejection, and uncertain save remai
     assert.equal(await requestCount(), 5);
     await tab("partners").click();
     await tab("reserves").click();
+    await page.getByRole("alert").getByText(work.saveUnknown, { exact: false }).waitFor();
+    await frame();
+    assert.equal(await requestCount(), 5);
+    await switchProfiles({ id: 2, role: "master" });
     await request(5, reservesUrl);
     await reply(5, snapshot(), 403);
     await page.getByRole("alert").waitFor();
@@ -172,6 +182,125 @@ test("old payload, complete zero, permission rejection, and uncertain save remai
     assert.equal(await page.getByRole("heading", { name: "QA Reserve", exact: true }).count(), 0);
   });
 });
+
+test("manual allocation stays locked during tab reentry and retains the request key after input rejection", { skip }, async () => {
+  await runFixture(async ({ page, request, reply, frame, requestCount, tab, pending, copy, work }) => {
+    await request(0, reservesUrl);
+    await reply(0, snapshot());
+    await page.getByRole("button", { name: copy.sectionEntry, exact: true }).click();
+    const amount = page.getByLabel(`💰 ${copy.amount}`, { exact: true });
+    const submit = page.getByRole("button", { name: copy.recordEntry(reserveKindLabel("extra", "ko")), exact: true });
+    await amount.fill("500");
+    await submit.click();
+    let originalKey;
+    await request(1, `${reservesUrl}/91/entries`, "POST", body => { originalKey = body.requestKey; });
+    await tab("basic").click();
+    await request(2, "/api/admin/ledger?month=2026-12&scope=accounts");
+    await request(3, "/api/admin/ledger/owners?throughMonth=2026-12&mode=settings");
+    await reply(2, { accounts: [] });
+    await reply(3, { users: [], participants: [] });
+    await tab("reserves").click();
+    await page.getByText(work.saving, { exact: true }).waitFor();
+    assert.equal(await pending.count(), 0);
+    assert.equal(await submit.isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: reserveKindLabel("extra", "ko"), exact: true }).isDisabled(), true);
+    assert.equal(await amount.inputValue(), "500");
+    await submit.evaluate(button => button.click());
+    await frame();
+    assert.equal(await requestCount(), 4);
+
+    await reply(1, { ok: false, code: "INVALID_ENTRY" }, 400);
+    await request(4, reservesUrl);
+    await page.getByText(work.loading, { exact: true }).waitFor();
+    assert.equal(await pending.count(), 0);
+    assert.equal(await submit.isDisabled(), true);
+    await reply(4, snapshot());
+    await pending.waitFor();
+    await page.getByRole("alert").getByText(/INVALID_ENTRY/).waitFor();
+    await amount.fill("600");
+    await submit.click();
+    await request(5, `${reservesUrl}/91/entries`, "POST", body => {
+      assert.match(originalKey, /^[a-f0-9-]{36}$/);
+      assert.equal(body.requestKey, originalKey);
+      assert.equal(body.amount, 600);
+    });
+    await reply(5, { ok: true, result: { status: "created" } });
+    await request(6, reservesUrl);
+    await reply(6, snapshot([current]));
+    await pending.waitFor();
+    assert.equal(await amount.inputValue(), "");
+    assert.equal(await requestCount(), 7);
+  });
+});
+
+for (const action of ["confirm", "skip"]) {
+  test(`${action} in flight survives tab reentry and reads once after settlement`, { skip }, async () => {
+    await runFixture(async ({ page, request, reply, frame, requestCount, tab, pending, copy, work }) => {
+      await request(0, reservesUrl);
+      await reply(0, snapshot());
+      const submit = page.getByRole("button", { name: action === "confirm" ? copy.confirmAllocation : copy.skip, exact: true });
+      if (action === "skip") page.once("dialog", dialog => dialog.accept("QA reason"));
+      await submit.click();
+      await request(1, `${reservesUrl}/schedule/3`, "POST", action === "skip" ? { action, reason: "QA reason" } : { action });
+      await tab("partners").click();
+      await tab("reserves").click();
+      await page.getByText(work.saving, { exact: true }).waitFor();
+      await frame();
+      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await pending.count(), 0);
+      assert.equal(await requestCount(), 2);
+      if (action === "skip") await tab("partners").click();
+      await reply(1, { ok: true, result: { status: action === "skip" ? "skipped" : "confirmed" } });
+      if (action === "skip") {
+        await frame();
+        assert.equal(await requestCount(), 2);
+        await tab("reserves").click();
+      }
+      await request(2, reservesUrl);
+      await page.getByText(work.loading, { exact: true }).waitFor();
+      assert.equal(await pending.count(), 0);
+      await reply(2, snapshot([current]));
+      await pending.waitFor();
+      await page.locator("#reserve-schedule-4").waitFor();
+      assert.equal(await requestCount(), 3);
+    });
+  });
+}
+
+for (const code of ["NOT_PENDING", "NOT_FOUND", "INVALID_PLAN"]) {
+  test(`${code} invalidates stale work without optimistic resolution or an automatic request`, { skip }, async () => {
+    await runFixture(async ({ page, request, reply, frame, requestCount, tab, pending, copy, work }) => {
+      await request(0, reservesUrl);
+      await reply(0, snapshot());
+      if (code === "INVALID_PLAN") {
+        await page.getByRole("button", { name: copy.sectionEntry, exact: true }).click();
+        await page.getByLabel(`💰 ${copy.amount}`, { exact: true }).fill("500");
+        await page.getByRole("button", { name: copy.recordEntry(reserveKindLabel("extra", "ko")), exact: true }).click();
+        await request(1, `${reservesUrl}/91/entries`, "POST", body => assert.equal(body.amount, 500));
+      } else {
+        await page.getByRole("button", { name: copy.confirmAllocation, exact: true }).click();
+        await request(1, `${reservesUrl}/schedule/3`, "POST", { action: "confirm" });
+      }
+      await reply(1, { ok: false, code, result: code === "NOT_PENDING" ? { currentStatus: "confirmed" } : {} }, 400);
+      await page.getByRole("alert").getByText(work.refresh, { exact: false }).waitFor();
+      assert.match(await page.getByRole("alert").innerText(), new RegExp(code));
+      assert.equal(await pending.count(), 0);
+      assert.equal(await page.locator("#reserve-schedule-3").count(), 0);
+      assert.equal(await page.getByText(copy.saved, { exact: true }).count(), 0);
+      await page.getByRole("button", { name: copy.sectionPlan, exact: true }).click();
+      assert.equal(await page.getByRole("button", { name: copy.updatePlan, exact: true }).isDisabled(), true);
+      await frame();
+      assert.equal(await requestCount(), 2);
+      await tab("partners").click();
+      await tab("reserves").click();
+      await request(2, reservesUrl);
+      await reply(2, { ...snapshot([]), plans: [] });
+      await page.getByRole("heading", { name: "QA Reserve", exact: true }).waitFor({ state: "detached" });
+      assert.equal(await pending.count(), 0);
+      assert.equal(await requestCount(), 3);
+    });
+  });
+}
 
 test("tab interruption and A–B–A reject delayed results; role downgrade and logout remove work", { skip }, async () => {
   await runFixture(async ({ page, request, reply, frame, requestCount, tab, switchProfiles, pending, copy, work }) => {
@@ -204,6 +333,27 @@ test("tab interruption and A–B–A reject delayed results; role downgrade and 
     await frame();
     assert.equal(await page.getByRole("heading", { name: "Current scope" }).count(), 0);
     assert.equal(await requestCount(), 6);
+  });
+});
+
+test("an outstanding write from the previous account cannot refresh or show a result for the new account", { skip }, async () => {
+  await runFixture(async ({ page, request, reply, frame, requestCount, tab, switchProfiles, pending, copy }) => {
+    await request(0, reservesUrl);
+    await reply(0, snapshot([older], "First account"));
+    await page.getByRole("button", { name: copy.confirmAllocation, exact: true }).click();
+    await request(1, `${reservesUrl}/schedule/3`, "POST", { action: "confirm" });
+    await tab("partners").click();
+    await switchProfiles({ id: 2, role: "master" });
+    await tab("reserves").click();
+    await request(2, reservesUrl);
+    await reply(2, snapshot([current], "Second account"));
+    await pending.waitFor();
+    await reply(1, { ok: true, result: { status: "confirmed" } });
+    await frame();
+    assert.equal(await page.getByRole("heading", { name: "First account" }).count(), 0);
+    assert.equal(await page.getByRole("heading", { name: "Second account" }).count(), 1);
+    assert.equal(await page.getByText(copy.saved, { exact: true }).count(), 0);
+    assert.equal(await requestCount(), 3);
   });
 });
 
