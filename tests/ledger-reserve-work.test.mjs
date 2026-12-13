@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import test from "node:test";
 import { getBusinessDate } from "../lib/common/business-time.ts";
 import { classifyReserveWork, RESERVE_SCHEDULE_READ_LIMIT } from "../lib/ledger/reserve-work.ts";
@@ -9,7 +9,7 @@ const row = (id, month, status = "pending", plan = 91) => ({
   planned_amount: 60_000_000, status,
 });
 
-test("reserve GET adds compact pending rows, including pending beyond recent history, using the same four reads", async () => {
+test("reserve GET adds compact pending rows, including pending beyond recent history, with an independent pending read", async () => {
   const api = settingsApi();
   const [plan] = api.tables.ledger_reserve_plans;
   plan.target_amount = 10_000;
@@ -24,8 +24,8 @@ test("reserve GET adds compact pending rows, including pending beyond recent his
   assert.equal(response.status, 200);
   const raw = await response.text();
   const body = JSON.parse(raw);
-  assert.equal(api.calls.length, 4);
-  assert.equal(api.calls.find(call => call.table === "ledger_reserve_scheduled_allocations").rows, 14);
+  assert.equal(api.calls.length, 5);
+  assert.equal(api.calls.find(call => call.table === "ledger_reserve_scheduled_allocations" && !call.cols.includes("!inner")).rows, 14);
   assert.deepEqual(api.rpcs, []);
   assert.equal(body.pendingSchedulesComplete, true);
   assert.deepEqual(body.plans.map(plan => plan.id), [91, 92]);
@@ -41,21 +41,23 @@ test("reserve GET adds compact pending rows, including pending beyond recent his
   delete body.pendingSchedulesComplete;
   for (const plan of body.plans) delete plan.pendingSchedules;
   const before = Buffer.byteLength(JSON.stringify(body));
-  console.log(`GET fixture wire JSON: ${before} -> ${Buffer.byteLength(raw)} bytes; 4 DB reads`);
+  console.log(`GET fixture wire JSON: ${before} -> ${Buffer.byteLength(raw)} bytes; 5 DB reads`);
 });
 
-test("120-row global cap is unknown even when the visible records have no pending", async () => {
-  const api = settingsApi();
-  api.tables.ledger_reserve_scheduled_allocations = Array.from({ length: RESERVE_SCHEDULE_READ_LIMIT + 1 },
-    (_, i) => i === 0 ? row(1, "2026-01") : row(i + 1, "2026-12", "confirmed"));
-  const response = await api.request("/api/admin/ledger/reserves");
-  const body = await response.json();
-  assert.equal(response.status, 200);
-  assert.equal(api.calls.find(call => call.table === "ledger_reserve_scheduled_allocations").rows, 120);
-  assert.deepEqual(body.plans[0].pendingSchedules, []);
-  assert.equal(body.pendingSchedulesComplete, false);
-  assert.equal(classifyReserveWork(body.plans, body.pendingSchedulesComplete, "2026-12-31"), null);
-});
+for (const size of [119, 120, 121]) {
+  test(`old pending work remains complete with ${size} total rows`, async () => {
+    const api = settingsApi();
+    api.tables.ledger_reserve_scheduled_allocations = Array.from({ length: size },
+      (_, i) => i === 0 ? row(1, "2026-01") : row(i + 1, "2026-12", "confirmed"));
+    const response = await api.request("/api/admin/ledger/reserves");
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(api.calls.find(call => call.table === "ledger_reserve_scheduled_allocations" && !call.cols.includes("!inner")).rows, Math.min(size, 120));
+    assert.equal(body.pendingSchedulesComplete, true);
+    assert.equal(body.plans[0].pendingSchedule.id, 1);
+    assert.equal(classifyReserveWork(body.plans, body.pendingSchedulesComplete, "2026-12-31").previous.length, 1);
+  });
+}
 
 test("work deduplicates schedule IDs, filters by status and active plan, and handles unknown separately from zero", () => {
   const pending = { id: 5, scheduledMonth: "2026-12-01", plannedAmount: 500, status: "pending" };

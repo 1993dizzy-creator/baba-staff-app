@@ -1,6 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
+import { BABA_LOGOUT_STARTED_EVENT, isSessionLogoutInProgress } from "@/lib/auth/session-logout-fence";
 import { getUser } from "@/lib/supabase/auth";
 
 function identity(user: ReturnType<typeof getUser>): string | null {
@@ -18,7 +19,7 @@ const listeners = new Set<() => void>();
 // A local generation prevents A → B → A from reviving A's earlier responses.
 // Server authorization still uses the existing session.
 export function readWorkBannerScope(): string | null {
-  const current = readWorkBannerIdentity();
+  const current = isSessionLogoutInProgress() ? null : readWorkBannerIdentity();
   if (current !== lastIdentity) {
     lastIdentity = current;
     generation++;
@@ -29,6 +30,11 @@ export function readWorkBannerScope(): string | null {
 function notify() {
   readWorkBannerScope();
   listeners.forEach(callback => callback());
+}
+
+function onSessionExpired() {
+  generation++;
+  notify();
 }
 
 function storedIdentity(value: string | null): string | null {
@@ -45,11 +51,12 @@ function onStorage(event: StorageEvent) {
   notify();
 }
 
-function subscribe(callback: () => void) {
+export function subscribeWorkBannerScope(callback: () => void) {
   if (listeners.size === 0) {
     window.addEventListener("storage", onStorage);
     window.addEventListener("baba_user_updated", notify);
-    window.addEventListener("baba_session_expired", notify);
+    window.addEventListener("baba_session_expired", onSessionExpired);
+    window.addEventListener(BABA_LOGOUT_STARTED_EVENT, onSessionExpired);
   }
   listeners.add(callback);
   return () => {
@@ -57,11 +64,12 @@ function subscribe(callback: () => void) {
     if (listeners.size === 0) {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("baba_user_updated", notify);
-      window.removeEventListener("baba_session_expired", notify);
+      window.removeEventListener("baba_session_expired", onSessionExpired);
+      window.removeEventListener(BABA_LOGOUT_STARTED_EVENT, onSessionExpired);
     }
   };
 }
 
 export function useWorkBannerScope() {
-  return useSyncExternalStore(subscribe, readWorkBannerScope, () => null);
+  return useSyncExternalStore(subscribeWorkBannerScope, readWorkBannerScope, () => null);
 }

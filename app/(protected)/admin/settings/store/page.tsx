@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { fenceAdminWorkWrite } from "@/lib/auth/admin-work-history";
 import type { CSSProperties } from "react";
 import ChevronIcon from "@/components/ChevronIcon";
 import Container from "@/components/Container";
@@ -315,7 +316,10 @@ export default function StoreSettingsPage() {
   // Once opened, the notification tab stays mounted (hidden) so unsaved drafts survive tab switches.
   const [notificationsVisited, setNotificationsVisited] = useState(false);
   useEffect(() => {
-    queueMicrotask(() => setCanManageNotifications(isOwnerOrMasterRole(String(getUser()?.role ?? "").trim().toLowerCase())));
+    queueMicrotask(() => {
+      setCanManageNotifications(isOwnerOrMasterRole(String(getUser()?.role ?? "").trim().toLowerCase()));
+      if (new URLSearchParams(window.location.search).get("tab") === "holidays") setTab("holidays");
+    });
   }, []);
   const [data, setData] = useState<ApiData | null>(null);
   const [hours, setHours] = useState<StoreBusinessHour[]>(
@@ -988,7 +992,10 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const t = copy[props.lang];
   const storeToday = getVietnamDateParts();
   const nextYear = storeToday.month >= 11 && storeToday.year < 2100 ? storeToday.year + 1 : null;
-  const [year, setYear] = useState(storeToday.year);
+  const [year, setYear] = useState(() => {
+    const requested = Number(new URLSearchParams(window.location.search).get("year"));
+    return requested === nextYear ? requested : storeToday.year;
+  });
   const selection = useRef({ year });
   const [reads, setReads] = useState<Record<number, HolidayRead>>({});
   const requests = useRef(new Map<number, AbortController>());
@@ -1125,11 +1132,11 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
     notifyHolidayWrites();
 
     try {
-      const response = await fetch(url, {
+      const response = await fenceAdminWorkWrite(() => fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      });
+      }));
       if (currentScope() && requireFreshServerSession(response)) throw new Error("RELOGIN_REQUIRED");
       const payload = await response.json();
       if (!response.ok || payload?.ok !== true) {

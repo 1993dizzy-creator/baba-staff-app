@@ -9,10 +9,10 @@ for(const month of ['2026-08','2026-09','2026-10'])test(`settings real GET handl
  const owners=await request(`/api/admin/ledger/owners?throughMonth=${month}&mode=settings`,4);
  assert.equal(owners.mode,'settings');assert.equal(owners.participants.length,3);assert.equal(owners.users.length,3);
  assert.equal(owners.policy.revision,3);assert.equal(owners.policy.lines.reduce((s,l)=>s+Number(l.settlement_rate),0),1);
- const reserves=await request('/api/admin/ledger/reserves',4);
+ const reserves=await request('/api/admin/ledger/reserves',5);
  assert.equal(reserves.plans[0].currentAmount,10000);assert.equal(reserves.plans[0].remainingAmount,90000);assert.equal(reserves.freeCash,reserves.liquidFunds-reserves.activeReserve);
  assert.equal(reserves.plans[0].fundAccount.id,1);assert.ok(reserves.eligibleAccounts.length>0);
- const partners=await request('/api/admin/partners',8);
+ const partners=await request('/api/admin/partners',9);
  assert.equal(partners.partners.length,2);assert.equal(partners.supplierAliases.filter(a=>a.status==='pending').length,1);
  assert.ok(partners.fundAccounts.every(a=>a.type!=='card_clearing'));assert.deepEqual(api.rpcs,[]);
 });

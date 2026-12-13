@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { fenceAdminWorkWrite } from "@/lib/auth/admin-work-history";
 import { useParams, useRouter } from "next/navigation";
 import Container from "@/components/Container";
 import CandidatePartnerReviewForm from "@/components/CandidatePartnerReviewForm";
@@ -81,7 +82,7 @@ export default function SupplierCandidatePage() {
   async function review(payload: Record<string, unknown>) {
     setBusy(true); setError("");
     try {
-      const response = await fetch(`/api/admin/partners/aliases/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const response = await fenceAdminWorkWrite(() => fetch(`/api/admin/partners/aliases/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }));
       const body = await response.json();
       if (!response.ok) {
         if (body.code === "DUPLICATE_NAME") {
@@ -101,7 +102,7 @@ export default function SupplierCandidatePage() {
     if (!window.confirm(labels.removeConfirm)) return;
     setBusy(true); setError("");
     try {
-      const response = await fetch(`/api/admin/partners/aliases/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "archive" }) });
+      const response = await fenceAdminWorkWrite(() => fetch(`/api/admin/partners/aliases/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "archive" }) }));
       const body = await response.json();
       if (!response.ok) { setError(body.code === "CANDIDATE_IN_USE" ? labels.removeInUse : body.code); return; }
       router.push(ledgerSettingsHref("partners", "pending"));

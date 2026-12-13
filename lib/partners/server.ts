@@ -1,3 +1,4 @@
+import { readCompleteIdPages } from "@/lib/supabase/read-complete-id-pages";
 import "server-only";
 
 import { NextResponse } from "next/server";
@@ -178,9 +179,12 @@ export async function loadPartnerDetailData(partnerId: number) {
 }
 
 export async function loadSupplierAliases() {
-  const [aliasResult, inventoryResult] = await Promise.all([
-    supabaseServer.from("business_partner_supplier_aliases").select("id,supplier_name,status,business_partner_id,first_seen_at,last_seen_at,reviewed_at").order("last_seen_at", { ascending: false }),
+  const columns = "id,supplier_name,status,business_partner_id,first_seen_at,last_seen_at,reviewed_at";
+  const [aliasResult, inventoryResult, pending] = await Promise.all([
+    supabaseServer.from("business_partner_supplier_aliases").select(columns).neq("status", "pending").order("last_seen_at", { ascending: false }),
     supabaseServer.from("inventory").select("supplier,is_active,part,category,category_vi").not("supplier", "is", null),
+    readCompleteIdPages((after, count) => supabaseServer.from("business_partner_supplier_aliases")
+      .select(columns, { count }).eq("status", "pending").gt("id", after).order("id").limit(1000)),
   ]);
   if (aliasResult.error || inventoryResult.error) throw aliasResult.error ?? inventoryResult.error;
   const counts = new Map<string, { total: number; active: number; activeItems: Array<{ part: string | null; category: string | null; categoryVi: string | null }> }>();
@@ -195,7 +199,9 @@ export async function loadSupplierAliases() {
     }
     counts.set(key, current);
   }
-  return (aliasResult.data ?? []).map(row => {
+  const aliases = new Map((aliasResult.data ?? []).map(row => [row.id, row]));
+  for (const row of pending) aliases.set(row.id, row);
+  return [...aliases.values()].sort((a, b) => String(b.last_seen_at).localeCompare(String(a.last_seen_at)) || a.id - b.id).map(row => {
     const usage = counts.get(normalizeSupplierName(row.supplier_name)) ?? { total: 0, active: 0, activeItems: [] };
     return {
       id: Number(row.id), supplierName: row.supplier_name, status: row.status,

@@ -5,6 +5,7 @@ import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 
 const css = readFileSync(new URL("../components/work-banner/WorkBanner.module.css", import.meta.url), "utf8");
 const leaveUrl = "/api/attendance/leave-pending-summary";
+const summaryUrl = "/api/admin/work-summary";
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 
 async function dashboardFixture() {
@@ -15,6 +16,8 @@ async function dashboardFixture() {
       const Protected=require("@/app/(protected)/layout").default;
       const Admin=require("@/app/(protected)/admin/layout").default;
       const Page=require("@/app/(protected)/admin/page").default;
+      const history=require("@/lib/auth/admin-work-history");
+      window.qaStartWrite=()=>history.fenceAdminWorkWrite(()=>new Promise(resolve=>{window.qaFinishWrite=resolve}));
       exports.default=()=>h(Protected,null,window.qa.pathname==="/admin"
         ? h(Admin,null,h(Page)) : h("main",null,"Work"));`,
     "next/link": `const React=require("react"); module.exports=({children,prefetch,...props})=>
@@ -50,10 +53,10 @@ async function setActor(page, user) {
 }
 
 async function settle(page, index, count, status = 200) {
-  await page.waitForFunction(index => window.qa.requests[index], index);
-  await page.evaluate(({ index, count, status }) => window.qa.requests[index].resolve(Response.json(
+  await page.waitForFunction(({ index, leaveUrl }) => window.qa.requests.filter(row => row.url === leaveUrl)[index], { index, leaveUrl });
+  await page.evaluate(({ index, count, status, leaveUrl }) => window.qa.requests.filter(row => row.url === leaveUrl)[index].resolve(Response.json(
     { ok: status === 200, pendingCount: count, oldestWorkDate: "2026-12-09", oldestRecordId: 44 }, { status },
-  )), { index, count, status });
+  )), { index, count, status, leaveUrl });
 }
 
 test("admin home reuses leave at 320px in KO and VI, with no duplicate read or prefetch", options, async () => {
@@ -71,7 +74,7 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       assert.equal(await page.locator('[data-work-banner="pending"]').count(), 1);
       assert.equal(await pending.getByRole("link").getAttribute("href"), "/attendance/leave?date=2026-12-09&recordId=44");
       assert.equal(await pending.getByRole("link").getAttribute("data-prefetch"), "false");
-      const directory = region.locator('[data-work-banner="info"]');
+      const directory = region.locator('[data-work-banner="info"]').filter({ has: page.getByRole("button") });
       const expand = directory.getByRole("button");
       assert.equal(await expand.getAttribute("aria-expanded"), "false");
       await expand.focus();
@@ -81,14 +84,14 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       assert.ok((await links.evaluateAll(nodes => nodes.every(node => node.dataset.prefetch === "false"))));
       assert.ok((await links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")))).includes("/admin/ledger/settings?tab=partners&view=pending"));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url)), [leaveUrl]);
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl]);
       await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
       await settle(page, 1, 1);
       await page.locator('[data-work-banner="pending"]').waitFor();
       await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
       await settle(page, 2, 0);
       await region.locator('[data-work-banner="pending"]').waitFor({ state: "hidden" });
-      assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url)), [leaveUrl, leaveUrl, leaveUrl]);
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl, leaveUrl]);
     }
   } finally { await close(); }
 });
@@ -110,11 +113,11 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
     assert.equal(await pending.count(), 0);
     assert.ok(await page.getByRole("heading", { name: "관리자 메뉴" }).isVisible());
     await failure.getByRole("button", { name: "새로고침" }).click();
-    await page.waitForFunction(() => window.qa.requests[2]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[2]);
     await setActor(page, { id: 2, role: "master" });
-    await page.waitForFunction(() => window.qa.requests[3]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[3]);
     await setActor(page, owner);
-    await page.waitForFunction(() => window.qa.requests[4]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[4]);
     await settle(page, 2, 77);
     await settle(page, 3, 88);
     await settle(page, 4, null);
@@ -126,14 +129,14 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
     await failure.waitFor({ state: "hidden" });
     assert.equal(await pending.count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event("baba_leave_work_changed")));
-    await page.waitForFunction(() => window.qa.requests[6]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[6]);
     await setActor(page, null);
     await settle(page, 6, 9);
     await region.waitFor({ state: "hidden" });
   } finally { await close(); }
 });
 
-test("management links respect role and part without reading work for Manager or Leader", options, async () => {
+test("management links respect role and part and summary only reads on valid admin entries", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     await open(page, { id: 3, role: "manager", part: "bar" });
@@ -153,6 +156,80 @@ test("management links respect role and part without reading work for Manager or
     assert.deepEqual(await urls(), ["/admin/settings/store"]);
     await setActor(page, { id: 4, role: "staff", part: "bar" });
     await region.waitFor({ state: "hidden" });
-    assert.deepEqual(await page.evaluate(() => window.qa.requests), []);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 4);
+  } finally { await close(); }
+});
+
+async function settleSummary(page, index, actor, counts) {
+  await page.waitForFunction(({ index, summaryUrl }) => window.qa.requests.filter(row => row.url === summaryUrl)[index],
+    { index, summaryUrl });
+  await page.evaluate(({ index, summaryUrl, actor, counts }) => {
+    const local = new Date(Date.now() + 7 * 3_600_000);
+    const today = local.toISOString().slice(0, 10);
+    const business = new Date(local.getTime() - 3 * 3_600_000).toISOString().slice(0, 7) + "-01";
+    const keys = ["supplier", "reserves", "bar", "holidays"];
+    const work = Object.fromEntries(keys.map((key, i) => [key, typeof counts[i] === "number"
+      ? { status: "ready", count: counts[i], checkedAt: new Date().toISOString() } : { status: counts[i] }]));
+    window.qa.requests.filter(row => row.url === summaryUrl)[index].resolve(Response.json({
+      ok: true, identity: [actor.id, actor.role, actor.part ?? null], work,
+      dates: { reserveMonth: business, bar: { today }, holidayYear: local.getUTCMonth() >= 10 ? local.getUTCFullYear() + 1 : null },
+    }));
+  }, { index, summaryUrl, actor, counts });
+}
+
+test("integrated banners reject stale A-B-A replies and display prior values only after a fresh failed read", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    const owner = { id: 1, role: "owner" };
+    const other = { id: 2, role: "master" };
+    await open(page, owner, "vi");
+    await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
+    await setActor(page, other);
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url).length === 2, summaryUrl);
+    await setActor(page, owner);
+    await settleSummary(page, 0, owner, [777, 0, 0, "out-of-season"]);
+    await settleSummary(page, 1, other, [888, 0, 0, "out-of-season"]);
+    await settleSummary(page, 2, owner, [13, 0, 0, "out-of-season"]);
+    const pending = page.locator('[data-work-banner="pending"]').filter({ hasText: "Nhà cung cấp" });
+    await pending.waitFor();
+    assert.match(await pending.innerText(), /13/);
+    assert.doesNotMatch(await page.locator("body").innerText(), /777|888/);
+    assert.equal(await pending.getByRole("link").getAttribute("data-prefetch"), "false");
+    await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
+    await pending.waitFor({ state: "hidden" });
+    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await settleSummary(page, 3, owner, ["failed", 2, 0, "out-of-season"]);
+    const prior = page.locator('[data-work-banner="follow-up"]').filter({ hasText: "Nhà cung cấp" });
+    await prior.getByText(/Lần kiểm tra gần nhất/).waitFor();
+    assert.match(await prior.innerText(), /13/);
+    assert.equal(await prior.getByRole("link").count(), 0);
+    assert.equal(await prior.locator("time").count(), 1);
+    await page.getByText(/2 khoản phân bổ dự kiến/).waitFor();
+    await setActor(page, null);
+    await prior.waitFor({ state: "hidden" });
+  } finally { await close(); }
+});
+
+test("reentry while a save is unresolved suppresses the unconfirmed result and does not refetch", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    const owner = { id: 1, role: "owner" };
+    await open(page, owner);
+    await settleSummary(page, 0, owner, [16, 0, 0, "out-of-season"]);
+    const pending = page.locator('[data-work-banner="pending"]').filter({ hasText: "거래처" });
+    await pending.waitFor();
+    await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); void window.qaStartWrite(); });
+    await pending.waitFor({ state: "hidden" });
+    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await settleSummary(page, 1, owner, [16, 0, 0, "out-of-season"]);
+    await page.getByText(/업무 변경 중에는/).waitFor();
+    await page.evaluate(() => window.qaFinishWrite());
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 2);
+    assert.equal(await pending.count(), 0);
+    await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
+    await page.getByText("Work", { exact: true }).waitFor();
+    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await settleSummary(page, 2, owner, [15, 0, 0, "out-of-season"]);
+    await pending.getByText(/15/).waitFor();
   } finally { await close(); }
 });

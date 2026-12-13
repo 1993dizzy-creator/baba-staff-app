@@ -4,6 +4,8 @@ import { fundMovementInScope } from "@/lib/ledger/fund-account-view";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { loadCardRows } from "@/lib/ledger/card-settlement-data";
 import { RESERVE_SCHEDULE_READ_LIMIT } from "@/lib/ledger/reserve-work";
+import { activePendingReserveSchedules } from "@/lib/ledger/reserve-schedules-server";
+import { readCompleteIdPages } from "@/lib/supabase/read-complete-id-pages";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -12,9 +14,10 @@ export async function GET() {
   const auth = await requireLedgerActor();
   if (auth.response) return auth.response;
   try {
-    const [planResult, accountResult, movementResult, scheduleResult] = await Promise.all([
+    const scheduleColumns = "id,reserve_plan_id,scheduled_month,scheduled_date,planned_amount,status,skip_reason,reserve_entry_id,resolved_at";
+    const [planResult, accountResult, movementResult, scheduleResult, pendingRows] = await Promise.all([
       supabaseServer.from("ledger_reserve_plans")
-        .select("id,name,target_amount,target_date,is_active,memo,linked_recurring_plan_id,fund_account_id,recurring_monthly_amount,recurring_day,recurring_start_month,recurring_end_month,recurring_auto_generate,entries:ledger_reserve_entries(id,entry_type,amount,occurred_at,memo,allocation_kind,restores_entry_id,attribution_month)")
+        .select("id,name,target_amount,target_date,is_active,memo,linked_recurring_plan_id,fund_account_id,recurring_monthly_amount,recurring_day,recurring_start_month,recurring_end_month,recurring_auto_generate,entries:ledger_reserve_entries(id,entry_type,amount,occurred_at,memo,allocation_kind,restores_entry_id,attribution_month)", { count: "exact" })
         .eq("is_active", true).order("id"),
       supabaseServer.from("ledger_fund_accounts").select("id,type,code,display_name,is_active,is_business_fund,sort_order").eq("is_active", true).order("sort_order"),
       loadCardRows((from, to) => supabaseServer.from("ledger_movements")
@@ -22,17 +25,39 @@ export async function GET() {
         .eq("transaction.status", "confirmed").order("id").range(from, to))
         .then(data => ({ data, error: null })),
       supabaseServer.from("ledger_reserve_scheduled_allocations")
-        .select("id,reserve_plan_id,scheduled_month,scheduled_date,planned_amount,status,skip_reason,reserve_entry_id,resolved_at")
+        .select(scheduleColumns)
         .order("scheduled_month", { ascending: false }).order("id", { ascending: false }).limit(RESERVE_SCHEDULE_READ_LIMIT),
+      readCompleteIdPages((after, count) => activePendingReserveSchedules(`${scheduleColumns},plan:ledger_reserve_plans!inner()`, { count })
+        .gt("id", after).order("id").limit(1000)),
     ]);
     if (planResult.error || accountResult.error || movementResult.error || scheduleResult.error) throw planResult.error ?? accountResult.error ?? movementResult.error ?? scheduleResult.error;
     const accountById = new Map((accountResult.data ?? []).map((account) => [Number(account.id), account]));
+    if (!Array.isArray(planResult.data) || planResult.count !== planResult.data.length) throw new Error("Incomplete reserve plans");
+    const activeIds = new Set(planResult.data.map(plan => Number(plan.id)));
+    const pendingSchedulesComplete = pendingRows.every(row => activeIds.has(Number(row.reserve_plan_id)));
     const schedulesByPlan = new Map<number, Array<Record<string, unknown>>>();
     for (const row of scheduleResult.data ?? []) {
       const list = schedulesByPlan.get(Number(row.reserve_plan_id)) ?? [];
       list.push(row);
       schedulesByPlan.set(Number(row.reserve_plan_id), list);
     }
+    const pendingByPlan = new Map<number, typeof pendingRows>();
+    for (const row of pendingRows) {
+      const planId = Number(row.reserve_plan_id);
+      const list = pendingByPlan.get(planId) ?? [];
+      list.push(row);
+      pendingByPlan.set(planId, list);
+    }
+    const toSchedule = (row: Record<string, unknown>) => ({
+      id: Number(row.id),
+      scheduledMonth: String(row.scheduled_month),
+      scheduledDate: row.scheduled_date,
+      plannedAmount: Number(row.planned_amount),
+      status: String(row.status),
+      skipReason: row.skip_reason ?? null,
+      reserveEntryId: row.reserve_entry_id == null ? null : Number(row.reserve_entry_id),
+      resolvedAt: row.resolved_at ?? null,
+    });
     const plans = (planResult.data ?? []).map((plan) => {
       const currentAmount = reserveCurrentAmount(plan.entries ?? []);
       const targetAmount = Number(plan.target_amount);
@@ -56,20 +81,10 @@ export async function GET() {
         endMonth: plan.recurring_end_month,
         autoGenerate: Boolean(plan.recurring_auto_generate),
       };
-      const schedules = (schedulesByPlan.get(Number(plan.id)) ?? []).map((row) => ({
-        id: Number(row.id),
-        scheduledMonth: row.scheduled_month,
-        scheduledDate: row.scheduled_date,
-        plannedAmount: Number(row.planned_amount),
-        status: row.status,
-        skipReason: row.skip_reason ?? null,
-        reserveEntryId: row.reserve_entry_id == null ? null : Number(row.reserve_entry_id),
-        resolvedAt: row.resolved_at ?? null,
-      }));
-      const pending = schedules
-        .filter((row) => row.status === "pending")
-        .sort((a, b) => String(a.scheduledMonth).localeCompare(String(b.scheduledMonth)));
-      const pendingSchedule = pending[0] ?? null;
+      const schedules = (schedulesByPlan.get(Number(plan.id)) ?? []).map(toSchedule);
+      const pending = (pendingByPlan.get(Number(plan.id)) ?? []).map(toSchedule)
+        .sort((a, b) => a.scheduledMonth.localeCompare(b.scheduledMonth) || b.id - a.id);
+      const pendingSchedule = pendingSchedulesComplete ? pending[0] ?? null : null;
       const pendingSchedules = pending.map(({ id, scheduledMonth, plannedAmount, status }) => ({ id, scheduledMonth, plannedAmount, status }));
       const targetReached = currentAmount >= targetAmount;
       return { ...plan, entries, currentAmount, remainingAmount, remainingMonths, monthlyRequired, fundAccount, recurring, pendingSchedule, pendingSchedules, recentSchedules: schedules.slice(0, 6), targetReached };
@@ -89,7 +104,6 @@ export async function GET() {
       ))
       .reduce((sum, movement) => sum + Number(movement.amount), 0);
     const activeReserve = plans.reduce((sum, plan) => sum + plan.currentAmount, 0);
-    const pendingSchedulesComplete = Array.isArray(planResult.data) && Array.isArray(scheduleResult.data) && scheduleResult.data.length < RESERVE_SCHEDULE_READ_LIMIT;
     return ledgerJson({ ok: true, plans, eligibleAccounts, liquidFunds, activeReserve, freeCash: liquidFunds - activeReserve, pendingSchedulesComplete });
   } catch (error) {
     console.error("[LEDGER_RESERVES_GET_FAILED]", error);

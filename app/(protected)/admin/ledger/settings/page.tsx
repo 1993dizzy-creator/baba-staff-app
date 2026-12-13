@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { fenceAdminWorkWrite } from "@/lib/auth/admin-work-history";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PartnerSettingsPanel from "@/components/partners/PartnerSettingsPanel";
@@ -283,7 +284,7 @@ function ReserveSettings({ scope, active, month, lang }: { scope: string; active
     setSaved(false);
     setSaveError("");
     try {
-      const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const response = await fenceAdminWorkWrite(() => fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
       if (!currentScope()) return false;
       const denied = response.status === 401 || response.status === 403;
       if (denied) setSnapshot(null);
