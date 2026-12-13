@@ -77,6 +77,7 @@ const summaryCopy = {
     unchecked: "업무 변경 중에는 결과를 확정할 수 없습니다. 메인에 다시 들어오면 확인합니다.",
     previous: "마지막 확인",
     open: "상세 보기",
+    bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
@@ -89,6 +90,7 @@ const summaryCopy = {
     unchecked: "Chưa thể xác nhận trong lúc cập nhật. Quay lại trang chính để kiểm tra.",
     previous: "Lần kiểm tra gần nhất",
     open: "Xem chi tiết",
+    bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
@@ -215,7 +217,7 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
     if (!item) return previous && <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]} description={previous} />;
     if (item.status === "forbidden" || item.status === "out-of-season") return null;
-    const title = key === "holidays" ? `${status.holiday} · ${read.result?.dates.holidayYear}` : t[key];
+    const title = key === "holidays" ? `${status.holiday} · ${read.result?.dates.holidayYear}` : key === "bar" ? status.bar : t[key];
     if (read.result && !dateMatches(key, read.result)) return <WorkBanner key={key} lang={lang} kind="info" title={t[key]} description={status.unread} />;
     if (item.status !== "ready") return <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]}
       description={<>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</>} />;
