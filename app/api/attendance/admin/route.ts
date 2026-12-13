@@ -18,7 +18,10 @@ import {
   attendanceAuthFailure,
   requireAttendanceActor,
 } from "@/lib/attendance/server-api";
-import { resolveAttendanceRecordPolicy } from "@/lib/attendance/policy-resolution-adapter";
+import {
+  createAttendancePolicyDateReads,
+  resolveAttendanceRecordPolicy,
+} from "@/lib/attendance/policy-resolution-adapter";
 import {
   getAdminMissingCheckoutReviewAt,
   isAdminMissingCheckoutReviewAvailable,
@@ -169,6 +172,8 @@ export async function GET(req: Request) {
     }
 
     const now = new Date();
+    // 이 GET 요청 안에서만 같은 work_date의 매장 설정·마감 예외 조회를 공유한다.
+    const dateReads = createAttendancePolicyDateReads();
     const evaluatedCandidates = await Promise.all((candidates ?? []).map(async (record) => {
       const user = usersById.get(record.user_id) ?? null;
       const policy = await resolveAttendanceRecordPolicy({
@@ -179,7 +184,7 @@ export async function GET(req: Request) {
         checkInAt: record.check_in_at,
         checkOutAt: null,
         now: now.toISOString(),
-      });
+      }, dateReads);
       return { record, user, policy };
     }));
     const enrichedRecords = evaluatedCandidates

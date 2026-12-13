@@ -70,9 +70,22 @@ export async function getStoreAttendancePolicy(
   };
 }
 
+export type StoreBusinessDayOverrideRead =
+  | { ok: true; override: StoreBusinessDayOverride | null }
+  | { ok: false };
+
 export async function getStoreBusinessDayOverride(
   businessDate: string
 ): Promise<StoreBusinessDayOverride | null> {
+  const result = await readStoreBusinessDayOverride(businessDate);
+  return result.ok ? result.override : null;
+}
+
+// "예외 없음"(ok, override=null)과 "조회 실패"(ok=false)를 구분해서 돌려준다.
+// 조회 결과를 여러 소비자가 공유하는 경로는 실패를 "예외 없음"으로 퍼뜨리면 안 된다.
+export async function readStoreBusinessDayOverride(
+  businessDate: string
+): Promise<StoreBusinessDayOverrideRead> {
   const { data, error } = await supabaseServer
     .from("store_business_day_overrides")
     .select(
@@ -87,22 +100,25 @@ export async function getStoreBusinessDayOverride(
       businessDate,
       code: error.code,
     });
-    return null;
+    return { ok: false };
   }
-  if (!data) return null;
+  if (!data) return { ok: true, override: null };
 
   return {
-    id: Number(data.id),
-    businessDate: data.business_date,
-    actualCloseTime: normalizeTime(data.actual_close_time, "00:00"),
-    reason: data.reason,
-    state: data.state,
-    createdBy: Number(data.created_by),
-    createdAt: data.created_at,
-    updatedBy: data.updated_by === null ? null : Number(data.updated_by),
-    updatedAt: data.updated_at,
-    cancelledBy:
-      data.cancelled_by === null ? null : Number(data.cancelled_by),
-    cancelledAt: data.cancelled_at,
+    ok: true,
+    override: {
+      id: Number(data.id),
+      businessDate: data.business_date,
+      actualCloseTime: normalizeTime(data.actual_close_time, "00:00"),
+      reason: data.reason,
+      state: data.state,
+      createdBy: Number(data.created_by),
+      createdAt: data.created_at,
+      updatedBy: data.updated_by === null ? null : Number(data.updated_by),
+      updatedAt: data.updated_at,
+      cancelledBy:
+        data.cancelled_by === null ? null : Number(data.cancelled_by),
+      cancelledAt: data.cancelled_at,
+    },
   };
 }

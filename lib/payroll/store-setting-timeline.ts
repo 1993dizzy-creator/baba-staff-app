@@ -23,6 +23,13 @@ export type PayrollStoreSettingTimelineRow = {
   earlyLeaveGraceMinutes: number | null;
 };
 
+// 호출자가 이미 시작한 store_setting_versions 조회를 로더에 넘길 때 쓰는 형태. 로더는
+// 자신의 계산 마지막 날짜가 lastDate와 정확히 같을 때만 사용하고, 다르면 직접 조회한다.
+export type PayrollStoreSettingTimelineRead = {
+  lastDate: string;
+  promise: Promise<{ data: unknown[] | null; error: unknown }>;
+};
+
 export type PayrollAttendancePolicyByDate = {
   revision: number | null;
   lateGraceMinutes: number;

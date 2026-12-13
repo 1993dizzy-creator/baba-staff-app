@@ -12,7 +12,7 @@ test("monthly standing accepts a resolved period while preserving the existing f
   // options widened (Phase 2) to also accept the shared attendancePromise —
   // period/userId acceptance and the resolvePayrollOverviewPeriod fallback
   // are unchanged.
-  assert.match(standing, /options\?: \{ period\?: PayrollOverviewPeriod; userId\?: number; attendancePromise\?: Promise<\{ data: AttendanceRow\[\] \| null; error: unknown \}>; staffCurrent\?: boolean \}/);
+  assert.match(standing, /options\?: \{ period\?: PayrollOverviewPeriod; userId\?: number; attendancePromise\?: Promise<\{ data: AttendanceRow\[\] \| null; error: unknown \}>; settingTimelineRead\?: PayrollStoreSettingTimelineRead; staffCurrent\?: boolean \}/);
   assert.match(standing, /const period = options\?\.period \?\? await resolvePayrollOverviewPeriod\(month\)/);
   assert.match(standing, /const calculationEndDate = options\?\.staffCurrent && currentBusinessDate\.startsWith\(`\$\{month\}-`\)\s*\? currentBusinessDate : period\.calculationEndDate/);
   assert.match(standing, /return \{ asOfDate: options\?\.staffCurrent \? lastDate \?\? period\.asOfDate : period\.asOfDate, users, standings \}/);
@@ -25,7 +25,7 @@ test("payroll overview overlaps adjustments with period resolution and shares th
   assert.match(overview, /void adjustmentPromise\.catch\(\(\)=>undefined\)/);
   // Phase 2: standing now also receives the shared attendancePromise, still
   // invoked directly from period (not chained off snapshotPromise).
-  assert.match(overview, /loadMonthlyAttendanceStandings\(month,\{period,userId:options\?\.userId,attendancePromise\}\)/);
+  assert.match(overview, /loadMonthlyAttendanceStandings\(month,\{period,userId:options\?\.userId,attendancePromise,settingTimelineRead\}\)/);
   assert.equal((overview.match(/resolvePayrollOverviewPeriod\(month\)/g) ?? []).length, 1);
 });
 
