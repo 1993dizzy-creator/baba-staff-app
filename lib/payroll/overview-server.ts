@@ -5,6 +5,7 @@ import { loadPayrollMonthSnapshot, payrollMonthDates, resolvePayrollOverviewPeri
 import { buildPayrollOverviewEmployee, buildPayrollOverviewSummary, type PayrollMonthlyAdjustment } from "@/lib/payroll/overview";
 import { buildPayrollOverviewProjectedSummary } from "@/lib/payroll/overview-projection";
 import { loadMonthlyAttendanceStandings } from "@/lib/attendance/monthly-standing-server";
+import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContextsRead } from "@/lib/attendance/early-leave-review-server";
 import { loadAttendanceBonusVersions } from "@/lib/payroll/attendance-bonus-server";
 import { qualifiesForAttendanceBonus, selectAttendanceBonusEligibilityAt, selectAttendanceBonusPolicyAt } from "@/lib/payroll/attendance-bonus";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
@@ -47,7 +48,11 @@ export async function loadPayrollOverview(month: string,options?:{userId?:number
   const settingLastDate=period.calculationEndDate?payrollMonthDates(month).filter(date=>date<=(period.calculationEndDate as string)).at(-1):undefined;
   const settingTimelineRead:PayrollStoreSettingTimelineRead|undefined=settingLastDate?{lastDate:settingLastDate,promise:Promise.resolve(supabaseServer.from("store_setting_versions").select("id,revision,effective_from_business_date,store_attendance_policies(late_grace_minutes,early_leave_grace_minutes),store_business_hours(weekday,is_closed,open_time,close_time)").eq("state","active").lte("effective_from_business_date",settingLastDate).order("effective_from_business_date",{ascending:true}).order("id",{ascending:true}))}:undefined;
   if(settingTimelineRead)void settingTimelineRead.promise.catch(()=>undefined);
-  const snapshotPromise=loadPayrollMonthSnapshot(month,{calculationEndDate:period.calculationEndDate,userId:options?.userId,attendancePromise,settingTimelineRead});
+  // Shared attendance_early_leave_contexts_v1 read over the same date range. Whether
+  // the RPC runs at all stays decided inside loadEarlyLeaveReviewContexts.
+  const earlyLeaveContextsRead:EarlyLeaveReviewContextsRead|undefined=settingLastDate?{start:`${month}-01`,end:settingLastDate,userId:options?.userId,promise:loadEarlyLeaveReviewContexts(`${month}-01`,settingLastDate,options?.userId)}:undefined;
+  if(earlyLeaveContextsRead)void earlyLeaveContextsRead.promise.catch(()=>undefined);
+  const snapshotPromise=loadPayrollMonthSnapshot(month,{calculationEndDate:period.calculationEndDate,userId:options?.userId,attendancePromise,settingTimelineRead,earlyLeaveContextsRead});
   // Fires as soon as snapshot resolves successfully — before standing/bonus/
   // adjustments are awaited below — so a caller (the overview route) can
   // start snapshot-only work (meal allowance) without waiting for the rest
@@ -59,7 +64,7 @@ export async function loadPayrollOverview(month: string,options?:{userId?:number
   // original snapshotPromise's rejection is untouched and still propagates.
   const onSnapshotReady=options?.onSnapshotReady;
   if(onSnapshotReady){void snapshotPromise.then(snapshot=>{onSnapshotReady({snapshot,period});}).catch(()=>undefined);}
-  const attendanceStandingPromise=loadMonthlyAttendanceStandings(month,{period,userId:options?.userId,attendancePromise,settingTimelineRead});
+  const attendanceStandingPromise=loadMonthlyAttendanceStandings(month,{period,userId:options?.userId,attendancePromise,settingTimelineRead,earlyLeaveContextsRead});
   const bonusVersionsPromise=snapshotPromise.then(snapshot=>
     loadAttendanceBonusVersions(month,snapshot.employees.map(employee=>employee.userId)),
   );

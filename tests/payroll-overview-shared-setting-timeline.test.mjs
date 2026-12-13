@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp, createDatabase, settingVersion } from './helpers/request-read-fixture.mjs';
 
-const SETTINGS = 'store_setting_versions';
+const SETTINGS = 'store_setting_versions', EARLY = 'attendance_early_leave_contexts_v1';
 const plain = value => JSON.parse(JSON.stringify(value, (_, item) => item instanceof Map ? [...item] : item));
 const addDay = date => new Date(Date.parse(`${date}T00:00:00Z`) + 864e5).toISOString().slice(0, 10);
 const VERSIONS = () => [
@@ -14,7 +14,14 @@ const VERSIONS = () => [
   settingVersion(6, '2026-12-20', { late: 60, early: 60, closed: [0, 1, 2] }), // scheduled for later
 ];
 
-function fixture({ now, versions = VERSIONS(), root, ...options }) {
+// Early checkouts (45 raw minutes): odd ids are already decided, even ids still need a review.
+const contextsOf = (attendance, start, end, userId) => attendance.filter(row => row.check_out_at && row.work_date >= start && row.work_date <= end && (userId === null || row.user_id === userId)).map(row => {
+  const raw = row.early_leave_minutes; const selection = raw > 10 && row.id % 2 ? (row.id % 3 ? 'use_raw' : 'use_effective') : null;
+  return { id: row.id, user_id: row.user_id, work_date: row.work_date, rawEarlyLeaveMinutes: raw, earlyLeaveGraceMinutes: 10, effectiveEarlyLeaveMinutes: Math.max(0, raw - 10),
+    normalCheckoutThresholdAt: `${row.work_date}T18:00:00+00:00`, earlyLeaveSelection: selection, earlyLeaveReviewRequired: raw > 10 && selection === null };
+});
+
+function fixture({ now, versions = VERSIONS(), earlyLeaveContexts, root, ...options }) {
   const people = [[1, 'monthly', 'minute', 9000000], [2, 'monthly', 'fixed_monthly', 12000000], [3, 'hourly', 'minute', 30000], [4, 'monthly', 'minute', 8000000]];
   const attendance = []; let id = 0;
   for (let date = '2026-10-01'; date <= '2026-12-12'; date = addDay(date)) for (const [userId] of people) {
@@ -31,7 +38,11 @@ function fixture({ now, versions = VERSIONS(), root, ...options }) {
     attendance_records: attendance, attendance_record_manual_overrides: [{ attendance_record_id: 3, override_metric: 'late', override_action: 'normalize', revoked_at: null }],
     payroll_contract_versions: people.map(([userId, payType, basis, salary]) => ({ id: userId, user_id: userId, pay_type: payType, calculation_basis: basis, base_salary: salary, fixed_raise_amount: 0, standard_workdays: 26, standard_minutes_per_day: 540, time_block_minutes: 1, rounding_mode: 'none', late_adjustment_mode: 'separate', early_leave_adjustment_mode: 'separate', overtime_mode: 'ignore', paid_leave_mode: 'unpaid', effective_from: '2026-08-01', effective_to: null, revision: 1 })),
     employee_work_schedule_versions: people.map(([userId]) => ({ id: userId, user_id: userId, start_time: '16:00:00', end_time: '01:00:00', unpaid_break_minutes: 0, effective_from: '2026-08-01', effective_to: null, revision: 1, change_reason: null })),
-    [SETTINGS]: versions, store_holidays: [], employee_level_program_versions: [], payroll_part_time_extra_work_decisions: [],
+    [SETTINGS]: versions,
+    // Single-day group = automatic 200%; of the two-day group only the selected day pays a premium.
+    store_holidays: [['2026-11-05', 'ONE', null], ['2026-11-12', 'PAIR', 2], ['2026-11-13', 'PAIR', null], ['2026-12-03', 'DEC', null]].map(([date, group, multiplier], index) => ({ id: index + 1, calendar_year: 2026, holiday_date: date, holiday_code: `H${index}`,
+      name_ko: 'QA', name_vi: 'QA', holiday_group: group, is_paid_holiday: true, is_employer_selected: false, store_holiday_operation_policies: multiplier ? { internal_pay_multiplier: multiplier } : null })),
+    employee_level_program_versions: [], payroll_part_time_extra_work_decisions: [],
     payroll_insurance_setting_versions: [{ id: 1, user_id: 1, is_enrolled: true, insurance_base_amount: 5000000, effective_month: '2026-08-01', revision: 1, created_by: 1, created_at: 'x', note: null }],
     payroll_settings: [{ id: 1, employee_insurance_rate_bp: 1050, employer_insurance_rate_bp: 2150, director_insurance_enabled: false, director_insurance_user_id: null, director_insurance_base_amount: 0, director_insurance_rate_bp: 0, director_employee_insurance_rate_bp: 0, late_major_threshold_minutes: 20, late_minor_penalty_minutes: 60, late_major_penalty_rate_bp: 5000, unauthorized_absence_penalty_days: 2, updated_at: 'x' }],
     payroll_monthly_adjustments: [{ id: 1, user_id: 1, kind: 'addition', category: 'bonus', amount: 100000, business_date: '2026-11-05', reason: 'qa', note: null, source_type: 'manual', source_key: null, created_at: 'x', cancelled_at: null, cancelled_by: null, cancellation_reason: null, payroll_month: '2026-11-01' }],
@@ -43,7 +54,7 @@ function fixture({ now, versions = VERSIONS(), root, ...options }) {
   const db = createDatabase({ tables, rpc: {
     // Cutoff 03:00 in UTC+7.
     store_business_date_for_timestamp_v1: ({ p_timestamp }) => new Date(Date.parse(p_timestamp) + 4 * 36e5).toISOString().slice(0, 10),
-    attendance_early_leave_contexts_v1: () => [], payroll_first_month_policies_v1: () => [],
+    [EARLY]: earlyLeaveContexts ?? (({ p_start, p_end, p_user_id }) => contextsOf(attendance, p_start, p_end, p_user_id)), payroll_first_month_policies_v1: () => [],
   }, ...options });
   const load = createApp({ db, root, now: () => now });
   return { db, tables, load, overview: (month, opts) => load('lib/payroll/overview-server.ts').loadPayrollOverview(month, opts) };
@@ -63,17 +74,22 @@ async function assertSameAsIndependentLoaders(options, month, userId) {
   const request = ({ db }) => db.calls.filter(call => call.name === SETTINGS).map(({ columns, filters, orders }) => ({ columns, filters, orders: orders.map(order => order) }));
   const [mine] = request(shared), theirs = request(alone);
   for (const other of theirs) assert.deepEqual(mine, other);
-  return { overview, shared: shared.db.count(SETTINGS), alone: alone.db.count(SETTINGS) };
+  const contexts = ({ db }) => db.calls.filter(call => call.name === EARLY).map(call => call.args);
+  for (const other of contexts(alone)) assert.deepEqual(contexts(shared)[0], other);
+  return { overview, shared: shared.db.count(SETTINGS), alone: alone.db.count(SETTINGS), sharedEarly: contexts(shared).length, aloneEarly: contexts(alone).length };
 }
 
 for (const [label, month, now, userId, expected] of [
   ['current month, all staff', '2026-12', NOW, undefined, 1], ['past month with revisions changing mid-month, all staff', '2026-11', NOW, undefined, 1],
   ['past month on one revision', '2026-10', NOW, undefined, 1], ['past month, one employee', '2026-11', NOW, 1, 1], ['current month, one employee', '2026-12', NOW, 3, 1],
+  ['month before the early-leave review policy', '2026-08', NOW, undefined, 1],
   ['future month', '2027-01', NOW, undefined, 0], ['first business day: nothing to calculate', '2026-12', '2026-12-01T20:00:00+07:00', undefined, 0],
   ['second business day', '2026-12', '2026-12-02T20:00:00+07:00', undefined, 1],
-]) test(`${label}: settings history read ${expected}x, results equal the independent loaders`, async () => {
+]) test(`${label}: settings history read ${expected}x, early-leave contexts shared, results equal the independent loaders`, async () => {
   const result = await assertSameAsIndependentLoaders({ now }, month, userId);
   assert.equal(result.shared, expected); assert.equal(result.alone, expected * 2);
+  // The early-leave review policy starts 2026-09-01; the loader itself still decides that.
+  const early = month < '2026-09' ? 0 : expected; assert.deepEqual([result.sharedEarly, result.aloneEarly], [early, early * 2]);
   if (expected) assert.ok(result.overview.employees.length > 0 && result.overview.snapshot.sourceSnapshot.storeSettingRevisions.length > 0);
 });
 
@@ -85,6 +101,47 @@ test('revision selection: cancelled and later versions are excluded, and the hig
 test('empty settings and a missing attendance policy keep their existing results', async () => {
   assert.deepEqual([...(await assertSameAsIndependentLoaders({ now: NOW, versions: [] }, '2026-11')).overview.snapshot.sourceSnapshot.storeSettingRevisions], []);
   await assertSameAsIndependentLoaders({ now: NOW, versions: [settingVersion(1, '2026-07-01', { policy: false })] }, '2026-11');
+});
+
+test('the fixture really contains undecided and decided early leaves and holiday premiums', async () => {
+  const { overview } = await assertSameAsIndependentLoaders({ now: NOW }, '2026-11');
+  const employees = overview.snapshot.employees; const items = employees.flatMap(employee => employee.items);
+  assert.ok(employees.flatMap(employee => employee.reviews).some(review => review.warningCode === 'EARLY_LEAVE_REVIEW_REQUIRED'));
+  assert.ok(items.some(item => item.category === 'early_leave_deduction' && item.amount > 0));
+  const premiums = items.filter(item => item.category === 'holiday_work_premium');
+  assert.deepEqual([...new Set(premiums.map(item => item.businessDate))].sort(), ['2026-11-05', '2026-11-12']); assert.ok(premiums.every(item => item.amount > 0));
+});
+
+test('no early-leave contexts: still one read and the existing results', async () => {
+  const result = await assertSameAsIndependentLoaders({ now: NOW, earlyLeaveContexts: () => [] }, '2026-11');
+  assert.deepEqual([result.sharedEarly, result.aloneEarly], [1, 2]);
+});
+
+test('a failed early-leave read fails the overview with the existing error, once, with no unhandled rejection', async () => {
+  const unhandled = []; const listen = error => unhandled.push(error); process.on('unhandledRejection', listen);
+  try {
+    const f = fixture({ now: NOW, fail: call => call.name === EARLY ? { code: '57014', message: 'timeout' } : null });
+    await assert.rejects(f.overview('2026-11'), /^Error: EARLY_LEAVE_REVIEW_READ_FAILED:57014$/);
+    await new Promise(done => setTimeout(done, 20));
+    assert.equal(f.db.count(EARLY), 1); assert.deepEqual(unhandled, []);
+  } finally { process.off('unhandledRejection', listen); }
+});
+
+test('shared early-leave contexts are separate copies, and any different argument reads directly', async () => {
+  const f = fixture({ now: NOW }); const { loadEarlyLeaveReviewContexts: read } = f.load('lib/attendance/early-leave-review-server.ts');
+  const range = ['2026-11-01', '2026-11-30']; const shared = { start: range[0], end: range[1], userId: undefined, promise: read(...range) };
+  const [a, b] = await Promise.all([read(...range, undefined, shared), read(...range, undefined, shared)]);
+  assert.equal(f.db.count(EARLY), 1); const original = plain(b); const [id] = a.keys(); assert.ok(Object.values(b.get(id)).every(value => value === null || typeof value !== 'object'));
+  a.get(id).earlyLeaveReviewRequired = 'changed'; a.delete([...a.keys()][1]); assert.deepEqual(plain(b), original); assert.deepEqual(plain(await shared.promise), original);
+  for (const args of [['2026-11-02', range[1]], [range[0], '2026-11-29'], [...range, 1]]) { const before = f.db.count(EARLY); await read(...args, ...(args.length === 2 ? [undefined] : []), shared); assert.equal(f.db.count(EARLY), before + 1); }
+});
+
+test('staffCurrent and independent loader calls keep their own early-leave read', async () => {
+  const f = fixture({ now: NOW }); const { loadMonthlyAttendanceStandings } = f.load('lib/attendance/monthly-standing-server.ts');
+  const foreign = { start: '2026-12-01', end: '2026-12-12', userId: undefined, promise: Promise.reject(new Error('must not be used')) }; foreign.promise.catch(() => {});
+  await loadMonthlyAttendanceStandings('2026-12', { staffCurrent: true, earlyLeaveContextsRead: foreign });
+  await loadMonthlyAttendanceStandings('2026-12'); await loadMonthlyAttendanceStandings('2026-12', { userId: 1, earlyLeaveContextsRead: foreign });
+  assert.deepEqual(f.db.calls.filter(call => call.name === EARLY).map(call => [call.args.p_end, call.args.p_user_id]), [['2026-12-13', null], ['2026-12-12', null], ['2026-12-12', 1]]);
 });
 
 test('a failed settings read fails the overview as before, once, with no unhandled rejection', async () => {

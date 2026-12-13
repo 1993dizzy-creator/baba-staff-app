@@ -47,11 +47,11 @@ const simplify = response => response.body.unresolvedOpenRecords.map(row => ({ i
 async function quiet(run) { const warn = console.warn, seen = []; console.warn = (...args) => seen.push(args[0]); try { return { value: await run(), seen }; } finally { console.warn = warn; } }
 
 for (const [size, dates] of [[0, DAYS], [1, DAYS], [5, DAYS], [5, DAYS.slice(1, 2)], [10, DAYS.slice(0, 3)], [10, DAYS], [18, DAYS], [18, DAYS.slice(2, 3)]]) {
-  test(`${size} open records over ${new Set(dates).size} date(s): store-wide reads run once per date, schedules once per employee, same result`, async () => {
+  test(`${size} open records over ${new Set(dates).size} date(s): settings run once per date, close overrides and schedules once per employee, same result`, async () => {
     const f = fixture({ size, dates }); const response = await f.get();
     const days = Math.min(size, dates.length);
     assert.equal(response.status, 200);
-    assert.deepEqual([f.db.count(OVERVIEW), f.db.count(OVERRIDES), f.db.count(SCHEDULES), f.db.count('store_attendance_policies')], [days, days, size, 0]);
+    assert.deepEqual([f.db.count(OVERVIEW), f.db.count(OVERRIDES), f.db.count(SCHEDULES), f.db.count('store_attendance_policies')], [days, size, size, 0]);
     assert.deepEqual(new Set(f.db.calls.filter(call => call.name === OVERVIEW).map(call => call.args.p_business_date)), new Set(dates.slice(0, days)));
     assert.deepEqual(simplify(response), await reference({ size, dates }));
     assert.equal(response.body.unresolvedOpenRecords.length, size);
@@ -66,16 +66,30 @@ test('each date keeps its own revision, hours and real close override; a cancell
   assert.equal(new Date(review(102)).toISOString(), '2026-12-05T19:30:00.000Z'); // revision 2, close 02:00
 });
 
-test('an override read failure stays with the employee who hit it; the others make their own single read', async () => {
-  const date = DAYS.slice(1, 2); let failures = 0;
-  const f = fixture({ size: 5, dates: date, fail: call => call.name === OVERRIDES && call.nth === 1 && ++failures ? { code: '57014', message: 'timeout' } : null });
+test('an override read failure stays with the employee who hit it; everyone else already has their own read', async () => {
+  const date = DAYS.slice(1, 2);
+  const f = fixture({ size: 5, dates: date, fail: call => call.name === OVERRIDES && call.nth === 1 ? { code: '57014', message: 'timeout' } : null });
   const { value: response, seen } = await quiet(f.get);
-  assert.equal(response.status, 200); assert.equal(failures, 1);
+  assert.equal(response.status, 200);
   assert.deepEqual(seen, ['[BUSINESS_DAY_OVERRIDE_UNAVAILABLE]']);
-  assert.equal(f.db.count(OVERRIDES), 5); // never above the previous one-per-employee count
+  assert.equal(f.db.count(OVERRIDES), 5);
   assert.equal(f.db.count(OVERVIEW), 1);
   const reviews = simplify(response).map(row => new Date(row.review).toISOString());
   assert.deepEqual(reviews, ['2026-12-04T18:30:00.000Z', ...Array(4).fill('2026-12-04T15:45:00.000Z')]);
+});
+
+for (const [label, dates, slow] of [
+  ['the first read only', DAYS.slice(1, 2), call => call.nth === 1], ['every read', DAYS.slice(1, 2), () => true],
+  ['every read over five dates', DAYS, () => true], ['one date out of three', DAYS.slice(0, 3), call => call.filters.includes(`business_date.eq.${DAYS[1]}`)],
+]) test(`override timeout on ${label}: no per-employee read ever waits for another one to finish`, async () => {
+  const perEmployee = [OVERRIDES, SCHEDULES]; let finished = 0; const startedLate = []; const hit = call => call.name === OVERRIDES && slow(call);
+  const f = fixture({ size: 18, dates, fail: call => hit(call) ? { code: '57014', message: 'timeout' } : null, latency: call => {
+    if (perEmployee.includes(call.name) && finished) startedLate.push(call.name);
+    if (!hit(call)) return 0; setTimeout(() => { finished++; }, 30); return 35; } });
+  const { value: response, seen } = await quiet(f.get);
+  assert.equal(response.status, 200); assert.ok(finished > 0); assert.deepEqual(startedLate, []);
+  assert.deepEqual([f.db.count(OVERRIDES), f.db.count(SCHEDULES), f.db.count(OVERVIEW)], [18, 18, dates.length]);
+  assert.equal(seen.length, finished);
 });
 
 test('a persistent override failure falls back exactly like the unshared path without extra retries', async () => {
@@ -104,7 +118,7 @@ test('missing settings use the default settings, and a missing attendance policy
 test('nothing is shared between concurrent requests, and the next request sees changed settings', async () => {
   const f = fixture({ size: 6, dates: DAYS.slice(4) });
   const [a, b] = await Promise.all([f.get(), f.get()]);
-  assert.deepEqual(a, b); assert.equal(f.db.count(OVERVIEW), 2); assert.equal(f.db.count(OVERRIDES), 2);
+  assert.deepEqual(a, b); assert.equal(f.db.count(OVERVIEW), 2); assert.equal(f.db.count(OVERRIDES), 12);
   f.tables.store_setting_versions.push(settingVersion(3, DAYS[4], { close: '23:00' }));
   const changed = await f.get();
   assert.notEqual(simplify(changed)[0].review, simplify(a)[0].review);

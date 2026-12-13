@@ -1,5 +1,5 @@
 import "server-only";
-import { loadEarlyLeaveReviewContexts } from "./early-leave-review-server";
+import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContextsRead } from "./early-leave-review-server";
 
 import { classifyMonthlyAttendanceDay, evaluateMonthlyAttendanceStanding, resolveAttendanceStoreClosed, type MonthlyAttendanceStanding } from "./monthly-standing";
 import { supabaseServer } from "@/lib/supabase/server";
@@ -22,7 +22,7 @@ export type MonthlyStandingUser = {
 
 export async function loadMonthlyAttendanceStandings(
   month: string,
-  options?: { period?: PayrollOverviewPeriod; userId?: number; attendancePromise?: Promise<{ data: AttendanceRow[] | null; error: unknown }>; settingTimelineRead?: PayrollStoreSettingTimelineRead; staffCurrent?: boolean },
+  options?: { period?: PayrollOverviewPeriod; userId?: number; attendancePromise?: Promise<{ data: AttendanceRow[] | null; error: unknown }>; settingTimelineRead?: PayrollStoreSettingTimelineRead; earlyLeaveContextsRead?: EarlyLeaveReviewContextsRead; staffCurrent?: boolean },
 ): Promise<{
   asOfDate: string;
   users: MonthlyStandingUser[];
@@ -48,7 +48,7 @@ export async function loadMonthlyAttendanceStandings(
   const baseScheduleQuery = supabaseServer.from("employee_work_schedule_versions").select("id,user_id,start_time,end_time,unpaid_break_minutes,effective_from,effective_to,revision,change_reason").lte("effective_from", end).or(`effective_to.is.null,effective_to.gte.${start}`);
   const scheduleQuery = options?.userId === undefined ? baseScheduleQuery : baseScheduleQuery.eq("user_id", options.userId);
   const [earlyLeaveContexts, userResult, attendanceResult, scheduleResult, settingResult, holidayResult] = await Promise.all([
-    loadEarlyLeaveReviewContexts(start, lastDate ?? "2026-01-01", options?.userId),
+    loadEarlyLeaveReviewContexts(start, lastDate ?? "2026-01-01", options?.userId, options?.earlyLeaveContextsRead),
     userQuery,
     attendanceQuery,
     scheduleQuery,

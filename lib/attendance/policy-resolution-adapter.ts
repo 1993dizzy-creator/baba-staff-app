@@ -5,10 +5,8 @@ import { fallbackStoreSetting } from "@/lib/store-settings/fallback";
 import {
   getStoreAttendancePolicy,
   getStoreBusinessDayOverride,
-  readStoreBusinessDayOverride,
-  type StoreBusinessDayOverrideRead,
 } from "@/lib/store-settings/attendance-server";
-import type { StoreBusinessDayOverride, StoreSetting, StoreSettingsOverview } from "@/lib/store-settings/types";
+import type { StoreSetting, StoreSettingsOverview } from "@/lib/store-settings/types";
 import {
   buildAdminAttendancePolicyInput,
   selectActiveScheduleVersion,
@@ -45,17 +43,17 @@ function readSettingsOverview(workDate: string) {
 
 export type AttendancePolicyDateReads = {
   settingsOverview(workDate: string): Promise<Awaited<ReturnType<typeof readSettingsOverview>>>;
-  businessDayOverride(workDate: string): Promise<StoreBusinessDayOverride | null>;
 };
 
-// 여러 직원을 한 번에 판정하는 읽기 전용 목록에서, 직원과 무관하고 workDate에만 의존하는
-// 두 조회(매장 설정 overview, 마감 예외)를 날짜별 1회로 줄인다. 반드시 요청 처리 함수
-// 안에서 생성해 그 요청에서만 쓴다 — 모듈 전역에 두거나 저장(POST) 경로에 넘기지 않는다.
+// 여러 직원을 한 번에 판정하는 읽기 전용 목록에서, 직원과 무관한 매장 설정 overview 조회를
+// 날짜별 1회로 줄인다. 반드시 요청 처리 함수 안에서 생성해 그 요청에서만 쓴다 — 모듈
+// 전역에 두거나 저장(POST) 경로에 넘기지 않는다.
+// 설정 조회 오류는 한 건이라도 요청 전체를 실패시키는 기존 계약이므로 결과를 그대로 공유한다.
+// 마감 예외는 공유하지 않는다: 조회 오류가 해당 직원에게만 fallback되는 계약이라, 공유하면
+// 실패 후 개별 재조회가 뒤따라 장애 시 대기시간이 늘어난다.
 export function createAttendancePolicyDateReads(): AttendancePolicyDateReads {
   const overviews = new Map<string, ReturnType<AttendancePolicyDateReads["settingsOverview"]>>();
-  const overrides = new Map<string, Promise<StoreBusinessDayOverrideRead>>();
   return {
-    // 설정 조회 오류는 한 건이라도 요청 전체를 실패시키는 기존 계약이므로 결과를 그대로 공유한다.
     settingsOverview(workDate) {
       let read = overviews.get(workDate);
       if (!read) {
@@ -63,20 +61,6 @@ export function createAttendancePolicyDateReads(): AttendancePolicyDateReads {
         overviews.set(workDate, read);
       }
       return read;
-    },
-    // 마감 예외 조회 오류는 해당 직원에게만 "예외 없음"으로 fallback하는 기존 계약이다.
-    // 공유 조회가 실패하면 처음 조회한 직원만 그 실패를 받고, 나머지는 원래 하던 자기
-    // 몫의 개별 조회를 1회 수행한다(직원당 최대 1회 — 재시도가 아니다).
-    async businessDayOverride(workDate) {
-      const shared = overrides.get(workDate);
-      if (shared) {
-        const result = await shared;
-        return result.ok ? result.override : getStoreBusinessDayOverride(workDate);
-      }
-      const own = readStoreBusinessDayOverride(workDate);
-      overrides.set(workDate, own);
-      const result = await own;
-      return result.ok ? result.override : null;
     },
   };
 }
@@ -101,9 +85,7 @@ export async function resolveAttendanceRecordPolicy(
       .eq("user_id", request.userId)
       .lte("effective_from", request.workDate)
       .or(`effective_to.is.null,effective_to.gt.${request.workDate}`),
-    dateReads
-      ? dateReads.businessDayOverride(request.workDate)
-      : getStoreBusinessDayOverride(request.workDate),
+    getStoreBusinessDayOverride(request.workDate),
   ]);
 
   if (overviewResult.error) {
