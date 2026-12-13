@@ -102,3 +102,46 @@ test("pending partner details match the exact summary beyond a server row cap", 
   const failed = settingsApi({ failTable: "business_partner_supplier_aliases" });
   assert.equal((await (await failed.request(path)).json()).work.supplier.status, "failed");
 });
+
+for (const domain of ["supplier", "reserves"]) {
+  test(`${domain} detail reads static pages and reproduces equal-count replacement behind the cursor`, async () => {
+    const supplier = domain === "supplier";
+    const table = supplier ? "business_partner_supplier_aliases" : "ledger_reserve_scheduled_allocations";
+    const route = supplier ? "/api/admin/partners" : "/api/admin/ledger/reserves";
+    const pending = body => supplier ? body.supplierAliases.filter(row => row.status === "pending")
+      : body.plans.flatMap(plan => plan.pendingSchedules);
+    const row = (id, status = "pending", plan = 91) => supplier
+      ? { id, status, supplier_name: `Supplier ${id}`, last_seen_at: "2026-12-01" }
+      : { id, status, reserve_plan_id: plan, scheduled_month: "2026-11-01", scheduled_date: "2026-11-20", planned_amount: 10 };
+
+    for (const size of [2, 1001]) {
+      const api = settingsApi();
+      api.tables[table] = Array.from({ length: size }, (_, i) => row(i + 2));
+      const response = await api.request(route);
+      assert.equal(response.status, 200);
+      assert.equal(pending(await response.json()).length, size);
+    }
+
+    const api = settingsApi({ afterRead(read, tables) {
+      if (read.table !== table || read.head || read.count !== 1001) return;
+      tables[table][1].status = supplier ? "linked" : "confirmed";
+      if (supplier) tables[table][0].status = "pending";
+      else tables.ledger_reserve_plans.find(plan => plan.id === 92).is_active = true;
+    } });
+    api.tables.ledger_reserve_plans.push({ ...api.tables.ledger_reserve_plans[0], id: 92, is_active: false });
+    api.tables[table] = [
+      row(1, supplier ? "ignored" : "pending", 92),
+      ...Array.from({ length: 1001 }, (_, i) => row(i + 2)),
+    ];
+    const response = await api.request(route);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    const actual = pending(body).map(item => item.id);
+    assert.equal(actual.length, 1001);
+    assert.ok(actual.includes(2), "resolved ID already read on page one");
+    assert.ok(!actual.includes(1), "newly eligible ID behind the cursor was missed");
+    const final = api.tables[table].filter(item => item.status === "pending").map(item => item.id);
+    assert.equal(final.length, actual.length);
+    assert.ok(final.includes(1) && !final.includes(2));
+  });
+}

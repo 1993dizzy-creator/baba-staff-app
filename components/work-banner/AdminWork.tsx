@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useId, useState } from "react";
 import { AdminLeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
-import { adminWorkDates, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
+import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { canManageBarKeeping, normalizeBarPermissionValue } from "@/lib/bar/permissions";
 import { isInventoryPart } from "@/lib/inventory/parts";
@@ -65,8 +65,6 @@ export function AdminWork({ lang }: { lang: keyof typeof copy }) {
 
 type WorkLink = Exclude<keyof typeof copy.ko, "title" | "directory" | "description">;
 
-const summaryKeys = ["supplier", "reserves", "bar", "holidays"] as const;
-
 const summaryCopy = {
   ko: {
     loading: "업무 확인 중",
@@ -79,6 +77,8 @@ const summaryCopy = {
     open: "상세 보기",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
+    holidayRead: "공휴일 미준비 · 조회 전용",
+    holidayHold: "공휴일 생성기를 보완할 때까지 실제 생성을 보류합니다.",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
   vi: {
@@ -92,6 +92,8 @@ const summaryCopy = {
     open: "Xem chi tiết",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
+    holidayRead: "Chưa chuẩn bị ngày lễ · Chỉ xem",
+    holidayHold: "Tạm hoãn tạo lịch cho đến khi hoàn tất việc cập nhật công cụ tạo ngày lễ.",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
 } as const;
@@ -117,10 +119,15 @@ function useAdminWorkSummary(scope: string) {
           return;
         }
         if (!response.ok) throw new Error("Work summary unavailable");
-        const body = await response.json() as AdminWorkSummary;
+        const body = parseAdminWorkSummary(await response.json());
         if (!current(signal)) return;
+        if (!body) {
+          invalidateAdminWorkHistory();
+          setRead({ status: "failed" });
+          return;
+        }
         const user = getUser();
-        if (!body.ok || body.identity[0] !== Number(user?.id) ||
+        if (body.identity[0] !== Number(user?.id) ||
           body.identity[1] !== normalizeBarPermissionValue(user?.role) ||
           normalizeBarPermissionValue(body.identity[2]) !== normalizeBarPermissionValue(user?.part)) {
           invalidateAdminWorkHistory();
@@ -198,7 +205,7 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
   const status = summaryCopy[lang];
   const read = useAdminWorkSummary(scope);
   const dates = useAdminWorkDates();
-  const dateMatches = (key: typeof summaryKeys[number], result: AdminWorkSummary) => {
+  const dateMatches = (key: typeof adminWorkKeys[number], result: AdminWorkSummary) => {
     switch (key) {
       case "supplier": return true;
       case "reserves": return dates.reserveMonth === result.dates.reserveMonth;
@@ -207,7 +214,7 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
     }
   };
   const shown = new Set<WorkLink>();
-  const banners = summaryKeys.map(key => {
+  const banners = adminWorkKeys.map(key => {
     const item = read.result?.work[key];
     const prior = read.previous?.work[key];
     const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
@@ -217,14 +224,18 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
     if (!item) return previous && <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]} description={previous} />;
     if (item.status === "forbidden" || item.status === "out-of-season") return null;
-    const title = key === "holidays" ? `${status.holiday} · ${read.result?.dates.holidayYear}` : key === "bar" ? status.bar : t[key];
+    const holidayReadOnly = key === "holidays" && read.result?.holidayAccess === "read";
+    const title = key === "holidays"
+      ? `${holidayReadOnly ? status.holidayRead : status.holiday} · ${read.result?.dates.holidayYear}`
+      : key === "bar" ? status.bar : t[key];
     if (read.result && !dateMatches(key, read.result)) return <WorkBanner key={key} lang={lang} kind="info" title={t[key]} description={status.unread} />;
     if (item.status !== "ready") return <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]}
       description={<>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</>} />;
     if (item.count === 0) return null;
     shown.add(key);
     const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
-    return <WorkBanner key={key} lang={lang} kind="pending" title={title} count={item.count} countSuffix={status.units[key]}
+    return <WorkBanner key={key} lang={lang} kind={holidayReadOnly ? "info" : "pending"} title={title} count={holidayReadOnly ? undefined : item.count} countSuffix={status.units[key]}
+      description={key === "holidays" ? status.holidayHold : undefined}
       action={href && <Link className="font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{status.open} · {t[key]}</Link>} />;
   });
   return <section aria-labelledby={headingId} className="mb-4 min-w-0 space-y-2">

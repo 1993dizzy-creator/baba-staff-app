@@ -2,6 +2,8 @@ import "server-only";
 
 type Page<T> = { data: T[] | null; count: number | null; error: unknown };
 
+// Each page has its own snapshot. Matching the initial count catches truncation, but
+// membership can change behind the cursor without changing the final number of rows.
 export async function readCompleteIdPages<T extends { id: number }>(
   read: (after: number, count: "exact" | undefined) => PromiseLike<Page<T>>,
 ): Promise<T[]> {

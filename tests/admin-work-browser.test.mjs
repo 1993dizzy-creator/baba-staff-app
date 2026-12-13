@@ -160,21 +160,26 @@ test("management links respect role and part and summary only reads on valid adm
   } finally { await close(); }
 });
 
-async function settleSummary(page, index, actor, counts) {
+async function settleSummary(page, index, actor, counts, override = {}) {
   await page.waitForFunction(({ index, summaryUrl }) => window.qa.requests.filter(row => row.url === summaryUrl)[index],
     { index, summaryUrl });
-  await page.evaluate(({ index, summaryUrl, actor, counts }) => {
+  await page.evaluate(({ index, summaryUrl, actor, counts, override }) => {
     const local = new Date(Date.now() + 7 * 3_600_000);
     const today = local.toISOString().slice(0, 10);
     const business = new Date(local.getTime() - 3 * 3_600_000).toISOString().slice(0, 7) + "-01";
     const keys = ["supplier", "reserves", "bar", "holidays"];
     const work = Object.fromEntries(keys.map((key, i) => [key, typeof counts[i] === "number"
-      ? { status: "ready", count: counts[i], checkedAt: new Date().toISOString() } : { status: counts[i] }]));
+      ? { status: "ready", count: counts[i], checkedAt: new Date().toISOString() }
+      : typeof counts[i] === "string" ? { status: counts[i] } : counts[i]]).filter(([, item]) => item !== null));
+    const through = new Date(Date.parse(today) + 14 * 86_400_000).toISOString().slice(0, 10);
     window.qa.requests.filter(row => row.url === summaryUrl)[index].resolve(Response.json({
       ok: true, identity: [actor.id, actor.role, actor.part ?? null], work,
-      dates: { reserveMonth: business, bar: { today }, holidayYear: local.getUTCMonth() >= 10 ? local.getUTCFullYear() + 1 : null },
+      dates: { reserveMonth: business, bar: { today, through }, holidayYear: local.getUTCMonth() >= 10 ? local.getUTCFullYear() + 1 : null },
+      units: { supplier: "alias", reserves: "allocation", bar: "keeping", holidays: "year" },
+      holidayAccess: ["owner", "master"].includes(actor.role) ? "manage" : "read",
+      ...override,
     }));
-  }, { index, summaryUrl, actor, counts });
+  }, { index, summaryUrl, actor, counts, override });
 }
 
 test("integrated banners reject stale A-B-A replies and display prior values only after a fresh failed read", options, async () => {
@@ -231,5 +236,101 @@ test("reentry while a save is unresolved suppresses the unconfirmed result and d
     await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
     await settleSummary(page, 2, owner, [15, 0, 0, "out-of-season"]);
     await pending.getByText(/15/).waitFor();
+  } finally { await close(); }
+});
+
+test("invalid HTTP 200 envelopes and malformed work items fail independently of verified zero and positive work", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
+    const owner = { id: 1, role: "owner" };
+    const pending = page.locator('[data-work-banner="pending"]');
+    const failed = page.locator('[data-work-banner="follow-up"]');
+    await open(page, owner, "vi");
+    await settleSummary(page, 0, owner, [12, 0, 0, 0]);
+    await pending.getByText(/12 tên nhà cung cấp/).waitFor();
+    const enter = async () => {
+      await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
+      await page.getByText("Work", { exact: true }).waitFor();
+      await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    };
+    await enter();
+    await settleSummary(page, 1, owner, [
+      { status: "ready", count: 9, checkedAt: "invalid date" }, 2, 0, "incomplete",
+    ]);
+    await failed.getByText(/Lần kiểm tra gần nhất/).waitFor();
+    assert.equal(await failed.locator("time").count(), 1);
+    assert.equal(await failed.getByRole("link").count(), 0);
+    assert.equal(await pending.count(), 1);
+    await pending.getByText(/2 khoản phân bổ dự kiến/).waitFor();
+    await failed.getByText("Dữ liệu gốc về ngày lễ chưa đầy đủ.").waitFor();
+    await enter();
+    await settleSummary(page, 2, owner, [null, -3, 1.5, 3], {
+      units: { supplier: "alias", reserves: "allocation", bar: "wrong", holidays: "year" },
+    });
+    await failed.first().waitFor();
+    assert.equal(await failed.count(), 4);
+    assert.equal(await pending.count(), 0);
+    for (const [i, malformed] of [
+      { work: [] }, { identity: [1, "owner"] }, { dates: {} }, { holidayAccess: "read" },
+      { units: null }, { ok: false },
+    ].entries()) {
+      await enter();
+      await settleSummary(page, 3 + i, owner, [8, 0, 0, 0], malformed);
+      await failed.getByText("Không thể kiểm tra công việc.", { exact: true }).waitFor();
+      assert.equal(await failed.count(), 1);
+      assert.equal(await failed.getByRole("link").count(), 0);
+      assert.equal(await pending.count(), 0);
+    }
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 9);
+  } finally { await close(); }
+});
+
+test("holiday help shows generation HOLD and uses an info banner for Manager and Leader at 320px", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    await page.setViewportSize({ width: 320, height: 780 });
+    for (const [role, lang] of [["owner","ko"], ["master","vi"], ["manager","ko"], ["leader","vi"]]) {
+      await page.reload();
+      await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
+      const actor = { id: 1, role, part: "kitchen" };
+      const readOnly = role === "manager" || role === "leader";
+      await open(page, actor, lang);
+      await settleSummary(page, 0, actor, [...Array(3).fill(readOnly ? "forbidden" : 0), 1]);
+      const href = '/admin/settings/store?tab=holidays&year=2027';
+      const panel = page.locator(`[data-work-banner="${readOnly ? "info" : "pending"}"]`)
+        .filter({ has: page.locator(`a[href="${href}"]`) });
+      const link = panel.getByRole("link");
+      await link.waitFor();
+      assert.equal(await link.getAttribute("data-prefetch"), "false");
+      assert.equal(await panel.getByRole("button").count(), 0);
+      assert.match(await panel.innerText(), lang === "ko" ? /실제 생성을 보류/ : /Tạm hoãn tạo lịch/);
+      assert.equal((await panel.innerText()).includes(lang === "ko" ? "조회 전용" : "Chỉ xem"), readOnly);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (process.env.ADMIN_WORK_CAPTURE_DIR) {
+        await page.screenshot({ path: `${process.env.ADMIN_WORK_CAPTURE_DIR}/final-holidays-${role}-${lang}.png` });
+      }
+      assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 1);
+    }
+  } finally { await close(); }
+});
+
+test("crossing the 03:00 business-month boundary hides the old reserve action without another request", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    const owner = { id: 1, role: "owner" };
+    await page.clock.setFixedTime(new Date("2026-12-01T02:59:59+07:00"));
+    await open(page, owner);
+    await settleSummary(page, 0, owner, [2, 3, 0, 0]);
+    const reserve = page.locator('[data-work-banner="pending"]').filter({ hasText: "준비금" });
+    await reserve.getByRole("link").waitFor();
+    await page.clock.setFixedTime(new Date("2026-12-01T03:00:00+07:00"));
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await reserve.waitFor({ state: "hidden" });
+    const stale = page.locator('[data-work-banner="info"]').filter({ hasText: "날짜 범위가 변경되었습니다." });
+    await stale.waitFor();
+    assert.equal(await stale.getByRole("link").count(), 0);
+    await page.locator('[data-work-banner="pending"]').getByText(/2개 별칭/).waitFor();
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 1);
   } finally { await close(); }
 });

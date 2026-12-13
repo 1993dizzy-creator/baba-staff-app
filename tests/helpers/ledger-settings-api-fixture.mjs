@@ -37,6 +37,7 @@ export function settingsApi(options={}){
    const count=countMode==='exact'?rows.length:null;
    rows=head?[]:rows.slice(offset,offset+Math.min(limit,options.rowCap??1000)).map(r=>project(r,cols));
    calls.push({table,cols,rows:rows.length,bytes:head?0:Buffer.byteLength(JSON.stringify(rows)),signal});
+   options.afterRead?.({table,cols,count,head,rows:rows.length},tables);
    return {data:head?null:single?rows[0]??null:rows,count,error:options.failTable===table?{message:'fixture error'}:null};
  }return q;},async rpc(name,args){rpcs.push({name,args});
  if(name==='ledger_save_owner_participants_v1')tables.ledger_owner_participants=args.p_rows.map((r,i)=>({id:i+1,user_id:r.userId,is_eligible:r.isEligible,effective_from:args.p_effective_month,effective_to:null,sort_order:r.sortOrder}));
