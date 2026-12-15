@@ -1,12 +1,12 @@
 import "server-only";
-import { loadEarlyLeaveReviewContexts } from "./early-leave-review-server";
+import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContextsRead } from "./early-leave-review-server";
 
 import { classifyMonthlyAttendanceDay, evaluateMonthlyAttendanceStanding, resolveAttendanceStoreClosed, type MonthlyAttendanceStanding } from "./monthly-standing";
 import { supabaseServer } from "@/lib/supabase/server";
 import { normalizeAttendanceDayFacts } from "@/lib/payroll/attendance-facts";
 import { mapSchedule } from "@/lib/payroll/db-mappers";
 import { payrollMonthDates, resolvePayrollOverviewPeriod, type AttendanceRow } from "@/lib/payroll/monthly-run";
-import { resolvePayrollAttendancePolicyByDate, type PayrollStoreSettingTimelineRow } from "@/lib/payroll/store-setting-timeline";
+import { resolvePayrollAttendancePolicyByDate, type PayrollStoreSettingTimelineRead, type PayrollStoreSettingTimelineRow } from "@/lib/payroll/store-setting-timeline";
 import type { WorkScheduleVersion } from "@/lib/payroll/types";
 import { resolveStoreClosedByDate } from "@/lib/store-settings/business-time-adapter-core";
 import { countHolidayGroupSizes, isBabaPremiumHoliday } from "@/lib/store-settings/holidays-policy";
@@ -22,7 +22,7 @@ export type MonthlyStandingUser = {
 
 export async function loadMonthlyAttendanceStandings(
   month: string,
-  options?: { period?: PayrollOverviewPeriod; userId?: number; attendancePromise?: Promise<{ data: AttendanceRow[] | null; error: unknown }>; staffCurrent?: boolean },
+  options?: { period?: PayrollOverviewPeriod; userId?: number; attendancePromise?: Promise<{ data: AttendanceRow[] | null; error: unknown }>; settingTimelineRead?: PayrollStoreSettingTimelineRead; earlyLeaveContextsRead?: EarlyLeaveReviewContextsRead; staffCurrent?: boolean },
 ): Promise<{
   asOfDate: string;
   users: MonthlyStandingUser[];
@@ -48,10 +48,12 @@ export async function loadMonthlyAttendanceStandings(
   const baseScheduleQuery = supabaseServer.from("employee_work_schedule_versions").select("id,user_id,start_time,end_time,unpaid_break_minutes,effective_from,effective_to,revision,change_reason").lte("effective_from", end).or(`effective_to.is.null,effective_to.gte.${start}`);
   const scheduleQuery = options?.userId === undefined ? baseScheduleQuery : baseScheduleQuery.eq("user_id", options.userId);
   const [earlyLeaveContexts, userResult, attendanceResult, scheduleResult, settingResult, holidayResult] = await Promise.all([
-    loadEarlyLeaveReviewContexts(start, lastDate ?? "2026-01-01", options?.userId),
+    loadEarlyLeaveReviewContexts(start, lastDate ?? "2026-01-01", options?.userId, options?.earlyLeaveContextsRead),
     userQuery,
     attendanceQuery,
     scheduleQuery,
+    // Reused only when the caller's read covers exactly this loader's lastDate (staffCurrent can differ).
+    lastDate && options?.settingTimelineRead?.lastDate === lastDate ? options.settingTimelineRead.promise :
     lastDate ? supabaseServer.from("store_setting_versions").select("id,revision,effective_from_business_date,store_attendance_policies(late_grace_minutes,early_leave_grace_minutes),store_business_hours(weekday,is_closed,open_time,close_time)").eq("state", "active").lte("effective_from_business_date", lastDate).order("effective_from_business_date").order("id") : Promise.resolve({ data: [], error: null }),
     supabaseServer.from("store_holidays").select("holiday_date,holiday_group,store_holiday_operation_policies(internal_pay_multiplier)").eq("calendar_year", Number(month.slice(0, 4))),
   ]);

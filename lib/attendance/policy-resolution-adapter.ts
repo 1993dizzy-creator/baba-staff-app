@@ -35,18 +35,50 @@ export type AttendanceRecordPolicyRequest = {
   earlyLeaveSelection?: EarlyLeaveSelection | null;
 };
 
+function readSettingsOverview(workDate: string) {
+  return supabaseServer.rpc("store_get_settings_overview_v1", {
+    p_business_date: workDate,
+  });
+}
+
+export type AttendancePolicyDateReads = {
+  settingsOverview(workDate: string): Promise<Awaited<ReturnType<typeof readSettingsOverview>>>;
+};
+
+// 여러 직원을 한 번에 판정하는 읽기 전용 목록에서, 직원과 무관한 매장 설정 overview 조회를
+// 날짜별 1회로 줄인다. 반드시 요청 처리 함수 안에서 생성해 그 요청에서만 쓴다 — 모듈
+// 전역에 두거나 저장(POST) 경로에 넘기지 않는다.
+// 설정 조회 오류는 한 건이라도 요청 전체를 실패시키는 기존 계약이므로 결과를 그대로 공유한다.
+// 마감 예외는 공유하지 않는다: 조회 오류가 해당 직원에게만 fallback되는 계약이라, 공유하면
+// 실패 후 개별 재조회가 뒤따라 장애 시 대기시간이 늘어난다.
+export function createAttendancePolicyDateReads(): AttendancePolicyDateReads {
+  const overviews = new Map<string, ReturnType<AttendancePolicyDateReads["settingsOverview"]>>();
+  return {
+    settingsOverview(workDate) {
+      let read = overviews.get(workDate);
+      if (!read) {
+        read = Promise.resolve(readSettingsOverview(workDate));
+        overviews.set(workDate, read);
+      }
+      return read;
+    },
+  };
+}
+
 // work_date 기준으로 유효한 store_setting_versions, store_attendance_policies,
 // store_business_hours, store_business_day_overrides, employee_work_schedule_versions를
 // 조회해 evaluateAttendancePolicy를 실행한다. 관리자 근태 보정·강제 퇴근·미퇴근 자동보정·
 // 직원 본인 퇴근 등 attendance_records의 status/late_minutes/early_leave_minutes를
 // 다시 계산하는 모든 mutation 경로가 이 함수 하나로 통일된 계산 결과를 받는다.
+// dateReads는 읽기 전용 목록만 넘긴다. 생략하면 매번 직접 조회한다(모든 저장 경로).
 export async function resolveAttendanceRecordPolicy(
-  request: AttendanceRecordPolicyRequest
+  request: AttendanceRecordPolicyRequest,
+  dateReads?: AttendancePolicyDateReads
 ): Promise<AttendancePolicyResult> {
   const [overviewResult, scheduleResult, override] = await Promise.all([
-    supabaseServer.rpc("store_get_settings_overview_v1", {
-      p_business_date: request.workDate,
-    }),
+    dateReads
+      ? dateReads.settingsOverview(request.workDate)
+      : readSettingsOverview(request.workDate),
     supabaseServer
       .from("employee_work_schedule_versions")
       .select("start_time,end_time,effective_from,effective_to")

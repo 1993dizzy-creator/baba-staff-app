@@ -68,7 +68,7 @@ test('actual admin action rejects client minutes, applies paid lock, and removes
   ['next/server',{NextResponse:{json:(data,init)=>Response.json(data,init)}}],
   ['@/lib/supabase/server',{supabaseServer:supabase}],
   ['@/lib/attendance/server-api',{requireAttendanceActor:async()=>({ok:true,actor:{id:1,role:admin?'owner':'staff'}}),attendanceAuthFailure:()=>Response.json({ok:false},{status:401})}],
-  ['@/lib/attendance/policy-resolution-adapter',{resolveAttendanceRecordPolicy:async()=>({normalCheckoutThresholdAt:context.normalCheckoutThresholdAt,earlyLeaveGraceMinutes:60})}],
+  ['@/lib/attendance/policy-resolution-adapter',{createAttendancePolicyDateReads:()=>({}),resolveAttendanceRecordPolicy:async()=>({normalCheckoutThresholdAt:context.normalCheckoutThresholdAt,earlyLeaveGraceMinutes:60})}],
   ['@/lib/attendance/early-leave-review-server',{loadEarlyLeaveReviewContexts:async()=>new Map([[1,context]])}],
   ['@/lib/attendance/audit-log',{recordAttendanceAuditLog:async()=>{}}],
   ['@/lib/attendance/early-leave-display-context-server',{loadEarlyLeaveDisplayContexts:async()=>new Map()}],

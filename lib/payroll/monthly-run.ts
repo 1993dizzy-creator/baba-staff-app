@@ -1,5 +1,5 @@
 import "server-only";
-import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContext } from "@/lib/attendance/early-leave-review-server";
+import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContext, type EarlyLeaveReviewContextsRead } from "@/lib/attendance/early-leave-review-server";
 
 import { supabaseServer } from "@/lib/supabase/server";
 import { normalizeAttendanceDayFacts } from "./attendance-facts";
@@ -20,6 +20,7 @@ import { calculateFixedMonthlyPayroll } from "./fixed-monthly";
 import { firstMonthEvidence, firstMonthPolicyApplies, firstMonthPolicyProblem, type FirstMonthPolicy } from "./first-month-proration";
 import { loadFirstMonthPolicies } from "./first-month-proration-server";
 import { resolvePayrollAttendancePolicyByDate, type PayrollStoreSettingTimelineRow } from "./store-setting-timeline";
+import type { PayrollStoreSettingTimelineRead } from "./store-setting-timeline";
 import { payrollTaxReviewCodeForItem, payrollTaxTreatmentForItem, type PayrollTaxTreatment } from "./tax";
 import { calculatePartTimeExtraWork, isExtraWorkEligible, partTimeExtraWorkDecisionEffect, type PartTimeExtraWorkCandidate, type PartTimeExtraWorkDecision } from "./part-time-extra-work";
 import { classifyPayrollAttendanceSource } from "./source-facts/attendance";
@@ -226,7 +227,7 @@ function calculateEmployee(user:PayrollSnapshotUserRow,records:AttendanceRow[],i
   return{userId:user.id,employeeName:employeeName(user),contractSnapshot:contracts,attendanceSnapshot:{month:input.month,engineVersion:PAYROLL_RUN_ENGINE_VERSION,days},insuranceSnapshot,recognizedWorkdays,recognizedMinutes,lateMinutes,earlyLeaveMinutes,overtimeCandidateMinutes,partTimeExtraWork,items,reviews:deduped};
 }
 
-export async function loadPayrollMonthSnapshot(month:string,options?:{calculationEndDate?:string|null;userId?:number;attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>}){
+export async function loadPayrollMonthSnapshot(month:string,options?:{calculationEndDate?:string|null;userId?:number;attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>;settingTimelineRead?:PayrollStoreSettingTimelineRead;earlyLeaveContextsRead?:EarlyLeaveReviewContextsRead}){
   const monthDates=payrollMonthDates(month);const start=monthDates[0];const calculationEndDate=options&&"calculationEndDate" in options?options.calculationEndDate:(await resolvePayrollOverviewPeriod(month)).calculationEndDate;const dates=calculationEndDate?monthDates.filter(date=>date<=calculationEndDate):[];const dayBeforeMonth=new Date(`${start}T00:00:00Z`);dayBeforeMonth.setUTCDate(dayBeforeMonth.getUTCDate()-1);const attendanceEnd=dates.at(-1)??dayBeforeMonth.toISOString().slice(0,10);const nextMonth=new Date(`${start}T00:00:00Z`);nextMonth.setUTCMonth(nextMonth.getUTCMonth()+1);const endExclusive=nextMonth.toISOString().slice(0,10);const lastDate=dates.at(-1)??null;
   const userQuery=supabaseServer.from("users").select("id,name,full_name,username,is_active,role,part,position,birth_date,hire_date,termination_date,is_system_account,payroll_eligible_override,level_program_enabled,level_base_date_override,level_base_mode").order("id");
   const attendanceQuery=supabaseServer.from("attendance_records").select("id,user_id,status,work_date,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,note,approval_status,updated_at").gte("work_date",start).lte("work_date",attendanceEnd);
@@ -258,7 +259,8 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
     // FK(store_attendance_policies.setting_version_id → store_setting_versions.id)가
     // 동시에 PK라 1:1이지만, PostgREST 임베드가 배열/단일객체 중 무엇을 반환하든 아래
     // 매핑에서 Array.isArray로 방어적으로 처리한다.
-    lastDate
+    // overview-server.ts가 같은 lastDate로 이미 시작한 조회가 있으면 그것을 재사용한다.
+    lastDate&&options?.settingTimelineRead?.lastDate===lastDate?options.settingTimelineRead.promise:lastDate
       ? supabaseServer.from("store_setting_versions").select("id,revision,effective_from_business_date,store_attendance_policies(late_grace_minutes,early_leave_grace_minutes),store_business_hours(weekday,is_closed,open_time,close_time)").eq("state","active").lte("effective_from_business_date",lastDate).order("effective_from_business_date",{ascending:true}).order("id",{ascending:true})
       : Promise.resolve({data:[],error:null}),
     holidayPremiumPromise,
@@ -266,7 +268,7 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
     targetUserId===undefined?insuranceQuery:insuranceQuery.eq("user_id",targetUserId),
     supabaseServer.from("payroll_settings").select("employee_insurance_rate_bp,employer_insurance_rate_bp,director_insurance_enabled,director_insurance_user_id,director_insurance_base_amount,director_insurance_rate_bp,director_employee_insurance_rate_bp,late_major_threshold_minutes,late_minor_penalty_minutes,late_major_penalty_rate_bp,unauthorized_absence_penalty_days,updated_at").eq("id",1).single(),
     targetUserId===undefined?levelProgramQuery:levelProgramQuery.eq("user_id",targetUserId),
-    loadEarlyLeaveReviewContexts(start,attendanceEnd,targetUserId),
+    loadEarlyLeaveReviewContexts(start,attendanceEnd,targetUserId,options?.earlyLeaveContextsRead),
   ]);
   if(userResult.error||attendanceResult.error||overrideResult.error||contractResult.error||scheduleResult.error||settingTimelineResult.error||decisionResult.error||insuranceResult.error||payrollSettingsResult.error||levelProgramResult.error)throw new Error("PAYROLL_MONTH_SNAPSHOT_READ_FAILED");
   const settingTimeline:PayrollStoreSettingTimelineRow[]=((settingTimelineResult.data??[]) as Record<string,unknown>[]).map(row=>{const rawPolicy=row.store_attendance_policies as Record<string,unknown>|Record<string,unknown>[]|null;const policy=Array.isArray(rawPolicy)?rawPolicy[0]??null:rawPolicy;return{id:Number(row.id),revision:Number(row.revision),effectiveFromBusinessDate:String(row.effective_from_business_date),lateGraceMinutes:policy?.late_grace_minutes==null?null:Number(policy.late_grace_minutes),earlyLeaveGraceMinutes:policy?.early_leave_grace_minutes==null?null:Number(policy.early_leave_grace_minutes)};});

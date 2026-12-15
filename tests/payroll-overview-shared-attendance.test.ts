@@ -52,8 +52,8 @@ test("shared attendance promise is started right after period resolves and hande
   const fn = overview.slice(overview.indexOf("export async function loadPayrollOverview"));
   const periodIndex = fn.indexOf("const period=await resolvePayrollOverviewPeriod(month)");
   const attendancePromiseIndex = fn.indexOf("const attendancePromise=");
-  const snapshotPromiseIndex = fn.indexOf("const snapshotPromise=loadPayrollMonthSnapshot(month,{calculationEndDate:period.calculationEndDate,userId:options?.userId,attendancePromise})");
-  const standingPromiseIndex = fn.indexOf("const attendanceStandingPromise=loadMonthlyAttendanceStandings(month,{period,userId:options?.userId,attendancePromise})");
+  const snapshotPromiseIndex = fn.indexOf("const snapshotPromise=loadPayrollMonthSnapshot(month,{calculationEndDate:period.calculationEndDate,userId:options?.userId,attendancePromise,settingTimelineRead,earlyLeaveContextsRead})");
+  const standingPromiseIndex = fn.indexOf("const attendanceStandingPromise=loadMonthlyAttendanceStandings(month,{period,userId:options?.userId,attendancePromise,settingTimelineRead,earlyLeaveContextsRead})");
   assert.ok(periodIndex >= 0 && attendancePromiseIndex > periodIndex);
   assert.ok(snapshotPromiseIndex > attendancePromiseIndex);
   assert.ok(standingPromiseIndex > attendancePromiseIndex);
