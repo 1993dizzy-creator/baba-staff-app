@@ -271,15 +271,26 @@ const parseInList = (value: string) =>
     item.startsWith('"') ? item.slice(1, -1).replace(/\\(.)/g, "$1") : item
   );
 
-const orCondition = (expr: string) => {
-  const conditions = splitTopLevel(expr).map((part) => {
-    const [column, op, ...rest] = part.split(".");
-    const value = rest.join(".");
-    if (op === "in") {
-      const allowed = new Set(parseInList(value));
-      return (row: FakeRow) => row[column] != null && allowed.has(String(row[column]));
+const orCondition = (expr: string): ((row: FakeRow) => boolean) => {
+  const conditions = splitTopLevel(expr).map((part): ((row: FakeRow) => boolean) => {
+    const group = /^(and|or)\((.*)\)$/.exec(part);
+    if (group?.[1] === "or") return orCondition(group[2]);
+    if (group) {
+      const all = splitTopLevel(group[2]).map(orCondition);
+      return (row) => all.every((condition) => condition(row));
     }
-    if (op === "gte") return (row: FakeRow) => row[column] != null && compareValues(row[column], value) >= 0;
+    const [column, ...tokens] = part.split(".");
+    const negated = tokens[0] === "not";
+    const [op, ...rest] = negated ? tokens.slice(1) : tokens;
+    const raw = rest.join(".");
+    const value = raw.startsWith('"') ? raw.slice(1, -1) : raw;
+    if (op === "in") {
+      const allowed = new Set(parseInList(raw));
+      return (row: FakeRow) => row[column] != null && allowed.has(String(row[column])) !== negated;
+    }
+    if (op === "is" && value === "null") return (row: FakeRow) => row[column] == null;
+    if (op === "lt") return (row: FakeRow) => row[column] != null && (row[column] === "-infinity" || compareValues(row[column], value) < 0);
+    if (op === "gte") return (row: FakeRow) => row[column] != null && row[column] !== "-infinity" && compareValues(row[column], value) >= 0;
     if (op === "eq") return (row: FakeRow) => String(row[column]) === value;
     throw new Error(`unsupported or-op ${op}`);
   });
@@ -465,7 +476,7 @@ test("Keg progress matches the full-table calculator across statuses, boundaries
   const lineQueries = log.filter((entry) => entry.table === "pos_sales_receipt_lines");
   const receiptQueries = log.filter((entry) => entry.table === "pos_sales_receipts");
   assert.ok(lineQueries.length >= 2, "more than one page of lines");
-  for (const entry of lineQueries) assert.deepEqual(entry.filters, ["gte:business_date", "eq:payment_status", "or:item_id"]);
+  for (const entry of lineQueries) assert.deepEqual(entry.filters, ["gte:business_date", "eq:payment_status", "or:item_id", "or:ref_date"]);
   assert.ok(receiptQueries.length >= 2, "receipt IDs are chunked");
   for (const entry of receiptQueries) assert.deepEqual(entry.filters, ["in:id"]);
   const fetchedReceiptRows = receiptQueries.reduce((sum, entry) => sum + entry.rows, 0);
@@ -489,4 +500,223 @@ test("Keg progress without any POS match key keeps a zero breakdown and skips PO
     towerUnits: 0, towerSoldMl: 0, towerAverageMl: null, otherUnits: 0, otherSoldMl: 0,
   });
   assert.equal(log.filter((entry) => entry.table.startsWith("pos_sales_")).length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// BABA-DB-PERF-05-C1: the per-session window may only drop lines the calculator
+// ignores. The reference is the calculator over the previous query scope (global
+// business-date bound + match filter), so any newly lost line is a difference.
+// ---------------------------------------------------------------------------
+const OLD_START = "2026-06-01T10:00:00.000Z";
+const NEW_START = "2026-08-14T10:00:00.000Z";
+
+const buildWindowFixture = () => {
+  const products = [
+    { id: 1, pos_item_id: "pi-1", item_id: "it-1", item_code: "K2", item_name: "Bia", unit_name: "Ly" },
+    { id: 2, pos_item_id: "pi-2", item_id: "it-2", item_code: "L3", item_name: "Bia", unit_name: "Ly" },
+    { id: 3, pos_item_id: "pi-3", item_id: "it-3", item_code: "L7", item_name: "Thap", unit_name: "Tháp" },
+  ];
+  const mappings = [
+    { inventory_item_id: 10, pos_product_id: 1, quantity_per_pos_unit: 330, unit: "ml", is_active: true, target_type: "product" },
+    { inventory_item_id: 11, pos_product_id: 2, quantity_per_pos_unit: 330, unit: "ml", is_active: true, target_type: "product" },
+    { inventory_item_id: 11, pos_product_id: 3, quantity_per_pos_unit: 2700, unit: "ml", is_active: true, target_type: "product" },
+  ];
+  const sessions = [
+    { id: 100, inventory_item_id: 10, started_at: OLD_START, capacity_quantity: 20000, capacity_unit: "ml", status: "active" },
+    { id: 101, inventory_item_id: 11, started_at: NEW_START, capacity_quantity: 20000, capacity_unit: "ml", status: "active" },
+  ];
+  const receipts: FakeRow[] = [];
+  const lines: FakeRow[] = [];
+  const sale = (businessDate: string, lineValues: FakeRow = {}, receiptValues: FakeRow = {}) => {
+    const id = receipts.length + 1;
+    const refDate = `${businessDate}T12:00:00.000Z`;
+    receipts.push({ id, business_date: businessDate, ref_date: refDate, synced_at: refDate, updated_at: refDate, payment_status: 3, is_canceled: false, ...receiptValues });
+    lines.push({ id, receipt_id: id, business_date: businessDate, item_id: "it-2", item_code: "L3", quantity: 1, is_option: false, is_excluded: false, is_canceled: false, payment_status: 3, ref_date: refDate, synced_at: refDate, updated_at: refDate, ...lineValues });
+    return id;
+  };
+  return {
+    products, mappings, sessions, receipts, lines, sale,
+    inventoryItems: [{ id: 10, package_content_quantity: 20000 }, { id: 11, package_content_quantity: 20000 }],
+  };
+};
+
+const runWindowFixture = async (fixture: ReturnType<typeof buildWindowFixture>) => {
+  const { fetchKegProgressByItemId } = await loadKegProgress();
+  const { client, log } = createFakeSupabase({
+    inventory_keg_tracking_mappings: fixture.mappings,
+    inventory_keg_sessions: fixture.sessions,
+    pos_products: fixture.products,
+    pos_sales_receipts: fixture.receipts,
+    pos_sales_receipt_lines: fixture.lines,
+  });
+  const progress = await fetchKegProgressByItemId({
+    supabase: client,
+    inventoryItems: fixture.inventoryItems,
+    kegCandidateIds: fixture.inventoryItems.map((item) => item.id),
+  });
+  const earliest = fixture.sessions.map((session) => session.started_at).sort()[0];
+  const bound = new Date(Date.parse(earliest) - 2 * 86_400_000).toISOString().slice(0, 10);
+  const ids = new Set(fixture.products.flatMap((product) => [product.pos_item_id, product.item_id]));
+  const codes = new Set(fixture.products.map((product) => product.item_code));
+  const previousLines = fixture.lines.filter((line) =>
+    String(line.business_date) >= bound && (ids.has(line.item_id as string) || codes.has(line.item_code as string)));
+  for (const session of fixture.sessions) {
+    const expected = calculateKegSalesForSession({
+      mappings: fixture.mappings.filter((mapping) => mapping.inventory_item_id === session.inventory_item_id),
+      products: fixture.products,
+      receipts: fixture.receipts,
+      lines: previousLines,
+      startedAt: session.started_at,
+    });
+    const actual = progress.get(session.inventory_item_id)!;
+    assert.equal(actual.soldMl, expected.soldMl, `soldMl of item ${session.inventory_item_id}`);
+    assert.deepEqual(actual.salesBreakdown, expected.salesBreakdown);
+  }
+  return {
+    soldMl: (itemId: number) => progress.get(itemId)!.soldMl as number,
+    lineRows: log.filter((entry) => entry.table === "pos_sales_receipt_lines").reduce((sum, entry) => sum + entry.rows, 0),
+    previousRows: previousLines.length,
+    log,
+  };
+};
+
+test("a recent keg no longer reads the sales history of the oldest open keg", async () => {
+  const fixture = buildWindowFixture();
+  for (let day = 1; day <= 30; day += 1) fixture.sale(`2026-07-${String(day).padStart(2, "0")}`);
+  fixture.sale("2026-07-05", { item_id: "it-1", item_code: "K2" });
+  fixture.sale("2026-08-14");
+  fixture.sale("2026-08-15", { item_id: "it-3", item_code: "L7" });
+  const result = await runWindowFixture(fixture);
+  assert.equal(result.previousRows, 33);
+  assert.equal(result.lineRows, 3);
+  assert.equal(result.soldMl(10), 330);
+  assert.equal(result.soldMl(11), 3030);
+});
+
+test("a line without ref_date before the recent keg's business dates keeps its timestamp fallback", async () => {
+  const fixture = buildWindowFixture();
+  const late = "2026-08-15T01:00:00.000Z";
+  fixture.sale("2026-07-01", { ref_date: null, synced_at: late }, { ref_date: null });
+  fixture.sale("2026-07-01", { ref_date: null, synced_at: null, updated_at: null }, { ref_date: null, synced_at: late });
+  fixture.sale("2026-07-01", { ref_date: null, synced_at: null, updated_at: late }, { ref_date: null, synced_at: null, updated_at: null });
+  fixture.sale("2026-07-01", { ref_date: null, synced_at: null, updated_at: null }, { ref_date: null, synced_at: null, updated_at: late });
+  fixture.sale("2026-07-01", { ref_date: null }, { ref_date: late });
+  // Readable receipt ref_date before the start still wins over a late sync.
+  fixture.sale("2026-07-01", { ref_date: null, synced_at: late });
+  // -infinity is not readable by Date.parse, so the fallback decides here too.
+  fixture.sale("2026-07-01", { ref_date: "-infinity", synced_at: late }, { ref_date: null });
+  assert.equal((await runWindowFixture(fixture)).soldMl(11), 6 * 330);
+});
+
+test("a business_date that disagrees with the sale time keeps the previous result", async () => {
+  const fixture = buildWindowFixture();
+  fixture.sale("2026-07-01", { ref_date: "2026-08-14T12:00:00.000Z" });
+  fixture.sale("2026-08-15", { ref_date: "2026-08-14T09:59:59.999Z" });
+  fixture.sale("2026-08-14", { ref_date: NEW_START });
+  // Older than the unchanged global bound: not read before, still not read.
+  fixture.sale("2026-05-01", { ref_date: "2026-08-14T12:00:00.000Z" });
+  assert.equal((await runWindowFixture(fixture)).soldMl(11), 660);
+});
+
+test("a sub-millisecond session start keeps the calculator's millisecond boundary", async () => {
+  const fixture = buildWindowFixture();
+  fixture.sessions[1].started_at = "2026-08-14T10:00:00.123456+00:00";
+  fixture.sale("2026-08-14", { ref_date: "2026-08-14T10:00:00.123100+00:00" });
+  fixture.sale("2026-08-14", { ref_date: "2026-08-14T10:00:00.122999+00:00" });
+  assert.equal((await runWindowFixture(fixture)).soldMl(11), 330);
+  const { buildKegSessionWindowFilter } = await import("../lib/inventory/keg-progress.ts" as string);
+  const filter = buildKegSessionWindowFilter(fixture) as string;
+  assert.ok(filter.includes('ref_date.gte."2026-08-14T10:00:00.123Z"'), filter);
+});
+
+test("shared POS keys and products mapped to several kegs use the earliest session", async () => {
+  const shared = buildWindowFixture();
+  // Product 2 (recent keg) shares the item_id of product 1 (old keg).
+  shared.products[1].item_id = "it-1";
+  shared.sale("2026-07-01", { item_id: "it-1", item_code: null });
+  shared.sale("2026-07-01", { item_id: null, item_code: "L3" });
+  shared.sale("2026-08-14", { item_id: "it-1", item_code: null });
+  const sharedResult = await runWindowFixture(shared);
+  assert.equal(sharedResult.soldMl(10), 660);
+  assert.equal(sharedResult.soldMl(11), 330);
+
+  const multiple = buildWindowFixture();
+  multiple.mappings.push({ ...multiple.mappings[1], inventory_item_id: 10 });
+  multiple.sale("2026-07-01");
+  multiple.sale("2026-07-01", { item_id: "pi-2", item_code: null });
+  multiple.sale("2026-08-14");
+  const multipleResult = await runWindowFixture(multiple);
+  assert.equal(multipleResult.soldMl(10), 990);
+  assert.equal(multipleResult.soldMl(11), 330);
+});
+
+test("a line key that only matches after trimming keeps counting for the older keg", async () => {
+  const fixture = buildWindowFixture();
+  // Read through the recent keg's code, counted for the old keg by its trimmed item_id.
+  fixture.sale("2026-07-01", { item_id: " it-1 ", item_code: "L3" });
+  fixture.sale("2026-07-01", { item_id: "it-2", item_code: " K2" });
+  assert.equal((await runWindowFixture(fixture)).soldMl(10), 660);
+});
+
+test("kegs without a session do not widen the window and an unreadable start keeps the old query", async () => {
+  const fixture = buildWindowFixture();
+  fixture.sessions.pop();
+  fixture.inventoryItems.pop();
+  fixture.sale("2026-07-01");
+  fixture.sale("2026-07-01", { item_id: "it-1", item_code: "K2" });
+  const result = await runWindowFixture(fixture);
+  assert.equal(result.previousRows, 2);
+  assert.equal(result.lineRows, 1);
+  assert.equal(result.soldMl(10), 330);
+
+  const { buildKegSessionWindowFilter } = await import("../lib/inventory/keg-progress.ts" as string);
+  const broken = buildWindowFixture();
+  broken.sessions[1].started_at = "not-a-date";
+  assert.equal(buildKegSessionWindowFilter(broken), null);
+  broken.sale("2026-07-01");
+  const { fetchKegProgressByItemId } = await loadKegProgress();
+  const { client, log } = createFakeSupabase({
+    inventory_keg_tracking_mappings: broken.mappings, inventory_keg_sessions: broken.sessions,
+    pos_products: broken.products, pos_sales_receipts: broken.receipts, pos_sales_receipt_lines: broken.lines,
+  });
+  await fetchKegProgressByItemId({ supabase: client, inventoryItems: broken.inventoryItems, kegCandidateIds: [10, 11] });
+  assert.deepEqual(log.find((entry) => entry.table === "pos_sales_receipt_lines")?.filters, ["gte:business_date", "eq:payment_status", "or:item_id"]);
+});
+
+test("the installed Supabase client sends both OR groups once and a failed read is neither hidden nor retried", async () => {
+  const { createClient } = await import("@supabase/supabase-js");
+  const { fetchKegProgressByItemId, buildKegSessionWindowFilter } = (await import("../lib/inventory/keg-progress.ts" as string));
+  const { buildKegLineMatchFilter } = await import("../lib/inventory/keg-replacement-summary.ts" as string);
+  const fixture = buildWindowFixture();
+  fixture.products[0].item_code = 'K,2"(x)\\';
+  const requests: URL[] = [];
+  const reply: Record<string, unknown> = {
+    inventory_keg_tracking_mappings: fixture.mappings,
+    inventory_keg_sessions: fixture.sessions,
+    pos_products: fixture.products,
+  };
+  const supabase = createClient("http://fixture.invalid", "fixture-key", {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      const table = url.pathname.split("/").pop()!;
+      return table in reply
+        ? Response.json(reply[table])
+        : Response.json({ code: "57014", message: "canceling statement due to statement timeout" }, { status: 500 });
+    } },
+  });
+  await assert.rejects(
+    fetchKegProgressByItemId({ supabase, inventoryItems: fixture.inventoryItems, kegCandidateIds: [10, 11] }),
+    (error: { code?: string }) => error.code === "57014"
+  );
+  const lineRequests = requests.filter((url) => url.pathname.endsWith("/pos_sales_receipt_lines"));
+  assert.equal(lineRequests.length, 1);
+  assert.equal(requests.filter((url) => url.pathname.endsWith("/pos_sales_receipts")).length, 0);
+  assert.deepEqual(lineRequests[0].searchParams.getAll("or"), [
+    `(${buildKegLineMatchFilter(fixture.products)})`,
+    `(${buildKegSessionWindowFilter(fixture)})`,
+  ]);
+  assert.equal(lineRequests[0].searchParams.get("business_date"), "gte.2026-05-30");
+  assert.equal(lineRequests[0].searchParams.get("payment_status"), "eq.3");
 });

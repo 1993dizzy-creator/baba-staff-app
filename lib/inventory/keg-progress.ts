@@ -148,6 +148,75 @@ const fetchLinePages = async (
   return Array.from(linesById.values());
 };
 
+// Narrows the mapped-line scan to lines the calculator can still count, per
+// session instead of from the earliest session of all kegs. It is ANDed with the
+// existing filters, so it only ever removes rows, and it removes a line only when
+// the calculator provably ignores it: a readable ref_date always decides the
+// reference time, so ref_date < the earliest start of every session that shares
+// the line's key can never count. business_date is not used because no DB
+// constraint ties it to ref_date. Anything not provable stays in the result:
+// - ref_date missing (the receipt/synced_at/updated_at fallback decides) or not
+//   readable by Date.parse (-infinity, BC);
+// - a key that is not exactly a mapped key (the calculator trims line keys).
+// Returns null when a session start is unreadable: the caller keeps the old scan.
+const OLDEST_PARSEABLE_REF_DATE = "0001-01-01T00:00:00.000Z";
+
+export const buildKegSessionWindowFilter = (params: {
+  sessions: Array<Pick<ActiveKegSessionRow, "inventory_item_id" | "started_at">>;
+  mappings: Array<Pick<KegTrackingMappingRow, "inventory_item_id" | "pos_product_id">>;
+  products: PosProductRow[];
+}) => {
+  const startByItemId = new Map<number, number>();
+  for (const session of params.sessions) {
+    const startedAt = Date.parse(session.started_at);
+    if (!Number.isFinite(startedAt)) return null;
+    startByItemId.set(Number(session.inventory_item_id), startedAt);
+  }
+
+  const startByProductId = new Map<number, number>();
+  for (const mapping of params.mappings) {
+    const startedAt = startByItemId.get(Number(mapping.inventory_item_id));
+    if (startedAt === undefined) continue;
+    const productId = Number(mapping.pos_product_id);
+    const current = startByProductId.get(productId);
+    if (current === undefined || startedAt < current) {
+      startByProductId.set(productId, startedAt);
+    }
+  }
+
+  const productsByStart = new Map<number, PosProductRow[]>();
+  for (const product of params.products) {
+    const startedAt = startByProductId.get(Number(product.id));
+    if (startedAt === undefined) continue;
+    const group = productsByStart.get(startedAt) || [];
+    group.push(product);
+    productsByStart.set(startedAt, group);
+  }
+
+  const itemIdFilter = buildKegLineMatchFilter(
+    params.products.map((product) => ({ ...product, item_code: null }))
+  );
+  const itemCodeFilter = buildKegLineMatchFilter(
+    params.products.map((product) => ({ ...product, pos_item_id: null, item_id: null }))
+  );
+  const conditions = [
+    "ref_date.is.null",
+    `ref_date.lt."${OLDEST_PARSEABLE_REF_DATE}"`,
+  ];
+  if (itemIdFilter) conditions.push(itemIdFilter.replace("item_id.in.", "item_id.not.in."));
+  if (itemCodeFilter) conditions.push(itemCodeFilter.replace("item_code.in.", "item_code.not.in."));
+
+  for (const [startedAt, products] of productsByStart) {
+    const matchFilter = buildKegLineMatchFilter(products);
+    if (!matchFilter) continue;
+    // Millisecond precision, like the calculator's Date.parse comparison.
+    conditions.push(
+      `and(ref_date.gte."${new Date(startedAt).toISOString()}",or(${matchFilter}))`
+    );
+  }
+  return conditions.join(",");
+};
+
 const buildKegProgress = (params: {
   session: ActiveKegSessionRow;
   capacityMl: number;
@@ -305,6 +374,11 @@ export async function fetchKegProgressByItemId(params: {
     ""
   );
   const businessDateLowerBound = getKegBusinessDateLowerBound(earliestStartedAt);
+  const sessionWindowFilter = buildKegSessionWindowFilter({
+    sessions: Array.from(activeSessionByItemId.values()),
+    mappings: activeSessionMappings,
+    products: productRows,
+  });
 
   // POS writers assign the same business_date to each receipt and its lines.
   // First select only paid lines for actively mapped products, then load just
@@ -317,16 +391,18 @@ export async function fetchKegProgressByItemId(params: {
   // Without a match filter no line can count; skip both queries but still run the
   // calculator below so the response keeps its zero salesBreakdown.
   const lineRows = lineMatchFilter
-    ? await fetchLinePages((from, to) =>
-        withBusinessDateLowerBound(
+    ? await fetchLinePages((from, to) => {
+        const query = withBusinessDateLowerBound(
           supabase.from("pos_sales_receipt_lines").select(lineSelect),
           businessDateLowerBound
         )
           .eq("payment_status", 3)
-          .or(lineMatchFilter)
+          .or(lineMatchFilter);
+        // A second .or() is a separate parameter: PostgREST ANDs the two.
+        return (sessionWindowFilter ? query.or(sessionWindowFilter) : query)
           .order("id", { ascending: true })
-          .range(from, to)
-      )
+          .range(from, to);
+      })
     : [];
   const lineDurationMs = performance.now() - lineQueriesStartedAt;
   timing?.("receipt_lines", lineDurationMs);
