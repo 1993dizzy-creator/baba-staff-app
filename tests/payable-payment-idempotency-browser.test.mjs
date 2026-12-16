@@ -5,7 +5,10 @@ import {readFileSync,mkdirSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import ts from 'typescript';
 import {database} from './helpers/inventory-ledger-fixture.mjs';
-const require=createRequire(import.meta.url),enabled=!!process.env.PLAYWRIGHT_MODULE_PATH&&!!process.env.QA_UI_BASE_URL;
+import {offlineUiBase} from './helpers/offline-ui-base.mjs';
+import {createServerSessionToken} from '../lib/auth/session-token.ts';
+const require=createRequire(import.meta.url),base=offlineUiBase(),enabled=!!process.env.PLAYWRIGHT_MODULE_PATH&&!!base;
+const screenshots='.local/payable-payment-idempotency/screenshots';
 test('browser → real API handler → isolated DB → lost-response recovery; KO/VI desktop/mobile',{skip:!enabled},async()=>{
  const {chromium}=require(process.env.PLAYWRIGHT_MODULE_PATH),browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe'});
  const db=await database();await db.exec(readFileSync('supabase/migrations/202608210004_add_ledger_payable_payments.sql','utf8'));await db.exec(readFileSync('supabase/migrations/20261018105936_add_payable_payment_idempotency_v2.sql','utf8'));
@@ -16,19 +19,23 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
   '@/lib/ledger/server':{requireLedgerActor:async()=>denyActor?{actor:null,response:Response.json({ok:false,code:'FORBIDDEN'},{status:403})}:{actor:{id:2}},ledgerJson:(json,status=200)=>Response.json(json,{status})},
   '@/lib/supabase/server':{supabaseServer:{rpc:async(name,p)=>{rpcCalls++;assert.equal(name,'ledger_pay_payables_v2');try{return{data:(await db.query('select ledger_pay_payables_v2($1,$2,$3,$4,$5,$6::jsonb,$7,$8) as result',[p.p_request_id,p.p_party_id,p.p_fund_account_id,p.p_occurred_at,p.p_amount,JSON.stringify(p.p_allocations),p.p_memo,p.p_actor_user_id])).rows[0].result,error:null}}catch(e){return{data:null,error:{code:e.code}}}}}}
  })[name],mod,mod.exports);
- mkdirSync('.qa-review/october-settlement/idempotency-screenshots',{recursive:true});
- try{for(const lang of ['ko','vi'])for(const mobile of [false,true])for(const verification of [false,true]){
-  const transaction=(await db.query("insert into ledger_transactions(operation_id,type,occurred_at,business_date,recognition_month,amount,category_id,party_id,status,source_type,created_by,confirmed_by) values(gen_random_uuid(),'expense','2026-10-05T12:00:00+07:00','2026-10-05','2026-10-01',40000,4,10,'confirmed','manual',2,2) returning id")).rows[0];
-  const payableId=Number((await db.query("insert into ledger_payables(expense_transaction_id,party_id,original_amount,status) values($1,10,40000,'unpaid') returning id",[transaction.id])).rows[0].id);
-  const remaining=async()=>Number((await db.query('select 40000-coalesce(sum(allocated_amount),0) as value from ledger_payable_allocations where payable_id=$1',[payableId])).rows[0].value);
-  const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1280,height:900},isMobile:mobile,hasTouch:mobile}),page=await context.newPage();page.setDefaultTimeout(15000);
+ mkdirSync(screenshots,{recursive:true});
+ try{for(const lang of ['ko','vi'])for(const mobile of [false,true])for(const mode of ['partial','verification','fixed']){
+  const verification=mode==='verification',fixed=mode==='fixed';
+  const originalAmount=fixed?40000.125:40000;
+  const transaction=(await db.query("insert into ledger_transactions(operation_id,type,occurred_at,business_date,recognition_month,amount,category_id,party_id,status,source_type,created_by,confirmed_by) values(gen_random_uuid(),'expense','2026-10-05T12:00:00+07:00','2026-10-05','2026-10-01',$1,4,10,'confirmed','manual',2,2) returning id",[originalAmount])).rows[0];
+  const payableId=Number((await db.query("insert into ledger_payables(expense_transaction_id,party_id,original_amount,status) values($1,10,$2,'unpaid') returning id",[transaction.id,originalAmount])).rows[0].id);
+  const remaining=async()=>Number((await db.query('select $2::numeric-coalesce(sum(allocated_amount),0) as value from ledger_payable_allocations where payable_id=$1',[payableId,originalAmount])).rows[0].value);
+  const context=await browser.newContext({viewport:mobile?{width:390,height:844}:{width:1280,height:900},isMobile:mobile,hasTouch:mobile,serviceWorkers:'block'}),page=await context.newPage();page.setDefaultTimeout(15000);
   await page.clock.setFixedTime(new Date('2026-10-18T06:00:00Z'));
+  await context.addCookies([{url:base,name:'baba_session',value:createServerSessionToken(2),httpOnly:true}]);
   const user={id:2,name:'QA',role:'owner',language:lang};await page.addInitScript(user=>localStorage.setItem('baba_user',JSON.stringify(user)),user);
-  const posts=[],errors=[];let loseResponse=true,legacyRequest=true;page.on('pageerror',e=>errors.push(e.message));
+  const posts=[],errors=[];let loseResponse=true,legacyRequest=!fixed;page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/**',async route=>{
    const r=route.request(),path=new URL(r.url()).pathname;
    if(r.method()!=='GET'){
-    assert.equal(path,'/api/admin/ledger/payables/pay');const b=r.postDataJSON();
+    if(path!=='/api/admin/ledger/payables/pay'){await route.fulfill({status:403,json:{ok:false}});return;}
+    const b=r.postDataJSON();
     if(legacyRequest){legacyRequest=false;const legacy={...b};delete legacy.requestId;
      const countBefore=rpcCalls,response=await mod.exports.POST(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(legacy)})),json=await response.json();
      assert.equal(response.status,428);assert.equal(json.action,'refresh');assert.equal(json.message[lang],PAYMENT_REFRESH_MESSAGES[lang]);assert.equal(rpcCalls,countBefore);
@@ -38,10 +45,10 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
     const response=await mod.exports.POST(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}));denyActor=false;
     if(loseResponse&&response.ok){loseResponse=false;await route.fulfill({status:504,json:{ok:false,code:'SIMULATED_LOST_RESPONSE_AFTER_COMMIT'}})}else await route.fulfill({status:response.status,json:await response.json()});return;
    }
-   const left=await remaining(),summary={openingOutstanding:0,periodPurchases:40000,periodPayments:40000-left,closingOutstanding:left};
+   const left=await remaining(),summary={openingOutstanding:0,periodPurchases:originalAmount,periodPayments:originalAmount-left,closingOutstanding:left};
    const expense={id:Number(transaction.id),business_date:'2026-10-05',status:'confirmed',source_snapshot:{item_name:'테스트 품목',item_name_vi:'Mặt hàng kiểm thử'}};
-   const row={id:payableId,party_id:10,original_amount:40000,status:left===40000?'unpaid':'partially_paid',outstandingAmount:left,paidAmount:40000-left,expense};
-   const party={...summary,partyId:10,partyName:'QA Supplier',partnerType:'supplier',outstandingAmount:left,partialPaidAmount:40000-left,totalOpenAmount:40000,openCount:1,oldestDate:'2026-10-05'};
+   const row={id:payableId,party_id:10,original_amount:originalAmount,status:left===0?'paid':left===originalAmount?'unpaid':'partially_paid',outstandingAmount:left,paidAmount:originalAmount-left,expense};
+   const party={...summary,partyId:10,partyName:'QA Supplier',partnerType:'supplier',outstandingAmount:left,partialPaidAmount:originalAmount-left,totalOpenAmount:originalAmount,openCount:left?1:0,oldestDate:'2026-10-05'};
    const item={payableId,partyId:10,businessDate:'2026-10-05',itemName:'테스트 품목',itemNameVi:'Mặt hàng kiểm thử',supplierName:'QA Supplier',quantity:1,unitPrice:40000,amount:40000,paidAmount:40000-left,remainingAmount:left,appPaymentStatus:'unconfirmed',paymentDate:null};
    let json={ok:true,data:[]};
    if(path==='/api/session')json={authenticated:true,user};
@@ -53,29 +60,107 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    await route.fulfill({json});
   });
   async function open(){
-   await page.goto(process.env.QA_UI_BASE_URL+'/admin/ledger/entries?month=2026-10');
-   const toggle=page.locator('[aria-controls="payable-status-body"]');if(await toggle.count()){if(await toggle.getAttribute('aria-expanded')==='false')await toggle.click();}else await page.locator('button[class*="payableToggle"]').first().click();
+   await page.goto(base+'/admin/ledger/entries?month=2026-10',{timeout:60000,waitUntil:'domcontentloaded'});
+   const toggle=page.locator('[aria-controls="payable-summary-body"]');
+   if(await toggle.getAttribute('aria-expanded')==='false')await toggle.click();
    await page.locator('#payable-parties-list > button').first().click();await page.getByRole('dialog').waitFor();
   }
   async function fill(){
    const d=page.getByRole('dialog');
    if(verification){await d.locator('button[class*="verificationDateToggle"]').click();await d.getByRole('button',{name:lang==='ko'?'개별 결제':'Thanh toán riêng',exact:true}).click();}
-   else await d.locator('div[class*="payModeTabs"] button').nth(1).click();
+   else {
+    await d.locator('div[class*="payModeTabs"] button').nth(1).click();
+    await d.locator('[aria-controls="payable-payment-info"]').click();
+   }
    await d.locator(verification?'input[inputmode="decimal"]':'input[inputmode="numeric"]').fill('1000');
    await d.locator('select').selectOption('1');return d;
   }
-  await open();let dialog=await fill();
+  await open();
+  const filename=`${lang}-${mobile?'mobile':'desktop'}-${mode}`;
+  if(fixed){
+   let dialog=page.getByRole('dialog'),submit=dialog.locator('footer button').first();
+   const fixedId='d07d010d-0000-4000-8000-'+String(payableId).padStart(12,'0');
+   const dateCheckbox=dialog.locator('[class*="payableDateRow"] > input[type="checkbox"]');
+   await dateCheckbox.check();
+   await dialog.locator('[aria-controls="payable-payment-info"]').click();
+   const info=dialog.locator('#payable-payment-info'),uuid=info.getByRole('textbox',{name:'UUID'});
+   await info.locator('select').selectOption('1');
+   await info.locator('input[type="date"]').fill('2026-10-18');
+   await info.locator('input[type="time"]').fill('04:10');
+   const memo=info.getByRole('textbox',{name:lang==='ko'?/메모/:/Ghi chú/});
+   await memo.fill('QA fixed payment');
+   const details=info.locator('details');
+   assert.equal(await details.getAttribute('open'),null);
+   await details.locator('summary').click();
+   await details.getByRole('checkbox').check();
+   const reviewButton=details.getByRole('button',{name:lang==='ko'?'지급 내용 확인':'Kiểm tra nội dung thanh toán',exact:true});
+   assert.equal(await submit.isDisabled(),true);
+   assert.equal(await reviewButton.isDisabled(),true);
+   await uuid.fill('invalid');
+   assert.equal(await submit.isDisabled(),true);
+   assert.equal(await reviewButton.isDisabled(),true);
+   assert.equal(posts.length,0);
+   await uuid.fill(fixedId.toUpperCase());
+   assert.equal(await submit.isDisabled(),true);
+   await reviewButton.click();
+   const preview=info.locator('section[aria-labelledby="payable-review-heading"]');
+   await preview.waitFor();
+   await memo.fill('QA revised payment');
+   await preview.waitFor({state:'hidden'});
+   assert.equal(await submit.isDisabled(),true);
+   await reviewButton.click();
+   await preview.waitFor();
+   assert.equal(posts.length,0);
+   const previewText=await preview.innerText();
+   for(const label of ['QA Supplier (#10)','(#1)','2026-10-18T04:10:00+07:00','QA revised payment',fixedId,'#'+payableId,'40.000,125']){
+    assert.ok(previewText.includes(label),`Missing ${label} in ${previewText}`);
+   }
+   assert.equal(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+   await preview.screenshot({path:`${screenshots}/${filename}.png`});
+
+   const totals=async()=>(await db.query(`
+    select (select count(*) from ledger_transactions)::int as transactions,
+           (select count(*) from ledger_movements)::int as movements,
+           (select count(*) from ledger_payable_allocations)::int as allocations,
+           (select count(*) from ledger_audit_logs)::int as audits`)).rows[0];
+   const before=await totals();
+   await submit.click();
+   const retryName=lang==='ko'?'기존 요청 결과 확인':'Kiểm tra yêu cầu cũ';
+   await dialog.getByRole('alert').waitFor();
+   assert.deepEqual(posts,[{partyId:10,fundAccountId:1,occurredAt:'2026-10-18T04:10:00+07:00',
+    amount:originalAmount,allocations:[{payableId,allocatedAmount:originalAmount}],memo:'QA revised payment',requestId:fixedId}]);
+   const paid=await totals();
+   for(const field of Object.keys(before))assert.equal(paid[field]-before[field],1,field);
+   assert.equal(await remaining(),0);
+   await open();
+   dialog=page.getByRole('dialog');
+   await dialog.locator('div[class*="payModeTabs"]').waitFor();
+   assert.equal(await dialog.locator('[class*="payableDateRow"] > input').count(),0);
+   assert.equal(await dialog.locator('footer button').first().isDisabled(),true);
+   assert.equal(posts.length,1);
+   await dialog.getByRole('button',{name:retryName,exact:true}).click();
+   await dialog.locator('aside [role="alert"]').waitFor();
+   assert.deepEqual(await totals(),paid);
+   await dialog.getByRole('button',{name:retryName,exact:true}).click();
+   await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('ledger-payable-payment:')));
+   assert.deepEqual(posts,[posts[0],posts[0],posts[0]]);
+   assert.deepEqual(await totals(),paid);
+   assert.deepEqual(errors,[]);
+   await context.close();
+   console.log('PASS',filename,'exact approval/UUID/zero invalid submissions/reload/permission/replay');
+   continue;
+  }
+  let dialog=await fill();
   const submit=dialog.locator('footer button').first();await submit.click();
   const refresh=dialog.getByRole('button',{name:lang==='ko'?'화면 새로고침':'Tải lại trang',exact:true});await refresh.waitFor();
   assert.ok((await dialog.innerText()).includes(PAYMENT_REFRESH_MESSAGES[lang]));assert.equal(await remaining(),40000);
   const attemptBefore=await page.evaluate(()=>Object.entries(sessionStorage).find(([k])=>k.startsWith('ledger-payable-payment:'))[1]);
-  await dialog.screenshot({path:'.qa-review/october-settlement/idempotency-screenshots/'+lang+'-'+(mobile?'mobile':'desktop')+'-'+(verification?'verification':'partial')+'-428.png'});
+  await dialog.screenshot({path:`${screenshots}/${filename}-428.png`});
   await Promise.all([page.waitForEvent('load'),refresh.click()]);
   assert.equal(await page.evaluate(()=>Object.entries(sessionStorage).find(([k])=>k.startsWith('ledger-payable-payment:'))[1]),attemptBefore);
   await open();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:lang==='ko'?'기존 요청 결과 확인':'Kiểm tra yêu cầu cũ',exact:true}).click();
   const recovery=dialog.getByRole('button',{name:lang==='ko'?'기존 요청 결과 확인':'Kiểm tra yêu cầu cũ',exact:true});await recovery.waitFor();assert.equal(await remaining(),39000);
-  const filename=lang+'-'+(mobile?'mobile':'desktop')+'-'+(verification?'verification':'partial');
-  await dialog.screenshot({path:'.qa-review/october-settlement/idempotency-screenshots/'+filename+'.png'});assert.equal(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  await dialog.screenshot({path:`${screenshots}/${filename}.png`});assert.equal(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
   const key=posts[0].requestId;assert.match(key,/^[0-9a-f-]{36}$/);
   // Reload deliberately resets form values; recovery sends the stored original body.
   await open();dialog=page.getByRole('dialog');await dialog.getByRole('button',{name:lang==='ko'?'기존 요청 결과 확인':'Kiểm tra yêu cầu cũ',exact:true}).click();

@@ -40,6 +40,36 @@ function api({actor={id:2},rpc=async()=>({data:{status:'paid'},error:null})}={})
  })[name],mod,mod.exports);return mod.exports.POST;
 }
 const key='f418a078-c318-4a55-aea4-f0775c8f9d13';
+test('fixed requests fail closed on invalid input, pending mismatch, and stale recovery', async () => {
+ reset();
+ const posts = [];
+ const confirmed = async () => {};
+ globalThis.fetch = async (url, init) => {
+  assert.equal(url, '/api/admin/ledger/payables/pay');
+  posts.push(JSON.parse(init.body));
+  return success();
+ };
+ for (const requestId of ['', ' ', 'bad']) {
+  await assert.rejects(sendPayablePayment(body, confirmed, { requestId }), /INVALID_REQUEST_ID/);
+ }
+ assert.equal(posts.length, 0);
+ assert.equal(pendingPayablePayment(10), null);
+ await assert.rejects(sendPayablePayment(body, async () => { throw Error('refresh failed'); },
+  { requestId: ` ${key.toUpperCase()} ` }), /refresh failed/);
+ const pending = pendingPayablePayment(10);
+ assert.deepEqual(pending, { requestId: key, body, fixedRequestId: true });
+ await assert.rejects(sendPayablePayment(body, confirmed, { requestId: crypto.randomUUID() }), /PAYMENT_REQUEST_PENDING/);
+ await assert.rejects(sendPayablePayment({ ...body, memo: '\t' }, confirmed, { requestId: key }), /PAYMENT_REQUEST_PENDING/);
+ await assert.rejects(sendPayablePayment(body, confirmed), /PAYMENT_REQUEST_PENDING/);
+ assert.deepEqual(pendingPayablePayment(10), pending);
+ assert.equal(posts.length, 1);
+
+ const equivalentBody = { ...body, occurredAt: '2026-10-05T05:00:00Z', memo: '  ' };
+ await sendPayablePayment(equivalentBody, confirmed, { requestId: key });
+ assert.deepEqual(posts, [{ ...body, requestId: key }, { ...equivalentBody, requestId: key }]);
+ await assert.rejects(sendPayablePayment(body, confirmed, { requestId: key, recover: true }), /PAYMENT_REQUEST_PENDING/);
+ assert.equal(posts.length, 2);
+});
 const req=(b,headers={})=>new Request('http://localhost/api/admin/ledger/payables/pay',{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(b)});
 test('API: keyless legacy request fails closed without RPC; invalid or mismatched keys rejected',async()=>{
  let count=0;const post=api({rpc:async()=>{count++;throw Error('must not call')}});const legacy=await post(req(body));assert.equal(legacy.status,428);assert.deepEqual(await legacy.json(),{ok:false,code:'IDEMPOTENCY_KEY_REQUIRED',action:'refresh',message:PAYMENT_REFRESH_MESSAGES});

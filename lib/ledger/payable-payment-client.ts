@@ -3,7 +3,7 @@ export type PayablePaymentBody = {
   partyId: number; fundAccountId: number; occurredAt: string; amount: number;
   allocations: { payableId: number; allocatedAmount: number }[]; memo: string | null;
 };
-export type PendingPayablePayment = { requestId: string; body: PayablePaymentBody };
+export type PendingPayablePayment = { requestId: string; body: PayablePaymentBody; fixedRequestId?: true };
 const changedEvent = "ledger-payable-payment-changed";
 const running = new Map<string, Promise<void>>();
 // Only V2 business validation results prove this key has no successful payment.
@@ -16,7 +16,13 @@ function storageKey(partyId: number) {
 }
 function canonical(body: PayablePaymentBody) {
   return JSON.stringify({ partyId: body.partyId, fundAccountId: body.fundAccountId, amount: body.amount, occurredAt: new Date(body.occurredAt).toISOString(),
-    allocations: [...body.allocations].sort((a, b) => a.payableId - b.payableId), memo: body.memo?.trim() || null });
+    allocations: [...body.allocations].sort((a, b) => a.payableId - b.payableId)
+      .map(({ payableId, allocatedAmount }) => ({ payableId, allocatedAmount })),
+    memo: body.memo?.replace(/^ +| +$/g, "") || null });
+}
+export function normalizePayableRequestId(input: string): string {
+  const id = input.trim().toLowerCase();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : "";
 }
 export function pendingPayablePayment(partyId: number): PendingPayablePayment | null {
   const raw = sessionStorage.getItem(storageKey(partyId));
@@ -27,18 +33,30 @@ export function subscribePayablePayment(listener: () => void) {
   window.addEventListener(changedEvent, listener);
   return () => window.removeEventListener(changedEvent, listener);
 }
-export function sendPayablePayment(body: PayablePaymentBody, onConfirmed: () => Promise<void>): Promise<void> {
+export function sendPayablePayment(
+  body: PayablePaymentBody,
+  onConfirmed: () => Promise<void>,
+  options?: { requestId: string; recover?: true },
+): Promise<void> {
+  const requestId = options && normalizePayableRequestId(options.requestId);
+  if (options && !requestId) return Promise.reject(new Error("INVALID_REQUEST_ID"));
   const key = storageKey(body.partyId);
   const pending = pendingPayablePayment(body.partyId);
-  if (pending && canonical(pending.body) !== canonical(body)) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
+  if (options?.recover && !pending) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
+  if (pending && (
+    (requestId ? pending.requestId.toLowerCase() !== requestId : pending.fixedRequestId)
+    || canonical(pending.body) !== canonical(body)
+  )) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
   const active = running.get(key);
   if (active) return active;
-  const attempt = pending ?? { requestId: crypto.randomUUID(), body };
+  const attempt = pending ?? (requestId ? { requestId, body, fixedRequestId: true as const } : { requestId: crypto.randomUUID(), body });
   // Storage failure prevents sending: losing the key would make retry unsafe.
-  sessionStorage.setItem(key, JSON.stringify(attempt));
+  if (!pending) sessionStorage.setItem(key, JSON.stringify(attempt));
+  // An explicit submission shows its exact body. Recovery always uses the stored body.
+  const submittedBody = options && !options.recover ? body : attempt.body;
   const work = (async () => {
     const response = await fetch("/api/admin/ledger/payables/pay", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...attempt.body, requestId: attempt.requestId }),
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...submittedBody, requestId: attempt.requestId }),
     });
     const result = await response.json();
     if (!response.ok) {

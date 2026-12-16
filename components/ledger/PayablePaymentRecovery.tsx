@@ -23,7 +23,7 @@ export default function PayablePaymentRecovery({ partyId, vi, accounts, onConfir
   async function retry() {
     if (!pending || busy) return;
     setBusy(true); setError("");
-    try { await sendPayablePayment(pending.body, onConfirmed); } catch (cause) { setError((cause as Error).message || "PAYMENT_FAILED"); } finally { setBusy(false); }
+    try { await sendPayablePayment(pending.body, onConfirmed, { requestId: pending.requestId, recover: true }); } catch (cause) { setError((cause as Error).message || "PAYMENT_FAILED"); } finally { setBusy(false); }
   }
   return <aside role="status" style={{ padding: 12, border: secondaryButtonStyle.border, borderRadius: 12, overflowWrap: "anywhere" }}>
     <p>{vi ? "Có yêu cầu thanh toán cần xác nhận. Hãy kiểm tra yêu cầu cũ trước khi ghi khoản mới." : "결과 확인이 필요한 지급 요청이 있습니다. 새 지급 전에 기존 요청의 결과를 확인해 주세요."}</p>

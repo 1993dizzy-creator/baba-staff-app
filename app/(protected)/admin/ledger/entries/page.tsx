@@ -19,7 +19,7 @@ import Container from "@/components/Container";
 import InventoryLoadingCard from "@/components/inventory/InventoryLoadingCard";
 import InventoryProjectionResolution, { type InventoryProjectionIssue } from "@/components/ledger/InventoryProjectionResolution";
 import Link from "next/link";
-import type { PayablePeriodSummary } from "@/lib/ledger/payables";
+import { sumPayableAmounts, type PayablePeriodSummary } from "@/lib/ledger/payables";
 import { formatCardSettlementRate } from "@/lib/ledger/card-settlements";
 import { useLanguage } from "@/lib/language-context";
 import { isAdmin } from "@/lib/supabase/auth";
@@ -73,7 +73,7 @@ import {
 } from "@/lib/ledger/manual-entry-policy";
 import styles from "./entries.module.css";
 import InventoryPurchaseCaseSummary from "@/components/ledger/InventoryPurchaseCaseSummary";
-import { sendPayablePayment } from "@/lib/ledger/payable-payment-client";
+import { normalizePayableRequestId, sendPayablePayment, type PayablePaymentBody } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
 import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInventoryLedgerFocus, parseTransactionLedgerFocus } from "@/lib/ledger/inventory-entry-focus";
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
@@ -229,6 +229,7 @@ const localTime = () =>
   new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 16);
 const money = (amount: number) =>
   `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 0 }).format(Math.round(amount))} ₫`;
+const payableReviewAmount = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 });
 const amountClassByTone = { income: styles.amountIncome, expense: styles.amountExpense, transfer: styles.amountTransfer };
 const investmentChartChange = (amount: number) => {
   const sign = amount < 0 ? "-" : amount > 0 ? "+" : "";
@@ -2265,6 +2266,10 @@ function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid 
   const [paymentInfoOpen,setPaymentInfoOpen]=useState(false);
   // 정산기간 groups in the date list: all open by default.
   const [collapsedPeriods,setCollapsedPeriods]=useState<Set<string>>(()=>new Set());
+  const [fixedRequestEnabled, setFixedRequestEnabled] = useState(false);
+  const [requestIdInput, setRequestIdInput] = useState("");
+  const [review, setReview] = useState<{ requestId: string; body: PayablePaymentBody } | null>(null);
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
   const viewMonth=party.settlementMonth??(party.settlementAsOf??"").slice(0,7);
   const settlementGrouping=useMemo<PayableSettlementGrouping>(()=>({policy:party.settlementPolicy,periods:party.settlementPeriods,viewMonth,collapsed:collapsedPeriods,
     onToggle:key=>setCollapsedPeriods(current=>{const next=new Set(current);if(next.has(key))next.delete(key);else next.add(key);return next}),
@@ -2279,7 +2284,9 @@ function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid 
     target?.focus({ preventScroll: true });
   }, [detail, focusPeriodKey]);
   const groups=useMemo(()=>groupPayableRows(detail?.payables??[]),[detail]);
-  const selectedGroups=groups.filter(group=>selectedDates.has(group.businessDate)),selectedTotal=selectedGroups.reduce((sum,group)=>sum+group.total,0),selectedPayables=selectedGroups.flatMap(group=>group.rows);
+  const selectedGroups = groups.filter(group => selectedDates.has(group.businessDate));
+  const selectedPayables = selectedGroups.flatMap(group => group.rows);
+  const selectedTotal = sumPayableAmounts(selectedPayables.map(row => row.outstandingAmount));
   // 부분 지급: amount is allocated oldest-first by buildOldestFirstAllocations(); the preview is exactly what is sent.
   const partialRows=useMemo(()=>(detail?.payables??[]).map(row=>({id:Number(row.id),businessDate:row.expense?.business_date??"",outstandingAmount:Number(row.outstandingAmount)})),[detail]);
   const partialPlan=useMemo(()=>planPartialPayablePayment(partialRows,parseLedgerAmount(partialAmount)??0),[partialRows,partialAmount]);
@@ -2287,9 +2294,45 @@ function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid 
   // 지급 내역: date + daily total only (allocation/item/memo/account stay in the data, not shown).
   const dailyPayments=useMemo(()=>groupPaymentsByDate(detail?.payments??[]),[detail]);
   const canPay=mode==="dates"?!!selectedPayables.length:mode==="partial"&&partialPlan.error===null;
+  const requestId = normalizePayableRequestId(requestIdInput);
+  const datesPayment = {
+    partyId: party.partyId,
+    fundAccountId: Number(accountId),
+    occurredAt: `${date}T${time}:00+07:00`,
+    amount: selectedTotal,
+    allocations: selectedPayables.map(row => ({ payableId: row.id, allocatedAmount: row.outstandingAmount })),
+    memo: memo || null,
+  };
+  const fixedMode = mode === "dates" && fixedRequestEnabled;
+  const reviewedPayment = fixedMode && review?.requestId === requestId
+    && JSON.stringify(review.body) === JSON.stringify(datesPayment) ? review : null;
+  useEffect(() => {
+    if (reviewedPayment && paymentInfoOpen) reviewHeading.current?.focus();
+  }, [reviewedPayment, paymentInfoOpen]);
+  const canReview = fixedMode && !!accountId && canPay && !!requestId && !!date && !!time && !saving;
+  const fixedInputIncomplete = fixedMode && (!paymentInfoOpen || !reviewedPayment);
+
   async function payPartial(){if(saving||!accountId||partialPlan.error!==null)return;setSaving(true);setError("");try{await sendPayablePayment({partyId:party.partyId,fundAccountId:Number(accountId),occurredAt:`${date}T${time}:00+07:00`,amount:partialPlan.amount,allocations:partialPlan.allocations,memo:memo||null},onPaid);setPartialAmount("")}catch(cause){setError((cause as Error).message||"PAYMENT_FAILED")}finally{setSaving(false)}}
-  async function pay(){if(saving||!accountId||!selectedPayables.length)return;setSaving(true);setError("");try{await sendPayablePayment({partyId:party.partyId,fundAccountId:Number(accountId),occurredAt:`${date}T${time}:00+07:00`,amount:selectedTotal,allocations:selectedPayables.map(row=>({payableId:row.id,allocatedAmount:row.outstandingAmount})),memo:memo||null},onPaid);setSelectedDates(new Set())}catch(cause){setError((cause as Error).message||"PAYMENT_FAILED")}finally{setSaving(false)}}
-  return <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={vi?"Chi tiết công nợ":"미납금 상세"} closeLabel={vi?"Đóng":"닫기"} saving={saving} onClose={onClose} footer={<div className={styles.detailFooter}>{mode==="history"?null:<button type="button" disabled={saving||!accountId||!canPay} onClick={()=>void (mode==="dates"?pay():payPartial())} style={{...primaryButtonStyle,width:"100%"}}>{saving?(vi?"Đang thanh toán…":"결제 중…"):mode==="dates"?(vi?`Thanh toán ${selectedDates.size} ngày đã chọn`:`선택 일자 ${selectedDates.size}건 결제`):(vi?`Thanh toán một phần ${money(partialPlan.error===null?partialPlan.amount:0)}`:`부분 지급 ${money(partialPlan.error===null?partialPlan.amount:0)}`)}</button>}<button type="button" disabled={saving} onClick={onClose} style={{...secondaryButtonStyle,width:"100%"}}>{vi?"Đóng":"닫기"}</button></div>}>
+  async function pay() {
+    if (saving || !accountId || !selectedPayables.length || fixedInputIncomplete) return;
+    setError("");
+    setSaving(true);
+    try {
+      await sendPayablePayment(reviewedPayment?.body ?? datesPayment, onPaid,
+        reviewedPayment ? { requestId: reviewedPayment.requestId } : undefined);
+      setSelectedDates(new Set());
+      setReview(null);
+    } catch (cause) {
+      setError((cause as Error).message || "PAYMENT_FAILED");
+    } finally {
+      setSaving(false);
+    }
+  }
+  const submitLabel = saving ? (vi ? "Đang thanh toán…" : "결제 중…")
+    : fixedMode ? (vi ? "Xác nhận và thanh toán" : "확인한 내용으로 결제")
+    : mode === "dates" ? (vi ? `Thanh toán ${selectedDates.size} ngày đã chọn` : `선택 일자 ${selectedDates.size}건 결제`)
+    : (vi ? `Thanh toán một phần ${money(partialPlan.error === null ? partialPlan.amount : 0)}` : `부분 지급 ${money(partialPlan.error === null ? partialPlan.amount : 0)}`);
+  return <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={vi?"Chi tiết công nợ":"미납금 상세"} closeLabel={vi?"Đóng":"닫기"} saving={saving} onClose={onClose} footer={<div className={styles.detailFooter}>{mode==="history"?null:<button type="button" disabled={saving||!accountId||!canPay||fixedInputIncomplete} onClick={()=>void (mode==="dates"?pay():payPartial())} style={{...primaryButtonStyle,width:"100%"}}>{submitLabel}</button>}<button type="button" disabled={saving} onClick={onClose} style={{...secondaryButtonStyle,width:"100%"}}>{vi?"Đóng":"닫기"}</button></div>}>
     <div className={styles.payableSheetBody}>
     <PayablePaymentRecovery partyId={party.partyId} vi={vi} accounts={accounts} onConfirmed={onPaid}/>
     <div className={styles.payableDetailHeader}><strong><span role="img" aria-label={partnerTypeLabel(party.partnerType,lang)}>{partyEmoji}</span> {party.partyName}</strong><span>{vi?"Tổng công nợ":"총 미납"} <b>{money(detail?.totalOutstanding??party.outstandingAmount)}</b></span></div>
@@ -2315,7 +2358,41 @@ function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid 
         <small>{accountId?(accounts.find(account=>String(account.id)===accountId)?.display_name??""):mode==="dates"&&!selectedDates.size?(vi?"Chọn ngày trước":"날짜를 먼저 선택"):(vi?"Cần chọn tài khoản chi":"출금 계정 선택 필요")}</small>
         <i aria-hidden>{paymentInfoOpen?"⌄":"›"}</i>
       </button>
-      {paymentInfoOpen?<div id="payable-payment-info" className={styles.paymentInfoFields}><div className={styles.manualSingle}><AccountField lang={lang} label={`🏦 ${vi?"Tài khoản chi":"출금 계정"}`} value={accountId} setValue={setAccountId} accounts={accounts}/></div><div className={styles.manualRow}><BarField label={`📅 ${vi?"Ngày thanh toán":"결제일"}`} required compact>{({id})=><input id={id} type="date" value={date} onChange={event=>setDate(event.target.value)} style={keepingInputStyle}/>}</BarField><BarField label={`🕒 ${vi?"Thời gian":"시간"}`} required compact>{({id})=><input id={id} type="time" value={time} onChange={event=>setTime(event.target.value)} style={keepingInputStyle}/>}</BarField></div><BarField label={`📝 ${vi?"Ghi chú":"메모"}`} compact>{({id})=><input id={id} value={memo} onChange={event=>setMemo(event.target.value)} style={keepingInputStyle}/>}</BarField></div>:null}</div>}
+      {paymentInfoOpen?<div id="payable-payment-info" className={styles.paymentInfoFields}><div className={styles.manualSingle}><AccountField lang={lang} label={`🏦 ${vi?"Tài khoản chi":"출금 계정"}`} value={accountId} setValue={setAccountId} accounts={accounts}/></div><div className={styles.manualRow}><BarField label={`📅 ${vi?"Ngày thanh toán":"결제일"}`} required compact>{({id})=><input id={id} type="date" value={date} onChange={event=>setDate(event.target.value)} style={keepingInputStyle}/>}</BarField><BarField label={`🕒 ${vi?"Thời gian":"시간"}`} required compact>{({id})=><input id={id} type="time" value={time} onChange={event=>setTime(event.target.value)} style={keepingInputStyle}/>}</BarField></div><BarField label={`📝 ${vi?"Ghi chú":"메모"}`} compact>{({id})=><input id={id} value={memo} onChange={event=>setMemo(event.target.value)} style={keepingInputStyle}/>}</BarField>
+        {mode === "dates" ? <details>
+          <summary>{vi ? "Mã yêu cầu đối soát" : "검산용 요청 ID 지정"}{fixedMode ? (vi ? " · Đang dùng" : " · 사용 중") : ""}</summary>
+          <label>
+            <input type="checkbox" checked={fixedRequestEnabled} disabled={saving} onChange={event => {
+              setFixedRequestEnabled(event.target.checked);
+              setReview(null);
+            }} /> {vi ? "Dùng UUID đã xác định" : "사전에 확정한 UUID 사용"}
+          </label>
+          {fixedMode ? <div className={styles.paymentInfoFields}>
+            <BarField label="UUID" required compact help={!requestId ? payablePaymentErrorMessage("INVALID_REQUEST_ID", vi) : undefined}>
+              {({ id, describedBy }) => <input id={id} value={requestIdInput} aria-describedby={describedBy} aria-invalid={!requestId} autoComplete="off" spellCheck={false} disabled={saving}
+                onChange={event => { setRequestIdInput(event.target.value); setReview(null); }} style={keepingInputStyle} />}
+            </BarField>
+            <button type="button" disabled={!canReview} style={secondaryButtonStyle} onClick={() => {
+              if (!canReview) return;
+              setError("");
+              setReview({ requestId, body: datesPayment });
+            }}>{vi ? "Kiểm tra nội dung thanh toán" : "지급 내용 확인"}</button>
+          </div> : null}
+        </details> : null}
+        {reviewedPayment ? <section aria-labelledby="payable-review-heading" className={styles.allocationPreview} style={{ overflowWrap: "anywhere" }}>
+          <h3 id="payable-review-heading" ref={reviewHeading} tabIndex={-1}>{vi ? "Nội dung sẽ gửi" : "전송할 지급 내용"}</h3>
+          <dl style={{ display: "grid", gap: 4 }}>
+            <div><dt>{vi ? "Đối tác" : "거래처"}</dt><dd>{party.partyName} (#{reviewedPayment.body.partyId})</dd></div>
+            <div><dt>{vi ? "Tài khoản chi" : "출금 계정"}</dt><dd>{accounts.find(account => account.id === reviewedPayment.body.fundAccountId)?.display_name} (#{reviewedPayment.body.fundAccountId})</dd></div>
+            <div><dt>{vi ? "Thời điểm thanh toán" : "결제일시"}</dt><dd>{reviewedPayment.body.occurredAt}</dd></div>
+            <div><dt>{vi ? "Số tiền" : "금액"}</dt><dd>{payableReviewAmount.format(reviewedPayment.body.amount)} ₫</dd></div>
+            <div><dt>{vi ? "Ghi chú" : "메모"}</dt><dd style={{ whiteSpace: "pre-wrap" }}>{reviewedPayment.body.memo ?? "—"}</dd></div>
+            <div><dt>UUID</dt><dd>{reviewedPayment.requestId}</dd></div>
+          </dl>
+          <strong>{vi ? "Mã công nợ và số tiền phân bổ" : "미납금 ID와 건별 배분액"}</strong>
+          {reviewedPayment.body.allocations.map(allocation => <span key={allocation.payableId}><em>#{allocation.payableId}</em><b>{payableReviewAmount.format(allocation.allocatedAmount)} ₫</b></span>)}
+        </section> : null}
+      </div>:null}</div>}
     </div>
   </BarSheet>
 }

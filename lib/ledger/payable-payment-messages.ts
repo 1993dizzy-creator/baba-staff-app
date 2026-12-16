@@ -4,6 +4,15 @@ export const PAYMENT_REFRESH_MESSAGES = {
 };
 
 export function payablePaymentErrorMessage(code: string, vi: boolean): string {
+  if (code === "INVALID_REQUEST_ID") return vi
+    ? "Nhập UUID hợp lệ cho yêu cầu thanh toán."
+    : "유효한 지급 요청 UUID를 입력해 주세요.";
+  if (code === "PAYMENT_REQUEST_PENDING") return vi
+    ? "Có yêu cầu thanh toán đang chờ. Hãy kiểm tra yêu cầu đó trước khi gửi yêu cầu khác."
+    : "확인 대기 중인 지급 요청이 있습니다. 다른 요청을 보내기 전에 기존 요청을 확인해 주세요.";
+  if (code === "IDEMPOTENCY_CONFLICT") return vi
+    ? "UUID đã được dùng cho nội dung thanh toán khác. Hãy kiểm tra yêu cầu đã ghi."
+    : "이 UUID는 다른 지급 내용에 사용됐습니다. 등록된 요청을 확인해 주세요.";
   if (code === "IDEMPOTENCY_KEY_REQUIRED") return PAYMENT_REFRESH_MESSAGES[vi ? "vi" : "ko"];
   if (code === "IDEMPOTENCY_STATE_INVALID") return vi
     ? "Cần kiểm tra bản ghi yêu cầu thanh toán. Không tạo yêu cầu mới; vui lòng liên hệ quản trị viên."

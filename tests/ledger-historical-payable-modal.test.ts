@@ -27,7 +27,8 @@ test("historical sheet keeps its month snapshot and exposes no payment controls"
   assert.doesNotMatch(historical,/\/api\/admin\/ledger\/payables\/\$\{|type="checkbox"|AccountField|onPaid|paymentForm|ledger\/payables\/pay/);
   assert.match(historical,/onClose=\{onClose\}/);
   assert.match(current,/\/api\/admin\/ledger\/payables\/\$\{party\.partyId\}/);
-  assert.match(current,/\/api\/admin\/ledger\/payables\/pay/);
+  assert.match(current,/sendPayablePayment\(/);
+  assert.match(readFileSync("lib/ledger/payable-payment-client.ts","utf8"),/\/api\/admin\/ledger\/payables\/pay/);
 });
 
 test("historical header uses the existing partner category badge without an icon",()=>{

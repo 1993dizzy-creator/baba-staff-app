@@ -53,7 +53,7 @@ test("entries party sheet: 선택 일자 결제 kept, 부분 지급 added with p
   assert.match(entriesCompact, /partialPlan\.allocations\.map\(allocation=>/);
   assert.match(entriesCompact, /\{partialPlan\.error==="exceeds_outstanding"\?<pclassName=\{styles\.error\}role="alert">/);
   assert.match(entriesCompact, /constcanPay=mode==="dates"\?!!selectedPayables\.length:mode==="partial"&&partialPlan\.error===null;/);
-  assert.match(entriesCompact, /disabled=\{saving\|\|!accountId\|\|!canPay\}/);
+  assert.match(entriesCompact, /disabled=\{saving\|\|!accountId\|\|!canPay\|\|fixedInputIncomplete\}/);
   for (const label of ["선택 일자 결제", "부분 지급", "지급액", "총 미납금을 초과할 수 없습니다.", "Theo ngày", "Thanh toán một phần", "Vượt quá tổng công nợ."]) assert.ok(entries.includes(label), label);
 });
 
@@ -109,7 +109,7 @@ test("payables API/helpers stay; only the duplicate UI is gone; no separate paya
 test("features carried over from the removed page: party payment history and 최초/예정/최근 지급 dates", () => {
   assert.match(entriesCompact, /const\[mode,setMode\]=useState<"dates"\|"partial"\|"history">\("dates"\)/);
   assert.match(entriesCompact, /\{mode==="history"\?<divclassName=\{styles\.paymentHistory\}>\{dailyPayments\.length\?dailyPayments\.map\(day=>/);
-  assert.match(entriesCompact, /\{mode==="history"\?null:<buttontype="button"disabled=\{saving\|\|!accountId\|\|!canPay\}/, "history tab never pays");
+  assert.match(entriesCompact, /\{mode==="history"\?null:<buttontype="button"/, "history tab never pays");
   assert.match(entriesCompact, /<pclassName=\{styles\.payablePartyMeta\}>/);
   for (const label of ["지급 내역", "최초", "예정", "최근 지급", "Lịch sử", "Thanh toán gần nhất"]) assert.ok(entries.includes(label), label);
   // [partyId] detail already returns the payment history rows the tab renders.
