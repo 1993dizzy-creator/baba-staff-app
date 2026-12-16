@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.json",
+  "exclude": [
+    "node_modules",
+    "tests/**/*",
+    "scripts/generate-pos-product-tax-sql.ts",
+    "lib/ledger/effective-revenue.test.ts",
+    "lib/ledger/entries-presentation.test.ts",
+    "lib/ledger/investment-cash-event.test.ts",
+    "lib/ledger/manual-entry-policy.test.ts",
+    "lib/ledger/manual-entry-sheet-contract.test.ts"
+  ]
+}
