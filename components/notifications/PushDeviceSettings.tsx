@@ -140,38 +140,48 @@ function Panel() {
     }
   }
 
-  const pill = state === "on" ? styles.pillOn : state === "off" || state === "checking" ? styles.pillOff : styles.pillWarn;
+  const attention = failed || (state !== "on" && state !== "off" && state !== "checking");
+  const hasActions = state === "on" || state === "off" || state === "paused";
 
   return (
     <section style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
-      <div style={styles.row}>
-        <span style={styles.title}>{t.title}</span>
-        <span style={{ ...styles.pill, ...pill }}>{t.state[state]}</span>
-        <span style={styles.spacer} />
-        {state === "off" ? (
-          <button type="button" style={styles.primaryButton} disabled={busy} onClick={() => void turnOn()}>
-            {busy ? t.working : t.turnOn}
-          </button>
-        ) : null}
-        {state === "on" && canTest ? (
-          <button type="button" style={styles.secondaryButton} disabled={busy || testBusy || testCooling}
-            data-testid="push-test-button" onClick={() => void sendTest()}>
-            {testBusy ? t.test.sending : t.test.button}
-          </button>
-        ) : null}
-        {state === "on" || state === "paused" ? (
-          <button type="button" style={styles.secondaryButton} disabled={busy} onClick={() => void turnOff()}>
-            {busy ? t.working : t.turnOff}
-          </button>
-        ) : null}
-      </div>
-      <p style={styles.hint}>{failed ? t.hint.error : t.hint[state]}</p>
-      {state === "on" && canTest && testStatus ? (
-        <p style={{ ...styles.hint, ...(testStatus === "received" ? styles.testOk : testStatus === "accepted" ? null : styles.testWarn) }}
-          data-testid="push-test-status" data-status={testStatus}>
-          {t.test[testStatus]}
-        </p>
-      ) : null}
+      <details>
+        <summary style={styles.summary}>
+          <span style={styles.title}>{t.title}</span>
+          {" · "}
+          <span style={attention ? styles.statusAttention : undefined}>
+            {t.state[state]}{failed && state !== "error" ? ` · ${t.state.error}` : ""}
+          </span>
+        </summary>
+        <div style={styles.details}>
+          <p style={styles.hint}>{t.hint[state]}</p>
+          {hasActions && <div style={styles.actions}>
+            {state === "off" ? (
+              <button type="button" style={styles.primaryButton} disabled={busy} onClick={() => void turnOn()}>
+                {busy ? t.working : t.turnOn}
+              </button>
+            ) : null}
+            {state === "on" && canTest ? (
+              <button type="button" style={styles.secondaryButton} disabled={busy || testBusy || testCooling}
+                data-testid="push-test-button" onClick={() => void sendTest()}>
+                {testBusy ? t.test.sending : t.test.button}
+              </button>
+            ) : null}
+            {state === "on" || state === "paused" ? (
+              <button type="button" style={styles.secondaryButton} disabled={busy} onClick={() => void turnOff()}>
+                {busy ? t.working : t.turnOff}
+              </button>
+            ) : null}
+          </div>}
+          {state === "on" && canTest && testStatus ? (
+            <p style={{ ...styles.hint, ...(testStatus === "received" ? styles.testOk : testStatus === "accepted" ? null : styles.statusAttention) }}
+              data-testid="push-test-status" data-status={testStatus}>
+              {t.test[testStatus]}
+            </p>
+          ) : null}
+        </div>
+      </details>
+      {failed && <p style={styles.actionError}>{t.hint.error}</p>}
     </section>
   );
 }
@@ -193,19 +203,16 @@ export default function PushDeviceSettings() {
 
 const styles = {
   card: {
-    background: "#fff", border: "1px solid #d8dce3", borderRadius: 14, padding: "10px 12px", marginBottom: 12,
-    boxShadow: "0 1px 3px rgba(15,23,42,0.05)", minWidth: 0,
+    background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
   },
-  row: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
-  title: { fontSize: 14, fontWeight: 800, color: "#111827" },
-  pill: { fontSize: 11, fontWeight: 800, borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap" },
-  pillOn: { background: "#ecfdf5", color: "#047857", border: "1px solid #a7f3d0" },
-  pillOff: { background: "#f3f4f6", color: "#374151", border: "1px solid #e5e7eb" },
-  pillWarn: { background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a" },
-  spacer: { flex: 1 },
-  hint: { margin: "6px 0 0", fontSize: 12, color: "#6b7280", lineHeight: 1.5, wordBreak: "break-word" },
+  summary: { padding: "10px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
+  title: { fontWeight: 750, color: "#111827" },
+  statusAttention: { color: "#92400e", fontWeight: 650 },
+  details: { borderTop: "1px solid #e2e8f0", padding: "4px 12px 10px" },
+  actions: { display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 },
+  hint: { margin: "6px 0 0", fontSize: 12, color: "#475569", lineHeight: 1.5, overflowWrap: "anywhere" },
+  actionError: { margin: "0 12px 10px", fontSize: 12, color: "#b91c1c", overflowWrap: "anywhere" },
   testOk: { color: "#047857", fontWeight: 700 },
-  testWarn: { color: "#b45309" },
   primaryButton: {
     border: 0, borderRadius: 10, padding: "7px 12px", background: "#111827", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer",
   },

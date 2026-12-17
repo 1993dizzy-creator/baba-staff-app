@@ -46,10 +46,10 @@ async function fetchPage(filter: NotificationFilter, before: number | null, sign
   return { kind: "ok", items: json.items as NotificationItem[], nextBeforeId: (json.nextBeforeId as number | null) ?? null };
 }
 
-const SEVERITY_STYLE: Record<string, CSSProperties> = {
-  urgent: { background: "#fef2f2", color: "#b91c1c", border: "1px solid #fecaca" },
-  warning: { background: "#fffbeb", color: "#b45309", border: "1px solid #fde68a" },
-  normal: { background: "#f3f4f6", color: "#374151", border: "1px solid #e5e7eb" },
+const severityColor = {
+  urgent: "#b91c1c",
+  warning: "#92400e",
+  normal: "#475569",
 };
 
 function formatTime(value: string, lang: "ko" | "vi") {
@@ -288,11 +288,17 @@ function NotificationHistory() {
           {state === "ready" || state === "error" ? (
             <button
               type="button"
-              style={styles.secondaryButton}
+              style={styles.refreshButton}
+              aria-label={t.refresh}
+              aria-busy={refreshing}
+              title={refreshing ? t.loading : t.refresh}
               disabled={refreshing || busyId !== null}
               onClick={() => void refreshNotificationSummary("manual")}
             >
-              {refreshing ? t.loading : t.refresh}
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
+                strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                <path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6" />
+              </svg>
             </button>
           ) : null}
           {state === "ready" && hasUnread ? (
@@ -340,28 +346,28 @@ function NotificationHistory() {
             const body = lang === "vi" ? item.bodyVi : item.bodyKo;
             const canOpen = isSafeInternalHref(item.href);
             return (
-              <li key={item.id} style={{ ...styles.card, ...(unread ? styles.cardUnread : null) }}>
-                <div style={styles.metaRow}>
-                  <span style={{ ...styles.chip, ...(SEVERITY_STYLE[item.severity] ?? SEVERITY_STYLE.normal) }}>
+              <li key={item.id} style={styles.card}>
+                <div style={styles.labels}>
+                  <span style={{ color: severityColor[item.severity] ?? severityColor.normal }}>
                     {t.severity[item.severity] ?? item.severity}
                   </span>
-                  <span style={styles.domain}>{t.domains[item.domain] ?? item.domain}</span>
-                  <span style={{ ...styles.chip, ...(item.status === "open" ? styles.open : styles.resolved) }}>
-                    {t.status[item.status]}
-                  </span>
-                  {unread ? <span style={styles.unreadDot} aria-label={t.unread} /> : null}
-                  <span style={styles.time}>{t.occurredAt} {formatTime(item.firstObservedAt, lang)}</span>
+                  {unread ? <span>{t.unread}</span> : null}
                 </div>
                 <div style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 600 }}>{title}</div>
                 {body ? <div style={styles.body}>{body}</div> : null}
+                <div style={styles.metadata}>
+                  <span>{t.domains[item.domain] ?? item.domain} · {t.status[item.status]}</span>
+                  <span>{t.occurredAt} <time dateTime={item.firstObservedAt}>{formatTime(item.firstObservedAt, lang)}</time></span>
+                </div>
                 <div style={styles.actions}>
                   {unread ? (
-                    <button type="button" style={styles.secondaryButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
+                    <button type="button" style={styles.itemButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
                       {t.markRead}
                     </button>
                   ) : null}
                   {canOpen ? (
-                    <button type="button" style={styles.primaryButton} disabled={busyId !== null} onClick={() => void openItem(item)}>
+                    <button type="button" style={{ ...styles.itemButton, textDecoration: "underline", textUnderlineOffset: 3 }}
+                      disabled={busyId !== null} onClick={() => void openItem(item)}>
                       {t.open}
                     </button>
                   ) : null}
@@ -390,6 +396,10 @@ const styles = {
   viewActive: { color: "#111827", background: "#fff", boxShadow: "0 1px 3px rgba(15,23,42,0.12)", fontWeight: 800 },
   headerRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
   headerActions: { display: "flex", flexWrap: "wrap", gap: 8 },
+  refreshButton: {
+    display: "grid", placeItems: "center", width: 36, height: 36, padding: 0,
+    border: "1px solid #d1d5db", borderRadius: 8, background: "#fff", color: "#374151", cursor: "pointer",
+  },
   title: { margin: 0, fontSize: 20, fontWeight: 800, color: "#111827" },
   filters: { display: "flex", borderBottom: "1px solid #e5e7eb", marginBottom: 12 },
   filter: {
@@ -405,22 +415,17 @@ const styles = {
   },
   list: { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 10 },
   card: {
-    background: "#fff", border: "1px solid #d8dce3", borderRadius: 14, padding: 14,
-    boxShadow: "0 1px 3px rgba(15,23,42,0.05)", minWidth: 0,
+    background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, padding: "12px 14px", minWidth: 0,
+    overflowWrap: "anywhere",
   },
-  cardUnread: { borderColor: "#111827", background: "#fafafa" },
-  metaRow: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 6 },
-  chip: { fontSize: 11, fontWeight: 800, borderRadius: 999, padding: "2px 8px", whiteSpace: "nowrap" },
-  open: { background: "#eff6ff", color: "#1d4ed8", border: "1px solid #bfdbfe" },
-  resolved: { background: "#ecfdf5", color: "#047857", border: "1px solid #a7f3d0" },
-  domain: { fontSize: 12, fontWeight: 700, color: "#4b5563" },
-  unreadDot: { width: 8, height: 8, borderRadius: 4, background: "#ef4444", display: "inline-block" },
-  time: { marginLeft: "auto", fontSize: 12, color: "#6b7280", whiteSpace: "nowrap" },
-  itemTitle: { fontSize: 15, color: "#111827", wordBreak: "break-word" },
-  body: { marginTop: 4, fontSize: 13, color: "#374151", lineHeight: 1.5, wordBreak: "break-word" },
-  actions: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 10 },
-  primaryButton: {
-    border: 0, borderRadius: 10, padding: "8px 12px", background: "#111827", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer",
+  labels: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "2px 10px", marginBottom: 4, fontSize: 12, fontWeight: 700, color: "#475569" },
+  itemTitle: { fontSize: 15, lineHeight: 1.4, color: "#111827" },
+  body: { marginTop: 4, fontSize: 13, color: "#374151", lineHeight: 1.5 },
+  metadata: { display: "flex", flexWrap: "wrap", gap: "2px 12px", marginTop: 8, fontSize: 12, color: "#475569" },
+  actions: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 4 },
+  itemButton: {
+    border: 0, borderRadius: 8, padding: "4px 8px", minHeight: 36,
+    background: "transparent", color: "#1e293b", fontSize: 13, fontWeight: 700, cursor: "pointer",
   },
   secondaryButton: {
     border: "1px solid #d1d5db", borderRadius: 10, padding: "8px 12px", background: "#fff", color: "#111827",

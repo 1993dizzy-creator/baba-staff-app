@@ -34,7 +34,7 @@ export const notificationText = {
       title: "이 기기 푸시 알림",
       state: {
         checking: "확인 중", on: "켜짐", off: "꺼짐", unsupported: "지원 안 됨", needs_install: "홈 화면 앱 필요",
-        denied: "권한 거부됨", unavailable: "준비 중", paused: "발송 중지", error: "확인 필요",
+        denied: "권한 거부됨", unavailable: "준비 중", paused: "발송 중지", error: "오류",
       },
       hint: {
         checking: "이 기기의 푸시 알림 상태를 확인하고 있습니다.",
@@ -90,10 +90,10 @@ export const notificationText = {
     unread: "Chưa đọc",
     occurredAt: "Phát sinh",
     push: {
-      title: "Thông báo đẩy trên thiết bị này",
+      title: "Thông báo đẩy",
       state: {
-        checking: "Đang kiểm tra", on: "Đang bật", off: "Đang tắt", unsupported: "Không hỗ trợ", needs_install: "Cần cài lên màn hình chính",
-        denied: "Bị từ chối quyền", unavailable: "Đang chuẩn bị", paused: "Tạm dừng gửi", error: "Cần kiểm tra",
+        checking: "Đang kiểm tra", on: "Đang bật", off: "Đang tắt", unsupported: "Không hỗ trợ", needs_install: "Cần cài ứng dụng",
+        denied: "Bị từ chối quyền", unavailable: "Đang chuẩn bị", paused: "Tạm dừng gửi", error: "Lỗi",
       },
       hint: {
         checking: "Đang kiểm tra trạng thái thông báo đẩy của thiết bị này.",
