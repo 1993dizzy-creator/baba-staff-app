@@ -58,17 +58,17 @@ export function InventoryWorkBanner({ month, revision, lang }: { month: string; 
       id: "inventory-work", kind: "pending",
       title: vi ? "Phiếu nhập cần kiểm tra ghi sổ" : "입고 장부 확인 필요",
       description: range(summary.total, summary.selected),
-      details: <ul className="space-y-2">
+      details: <ul data-work-detail="list">
         {INVENTORY_WORK_STATES.map(state => {
           const group = summary.groups[state];
           if (!group?.count) return null;
-          return <li key={state}>
-            <strong>{labels[state]}</strong> · {range(group.count, group.selected)}
-            <div className="flex flex-wrap gap-2">
-              {group.targets.map(target => <Link key={target.rootId} className="underline" href={inventoryWorkHref(target, state)} prefetch={false}>
-                #{target.rootId} · {target.date}
+          return <li key={state} data-work-detail="item">
+            <div data-work-detail="heading"><strong>{labels[state]}</strong><span data-work-detail="meta">{range(group.count, group.selected)}</span></div>
+            {group.targets.length > 0 && <div data-work-detail="actions">
+              {group.targets.map(target => <Link key={target.rootId} href={inventoryWorkHref(target, state)} prefetch={false}>
+                #{target.rootId} · <time dateTime={target.date}>{target.date}</time>
               </Link>)}
-            </div>
+            </div>}
           </li>;
         })}
       </ul>,

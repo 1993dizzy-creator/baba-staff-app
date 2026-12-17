@@ -201,26 +201,38 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewTitle = vi ? "Cần kiểm tra lương" : "급여 검토 필요";
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
   const reviewPeople = (count: number) => vi ? `${count} người` : `${count}명`;
+  const reviewCardLabel = vi ? "Xem hồ sơ lương" : "급여 카드 보기";
   const reviewDetails = reviewWork && <>
-    {reviewWork.commonTax.length > 0 && <div>
+    {reviewWork.commonTax.length > 0 && <div data-work-detail="item">
       <strong>{vi ? "Chính sách thuế chung" : "공통 세무 정책"}</strong>
-      <ul>{reviewWork.commonTax.map(([code, affected]) => <li key={code}>{reviewLabel(l, code)} · {vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</li>)}</ul>
+      <ul data-work-detail="list">{reviewWork.commonTax.map(([code, affected]) => <li key={code} data-work-detail="item">
+        <div data-work-detail="heading">
+          <span>{reviewLabel(l, code)}</span><span data-work-detail="meta">{vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</span>
+        </div>
+        <span data-work-detail="meta">{reviewWork.rows.filter(row => row.codes.has(code)).map(row => row.employee.name).join(" · ")}</span>
+      </li>)}</ul>
     </div>}
-    <div style={{ display: "grid", gap: 8 }}>
-      {reviewWork.rows.map(({ employee, codes }) => <div key={employee.userId}>
-        <button type="button" style={{ ...styles.retryButton, textAlign: "start", maxWidth: "100%", overflowWrap: "anywhere" }} onClick={() => openEmployeeWork(employee.userId, "review")}>
-          {employee.name} · {vi ? "Xem hồ sơ lương" : "급여 카드 보기"}
-        </button>
-        <ul>{[...codes].map(code => {
-          const category = payrollReviewCategoryForCode(code);
-          const common = isCommonPayrollTaxReview(code);
-          const href = common ? null : payrollReviewCategoryHref(category, employee.userId, month);
-          return <li key={code}>{common && (vi ? "Chính sách chung · " : "공통 정책 · ")}{reviewLabel(l, code)}{" "}
-            {href && <Link href={href}>{payrollReviewCategoryLabel(category, l)} →</Link>}
-          </li>;
-        })}</ul>
-      </div>)}
-    </div>
+    <ul data-work-detail="list">
+      {reviewWork.rows.map(({ employee, codes }) => {
+        const individualCodes = [...codes].filter(code => !isCommonPayrollTaxReview(code));
+        return <li key={employee.userId} data-work-detail="item">
+          <strong>{employee.name}</strong>
+          {individualCodes.length > 0 && <ul data-work-detail="list">{individualCodes.map(code => {
+            const category = payrollReviewCategoryForCode(code);
+            const href = payrollReviewCategoryHref(category, employee.userId, month);
+            return <li key={code} data-work-detail="heading">
+              <span>{reviewLabel(l, code)}</span>
+              {href && <Link href={href}>{payrollReviewCategoryLabel(category, l)} →</Link>}
+            </li>;
+          })}</ul>}
+          <div data-work-detail="actions">
+            <button type="button" aria-label={`${employee.name} · ${reviewCardLabel}`} onClick={() => openEmployeeWork(employee.userId, "review")}>
+              {reviewCardLabel}
+            </button>
+          </div>
+        </li>;
+      })}
+    </ul>
   </>;
   function togglePart(part:string){setExpandedParts(previous=>{const next=new Set(previous);if(next.has(part))next.delete(part);else next.add(part);return next})}
   const dashboardSummary=useMemo(()=>buildPayrollDashboardSummary(overview?.employees??[]),[overview]);
@@ -251,11 +263,14 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         title: vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요",
         count: extraWorkPending + extraWorkStale,
         description: `${month} · ${extraWorkSummary(extraWorkPending, extraWorkStale)}`,
-        details: <div style={{ display: "grid", gap: 6 }}>{extraWorkReviews.map(({ employee, pending, stale }) =>
-        <button key={employee.userId} type="button" style={{ ...styles.retryButton, justifySelf: "stretch", textAlign: "start", overflowWrap: "anywhere" }} onClick={() => openEmployeeWork(employee.userId, "extraWork")}>
-          <strong>{employee.name}</strong> · {extraWorkSummary(pending, stale)} →
-        </button>
-        )}</div>,
+        details: <ul data-work-detail="list">{extraWorkReviews.map(({ employee, pending, stale }) =>
+          <li key={employee.userId} data-work-detail="actions">
+            <button type="button" aria-label={`${employee.name} · ${extraWorkSummary(pending, stale)} →`}
+              onClick={() => openEmployeeWork(employee.userId, "extraWork")}>
+              <span data-work-detail="heading"><strong>{employee.name}</strong><span data-work-detail="meta">{extraWorkSummary(pending, stale)} →</span></span>
+            </button>
+          </li>
+        )}</ul>,
       },
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",

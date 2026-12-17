@@ -602,8 +602,8 @@ function AttendanceOverview() {
                 title={lang === "vi" ? "Cần kiểm tra chấm công" : "근태 확인 필요"}
                 count={reviewCount}
                 description={lang === "vi"
-                    ? `Không giới hạn theo tháng đang chọn · Thiếu giờ ra ca ${unresolvedOpenRecords.length} · Về sớm ${earlyLeaveReviewRecords.length}`
-                    : `선택월과 별도 집계 · 미퇴근 ${unresolvedOpenRecords.length}건 · 조퇴 ${earlyLeaveReviewRecords.length}건`}
+                    ? "Không giới hạn theo tháng đang chọn"
+                    : "선택월과 별도 집계"}
                 details={<div style={unresolvedListStyle}>
                     {earlyLeaveReviewRecords.length > 0 && <div style={unresolvedListStyle}>
                         <strong>{t.earlyLeaveReviewBanner.replace("{count}", String(earlyLeaveReviewRecords.length))}</strong>
@@ -611,11 +611,11 @@ function AttendanceOverview() {
                             <div style={unresolvedItemTopRowStyle}>
                                 <div style={earlyLeaveNameScheduleStyle}>
                                     <span style={unresolvedItemNameStyle}>{record.user?.name || record.user?.username || `#${record.user_id}`}</span>
-                                    <span style={{ ...unresolvedItemMetaStyle, whiteSpace: "nowrap" }}>
+                                    <span style={unresolvedItemMetaStyle}>
                                         · {record.effectiveScheduleStart && record.effectiveScheduleEnd ? `${record.effectiveScheduleStart}~${record.effectiveScheduleEnd}` : "-"}
                                     </span>
                                 </div>
-                                <span style={unresolvedItemDateStyle}>{record.work_date}</span>
+                                <time style={unresolvedItemDateStyle} dateTime={record.work_date}>{record.work_date}</time>
                             </div>
                             <div style={earlyLeaveCheckoutComparisonStyle}>
                                 <span>{lang === "vi" ? "Tan ca" : "퇴근"} {formatVietnamTime(record.actualCheckOutAt)}</span>
@@ -664,7 +664,7 @@ function AttendanceOverview() {
                                             >
                                                 {getUnresolvedDisplayName(record, t)}
                                             </span>
-                                            <span style={unresolvedItemDateStyle}>{record.work_date}</span>
+                                            <time style={unresolvedItemDateStyle} dateTime={record.work_date}>{record.work_date}</time>
                                         </div>
 
                                         <div style={unresolvedItemBottomRowStyle}>
@@ -960,25 +960,26 @@ const sectionStyle: CSSProperties = {
 
 const unresolvedListStyle: CSSProperties = {
     display: "grid",
-    gap: 5,
+    gap: 8,
+    minWidth: 0,
 };
 
 const unresolvedItemStyle: CSSProperties = {
-    width: "100%",
-    display: "flex",
-    flexDirection: "column",
-    gap: 3,
+    display: "grid",
+    minWidth: 0,
+    gap: 8,
     border: "1px solid #f3d2d2",
     background: "#ffffff",
     borderRadius: 10,
-    padding: "7px 9px",
+    padding: 8,
 };
 
 const unresolvedItemTopRowStyle: CSSProperties = {
     display: "flex",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "baseline",
-    gap: 6,
+    gap: "4px 8px",
     minWidth: 0,
 };
 
@@ -1009,9 +1010,7 @@ const earlyLeaveDecisionRowStyle: CSSProperties = {
 const earlyLeaveDecisionButtonsStyle: CSSProperties = {
     display: "flex",
     flexWrap: "wrap",
-    justifyContent: "flex-end",
-    gap: 6,
-    marginLeft: "auto",
+    gap: 8,
     minWidth: 0,
 };
 
@@ -1020,9 +1019,7 @@ const unresolvedItemNameStyle: CSSProperties = {
     fontWeight: 800,
     color: "#111827",
     minWidth: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
+    overflowWrap: "anywhere",
 };
 
 const unresolvedItemDateStyle: CSSProperties = {
@@ -1030,15 +1027,13 @@ const unresolvedItemDateStyle: CSSProperties = {
     fontWeight: 700,
     color: "#6b7280",
     flexShrink: 0,
-    whiteSpace: "nowrap",
+    fontVariantNumeric: "tabular-nums",
 };
 
 const unresolvedItemBottomRowStyle: CSSProperties = {
-    display: "flex",
-    flexWrap: "wrap",
-    justifyContent: "space-between",
-    alignItems: "center",
-    gap: 6,
+    display: "grid",
+    gap: 8,
+    minWidth: 0,
 };
 
 const unresolvedItemMetaStyle: CSSProperties = {
@@ -1051,15 +1046,13 @@ const unresolvedAutoTargetStyle: CSSProperties = {
     fontSize: 11,
     color: "#1d4ed8",
     fontWeight: 700,
-    whiteSpace: "nowrap",
+    fontVariantNumeric: "tabular-nums",
 };
 
 const unresolvedItemButtonsRowStyle: CSSProperties = {
     display: "flex",
     flexWrap: "wrap",
-    gap: 6,
-    justifyContent: "flex-end",
-    marginLeft: "auto",
+    gap: 8,
 };
 
 const unresolvedDetailButtonStyle: CSSProperties = {
@@ -1072,7 +1065,7 @@ const unresolvedDetailButtonStyle: CSSProperties = {
     fontSize: 11,
     fontWeight: 800,
     cursor: "pointer",
-    whiteSpace: "nowrap",
+    whiteSpace: "normal",
 };
 
 const unresolvedAutoButtonStyle: CSSProperties = {
@@ -1084,7 +1077,7 @@ const unresolvedAutoButtonStyle: CSSProperties = {
     color: "#ffffff",
     fontSize: 11,
     fontWeight: 800,
-    whiteSpace: "nowrap",
+    whiteSpace: "normal",
 };
 
 const unresolvedDeleteButtonStyle: CSSProperties = {

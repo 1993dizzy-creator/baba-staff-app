@@ -24,20 +24,52 @@
 .icon { width: 18px; height: 18px; }
 .copy { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
 .title { display: block; font-size: .875rem; font-weight: 700; }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.actions a { color: inherit; text-decoration: underline; text-underline-offset: 2px; font-weight: 700; }
+.actions, .details [data-work-detail="actions"] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.actions > :is(a, button), .details [data-work-detail="actions"] > :is(a, button) {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--banner-border);
+  border-radius: 8px;
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.actions a, .details a { text-decoration: underline; text-underline-offset: 2px; }
+.actions button, .details [data-work-detail="actions"] button { cursor: pointer; }
+.actions button:disabled, .details [data-work-detail="actions"] button:disabled { opacity: .55; cursor: default; }
 .details {
-  grid-column: 2 / -1;
+  grid-column: 1 / -1;
   display: grid;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
-  margin-top: 6px;
-  padding-top: 7px;
+  margin-top: 8px;
+  padding-top: 8px;
   border-top: 1px solid var(--banner-border);
   font-size: .8125rem;
   overflow-wrap: anywhere;
 }
 .details[hidden], .group[hidden] { display: none; }
+.details [data-work-detail="list"] { display: grid; min-width: 0; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.details [data-work-detail="item"] { display: grid; min-width: 0; gap: 8px; }
+.details [data-work-detail="item"] + [data-work-detail="item"] { border-top: 1px solid var(--banner-border); padding-top: 8px; }
+.details [data-work-detail="meta"] { font-size: .75rem; font-variant-numeric: tabular-nums; }
+.details [data-work-detail="heading"] { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
+.details [data-work-detail="metrics"] { display: grid; gap: 4px; margin: 0; }
+.details [data-work-detail="metrics"] > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+}
+.details [data-work-detail="metrics"] dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
+.details [data-work-detail="shortage"] { color: #b91c1c; font-weight: 750; }
+.details summary + [data-work-detail="list"] { margin-top: 8px; }
 
 .toggle, .groupToggle {
   border: 1px solid currentColor;

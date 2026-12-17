@@ -43,7 +43,16 @@ function PartnerRow({ partner, lang }: { partner: Partner; lang: "ko" | "vi" }) 
 }
 
 function CandidateRow({ alias, lang }: { alias: Alias; lang: "ko" | "vi" }) {
-  return <Link className={styles.compactRow} href={`/admin/partners/candidates/${alias.id}`}><strong className={styles.rowName}>{alias.supplierName}</strong>{alias.dominantInventoryGroup ? <span className={styles.groupBadge}>{alias.dominantInventoryGroup[lang]}</span> : null}<span className={styles.rowMeta}>{formatInventoryItemCount(alias.inventoryCount, alias.activeInventoryCount, lang)}</span><span className={styles.chevron} aria-hidden="true">›</span></Link>;
+  return <Link className={`${styles.compactRow} ${styles.candidateRow}`} href={`/admin/partners/candidates/${alias.id}`}>
+    <span className={styles.candidateDetail}>
+      <strong>{alias.supplierName}</strong>
+      <span className={styles.candidateMeta}>
+        {alias.dominantInventoryGroup && <span>{alias.dominantInventoryGroup[lang]}</span>}
+        <span>{formatInventoryItemCount(alias.inventoryCount, alias.activeInventoryCount, lang)}</span>
+      </span>
+    </span>
+    <span className={styles.chevron} aria-hidden="true">›</span>
+  </Link>;
 }
 
 export default function PartnerSettingsPanel({ lang, view, onViewChange }: { lang: "ko" | "vi"; view: PartnerSettingsView; onViewChange: (view: PartnerSettingsView) => void }) {

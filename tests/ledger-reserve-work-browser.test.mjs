@@ -33,7 +33,7 @@ const skip = !process.env.PLAYWRIGHT_MODULE_PATH;
 async function runFixture(run, lang = "ko", role = "owner") {
   const { page, close } = await maintenanceFixture(`${path}/settings/page.tsx`, stubs, { css });
   try {
-    await page.setViewportSize({ width: 390, height: 844 });
+    await page.setViewportSize({ width: 320, height: 844 });
     await page.clock.setFixedTime(new Date("2026-12-10T06:00:00Z"));
     await page.evaluate(({ lang, role }) => {
       localStorage.setItem("baba_user", JSON.stringify({ id: 1, role }));
@@ -83,11 +83,9 @@ for (const [lang, role] of [["ko", "owner"], ["vi", "master"]]) {
       assert.match(await pending.innerText(), new RegExp(`2${lang === "ko" ? "건" : " mục"}`));
       assert.match(await pending.innerText(), / · /);
       await pending.locator("button[aria-expanded]").click();
-      const details = await pending.locator("li").allTextContents();
-      assert.equal(details.length, 2);
-      assert.match(details[0], /QA Reserve · .*2026-11/);
-      assert.match(details[1], /2026-12/);
-      assert.doesNotMatch(details.join("\n"), /2027-01/);
+      assert.deepEqual(await pending.locator("li > strong").allTextContents(), ["QA Reserve", "QA Reserve"]);
+      assert.deepEqual(await pending.locator("li time").allTextContents(), ["2026-11", "2026-12"]);
+      assert.deepEqual(await pending.locator("li dd").allTextContents(), ["60.000.000 ₫", "60.000.000 ₫"]);
       const action = pending.getByRole("button", { name: work.openPanel });
       assert.equal(await action.count(), 1);
       await action.click();

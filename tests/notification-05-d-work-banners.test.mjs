@@ -64,6 +64,7 @@ test("compact common banners disclose details without reading or running an acti
 });
 const stubs = {
   ...attendanceStubs,
+  "./bulk-payroll-payment.module.css": "module.exports={};",
   "@/lib/auth/client-session": "exports.attendanceFetch=(...args)=>window.qa.fetch(...args);",
   "@/lib/supabase/auth": `exports.getUser=()=>JSON.parse(localStorage.getItem("baba_user"));
     exports.isAdmin=(user=exports.getUser())=>["owner","master"].includes(user?.role);`,
@@ -110,6 +111,151 @@ const earlyLeave = { ...checkout, id: 502, work_date: "2026-12-01", rawEarlyLeav
   effectiveEarlyLeaveMinutes: 13, effectiveScheduleStart: "16:00", effectiveScheduleEnd: "01:00",
   actualCheckOutAt: "2026-12-01T17:35:00Z", peerAverageCheckOutAt: "2026-12-01T17:55:00Z" };
 const clearReviews = { ok: true, unresolvedOpenRecords: [], earlyLeaveReviewRecords: [] };
+
+test("POS inventory renders receipt groups and verified shortages without extra reads on disclosure", options, async () => {
+  const fixture = await maintenanceFixture("components/sales/PosInventoryWorkBanner.tsx", {}, {
+    exportName: "PosInventoryWorkBanner", css,
+  });
+  const endpoint = "/api/admin/sales/inventory-deductions/work-status";
+  const longName = "Nguyên liệu có tên hiển thị rất dài " + "TênKhôngCóKhoảngTrắng".repeat(6);
+  const shortItem = { name: longName, unit: "kg", required: 4, available: 1, shortage: 3, restore: 0, reasons: ["shortage"] };
+  const unknownItem = { name: "제품 B", unit: null, required: 2, available: null, shortage: null, restore: null, reasons: ["quantityUnknown"] };
+  const entries = [
+    { businessDate: "2026-12-05", receiptId: 51, refNo: "POS-51", execution: "held", reasons: ["shortage"], items: [shortItem, unknownItem] },
+    { businessDate: "2026-12-05", receiptId: 52, refNo: "POS-52", execution: "available", reasons: ["rollback"],
+      items: [{ ...shortItem, name: "제품 C", shortage: 0, available: 9, restore: 2, reasons: ["rollback"] }] },
+    { businessDate: "2026-12-04", receiptId: 53, refNo: null, execution: "unconfirmed", reasons: ["quantityUnknown"], items: [unknownItem] },
+  ];
+  try {
+    const { page } = fixture;
+    for (const [lang, width] of [["ko", 320], ["vi", 320], ["vi", 1280]]) {
+      await page.setViewportSize({ width, height: 850 });
+      await page.reload();
+      await page.evaluate(lang => {
+        localStorage.setItem("baba_user", JSON.stringify({ id: 9, role: "owner" }));
+        window.fetch = window.qa.fetch;
+        window.mount({ mode: "admin", lang, businessDate: "2026-12-05" });
+      }, lang);
+      await answer(page, endpoint, { ok: true, status: { scope: "admin", count: 3, waitingCount: 0, entries } });
+      const banner = page.locator('[data-work-banner="pending"]');
+      await banner.waitFor();
+      const collapsedHeight = (await banner.boundingBox()).height;
+      const toggle = banner.locator(".toggle");
+      await toggle.focus();
+      await toggle.press("Enter");
+      const days = banner.locator("summary");
+      assert.equal(await days.count(), 2);
+      await days.first().press("Enter");
+      await days.last().click();
+      assert.equal(await banner.getByText(longName, { exact: true }).isVisible(), true);
+      assert.equal(await banner.getByText(lang === "ko" ? "처리 보류" : "Đang tạm dừng xử lý", { exact: true }).isVisible(), true);
+      assert.equal(await banner.getByText(lang === "ko" ? "처리 조건 충족" : "Đủ điều kiện xử lý", { exact: true }).isVisible(), true);
+      assert.equal(await banner.getByText(lang === "ko" ? "처리 가능 여부 확인 필요" : "Cần xác minh khả năng xử lý", { exact: true }).isVisible(), true);
+      assert.equal(await banner.locator('[data-work-detail="shortage"] dd').textContent(), "3 kg");
+      assert.equal(await banner.getByText("2 kg", { exact: true }).isVisible(), true);
+      assert.equal(await banner.getByRole("link", { name: "POS-51" }).getAttribute("href"),
+        "/admin/sales/receipts?receiptId=51&businessDate=2026-12-05");
+      const edges = await banner.evaluate(element => ({
+        icon: element.querySelector(".icon").getBoundingClientRect().left,
+        details: element.querySelector(".details").getBoundingClientRect().left,
+      }));
+      assert.equal(edges.details, edges.icon);
+      await verifyLayout(page, banner, `pos-inventory-${lang}-${width}`);
+      await toggle.click();
+      assert.equal((await banner.boundingBox()).height, collapsedHeight);
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
+      await toggle.click();
+      await banner.getByRole("button", { name: lang === "ko" ? "다시 조회" : "Tải lại", exact: true }).click();
+      await answer(page, endpoint, {}, 503);
+      await page.locator('[data-work-banner="failure"]').waitFor();
+      assert.equal(await banner.isVisible(), true);
+      await page.evaluate(() => {
+        localStorage.setItem("baba_user", JSON.stringify({ id: 10, role: "owner" }));
+        window.dispatchEvent(new Event("baba_user_updated"));
+      });
+      await banner.waitFor({ state: "hidden" });
+      await answer(page, endpoint, { ok: true, status: { scope: "admin", count: 0, waitingCount: 0, entries: [] } });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.locator("[data-work-banner]").count(), 0);
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 3);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("pending suppliers keep their exact registration links and long names at 320px", options, async () => {
+  const stylesheet = "@/app/(protected)/admin/partners/partners.module.css";
+  const fixture = await maintenanceFixture("components/partners/PartnerSettingsPanel.tsx", {
+    [stylesheet]: "module.exports=new Proxy({}, {get:(_,key)=>key==='__esModule'?false:key});",
+    "@/components/PartnerForm": "module.exports=()=>null;",
+    "@/components/PartnerSubtypeManager": "module.exports=()=>null;",
+    "@/components/partners/DuplicatePartnerNotice": "module.exports=()=>null;",
+    "@/components/bar/keeping/KeepingUi": "exports.BarSheet=()=>null;",
+  }, { css: readFileSync(new URL("../app/(protected)/admin/partners/partners.module.css", import.meta.url), "utf8") });
+  try {
+    const { page } = fixture;
+    await page.setViewportSize({ width: 320, height: 850 });
+    const supplierName = "Nhà cung cấp " + "TênDàiKhôngCóKhoảngTrắng".repeat(7);
+    const dominantInventoryGroup = { ko: "주방 소모품 그룹", vi: "Nhóm vật tư cho nhà bếp" };
+    for (const lang of ["ko", "vi"]) {
+      await page.reload();
+      await page.evaluate(lang => {
+        window.fetch = window.qa.fetch;
+        window.mount({ view: "pending", lang });
+      }, lang);
+      await answer(page, "/api/admin/partners", { partners: [], partnerSubtypes: [], fundAccounts: [], supplierAliases: [
+        { id: 41, supplierName, status: "pending", inventoryCount: 123, activeInventoryCount: 119, dominantInventoryGroup },
+        { id: 42, supplierName: "Ignored Supplier", status: "ignored", inventoryCount: 1, activeInventoryCount: 1 },
+      ] });
+      const row = page.locator('a[href="/admin/partners/candidates/41"]');
+      await row.waitFor();
+      assert.equal(await row.locator("strong").textContent(), supplierName);
+      assert.equal(await row.getByText(dominantInventoryGroup[lang], { exact: true }).isVisible(), true);
+      assert.match(await row.innerText(), lang === "ko" ? /품목 123 · 비활성 4/ : /123 mặt hàng · ngừng 4/);
+      assert.equal(await page.locator('a[href="/admin/partners/candidates/42"]').count(), 0);
+      await row.focus();
+      assert.equal(await page.evaluate(() => document.activeElement.getAttribute("href")), "/admin/partners/candidates/41");
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("POS close detail shows the receipt date and held dates without reading or closing on disclosure", options, async () => {
+  const fixture = await maintenanceFixture("tests/pos-close-detail-fixture", {
+    "../tests/pos-close-detail-fixture": `const React=require('react');
+      const Panel=require('@/components/sales/PosBusinessDayClosePanel').default;
+      exports.default=()=>React.createElement(Panel,{businessDate:'2026-12-05',refreshKey:0,
+        onClosed:async()=>{},onBusyChange:()=>{},onSelectBusinessDate:date=>{window.qa.selectedDate=date;}});`,
+  }, { css });
+  try {
+    const { page } = fixture;
+    for (const lang of ["ko", "vi"]) {
+      await start(page, { lang, width: 320, role: "owner", query: "" });
+      await answer(page, "/api/admin/sales/close-status?businessDate=2026-12-05", {
+        ok: true, businessPhase: "past", sourceValid: true, canClose: false,
+        pendingPayments: { count: 2 }, pendingHoldDates: ["2026-12-04", "2026-12-03"],
+        ledgerProjection: { status: "matched" },
+      });
+      const pending = page.locator("[data-work-banner]").filter({ has: page.locator('a[href="/admin/sales/receipts?businessDate=2026-12-05"]') });
+      const held = page.locator("[data-work-banner]").filter({ has: page.locator('button time[datetime="2026-12-04"]') });
+      await pending.locator(".toggle").press("Enter");
+      await pending.getByRole("link").waitFor();
+      assert.equal(await pending.locator("time").textContent(), "2026-12-05");
+      await held.locator(".toggle").click();
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
+      await held.getByRole("button", { name: "2026-12-04", exact: true }).click();
+      assert.equal(await page.evaluate(() => window.qa.selectedDate), "2026-12-04");
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.map(r => r.init?.method ?? "GET")), ["GET"]);
+      await verifyLayout(page, pending, `pos-pending-${lang}-320`);
+    }
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("attendance groups unique server reviews across months and drops stale or partial results", options, async () => {
   const fixture = await maintenanceFixture("app/(protected)/admin/payroll/attendance/page.tsx", {
@@ -197,6 +343,7 @@ test("payroll banner filters paid and resolved candidates, opens the review card
   const employee = {
     userId: 41, name: user.name, username: user.username, part: "hall", role: "staff",
     calculationStatus: "requires_review", contract: { payType: "monthly", calculationBasis: "attendance" },
+    payment: null, warningCodes: ["CONTRACT_OVERLAP", "TAX_POLICY_MISSING"], tax: { status: "requires_review" },
     amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 },
     partTimeExtraWork: [
       { attendanceRecordId: 1, status: "review_required" },
@@ -207,16 +354,18 @@ test("payroll banner filters paid and resolved candidates, opens the review card
     ],
   };
   const month = "2026-12";
-  const overview = { ok: true, month, future: false, employees: [
-    employee, { ...employee, userId: 42, name: "Paid Employee", payment: { payment_status: "paid" } },
+  const overview = { ok: true, month, future: false, paymentBatch: null, employees: [
+    employee, { ...employee, userId: 42, name: "Paid Employee", payment: { user_id: 42, payment_status: "paid" } },
   ] };
   const endpoint = "/api/admin/payroll/overview?month=";
   try {
     const { page } = fixture;
-    for (const [lang, width, role] of [["ko", 1280, "owner"], ["vi", 390, "master"]]) {
+    for (const [lang, width, role] of [["ko", 1280, "owner"], ["vi", 390, "master"], ["ko", 320, "owner"], ["vi", 320, "master"]]) {
       await start(page, { lang, width, role, query: `month=${month}` });
       await answer(page, endpoint + month, overview);
-      const banner = page.locator('[data-work-banner="pending"]');
+      const banner = page.locator('[data-work-banner="pending"]').filter({
+        hasText: lang === "ko" ? "추가근무 확인 필요" : "Cần kiểm tra làm thêm giờ",
+      });
       await banner.waitFor();
       assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /추가근무 확인 필요 · 2건/ : /Cần kiểm tra làm thêm giờ · 2 mục/);
       assert.match(await banner.locator(".description").textContent(), lang === "ko" ? /미검토 1건 · 재검토 1건/ : /Chưa duyệt 1 · Cần duyệt lại 1/);
@@ -225,6 +374,18 @@ test("payroll banner filters paid and resolved candidates, opens the review card
       await verifyLayout(page, banner, `extra-work-${lang}-${width}`);
       await banner.getByRole("button", { name: /Fixture Employee/ }).click();
       await page.waitForFunction(() => document.activeElement?.id === "payroll-extra-work-41");
+      const review = page.locator('[data-work-banner="pending"]').filter({
+        hasText: lang === "ko" ? "급여 검토 필요" : "Cần kiểm tra lương",
+      });
+      await review.locator(".toggle").click();
+      await review.getByText(lang === "ko" ? "공통 세무 정책" : "Chính sách thuế chung", { exact: true }).waitFor();
+      assert.equal(await review.getByText(lang === "ko" ? "영향 1명" : "Ảnh hưởng 1 người", { exact: true }).count(), 1);
+      assert.equal(await review.getByText(lang === "ko" ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
+      assert.equal(await review.getByRole("link").count(), 1);
+      assert.match(await review.getByRole("link").getAttribute("href"), /userId=41/);
+      assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 1);
+      assert.equal(await review.getByText("Paid Employee").count(), 0);
+      await verifyLayout(page, review, `payroll-review-${lang}-${width}`);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
       const next = page.getByRole("button", { name: lang === "ko" ? "다음 달" : "Tháng sau" });
       await next.click();
@@ -267,9 +428,9 @@ test("employee settings use one opened employee's effective records and keep app
   try {
     const { page } = fixture;
     const cases = [
-      { lang: "ko", width: 390, role: "owner", target: employee, history: [scheduled], workSchedules: [], expected: /급여계약 누락 · 근무 스케줄 누락/ },
-      { lang: "vi", width: 390, role: "master", target: { ...employee, payroll_eligible_override: false }, history: [], workSchedules: [], expected: /^Thiếu lịch làm việc$/ },
-      { lang: "ko", width: 1280, role: "owner", target: { ...employee, attendance_tracking_enabled: false }, history: [], workSchedules: [], expected: /^급여계약 누락$/ },
+      { lang: "ko", width: 390, role: "owner", target: employee, history: [scheduled], workSchedules: [], expected: ["급여계약 누락", "근무 스케줄 누락"] },
+      { lang: "vi", width: 390, role: "master", target: { ...employee, payroll_eligible_override: false }, history: [], workSchedules: [], expected: ["Thiếu lịch làm việc"] },
+      { lang: "ko", width: 1280, role: "owner", target: { ...employee, attendance_tracking_enabled: false }, history: [], workSchedules: [], expected: ["급여계약 누락"] },
       { lang: "vi", width: 1280, role: "master", target: employee, history: [contract, scheduled], workSchedules: [schedule] },
       { lang: "ko", width: 390, role: "owner", target: { ...employee, hire_date: "2099-01-01" }, history: [], workSchedules: [] },
       { lang: "vi", width: 390, role: "master", target: { ...employee, is_active: false, termination_date: "2021-01-01" }, history: [], workSchedules: [] },
@@ -287,11 +448,13 @@ test("employee settings use one opened employee's effective records and keep app
       if (row.expected) {
         await banner.waitFor();
         assert.match(await banner.locator(".title").textContent(), row.lang === "ko" ? /직원 설정 확인 필요 · 1명/ : /Cần hoàn tất thiết lập nhân viên · 1 người/);
-        assert.match(await banner.locator(".description").textContent(), row.expected);
+        assert.deepEqual(await banner.locator(".details li > strong").allTextContents(), row.expected);
         if (index < 2) {
           assert.equal(await banner.getByRole("button", { name: row.lang === "ko" ? "근무시간 설정" : "Mở giờ làm việc" }).count(), 0);
           await banner.locator("button[aria-expanded=false]").press("Enter");
           await verifyLayout(page, banner, `employee-${row.lang}-${row.width}`);
+          await page.setViewportSize({ width: 320, height: 850 });
+          await verifyLayout(page, banner, `employee-${row.lang}-320`);
           await banner.getByRole("button", { name: row.lang === "ko" ? "근무시간 설정" : "Mở giờ làm việc" }).click();
           assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("type")), "time");
         }

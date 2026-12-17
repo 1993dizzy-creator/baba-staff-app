@@ -17,3 +17,19 @@
 .partnerRowMain{display:grid;gap:2px;min-width:0}
 .partnerPolicy{min-width:0;color:#6b7280;font-size:12px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
 @media(max-width:640px){.partnerPolicy{font-size:11px}.partnerInfoRow .rowMeta{max-width:none}}
+
+.candidateRow {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding-block: 8px;
+}
+.candidateDetail { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.candidateDetail strong { font-size: 14px; }
+.candidateRow:focus-visible { outline: 2px solid #1d4ed8; outline-offset: -2px; }
+.candidateMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  color: #475569;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}

@@ -122,16 +122,16 @@ export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerCo
   if (status !== "ready" || !summary) return {
     readStatus: status,
     kind: "failure", title: status === "incomplete" ? t.incomplete : t.failure,
-    description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
+    description: summary ? <>{t.unknown} · <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>
+      {t.checked} {checkedAt}</time> · {t.title(summary.count)}</> : t.unknown,
     action: refresh,
   };
   return {
     readStatus: status,
     kind: summary.count > 0 ? "pending" : "info", title: t.label, count: summary.count, countSuffix: t.unit,
     sideAction: <Link href={leavePendingHref(summary.count > 0 ? summary : null)} prefetch={false} aria-label={`${t.open} · ${t.label}`}>{t.open} <span aria-hidden="true">›</span></Link>,
-    details: summary.count > 0 ? <div className="flex flex-wrap justify-between gap-2">
-      <span>{t.checked} {checkedAt}</span>{refresh}
-    </div> : undefined,
+    details: summary.count > 0 ? <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>{t.checked} {checkedAt}</time> : undefined,
+    action: summary.count > 0 ? refresh : undefined,
   };
 }
 
@@ -161,11 +161,12 @@ function LeavePendingView({ read }: { read: ReturnType<typeof useLeavePendingSum
     (current.status === "failed" || current.status === "incomplete") && {
       id: "leave-summary-failed", kind: "failure",
       title: current.status === "incomplete" ? t.incomplete : t.failure,
-      description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
+      description: summary ? <>{t.unknown} · <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>
+        {t.checked} {checkedAt}</time> · {t.title(summary.count)}</> : t.unknown,
       action: refresh, sideAction: summary?.count ? open : undefined },
     current.status === "ready" && !!summary?.count && { id: "leave-pending", kind: "pending", title: t.title(summary.count),
       description: t.description,
-      sideAction: open,
-      details: <div className="flex flex-wrap justify-between gap-2"><span>{t.checked} {checkedAt}</span>{refresh}</div> },
+      action: refresh, sideAction: open,
+      details: <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>{t.checked} {checkedAt}</time> },
   ]} />;
 }

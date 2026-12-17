@@ -720,14 +720,18 @@ function UserCard({
               lang={lang} kind="pending"
               title={lang === "vi" ? "Cần hoàn tất thiết lập nhân viên" : "직원 설정 확인 필요"}
               count={1} countSuffix={lang === "vi" ? " người" : "명"}
-              description={[
-                missingContract && (lang === "vi" ? "Thiếu hợp đồng lương" : "급여계약 누락"),
-                missingSchedule && (lang === "vi" ? "Thiếu lịch làm việc" : "근무 스케줄 누락"),
-              ].filter(Boolean).join(" · ")}
-              action={<>
-                {missingContract && <button type="button" aria-haspopup="dialog" disabled={isSaving} onClick={() => openSheet("contract")} style={styles.payrollOpenButton}>{text.contractManage}</button>}
-                {missingSchedule && !isMasterUser && draft.attendance_tracking_enabled !== false && <button type="button" onClick={() => scheduleFieldRef.current?.focus()} style={styles.payrollOpenButton}>{lang === "vi" ? "Mở giờ làm việc" : "근무시간 설정"}</button>}
-              </>}
+              details={<ul data-work-detail="list">
+                {missingContract && <li data-work-detail="item">
+                  <strong>{lang === "vi" ? "Thiếu hợp đồng lương" : "급여계약 누락"}</strong>
+                  <div data-work-detail="actions"><button type="button" aria-haspopup="dialog" disabled={isSaving} onClick={() => openSheet("contract")}>{text.contractManage}</button></div>
+                </li>}
+                {missingSchedule && <li data-work-detail="item">
+                  <strong>{lang === "vi" ? "Thiếu lịch làm việc" : "근무 스케줄 누락"}</strong>
+                  {!isMasterUser && draft.attendance_tracking_enabled !== false && <div data-work-detail="actions">
+                    <button type="button" onClick={() => scheduleFieldRef.current?.focus()}>{lang === "vi" ? "Mở giờ làm việc" : "근무시간 설정"}</button>
+                  </div>}
+                </li>}
+              </ul>}
             />}
             {!isMasterUser ? <>
               {draft.attendance_tracking_enabled !== false ? (
