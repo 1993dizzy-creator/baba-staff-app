@@ -183,7 +183,7 @@ async function settleSummary(page, index, actor, counts, override = {}) {
   }, { index, summaryUrl, actor, counts, override });
 }
 
-test("one work card counts confirmed actionable types and keeps the eight other work links", options, async () => {
+test("one work card hides verified zero rows and preserves all available work links", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     for (const [width, lang] of [[320, "vi"], [1280, "ko"]]) {
@@ -196,11 +196,12 @@ test("one work card counts confirmed actionable types and keeps the eight other 
       await settle(page, 0, 3);
       await settleSummary(page, 0, actor, [12, 0, 4, 1]);
       await card.getByText(lang === "ko" ? "처리 필요 확인 · 3개 유형" : "Đã xác nhận cần xử lý · 3 loại").waitFor();
-      await card.getByText(lang === "ko" ? "0건 예정 배정" : "0 khoản phân bổ dự kiến").waitFor();
+      assert.equal(await card.getByText(lang === "ko" ? "0건 예정 배정" : "0 khoản phân bổ dự kiến").count(), 0);
       const directory = card.getByRole("button", { name: lang === "ko" ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ });
       await directory.click();
       const directoryLinks = card.locator(`[id="${await directory.getAttribute("aria-controls")}"]`).getByRole("link");
-      assert.equal(await directoryLinks.count(), 8);
+      assert.equal(await directoryLinks.count(), 9);
+      assert.equal(await directoryLinks.filter({ hasText: lang === "ko" ? "준비금 확정대기" : "Xác nhận khoản dự phòng" }).count(), 1);
       assert.equal(await card.getByRole("link").count(), 13);
       assert.ok(await card.evaluate(node => [...node.querySelectorAll("strong, a, button")]
         .filter(element => element.getClientRects().length > 0)
@@ -212,9 +213,19 @@ test("one work card counts confirmed actionable types and keeps the eight other 
     await page.getByText("Work", { exact: true }).waitFor();
     await settle(page, 1, 1);
     await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
-    await settle(page, 2, 0);
     await settleSummary(page, 1, { id: 1, role: "owner" }, [0, 0, 0, 0]);
+    const card = page.getByRole("region", { name: "업무 현황" });
+    await card.getByText("업무 확인 중", { exact: true }).waitFor({ state: "hidden" });
+    await card.getByText("휴무 승인대기 확인 중", { exact: true }).waitFor();
+    assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+    await settle(page, 2, 0);
     await page.getByText("처리 필요 확인 · 0개 유형").waitFor();
+    assert.equal(await card.locator("[data-work-banner]").count(), 1);
+    await card.getByRole("button", { name: /업무 화면에서 확인/ }).click();
+    assert.equal(await card.getByRole("link").count(), 13);
+    assert.equal(await card.getByRole("link", { name: "휴무 승인대기" }).getAttribute("href"), "/attendance/leave");
+    assert.equal(await card.getByRole("link", { name: "매장설정 → 공휴일 탭" }).getAttribute("href"),
+      "/admin/settings/store?tab=holidays&year=2027");
   } finally { await close(); }
 });
 
@@ -322,7 +333,7 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
   } finally { await close(); }
 });
 
-test("holiday help shows generation HOLD and uses an info banner for Manager and Leader at 320px", options, async () => {
+test("holiday HOLD has a neutral icon and is excluded from the actionable count at 320px", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     await page.setViewportSize({ width: 320, height: 780 });
@@ -333,15 +344,19 @@ test("holiday help shows generation HOLD and uses an info banner for Manager and
       const readOnly = role === "manager" || role === "leader";
       await open(page, actor, lang);
       await settleSummary(page, 0, actor, [...Array(3).fill(readOnly ? "forbidden" : 0), 1]);
+      if (!readOnly) await settle(page, 0, 0);
       const href = '/admin/settings/store?tab=holidays&year=2027';
-      const panel = page.locator(`[data-work-banner="${readOnly ? "info" : "pending"}"]`)
+      const panel = page.locator('[data-work-banner="info"]')
         .filter({ has: page.locator(`a[href="${href}"]`) });
       const link = panel.getByRole("link");
       await link.waitFor();
       assert.equal(await link.getAttribute("data-prefetch"), "false");
       assert.equal(await panel.getByRole("button").count(), 0);
+      assert.match(await panel.locator("strong").innerText(), lang === "ko" ? /생성 보류/ : /Tạm hoãn tạo lịch/);
       assert.match(await panel.innerText(), lang === "ko" ? /실제 생성을 보류/ : /Tạm hoãn tạo lịch/);
       assert.equal((await panel.innerText()).includes(lang === "ko" ? "조회 전용" : "Chỉ xem"), readOnly);
+      assert.equal(await panel.locator("svg").evaluate(node => getComputedStyle(node).color), "rgb(55, 65, 81)");
+      await page.getByText(lang === "ko" ? "처리 필요 확인 · 0개 유형" : "Đã xác nhận cần xử lý · 0 loại").waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       if (process.env.ADMIN_WORK_CAPTURE_DIR) {
         await page.screenshot({ path: `${process.env.ADMIN_WORK_CAPTURE_DIR}/final-holidays-${role}-${lang}.png` });

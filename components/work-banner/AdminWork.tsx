@@ -80,7 +80,7 @@ const summaryCopy = {
     open: "상세 보기",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
-    holidayReady: "공휴일 준비",
+    holidayHold: "생성 보류",
     readOnly: "조회 전용",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
@@ -96,7 +96,7 @@ const summaryCopy = {
     open: "Xem chi tiết",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
-    holidayReady: "Chuẩn bị ngày lễ",
+    holidayHold: "Tạm hoãn tạo lịch",
     readOnly: "Chỉ xem",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
@@ -107,7 +107,7 @@ const workIcons = {
   supplier: <path d="M4 20h16M6 20V6l7-2v16m0-12h5v12M9 9h1m-1 4h1m-1 4h1m6-5h1m-1 4h1" />,
   reserves: <><rect x="4" y="6" width="16" height="13" rx="2" /><path d="M4 10h16m-5 4h2" /></>,
   bar: <path d="M5 5h14l-7 8-7-8Zm7 8v6m-4 0h8" />,
-  holidays: <path d="M5 6h14v14H5zM8 4v4m8-4v4M5 10h14m-10 4h6m-6 3h4" />,
+  holidays: <><circle cx="12" cy="12" r="9" /><path d="M10 8.5v7m4-7v7" /></>,
 };
 
 type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; status: "ready" | "loading" | "failed" | "forbidden" | "unchecked" };
@@ -247,13 +247,15 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       return { key, unconfirmed: true, work: { kind: "follow-up", title,
         description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
     }
-    const needsAction = item.count > 0 && !holidayReadOnly;
-    const holidayTitle = `${item.count > 0 ? title : status.holidayReady} · ${read.result?.dates.holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`;
+    const holidayHold = key === "holidays" && item.count > 0;
     const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
     return { key, href, work: {
-      kind: needsAction ? "pending" : "info", title: key === "holidays" ? holidayTitle : title,
+      kind: item.count === 0 || holidayHold ? "info" : "pending",
+      title: holidayHold
+        ? `${title} · ${read.result?.dates.holidayYear} · ${status.holidayHold}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
+        : title,
       count: item.count, countSuffix: status.units[key],
-      description: key === "holidays" && item.count > 0 ? holidayGenerationHoldText[lang] : undefined,
+      description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
     } };
   });
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
@@ -264,9 +266,9 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       <h2 id={headingId}>{t.title}</h2>
       {(confirmedTypes > 0 || !hasUnconfirmedWork) && <p>{status.confirmed(confirmedTypes)}</p>}
     </header>
-    {leave && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
+    {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
     {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
-    {rows.map(row => row && <WorkBanner key={row.key} row lang={lang} {...row.work}
+    {rows.map(row => row && row.work.count !== 0 && <WorkBanner key={row.key} row lang={lang} {...row.work}
       icon={row.work.count != null ? workIcons[row.key] : undefined}
       sideAction={row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
@@ -279,9 +281,14 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       details={<>
         <p className="m-0 mb-2">{t.description}</p>
         <ul className="m-0 grid list-none gap-2 p-0 sm:grid-cols-2">
+          {leave?.count === 0 && <li className="min-w-0">
+            <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href="/attendance/leave" prefetch={false}>{leave.title}</Link>
+          </li>}
           {(Object.keys(links) as WorkLink[]).map(key => {
-            const href = links[key];
-            return href && !rows.some(row => row?.key === key && row.href) && <li key={key} className="min-w-0">
+            const row = rows.find(row => row?.key === key);
+            if (row?.href && row.work.count !== 0) return null;
+            const href = row?.href ?? links[key];
+            return href && <li key={key} className="min-w-0">
               <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{t[key]}</Link>
             </li>;
           })}
