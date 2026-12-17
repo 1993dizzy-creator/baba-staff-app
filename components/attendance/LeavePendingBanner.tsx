@@ -121,21 +121,23 @@ export function SharedLeavePendingNotice() {
   return read ? <LeavePendingView read={read} /> : null;
 }
 
-export function useAdminLeavePendingWork(lang: keyof typeof copy): WorkBannerContent | null {
+export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerContent & { readStatus: Result["status"] | "loading" }) | null {
   const read = useContext(SharedSummary);
   if (!read?.allowed) return null;
   const t = copy[lang];
-  if (!read.current) return { kind: "info", title: t.loading };
+  if (!read.current) return { readStatus: "loading", kind: "info", title: t.loading };
   const { status, summary } = read.current;
-  if (status === "denied") return { kind: "info", title: t.denied };
+  if (status === "denied") return { readStatus: status, kind: "info", title: t.denied };
   const refresh = <button className="underline" type="button" onClick={read.refresh}>{t.refresh}</button>;
   const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
   if (status !== "ready" || !summary) return {
+    readStatus: status,
     kind: "failure", title: status === "incomplete" ? t.incomplete : t.failure,
     description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
     action: refresh,
   };
   return {
+    readStatus: status,
     kind: summary.count > 0 ? "pending" : "info", title: t.label, count: summary.count, countSuffix: t.unit,
     sideAction: <Link href={leavePendingHref(summary.count > 0 ? summary : null)} prefetch={false} aria-label={`${t.open} · ${t.label}`}>{t.open} <span aria-hidden="true">›</span></Link>,
     details: summary.count > 0 ? <div className="flex flex-wrap justify-between gap-2">

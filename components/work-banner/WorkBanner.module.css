@@ -66,26 +66,50 @@
 .cardHeader h1 { margin: 0; font-size: 1.125rem; }
 .cardHeader p { margin: 0; color: #475569; font-size: .8125rem; }
 .mainCard {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) 38px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+.mainLabel { margin: 0; color: #0f172a; font-size: .875rem; font-weight: 700; }
+.mainClear { grid-column: 1 / 3; }
+.mainDetail { min-width: 0; display: grid; gap: 3px; text-align: center; }
+.mainCounts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 10px 12px;
+  justify-content: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
-.mainCount { margin: 0; color: #0f172a; font-size: .875rem; font-weight: 700; overflow-wrap: anywhere; }
-.hubLink {
+.mainCountItem {
   display: inline-flex;
   align-items: center;
-  min-height: 36px;
-  padding: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  gap: 3px;
+  color: #334155;
+  font-size: .8125rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.mainWorkIcon { flex: none; color: #64748b; }
+.mainCountItem[data-attention] .mainWorkIcon { color: #b45309; }
+.mainStatus { margin: 0; color: #475569; font-size: .75rem; overflow-wrap: anywhere; }
+.hubLink {
+  grid-column: 3;
+  grid-row: 1;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
   border-radius: 8px;
   background: #0f172a;
   color: #fff;
-  font-size: .875rem;
-  font-weight: 700;
-  overflow-wrap: anywhere;
-  text-decoration: none;
 }
 .hubLink:focus-visible { outline: 2px solid #0f172a; outline-offset: 2px; }
 .row { border: 0; border-top: 1px solid #e2e8f0; border-radius: 0; padding: 8px 12px; }

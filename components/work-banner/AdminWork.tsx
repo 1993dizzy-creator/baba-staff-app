@@ -81,7 +81,10 @@ type WorkLink = Exclude<keyof typeof copy.ko, "directory" | "description">;
 const summaryCopy = {
   ko: {
     confirmed: (count: number) => `처리 필요 확인 · ${count}개 유형`,
-    countUnavailable: "처리 필요 유형 수 미확인",
+    attention: "확인 필요",
+    clear: "확인 필요 없음",
+    partial: "일부 미확인",
+    readFailed: "조회 실패",
     loading: "업무 확인 중",
     failed: "업무를 확인할 수 없습니다.",
     incomplete: "공휴일 원본이 불완전합니다.",
@@ -98,7 +101,10 @@ const summaryCopy = {
   },
   vi: {
     confirmed: (count: number) => `Đã xác nhận cần xử lý · ${count} loại`,
-    countUnavailable: "Chưa xác nhận số loại cần xử lý",
+    attention: "Cần kiểm tra",
+    clear: "Không cần kiểm tra",
+    partial: "Chưa xác nhận một số mục",
+    readFailed: "Không tải được",
     loading: "Đang kiểm tra công việc",
     failed: "Không thể kiểm tra công việc.",
     incomplete: "Dữ liệu gốc về ngày lễ chưa đầy đủ.",
@@ -115,8 +121,10 @@ const summaryCopy = {
   },
 } as const;
 
+const workSheetOutline = "M5 6h14v14H5z";
+const workSheetCheck = "m9 15 2 2 4-4";
 const workIcons = {
-  leave: <path d="M5 6h14v14H5zM8 4v4m8-4v4M5 10h14m-10 5 2 2 4-4" />,
+  leave: <path d={`${workSheetOutline}M8 4v4m8-4v4M5 10h14${workSheetCheck}`} />,
   supplier: <path d="M4 20h16M6 20V6l7-2v16m0-12h5v12M9 9h1m-1 4h1m-1 4h1m6-5h1m-1 4h1" />,
   reserves: <><rect x="4" y="6" width="16" height="13" rx="2" /><path d="M4 10h16m-5 4h2" /></>,
   bar: <path d="M5 5h14l-7 8-7-8Zm7 8v6m-4 0h8" />,
@@ -277,12 +285,48 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
   const showCount = confirmedTypes > 0 || !hasUnconfirmedWork;
   if (!hub) {
-    const countText = showCount ? status.confirmed(confirmedTypes)
-      : read.status === "loading" ? status.loading : status.countUnavailable;
+    const workCounts = rows.flatMap<{ key: keyof typeof workIcons; title: string; count: number; countSuffix?: string }>(row =>
+      row && row.key !== "holidays" && row.work.kind === "pending" && row.work.count != null
+        ? [{ key: row.key, title: row.work.title, count: row.work.count, countSuffix: row.work.countSuffix }]
+        : []);
+    if (leave?.kind === "pending" && leave.count != null) {
+      workCounts.unshift({ key: "leave", title: leave.title, count: leave.count, countSuffix: leave.countSuffix });
+    }
+    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork;
+    const leaveLoading = leave?.readStatus === "loading";
+    const partial = read.status === "unchecked" || rows.some(row => row?.unconfirmed) ||
+      (leave !== null && leave.count == null && !leaveLoading);
+    const readNotice = read.status === "failed" ? status.readFailed
+      : read.status === "forbidden" ? status.forbidden
+      : read.status === "loading" ? status.loading
+      : partial ? status.partial : leaveLoading ? status.loading : null;
     return <section aria-label={notificationHubText[lang].work} className={`${styles.card} ${styles.mainCard}`}>
-      <p className={styles.mainCount}>{countText}</p>
-      <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}>
-        {notificationHubText[lang].openWork}
+      <p className={allClear ? `${styles.mainLabel} ${styles.mainClear}` : styles.mainLabel}>
+        {allClear ? status.clear : status.attention}
+      </p>
+      {!allClear && <div className={styles.mainDetail}>
+        {workCounts.length > 0 && <ul className={styles.mainCounts} role="list">
+          {workCounts.map(({ key, title, count, countSuffix }) => <li key={key}
+            className={styles.mainCountItem} data-attention={key === "leave" || key === "reserves" ? true : undefined}
+            title={`${title} · ${count}${countSuffix ?? ""}`}>
+            <svg className={styles.mainWorkIcon} width="17" height="17" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {workIcons[key]}
+            </svg>
+            <span className={styles.srOnly}>{title} · </span>
+            <span>{count}</span>
+            <span className={styles.srOnly}>{countSuffix}</span>
+          </li>)}
+        </ul>}
+        {readNotice && <p className={styles.mainStatus} role="status">{readNotice}</p>}
+      </div>}
+      <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}
+        aria-label={notificationHubText[lang].openWork} title={notificationHubText[lang].openWork}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={`${workSheetOutline}M8 11h8${workSheetCheck}`} />
+          <rect x="9" y="4" width="6" height="4" rx="1" fill="currentColor" stroke="none" />
+        </svg>
       </Link>
     </section>;
   }

@@ -64,9 +64,9 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
   const { page, close } = await dashboardFixture();
   try {
     await page.setViewportSize({ width: 320, height: 700 });
-    for (const [lang, role, regionName, linkName, one, zero] of [
-      ["ko", "owner", "업무 현황", "알림센터 바로가기", "처리 필요 확인 · 1개 유형", "처리 필요 확인 · 0개 유형"],
-      ["vi", "master", "Tình hình công việc", "Mở trung tâm thông báo", "Đã xác nhận cần xử lý · 1 loại", "Đã xác nhận cần xử lý · 0 loại"],
+    for (const [lang, role, regionName, linkName, attention, zero] of [
+      ["ko", "owner", "업무 현황", "알림센터 바로가기", "확인 필요", "확인 필요 없음"],
+      ["vi", "master", "Tình hình công việc", "Mở trung tâm thông báo", "Cần kiểm tra", "Không cần kiểm tra"],
     ]) {
       await page.reload();
       await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
@@ -75,11 +75,18 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       const region = page.getByRole("region", { name: regionName });
       await region.waitFor();
       await settle(page, 0, 3);
-      await settleSummary(page, 0, actor, [0, 0, 0, 1]);
-      await region.getByText(one, { exact: true }).waitFor();
+      await settleSummary(page, 0, actor, [12, 4, 2, 1]);
+      await region.getByText(attention, { exact: true }).waitFor();
+      const counts = region.getByRole("listitem");
+      await counts.nth(3).waitFor();
+      assert.deepEqual(await counts.locator(":scope > span:not([class])").allTextContents(), ["3", "12", "4", "2"]);
+      assert.deepEqual(await counts.locator("svg").evaluateAll(icons => icons.map(icon => getComputedStyle(icon).color)),
+        ["rgb(180, 83, 9)", "rgb(100, 116, 139)", "rgb(180, 83, 9)", "rgb(100, 116, 139)"]);
+      assert.match(await counts.first().getAttribute("title"), lang === "ko" ? /휴무 승인대기 · 3건/ : /Đơn nghỉ chờ duyệt · 3 đơn/);
       const link = region.getByRole("link", { name: linkName, exact: true });
       assert.equal(await link.getAttribute("href"), "/notifications?view=work");
       assert.equal(await link.getAttribute("data-prefetch"), "false");
+      assert.equal(await link.locator('svg[aria-hidden="true"]').count(), 1);
       assert.equal(await region.getByRole("link").count(), 1);
       assert.equal(await region.locator("[data-work-banner], [aria-expanded]").count(), 0);
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
@@ -92,6 +99,7 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       await settle(page, 2, 0);
       await settleSummary(page, 1, actor, [0, 0, 0, 1]);
       await region.getByText(zero, { exact: true }).waitFor();
+      assert.equal(await counts.count(), 0);
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
       assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl, leaveUrl]);
     }
@@ -197,29 +205,32 @@ async function settleSummary(page, index, actor, counts, override = {}) {
   }, { index, summaryUrl, actor, counts, override });
 }
 
-test("main never shows zero for unchecked work or failed reads", options, async () => {
+test("main distinguishes loading, partial and failed reads without showing stale counts or zero", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     const actor = { id: 1, role: "owner" };
-    for (const [counts, leaveStatus] of [[[0, 0, 0, "incomplete"], 200], [[0, 0, 0, 0], 503], [null, 200]]) {
+    for (const [counts, leaveStatus, notice, confirmed] of [
+      [[0, 0, 0, "incomplete"], 200, "일부 미확인", []],
+      [[0, 0, 0, 0], 503, "일부 미확인", []],
+      [[5, "failed", 0, 1], 200, "일부 미확인", ["5"]],
+      [null, 200, "조회 실패", []],
+    ]) {
       await page.reload();
       await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
       await open(page, actor);
       const card = page.getByRole("region", { name: "업무 현황" });
       await card.getByText("업무 확인 중", { exact: true }).waitFor();
-      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+      assert.equal(await card.getByText("확인 필요 없음", { exact: true }).count(), 0);
       if (counts) {
         await settleSummary(page, 0, actor, counts);
       } else {
         await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
         await page.evaluate(url => window.qa.requests.find(row => row.url === url).resolve(Response.json({}, { status: 503 })), summaryUrl);
       }
-      await card.getByText("처리 필요 유형 수 미확인", { exact: true }).waitFor();
-      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
       await settle(page, 0, 0, leaveStatus);
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      assert.equal(await card.getByText("처리 필요 유형 수 미확인", { exact: true }).count(), 1);
-      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+      await card.getByRole("status").filter({ hasText: notice }).waitFor();
+      assert.equal(await card.getByText("확인 필요 없음", { exact: true }).count(), 0);
+      assert.deepEqual(await card.getByRole("listitem").locator(":scope > span:not([class])").allTextContents(), confirmed);
       assert.equal(await card.locator("[data-work-banner], [aria-expanded]").count(), 0);
       assert.equal(await card.getByRole("link", { name: "알림센터 바로가기" }).getAttribute("href"), "/notifications?view=work");
       assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
