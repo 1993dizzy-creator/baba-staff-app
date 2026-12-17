@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import { SharedLeavePendingNotice } from "@/components/attendance/LeavePendingBanner";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
+import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
-import { notificationText } from "@/lib/text/notifications";
+import { notificationHubText, notificationText } from "@/lib/text/notifications";
 import {
   NOTIFICATION_FILTERS,
   isSafeInternalHref,
@@ -58,6 +61,31 @@ function formatTime(value: string, lang: "ko" | "vi") {
 }
 
 export default function NotificationsPage() {
+  return <Suspense fallback={null}><NotificationHub /></Suspense>;
+}
+
+function NotificationHub() {
+  const { lang } = useLanguage();
+  const params = useSearchParams();
+  const workScope = useAdminWorkScope();
+  const showWork = workScope !== null && params?.get("view") === "work";
+  const t = notificationHubText[lang];
+
+  return <>
+    {!showWork && <SharedLeavePendingNotice />}
+    <Container>
+      {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
+        <Link href={notificationWorkHref} prefetch={false} aria-current={showWork ? "page" : undefined}
+          style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</Link>
+        <Link href="/notifications" prefetch={false} aria-current={showWork ? undefined : "page"}
+          style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</Link>
+      </nav>}
+      {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
+    </Container>
+  </>;
+}
+
+function NotificationHistory() {
   const { lang } = useLanguage();
   const t = notificationText[lang];
   const router = useRouter();
@@ -70,11 +98,17 @@ export default function NotificationsPage() {
   const [actionError, setActionError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
   const generationRef = useRef(0);
   const userKeyRef = useRef<string | null>(null);
   const itemsRef = useRef<NotificationItem[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
   const summary = useSyncExternalStore(subscribeNotificationSummary, getNotificationSummary, getServerNotificationSummary);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   /** Starts a new read; any older read (and its late answer) is discarded. */
   const begin = useCallback(() => {
@@ -229,7 +263,7 @@ export default function NotificationsPage() {
       const json = await postRead({ all: true, upToId });
       if (!json) { setActionError(t.actionFailed); return; }
       announceNotificationsChanged();
-      await reloadLoaded(filter);
+      if (mounted.current) await reloadLoaded(filter);
     } catch {
       setActionError(t.actionFailed);
     } finally {
@@ -239,14 +273,15 @@ export default function NotificationsPage() {
 
   async function openItem(item: NotificationItem) {
     if (!isSafeInternalHref(item.href)) return;
+    const userKey = readCachedUserKey();
     await markRead(item);
-    router.push(item.href);
+    if (mounted.current && readCachedUserKey() === userKey) router.push(item.href);
   }
 
   const hasUnread = items.some((item) => !item.readAt);
 
   return (
-    <Container>
+    <>
       <div style={styles.headerRow}>
         <h1 style={styles.title}>{t.title}</h1>
         <div style={styles.headerActions}>
@@ -342,13 +377,19 @@ export default function NotificationsPage() {
           {loadingMore ? t.loading : t.loadMore}
         </button>
       ) : null}
-    </Container>
+    </>
   );
 }
 
 const styles = {
-  headerRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 12 },
-  headerActions: { display: "flex", gap: 8, flexShrink: 0 },
+  views: { display: "flex", gap: 4, padding: 4, marginBottom: 12, border: "1px solid #e2e8f0", borderRadius: 12, background: "#f8fafc" },
+  view: {
+    flex: 1, minWidth: 0, padding: "8px 6px", borderRadius: 8, textAlign: "center",
+    color: "#475569", fontSize: 14, fontWeight: 650, overflowWrap: "anywhere", textDecoration: "none",
+  },
+  viewActive: { color: "#111827", background: "#fff", boxShadow: "0 1px 3px rgba(15,23,42,0.12)", fontWeight: 800 },
+  headerRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
+  headerActions: { display: "flex", flexWrap: "wrap", gap: 8 },
   title: { margin: 0, fontSize: 20, fontWeight: 800, color: "#111827" },
   filters: { display: "flex", borderBottom: "1px solid #e5e7eb", marginBottom: 12 },
   filter: {

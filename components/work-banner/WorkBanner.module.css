@@ -64,7 +64,21 @@
   color: #0f172a;
 }
 .cardHeader h2 { margin: 0; font-size: .9375rem; }
+.cardHeader h1 { margin: 0; font-size: 1.125rem; }
 .cardHeader p { margin: 0; color: #475569; font-size: .8125rem; }
+.hubLink {
+  display: block;
+  padding: 10px 12px;
+  border-top: 1px solid #e2e8f0;
+  border-radius: 0 0 13px 13px;
+  color: #0f172a;
+  font-size: .875rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.hubLink:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .row { border: 0; border-top: 1px solid #e2e8f0; border-radius: 0; padding: 8px 12px; }
 .row:last-child { border-radius: 0 0 13px 13px; }
 .row[data-work-banner="info"] { --banner-bg: #fff; }

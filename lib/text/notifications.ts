@@ -1,3 +1,8 @@
+export const notificationHubText = {
+  ko: { navigation: "업무와 알림", work: "업무 현황", history: "알림 이력", openWork: "업무 허브로 이동" },
+  vi: { navigation: "Công việc và thông báo", work: "Tình hình công việc", history: "Lịch sử thông báo", openWork: "Mở trung tâm công việc" },
+} as const;
+
 export const notificationText = {
   ko: {
     bellLabel: "알림",
