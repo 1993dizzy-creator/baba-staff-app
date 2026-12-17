@@ -173,7 +173,13 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           const nav = page.getByRole('navigation', { name: labels.navigation });
           const workTab = nav.getByRole('link', { name: labels.work });
           const historyTab = nav.getByRole('link', { name: labels.history });
-          const hold = region.locator(`a[href="${holidays}"]`);
+          const hold = page.locator(`a[href="${holidays}"]`);
+          const leave = page.locator(`a[href="${leaveDetail}"]`);
+          const expand = async link => {
+            const banner = region.locator('[data-work-banner]').filter({ has: link });
+            await banner.locator('button[aria-expanded="false"]').press('Enter');
+            await link.waitFor();
+          };
           await page.goto(origin + '/admin');
           await region.getByText(lang === 'ko' ? '확인 필요' : 'Cần kiểm tra', { exact: true }).waitFor();
           await region.getByRole('status').filter({ hasText: lang === 'ko' ? '일부 미확인' : 'Chưa xác nhận một số mục' }).waitFor();
@@ -190,8 +196,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           assert.equal(await hubLink.locator('svg[aria-hidden="true"]').count(), 1);
           await hubLink.press('Enter');
           await page.waitForURL('**/notifications?view=work');
-          await hold.waitFor();
-          await region.locator(`a[href="${leaveDetail}"]`).waitFor();
+          await expand(hold);
+          await expand(leave);
+          await expand(page.locator('a[href="/admin/ledger/settings?tab=partners&view=pending"]'));
           assert.equal(await workTab.getAttribute('aria-current'), 'page');
           assert.equal(workReads, 2);
           assert.equal(leaveReads, leaveAtMain + 1);
@@ -211,8 +218,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           await historyTab.click();
           await page.waitForURL('**/notifications');
           await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
-          await page.locator(`a[href="${leaveDetail}"]`).waitFor();
           await page.locator('main li').first().waitFor();
+          assert.equal(await leave.count(), 0);
+          assert.equal(await page.locator('[data-work-banner]').count(), 0);
           await fits(page, `notification-history-${lang}`);
           assert.equal(await historyTab.getAttribute('aria-current'), 'page');
           assert.equal(workReads, 2);
@@ -220,7 +228,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
 
           await page.goBack();
           await page.waitForURL('**/notifications?view=work');
-          await hold.waitFor();
+          await expand(hold);
           assert.equal(workReads, 3);
           await bell(page, lang).click();
           await page.waitForURL('**/notifications');
@@ -228,7 +236,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           assert.equal(workReads, 3);
 
           await page.goto(origin + '/notifications?view=work');
-          await hold.waitFor();
+          await expand(hold);
           assert.equal(workReads, 4);
           await hold.click();
           await page.waitForURL(`**${holidays}`);

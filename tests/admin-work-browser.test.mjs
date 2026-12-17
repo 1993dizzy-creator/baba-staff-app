@@ -92,7 +92,16 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
-      await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
+      for (const path of ["/admin/sales", "/admin/pos", "/admin/ledger", "/admin/payroll", "/bar/keeping"]) {
+        await page.evaluate(path => {
+          window.qa.pathname = path;
+          window.mount();
+          return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }, path);
+        assert.equal(await page.locator("[data-work-banner]").count(), 0);
+        assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
+      }
+      await page.evaluate(() => { window.qa.pathname = "/admin/payroll/attendance"; window.mount(); });
       await settle(page, 1, 1);
       await page.locator('[data-work-banner="pending"]').waitFor();
       await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
@@ -119,6 +128,7 @@ test("hub hides stale leave work on mutation, account round trips, scope denial 
     await page.evaluate(() => window.dispatchEvent(new Event("baba_leave_work_changed")));
     await pending.waitFor({ state: "hidden" });
     await settle(page, 1, 0, 503);
+    await failure.locator("button[aria-expanded=false]").click();
     await failure.getByText(/현재 건수 확인 불가.*마지막 확인.*3건/).waitFor();
     assert.equal(await pending.count(), 0);
     assert.equal(await region.getByText("처리 필요 확인 · 0개 유형").count(), 0);
@@ -133,6 +143,7 @@ test("hub hides stale leave work on mutation, account round trips, scope denial 
     await settle(page, 3, 88);
     await settle(page, 4, null);
     await failure.getByText("휴무 승인대기 응답이 불완전합니다.").waitFor();
+    await failure.locator("button[aria-expanded=false]").click();
     assert.equal(await pending.count(), 0);
     assert.doesNotMatch(await failure.innerText(), /77건|88건/);
     await failure.getByRole("button", { name: "새로고침" }).click();
@@ -255,12 +266,14 @@ test("integrated banners reject stale A-B-A replies and display prior values onl
     await pending.waitFor();
     assert.match(await pending.innerText(), /13/);
     assert.doesNotMatch(await page.locator("body").innerText(), /777|888/);
+    await pending.locator("button[aria-expanded=false]").click();
     assert.equal(await pending.getByRole("link").getAttribute("data-prefetch"), "false");
     await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
     await pending.waitFor({ state: "hidden" });
     await page.evaluate(() => { window.qa.pathname = "/notifications"; window.qa.query = "view=work"; window.mount(); });
     await settleSummary(page, 3, owner, ["failed", 2, 0, "out-of-season"]);
     const prior = page.locator('[data-work-banner="follow-up"]').filter({ hasText: "Nhà cung cấp" });
+    await prior.locator("button[aria-expanded=false]").click();
     await prior.getByText(/Lần kiểm tra gần nhất/).waitFor();
     assert.match(await prior.innerText(), /13/);
     assert.equal(await prior.getByRole("link").count(), 0);
@@ -314,11 +327,13 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
     await settleSummary(page, 1, owner, [
       { status: "ready", count: 9, checkedAt: "invalid date" }, 2, 0, "incomplete",
     ]);
+    await failed.filter({ hasText: "Nhà cung cấp" }).locator("button[aria-expanded=false]").click();
     await failed.getByText(/Lần kiểm tra gần nhất/).waitFor();
     assert.equal(await failed.locator("time").count(), 1);
     assert.equal(await failed.getByRole("link").count(), 0);
     assert.equal(await pending.count(), 1);
     await pending.getByText(/2 khoản phân bổ dự kiến/).waitFor();
+    await failed.filter({ hasText: "Chưa chuẩn bị ngày lễ" }).locator("button[aria-expanded=false]").click();
     await failed.getByText("Dữ liệu gốc về ngày lễ chưa đầy đủ.").waitFor();
     await enter();
     await settleSummary(page, 2, owner, [null, -3, 1.5, 3], {
@@ -358,13 +373,14 @@ test("holiday HOLD has a neutral icon and is excluded from the actionable count 
       const panel = page.locator('[data-work-banner="info"]')
         .filter({ has: page.locator(`a[href="${href}"]`) });
       const link = panel.getByRole("link");
+      await panel.locator("button[aria-expanded=false]").click();
       await link.waitFor();
       assert.equal(await link.getAttribute("data-prefetch"), "false");
-      assert.equal(await panel.getByRole("button").count(), 0);
+      assert.equal(await panel.getByRole("button").count(), 1);
       assert.match(await panel.locator("strong").innerText(), lang === "ko" ? /생성 보류/ : /Tạm hoãn tạo lịch/);
       assert.match(await panel.innerText(), lang === "ko" ? /실제 생성을 보류/ : /Tạm hoãn tạo lịch/);
       assert.equal((await panel.innerText()).includes(lang === "ko" ? "조회 전용" : "Chỉ xem"), readOnly);
-      assert.equal(await panel.locator("svg").evaluate(node => getComputedStyle(node).color), "rgb(55, 65, 81)");
+      assert.equal(await panel.locator(":scope > svg").evaluate(node => getComputedStyle(node).color), "rgb(55, 65, 81)");
       await page.getByText(lang === "ko" ? "처리 필요 확인 · 0개 유형" : "Đã xác nhận cần xử lý · 0 loại").waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       if (process.env.ADMIN_WORK_CAPTURE_DIR) {
@@ -383,6 +399,7 @@ test("crossing the 03:00 business-month boundary hides the old reserve action wi
     await open(page, owner, "ko", true);
     await settleSummary(page, 0, owner, [2, 3, 0, 0]);
     const reserve = page.locator('[data-work-banner="pending"]').filter({ hasText: "준비금" });
+    await reserve.locator("button[aria-expanded=false]").click();
     await reserve.getByRole("link").waitFor();
     await page.clock.setFixedTime(new Date("2026-12-01T03:00:00+07:00"));
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));

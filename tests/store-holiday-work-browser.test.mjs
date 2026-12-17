@@ -75,14 +75,16 @@ for (const lang of ["ko", "vi"]) {
       await reply(2, missing(2027));
       await banner.waitFor();
       await reply(1, prepared(2026, "Stale year"));
-      const action = banner.getByRole("button");
+      await banner.locator("button[aria-expanded=false]").press("Enter");
+      assert.equal(await count(), 3);
+      const action = banner.locator(".actions").getByRole("button");
       await action.press("Enter");
       await page.waitForFunction(() => document.activeElement.tagName === "SECTION" &&
         document.activeElement.tabIndex === -1 && document.activeElement.innerText.includes("2027"));
       await frame();
       assert.equal(await count(), 3);
       assert.equal(await page.getByRole("dialog").count(), 0);
-      const prepare = page.getByRole("button", { name: /2027년 공휴일 준비|Chuẩn bị ngày lễ năm 2027/ });
+      const prepare = page.getByRole("button", { name: lang === "ko" ? "2027년 공휴일 준비" : "Chuẩn bị ngày lễ năm 2027", exact: true });
       assert.equal(await prepare.getAttribute("aria-describedby"), await page.getByText(holidayGenerationHoldText[lang], { exact: true }).getAttribute("id"));
       await prepare.click();
       const dialog = page.getByRole("dialog");
@@ -137,7 +139,7 @@ test("malformed and failed reads stay unavailable; year and account round trips 
     await reply(3, missing(2027, true));
     await frame();
     assert.equal(await banner.count(), 0);
-    assert.equal(await reminder.getByRole("button").count(), 0);
+    assert.equal(await reminder.locator(".actions button").count(), 0);
     await next.click();
     assert.equal(await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).count(), 0);
     assert.equal(await count(), 7);
@@ -145,7 +147,8 @@ test("malformed and failed reads stay unavailable; year and account round trips 
 });
 
 async function openPrepare(page, banner) {
-  await banner.getByRole("button").click();
+  await banner.locator("button[aria-expanded=false]").click();
+  await banner.locator(".actions").getByRole("button").click();
   await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const submit = dialog.getByRole("button", { name: "준비 완료", exact: true });

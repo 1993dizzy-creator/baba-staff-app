@@ -138,9 +138,10 @@ test("KO/VI work banner at 320px handles exact targets, month, retry and account
     const failure=page.locator('[data-work-banner="failure"]');
     await settle(0,pending);
     await banner.waitFor();
-    assert.match(await banner.innerText(),/전체 2건 · 선택월 1건/);
+    assert.doesNotMatch(await banner.innerText(),/전체 2건 · 선택월 1건/);
     assert.equal(await banner.locator("[aria-expanded]").getAttribute("aria-expanded"),"false");
     await banner.locator("[aria-expanded]").click();
+    assert.match(await banner.innerText(),/전체 2건 · 선택월 1건/);
     assert.equal(await banner.getByRole("link",{name:/17020/}).getAttribute("href"),
       "/admin/ledger/entries?month=2026-11&inventoryLogId=17020&sourceKey=inventory-log%3A17020");
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
@@ -149,6 +150,9 @@ test("KO/VI work banner at 320px handles exact targets, month, retry and account
     await mount("2026-10",1,"vi");
     await settle(1,null,"2026-10",503);
     await failure.waitFor();
+    await failure.locator("[aria-expanded=false]").click();
+    const collapsed = banner.locator("[aria-expanded=false]");
+    if (await collapsed.count()) await collapsed.click();
     assert.match(await failure.innerText(),/lần xác minh gần nhất/);
     assert.match(await banner.innerText(),/Tất cả 2 · Tháng đang xem 1/);
     if (process.env.INVENTORY_WORK_QA_ROOT) await page.screenshot({path:process.env.INVENTORY_WORK_QA_ROOT+"/work-vi-320.png"});

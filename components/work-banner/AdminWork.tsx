@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
-import { useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
+import { LeavePendingProvider, useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -56,7 +56,7 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
   const posHref = inventoryWorkAdminRoles.some(allowed => allowed === role) ? "/admin/sales"
     : role === "leader" && isInventoryPart(normalizeBarPermissionValue(user.part)) ? "/admin/sales/monthly" : null;
 
-  return <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={{
+  const links = {
     pos: posHref,
     inventory: admin ? "/admin/ledger/entries" : null,
     supplier: admin ? ledgerSettingsHref("partners", "pending") : null,
@@ -71,7 +71,10 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
     reserves: admin ? ledgerSettingsHref("reserves") : null,
     payroll: admin ? "/admin/payroll" : null,
     holidays: "/admin/settings/store",
-  }} />;
+  };
+  return <LeavePendingProvider>
+    <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links} />
+  </LeavePendingProvider>;
 }
 
 export const notificationWorkHref = "/notifications?view=work";

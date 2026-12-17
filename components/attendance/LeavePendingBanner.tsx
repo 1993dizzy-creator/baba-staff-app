@@ -65,14 +65,14 @@ function readSummary(scope: string) {
   return promise;
 }
 
-function useLeavePendingSummary(enabled: boolean) {
+function useLeavePendingSummary() {
   const pathname = usePathname();
   const scope = useWorkBannerScope();
   const [revision, setRevision] = useState(0);
   const read = useMemo(() => ({ pathname, scope, revision }), [pathname, scope, revision]);
   const [result, setResult] = useState<{ read: typeof read; data: Result } | null>(null);
   const mutationGeneration = useRef(0);
-  const allowed = enabled && scope !== null && isAdmin();
+  const allowed = scope !== null && isAdmin();
 
   useEffect(() => {
     if (!allowed || scope === null || readWorkBannerScope() !== scope) return;
@@ -85,7 +85,6 @@ function useLeavePendingSummary(enabled: boolean) {
   }, [allowed, read, scope]);
 
   useEffect(() => {
-    if (!enabled) return;
     const refresh = () => {
       // A pre-mutation read cannot satisfy a request that follows a successful mutation.
       request = null;
@@ -94,7 +93,7 @@ function useLeavePendingSummary(enabled: boolean) {
     };
     window.addEventListener(LEAVE_WORK_CHANGED, refresh);
     return () => window.removeEventListener(LEAVE_WORK_CHANGED, refresh);
-  }, [enabled]);
+  }, []);
 
   return {
     allowed,
@@ -106,19 +105,9 @@ function useLeavePendingSummary(enabled: boolean) {
 
 const SharedSummary = createContext<ReturnType<typeof useLeavePendingSummary> | null>(null);
 
-export function SharedLeavePendingBanner({ children }: { children: ReactNode }) {
-  const pathname = usePathname();
-  const enabled = !pathname.startsWith("/attendance");
-  const summary = useLeavePendingSummary(enabled);
-  return <SharedSummary.Provider value={summary}>
-    {enabled && pathname !== "/admin" && pathname !== "/notifications" && <LeavePendingView read={summary} />}
-    {children}
-  </SharedSummary.Provider>;
-}
-
-export function SharedLeavePendingNotice() {
-  const read = useContext(SharedSummary);
-  return read ? <LeavePendingView read={read} /> : null;
+export function LeavePendingProvider({ children }: { children: ReactNode }) {
+  const summary = useLeavePendingSummary();
+  return <SharedSummary.Provider value={summary}>{children}</SharedSummary.Provider>;
 }
 
 export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerContent & { readStatus: Result["status"] | "loading" }) | null {
@@ -147,7 +136,7 @@ export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerCo
 }
 
 export function LeavePendingBanner() {
-  const read = useLeavePendingSummary(true);
+  const read = useLeavePendingSummary();
   return <LeavePendingView read={read} />;
 }
 
@@ -166,7 +155,7 @@ function LeavePendingView({ read }: { read: ReturnType<typeof useLeavePendingSum
   if (!allowed || !current || current.status === "denied" || (current.status === "ready" && !current.summary?.count)) return null;
   const summary = current.summary;
   const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
-  const open = <Link href={leavePendingHref(summary)} className="underline">{t.open}</Link>;
+  const open = <Link href={leavePendingHref(summary)} prefetch={false} className="underline">{t.open}</Link>;
   const refresh = <button className="underline" type="button" onClick={retry}>{t.refresh}</button>;
   return <div className="mx-auto w-full max-w-3xl px-3 pt-2">
     <WorkBannerGroup key={scope} lang={lang} items={[

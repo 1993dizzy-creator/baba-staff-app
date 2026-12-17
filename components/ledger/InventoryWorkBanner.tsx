@@ -65,7 +65,7 @@ export function InventoryWorkBanner({ month, revision, lang }: { month: string; 
           return <li key={state}>
             <strong>{labels[state]}</strong> · {range(group.count, group.selected)}
             <div className="flex flex-wrap gap-2">
-              {group.targets.map(target => <Link key={target.rootId} className="underline" href={inventoryWorkHref(target, state)}>
+              {group.targets.map(target => <Link key={target.rootId} className="underline" href={inventoryWorkHref(target, state)} prefetch={false}>
                 #{target.rootId} · {target.date}
               </Link>)}
             </div>

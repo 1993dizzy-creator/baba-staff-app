@@ -6,19 +6,20 @@ import { attendanceStubs, maintenanceFixture } from "./non-ledger-maintenance-br
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
 
-test("compact common banners keep failures, urgent work and controls visible at 320px", {
+test("compact common banners disclose details without reading or running an action at 320px", {
   skip: !process.env.PLAYWRIGHT_MODULE_PATH,
 }, async () => {
   const fixture = await maintenanceFixture("tests/compact-work-banner-fixture", {
-    "../tests/compact-work-banner-fixture": `const {createElement:h}=require("react");
+    "../tests/compact-work-banner-fixture": `const {createElement:h,Fragment}=require("react");
       const {WorkBannerGroup}=require("@/components/work-banner/WorkBannerGroup");
       exports.default=()=>h(WorkBannerGroup,{lang:"vi",collapseExtraInfo:true,items:[
         {id:"info",kind:"info",title:"Thông tin"},
         {id:"extra",kind:"info",title:"Thông tin bổ sung"},
         {id:"pending",kind:"pending",title:"Kiểm tra hồ sơ lưu giữ đang chờ xử lý",count:1200,
+          description:"Lần kiểm tra gần nhất",
           details:"Chi tiết hồ sơ cần xác minh",
           sideAction:h("a",{href:"#details"},"Mở màn hình công việc")},
-        {id:"failure",kind:"failure",title:"Không thể kiểm tra công việc"},
+        {id:"failure",kind:"failure",title:"Không thể kiểm tra công việc",description:false,details:h(Fragment,null,[null,""])},
         {id:"urgent",kind:"urgent",title:"Sự cố vận hành khẩn cấp",
           action:h("button",{onClick:()=>{window.qa.action=true}},"Xử lý sự cố")},
       ]});`,
@@ -31,18 +32,31 @@ test("compact common banners keep failures, urgent work and controls visible at 
     await banner("urgent").waitFor();
     assert.equal(await banner("urgent").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(254, 242, 242)");
     assert.equal(await banner("failure").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(254, 242, 242)");
+    assert.equal(await banner("failure").getByRole("button").count(), 0);
     assert.equal(await banner("pending").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
     const details = banner("pending").getByText("Chi tiết hồ sơ cần xác minh");
+    const pendingToggle = banner("pending").getByRole("button");
     assert.equal(await details.isVisible(), false);
-    await banner("pending").getByRole("button").press("Enter");
+    assert.equal(await banner("pending").getByRole("link").count(), 0);
+    assert.equal(await banner("pending").getByText("Lần kiểm tra gần nhất").isVisible(), false);
+    await pendingToggle.press("Enter");
     assert.equal(await details.isVisible(), true);
+    assert.equal(await banner("pending").getByText("Lần kiểm tra gần nhất").isVisible(), true);
+    await pendingToggle.press("Space");
+    assert.equal(await details.isVisible(), false);
+    assert.equal(await banner("pending").getByRole("link").count(), 0);
+    assert.equal(await pendingToggle.evaluate(node => node === document.activeElement), true);
+    await pendingToggle.press("Enter");
     await banner("pending").getByRole("link").click();
     assert.equal(new URL(page.url()).hash, "#details");
-    await banner("urgent").getByRole("button").click();
+    await banner("urgent").locator("button[aria-expanded=false]").press("Enter");
+    assert.equal(await page.evaluate(() => window.qa.action), undefined);
+    await banner("urgent").getByRole("button", { name: "Xử lý sự cố", exact: true }).click();
     assert.equal(await page.evaluate(() => window.qa.action), true);
     assert.equal(await page.getByText("Thông tin bổ sung", { exact: true }).isVisible(), false);
     await page.getByRole("button", { name: "Xem thêm thông tin" }).click();
     assert.equal(await page.getByText("Thông tin bổ sung", { exact: true }).isVisible(), true);
+    assert.equal(await page.evaluate(() => window.qa.requests.length), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   } finally {
     await fixture.close();
@@ -262,6 +276,8 @@ test("employee settings use one opened employee's effective records and keep app
         assert.match(await banner.locator(".title").textContent(), row.lang === "ko" ? /직원 설정 확인 필요 · 1명/ : /Cần hoàn tất thiết lập nhân viên · 1 người/);
         assert.match(await banner.locator(".description").textContent(), row.expected);
         if (index < 2) {
+          assert.equal(await banner.getByRole("button", { name: row.lang === "ko" ? "근무시간 설정" : "Mở giờ làm việc" }).count(), 0);
+          await banner.locator("button[aria-expanded=false]").press("Enter");
           await verifyLayout(page, banner, `employee-${row.lang}-${row.width}`);
           await banner.getByRole("button", { name: row.lang === "ko" ? "근무시간 설정" : "Mở giờ làm việc" }).click();
           assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("type")), "time");

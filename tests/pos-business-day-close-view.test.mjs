@@ -200,8 +200,10 @@ test('pending POS payments hold an unclosed day: disabled close action and compa
   const html = render(view);
   const t = salesCloseText.ko;
   const banner = html.split('data-work-banner="pending"')[1];
-  assert.match(banner, new RegExp(`<strong[^>]*>${t.pendingTitle} · ${pendingReceipts.count}${t.pendingCount}</strong>`));
-  assert.ok(banner.includes('href="/admin/sales/receipts?businessDate=2026-10-06"') && banner.includes(t.pendingGo));
+  assert.match(banner, new RegExp(`<strong[^>]*>${t.pendingTitle} · <span[^>]*>${pendingReceipts.count}${t.pendingCount}</span></strong>`));
+  assert.match(banner, /aria-expanded="false"/);
+  assert.match(banner, /class="details" hidden="">[\s\S]*href="\/admin\/sales\/receipts\?businessDate=2026-10-06"/);
+  assert.ok(banner.includes(t.pendingGo));
   assert.ok(!banner.includes('1.744.000'));
   // Summary only: no receipt numbers, per-receipt links, amounts or long guidance.
   assert.ok(!html.includes('2601007063') && !html.includes('2601007064') && !html.includes('receiptId='));
@@ -221,7 +223,7 @@ for (const lang of ['ko', 'vi']) {
       for (const pendingPayments of [pendingReceipts, noPending]) {
         const html = render({ ...held, businessPhase, pendingPayments }, lang);
         const shown = ['closeable', 'past', 'closed'].includes(businessPhase) && pendingPayments.count > 0;
-        assert.equal(html.includes(`${t.pendingTitle} · 2${t.pendingCount}`), shown, businessPhase);
+        assert.equal(new RegExp(`${t.pendingTitle} · <span[^>]*>2${t.pendingCount}</span>`).test(html), shown, businessPhase);
         assert.equal(html.includes('href="/admin/sales/receipts?businessDate=2026-10-06"'), shown);
         if (shown) assert.ok(html.includes(t.pendingGo));
         if (businessPhase === 'closeable') assert.match(html, /data-testid="pos-close-open-closeable"[^>]*disabled=""/);

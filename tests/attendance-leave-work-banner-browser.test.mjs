@@ -32,14 +32,18 @@ test("leave work banner at 320px in KO and VI: exact target, stale result, scope
       const failure = page.locator('[data-work-banner="failure"]');
       await settle(0, 3);
       await pending.waitFor();
+      assert.equal(await pending.getByRole("link", { name: label }).count(), 0);
+      await pending.locator("[aria-expanded=false]").press("Enter");
       assert.equal(await pending.getByRole("link", {name:label}).getAttribute("href"), "/attendance/leave?date=2026-10-21&recordId=44");
-      assert.equal(await pending.locator("[aria-expanded]").getAttribute("aria-expanded"), "false");
+      assert.equal(await pending.locator("[aria-expanded]").getAttribute("aria-expanded"), "true");
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
       if (process.env.LEAVE_QA_SCREENSHOTS) await page.screenshot({path:`${process.env.LEAVE_QA_SCREENSHOTS}/leave-banner-${lang}-320.png`});
       const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("baba_leave_work_changed")));
       await refresh();
       await settle(1, 0, 503);
       await failure.waitFor();
+      await failure.locator("[aria-expanded=false]").click();
       assert.match(await failure.innerText(), /3/);
       assert.equal(await pending.count(), 0);
       assert.equal(await failure.getByRole("link", { name: label }).getAttribute("href"),
@@ -66,10 +70,10 @@ test("leave work banner at 320px in KO and VI: exact target, stale result, scope
       await failure.waitFor({state:"hidden"});
       assert.equal(await pending.count(), 0);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 5);
-      await page.evaluate(() => { window.qa.pathname = "/inventory"; window.mount(); });
+      await page.evaluate(() => { window.qa.pathname = "/attendance"; window.mount(); });
       await settle(5, 1);
       await pending.waitFor();
-      await page.evaluate(() => { window.qa.pathname = "/admin/payroll"; window.mount(); });
+      await page.evaluate(() => { window.qa.pathname = "/attendance/leave"; window.mount(); });
       await settle(6, 0);
       await pending.waitFor({ state: "hidden" });
       assert.equal(await page.evaluate(() => window.qa.requests.length), 7);

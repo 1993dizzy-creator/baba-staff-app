@@ -50,7 +50,7 @@ function WorkDetails({ entries, lang }: { entries: Entry[]; lang: keyof typeof l
       <summary className="cursor-pointer">{day} · {group.length}</summary>
       <ul className="space-y-2 pt-2">
         {group.map((entry, index) => <li key={index} className="border-t border-current/15 pt-2">
-          {entry.receiptId && <Link className="underline" href={`/admin/sales/receipts?${new URLSearchParams({
+          {entry.receiptId && <Link className="underline" prefetch={false} href={`/admin/sales/receipts?${new URLSearchParams({
             receiptId: String(entry.receiptId), ...(entry.businessDate ? { businessDate: entry.businessDate } : {}),
           })}`}>{entry.refNo || `${t.receipt} #${entry.receiptId}`}</Link>}
           {entry.receiptId && <p>{entry.reasons.map((reason) => t.reasons[reason]).join(" / ")}</p>}

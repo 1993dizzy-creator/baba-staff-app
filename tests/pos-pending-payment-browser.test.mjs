@@ -105,9 +105,13 @@ test('pending payment KO/VI x PC/mobile: held date, close banner, badge, button 
       assert.equal(await page.getByRole('button', { name: close.close, exact: true }).isDisabled(), true);
       // Compact summary: no receipt numbers, per-receipt amounts, long guidance or second link.
       for (const gone of ['2601007063', '2601007064', close.pendingBlocked]) assert.equal(await page.getByText(gone).count(), 0, name + ' ' + gone);
-      const go = page.getByRole('link', { name: close.pendingGo, exact: true });
-      assert.equal(await go.getAttribute('href'), `/admin/sales/receipts?businessDate=${HELD}`);
       const banner = page.locator('[data-work-banner=pending]', { has: summary });
+      const go = page.getByRole('link', { name: close.pendingGo, exact: true });
+      assert.equal(await go.count(), 0);
+      const beforeShortcut = closeReads.length;
+      await banner.locator('button[aria-expanded=false]').press('Enter');
+      assert.equal(closeReads.length, beforeShortcut, 'opening the shortcut does not read status');
+      assert.equal(await go.getAttribute('href'), `/admin/sales/receipts?businessDate=${HELD}`);
       const [bannerBox, summaryBox, goBox] = [await banner.boundingBox(), await summary.boundingBox(), await go.boundingBox()];
       const lineHeight = await summary.evaluate(el => parseFloat(getComputedStyle(el).lineHeight));
       layout.push({ name, bannerHeight: Math.round(bannerBox.height), summaryLines: Math.round(summaryBox.height / lineHeight), closeReads: closeReads.length });
