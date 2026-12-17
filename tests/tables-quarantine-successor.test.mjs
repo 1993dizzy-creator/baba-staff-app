@@ -8,6 +8,7 @@ import { tableDetailEvidenceKey } from '../lib/sales/table-detail-refresh.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
 import { classifyOrdersForBusinessDate } from '../lib/pos/cukcuk/open-orders-core.ts';
 import { input, order, now, businessDate, catalog } from './helpers/table-overview-fixture.mjs';
+import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 
 const at = iso => new Date(iso).toISOString();
 // A: last listed 19:40 ICT, quarantined by the 19:45 run. now = 20:30 ICT.
@@ -149,4 +150,81 @@ test('12. quarantine changes always change the detail refresh key', () => {
   assert.notEqual(t14(quarantined).detailEvidence, t14(restored).detailEvidence);
   const requarantined = view({ orders: [A({ quarantinedAt: at('2026-11-13T13:10:00Z') }), B()] });
   assert.notEqual(t14(quarantined).detailEvidence, t14(requarantined).detailEvidence);
+});
+
+// 2026-12-13 production (BABA-TABLE-01): order 1.4, last listed as "BAR6, BAR4", vanished without a provable
+// ending and was quarantined. Its unknown must stay on BAR6 and BAR4 instead of every table of the store.
+const Q = (name = 'BAR6, BAR4', o = {}) => A({ ...o, orderId: 'order-q', tableName: name });
+const tile = (r, name) => r.tables.find(t => t.name === name);
+const paidAt = (orderId, tableName, iso, receiptId) => ({ receiptId, orderId, paymentStatus: 3, isCanceled: false, businessDate, tableName, paidAt: at(iso) });
+const paidOther = () => order('order-p', null, { orderDate: at('2026-11-13T11:00:00Z'), status: 4, statusClass: 'paid_candidate', lines: null });
+
+test('13. quarantined composite-table order: unknown confined to its own tables; unrelated paid/idle/live tables judged normally', () => {
+  const live = order('order-l', 'BAR10', { orderDate: at('2026-11-13T12:30:00Z') });
+  const r = view({ orders: [Q(), paidOther(), live], receipts: [paidAt('order-p', 'BAR8', '2026-11-13T11:30:00Z', 9101)] });
+  assert.deepEqual(r.unlinked.map(o => o.id), []);
+  assert.equal(tile(r, 'BAR6').state, 'unknown');
+  assert.equal(tile(r, 'BAR4').state, 'unknown');
+  assert.deepEqual(tile(r, 'BAR4').orders.map(o => [o.id, o.quarantined, o.verifiedOpen]), [['order-q', true, false]]);
+  assert.equal(tile(r, 'BAR6').merge, undefined);           // never shown as a merged payment
+  assert.equal(tile(r, 'BAR8').state, 'paid');              // unrelated paid table
+  assert.equal(tile(r, 'BAR2').state, 'idle');              // unrelated idle table
+  assert.equal(tile(r, 'BAR10').state, 'occupied');         // unrelated live table
+  assert.equal(r.tables.filter(t => t.state === 'unknown').length, 2);
+  assert.equal(r.collection.health, 'partial');
+  assert.equal(r.summary.occupied, null);                   // store-wide counts stay uncertified
+  assert.equal(r.summary.occupiedConfirmed, 1);
+  // Never a sale, an open order or a receipt link.
+  const classified = classifyOrdersForBusinessDate([Q(), live], [], businessDate);
+  assert.deepEqual(classified.open.map(o => o.orderId), ['order-l']);
+  assert.equal(classified.uncertain.find(u => u.orderId === 'order-q').reason, 'vanished_unconfirmed');
+  assert.equal(r.summary.paidCumulative, 1);
+  // 30-minute auto-normal still needs the unrelated table's own DB key; the quarantined tables are never retired.
+  const observed = structuredClone(r);
+  const BAR8 = tile(observed, 'BAR8').id, BAR4 = tile(observed, 'BAR4').id;
+  const start = at('2026-11-13T12:50:00Z'), end = at('2026-11-13T13:20:00Z');
+  applyPaymentObservations(observed, { [BAR8]: { receiptId: 9101, firstVerifiedAt: start, expiresAt: end, expired: true },
+    [BAR4]: { receiptId: 9101, firstVerifiedAt: start, expiresAt: end, expired: true } }, { [BAR8]: { receiptId: 9101 }, [BAR4]: { receiptId: 9101 } });
+  assert.equal(tile(observed, 'BAR8').state, 'idle');
+  assert.equal(tile(observed, 'BAR4').state, 'unknown');
+  const noKey = structuredClone(r);
+  applyPaymentObservations(noKey, {}, {});
+  assert.equal(tile(noKey, 'BAR8').state, 'unknown');
+});
+
+test('14. malformed or incomplete composite names, and unlocated live orders, keep the store-wide protection', () => {
+  for (const name of ['BAR6, BAR99', 'BAR6, ', 'BAR6, BAR6', 'BAR6 BAR4', 'BAR6;BAR4', ', BAR4']) {
+    const r = view({ orders: [Q(name)] });
+    assert.deepEqual(r.unlinked.map(o => o.id), ['order-q'], name);
+    assert.ok(r.tables.every(t => t.state === 'unknown'), name);
+  }
+  // A live (not quarantined) composite order without verified merge links is still unlocated.
+  const liveComposite = view({ orders: [order('order-c', 'BAR6, BAR4')] });
+  assert.deepEqual(liveComposite.unlinked.map(o => o.id), ['order-c']);
+  assert.ok(liveComposite.tables.every(t => t.state === 'unknown'));
+  // The confinement uses the quarantined order's own last TableName, never a receipt's table.
+  const receiptOnly = view({ orders: [Q(null)], receipts: [paidAt('order-q', 'BAR6, BAR4', '2026-11-13T13:00:00Z', 9102)] });
+  assert.ok(receiptOnly.tables.every(t => t.state === 'unknown'));
+});
+
+test('15. new customers still take precedence per table; a quarantined composite never confirms a merge link', () => {
+  const fresh = order('order-n', 'BAR6', { orderDate: at('2026-11-13T13:00:00Z') });
+  const r = view({ orders: [Q(), fresh] });
+  assert.equal(tile(r, 'BAR6').state, 'occupied');
+  assert.deepEqual(tile(r, 'BAR6').orders.filter(o => o.verifiedOpen).map(o => o.id), ['order-n']);
+  assert.equal(tile(r, 'BAR4').state, 'unknown');
+  // A newer order paid on BAR4 by its own receipt supersedes the quarantine there only.
+  const paidNew = order('order-m', null, { orderDate: at('2026-11-13T13:00:00Z'), status: 4, statusClass: 'paid_candidate', lines: null });
+  const paid = view({ orders: [Q(), paidNew], receipts: [paidAt('order-m', 'BAR4', '2026-11-13T13:20:00Z', 9103)] });
+  assert.equal(tile(paid, 'BAR4').state, 'paid');
+  assert.equal(tile(paid, 'BAR6').state, 'unknown');
+  // An older order coexisting with the quarantine (possible merge target) does not supersede it.
+  const older = order('order-o', 'BAR6', { orderDate: at('2026-11-13T12:10:00Z') });
+  assert.equal(tile(view({ orders: [Q(), older] }), 'BAR6').state, 'unknown');
+  // A pending merge link pointing at the quarantined composite is never shown through it.
+  const member = order('order-k', 'BAR4', { orderDate: at('2026-11-13T11:30:00Z'), mergeTargetOrderId: 'order-q', mergeTargetTable: 'BAR6, BAR4' });
+  const linked = view({ orders: [Q(), member] });
+  assert.equal(tile(linked, 'BAR4').state, 'unknown');
+  assert.ok(tile(linked, 'BAR4').orders.some(o => o.id === 'order-k' && o.mergedInto?.orderId === 'order-q'));
+  assert.equal(tile(linked, 'BAR4').merge, undefined);
 });
