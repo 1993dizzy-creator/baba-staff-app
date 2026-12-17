@@ -81,10 +81,20 @@ test("leave work banner at 320px in KO and VI: exact target, stale result, scope
   } finally { await fixture.close(); }
 });
 
-test("attendance navigation shares an active summary read and waits for the verified session", options, async () => {
-  const fixture = await maintenanceFixture("app/(protected)/attendance/layout.tsx", {
-    "./WorkBanner.module.css": "module.exports=new Proxy({}, {get:(_,key)=>key==='__esModule'?false:key});",
-    "@/lib/supabase/auth": "exports.getUser=()=>window.qa.user;exports.isAdmin=()=>window.qa.user?.role==='owner';",
+test("attendance summary only loads below the leave tabs after session verification", options, async () => {
+  const fixture = await maintenanceFixture("tests/attendance-leave-route-fixture", {
+    ...attendanceStubs,
+    "../tests/attendance-leave-route-fixture": `const React=require('react');
+      const Layout=require('@/app/(protected)/attendance/layout').default;
+      const LeavePage=require('@/app/(protected)/attendance/leave/page').default;
+      exports.default=()=>React.createElement(Layout,null,window.qa.pathname==='/attendance/leave'
+        ? React.createElement(LeavePage)
+        : React.createElement('div', {'data-attendance-page':window.qa.pathname}));`,
+    "@/components/Container": `const React=require('react');module.exports=({children})=>React.createElement('main',null,children);`,
+    "@/components/SubNav": `const React=require('react');module.exports=()=>React.createElement('nav',{'data-attendance-tabs':true});`,
+    "@/lib/supabase/auth": `exports.getUser=()=>window.qa.user;
+      exports.isAdmin=(user=window.qa.user)=>user?.role==='owner';`,
+    "@/lib/auth/client-session": `exports.attendanceFetch=async()=>Response.json({ok:true,users:[],records:[],holidays:[]});`,
   }, { css });
   try {
     const { page } = fixture;
@@ -99,18 +109,29 @@ test("attendance navigation shares an active summary read and waits for the veri
       window.qa.user = { id: 1, role: "owner" };
       window.fetch = window.qa.fetch;
     });
+    await page.setViewportSize({ width: 320, height: 850 });
     await navigate("/attendance");
     await page.waitForFunction(() => window.qa.requests.length === 1);
-    await navigate("/attendance/staff");
-    assert.deepEqual(await page.evaluate(() => window.qa.requests.map(req => req.url)), ["/api/session"]);
-    await respond(0, { authenticated: true, user: { id: 1, role: "owner", name: "QA", username: "qa" } });
-    await page.waitForFunction(() => window.qa.requests.length === 2);
     await navigate("/attendance/leave");
+    assert.deepEqual(await page.evaluate(() => window.qa.requests.map(req => req.url)), ["/api/session"]);
+    await navigate("/attendance");
+    await respond(0, { authenticated: true, user: { id: 1, role: "owner", name: "QA", username: "qa" } });
+    await page.locator('[data-attendance-page="/attendance"]').waitFor({ state: "attached" });
     await navigate("/attendance/staff");
-    await respond(1, { ok: true, pendingCount: 1 });
+    await page.locator('[data-attendance-page="/attendance/staff"]').waitFor({ state: "attached" });
+    assert.deepEqual(await page.evaluate(() => window.qa.requests.map(req => req.url)), ["/api/session"]);
     const pending = page.locator('[data-work-banner="pending"]');
-    await pending.waitFor();
+    await navigate("/attendance/leave");
+    await page.waitForFunction(() => window.qa.requests.length === 2);
+    await respond(1, { ok: true, pendingCount: 1 });
+    await page.locator('main > [data-attendance-tabs] + div [data-work-banner="pending"]').waitFor();
+    await pending.locator('button[aria-expanded=false]').click();
+    assert.match(await pending.getByRole("link").getAttribute("href"), /^\/attendance\/leave/);
+    await pending.locator('button[aria-expanded=true]').click();
     assert.equal(await page.evaluate(() => window.qa.requests.length), 2);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await navigate("/attendance/staff");
+    await pending.waitFor({ state: "hidden" });
     await navigate("/attendance/leave");
     await page.waitForFunction(() => window.qa.requests.length === 3);
     await respond(2, { ok: true, pendingCount: 0 });

@@ -7,7 +7,6 @@ import Link from "next/link";
 import { useLanguage } from "@/lib/language-context";
 import { layoutText } from "@/lib/text/layout";
 import BottomNav from "@/components/BottomNav";
-import { LeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
 import UserSessionRefresher from "@/components/UserSessionRefresher";
 import NotificationBell from "@/components/notifications/NotificationBell";
 import PushDeviceSync from "@/components/notifications/PushDeviceSync";
@@ -308,7 +307,6 @@ function ProtectedLayoutContent({
         </div>
       </header>
 
-      {(pathname === "/admin/payroll/attendance" || pathname.startsWith("/admin/payroll/attendance/")) && <LeavePendingBanner />}
       {children}
 
       <BottomNav />

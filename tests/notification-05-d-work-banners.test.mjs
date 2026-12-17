@@ -120,9 +120,10 @@ test("attendance groups unique server reviews across months and drops stale or p
   }, { css });
   try {
     const { page } = fixture;
-    for (const [lang, width, role] of [["ko", 390, "owner"], ["vi", 1280, "master"]]) {
+    const employee = { ...user, role: "staff", part: "hall" };
+    for (const [lang, width, role] of [["ko", 320, "owner"], ["vi", 320, "master"], ["vi", 1280, "master"]]) {
       await start(page, { lang, width, role, query: "month=2026-12" });
-      await answer(page, "/api/attendance/users", { ok: true, users: [] });
+      await answer(page, "/api/attendance/users", { ok: true, users: [employee] });
       await answer(page, "/api/attendance/records", { ok: true, records: [] });
       await answer(page, "/api/attendance/admin", {
         ok: true, unresolvedOpenRecords: [checkout, { ...checkout, id: 505 }],
@@ -130,8 +131,13 @@ test("attendance groups unique server reviews across months and drops stale or p
       });
       const banner = page.locator('[data-work-banner="pending"]');
       await banner.waitFor();
+      const partHeader = page.locator('[data-work-banner="pending"] + div > div:first-child > div:first-child');
+      const gap = () => partHeader.evaluate(header =>
+        header.getBoundingClientRect().top - header.parentElement.parentElement.previousElementSibling.getBoundingClientRect().bottom);
+      assert.equal(await gap(), 12);
       assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /근태 확인 필요 · 2건/ : /Cần kiểm tra chấm công · 2 mục/);
       await banner.locator('button[aria-expanded=false]').click();
+      assert.equal(await gap(), 12);
       assert.equal(await banner.getByText(user.name, { exact: true }).count(), 2);
       await verifyLayout(page, banner, `attendance-${lang}-${width}`);
       await banner.getByText(lang === "ko" ? "상세보기" : "Xem chi tiết", { exact: true }).first().click();
@@ -144,7 +150,7 @@ test("attendance groups unique server reviews across months and drops stale or p
         { action: "resolve_early_leave", attendance_id: 502, selection: "use_effective", lang });
       await answer(page, "/api/attendance/admin", { ok: true });
       await answer(page, "/api/attendance/admin", { ...clearReviews, unresolvedOpenRecords: [checkout] });
-      await answer(page, "/api/attendance/users", { ok: true, users: [] });
+      await answer(page, "/api/attendance/users", { ok: true, users: [employee] });
       await answer(page, "/api/attendance/records", { ok: true, records: [] });
       await page.waitForFunction(() => document.querySelector("[data-work-banner] .title")?.textContent.includes("1"));
       assert.equal(await page.evaluate(() => window.qa.invalidated), "2026-12");
@@ -158,6 +164,13 @@ test("attendance groups unique server reviews across months and drops stale or p
       await answer(page, "/api/attendance/admin", clearReviews);
       await page.getByRole("alert").waitFor({ state: "hidden" });
       assert.equal(await banner.count(), 0);
+      const employeeCard = page.getByRole("button", { name: new RegExp(user.name) });
+      assert.equal(await employeeCard.evaluate(button => {
+        const partList = button.closest("div[style*='gap: 12px']");
+        const monthHeader = partList.previousElementSibling;
+        return partList.getBoundingClientRect().top - monthHeader.getBoundingClientRect().bottom
+          - parseFloat(getComputedStyle(monthHeader).marginBottom);
+      }), 0);
     }
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await page.waitForFunction(() => window.qa.requests.filter(r => !r.replied).length === 1);

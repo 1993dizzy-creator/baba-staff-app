@@ -92,7 +92,8 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
-      for (const path of ["/admin/sales", "/admin/pos", "/admin/ledger", "/admin/payroll", "/bar/keeping"]) {
+      for (const path of ["/admin/sales", "/admin/pos", "/admin/ledger", "/admin/payroll",
+        "/admin/payroll/attendance", "/admin/payroll/attendance/41", "/bar/keeping"]) {
         await page.evaluate(path => {
           window.qa.pathname = path;
           window.mount();
@@ -101,16 +102,13 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
         assert.equal(await page.locator("[data-work-banner]").count(), 0);
         assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
       }
-      await page.evaluate(() => { window.qa.pathname = "/admin/payroll/attendance"; window.mount(); });
-      await settle(page, 1, 1);
-      await page.locator('[data-work-banner="pending"]').waitFor();
       await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
-      await settle(page, 2, 0);
+      await settle(page, 1, 0);
       await settleSummary(page, 1, actor, [0, 0, 0, 1]);
       await region.getByText(zero, { exact: true }).waitFor();
       assert.equal(await counts.count(), 0);
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
-      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl, leaveUrl]);
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl]);
     }
   } finally { await close(); }
 });

@@ -157,17 +157,15 @@ function LeavePendingView({ read }: { read: ReturnType<typeof useLeavePendingSum
   const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
   const open = <Link href={leavePendingHref(summary)} prefetch={false} className="underline">{t.open}</Link>;
   const refresh = <button className="underline" type="button" onClick={retry}>{t.refresh}</button>;
-  return <div className="mx-auto w-full max-w-3xl px-3 pt-2">
-    <WorkBannerGroup key={scope} lang={lang} items={[
-      (current.status === "failed" || current.status === "incomplete") && {
-        id: "leave-summary-failed", kind: "failure",
-        title: current.status === "incomplete" ? t.incomplete : t.failure,
-        description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
-        action: refresh, sideAction: summary?.count ? open : undefined },
-      current.status === "ready" && !!summary?.count && { id: "leave-pending", kind: "pending", title: t.title(summary.count),
-        description: t.description,
-        sideAction: open,
-        details: <div className="flex flex-wrap justify-between gap-2"><span>{t.checked} {checkedAt}</span>{refresh}</div> },
-    ]} />
-  </div>;
+  return <WorkBannerGroup key={scope} lang={lang} items={[
+    (current.status === "failed" || current.status === "incomplete") && {
+      id: "leave-summary-failed", kind: "failure",
+      title: current.status === "incomplete" ? t.incomplete : t.failure,
+      description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
+      action: refresh, sideAction: summary?.count ? open : undefined },
+    current.status === "ready" && !!summary?.count && { id: "leave-pending", kind: "pending", title: t.title(summary.count),
+      description: t.description,
+      sideAction: open,
+      details: <div className="flex flex-wrap justify-between gap-2"><span>{t.checked} {checkedAt}</span>{refresh}</div> },
+  ]} />;
 }

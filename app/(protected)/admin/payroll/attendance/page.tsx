@@ -574,6 +574,9 @@ function AttendanceOverview() {
         router.push(`/admin/payroll/attendance/${userId}?month=${month}&date=${workDate}`);
     };
 
+    const reviewCount = unresolvedOpenRecords.length + earlyLeaveReviewRecords.length;
+    const showReviewBanner = !reviewError && !reviewLoading && reviewCount > 0;
+
     return (
         <Container noPaddingTop>
             <div style={monthHeaderStyle}>
@@ -594,10 +597,10 @@ function AttendanceOverview() {
             </div>}
 
             {reviewLoading && <div role="status" style={emptyStyle}>{c.loading}</div>}
-            {!reviewError && !reviewLoading && <WorkBanner
+            {showReviewBanner && <WorkBanner
                 lang={lang} kind="pending"
                 title={lang === "vi" ? "Cần kiểm tra chấm công" : "근태 확인 필요"}
-                count={unresolvedOpenRecords.length + earlyLeaveReviewRecords.length}
+                count={reviewCount}
                 description={lang === "vi"
                     ? `Không giới hạn theo tháng đang chọn · Thiếu giờ ra ca ${unresolvedOpenRecords.length} · Về sớm ${earlyLeaveReviewRecords.length}`
                     : `선택월과 별도 집계 · 미퇴근 ${unresolvedOpenRecords.length}건 · 조퇴 ${earlyLeaveReviewRecords.length}건`}
@@ -742,7 +745,7 @@ function AttendanceOverview() {
                 </div>}
             />}
 
-            <div style={sectionStyle}>
+            <div style={showReviewBanner ? { ...sectionStyle, marginTop: 12 } : sectionStyle}>
                 {loadError ? (
                     <div role="alert" style={emptyStyle}>
                         <div>{lang === "vi" ? "Không thể tải danh sách nhân viên hoặc dữ liệu chấm công." : "직원 목록 또는 근태 기록을 불러오지 못했습니다."}</div>

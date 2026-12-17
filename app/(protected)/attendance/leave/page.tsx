@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { usePathname } from "next/navigation";
 import Container from "@/components/Container";
+import { LeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
 import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { useLanguage } from "@/lib/language-context";
@@ -853,6 +854,7 @@ function AttendanceLeaveCalendar() {
       <SubNav tabs={tabs} />
 
       <div style={sectionStyle}>
+        <LeavePendingBanner />
         {feedback && (
           <div
             role={feedback.type === "error" ? "alert" : "status"}
