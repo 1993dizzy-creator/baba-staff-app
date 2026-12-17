@@ -70,6 +70,8 @@ test("KO/VI banners expose exact totals, clear scoped filters, preserve sort and
 
       await page.getByRole("button", { name: lang === "ko" ? "더 보기" : "Xem thêm", exact: true }).click();
       await page.waitForFunction(() => window.qa.requests.some(r => r.url.includes("cursor=cursor-2")));
+      await banners.first().locator("button[aria-expanded=false]").press("Enter");
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 3);
       await page.getByRole("button", { name: `${expired} · ${open}`, exact: true }).click();
       const expiredQuery = await respond(page, "list", 2, list(25, "expired-next"));
       assert.match(expiredQuery, /expiry=expired/);
@@ -83,6 +85,7 @@ test("KO/VI banners expose exact totals, clear scoped filters, preserve sort and
       assert.equal(await page.getByRole("textbox").inputValue(), "");
       assert.equal(await page.getByRole("combobox").inputValue(), "expiry_soon");
 
+      await banners.nth(1).locator("button[aria-expanded=false]").click();
       await page.getByRole("button", { name: `${soon} · ${open}`, exact: true }).click();
       assert.match(await respond(page, "list", 3, list(3)), /expiry=soon/);
       await page.getByRole("button", { name: lang === "ko" ? "만료 필터 해제" : "Bỏ lọc theo hạn" }).click();
@@ -108,10 +111,12 @@ test("known zero, partial evidence, errors and authorization remain distinct acr
     await start(page, "ko");
     await respond(page, "list", 0, list(1));
     await respond(page, "counts", 0, { ...verified(0, 0), expiryWork: null });
-    await page.getByRole("alert").filter({ hasText: "만료 업무를 확인할 수 없습니다." }).waitFor();
+    const expiryAlert = page.getByRole("alert").filter({ hasText: "만료 업무를 확인할 수 없습니다." });
+    await expiryAlert.locator("..").locator("button[aria-expanded=false]").click();
     assert.equal(await pending.count(), 0);
     await page.getByRole("button", { name: "다시 시도" }).click();
     await respond(page, "counts", 1, verified(0, 0, 1));
+    await page.locator('[data-work-banner="follow-up"] button[aria-expanded=false]').click();
     await page.getByText("보관 중 1건의 만료일을 확인할 수 없습니다.").waitFor();
     assert.equal(await pending.count(), 0);
 
@@ -165,7 +170,9 @@ test("failed expiry filters hide the previous list and a failed next page retain
     await respond(page, "counts", 0, verified(3, 2));
     const cards = page.locator("[data-item]");
     const listError = page.getByRole("alert").filter({ hasText: "키핑 목록을 불러오지 못했습니다." });
+    const banners = page.locator("[data-work-banner=pending]");
     await cards.first().waitFor();
+    await banners.first().locator("button[aria-expanded=false]").click();
     await page.getByRole("button", { name: "만료 키핑 · 확인", exact: true }).click();
     assert.match(await respond(page, "list", 1, { ok: false }, 500), /expiry=expired/);
     await listError.waitFor();
@@ -177,6 +184,7 @@ test("failed expiry filters hide the previous list and a failed next page retain
     assert.doesNotMatch(expiredRetry, /cursor=/);
     await cards.filter({ hasText: "2" }).waitFor();
 
+    await banners.nth(1).locator("button[aria-expanded=false]").click();
     await page.getByRole("button", { name: "만료 예정 키핑 · 확인", exact: true }).click();
     assert.match(await respond(page, "list", 3, { ok: false }, 500), /expiry=soon/);
     await listError.waitFor();
@@ -220,7 +228,7 @@ test("independent list and counts failures can be retried without inferring mana
     await listAlert.getByRole("button", { name: "다시 시도" }).click();
     await respond(page, "list", 1, list(7, null, false));
     await page.locator('[data-item="7"]').waitFor();
-    await countsAlert.waitFor();
+    await countsAlert.locator("..").locator("button[aria-expanded=false]").click();
     await page.getByRole("button", { name: "건수 다시 조회" }).click();
     await respond(page, "counts", 1, { ok: false }, 403);
     await page.getByText("키핑 건수를 볼 권한이 없습니다.").waitFor();
@@ -237,6 +245,7 @@ test("independent list and counts failures can be retried without inferring mana
     await start(page, "ko");
     await respond(page, "counts", 0, { ok: false }, 500);
     await respond(page, "list", 0, list(8, null, false));
+    await countsAlert.locator("..").locator("button[aria-expanded=false]").click();
     await page.getByRole("button", { name: "건수 다시 조회" }).click();
     await respond(page, "counts", 1, { ok: true, counts: { active: 0, closed: 0 } });
     await page.getByRole("tab", { name: "보관 중 키핑 0건" }).waitFor();

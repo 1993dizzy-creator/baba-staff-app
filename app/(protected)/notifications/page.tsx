@@ -5,7 +5,6 @@ import type { CSSProperties } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
-import { SharedLeavePendingNotice } from "@/components/attendance/LeavePendingBanner";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
@@ -71,18 +70,15 @@ function NotificationHub() {
   const showWork = workScope !== null && params?.get("view") === "work";
   const t = notificationHubText[lang];
 
-  return <>
-    {!showWork && <SharedLeavePendingNotice />}
-    <Container>
-      {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
-        <Link href={notificationWorkHref} prefetch={false} aria-current={showWork ? "page" : undefined}
-          style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</Link>
-        <Link href="/notifications" prefetch={false} aria-current={showWork ? undefined : "page"}
-          style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</Link>
-      </nav>}
-      {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
-    </Container>
-  </>;
+  return <Container>
+    {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
+      <Link href={notificationWorkHref} prefetch={false} aria-current={showWork ? "page" : undefined}
+        style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</Link>
+      <Link href="/notifications" prefetch={false} aria-current={showWork ? undefined : "page"}
+        style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</Link>
+    </nav>}
+    {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
+  </Container>;
 }
 
 function NotificationHistory() {

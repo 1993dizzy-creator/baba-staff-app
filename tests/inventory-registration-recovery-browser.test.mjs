@@ -106,6 +106,7 @@ test('registration recovery across KO/VI: saved ID, partial results, photo-only 
      await page.screenshot({path:`.qa-review/registration-recovery/${lang}-${size}-uncertain.png`});
      await form.getByRole('button',{name:lang==='vi'?'Kiểm tra kết quả lưu':'저장 결과 확인',exact:true}).click();
     }
+    await notice.locator('button[aria-expanded=false]').click();
     await page.getByTestId('registration-open-item').waitFor();
     await page.waitForFunction(()=>!document.querySelector('[data-testid="registration-open-item"]')?.disabled);
     await page.waitForFunction(()=>{const box=document.querySelector('[data-testid="registration-result"]')?.getBoundingClientRect();return box&&box.top>=50&&box.bottom<=window.innerHeight-55;});

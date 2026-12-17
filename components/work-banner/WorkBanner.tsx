@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState, type ReactNode, type Ref } from "react";
+import { Children, Fragment, isValidElement, useId, useState, type ReactNode, type Ref } from "react";
 import { workBannerText } from "@/lib/text/work-banner";
 import styles from "./WorkBanner.module.css";
 
@@ -38,12 +38,24 @@ type Props = WorkBannerContent & {
   "data-testid"?: string;
 };
 
+function hasContent(content: ReactNode): boolean {
+  return Children.toArray(content).some(child => {
+    if (typeof child === "string") return child.trim() !== "";
+    if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment) {
+      return hasContent(child.props.children);
+    }
+    return true;
+  });
+}
+
 export function WorkBanner({ lang, kind, title, description, count, countSuffix, sideAction, action, details, announce, row, icon, ref, "data-testid": testId }: Props) {
   const detailId = useId();
   const [expanded, setExpanded] = useState(false);
   const t = workBannerText[lang];
   if (kind === "pending" && count === 0) return null;
-  const hasDetails = details != null && details !== false;
+  const showDescription = hasContent(description);
+  const showActions = hasContent([action, sideAction]);
+  const hasDetails = showDescription || showActions || hasContent(details);
 
   return (
     <div ref={ref} className={row ? `${styles.banner} ${styles.row}` : styles.banner} data-work-banner={kind} data-testid={testId}>
@@ -51,23 +63,24 @@ export function WorkBanner({ lang, kind, title, description, count, countSuffix,
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
         {icon ?? icons[kind]}
       </svg>
-      <div className={styles.body}>
-        <div className={styles.copy} role={announce} aria-atomic={announce ? true : undefined}>
-          <span className={styles.srOnly}>{t[kind]}{" "}</span>
-          <strong className={styles.title}>{title}{count != null && (row ? count >= 0 : count > 0)
-            ? <> · <span className={styles.count}>{countSuffix ? count + countSuffix : t.count(count)}</span></> : null}</strong>
-          {description != null ? <div className={styles.description}>{description}</div> : null}
-        </div>
-        {action != null ? <div className={styles.actions}>{action}</div> : null}
-        {hasDetails ? <div id={detailId} className={styles.details} hidden={!expanded}>{details}</div> : null}
+      <div className={styles.copy} role={announce} aria-atomic={announce ? true : undefined}>
+        <span className={styles.srOnly}>{t[kind]}{" "}</span>
+        <strong className={styles.title}>{title}{count != null && (row ? count >= 0 : count > 0)
+          ? <> · <span className={styles.count}>{countSuffix ? count + countSuffix : t.count(count)}</span></> : null}</strong>
       </div>
-      {sideAction != null ? <div className={styles.sideAction}>{sideAction}</div> : null}
       {hasDetails ? (
-        <button type="button" className={styles.toggle} aria-expanded={expanded} aria-controls={detailId}
-          aria-label={`${title} · ${expanded ? t.detailsClose : t.detailsOpen}`} onClick={() => setExpanded(!expanded)}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
-            strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
-        </button>
+        <>
+          <button type="button" className={styles.toggle} aria-expanded={expanded} aria-controls={detailId}
+            aria-label={`${title} · ${expanded ? t.detailsClose : t.detailsOpen}`} onClick={() => setExpanded(value => !value)}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+              strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+          </button>
+          <div id={detailId} className={styles.details} hidden={!expanded}>
+            {showDescription ? <div className={styles.description}>{description}</div> : null}
+            {details}
+            {showActions ? <div className={styles.actions}>{action}{sideAction}</div> : null}
+          </div>
+        </>
       ) : null}
     </div>
   );
