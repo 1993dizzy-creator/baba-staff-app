@@ -18,7 +18,7 @@ import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from 
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
 
 test('notification UI in a real browser: header bell, center, settings tab, DB missing/failure, polling, user switch', { timeout: 300000 }, async t => {
-  const root = process.cwd(); const work = path.resolve('.local/notification-01a'); const preview = path.join(work, 'preview');
+  const root = process.cwd(); const work = path.resolve(process.env.BABA_NOTIFICATION_QA_DIR || '.local/notification-01a'); const preview = path.join(work, 'preview');
   const shots = path.join(work, 'screens'); mkdirSync(shots, { recursive: true }); mkdirSync(path.join(work, 'tmp'), { recursive: true });
   const put = (file, text) => { const target = path.join(preview, file); mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, text); };
   put('package.json', JSON.stringify({ name: 'baba-notification-offline-check', private: true, version: '1.0.0' }));
@@ -264,12 +264,20 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     });
 
     await t.test('center: filters, severity/domain/time, read one, mark all, load more, safe navigation (mobile + PC)', async () => {
-      for (const [lang, width] of [['ko', 390], ['vi', 390], ['ko', 1280], ['vi', 1280]]) {
+      for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 1280], ['vi', 1280]]) {
         const { page, context } = await open(U.owner, { lang, width, path: '/notifications' });
         const copy = notificationText[lang];
         await page.getByRole('heading', { name: copy.title, exact: true }).waitFor();
         await page.locator('li').first().waitFor();
         assert.equal(await page.locator('li').count(), 30, 'first page = 30');
+        const card = page.locator('li').filter({ has: page.getByText(lang === 'ko' ? '테스트 알림 34' : 'Thông báo thử 34', { exact: true }) });
+        await card.getByText(copy.severity.urgent, { exact: true }).waitFor();
+        await card.getByText(copy.unread, { exact: true }).waitFor();
+        await card.getByText(`${copy.domains.system} · ${copy.status.open}`, { exact: true }).waitFor();
+        assert.ok(await card.locator('time[datetime]').textContent());
+        const refresh = page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true });
+        assert.equal(await refresh.locator('svg[aria-hidden="true"]').count(), 1);
+        assert.equal((await refresh.innerText()).trim(), '');
         await fits(page, `center-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `center-${lang}-${width}.png`), fullPage: false });
         await page.getByRole('button', { name: copy.loadMore, exact: true }).click();
@@ -278,6 +286,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         await page.waitForFunction(() => document.querySelectorAll('li').length === 1);
         await page.getByText(copy.status.resolved).first().waitFor();
         await page.screenshot({ path: path.join(shots, `center-${lang}-${width}-resolved.png`) });
+        await page.getByRole('button', { name: copy.filters.open, exact: true }).click();
+        await card.waitFor();
+        assert.equal(await page.locator('li').getByText(copy.status.resolved, { exact: false }).count(), 0);
         await context.close();
       }
       const { page, context } = await open(U.owner, { path: '/notifications' });
@@ -316,8 +327,16 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       assert.equal(await page.locator('li').count(), before + 1);
       // Manual refresh.
       await inQueue(() => seed('sales.test_manager', 'live:2', { titleKo: '수동 새로고침 알림', titleVi: 'Làm mới thủ công', href: '/work' }));
+      const refreshRequests = [];
+      const record = request => {
+        const pathname = new URL(request.url()).pathname;
+        if (pathname === '/api/notifications' || pathname === '/api/notifications/summary') refreshRequests.push(pathname);
+      };
+      page.on('request', record);
       await refresh.click();
       await page.getByText('수동 새로고침 알림', { exact: true }).waitFor();
+      page.off('request', record);
+      assert.deepEqual(refreshRequests, ['/api/notifications/summary', '/api/notifications']);
       // Same user loses the manager-level ceiling (master -> leader): those items disappear on the next poll.
       await inQueue(() => db.query("update public.users set role='leader' where id=$1", [U.master]));
       await page.clock.runFor(121_000);

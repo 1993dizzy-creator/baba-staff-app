@@ -24,7 +24,7 @@ const require = createRequire(import.meta.url);
 const CAST = { p_payload: '::jsonb', p_policy: '::jsonb', p_evidence: '::jsonb', p_session_expires_at: '::timestamptz', p_claim_token: '::uuid' };
 
 test('push UI in a real browser: device panel states KO/VI, enable/disable, settings channel, click landing, badge, logout', { timeout: 300000 }, async t => {
-  const root = process.cwd(); const work = path.resolve('.local/notification-01b'); const preview = path.join(work, 'preview');
+  const root = process.cwd(); const work = path.resolve(process.env.BABA_NOTIFICATION_QA_DIR || '.local/notification-01b'); const preview = path.join(work, 'preview');
   const shots = path.join(work, 'screens'); mkdirSync(shots, { recursive: true }); mkdirSync(path.join(work, 'tmp'), { recursive: true });
   const put = (file, text) => { const target = path.join(preview, file); mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, text); };
   put('package.json', JSON.stringify({ name: 'baba-push-offline-check', private: true, version: '1.0.0' }));
@@ -117,7 +117,9 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
     closeSync(descriptor);
     assert.equal(build.status, 0, readFileSync(buildLog, 'utf8').slice(-6000));
     t.diagnostic('isolated push UI Next production build PASS');
-    const { chromium } = await import(pathToFileURL(path.resolve('.local/browser-qa/node_modules/playwright/index.mjs')).href);
+    const { chromium } = await import(pathToFileURL(path.resolve(
+      process.env.PLAYWRIGHT_MODULE_PATH || '.local/browser-qa/node_modules/playwright', 'index.mjs',
+    )).href);
     browser = await chromium.launch({ channel: 'chrome', headless: true });
     const errors = [];
     const NAMES = { [U.owner]: ['Owner A', 'owner'], [U.leaderBar]: ['Leader Bar', 'leader'], [U.staffBar]: ['Staff Bar', 'staff'] };
@@ -156,6 +158,16 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       return { page, context, sub };
     }
     const panel = page => page.getByTestId('push-device-panel');
+    const summary = page => panel(page).locator('summary');
+    const expand = async page => {
+      if (!(await panel(page).locator('details').evaluate(node => node.open))) await summary(page).click();
+    };
+    const collapsedState = async (page, lang, state) => {
+      await summary(page).getByText(notificationText[lang].push.state[state], { exact: true }).waitFor();
+      assert.equal(await panel(page).locator('details').evaluate(node => node.open), false);
+      const box = await summary(page).boundingBox();
+      assert.ok(box.height <= 44, `${lang} ${state} grew to ${box.height}px at width ${box.width}px`);
+    };
     const waitState = async (page, state) => { await page.locator(`[data-testid="push-device-panel"][data-state="${state}"]`).waitFor({ timeout: 15000 }); };
     const fits = async (page, label) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label + ' horizontal overflow');
     const active = async userId => (await db.query("select count(*)::int n from notification_private.push_subscriptions where user_id=$1 and status='active'", [userId])).rows[0].n;
@@ -163,40 +175,74 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
     await t.test('push not configured (no VAPID, switch off): panel says not ready; 01-A center unchanged', async () => {
       await start(baseEnv);
       for (const lang of ['ko', 'vi']) {
-        const { page, context } = await open(U.owner, { lang, stub: 'granted' });
+        const { page, context } = await open(U.owner, { lang, width: 320, stub: 'granted' });
         await waitState(page, 'unavailable');
+        await collapsedState(page, lang, 'unavailable');
+        assert.equal(await panel(page).getByText(notificationText[lang].push.hint.unavailable).isVisible(), false);
+        await expand(page);
         await panel(page).getByText(notificationText[lang].push.hint.unavailable).waitFor();
         assert.equal(await panel(page).getByRole('button').count(), 0, 'no turn-on button');
         assert.equal(await page.evaluate(() => window.__push.requested), 0, 'never asks permission on load');
         await page.getByText(lang === 'ko' ? '테스트 알림' : 'Thông báo thử').first().waitFor();
         await fits(page, `unavailable ${lang}`);
-        await page.screenshot({ path: path.join(shots, `push-unavailable-${lang}-390.png`) });
+        await page.screenshot({ path: path.join(shots, `push-unavailable-${lang}-320.png`) });
         await context.close();
       }
     });
 
     await start(pushEnv);
-    await t.test('environment states: unsupported, iPhone browser tab (needs install), denied', async () => {
-      let s = await open(U.owner, { stub: 'unsupported' });
-      await waitState(s.page, 'unsupported'); await s.page.screenshot({ path: path.join(shots, 'push-unsupported-ko-390.png') }); await s.context.close();
-      s = await open(U.owner, { lang: 'vi', ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' });
+    await t.test('environment states stay visible while collapsed: unsupported, needs install, denied, error', async () => {
+      let s = await open(U.owner, { width: 320, stub: 'unsupported' });
+      await waitState(s.page, 'unsupported');
+      await collapsedState(s.page, 'ko', 'unsupported');
+      await s.context.close();
+      s = await open(U.owner, { width: 320, lang: 'vi', ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' });
       await waitState(s.page, 'needs_install');
+      await collapsedState(s.page, 'vi', 'needs_install');
+      await expand(s.page);
       await panel(s.page).getByText(notificationText.vi.push.hint.needs_install).waitFor();
-      await fits(s.page, 'needs install vi'); await s.page.screenshot({ path: path.join(shots, 'push-needs-install-vi-390.png') }); await s.context.close();
-      s = await open(U.owner, { stub: 'denied' });
+      await fits(s.page, 'needs install vi');
+      await s.context.close();
+      s = await open(U.owner, { width: 320, stub: 'denied' });
       await waitState(s.page, 'off');
       assert.equal(await s.page.evaluate(() => window.__push.requested), 0);
+      await expand(s.page);
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
       await waitState(s.page, 'denied');
       assert.equal(await s.page.evaluate(() => window.__push.requested), 1, 'permission asked only from the click');
       assert.equal(await active(U.owner), 0);
-      await s.page.screenshot({ path: path.join(shots, 'push-denied-ko-390.png') }); await s.context.close();
+      await summary(s.page).click();
+      await collapsedState(s.page, 'ko', 'denied');
+      await s.context.close();
+      s = await open(U.owner, { width: 320, lang: 'vi', stub: 'granted' });
+      await s.page.route('**/api/notifications/push', route => route.request().method() === 'GET'
+        ? route.fulfill({ status: 503, json: { ok: false } }) : route.fallback());
+      await s.page.reload();
+      await waitState(s.page, 'error');
+      await collapsedState(s.page, 'vi', 'error');
+      await expand(s.page);
+      await panel(s.page).getByText(notificationText.vi.push.hint.error, { exact: true }).waitFor();
+      await s.context.close();
     });
 
     await t.test('enable -> registered for the session user, badge mirrors unread, disable, re-enable, logout cleans up', async () => {
-      const s = await open(U.owner, { stub: 'granted' });
+      const s = await open(U.owner, { width: 320, stub: 'granted' });
       await waitState(s.page, 'off');
-      await s.page.screenshot({ path: path.join(shots, 'push-off-ko-390.png') });
+      await collapsedState(s.page, 'ko', 'off');
+      assert.equal(await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).count(), 0);
+      const disclosureRequests = [];
+      const recordDisclosure = request => {
+        if (new URL(request.url()).pathname.startsWith('/api/notifications')) disclosureRequests.push(request.url());
+      };
+      s.page.on('request', recordDisclosure);
+      await summary(s.page).press('Enter');
+      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).waitFor();
+      await summary(s.page).press('Space');
+      await collapsedState(s.page, 'ko', 'off');
+      await expand(s.page);
+      assert.deepEqual(disclosureRequests, []);
+      assert.deepEqual(await s.page.evaluate(() => [window.__push.requested, window.__push.unsubscribed, localStorage.getItem('__sub')]), [0, 0, null]);
+      s.page.off('request', recordDisclosure);
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
       await waitState(s.page, 'on');
       assert.equal(await active(U.owner), 1);
@@ -204,20 +250,47 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       assert.equal(reg, origin + '/', 'worker registered at scope / after the click');
       const sw = await fetch(origin + '/sw.js');
       assert.match(sw.headers.get('cache-control') ?? '', /no-cache/); assert.match(sw.headers.get('content-type') ?? '', /javascript/);
-      await fits(s.page, 'on ko'); await s.page.screenshot({ path: path.join(shots, 'push-on-ko-390.png') });
+      await fits(s.page, 'on ko'); await s.page.screenshot({ path: path.join(shots, 'push-on-ko-320.png') });
       await s.page.waitForFunction(() => window.__push.badge.includes(2));
-      // 01B-TEST: owner sees the test button; one click sends once, then the button cools down. Offline,
-      // the push service is unreachable, so the server reports "not accepted" (never a false success).
+      // Deterministic test receipts exercise the original timers without contacting a Push service.
+      let testRequests = 0;
+      await s.page.route('**/api/notifications/push', route => {
+        const data = route.request().postDataJSON();
+        if (data?.action !== 'test') return route.fallback();
+        testRequests++;
+        return route.fulfill({ json: { ok: true, test: { id: `test-${testRequests}`, accepted: true } } });
+      });
+      await s.page.clock.install();
       const testButton = panel(s.page).getByTestId('push-test-button');
+      const testStatus = panel(s.page).getByTestId('push-test-status');
       assert.equal(await testButton.textContent(), notificationText.ko.push.test.button);
       await testButton.click();
-      await s.page.locator('[data-testid="push-test-status"]').waitFor({ timeout: 20000 });
-      assert.notEqual(await s.page.locator('[data-testid="push-test-status"]').getAttribute('data-status'), 'received');
-      assert.equal(await testButton.isDisabled(), true, 'cooldown after a send');
+      await testStatus.filter({ hasText: notificationText.ko.push.test.accepted }).waitFor();
+      await summary(s.page).click();
+      await collapsedState(s.page, 'ko', 'on');
+      assert.equal(await testButton.isVisible(), false);
+      assert.equal(await testStatus.isVisible(), false);
+      await s.page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
+        data: { type: 'baba-push-test', id: 'test-1' },
+      })));
+      await expand(s.page);
+      await testStatus.filter({ hasText: notificationText.ko.push.test.received }).waitFor();
+      assert.equal(await testButton.isDisabled(), true, 'cooldown survives a disclosure toggle');
+      assert.equal(testRequests, 1);
+      await s.page.clock.runFor(30_100);
+      await testButton.click();
+      await testStatus.filter({ hasText: notificationText.ko.push.test.accepted }).waitFor();
+      await summary(s.page).click();
+      await s.page.clock.runFor(20_100);
+      await expand(s.page);
+      await testStatus.filter({ hasText: notificationText.ko.push.test.noReceipt }).waitFor();
+      assert.equal(await testButton.isDisabled(), true, 'receipt timeout does not end cooldown');
+      assert.equal(testRequests, 2);
       assert.equal(await active(U.owner), 1, 'test send changes no device row');
-      await fits(s.page, 'test ko'); await s.page.screenshot({ path: path.join(shots, 'push-test-ko-390.png') });
+      await fits(s.page, 'test ko'); await s.page.screenshot({ path: path.join(shots, 'push-test-ko-320.png') });
       // Reload: sync keeps it on (no prompt).
       await s.page.reload(); await waitState(s.page, 'on');
+      await expand(s.page);
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOff }).click();
       await waitState(s.page, 'off');
       assert.equal(await active(U.owner), 0);
@@ -236,11 +309,12 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
     });
 
     await t.test('account switch on one browser: the next user never inherits the subscription', async () => {
-      const s = await open(U.leaderBar, { stub: 'granted', lang: 'vi' });
+      const s = await open(U.leaderBar, { width: 320, stub: 'granted', lang: 'vi' });
       await waitState(s.page, 'off');
+      await expand(s.page);
       await panel(s.page).getByRole('button', { name: notificationText.vi.push.turnOn }).click();
       await waitState(s.page, 'on');
-      await fits(s.page, 'on vi'); await s.page.screenshot({ path: path.join(shots, 'push-on-vi-390.png') });
+      await fits(s.page, 'on vi'); await s.page.screenshot({ path: path.join(shots, 'push-on-vi-320.png') });
       assert.equal(await panel(s.page).getByTestId('push-test-button').count(), 0, 'leader: no test button');
       assert.equal(await active(U.leaderBar), 1);
       // Offline-style switch: no logout request; a different user simply appears on the device.
@@ -297,6 +371,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await waitState(s.page, 'off');
       const posts = [];
       s.page.on('response', async r => { if (r.request().method() === 'POST' && r.url().endsWith('/api/notifications/push')) posts.push([r.status(), (await r.json().catch(() => ({}))).code]); });
+      await expand(s.page);
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
       await s.page.waitForFunction(() => window.__push.requested === 1);
       // The next account's login lands in this browser (cookies) before the page itself knows.
@@ -310,8 +385,9 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
     });
 
     await t.test('01B-FINAL: reloads reuse the last sync, language follows the app, service OFF shows "paused" (not "on")', async () => {
-      const s = await open(U.owner, { stub: 'granted' });
+      const s = await open(U.owner, { width: 320, stub: 'granted' });
       await waitState(s.page, 'off');
+      await expand(s.page);
       await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
       await waitState(s.page, 'on');
       const syncBodies = [];
@@ -324,7 +400,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       assert.equal(syncBodies.length, 1);
       // App language -> device push language.
       await s.page.locator('header span', { hasText: '🇰🇷' }).click();
-      await s.page.waitForFunction(() => document.body.innerText.includes('Thông báo đẩy trên thiết bị này'));
+      await summary(s.page).getByText(notificationText.vi.push.title, { exact: true }).waitFor();
       await s.page.waitForTimeout(800);
       assert.equal(syncBodies.at(-1)?.lang, 'vi');
       const lang = (await db.query("select lang from notification_private.push_subscriptions where user_id=$1 and status='active'", [U.owner])).rows.map(r => r.lang);
@@ -333,8 +409,10 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await start({ ...pushEnv, WEB_PUSH_ENABLED: 'false' });
       await s.page.reload();
       await waitState(s.page, 'paused');
+      await collapsedState(s.page, 'vi', 'paused');
+      await expand(s.page);
       await panel(s.page).getByText(notificationText.vi.push.hint.paused).waitFor();
-      await fits(s.page, 'paused vi'); await s.page.screenshot({ path: path.join(shots, 'push-paused-vi-390.png') });
+      await fits(s.page, 'paused vi'); await s.page.screenshot({ path: path.join(shots, 'push-paused-vi-320.png') });
       await panel(s.page).getByRole('button', { name: notificationText.vi.push.turnOff }).click();
       await waitState(s.page, 'unavailable');
       assert.equal(await active(U.owner), 0);
