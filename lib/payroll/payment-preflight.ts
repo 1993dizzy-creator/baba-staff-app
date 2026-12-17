@@ -1,5 +1,6 @@
 import type { PayrollOverviewEmployee } from "./overview";
 import type { PayrollRunEmployeeInput } from "./monthly-run";
+import type { loadPayrollOverview } from "./overview-server";
 
 // Read-only assessment, shared by initial and already-started batch payments.
 export function paymentFailureCodes(employee: PayrollOverviewEmployee, raw: PayrollRunEmployeeInput | undefined, activeContractCount: number) {
@@ -21,4 +22,18 @@ export function paymentFailureCodes(employee: PayrollOverviewEmployee, raw: Payr
 export function validPaymentTargetIds(ids: number[], selectedId: number) {
   return ids.length > 0 && ids.every(id => Number.isSafeInteger(id) && id > 0)
     && new Set(ids).size === ids.length && ids.includes(selectedId);
+}
+
+export function assessPaymentTarget(
+  employee: PayrollOverviewEmployee,
+  overview: Pick<Awaited<ReturnType<typeof loadPayrollOverview>>, "rawByUser" | "snapshot" | "period">,
+) {
+  const raw = overview.rawByUser.get(employee.userId);
+  const calculationDate = typeof raw?.attendanceSnapshot.calculationDate === "string"
+    ? raw.attendanceSnapshot.calculationDate : overview.period.asOfDate;
+  const activeContractCount = overview.snapshot.context.contracts.filter(contract => contract.userId === employee.userId
+    && contract.effectiveFrom <= calculationDate && (!contract.effectiveTo || contract.effectiveTo > calculationDate)).length;
+  const failureCodes = paymentFailureCodes(employee, raw, activeContractCount);
+  return { userId: employee.userId, employeeName: employee.name, part: employee.part, position: employee.position,
+    isPayable: failureCodes.length === 0, failureCodes };
 }

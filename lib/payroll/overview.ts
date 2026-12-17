@@ -117,6 +117,7 @@ export type PayrollOverviewEmployee = {
   batchStatus?: "paying"|"completed"|null;
   batchId?: number|null;
   calculationHash?: string|null;
+  bulkPaymentEligible?: boolean;
   attendanceStanding?: MonthlyAttendanceStanding | null;
 };
 

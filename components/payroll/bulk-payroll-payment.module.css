@@ -1,0 +1,39 @@
+.content,
+.fields,
+.row,
+.summary {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.content p { margin: 0; overflow-wrap: anywhere; }
+.content small { overflow-wrap: anywhere; }
+.fields { border: 0; padding: 0; margin: 0; }
+.row,
+.summary {
+  padding: 12px;
+  border: 1px solid var(--border, #cbd5e1);
+  border-radius: 10px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.fields label { display: grid; gap: 4px; min-width: 0; }
+.fields .check { display: flex; align-items: center; }
+.fields input:not([type="checkbox"]),
+.fields select { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px; border-radius: 6px; border: 1px solid #94a3b8; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.primary,
+.content button,
+.actions button { padding: 8px 12px; border-radius: 7px; cursor: pointer; }
+.primary { background: #1e40af; color: #fff; border: 1px solid #1e40af; }
+.primary:disabled,
+.content button:disabled,
+.actions button:disabled { opacity: .55; cursor: default; }
+.summary ul { margin: 0; padding-inline-start: 20px; }

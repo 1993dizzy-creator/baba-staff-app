@@ -4,7 +4,7 @@ import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } from "@/lib/payroll/payment-snapshot";
 import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
-import { paymentFailureCodes, validPaymentTargetIds } from "@/lib/payroll/payment-preflight";
+import { assessPaymentTarget, validPaymentTargetIds } from "@/lib/payroll/payment-preflight";
 
 export const dynamic="force-dynamic";
 // 특별 정산으로 이미 마감된 급여월(일반 개별 지급 경로 차단).
@@ -56,13 +56,7 @@ export async function POST(request:Request){
     }
     const overview=await loadPayrollOverview(month);
     if(!validPaymentTargetIds(overview.employees.map(item=>item.userId),userId))return payrollJson({ok:false,code:"INVALID_PAYMENT_TARGETS"},409);
-    const assessed=overview.employees.map(item=>{
-      const raw=overview.rawByUser.get(item.userId);
-      const calculationDate=typeof raw?.attendanceSnapshot.calculationDate==="string"?raw.attendanceSnapshot.calculationDate:overview.period.asOfDate;
-      const activeContractCount=overview.snapshot.context.contracts.filter(contract=>contract.userId===item.userId&&contract.effectiveFrom<=calculationDate&&(!contract.effectiveTo||contract.effectiveTo>calculationDate)).length;
-      const failureCodes=paymentFailureCodes(item,raw,activeContractCount);
-      return {userId:item.userId,employeeName:item.name,part:item.part,position:item.position,isPayable:failureCodes.length===0,failureCodes};
-    });
+    const assessed=overview.employees.map(item=>assessPaymentTarget(item,overview));
     const selected=assessed.find(item=>item.userId===userId)!;
     if(!selected.isPayable)return payrollJson({ok:false,code:"PAYROLL_BATCH_PREFLIGHT_FAILED",unavailableEmployeeCount:1,
       employees:[{userId,employeeName:selected.employeeName,reasonCodes:selected.failureCodes}],

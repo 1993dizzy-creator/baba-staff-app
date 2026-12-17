@@ -814,6 +814,10 @@ function PaymentModal({employee,month,lang,close,refresh,requestWrite,currentVie
         />
       )}
 
+      {payment?.payment_status === "paid" && employee.batchId ? <Link href={`/admin/payroll/${employee.batchId}?month=${month}`}>
+        {vi ? "Xem chi tiết theo ngày và tài khoản trong sổ lương" : "급여장부에서 지급일·계좌별 내역 확인"}
+      </Link> : null}
+
       {cancelMode ? (
         <PaymentSection icon="📝" title={vi ? "Lý do hủy" : "지급 취소 사유"}>
           <PaymentCard>

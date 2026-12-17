@@ -8,6 +8,7 @@ import { lockPaidExtraWorkReview } from "@/lib/payroll/paid-extra-work";
 import { loadMealAllowanceCostSummary } from "@/lib/payroll/meal-allowance-server";
 import { paidFirstMonthEmployee } from "@/lib/payroll/first-month-paid";
 import { buildPayrollOverviewSummary } from "@/lib/payroll/overview";
+import { assessPaymentTarget } from "@/lib/payroll/payment-preflight";
 // NOTE: Source Export(buildPayrollSourceExport)는 향후 APP↔T8 교차검증에서 다시 쓰므로
 // 코드는 보존하되, 급여관리 메인 화면 진입 경로에서는 계산하지 않는다.
 // 원천 자료가 필요하면 /api/admin/payroll/source-export 를 별도로 호출한다.
@@ -72,7 +73,9 @@ export async function GET(request: Request) {
         : employee);
       const publicPayment=payment?{...payment}:null;
       if(publicPayment)delete publicPayment.calculation_snapshot;
-      return{...visibleEmployee,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,calculationHash};
+      const bulkPaymentEligible = Boolean(calculationHash) && payment?.payment_status !== "paid" && (!run || Boolean(payment))
+        && assessPaymentTarget(employee,overview).isPayable;
+      return{...visibleEmployee,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,calculationHash,bulkPaymentEligible};
     });
     // Rehire/profile edits may remove an old employment interval from the live
     // candidate set. Keep the new policy's paid employee visible from its evidence.
@@ -82,7 +85,7 @@ export async function GET(request: Request) {
       if(!frozen)continue;
       const publicPayment={...payment};delete publicPayment.calculation_snapshot;
       employees.push({...frozen,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,
-        calculationHash:payrollPaymentSnapshotHash(payment.calculation_snapshot)});
+        calculationHash:payrollPaymentSnapshotHash(payment.calculation_snapshot),bulkPaymentEligible:false});
       restoredFirstMonthPayment=true;
     }
     // 식대비용은 지급 snapshot/hash(위 employees[].calculationHash, payrollPaymentSnapshotHash)와

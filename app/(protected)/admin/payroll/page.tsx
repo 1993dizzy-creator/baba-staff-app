@@ -22,6 +22,7 @@ import type { PayrollOverviewProjectedSummary } from "@/lib/payroll/overview-pro
 import { payrollCostTableText, payrollOverviewText } from "@/lib/text/payroll-overview";
 import { attendanceText } from "@/lib/text";
 import { PayrollDashboardFilters, PayrollDashboardSummary } from "@/components/payroll/PayrollDashboardSummary";
+import BulkPayrollPayment from "@/components/payroll/BulkPayrollPayment";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewCategoryLabel } from "@/lib/payroll/review-reasons";
@@ -242,6 +243,9 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   return <Container noPaddingTop><section style={styles.page}>
     <div style={styles.monthHeader}><button type="button" style={styles.monthButton} onClick={()=>moveMonth(-1)} aria-label={vi?"Tháng trước":"이전 달"}>‹</button><div style={styles.monthTitle}>{monthText(month,attendance.monthFormat)}</div><button type="button" style={styles.monthButton} onClick={()=>moveMonth(1)} aria-label={vi?"Tháng sau":"다음 달"}>›</button></div>
     {overview&&<><PayrollDashboardSummary summary={dashboardSummary} paymentBatch={overview.paymentBatch} lang={lang}/>{overview.employees.length>0&&<PayrollDashboardFilters value={filter} counts={filterCounts} lang={lang} onChange={changeFilter}/>}</>}
+    {overview?.monthClosed && overview.month === month && month !== "2026-10" && <BulkPayrollPayment
+      key={writeKey} storageScope={writeKey} month={month} employees={overview.employees} lang={lang}
+      locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
     <WorkBannerGroup key={month} lang={lang} items={[
       extraWorkReviews.length > 0 && { id: "extra-work", kind: "pending",
         title: vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요",
