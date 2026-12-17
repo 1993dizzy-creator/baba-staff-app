@@ -81,6 +81,7 @@ type WorkLink = Exclude<keyof typeof copy.ko, "directory" | "description">;
 const summaryCopy = {
   ko: {
     confirmed: (count: number) => `처리 필요 확인 · ${count}개 유형`,
+    countUnavailable: "처리 필요 유형 수 미확인",
     loading: "업무 확인 중",
     failed: "업무를 확인할 수 없습니다.",
     incomplete: "공휴일 원본이 불완전합니다.",
@@ -97,6 +98,7 @@ const summaryCopy = {
   },
   vi: {
     confirmed: (count: number) => `Đã xác nhận cần xử lý · ${count} loại`,
+    countUnavailable: "Chưa xác nhận số loại cần xử lý",
     loading: "Đang kiểm tra công việc",
     failed: "Không thể kiểm tra công việc.",
     incomplete: "Dữ liệu gốc về ngày lễ chưa đầy đủ.",
@@ -273,7 +275,18 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
     rows.filter(row => row && row.key !== "holidays" && row.work.kind === "pending").length;
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
-  const directoryKeys = hub ? Object.keys(links) as WorkLink[] : adminWorkKeys;
+  const showCount = confirmedTypes > 0 || !hasUnconfirmedWork;
+  if (!hub) {
+    const countText = showCount ? status.confirmed(confirmedTypes)
+      : read.status === "loading" ? status.loading : status.countUnavailable;
+    return <section aria-label={notificationHubText[lang].work} className={`${styles.card} ${styles.mainCard}`}>
+      <p className={styles.mainCount}>{countText}</p>
+      <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}>
+        {notificationHubText[lang].openWork}
+      </Link>
+    </section>;
+  }
+  const directoryKeys = Object.keys(links) as WorkLink[];
   const directoryLinks = directoryKeys.flatMap<{ key: string; href: string; title: string }>(key => {
     const row = rows.find(row => row?.key === key);
     if (row?.href && row.work.count !== 0) return [];
@@ -281,11 +294,10 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
     return href ? [{ key, href, title: t[key] }] : [];
   });
   if (leave?.count === 0) directoryLinks.unshift({ key: "leave", href: "/attendance/leave", title: leave.title });
-  const Heading = hub ? "h1" : "h2";
   return <section aria-labelledby={headingId} className={styles.card}>
     <header className={styles.cardHeader}>
-      <Heading id={headingId}>{notificationHubText[lang].work}</Heading>
-      {(confirmedTypes > 0 || !hasUnconfirmedWork) && <p>{status.confirmed(confirmedTypes)}</p>}
+      <h1 id={headingId}>{notificationHubText[lang].work}</h1>
+      {showCount && <p>{status.confirmed(confirmedTypes)}</p>}
     </header>
     {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
     {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
@@ -308,8 +320,5 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
         </ul>
       </>}
     />}
-    {!hub && <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}>
-      {notificationHubText[lang].openWork} <span aria-hidden="true">›</span>
-    </Link>}
   </section>;
 }

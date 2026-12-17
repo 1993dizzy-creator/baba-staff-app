@@ -64,45 +64,45 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
   const { page, close } = await dashboardFixture();
   try {
     await page.setViewportSize({ width: 320, height: 700 });
-    for (const [lang, role, regionName] of [["ko", "owner", "업무 현황"], ["vi", "master", "Tình hình công việc"]]) {
+    for (const [lang, role, regionName, linkName, one, zero] of [
+      ["ko", "owner", "업무 현황", "알림센터 바로가기", "처리 필요 확인 · 1개 유형", "처리 필요 확인 · 0개 유형"],
+      ["vi", "master", "Tình hình công việc", "Mở trung tâm thông báo", "Đã xác nhận cần xử lý · 1 loại", "Đã xác nhận cần xử lý · 0 loại"],
+    ]) {
       await page.reload();
-      await open(page, { id: 1, role }, lang);
+      await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
+      const actor = { id: 1, role };
+      await open(page, actor, lang);
       const region = page.getByRole("region", { name: regionName });
       await region.waitFor();
       await settle(page, 0, 3);
-      const pending = region.locator('[data-work-banner="pending"]');
-      await pending.waitFor();
-      assert.equal(await page.locator('[data-work-banner="pending"]').count(), 1);
-      assert.equal(await pending.getByRole("link").getAttribute("href"), "/attendance/leave?date=2026-12-09&recordId=44");
-      assert.equal(await pending.getByRole("link").getAttribute("data-prefetch"), "false");
-      const directory = region.locator('[data-work-banner="info"]').filter({ has: page.getByRole("button") });
-      const expand = directory.getByRole("button");
-      assert.equal(await expand.getAttribute("aria-expanded"), "false");
-      await expand.focus();
-      await page.keyboard.press("Enter");
-      const links = directory.getByRole("link");
-      assert.equal(await links.count(), 4);
-      assert.equal(await region.locator('a[href="/notifications?view=work"][data-prefetch="false"]').count(), 1);
-      assert.ok((await links.evaluateAll(nodes => nodes.every(node => node.dataset.prefetch === "false"))));
-      assert.ok((await links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")))).includes("/admin/ledger/settings?tab=partners&view=pending"));
+      await settleSummary(page, 0, actor, [0, 0, 0, 1]);
+      await region.getByText(one, { exact: true }).waitFor();
+      const link = region.getByRole("link", { name: linkName, exact: true });
+      assert.equal(await link.getAttribute("href"), "/notifications?view=work");
+      assert.equal(await link.getAttribute("data-prefetch"), "false");
+      assert.equal(await region.getByRole("link").count(), 1);
+      assert.equal(await region.locator("[data-work-banner], [aria-expanded]").count(), 0);
+      assert.equal(await page.locator("[data-work-banner]").count(), 0);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl]);
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
       await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
       await settle(page, 1, 1);
       await page.locator('[data-work-banner="pending"]').waitFor();
       await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
       await settle(page, 2, 0);
-      await region.locator('[data-work-banner="pending"]').waitFor({ state: "hidden" });
+      await settleSummary(page, 1, actor, [0, 0, 0, 1]);
+      await region.getByText(zero, { exact: true }).waitFor();
+      assert.equal(await page.locator("[data-work-banner]").count(), 0);
       assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl, leaveUrl]);
     }
   } finally { await close(); }
 });
 
-test("admin home hides stale leave work on mutation, account round trips, scope denial and logout", options, async () => {
+test("hub hides stale leave work on mutation, account round trips, scope denial and logout", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     const owner = { id: 1, role: "owner" };
-    await open(page, owner);
+    await open(page, owner, "ko", true);
     const region = page.getByRole("region", { name: "업무 현황" });
     const pending = region.locator('[data-work-banner="pending"]');
     const failure = region.locator('[data-work-banner="failure"]');
@@ -114,7 +114,7 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
     await failure.getByText(/현재 건수 확인 불가.*마지막 확인.*3건/).waitFor();
     assert.equal(await pending.count(), 0);
     assert.equal(await region.getByText("처리 필요 확인 · 0개 유형").count(), 0);
-    assert.ok(await page.getByRole("heading", { name: "관리자 메뉴" }).isVisible());
+    assert.ok(await page.getByRole("heading", { name: "업무 현황" }).isVisible());
     await failure.getByRole("button", { name: "새로고침" }).click();
     await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[2]);
     await setActor(page, { id: 2, role: "master" });
@@ -197,49 +197,33 @@ async function settleSummary(page, index, actor, counts, override = {}) {
   }, { index, summaryUrl, actor, counts, override });
 }
 
-test("main keeps direct summary links and hides verified zero rows", options, async () => {
+test("main never shows zero for unchecked work or failed reads", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
-    for (const [width, lang] of [[320, "vi"], [1280, "ko"]]) {
+    const actor = { id: 1, role: "owner" };
+    for (const [counts, leaveStatus] of [[[0, 0, 0, "incomplete"], 200], [[0, 0, 0, 0], 503], [null, 200]]) {
       await page.reload();
-      await page.setViewportSize({ width, height: 800 });
       await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
-      const actor = { id: 1, role: "owner" };
-      await open(page, actor, lang);
-      const card = page.getByRole("region", { name: lang === "ko" ? "업무 현황" : "Tình hình công việc" });
-      await settle(page, 0, 3);
-      await settleSummary(page, 0, actor, [12, 0, 4, 1]);
-      await card.getByText(lang === "ko" ? "처리 필요 확인 · 3개 유형" : "Đã xác nhận cần xử lý · 3 loại").waitFor();
-      assert.equal(await card.getByText(lang === "ko" ? "0건 예정 배정" : "0 khoản phân bổ dự kiến").count(), 0);
-      const directory = card.getByRole("button", { name: lang === "ko" ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ });
-      await directory.click();
-      const directoryLinks = card.locator(`[id="${await directory.getAttribute("aria-controls")}"]`).getByRole("link");
-      assert.equal(await directoryLinks.count(), 1);
-      assert.equal(await directoryLinks.filter({ hasText: lang === "ko" ? "준비금 확정대기" : "Xác nhận khoản dự phòng" }).count(), 1);
-      assert.equal(await card.getByRole("link").count(), 6);
-      assert.ok(await card.evaluate(node => [...node.querySelectorAll("strong, a, button")]
-        .filter(element => element.getClientRects().length > 0)
-        .every(element => element.getBoundingClientRect().right <= innerWidth &&
-          (!element.clientWidth || element.scrollWidth <= element.clientWidth))));
+      await open(page, actor);
+      const card = page.getByRole("region", { name: "업무 현황" });
+      await card.getByText("업무 확인 중", { exact: true }).waitFor();
+      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+      if (counts) {
+        await settleSummary(page, 0, actor, counts);
+      } else {
+        await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
+        await page.evaluate(url => window.qa.requests.find(row => row.url === url).resolve(Response.json({}, { status: 503 })), summaryUrl);
+      }
+      await card.getByText("처리 필요 유형 수 미확인", { exact: true }).waitFor();
+      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+      await settle(page, 0, 0, leaveStatus);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await card.getByText("처리 필요 유형 수 미확인", { exact: true }).count(), 1);
+      assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
+      assert.equal(await card.locator("[data-work-banner], [aria-expanded]").count(), 0);
+      assert.equal(await card.getByRole("link", { name: "알림센터 바로가기" }).getAttribute("href"), "/notifications?view=work");
       assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
     }
-    await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
-    await page.getByText("Work", { exact: true }).waitFor();
-    await settle(page, 1, 1);
-    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
-    await settleSummary(page, 1, { id: 1, role: "owner" }, [0, 0, 0, 0]);
-    const card = page.getByRole("region", { name: "업무 현황" });
-    await card.getByText("업무 확인 중", { exact: true }).waitFor({ state: "hidden" });
-    await card.getByText("휴무 승인대기 확인 중", { exact: true }).waitFor();
-    assert.equal(await card.getByText("처리 필요 확인 · 0개 유형").count(), 0);
-    await settle(page, 2, 0);
-    await page.getByText("처리 필요 확인 · 0개 유형").waitFor();
-    assert.equal(await card.locator("[data-work-banner]").count(), 1);
-    await card.getByRole("button", { name: /업무 화면에서 확인/ }).click();
-    assert.equal(await card.getByRole("link").count(), 6);
-    assert.equal(await card.getByRole("link", { name: "휴무 승인대기" }).getAttribute("href"), "/attendance/leave");
-    assert.equal(await card.getByRole("link", { name: "매장설정 → 공휴일 탭" }).getAttribute("href"),
-      "/admin/settings/store?tab=holidays&year=2027");
   } finally { await close(); }
 });
 
@@ -248,7 +232,7 @@ test("integrated banners reject stale A-B-A replies and display prior values onl
   try {
     const owner = { id: 1, role: "owner" };
     const other = { id: 2, role: "master" };
-    await open(page, owner, "vi");
+    await open(page, owner, "vi", true);
     await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
     await setActor(page, other);
     await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url).length === 2, summaryUrl);
@@ -280,13 +264,13 @@ test("reentry while a save is unresolved suppresses the unconfirmed result and d
   const { page, close } = await dashboardFixture();
   try {
     const owner = { id: 1, role: "owner" };
-    await open(page, owner);
+    await open(page, owner, "ko", true);
     await settleSummary(page, 0, owner, [16, 0, 0, "out-of-season"]);
     const pending = page.locator('[data-work-banner="pending"]').filter({ hasText: "거래처" });
     await pending.waitFor();
     await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); void window.qaStartWrite(); });
     await pending.waitFor({ state: "hidden" });
-    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await page.evaluate(() => { window.qa.pathname = "/notifications"; window.mount(); });
     await settleSummary(page, 1, owner, [16, 0, 0, "out-of-season"]);
     await page.getByText(/업무 변경 중에는/).waitFor();
     await page.evaluate(() => window.qaFinishWrite());
@@ -294,7 +278,7 @@ test("reentry while a save is unresolved suppresses the unconfirmed result and d
     assert.equal(await pending.count(), 0);
     await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
     await page.getByText("Work", { exact: true }).waitFor();
-    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await page.evaluate(() => { window.qa.pathname = "/notifications"; window.mount(); });
     await settleSummary(page, 2, owner, [15, 0, 0, "out-of-season"]);
     await pending.getByText(/15/).waitFor();
   } finally { await close(); }
@@ -307,13 +291,13 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
     const owner = { id: 1, role: "owner" };
     const pending = page.locator('[data-work-banner="pending"]');
     const failed = page.locator('[data-work-banner="follow-up"]');
-    await open(page, owner, "vi");
+    await open(page, owner, "vi", true);
     await settleSummary(page, 0, owner, [12, 0, 0, 0]);
     await pending.getByText(/12 tên nhà cung cấp/).waitFor();
     const enter = async () => {
       await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
       await page.getByText("Work", { exact: true }).waitFor();
-      await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+      await page.evaluate(() => { window.qa.pathname = "/notifications"; window.mount(); });
     };
     await enter();
     await settleSummary(page, 1, owner, [
@@ -356,7 +340,7 @@ test("holiday HOLD has a neutral icon and is excluded from the actionable count 
       await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
       const actor = { id: 1, role, part: "kitchen" };
       const readOnly = role === "manager" || role === "leader";
-      await open(page, actor, lang);
+      await open(page, actor, lang, true);
       await settleSummary(page, 0, actor, [...Array(3).fill(readOnly ? "forbidden" : 0), 1]);
       if (!readOnly) await settle(page, 0, 0);
       const href = '/admin/settings/store?tab=holidays&year=2027';
@@ -385,7 +369,7 @@ test("crossing the 03:00 business-month boundary hides the old reserve action wi
   try {
     const owner = { id: 1, role: "owner" };
     await page.clock.setFixedTime(new Date("2026-12-01T02:59:59+07:00"));
-    await open(page, owner);
+    await open(page, owner, "ko", true);
     await settleSummary(page, 0, owner, [2, 3, 0, 0]);
     const reserve = page.locator('[data-work-banner="pending"]').filter({ hasText: "준비금" });
     await reserve.getByRole("link").waitFor();

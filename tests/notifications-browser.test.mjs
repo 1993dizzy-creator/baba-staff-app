@@ -145,7 +145,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
 
     await t.test('work hub route, tabs, history navigation and one read per explicit entry at 320px', async () => {
       for (const lang of ['ko', 'vi']) {
-        const { page, context } = await open(U.owner, { lang, width: 320, clock: true });
+        const { page, context } = await open(U.owner, { lang, width: 320, path: '/login', clock: true });
         try {
           const labels = notificationHubText[lang];
           const leaveDetail = '/attendance/leave?date=2026-12-09&recordId=44';
@@ -175,8 +175,12 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           const historyTab = nav.getByRole('link', { name: labels.history });
           const hold = region.locator(`a[href="${holidays}"]`);
           await page.goto(origin + '/admin');
-          await hold.waitFor();
+          await region.getByText(lang === 'ko' ? '처리 필요 확인 · 2개 유형' : 'Đã xác nhận cần xử lý · 2 loại', { exact: true }).waitFor();
+          assert.equal(await region.getByRole('link').count(), 1);
+          assert.equal(await region.locator('[data-work-banner], [aria-expanded]').count(), 0);
+          await fits(page, `admin-work-summary-${lang}`);
           assert.equal(workReads, 1);
+          assert.equal(leaveReads, 1);
           const leaveAtMain = leaveReads;
           await region.getByRole('link', { name: labels.openWork }).click();
           await page.waitForURL('**/notifications?view=work');
