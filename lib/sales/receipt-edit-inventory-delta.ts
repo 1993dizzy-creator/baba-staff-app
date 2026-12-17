@@ -36,6 +36,12 @@ export type ReceiptEditInventoryChange = {
   mappingSnapshot: Record<string, unknown> | null;
 };
 
+/** Mapping/recipe rows the delta was computed from; the writer re-verifies them under lock. */
+export type ReceiptEditInventoryCatalogEvidence =
+  | { kind: "mapping"; id: number; type: string | null; inventoryItemId: number | null; multiplier: number | null; version: number }
+  | { kind: "recipes"; mappingId: number; rows: { id: number; inventoryItemId: number | null; quantity: number | null; version: number | null }[] }
+  | { kind: "unmapped"; productId: number };
+
 const round = (value: number) => Number(value.toFixed(6));
 const numberOrNull = (value: unknown) =>
   value === null || value === undefined || value === "" ? null : Number(value);
@@ -131,7 +137,31 @@ export function buildReceiptEditInventoryDelta(input: {
     const right = afterByKey.get(key);
     if (!left || !right || lineSignature(left) !== lineSignature(right)) changedKeys.add(key);
   }
-  if (changedKeys.size === 0) return { basis, changes: [] as ReceiptEditInventoryChange[], blockedReason: null };
+  if (changedKeys.size === 0) {
+    return { basis, changes: [] as ReceiptEditInventoryChange[], catalog: [] as ReceiptEditInventoryCatalogEvidence[], blockedReason: null };
+  }
+
+  const evidence = new Map<string, ReceiptEditInventoryCatalogEvidence>();
+  const addMapping = (mappingId: number | null | undefined) => {
+    if (mappingId == null || evidence.has(`mapping:${mappingId}`)) return;
+    const mapping = input.catalog.mappings.find((row) => Number(row.id) === Number(mappingId));
+    if (!mapping) return;
+    evidence.set(`mapping:${mappingId}`, {
+      kind: "mapping", id: Number(mapping.id), type: mapping.mapping_type ?? null,
+      inventoryItemId: numberOrNull(mapping.inventory_item_id), multiplier: numberOrNull(mapping.quantity_multiplier),
+      version: Number(mapping.mapping_version ?? 1),
+    });
+    evidence.set(`recipes:${mappingId}`, {
+      kind: "recipes", mappingId: Number(mapping.id),
+      rows: input.catalog.recipes
+        .filter((recipe) => Number(recipe.mapping_id) === Number(mapping.id) && recipe.is_active === true)
+        .sort((left, right) => Number(left.id) - Number(right.id))
+        .map((recipe) => ({
+          id: Number(recipe.id), inventoryItemId: numberOrNull(recipe.inventory_item_id),
+          quantity: numberOrNull(recipe.quantity_per_pos_unit), version: numberOrNull(recipe.version),
+        })),
+    });
+  };
 
   const totals = new Map<string, ReceiptEditInventoryChange>();
   let blockedReason: string | null = null;
@@ -141,8 +171,14 @@ export function buildReceiptEditInventoryDelta(input: {
       // A changed line (or a line under a changed parent) whose effect is undeterminable fails
       // the whole delta instead of being counted as zero.
       const parentChanged = line.parentRefDetailId ? changedKeys.has(line.parentRefDetailId) : false;
-      if (!blockedReason && (changedKeys.has(key) || parentChanged)) {
-        blockedReason = getInventoryBlockingLineReason(line, input.receipt);
+      if (changedKeys.has(key) || parentChanged) {
+        if (!blockedReason) blockedReason = getInventoryBlockingLineReason(line, input.receipt);
+        addMapping(line.mappingId);
+        const comboParent = line.mappingSnapshot?.comboParentMappingId;
+        if (typeof comboParent === "number") addMapping(comboParent);
+        if (line.mappingId == null && line.posProductId != null && !line.isOption) {
+          evidence.set(`unmapped:${line.posProductId}`, { kind: "unmapped", productId: Number(line.posProductId) });
+        }
       }
       for (const deduction of line.deductions) {
         const totalKey = [key, deduction.inventoryItemId, line.mappingId ?? "", deduction.recipeId ?? ""].join("|");
@@ -185,5 +221,7 @@ export function buildReceiptEditInventoryDelta(input: {
     .sort((left, right) =>
       left.inventoryItemId - right.inventoryItemId || left.refDetailId.localeCompare(right.refDetailId)
     );
-  return { basis, changes, blockedReason };
+  // The writer refuses a mapped change without evidence; cover every mapping that moved stock.
+  for (const change of changes) addMapping(change.mappingId);
+  return { basis, changes, catalog: Array.from(evidence.values()), blockedReason };
 }

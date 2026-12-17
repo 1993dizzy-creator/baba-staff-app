@@ -128,3 +128,33 @@ test('raw preview marks settled receipts skipped; unified never recomputes them 
  assert.equal(unified.evaluateUnifiedInventoryDeductionPreview({businessDateFrom:'2026-10-20',businessDateTo:'2026-10-20'},
   [unifiedReceipt({is_modified:false})],[l],open,[],[]).receipts[0].operationType,'initial_apply');
 });
+
+test('FINAL: every mapped change carries the mapping/recipe evidence the writer re-verifies',()=>{
+ const beer=line('BEER',2),cocktail=line('COCKTAIL',1),combo=line('COMBO',1);
+ for(const [before,after] of [[[beer],[withQty(beer,5)]],[[cocktail],[withQty(cocktail,3)]],[[combo],[withQty(combo,2)]],[[beer,cocktail],[withQty(beer,1)]]]){
+  const r=run(before,after);
+  const mapped=new Set(r.catalog.filter(e=>e.kind==='mapping').map(e=>e.id));
+  for(const c of r.changes) if(c.mappingId!=null) assert.ok(mapped.has(c.mappingId),`evidence for mapping ${c.mappingId}`);
+  for(const e of r.catalog.filter(e=>e.kind==='mapping')){
+   const m=catalog.mappings.find(row=>Number(row.id)===e.id);
+   assert.deepEqual(e,{kind:'mapping',id:Number(m.id),type:m.mapping_type??null,inventoryItemId:m.inventory_item_id==null?null:Number(m.inventory_item_id),
+    multiplier:m.quantity_multiplier==null?null:Number(m.quantity_multiplier),version:Number(m.mapping_version??1)});
+   const recipes=r.catalog.find(x=>x.kind==='recipes'&&x.mappingId===e.id);
+   assert.deepEqual(recipes.rows.map(x=>x.id),catalog.recipes.filter(x=>Number(x.mapping_id)===e.id&&x.is_active===true).map(x=>Number(x.id)).sort((a,b)=>a-b));
+  }
+ }
+ assert.deepEqual(run([beer],[{...beer,unit_price:1}]).catalog,[]);
+});
+
+test('FINAL: a canceled settled receipt only rolls back deductions it actually holds',()=>{
+ const l=line('BEER',3);
+ const r={...receipt,is_canceled:true,payment_status:4,inventory_deduction_processing_paused:false,inventory_deduction_processing_error:null,
+  inventory_deduction_reprocess_required:true,inventory_deduction_auto_eligible_at:'2026-10-20T14:00:00Z'};
+ const range={businessDateFrom:'2026-10-20',businessDateTo:'2026-10-20'};
+ const active=[{id:1,receipt_id:10,status:'applied',operation_type:'deduction',applied_at:'2026-10-20T13:30:00Z',updated_at:null,
+  inventory_log_id:1,reversal_of_deduction_id:null,batch_receipt_id:1}];
+ const op=(deductions)=>unified.evaluateUnifiedInventoryDeductionPreview(range,[r],[l],{receipts:[]},deductions,[],
+  {latestWorkflowOnly:false,settledReceiptIds:[10]}).receipts[0];
+ assert.equal(op(active).operationType,'rollback_canceled');
+ const none=op([]);assert.equal(none.operationType,'no_op');assert.equal(none.canExecute,false);
+});

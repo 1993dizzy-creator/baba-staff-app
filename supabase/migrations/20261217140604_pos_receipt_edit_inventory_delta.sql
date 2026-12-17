@@ -149,6 +149,45 @@ create trigger pos_inventory_deductions_settled_guard
   on public.pos_inventory_deductions
   for each row execute function pos_inventory_settlement_private.guard_settled_deduction();
 
+-- The delta was computed from these mapping/recipe rows. Verify (and share-lock until commit) that
+-- they are still current; an unmapped product must still have no active product mapping.
+create function pos_inventory_settlement_private.catalog_matches(p_catalog jsonb)
+returns boolean language plpgsql set search_path = pg_catalog, public as $$
+declare
+  v_entry jsonb;
+  v_current jsonb;
+begin
+  for v_entry in select value from jsonb_array_elements(p_catalog) loop
+    if v_entry->>'kind' = 'mapping' then
+      select jsonb_build_object('type', m.mapping_type, 'inventoryItemId', m.inventory_item_id,
+          'multiplier', m.quantity_multiplier, 'version', coalesce(m.mapping_version, 1))
+        into v_current
+      from public.pos_item_mappings m
+      where m.id = (v_entry->>'id')::bigint and m.is_active is true and m.archived_at is null
+      for share;
+      if v_current is null or v_current is distinct from (v_entry - 'kind' - 'id') then return false; end if;
+    elsif v_entry->>'kind' = 'recipes' then
+      perform r.id from public.pos_item_mapping_recipes r
+      where r.mapping_id = (v_entry->>'mappingId')::bigint order by r.id for share;
+      select coalesce(jsonb_agg(jsonb_build_object('id', r.id, 'inventoryItemId', r.inventory_item_id,
+          'quantity', r.quantity_per_pos_unit, 'version', r.version) order by r.id), '[]'::jsonb)
+        into v_current
+      from public.pos_item_mapping_recipes r
+      where r.mapping_id = (v_entry->>'mappingId')::bigint and r.is_active is true;
+      if v_current is distinct from coalesce(v_entry->'rows', '[]'::jsonb) then return false; end if;
+    elsif v_entry->>'kind' = 'unmapped' then
+      if exists (
+        select 1 from public.pos_item_mappings m
+        where m.pos_product_id = (v_entry->>'productId')::bigint and m.target_type = 'product'
+          and m.is_active is true and m.archived_at is null
+      ) then return false; end if;
+    else
+      return false;
+    end if;
+  end loop;
+  return true;
+end $$;
+
 create function public.admin_update_paid_sales_receipt_with_inventory_v1(
   p_receipt_id bigint, p_expected_revision bigint, p_request_id uuid, p_actor_username text,
   p_modification_note text, p_tax_override_mode text, p_final_amount_override numeric,
@@ -196,12 +235,16 @@ declare
   v_last record;
   v_hash text;
 begin
+  -- Lock waits stay well inside the API statement_timeout (8s): a busy writer/receipt fails fast
+  -- before any write, and the inventory phase below can still record its own outcome.
+  perform set_config('lock_timeout', '3s', true);
   perform inventory_writer_private.enter_rpc('admin_update_paid_sales_receipt_with_inventory_v1', p_request_id); -- INVENTORY_WRITER_P1_2E
 
   if p_request_id is null then raise exception 'receipt_request_id_required'; end if;
   if jsonb_typeof(p_inventory) is distinct from 'object'
     or jsonb_typeof(p_inventory->'basis') is distinct from 'array'
     or jsonb_typeof(p_inventory->'changes') is distinct from 'array'
+    or jsonb_typeof(coalesce(p_inventory->'catalog', '[]'::jsonb)) is distinct from 'array'
     or jsonb_array_length(p_inventory->'changes') > 500 then
     raise exception 'receipt_inventory_payload_invalid' using errcode = '22023';
   end if;
@@ -276,6 +319,18 @@ begin
   else
     begin
       v_now := clock_timestamp();
+      -- Inside the subtransaction: a lock wait or timeout here never undoes the saved edit.
+      -- Every mapped change must carry the mapping evidence it was computed from.
+      if exists (
+          select 1 from jsonb_array_elements(v_changes) c
+          where nullif(c->>'mappingId', '') is not null
+            and not exists (
+              select 1 from jsonb_array_elements(coalesce(p_inventory->'catalog', '[]'::jsonb)) e
+              where e->>'kind' = 'mapping' and e->>'id' = c->>'mappingId'))
+        or not pos_inventory_settlement_private.catalog_matches(coalesce(p_inventory->'catalog', '[]'::jsonb)) then
+        -- The mapping/recipe basis the app used is no longer current: apply nothing.
+        raise exception 'RECEIPT_INVENTORY_CATALOG_CHANGED' using errcode = '22023';
+      end if;
       if exists (
         select 1 from jsonb_array_elements(v_changes) c
         where jsonb_typeof(c) is distinct from 'object'
@@ -534,20 +589,25 @@ begin
           updated_at = v_now
       where id = v_batch_id;
       v_kind := 'edit_delta_applied';
-    exception when others then
+    exception when query_canceled or others then
       -- Everything in this block (stock, deductions, logs, batch) is rolled back; the edit stays.
+      -- query_canceled (statement_timeout) is named explicitly: OTHERS does not trap it.
       get stacked diagnostics v_failure_state = returned_sqlstate, v_failure_message = message_text,
         v_failure_detail = pg_exception_detail;
       v_kind := 'edit_delta_failed';
       v_applied := '[]'::jsonb;
       v_batch_id := null;
       v_failure_code := case
+        when v_failure_state = '57014' then 'inventory_timeout'
+        when v_failure_state = '55P03' then 'inventory_lock_timeout'
+        when v_failure_state in ('40001', '40P01') then 'inventory_concurrency_conflict'
         when v_failure_state = 'P0S01' then 'stock_check_boundary_requires_review'
         when v_failure_message = 'RECEIPT_INVENTORY_INSUFFICIENT_STOCK' then 'insufficient_stock'
         when v_failure_message = 'INVENTORY_PHYSICAL_QUANTITY_INVALID' then 'insufficient_stock'
         when v_failure_message = 'RECEIPT_INVENTORY_RESTORE_EXCEEDS_ACTIVE' then 'restore_exceeds_active_deduction'
         when v_failure_message = 'RECEIPT_INVENTORY_ITEM_MISSING' then 'inventory_item_missing'
         when v_failure_message = 'RECEIPT_INVENTORY_DELTA_INVALID' then 'delta_payload_invalid'
+        when v_failure_message = 'RECEIPT_INVENTORY_CATALOG_CHANGED' then 'delta_catalog_changed'
         else 'database_error' end;
       v_failure_message := left(concat_ws(' | ', v_failure_message, v_failure_detail), 1000);
     end;

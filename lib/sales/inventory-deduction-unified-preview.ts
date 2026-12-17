@@ -2,7 +2,11 @@ import "server-only";
 import { resolveCustomInventoryBaseline } from "@/lib/sales/custom-inventory-baseline";
 
 import { supabaseServer } from "@/lib/supabase/server";
-import { buildInventoryDeductionPreview, type InventoryDeductionPreviewData } from "@/lib/sales/inventory-deduction-preview";
+import {
+  buildInventoryDeductionPreview,
+  fetchSettledReceiptIds,
+  type InventoryDeductionPreviewData,
+} from "@/lib/sales/inventory-deduction-preview";
 import {
   getReceiptContentFingerprint,
   type ReceiptContentFingerprintLineInput,
@@ -586,6 +590,7 @@ function classifyReceipt(params: {
   currentFingerprint: string;
   history: AppliedReceiptHistory;
   customOnlyChange?: boolean;
+  inventorySettled?: boolean;
 }) {
   const { receipt, previewReceipt, currentFingerprint, history } = params;
   const previewClassification = previewReceipt
@@ -633,8 +638,10 @@ function classifyReceipt(params: {
   }
 
   // Settled receipts (edit deltas / Owner waiver) are never recomputed from full content:
-  // no initial apply, reprocess or resurrection of a waived or failed difference.
-  if (previewReceipt?.inventorySettled === true && !isCanceled) {
+  // no initial apply, reprocess or resurrection of a waived or failed difference. A cancel only
+  // reverts deductions actually applied (rollback_canceled below); with none there is no work.
+  const settled = previewReceipt?.inventorySettled === true || params.inventorySettled === true;
+  if (settled && (!isCanceled || !hasActiveDeduction)) {
     return {
       ...previewClassification,
       operationType: "no_op" as const,
@@ -695,14 +702,19 @@ export async function buildUnifiedInventoryDeductionPreview(input: {
           receiptIds: fetchedReceiptIds,
         }, options?.signal ? { signal: options.signal } : undefined)
       : Promise.resolve({ receipts: [] } as unknown as InventoryDeductionPreview);
-  const [lines, preview, deductions, deductionReceipts] = await Promise.all([
+  const [lines, preview, deductions, deductionReceipts, settledReceiptIds] = await Promise.all([
     fetchLines(fetchedReceiptIds),
     previewPromise,
     fetchDeductions(fetchedReceiptIds),
     fetchDeductionReceipts(fetchedReceiptIds),
+    // Canceled receipts are outside the raw preview; settlement is read for every receipt.
+    fetchSettledReceiptIds(fetchedReceiptIds),
   ]);
 
-  return evaluateUnifiedInventoryDeductionPreview(input, receipts, lines, preview, deductions, deductionReceipts);
+  return evaluateUnifiedInventoryDeductionPreview(input, receipts, lines, preview, deductions, deductionReceipts, {
+    latestWorkflowOnly: false,
+    settledReceiptIds,
+  });
 }
 
 export function evaluateUnifiedInventoryDeductionPreview(
@@ -712,8 +724,9 @@ export function evaluateUnifiedInventoryDeductionPreview(
   preview: Pick<InventoryDeductionPreview, "receipts">,
   deductions: DeductionRow[],
   deductionReceipts: DeductionReceiptRow[],
-  options?: { latestWorkflowOnly: boolean },
+  options?: { latestWorkflowOnly: boolean; settledReceiptIds?: number[] },
 ) {
+  const settledReceiptIdSet = new Set((options?.settledReceiptIds ?? []).map(Number));
   const groupByReceipt = <T extends { receipt_id: number | null }>(rows: T[]) => {
     const grouped = new Map<number, T[]>();
     for (const row of rows) {
@@ -766,6 +779,7 @@ export function evaluateUnifiedInventoryDeductionPreview(
       currentFingerprint,
       history,
       customOnlyChange,
+      inventorySettled: settledReceiptIdSet.has(Number(receipt.id)),
     });
     const stockShortage = isStockShortageHold(receipt, previewReceipt, classified.canExecute);
     const actionableSalesLines = Array.from(

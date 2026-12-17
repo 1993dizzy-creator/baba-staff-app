@@ -19,7 +19,10 @@ async function deltaFixture(db,{install=true}={}){
  await db.exec(readMigration('20261118075543_pos_delayed_deduction_restock_boundary.sql'));
  await db.exec(`alter table pos_sales_receipts add column if not exists inventory_deduction_reprocess_required boolean default false,
    add column if not exists inventory_deduction_pending_status text,add column if not exists inventory_deduction_pending_fingerprint text,
-   add column if not exists inventory_deduction_last_checked_at timestamptz;`);
+   add column if not exists inventory_deduction_last_checked_at timestamptz;
+  alter table pos_item_mappings add column if not exists archived_at timestamptz,add column if not exists pos_product_id bigint,
+   add column if not exists target_type text;
+  update pos_item_mappings set pos_product_id=1,target_type='product' where id=1;`);
  await db.exec(readMigration('20261202100205_custom_receipt_inventory_neutral.sql'));
  // Sale after the synthetic stock saves' business date, so P0-B sees no later restock.
  await db.exec(`update users set role=case when username in ('owner','master') then username else 'staff' end;
@@ -47,15 +50,17 @@ const rpcLine=(l,quantity)=>({id:Number(l.id),sort_order:1,ref_detail_id:l.ref_d
  item_code:l.item_code,item_name:l.item_name,unit_name:l.unit_name,quantity,unit_price:100000,amount:100000*quantity,discount_amount:0,
  final_amount:100000*quantity,tax_rate:0,tax_amount:0,pre_tax_amount:100000*quantity,tax_reduction_amount:0,ref_detail_type:1,
  inventory_item_type:1,is_option:false,mapping_status:'direct',raw_json:{}});
+// Catalog evidence the app computed the delta from (mapping 1 = direct to item 1, no recipes).
+const catalogEvidence=[{kind:'mapping',id:1,type:'direct',inventoryItemId:1,multiplier:1,version:1},{kind:'recipes',mappingId:1,rows:[]}];
 const change=(quantity,{itemId=1,ref='L1',mappingId=1}={})=>({refDetailId:ref,inventoryItemId:itemId,mappingType:'direct',mappingId,recipeId:null,
  posItemCode:'TEST',posItemName:'Synthetic',quantitySold:Math.abs(quantity),deductQuantityPerUnit:1,quantity,mappingSnapshot:{mappingVersion:1}});
-async function edit(db,{quantity,changes=[],extraLines=[],payment='other',request=randomUUID(),revision,inventory,blockedReason=null,legacy=false}={}){
+async function edit(db,{quantity,changes=[],extraLines=[],payment='other',request=randomUUID(),revision,inventory,blockedReason=null,legacy=false,catalog=catalogEvidence}={}){
  const current=await lines(db);const rev=revision??num((await one(db,'select revision from pos_sales_receipts where id=10')).revision);
  const p=[...current.filter(l=>l.is_excluded!==true).map(l=>rpcLine(l,quantity??num(l.quantity))),...extraLines];
  const total=p.reduce((s,l)=>s+l.final_amount,0);
  const args=[10,rev,request,'owner',null,'apply',null,payment,payment==='cash'?total:null,JSON.stringify(p),null];
  if(legacy)return (await one(db,'select admin_update_paid_sales_receipt($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) r',args)).r;
- const inv=inventory??{basis:await basis(db),changes,blockedReason};
+ const inv=inventory??{basis:await basis(db),changes,catalog,blockedReason};
  return (await one(db,'select admin_update_paid_sales_receipt_with_inventory_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) r',[...args,JSON.stringify(inv)])).r;
 }
 const settlements=db=>q(db,'select * from pos_inventory_receipt_settlements order by id');
@@ -187,19 +192,86 @@ test('POS-01 receipt edit inventory delta (native PostgreSQL)',{timeout:600000},
   assert.equal(await stock(db),7);assert.equal(num((await flags(db)).revision),1);
  }));
 
- await t.test('timeout before commit leaves nothing; the same request then applies once',async t=>withDb(t,async(db,peer)=>{
+ await t.test('timeout or lock wait in the inventory phase keeps the edit; replay never retries inventory',async t=>withDb(t,async(db,peer)=>{
   await initialApply(db);
   const holder=await peer(),editor=await peer();
   try{
-   await holder.exec('begin');await holder.query('select id from inventory where id=1 for update');
-   await editor.exec("set statement_timeout='1500ms'");const request=randomUUID();
-   await assert.rejects(edit(editor,{quantity:3,changes:[change(1)],request}),/statement timeout|canceling statement/);
+   for(const [timeout,code,quantity] of [['1500ms','inventory_timeout',3],['0','inventory_lock_timeout',4]]){
+    await holder.exec('begin');await holder.query('select id from inventory where id=1 for update');
+    await editor.exec(`set statement_timeout='${timeout}'`);const request=randomUUID();
+    const r=await edit(editor,{quantity,changes:[change(1)],request});
+    assert.equal(r.inventoryDelta.result,'edit_delta_failed');assert.equal(r.inventoryDelta.failureCode,code);
+    await holder.exec('rollback');
+    assert.equal(num((await lines(db))[0].quantity),quantity);assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);
+    await assertFlagsCleared(db);
+    // A lost response is confirmed from the request's own record; the failed delta is not re-run.
+    await editor.exec("set statement_timeout='0'");
+    const again=await edit(editor,{quantity,changes:[change(1)],request,revision:num((await flags(db)).revision)-1});
+    assert.equal(again.inventoryDelta.replayed,true);assert.equal(again.inventoryDelta.failureCode,code);
+    assert.equal(await stock(db),8);
+   }
+   assert.equal((await settlements(db)).length,2);assert.equal(num((await flags(db)).revision),2);
+  }finally{await holder.close();await editor.close();}
+ }));
+
+ await t.test('a busy inventory writer fails fast before any write (definite, nothing saved)',async t=>withDb(t,async(db,peer)=>{
+  await initialApply(db);
+  const holder=await peer();
+  try{
+   await holder.query('select pg_advisory_lock(784291,1202)');
+   const started=Date.now();
+   await assert.rejects(edit(db,{quantity:3,changes:[change(1)]}),e=>e.code==='55P03');
+   assert.ok(Date.now()-started<7000,'lock wait stays inside the 8s API statement timeout');
    assert.equal(num((await flags(db)).revision),0);assert.equal((await settlements(db)).length,0);
    assert.equal((await one(db,'select count(*) n from pos_sales_receipt_modifications')).n,'0');
-   await holder.exec('rollback');
-   const r=await edit(editor,{quantity:3,changes:[change(1)],request,revision:0});
-   assert.equal(r.inventoryDelta.result,'edit_delta_applied');assert.equal(await stock(db),7);
-  }finally{await holder.close();await editor.close();}
+  }finally{await holder.query('select pg_advisory_unlock(784291,1202)');await holder.close();}
+ }));
+
+ await t.test('changed calculation basis applies nothing (lines, mapping, recipe, new mapping, missing evidence)',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  const failures=[];
+  const attempt=async(options)=>{const r=await edit(db,options);failures.push(r.inventoryDelta.failureCode);return r;};
+  await db.exec('update pos_item_mappings set mapping_version=2 where id=1');
+  await attempt({quantity:3,changes:[change(1)]});
+  await db.exec('update pos_item_mappings set mapping_version=1 where id=1');
+  await attempt({quantity:4,changes:[change(1)],catalog:[catalogEvidence[0],{kind:'recipes',mappingId:1,rows:[{id:77,inventoryItemId:1,quantity:1,version:1}]}]});
+  await attempt({quantity:5,changes:[change(1)],catalog:[...catalogEvidence,{kind:'unmapped',productId:1}]});
+  await attempt({quantity:6,changes:[change(1)],catalog:[]});
+  await db.exec('update pos_item_mappings set is_active=false where id=1');
+  await attempt({quantity:7,changes:[change(1)]});
+  assert.deepEqual(failures,Array(5).fill('delta_catalog_changed'));
+  assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);assert.equal(num((await flags(db)).revision),5);
+  await db.exec('update pos_item_mappings set is_active=true where id=1');
+  assert.equal((await edit(db,{quantity:8,changes:[change(1)]})).inventoryDelta.result,'edit_delta_applied');
+  assert.equal(await stock(db),7);
+ }));
+
+ await t.test('cancel restores only deductions actually applied; waived gaps never; P0 still guards',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  await edit(db,{quantity:5,legacy:true});   // +3 never deducted (operating gap)
+  await one(db,'select pos_inventory_settlement_waive_v1($1,$2,$3,$4)',[[10],randomUUID(),'owner','Owner 결정에 따른 과거 정산 포기']);
+  await db.exec("update pos_sales_receipts set is_canceled=true,payment_status=4 where id=10");
+  const rollback=async()=>(await one(db,"select rollback_canceled_sales_inventory_deduction_receipt(10,'owner',(select updated_at from pos_sales_receipts where id=10),'canceled-fp') r")).r;
+  // P0: a count after the sale blocks the restore entirely (review), nothing partial.
+  await save(db,8,{id:1,reason:'stock_check'});
+  const before=await counts(db);
+  const blocked=await rollback();
+  assert.equal(blocked.failureReason,'stock_check_boundary_requires_review');assert.equal(await stock(db),8);
+  assert.equal((await counts(db)).deductions,before.deductions);
+  const s=(await settlements(db))[0];assert.equal(s.kind,'owner_waiver');
+ }));
+
+ await t.test('cancel of a waived receipt restores exactly the applied amount, not the waived content',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  await edit(db,{quantity:5,legacy:true});
+  await one(db,'select pos_inventory_settlement_waive_v1($1,$2,$3,$4)',[[10],randomUUID(),'owner','Owner 결정에 따른 과거 정산 포기']);
+  await db.exec("update pos_sales_receipts set is_canceled=true,payment_status=4 where id=10");
+  const r=(await one(db,"select rollback_canceled_sales_inventory_deduction_receipt(10,'owner',(select updated_at from pos_sales_receipts where id=10),'canceled-fp') r")).r;
+  assert.equal(r.result,'applied');assert.equal(await stock(db),10);assert.equal(await activeTotal(db),0);
+  assert.equal((await one(db,"select count(*) n from pos_inventory_deductions where operation_type='revert'")).n,'1');
+  // No path can deduct for it again afterwards.
+  await assert.rejects(db.query(`insert into pos_inventory_deductions(receipt_id,invoice_ref_id,ref_detail_id,mapping_type,inventory_item_id,deduct_quantity,
+   deduct_quantity_total,operation_type,status,applied_at,flow_version) values(10,'ref-10','L1','direct',1,1,1,'deduction','applied',now(),'sales_db_v1')`),/POS_RECEIPT_INVENTORY_SETTLED/);
  }));
 
  await t.test('concurrent edits on one revision: exactly one saves and applies',async t=>withDb(t,async(db,peer)=>{
