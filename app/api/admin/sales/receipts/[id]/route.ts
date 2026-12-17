@@ -1567,7 +1567,9 @@ async function buildAtomicEditInventoryPayload(
         raw_json: line.raw_json ?? {},
       } as ReceiptEditLineRow);
     });
-    if (!hasReceiptEditInventoryLineChange(current, after)) return { basis, changes: [], catalog: [], blockedReason: null };
+    if (!hasReceiptEditInventoryLineChange(current, after)) {
+      return { basis, contentChanged: false, changes: [], catalog: [], blockedReason: null };
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const catalog = await Promise.race([
@@ -1592,8 +1594,20 @@ async function buildAtomicEditInventoryPayload(
   } catch (error) {
     console.error("[ADMIN_SALES_RECEIPT_INVENTORY_DELTA_ERROR]", error);
     const timedOut = error instanceof Error && error.message === "delta_computation_timeout";
-    return { basis, changes: [], catalog: [], blockedReason: timedOut ? "delta_computation_timeout" : "delta_computation_failed" };
+    return { basis, contentChanged: true, changes: [], catalog: [], blockedReason: timedOut ? "delta_computation_timeout" : "delta_computation_failed" };
   }
+}
+
+/**
+ * Only the delta writer itself being absent (migration not applied) may fall back to the previous
+ * editor. A 42883 raised inside the new RPC names another function and is a real failure.
+ */
+function isDeltaWriterMissing(error: { code?: string | null; message?: string } | null | undefined) {
+  if (!error) return false;
+  if (error.code === "PGRST202") return true;
+  return error.code === "42883" &&
+    /admin_update_paid_sales_receipt_with_inventory_v1\s*\(/.test(error.message ?? "") &&
+    /does not exist/i.test(error.message ?? "");
 }
 
 /** DB errors whose outcome is definite; anything else (transport loss, timeout) may have committed. */
@@ -1837,7 +1851,7 @@ async function handleAtomicReceiptPatch(
     let { data, error } = await callEdit("admin_update_paid_sales_receipt_with_inventory_v1", {
       ...editArgs, p_inventory: inventory,
     });
-    if (error && (error.code === "PGRST202" || error.code === "42883")) {
+    if (isDeltaWriterMissing(error)) {
       // Delta writer migration not applied yet: the previous editor and its cron hand-off.
       ({ data, error } = await callEdit("admin_update_paid_sales_receipt", editArgs));
     }

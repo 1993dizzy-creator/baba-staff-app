@@ -44,8 +44,13 @@ async function initialApply(db,quantity=2){
  assert.equal(await stock(db),10-quantity);
 }
 const lines=db=>q(db,'select * from pos_sales_receipt_lines where receipt_id=10 order by id');
+const rawText=v=>v==null?null:typeof v==='string'?v:JSON.stringify(v);
+const optionKeys=['InventoryItemAdditionID','InventoryItemAdditionId','AdditionID','AdditionId','OptionID','OptionId','additionId'];
+// Same fields as custom_receipt_inventory_projection (the app's getReceiptEditInventoryBasis).
 const basis=async db=>(await lines(db)).map(l=>({id:Number(l.id),ref:l.ref_detail_id,parent:l.parent_ref_detail_id,item:l.item_id,code:l.item_code,
- quantity:num(l.quantity),option:l.is_option===true,excluded:l.is_excluded===true,canceled:l.is_canceled===true}));
+ quantity:num(l.quantity),type:l.ref_detail_type==null?null:Number(l.ref_detail_type),inventoryType:l.inventory_item_type==null?null:Number(l.inventory_item_type),
+ option:l.is_option===true,excluded:l.is_excluded===true,canceled:l.is_canceled===true,rawParent:rawText(l.raw_json?.ParentID),
+ optionIdentity:optionKeys.map(k=>rawText(l.raw_json?.[k])?.trim()).find(Boolean)??null}));
 const rpcLine=(l,quantity)=>({id:Number(l.id),sort_order:1,ref_detail_id:l.ref_detail_id,parent_ref_detail_id:l.parent_ref_detail_id,item_id:l.item_id,
  item_code:l.item_code,item_name:l.item_name,unit_name:l.unit_name,quantity,unit_price:100000,amount:100000*quantity,discount_amount:0,
  final_amount:100000*quantity,tax_rate:0,tax_amount:0,pre_tax_amount:100000*quantity,tax_reduction_amount:0,ref_detail_type:1,
@@ -54,9 +59,9 @@ const rpcLine=(l,quantity)=>({id:Number(l.id),sort_order:1,ref_detail_id:l.ref_d
 const catalogEvidence=[{kind:'mapping',id:1,type:'direct',inventoryItemId:1,multiplier:1,version:1},{kind:'recipes',mappingId:1,rows:[]}];
 const change=(quantity,{itemId=1,ref='L1',mappingId=1}={})=>({refDetailId:ref,inventoryItemId:itemId,mappingType:'direct',mappingId,recipeId:null,
  posItemCode:'TEST',posItemName:'Synthetic',quantitySold:Math.abs(quantity),deductQuantityPerUnit:1,quantity,mappingSnapshot:{mappingVersion:1}});
-async function edit(db,{quantity,changes=[],extraLines=[],payment='other',request=randomUUID(),revision,inventory,blockedReason=null,legacy=false,catalog=catalogEvidence}={}){
+async function edit(db,{quantity,changes=[],extraLines=[],payment='other',request=randomUUID(),revision,inventory,blockedReason=null,legacy=false,catalog=catalogEvidence,rpcLines}={}){
  const current=await lines(db);const rev=revision??num((await one(db,'select revision from pos_sales_receipts where id=10')).revision);
- const p=[...current.filter(l=>l.is_excluded!==true).map(l=>rpcLine(l,quantity??num(l.quantity))),...extraLines];
+ const p=rpcLines??[...current.filter(l=>l.is_excluded!==true).map(l=>rpcLine(l,quantity??num(l.quantity))),...extraLines];
  const total=p.reduce((s,l)=>s+l.final_amount,0);
  const args=[10,rev,request,'owner',null,'apply',null,payment,payment==='cash'?total:null,JSON.stringify(p),null];
  if(legacy)return (await one(db,'select admin_update_paid_sales_receipt($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) r',args)).r;
@@ -214,17 +219,98 @@ test('POS-01 receipt edit inventory delta (native PostgreSQL)',{timeout:600000},
   }finally{await holder.close();await editor.close();}
  }));
 
- await t.test('a busy inventory writer fails fast before any write (definite, nothing saved)',async t=>withDb(t,async(db,peer)=>{
+ await t.test('FINAL-2: another writer holding the global lock fails only the inventory phase; the edit commits',async t=>withDb(t,async(db,peer)=>{
   await initialApply(db);
   const holder=await peer();
   try{
    await holder.query('select pg_advisory_lock(784291,1202)');
    const started=Date.now();
-   await assert.rejects(edit(db,{quantity:3,changes:[change(1)]}),e=>e.code==='55P03');
-   assert.ok(Date.now()-started<7000,'lock wait stays inside the 8s API statement timeout');
-   assert.equal(num((await flags(db)).revision),0);assert.equal((await settlements(db)).length,0);
-   assert.equal((await one(db,'select count(*) n from pos_sales_receipt_modifications')).n,'0');
+   const r=await edit(db,{quantity:3,changes:[change(1)]});
+   assert.ok(Date.now()-started<3000,'no wait on the writer lock (existing try-lock rule)');
+   assert.equal(r.inventoryDelta.result,'edit_delta_failed');assert.equal(r.inventoryDelta.failureCode,'inventory_writer_busy');
+   assert.equal(num(r.revision),1);assert.equal(num((await lines(db))[0].quantity),3);
+   assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);await assertFlagsCleared(db);
+   const s=(await settlements(db))[0];assert.equal(s.failure_sqlstate,'40001');assert.match(s.failure_message,/INVENTORY_WRITER_RETRY_LOCK_ORDER/);
   }finally{await holder.query('select pg_advisory_unlock(784291,1202)');await holder.close();}
+  // Afterwards the next edit applies only its own difference (the failed +1 is not carried over).
+  assert.equal((await edit(db,{quantity:4,changes:[change(1)]})).inventoryDelta.result,'edit_delta_applied');
+  assert.equal(await stock(db),7);
+ }));
+
+ await t.test('FINAL-2: a concurrent edit of the same receipt is still rejected (definite, nothing saved)',async t=>withDb(t,async(db,peer)=>{
+  await initialApply(db);
+  const holder=await peer();
+  try{
+   await holder.exec('begin');await holder.query('select id from pos_sales_receipts where id=10 for update');
+   await assert.rejects(edit(db,{quantity:3,changes:[change(1)]}),e=>e.code==='55P03');
+  }finally{await holder.exec('rollback');await holder.close();}
+  assert.equal(num((await flags(db)).revision),0);assert.equal((await settlements(db)).length,0);assert.equal(await stock(db),8);
+ }));
+
+ await t.test('FINAL-2: a decrease never restores another line\'s deductions in place of a waived gap',async t=>withDb(t,async db=>{
+  await initialApply(db);                                   // L1: 2 applied (ref L1)
+  const added=rpcLine({id:null,ref_detail_id:'L2',parent_ref_detail_id:null,item_id:'p-TEST',item_code:'TEST',item_name:'Same item',unit_name:null},3);
+  added.id=null;
+  await edit(db,{extraLines:[added],legacy:true});          // L2 +3 never deducted (operating gap)
+  await one(db,'select pos_inventory_settlement_waive_v1($1,$2,$3,$4)',[[10],randomUUID(),'owner','Owner 결정에 따른 과거 정산 포기']);
+  const l2=(await lines(db)).find(l=>l.ref_detail_id==='L2');
+  const keep=(await lines(db)).filter(l=>l.ref_detail_id!=='L2').map(l=>rpcLine(l,num(l.quantity)));
+  const r=await edit(db,{inventory:{basis:await basis(db),contentChanged:true,changes:[change(-3,{ref:'L2'})],catalog:catalogEvidence,blockedReason:null},
+   rpcLines:keep});
+  assert.equal(r.inventoryDelta.result,'edit_delta_failed');assert.equal(r.inventoryDelta.failureCode,'restore_exceeds_active_deduction');
+  assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);
+  assert.equal((await one(db,"select count(*) n from pos_inventory_deductions where operation_type='revert'")).n,'0');
+ }));
+
+ await t.test('FINAL-2: P1 rollback_only and full reprocess are refused for a settled receipt at DB level',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  await edit(db,{quantity:5,legacy:true});
+  await one(db,'select pos_inventory_settlement_waive_v1($1,$2,$3,$4)',[[10],randomUUID(),'owner','Owner 결정에 따른 과거 정산 포기']);
+  const before=await counts(db);
+  const r=(await one(db,'select to_jsonb(r) r from pos_sales_receipts r where id=10')).r;
+  const call=()=>one(db,"select prepare_and_apply_sales_inventory_reprocess(10,'owner',$1,'fp-settled','inventory-hash',$2,'[]') r",
+   [r.updated_at,JSON.stringify({amount_hash:'amount',line_summary:{hashVersion:2}})]);
+  let outcome;try{outcome=(await call()).r;}catch(e){outcome={error:e.message};}
+  t.diagnostic(JSON.stringify({outcome,flags:await flags(db)}));
+  assert.ok(outcome.error?.includes('POS_RECEIPT_INVENTORY_SETTLED') || outcome.result!=='applied',JSON.stringify(outcome));
+  assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);
+  assert.equal((await counts(db)).deductions,before.deductions);
+  assert.equal((await one(db,"select count(*) n from pos_inventory_deduction_receipts where workflow_type='reprocess_modified' and status='applied'")).n,'0');
+  // A direct revert row outside the real cancel rollback is refused too.
+  const d=await one(db,"select * from pos_inventory_deductions where receipt_id=10 and operation_type='deduction' and status='applied' limit 1");
+  await assert.rejects(db.query(`insert into pos_inventory_deductions(receipt_id,invoice_ref_id,ref_detail_id,mapping_type,inventory_item_id,deduct_quantity,
+   deduct_quantity_total,operation_type,status,applied_at,flow_version,reversal_of_deduction_id) values(10,'ref-10','L1','direct',1,2,2,'revert','applied',now(),'sales_db_v1',$1)`,[d.id]),
+   /POS_RECEIPT_INVENTORY_SETTLED/);
+ }));
+
+ await t.test('FINAL-2 control: without settlement the same P1 rollback_only call does revert',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  await edit(db,{quantity:5,legacy:true});
+  const r=(await one(db,'select to_jsonb(r) r from pos_sales_receipts r where id=10')).r;
+  const out=(await one(db,"select prepare_and_apply_sales_inventory_reprocess(10,'owner',$1,'fp-settled','inventory-hash',$2,'[]') r",
+   [r.updated_at,JSON.stringify({amount_hash:'amount',line_summary:{hashVersion:2}})])).r;
+  t.diagnostic(JSON.stringify(out));
+  assert.equal(await stock(db),10);assert.equal(await activeTotal(db),0);
+ }));
+
+ await t.test('FINAL-2: basis follows the inventory projection; a zero result still verifies the catalog',async t=>withDb(t,async db=>{
+  await initialApply(db);
+  for(const field of ['type','inventoryType','rawParent','optionIdentity']){
+   const b=await basis(db);b[0][field]=field==='rawParent'||field==='optionIdentity'?'X':7;
+   const r=await edit(db,{quantity:3+['type','inventoryType','rawParent','optionIdentity'].indexOf(field),inventory:{basis:b,contentChanged:true,changes:[change(1)],catalog:catalogEvidence,blockedReason:null}});
+   assert.equal(r.inventoryDelta.failureCode,'delta_basis_mismatch',field);
+  }
+  // The editor saw an inventory change the app's comparison did not.
+  let r=await edit(db,{quantity:9,inventory:{basis:await basis(db),contentChanged:false,changes:[],catalog:[],blockedReason:null}});
+  assert.equal(r.inventoryDelta.failureCode,'delta_basis_mismatch');
+  // "No stock effect" computed under a mapping that has since changed is not recorded as a no-op.
+  await db.exec('update pos_item_mappings set mapping_version=2 where id=1');
+  r=await edit(db,{quantity:10,inventory:{basis:await basis(db),contentChanged:true,changes:[],catalog:catalogEvidence,blockedReason:null}});
+  assert.equal(r.inventoryDelta.failureCode,'delta_catalog_changed');
+  await db.exec('update pos_item_mappings set mapping_version=1 where id=1');
+  r=await edit(db,{quantity:11,inventory:{basis:await basis(db),contentChanged:true,changes:[],catalog:catalogEvidence,blockedReason:null}});
+  assert.equal(r.inventoryDelta.result,'edit_delta_noop');
+  assert.equal(await stock(db),8);assert.equal(await activeTotal(db),2);
  }));
 
  await t.test('changed calculation basis applies nothing (lines, mapping, recipe, new mapping, missing evidence)',async t=>withDb(t,async db=>{

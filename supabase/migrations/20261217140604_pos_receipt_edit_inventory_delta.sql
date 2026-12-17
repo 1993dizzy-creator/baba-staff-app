@@ -118,32 +118,61 @@ returns jsonb language sql stable set search_path = pg_catalog, public as $$
   ) active
 $$;
 
--- Defense in depth: once settled, only the delta writer may create new successful deductions for a
--- receipt. Cancel rollback (revert rows) and preview rows stay allowed.
+-- Defense in depth: once settled, a receipt's stock is moved only by the delta writer, or by the
+-- real cancel rollback of a canceled receipt (which reverts only rows actually applied). The full
+-- content engines (initial apply, P1 reprocess incl. rollback_only) are refused. Preview rows stay.
+create function pos_inventory_settlement_private.settled_write_allowed(p_receipt_id bigint)
+returns boolean language sql stable set search_path = pg_catalog, public as $$
+  select not exists (select 1 from public.pos_inventory_receipt_settlements s where s.receipt_id = p_receipt_id)
+    or coalesce(nullif(current_setting('baba.inventory_writer_context', true), '')::jsonb->>'operation', '')
+      = 'admin_update_paid_sales_receipt_with_inventory_v1'
+    or (coalesce(nullif(current_setting('baba.inventory_writer_context', true), '')::jsonb->>'operation', '')
+        = 'rollback_canceled_sales_inventory_deduction_receipt'
+      and exists (select 1 from public.pos_sales_receipts r where r.id = p_receipt_id and r.is_canceled is true))
+$$;
+
 create function pos_inventory_settlement_private.guard_settled_deduction() returns trigger
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare
   v_success boolean;
   v_old_success boolean := false;
 begin
-  if new.receipt_id is null or coalesce(new.operation_type, 'deduction') <> 'deduction' then
+  if new.receipt_id is null then
     return new;
   end if;
   v_success := new.status in ('applied', 'success') or new.applied_at is not null or new.inventory_log_id is not null;
   if not v_success then return new; end if;
   if tg_op = 'UPDATE' then
-    v_old_success := coalesce(old.operation_type, 'deduction') = 'deduction'
+    v_old_success := coalesce(old.operation_type, 'deduction') = coalesce(new.operation_type, 'deduction')
       and (old.status in ('applied', 'success') or old.applied_at is not null or old.inventory_log_id is not null);
     if v_old_success then return new; end if;
   end if;
-  if exists (select 1 from public.pos_inventory_receipt_settlements s where s.receipt_id = new.receipt_id)
-    and coalesce(nullif(current_setting('baba.inventory_writer_context', true), '')::jsonb->>'operation', '')
-      <> 'admin_update_paid_sales_receipt_with_inventory_v1' then
+  if not pos_inventory_settlement_private.settled_write_allowed(new.receipt_id) then
     raise exception 'POS_RECEIPT_INVENTORY_SETTLED' using errcode = '55000',
-      detail = jsonb_build_object('receiptId', new.receipt_id)::text;
+      detail = jsonb_build_object('receiptId', new.receipt_id, 'operationType', new.operation_type)::text;
   end if;
   return new;
 end $$;
+
+create function pos_inventory_settlement_private.guard_settled_workflow() returns trigger
+language plpgsql security definer set search_path = pg_catalog, public as $$
+begin
+  if new.receipt_id is null or new.workflow_type is null
+    or new.workflow_type not in ('initial_apply', 'reprocess_modified', 'rollback_canceled')
+    or new.status is distinct from 'applied'
+    or (tg_op = 'UPDATE' and old.status is not distinct from 'applied') then
+    return new;
+  end if;
+  if not pos_inventory_settlement_private.settled_write_allowed(new.receipt_id) then
+    raise exception 'POS_RECEIPT_INVENTORY_SETTLED' using errcode = '55000',
+      detail = jsonb_build_object('receiptId', new.receipt_id, 'workflowType', new.workflow_type)::text;
+  end if;
+  return new;
+end $$;
+create trigger pos_inventory_deduction_receipts_settled_guard
+  before insert or update of status, workflow_type
+  on public.pos_inventory_deduction_receipts
+  for each row execute function pos_inventory_settlement_private.guard_settled_workflow();
 create trigger pos_inventory_deductions_settled_guard
   before insert or update of status, operation_type, applied_at, inventory_log_id
   on public.pos_inventory_deductions
@@ -234,11 +263,14 @@ declare
   v_seq integer := 0;
   v_last record;
   v_hash text;
+  v_ref text;
+  v_ref_line_id bigint;
 begin
-  -- Lock waits stay well inside the API statement_timeout (8s): a busy writer/receipt fails fast
-  -- before any write, and the inventory phase below can still record its own outcome.
+  -- The receipt edit itself never waits for the global inventory writer lock: only a concurrent
+  -- edit of the same receipt (row lock, revision) can reject it. The inventory phase enters the
+  -- writer later through inventory_writer_private.enter_rpc, whose existing lock-order rule
+  -- (transaction already holds locks -> try-lock, 40001 on contention) fails only that phase.
   perform set_config('lock_timeout', '3s', true);
-  perform inventory_writer_private.enter_rpc('admin_update_paid_sales_receipt_with_inventory_v1', p_request_id); -- INVENTORY_WRITER_P1_2E
 
   if p_request_id is null then raise exception 'receipt_request_id_required'; end if;
   if jsonb_typeof(p_inventory) is distinct from 'object'
@@ -279,11 +311,20 @@ begin
       select 1 from public.pos_inventory_deduction_receipts w
       where w.receipt_id = p_receipt_id and w.status = 'applied'
         and w.workflow_type in ('initial_apply', 'reprocess_modified', 'rollback_canceled'));
+  -- Same inventory fields as public.custom_receipt_inventory_projection, per line id.
   select coalesce(jsonb_agg(jsonb_build_object(
       'id', l.id, 'ref', l.ref_detail_id, 'parent', l.parent_ref_detail_id,
-      'item', l.item_id, 'code', l.item_code, 'quantity', l.quantity,
+      'item', l.item_id, 'code', l.item_code, 'quantity', round(l.quantity::numeric, 6),
+      'type', (to_jsonb(l)->>'ref_detail_type')::integer,
+      'inventoryType', (to_jsonb(l)->>'inventory_item_type')::integer,
       'option', coalesce(l.is_option, false), 'excluded', coalesce(l.is_excluded, false),
-      'canceled', coalesce(l.is_canceled, false)) order by l.id), '[]'::jsonb)
+      'canceled', coalesce(l.is_canceled, false),
+      'rawParent', l.raw_json->>'ParentID',
+      'optionIdentity', coalesce(nullif(btrim(l.raw_json->>'InventoryItemAdditionID'), ''),
+        nullif(btrim(l.raw_json->>'InventoryItemAdditionId'), ''), nullif(btrim(l.raw_json->>'AdditionID'), ''),
+        nullif(btrim(l.raw_json->>'AdditionId'), ''), nullif(btrim(l.raw_json->>'OptionID'), ''),
+        nullif(btrim(l.raw_json->>'OptionId'), ''), nullif(btrim(l.raw_json->>'additionId'), '')))
+      order by l.id), '[]'::jsonb)
     into v_basis
   from public.pos_sales_receipt_lines l where l.receipt_id = p_receipt_id;
   v_active_before := pos_inventory_settlement_private.active_deductions(p_receipt_id);
@@ -307,19 +348,21 @@ begin
   end if;
 
   v_changes := p_inventory->'changes';
-  if v_basis is distinct from p_inventory->'basis' then
+  if v_basis is distinct from p_inventory->'basis'
+    -- The editor's projection saw an inventory change the app's line comparison did not.
+    or (p_inventory ? 'contentChanged' and (p_inventory->>'contentChanged')::boolean is false) then
     v_kind := 'edit_delta_failed';
     v_failure_code := 'delta_basis_mismatch';
   elsif nullif(btrim(coalesce(p_inventory->>'blockedReason', '')), '') is not null then
     v_kind := 'edit_delta_failed';
     v_failure_code := 'delta_blocked';
     v_failure_message := left(p_inventory->>'blockedReason', 500);
-  elsif jsonb_array_length(v_changes) = 0 then
-    v_kind := 'edit_delta_noop';
   else
     begin
       v_now := clock_timestamp();
       -- Inside the subtransaction: a lock wait or timeout here never undoes the saved edit.
+      -- The catalog is verified even for a zero result: a mapping that appeared or changed since
+      -- the app computed "no stock effect" must not be recorded as a settled no-op.
       -- Every mapped change must carry the mapping evidence it was computed from.
       if exists (
           select 1 from jsonb_array_elements(v_changes) c
@@ -331,6 +374,12 @@ begin
         -- The mapping/recipe basis the app used is no longer current: apply nothing.
         raise exception 'RECEIPT_INVENTORY_CATALOG_CHANGED' using errcode = '22023';
       end if;
+      if jsonb_array_length(v_changes) = 0 then
+        v_kind := 'edit_delta_noop';
+      else
+      -- Existing writer prelude, entered after the edit holds its receipt lock: on contention with
+      -- another inventory writer it raises 40001 (try-lock) instead of waiting in inverse order.
+      perform inventory_writer_private.enter_rpc('admin_update_paid_sales_receipt_with_inventory_v1', p_request_id); -- INVENTORY_WRITER_P1_2E
       if exists (
         select 1 from jsonb_array_elements(v_changes) c
         where jsonb_typeof(c) is distinct from 'object'
@@ -397,10 +446,15 @@ begin
         order by l.id limit 1;
 
         if v_quantity < 0 then
+          -- Only this line's own applied deductions can be restored (operating rows always carry the
+          -- line's ref). Another line's history never stands in for a waived or failed gap.
+          v_ref := v_change.value->>'refDetailId';
+          v_ref_line_id := case when v_ref ~ '^line:[0-9]{1,18}$' then substr(v_ref, 6)::bigint end;
           v_remaining := -v_quantity;
           select coalesce(sum(d.deduct_quantity_total), 0) into v_available
           from public.pos_inventory_deductions d
           where d.receipt_id = p_receipt_id and d.inventory_item_id = v_item_id
+            and (d.ref_detail_id = v_ref or (v_ref_line_id is not null and d.ref_detail_id is null and d.receipt_line_id = v_ref_line_id))
             and coalesce(d.operation_type, 'deduction') <> 'revert'
             and (d.status in ('applied', 'success') or d.applied_at is not null or d.inventory_log_id is not null)
             and not exists (
@@ -410,6 +464,7 @@ begin
           if v_available < v_remaining or exists (
             select 1 from public.pos_inventory_deductions d
             where d.receipt_id = p_receipt_id and d.inventory_item_id = v_item_id
+              and (d.ref_detail_id = v_ref or (v_ref_line_id is not null and d.ref_detail_id is null and d.receipt_line_id = v_ref_line_id))
               and coalesce(d.operation_type, 'deduction') <> 'revert'
               and (d.status in ('applied', 'success') or d.applied_at is not null or d.inventory_log_id is not null)
               and coalesce(d.deduct_quantity_total, 0) <= 0) then
@@ -422,13 +477,14 @@ begin
           for v_row in
             select d.* from public.pos_inventory_deductions d
             where d.receipt_id = p_receipt_id and d.inventory_item_id = v_item_id
+              and (d.ref_detail_id = v_ref or (v_ref_line_id is not null and d.ref_detail_id is null and d.receipt_line_id = v_ref_line_id))
               and coalesce(d.operation_type, 'deduction') <> 'revert'
               and (d.status in ('applied', 'success') or d.applied_at is not null or d.inventory_log_id is not null)
               and not exists (
                 select 1 from public.pos_inventory_deductions r
                 where r.reversal_of_deduction_id = d.id and r.operation_type = 'revert'
                   and (r.status in ('applied', 'success', 'reverted') or r.applied_at is not null or r.inventory_log_id is not null))
-            order by (d.ref_detail_id = v_change.value->>'refDetailId') desc, d.id desc
+            order by d.id desc
             for update of d
           loop
             exit when v_reverted >= v_remaining;
@@ -589,6 +645,7 @@ begin
           updated_at = v_now
       where id = v_batch_id;
       v_kind := 'edit_delta_applied';
+      end if;
     exception when query_canceled or others then
       -- Everything in this block (stock, deductions, logs, batch) is rolled back; the edit stays.
       -- query_canceled (statement_timeout) is named explicitly: OTHERS does not trap it.
@@ -600,6 +657,7 @@ begin
       v_failure_code := case
         when v_failure_state = '57014' then 'inventory_timeout'
         when v_failure_state = '55P03' then 'inventory_lock_timeout'
+        when v_failure_message = 'INVENTORY_WRITER_RETRY_LOCK_ORDER' then 'inventory_writer_busy'
         when v_failure_state in ('40001', '40P01') then 'inventory_concurrency_conflict'
         when v_failure_state = 'P0S01' then 'stock_check_boundary_requires_review'
         when v_failure_message = 'RECEIPT_INVENTORY_INSUFFICIENT_STOCK' then 'insufficient_stock'

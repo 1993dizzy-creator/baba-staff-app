@@ -85,7 +85,9 @@ test('non-inventory edits produce no change and no catalog-dependent work',()=>{
  const after={...beer,unit_price:999,amount:1998,final_amount:1998,tax_rate:10,item_name:'renamed'};
  assert.equal(delta.hasReceiptEditInventoryLineChange([beer],[after]),false);
  const r=run([beer],[after]);assert.deepEqual(r.changes,[]);assert.equal(r.blockedReason,null);
- assert.deepEqual(r.basis,[{id:beer.id,ref:'ref-BEER',parent:null,item:'p-BEER',code:'BEER',quantity:2,option:false,excluded:false,canceled:false}]);
+ assert.deepEqual(r.basis,[{id:beer.id,ref:'ref-BEER',parent:null,item:'p-BEER',code:'BEER',quantity:2,type:1,inventoryType:1,
+  option:false,excluded:false,canceled:false,rawParent:null,optionIdentity:null}]);
+ assert.equal(r.contentChanged,false);
 });
 
 test('manual, ignore and unmapped lines keep the current zero-deduction policy; ambiguous mapping blocks',()=>{
@@ -157,4 +159,14 @@ test('FINAL: a canceled settled receipt only rolls back deductions it actually h
   {latestWorkflowOnly:false,settledReceiptIds:[10]}).receipts[0];
  assert.equal(op(active).operationType,'rollback_canceled');
  const none=op([]);assert.equal(none.operationType,'no_op');assert.equal(none.canExecute,false);
+});
+
+test('FINAL-2: basis mirrors the inventory projection fields; zero results keep their catalog evidence',()=>{
+ const opt=line('BEER',1,{ref_detail_type:'2',inventory_item_type:null,quantity:'1.23456789',
+  raw_json:{ParentID:12,AdditionID:'  ',OptionID:' opt-7 '}});
+ assert.deepEqual(delta.getReceiptEditInventoryBasis([opt])[0],{id:opt.id,ref:'ref-BEER',parent:null,item:'p-BEER',code:'BEER',
+  quantity:1.234568,type:2,inventoryType:null,option:false,excluded:false,canceled:false,rawParent:'12',optionIdentity:'opt-7'});
+ // A changed manual/unmapped line has no stock effect but still carries what that zero was computed from.
+ const manual=line('MANUAL',1);const r=run([manual],[withQty(manual,4)]);
+ assert.deepEqual(r.changes,[]);assert.equal(r.contentChanged,true);
 });

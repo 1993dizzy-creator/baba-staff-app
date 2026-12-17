@@ -17,9 +17,13 @@ export type ReceiptEditInventoryBasis = {
   item: string | null;
   code: string | null;
   quantity: number | null;
+  type: number | null;
+  inventoryType: number | null;
   option: boolean;
   excluded: boolean;
   canceled: boolean;
+  rawParent: string | null;
+  optionIdentity: string | null;
 }[];
 
 export type ReceiptEditInventoryChange = {
@@ -46,6 +50,35 @@ const round = (value: number) => Number(value.toFixed(6));
 const numberOrNull = (value: unknown) =>
   value === null || value === undefined || value === "" ? null : Number(value);
 
+const OPTION_IDENTITY_KEYS = [
+  "InventoryItemAdditionID", "InventoryItemAdditionId", "AdditionID", "AdditionId", "OptionID", "OptionId", "additionId",
+] as const;
+
+/** jsonb ->> text of a raw_json value (strings as-is, other scalars as their JSON text). */
+function rawText(value: unknown) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+function rawObject(raw: unknown) {
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
+function optionIdentity(raw: unknown) {
+  const value = rawObject(raw);
+  for (const key of OPTION_IDENTITY_KEYS) {
+    const text = rawText(value[key])?.trim();
+    if (text) return text;
+  }
+  return null;
+}
+
+const integerOrNull = (value: unknown) => {
+  const parsed = numberOrNull(value);
+  return parsed === null || !Number.isFinite(parsed) ? null : Math.trunc(parsed);
+};
+
+/** Mirrors public.custom_receipt_inventory_projection fields, per line id, as the writer builds them. */
 export function getReceiptEditInventoryBasis(lines: ReceiptEditLineRow[]): ReceiptEditInventoryBasis {
   return [...lines]
     .sort((left, right) => Number(left.id) - Number(right.id))
@@ -55,10 +88,14 @@ export function getReceiptEditInventoryBasis(lines: ReceiptEditLineRow[]): Recei
       parent: line.parent_ref_detail_id ?? null,
       item: line.item_id ?? null,
       code: line.item_code ?? null,
-      quantity: numberOrNull(line.quantity),
+      quantity: line.quantity === null || line.quantity === undefined ? null : round(Number(line.quantity)),
+      type: integerOrNull(line.ref_detail_type),
+      inventoryType: integerOrNull(line.inventory_item_type),
       option: line.is_option === true,
       excluded: line.is_excluded === true,
       canceled: line.is_canceled === true,
+      rawParent: rawText(rawObject(line.raw_json).ParentID),
+      optionIdentity: optionIdentity(line.raw_json),
     }));
 }
 
@@ -138,7 +175,7 @@ export function buildReceiptEditInventoryDelta(input: {
     if (!left || !right || lineSignature(left) !== lineSignature(right)) changedKeys.add(key);
   }
   if (changedKeys.size === 0) {
-    return { basis, changes: [] as ReceiptEditInventoryChange[], catalog: [] as ReceiptEditInventoryCatalogEvidence[], blockedReason: null };
+    return { basis, contentChanged: false, changes: [] as ReceiptEditInventoryChange[], catalog: [] as ReceiptEditInventoryCatalogEvidence[], blockedReason: null };
   }
 
   const evidence = new Map<string, ReceiptEditInventoryCatalogEvidence>();
@@ -223,5 +260,5 @@ export function buildReceiptEditInventoryDelta(input: {
     );
   // The writer refuses a mapped change without evidence; cover every mapping that moved stock.
   for (const change of changes) addMapping(change.mappingId);
-  return { basis, changes, catalog: Array.from(evidence.values()), blockedReason };
+  return { basis, contentChanged: true, changes, catalog: Array.from(evidence.values()), blockedReason };
 }

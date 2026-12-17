@@ -53,12 +53,12 @@ test('custom create/edit persists canonical identity and marker through atomic R
  assert.equal(line.ref_detail_type,3);assert.equal(line.inventory_item_type,9);assert.equal(line.item_code,null);
  assert.deepEqual(line.raw_json.appCustomItem,{source:'app',salesCategory:'food'});
  assert.equal(f.rpcs[0][0],editRpc);
- assert.deepEqual(f.rpcs[0][1].p_inventory,{basis:[{id:10}],changes:[],catalog:[],blockedReason:null});
+ assert.deepEqual(f.rpcs[0][1].p_inventory,{basis:[{id:10}],contentChanged:false,changes:[],catalog:[],blockedReason:null});
 });
 
 test('POS-01 edit falls back to the unchanged editor only when the delta writer is not installed',async()=>{
  for(const code of ['PGRST202','42883']){
-  const f=fixture(1,{rpcErrors:{[editRpc]:{code,message:'function not found'}}});
+  const f=fixture(1,{rpcErrors:{[editRpc]:{code,message:'function public.admin_update_paid_sales_receipt_with_inventory_v1(p_receipt_id => bigint) does not exist'}}});
   assert.equal((await patch(f,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
   assert.deepEqual(f.rpcs.map(([name])=>name),[editRpc,'admin_update_paid_sales_receipt']);
   const {p_inventory,...legacy}=f.rpcs[0][1];assert.ok(p_inventory);assert.deepEqual(f.rpcs[1][1],legacy);
@@ -76,6 +76,13 @@ test('POS-01 edit falls back to the unchanged editor only when the delta writer 
  assert.equal(confirmed.status,200);const payload=await confirmed.json();
  assert.equal(payload.receipt.revision,3);assert.deepEqual(payload.inventory,{result:'edit_delta_failed',failureCode:'inventory_timeout'});
  assert.deepEqual(committed.rpcs.map(([name])=>name),[editRpc]);
+ // FINAL-2: a 42883 raised inside the installed writer (another function) is never a fallback.
+ const inner=fixture(1,{rpcErrors:{[editRpc]:{code:'42883',message:'function pos_inventory_settlement_private.catalog_matches(jsonb) does not exist'}}});
+ assert.equal((await patch(inner,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(inner.rpcs.map(([name])=>name),[editRpc]);
+ const operator=fixture(1,{rpcErrors:{[editRpc]:{code:'42883',message:'operator does not exist: jsonb = text'}}});
+ assert.equal((await patch(operator,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(operator.rpcs.map(([name])=>name),[editRpc]);
  // A definite error is not retried either.
  const definite=fixture(1,{rpcErrors:{[editRpc]:{code:'P0001',message:'boom'}}});
  assert.equal((await patch(definite,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
@@ -87,7 +94,7 @@ test('POS-01 edit falls back to the unchanged editor only when the delta writer 
  const broken=fixture(1,{delta:{getReceiptEditInventoryBasis:()=>[{id:10}],hasReceiptEditInventoryLineChange:()=>true,
   buildReceiptEditInventoryDelta:()=>{throw new Error('catalog unavailable')}}});
  assert.equal((await patch(broken,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
- assert.deepEqual(broken.rpcs[0][1].p_inventory,{basis:[{id:10}],changes:[],catalog:[],blockedReason:'delta_computation_failed'});
+ assert.deepEqual(broken.rpcs[0][1].p_inventory,{basis:[{id:10}],contentChanged:true,changes:[],catalog:[],blockedReason:'delta_computation_failed'});
 });
 test('custom validation and invalid product IDs reject before writes/RPC, including legacy free text',async()=>{
  for(const change of [{productId:'abc'},{productId:0},{productId:true},{productId:999},{salesCategory:null},{salesCategory:['food']},{salesCategory:'drink'},{unitPrice:0.5},{unitPrice:-1},{quantity:1.5},{isOption:true},{parentClientId:'p'},{additionId:'a'}]){
