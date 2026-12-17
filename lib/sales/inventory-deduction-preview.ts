@@ -296,6 +296,22 @@ function getKegLineReferenceTime(line: LineRow, receipt: ReceiptRow | undefined)
   return null;
 }
 
+export const INVENTORY_SETTLED_REASON = "재고 정산이 종결된 영수증입니다.";
+
+/** Settled receipt ids; an environment without the settlement migration has none. */
+export async function fetchSettledReceiptIds(receiptIds: number[]) {
+  if (receiptIds.length === 0) return [] as number[];
+  const { data, error } = await supabaseServer
+    .from("pos_inventory_receipt_settlements")
+    .select("receipt_id")
+    .in("receipt_id", receiptIds);
+  if (error) {
+    if (error.code === "42P01" || error.code === "PGRST205") return [] as number[];
+    throw new Error(error.message);
+  }
+  return Array.from(new Set((data ?? []).map((row) => Number(row.receipt_id))));
+}
+
 type PageQuery<T> = (from: number, to: number) => PromiseLike<{
   data: T[] | null;
   error: { message: string } | null;
@@ -402,7 +418,7 @@ export async function buildInventoryDeductionPreview(input: {
   const receiptIds = receipts.map((receipt) => Number(receipt.id));
   const receiptRefIds = receipts.map((receipt) => receipt.ref_id);
 
-  const [lines, products, mappings, kegTrackingMappings] = await Promise.all([
+  const [lines, catalog, payments, appliedDeductions, settledReceiptIds] = await Promise.all([
     receiptIds.length
       ? fetchAll<LineRow>((from, to) =>
           supabaseServer
@@ -414,6 +430,51 @@ export async function buildInventoryDeductionPreview(input: {
             .range(from, to)
         )
       : Promise.resolve([]),
+    loadInventoryDeductionCatalog(signal),
+    receiptIds.length
+      ? fetchAll<PaymentRow>((from, to) =>
+          supabaseServer
+            .from("pos_sales_receipt_payments")
+            .select(
+              "receipt_id, payment_type, payment_name, card_name, amount"
+            )
+            .in("receipt_id", receiptIds)
+            .order("id", { ascending: true })
+            .range(from, to)
+        )
+      : Promise.resolve([]),
+    receiptRefIds.length
+      ? supabaseServer
+          .from("pos_inventory_deductions")
+          .select(
+            "invoice_ref_id, receipt_line_id, inventory_item_id, mapping_id, recipe_id, applied_at, updated_at"
+          )
+          .in("invoice_ref_id", receiptRefIds)
+          .or(
+            "status.eq.applied,status.eq.success,applied_at.not.is.null,inventory_log_id.not.is.null"
+          )
+      : Promise.resolve({ data: [], error: null }),
+    fetchSettledReceiptIds(receiptIds),
+  ]);
+
+  if (appliedDeductions.error) {
+    throw new Error(appliedDeductions.error.message);
+  }
+  signal?.throwIfAborted();
+
+  const preview = evaluateInventoryDeductionPreview(input, {
+    receipts, lines, ...catalog, payments,
+    appliedDeductions: (appliedDeductions.data || []) as AppliedDeductionRow[],
+    settledReceiptIds,
+  });
+  return { ...preview, validationSummary: validation.summary };
+}
+
+/** Catalog rows shared by every preview (mappings, recipes, keg tracking, stock rows). */
+export async function loadInventoryDeductionCatalog(signal?: AbortSignal) {
+  const fetchAll = <T,>(buildQuery: PageQuery<T>) => fetchAllPages<T>(buildQuery, signal);
+  signal?.throwIfAborted();
+  const [products, mappings, kegTrackingMappings] = await Promise.all([
     fetchAll<ProductRow>((from, to) =>
       supabaseServer
         .from("pos_products")
@@ -443,44 +504,15 @@ export async function buildInventoryDeductionPreview(input: {
 
   const mappingIds = mappings.map((mapping) => Number(mapping.id));
   signal?.throwIfAborted();
-  const [recipes, payments, appliedDeductions] = await Promise.all([
-    mappingIds.length
-      ? fetchAll<PosItemMappingRecipeRow>((from, to) =>
-          supabaseServer
-            .from("pos_item_mapping_recipes")
-            .select(RECIPE_SELECT)
-            .in("mapping_id", mappingIds)
-            .range(from, to)
-        )
-      : Promise.resolve([]),
-    receiptIds.length
-      ? fetchAll<PaymentRow>((from, to) =>
-          supabaseServer
-            .from("pos_sales_receipt_payments")
-            .select(
-              "receipt_id, payment_type, payment_name, card_name, amount"
-            )
-            .in("receipt_id", receiptIds)
-            .order("id", { ascending: true })
-            .range(from, to)
-        )
-      : Promise.resolve([]),
-    receiptRefIds.length
-      ? supabaseServer
-          .from("pos_inventory_deductions")
-          .select(
-            "invoice_ref_id, receipt_line_id, inventory_item_id, mapping_id, recipe_id, applied_at, updated_at"
-          )
-          .in("invoice_ref_id", receiptRefIds)
-          .or(
-            "status.eq.applied,status.eq.success,applied_at.not.is.null,inventory_log_id.not.is.null"
-          )
-      : Promise.resolve({ data: [], error: null }),
-  ]);
-
-  if (appliedDeductions.error) {
-    throw new Error(appliedDeductions.error.message);
-  }
+  const recipes = mappingIds.length
+    ? await fetchAll<PosItemMappingRecipeRow>((from, to) =>
+        supabaseServer
+          .from("pos_item_mapping_recipes")
+          .select(RECIPE_SELECT)
+          .in("mapping_id", mappingIds)
+          .range(from, to)
+      )
+    : [];
   signal?.throwIfAborted();
 
   const kegTrackingInventoryIds = Array.from(
@@ -521,13 +553,10 @@ export async function buildInventoryDeductionPreview(input: {
       )
     : [];
 
-  const preview = evaluateInventoryDeductionPreview(input, {
-    receipts, lines, products, mappings, recipes, payments, kegTrackingMappings,
-    appliedDeductions: (appliedDeductions.data || []) as AppliedDeductionRow[],
-    activeKegSessions, inventoryRows,
-  });
-  return { ...preview, validationSummary: validation.summary };
+  return { products, mappings, recipes, kegTrackingMappings, activeKegSessions, inventoryRows };
 }
+
+export type InventoryDeductionCatalog = Awaited<ReturnType<typeof loadInventoryDeductionCatalog>>;
 
 export type InventoryDeductionPreviewData = {
   receipts: ReceiptRow[];
@@ -540,6 +569,8 @@ export type InventoryDeductionPreviewData = {
   appliedDeductions: AppliedDeductionRow[];
   activeKegSessions: ActiveKegSessionRow[];
   inventoryRows: InventoryRow[];
+  /** Receipts closed by edit deltas or Owner waiver (pos_inventory_receipt_settlements). */
+  settledReceiptIds?: number[];
 };
 
 export function evaluateInventoryDeductionPreview(
@@ -548,6 +579,7 @@ export function evaluateInventoryDeductionPreview(
   options?: { receiptLocalStock: boolean },
 ) {
   const { receipts, lines, products, mappings, recipes, payments, kegTrackingMappings, inventoryRows, appliedDeductions } = data;
+  const settledReceiptIdSet = new Set((data.settledReceiptIds ?? []).map(Number));
   const activeKegSessionByItemId = new Map<number, ActiveKegSessionRow>();
   for (const session of data.activeKegSessions) {
     const id = Number(session.inventory_item_id);
@@ -1419,6 +1451,11 @@ export function evaluateInventoryDeductionPreview(
     ) {
       status = "skipped";
     }
+    if (settledReceiptIdSet.has(Number(receipt.id))) {
+      // Settled by edit deltas or Owner waiver: never a full-content apply candidate again.
+      status = "skipped";
+      blockedReasons.unshift(INVENTORY_SETTLED_REASON);
+    }
 
     return {
       receipt,
@@ -1548,6 +1585,7 @@ export function evaluateInventoryDeductionPreview(
     refDate: working.receipt.ref_date,
     previewedReceiptUpdatedAt: working.receipt.updated_at,
     status: working.status,
+    inventorySettled: settledReceiptIdSet.has(Number(working.receipt.id)),
     blocked: !["ready", "skipped"].includes(working.status),
     blockedReasons: working.blockedReasons,
     inventoryAffectingHash: working.inventoryAffectingHash,

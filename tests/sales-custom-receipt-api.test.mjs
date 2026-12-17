@@ -14,7 +14,8 @@ function fixture(originalQuantity=1, options={}){
   const result=()=>({data:operation==='insert'&&table==='pos_sales_receipts'?{id:1}:table==='pos_products'?[{...product,...options.product}]:table==='pos_sales_receipt_lines'?[{...current,quantity:originalQuantity,...options.current}]:operation==='select'?[]:null,error:null});
   const q={select(){return q},eq(){return q},in(){return q},order(){return q},like(){return q},limit(){return q},
    insert(value){insert=value;operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
-   single:async()=>result(),maybeSingle:async()=>({data:{id:1,source:'cukcuk',ref_id:'r1',business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0},error:null}),
+   single:async()=>result(),maybeSingle:async()=>table==='pos_sales_receipt_modifications'?{data:options.committed?{result:options.committed}:null,error:null}
+    :table==='pos_inventory_receipt_settlements'?{data:options.settlement??null,error:null}:({data:{id:1,source:'cukcuk',ref_id:'r1',business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0},error:null}),
    then(resolve,reject){return Promise.resolve(result()).then(resolve,reject)}};return q;
  },async rpc(name,args){
   if(name==='sales_custom_receipt_contract_version'){
@@ -22,12 +23,17 @@ function fixture(originalQuantity=1, options={}){
    if(options.probeThrows)throw new Error('RPC unavailable');
    return {data:Object.hasOwn(options,'contractVersion')?options.contractVersion:1,error:options.probeError ?? null};
   }
-  rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcError ?? null}}};
+  rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcErrors?.[name] ?? options.rpcError ?? null}}};
  const mocks={'next/server':nextMock,'@/lib/auth/server-auth':options.auth ?? auth,'@/lib/supabase/server':{supabaseServer:db},
   '@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
-  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})}};
+  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})},
+  // POS-01 delta builder is covered by its own tests; here only the payload hand-off matters.
+  '@/lib/sales/inventory-deduction-preview':{loadInventoryDeductionCatalog:async()=>({})},
+  '@/lib/sales/receipt-edit-inventory-delta':options.delta ?? {getReceiptEditInventoryBasis:lines=>lines.map(l=>({id:l.id})),
+   hasReceiptEditInventoryLineChange:()=>false,buildReceiptEditInventoryDelta:()=>{throw new Error('unexpected')}}};
  return {writes,rpcs,probes,edit:loadTs('app/api/admin/sales/receipts/[id]/route.ts',mocks),create:loadTs('app/api/admin/sales/receipts/route.ts',mocks)};
 }
+const editRpc='admin_update_paid_sales_receipt_with_inventory_v1';
 const body=(extra={})=>({expectedRevision:0,requestId:'11111111-1111-4111-8111-111111111111',taxOverrideMode:'apply',paymentMethod:'other',lines:[{mode:'update',id:10,quantity:1}],...extra});
 const request=(method,body)=>new Request('http://fixture/receipts/1',{method,body:JSON.stringify(body)});
 const patch=(f,b)=>f.edit.PATCH(request('PATCH',b),{params:Promise.resolve({id:'1'})});
@@ -46,7 +52,49 @@ test('custom create/edit persists canonical identity and marker through atomic R
  const line=f.rpcs[0][1].p_lines.at(-1);
  assert.equal(line.ref_detail_type,3);assert.equal(line.inventory_item_type,9);assert.equal(line.item_code,null);
  assert.deepEqual(line.raw_json.appCustomItem,{source:'app',salesCategory:'food'});
- assert.equal(f.rpcs[0][0],'admin_update_paid_sales_receipt');
+ assert.equal(f.rpcs[0][0],editRpc);
+ assert.deepEqual(f.rpcs[0][1].p_inventory,{basis:[{id:10}],contentChanged:false,changes:[],catalog:[],blockedReason:null});
+});
+
+test('POS-01 edit falls back to the unchanged editor only when the delta writer is not installed',async()=>{
+ for(const code of ['PGRST202','42883']){
+  const f=fixture(1,{rpcErrors:{[editRpc]:{code,message:'function public.admin_update_paid_sales_receipt_with_inventory_v1(p_receipt_id => bigint) does not exist'}}});
+  assert.equal((await patch(f,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
+  assert.deepEqual(f.rpcs.map(([name])=>name),[editRpc,'admin_update_paid_sales_receipt']);
+  const {p_inventory,...legacy}=f.rpcs[0][1];assert.ok(p_inventory);assert.deepEqual(f.rpcs[1][1],legacy);
+ }
+ // An uncertain outcome (timeout, lost connection) is never re-executed: it is confirmed by request.
+ for(const code of ['57014','08006',null]){
+  const failed=fixture(1,{rpcErrors:{[editRpc]:{code,message:'canceling statement due to statement timeout'}}});
+  const res=await patch(failed,body({lines:[{mode:'update',id:10,quantity:2}]}));
+  assert.equal(res.status,503);assert.equal((await res.json()).code,'receipt_edit_unconfirmed');
+  assert.deepEqual(failed.rpcs.map(([name])=>name),[editRpc]);
+ }
+ const committed=fixture(1,{rpcErrors:{[editRpc]:{code:'57014',message:'timeout'}},committed:{revision:3,finalAmount:100000},
+  settlement:{id:7,kind:'edit_delta_failed',failure_code:'inventory_timeout'}});
+ const confirmed=await patch(committed,body({lines:[{mode:'update',id:10,quantity:2}]}));
+ assert.equal(confirmed.status,200);const payload=await confirmed.json();
+ assert.equal(payload.receipt.revision,3);assert.deepEqual(payload.inventory,{result:'edit_delta_failed',failureCode:'inventory_timeout'});
+ assert.deepEqual(committed.rpcs.map(([name])=>name),[editRpc]);
+ // FINAL-2: a 42883 raised inside the installed writer (another function) is never a fallback.
+ const inner=fixture(1,{rpcErrors:{[editRpc]:{code:'42883',message:'function pos_inventory_settlement_private.catalog_matches(jsonb) does not exist'}}});
+ assert.equal((await patch(inner,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(inner.rpcs.map(([name])=>name),[editRpc]);
+ const operator=fixture(1,{rpcErrors:{[editRpc]:{code:'42883',message:'operator does not exist: jsonb = text'}}});
+ assert.equal((await patch(operator,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(operator.rpcs.map(([name])=>name),[editRpc]);
+ // A definite error is not retried either.
+ const definite=fixture(1,{rpcErrors:{[editRpc]:{code:'P0001',message:'boom'}}});
+ assert.equal((await patch(definite,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(definite.rpcs.map(([name])=>name),[editRpc]);
+ const busy=fixture(1,{rpcErrors:{[editRpc]:{code:'55P03',message:'lock timeout'}}});
+ const busyRes=await patch(busy,body({lines:[{mode:'update',id:10,quantity:2}]}));
+ assert.equal(busyRes.status,409);assert.equal((await busyRes.json()).code,'receipt_edit_busy');
+ // Delta computation failure never blocks the save: it is handed to the writer as blocked.
+ const broken=fixture(1,{delta:{getReceiptEditInventoryBasis:()=>[{id:10}],hasReceiptEditInventoryLineChange:()=>true,
+  buildReceiptEditInventoryDelta:()=>{throw new Error('catalog unavailable')}}});
+ assert.equal((await patch(broken,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
+ assert.deepEqual(broken.rpcs[0][1].p_inventory,{basis:[{id:10}],contentChanged:true,changes:[],catalog:[],blockedReason:'delta_computation_failed'});
 });
 test('custom validation and invalid product IDs reject before writes/RPC, including legacy free text',async()=>{
  for(const change of [{productId:'abc'},{productId:0},{productId:true},{productId:999},{salesCategory:null},{salesCategory:['food']},{salesCategory:'drink'},{unitPrice:0.5},{unitPrice:-1},{quantity:1.5},{isOption:true},{parentClientId:'p'},{additionId:'a'}]){

@@ -9,6 +9,13 @@ import {
   MAX_VND_RECEIPT_AMOUNT,
 } from "@/lib/sales/receipt-financials";
 import { splitReceiptPayment } from "@/lib/sales/receipt-split-payment";
+import { loadInventoryDeductionCatalog } from "@/lib/sales/inventory-deduction-preview";
+import {
+  buildReceiptEditInventoryDelta,
+  getReceiptEditInventoryBasis,
+  hasReceiptEditInventoryLineChange,
+  type ReceiptEditLineRow,
+} from "@/lib/sales/receipt-edit-inventory-delta";
 
 type ReceiptRow = {
   id: number;
@@ -1516,6 +1523,125 @@ async function hasCustomReceiptContract() {
   }
 }
 
+/** Catalog reads for the delta may not hold the save; past this the delta is recorded as failed. */
+const INVENTORY_DELTA_BUDGET_MS = 3000;
+
+/**
+ * Inventory difference of this edit only (after - before under the current catalog). Computing it
+ * never blocks the save: any failure is handed to the writer as a blocked delta and recorded there.
+ */
+async function buildAtomicEditInventoryPayload(
+  receipt: Record<string, unknown>,
+  current: ReceiptEditLineRow[],
+  rpcLines: Record<string, unknown>[]
+) {
+  let basis: ReturnType<typeof getReceiptEditInventoryBasis> = [];
+  try {
+    basis = getReceiptEditInventoryBasis(current);
+    const byId = new Map(current.map((line) => [Number(line.id), line]));
+    const after: ReceiptEditLineRow[] = current.filter((line) => line.is_excluded === true);
+    rpcLines.forEach((line, index) => {
+      const existing = line.id == null ? null : byId.get(Number(line.id));
+      after.push({
+        ...(existing ?? {
+          id: -(index + 1), receipt_id: Number(receipt.id), receipt_ref_id: String(receipt.ref_id ?? ""),
+          is_excluded: false, is_canceled: false, ref_date: (receipt.ref_date as string | null) ?? null,
+          synced_at: null, updated_at: null,
+        }),
+        ref_detail_id: (line.ref_detail_id as string | null) ?? null,
+        parent_ref_detail_id: (line.parent_ref_detail_id as string | null) || null,
+        sort_order: Number(line.sort_order),
+        item_id: (line.item_id as string | null) || null,
+        item_code: (line.item_code as string | null) || null,
+        item_name: (line.item_name as string | null) ?? null,
+        unit_name: (line.unit_name as string | null) || null,
+        quantity: Number(line.quantity),
+        unit_price: line.unit_price as number, amount: line.amount as number,
+        discount_amount: line.discount_amount as number, final_amount: line.final_amount as number,
+        tax_rate: (line.tax_rate as number | null) ?? null, tax_amount: line.tax_amount as number,
+        ref_detail_type: line.ref_detail_type == null ? null : Number(line.ref_detail_type),
+        inventory_item_type: line.inventory_item_type == null || line.inventory_item_type === ""
+          ? null : Number(line.inventory_item_type),
+        is_option: line.is_option === true,
+        mapping_status: (line.mapping_status as string | null) ?? null,
+        raw_json: line.raw_json ?? {},
+      } as ReceiptEditLineRow);
+    });
+    if (!hasReceiptEditInventoryLineChange(current, after)) {
+      return { basis, contentChanged: false, changes: [], catalog: [], blockedReason: null };
+    }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const catalog = await Promise.race([
+      loadInventoryDeductionCatalog(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("delta_computation_timeout"));
+        }, INVENTORY_DELTA_BUDGET_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    const previewReceipt = {
+      id: Number(receipt.id), ref_id: String(receipt.ref_id ?? ""), ref_no: (receipt.ref_no as string | null) ?? null,
+      business_date: String(receipt.business_date), ref_date: (receipt.ref_date as string | null) ?? null,
+      source: (receipt.source as string | null) ?? null, payment_status: 3, is_canceled: false,
+      total_amount: null, discount_amount: null, vat_amount: null, final_amount: null,
+      receive_amount: null, return_amount: null, is_modified: true,
+      review_status: (receipt.review_status as string | null) ?? null,
+      updated_at: (receipt.updated_at as string | null) ?? null,
+    };
+    return buildReceiptEditInventoryDelta({ receipt: previewReceipt, beforeLines: current, afterLines: after, catalog });
+  } catch (error) {
+    console.error("[ADMIN_SALES_RECEIPT_INVENTORY_DELTA_ERROR]", error);
+    const timedOut = error instanceof Error && error.message === "delta_computation_timeout";
+    return { basis, contentChanged: true, changes: [], catalog: [], blockedReason: timedOut ? "delta_computation_timeout" : "delta_computation_failed" };
+  }
+}
+
+/**
+ * Only the delta writer itself being absent (migration not applied) may fall back to the previous
+ * editor. A 42883 raised inside the new RPC names another function and is a real failure.
+ */
+function isDeltaWriterMissing(error: { code?: string | null; message?: string } | null | undefined) {
+  if (!error) return false;
+  if (error.code === "PGRST202") return true;
+  return error.code === "42883" &&
+    /admin_update_paid_sales_receipt_with_inventory_v1\s*\(/.test(error.message ?? "") &&
+    /does not exist/i.test(error.message ?? "");
+}
+
+/** DB errors whose outcome is definite; anything else (transport loss, timeout) may have committed. */
+function isUncertainEditError(error: { code?: string | null } | null | undefined) {
+  const code = error?.code ?? "";
+  return !code || code === "57014" || code.startsWith("08") || /^PGRST00\d$/.test(code);
+}
+
+/** Read-only confirmation by request: the stored editor result and its inventory settlement. */
+async function findCommittedAtomicEdit(receiptId: number, requestId: string) {
+  const { data, error } = await supabaseServer
+    .from("pos_sales_receipt_modifications")
+    .select("result")
+    .eq("receipt_id", receiptId)
+    .eq("request_id", requestId)
+    .maybeSingle();
+  if (error || !data?.result) return null;
+  const { data: settlement } = await supabaseServer
+    .from("pos_inventory_receipt_settlements")
+    .select("id,kind,failure_code")
+    .eq("receipt_id", receiptId)
+    .eq("request_id", requestId)
+    .maybeSingle();
+  return {
+    ...(data.result as Record<string, unknown>),
+    inventoryDelta: {
+      confirmedByRequest: true,
+      result: settlement?.kind ?? "not_recorded",
+      failureCode: settlement?.failure_code ?? null,
+      settlementId: settlement?.id ?? null,
+    },
+  };
+}
+
 async function handleAtomicReceiptPatch(
   req: Request,
   context: { params: Promise<{ id: string }> },
@@ -1548,7 +1674,7 @@ async function handleAtomicReceiptPatch(
 
     const { data: receipt, error: receiptError } = await supabaseServer
       .from("pos_sales_receipts")
-      .select("id,source,ref_id,business_date,ref_date,payment_status,is_canceled,revision")
+      .select("id,source,ref_id,ref_no,business_date,ref_date,payment_status,is_canceled,is_modified,review_status,updated_at,revision")
       .eq("id", receiptId).maybeSingle();
     if (receiptError) throw receiptError;
     if (!receipt) return NextResponse.json({ ok: false, error: "Receipt not found" }, { status: 404 });
@@ -1561,10 +1687,10 @@ async function handleAtomicReceiptPatch(
 
     const { data: current, error: linesError } = await supabaseServer
       .from("pos_sales_receipt_lines")
-      .select("id,ref_detail_id,parent_ref_detail_id,sort_order,item_id,item_code,item_name,unit_name,quantity,unit_price,amount,discount_amount,final_amount,tax_rate,tax_amount,pre_tax_amount,tax_reduction_amount,ref_detail_type,inventory_item_type,is_option,is_excluded,mapping_status,raw_json")
+      .select("id,receipt_id,receipt_ref_id,ref_detail_id,parent_ref_detail_id,sort_order,item_id,item_code,item_name,unit_name,quantity,unit_price,amount,discount_amount,final_amount,tax_rate,tax_amount,pre_tax_amount,tax_reduction_amount,ref_detail_type,inventory_item_type,is_option,is_excluded,is_canceled,mapping_status,raw_json,ref_date,synced_at,updated_at")
       .eq("receipt_id", receiptId).order("sort_order").order("id");
     if (linesError) throw linesError;
-    const active = ((current || []) as (LineRow & { item_id?: string | null })[])
+    const active = ((current || []) as unknown as (LineRow & { item_id?: string | null })[])
       .filter((line) => line.is_excluded !== true);
     const byId = new Map(active.map((line) => [line.id, line]));
     if (inputs.some(line => line.mode === "update" &&
@@ -1705,19 +1831,57 @@ async function handleAtomicReceiptPatch(
       return NextResponse.json({ ok: false, code: "custom_receipt_migration_required", error: "Custom receipt migration is required." }, { status: 503 });
     }
 
-    const { data, error } = await supabaseServer.rpc("admin_update_paid_sales_receipt", {
+    const editArgs = {
       p_receipt_id: receiptId, p_expected_revision: expectedRevision, p_request_id: requestId,
       p_actor_username: actor.username, p_modification_note: note,
       p_tax_override_mode: taxMode, p_final_amount_override: normalizedOverride,
       p_payment_method: paymentMethod, p_cash_received_amount: cash, p_lines: rpcLines,
       p_split_cash_amount: split?.cashAmount ?? null,
+    };
+    const inventory = await buildAtomicEditInventoryPayload(receipt, (current || []) as ReceiptEditLineRow[], rpcLines);
+    type RpcError = { code?: string | null; message: string } | null;
+    const callEdit = async (name: string, args: Record<string, unknown>) => {
+      try {
+        const { data, error } = await supabaseServer.rpc(name, args);
+        return { data, error: error as RpcError };
+      } catch (thrown) {
+        return { data: null, error: { code: null, message: thrown instanceof Error ? thrown.message : String(thrown) } as RpcError };
+      }
+    };
+    let { data, error } = await callEdit("admin_update_paid_sales_receipt_with_inventory_v1", {
+      ...editArgs, p_inventory: inventory,
     });
+    if (isDeltaWriterMissing(error)) {
+      // Delta writer migration not applied yet: the previous editor and its cron hand-off.
+      ({ data, error } = await callEdit("admin_update_paid_sales_receipt", editArgs));
+    }
+    if (error?.message.includes("receipt_revision_conflict"))
+      return NextResponse.json({ ok: false, code: "receipt_revision_conflict", error: "Receipt was modified by another user." }, { status: 409 });
+    if (error && isUncertainEditError(error)) {
+      // Outcome unknown: confirm from the request's own DB record. Never re-run the edit or inventory.
+      const committed = await findCommittedAtomicEdit(receiptId, requestId).catch(() => null);
+      if (committed) {
+        data = committed;
+        error = null;
+      } else {
+        console.error("[ADMIN_SALES_RECEIPT_ATOMIC_PATCH_UNCONFIRMED]", { receiptId, requestId, code: error.code ?? null });
+        return NextResponse.json({ ok: false, code: "receipt_edit_unconfirmed",
+          error: "Receipt save could not be confirmed. Reload the receipt before editing again." }, { status: 503 });
+      }
+    }
     if (error) {
-      if (error.message.includes("receipt_revision_conflict"))
-        return NextResponse.json({ ok: false, code: "receipt_revision_conflict", error: "Receipt was modified by another user." }, { status: 409 });
+      if (error.code === "55P03")
+        return NextResponse.json({ ok: false, code: "receipt_edit_busy", error: "Receipt is busy. Nothing was saved; try again." }, { status: 409 });
       throw error;
     }
     const saved = data as Record<string, unknown>;
+    const inventoryDelta = (saved.inventoryDelta ?? null) as Record<string, unknown> | null;
+    if (inventoryDelta?.result === "edit_delta_failed") {
+      // Diagnostic only: no retry, work item or notification for a failed edit delta.
+      console.warn("[ADMIN_SALES_RECEIPT_INVENTORY_DELTA_FAILED]", {
+        receiptId, requestId, failureCode: inventoryDelta.failureCode ?? null, settlementId: inventoryDelta.settlementId ?? null,
+      });
+    }
     return NextResponse.json({ ok: true, receipt: {
       id: receiptId, totalAmount: toNumber(saved.totalAmount), vatAmount: toNumber(saved.vatAmount),
       calculatedVatAmount: toNumber(saved.calculatedVatAmount), calculatedFinalAmount: toNumber(saved.calculatedFinalAmount),
@@ -1726,7 +1890,9 @@ async function handleAtomicReceiptPatch(
       receiveAmount: toNumber(saved.receiveAmount), returnAmount: toNumber(saved.returnAmount),
       revision: toNumber(saved.revision), isModified: true, modifiedAt: saved.modifiedAt,
       modifiedBy: actor.username, modificationNote: note,
-    }});
+    }, ...(inventoryDelta ? { inventory: {
+      result: inventoryDelta.result ?? null, failureCode: inventoryDelta.failureCode ?? null,
+    } } : {})});
   } catch (error) {
     console.error("[ADMIN_SALES_RECEIPT_ATOMIC_PATCH_ERROR]", error);
     return NextResponse.json({ ok: false, error: error instanceof Error ? error.message : "Failed to update receipt." }, { status: 500 });
