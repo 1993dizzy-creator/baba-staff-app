@@ -12,7 +12,7 @@ import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { PGlite } from '@electric-sql/pglite';
 import { createServerSessionToken } from '../lib/auth/session-token.ts';
-import { notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
+import { notificationHubText, notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
 import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
@@ -33,6 +33,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
   put('app/(protected)/layout.tsx', `export {default} from '@/app/(protected)/layout';`);
   put('app/(protected)/notifications/page.tsx', `export {default} from '@/app/(protected)/notifications/page';`);
   put('app/(protected)/admin/layout.tsx', `export {default} from '@/app/(protected)/admin/layout';`);
+  put('app/(protected)/admin/page.tsx', `export {default} from '@/app/(protected)/admin/page';`);
   put('app/(protected)/admin/settings/store/page.tsx', `export {default} from '@/app/(protected)/admin/settings/store/page';`);
   put('app/(protected)/work/page.tsx', `export default function Work(){return <main style={{padding:16}}><h1>Business page</h1><p>Existing work screen placeholder</p></main>}`);
   put('app/login/page.tsx', 'export default function Login(){return <main>Offline login boundary</main>}');
@@ -118,7 +119,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     closeSync(serverLog);
     const origin = `http://127.0.0.1:${port}`;
     for (let n = 0; n < (devMode ? 2400 : 200); n++) { try { if ((await fetch(origin + '/login')).ok) break; } catch {} await new Promise(resolve => setTimeout(resolve, 50)); }
-    const { chromium } = await import(pathToFileURL(path.resolve('.local/browser-qa/node_modules/playwright/index.mjs')).href);
+    const { chromium } = await import(pathToFileURL(path.resolve(
+      process.env.PLAYWRIGHT_MODULE_PATH || '.local/browser-qa/node_modules/playwright', 'index.mjs',
+    )).href);
     browser = await chromium.launch({ channel: 'chrome', headless: true });
     const errors = []; const consoleErrors = [];
     const NAMES = { [U.owner]: ['Owner A', 'owner'], [U.leaderBar]: ['Leader Bar', 'leader'], [U.staffNullPart]: ['Staff NoPart', 'staff'], [U.master]: ['Master B', 'master'] };
@@ -139,6 +142,102 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     const bell = (page, lang = 'ko') => page.locator(`a[href="/notifications"][aria-label^="${notificationText[lang].bellLabel}"]`);
     const fits = async (page, label) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label + ' horizontal overflow');
     const headerHeight = page => page.evaluate(() => document.querySelector('header').getBoundingClientRect().height);
+
+    await t.test('work hub route, tabs, history navigation and one read per explicit entry at 320px', async () => {
+      for (const lang of ['ko', 'vi']) {
+        const { page, context } = await open(U.owner, { lang, width: 320, clock: true });
+        try {
+          const labels = notificationHubText[lang];
+          const leaveDetail = '/attendance/leave?date=2026-12-09&recordId=44';
+          const holidays = '/admin/settings/store?tab=holidays&year=2027';
+          let workReads = 0, leaveReads = 0;
+          await page.clock.setFixedTime(new Date('2026-12-13T12:00:00+07:00'));
+          await page.route('**/api/admin/work-summary', route => {
+            workReads++;
+            const checkedAt = '2026-12-13T05:00:00.000Z';
+            return route.fulfill({ json: {
+              ok: true, identity: [U.owner, 'owner', null],
+              dates: { reserveMonth: '2026-12-01', bar: { today: '2026-12-13', through: '2026-12-27' }, holidayYear: 2027 },
+              units: { supplier: 'alias', reserves: 'allocation', bar: 'keeping', holidays: 'year' }, holidayAccess: 'manage',
+              work: {
+                supplier: { status: 'ready', count: 4, checkedAt }, reserves: { status: 'failed' },
+                bar: { status: 'ready', count: 0, checkedAt }, holidays: { status: 'ready', count: 1, checkedAt },
+              },
+            } });
+          });
+          await page.route('**/api/attendance/leave-pending-summary', route => {
+            leaveReads++;
+            return route.fulfill({ json: { ok: true, pendingCount: 2, oldestWorkDate: '2026-12-09', oldestRecordId: 44 } });
+          });
+          const region = page.getByRole('region', { name: labels.work });
+          const nav = page.getByRole('navigation', { name: labels.navigation });
+          const workTab = nav.getByRole('link', { name: labels.work });
+          const historyTab = nav.getByRole('link', { name: labels.history });
+          const hold = region.locator(`a[href="${holidays}"]`);
+          await page.goto(origin + '/admin');
+          await hold.waitFor();
+          assert.equal(workReads, 1);
+          const leaveAtMain = leaveReads;
+          await region.getByRole('link', { name: labels.openWork }).click();
+          await page.waitForURL('**/notifications?view=work');
+          await hold.waitFor();
+          await region.locator(`a[href="${leaveDetail}"]`).waitFor();
+          assert.equal(await workTab.getAttribute('aria-current'), 'page');
+          assert.equal(workReads, 2);
+          assert.equal(leaveReads, leaveAtMain + 1);
+          assert.equal(await page.locator(`a[href="${leaveDetail}"]`).count(), 1);
+          assert.equal(await page.getByTestId('notification-badge').textContent(), '35');
+          await region.getByRole('button', { name: lang === 'ko' ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ }).click();
+          assert.equal(await region.getByRole('link').count(), 13);
+          assert.equal(await region.locator('a[href="/admin/sales"]').count(), 2);
+          assert.equal(await region.locator('a[href="/admin/ledger/entries"]').count(), 2);
+          assert.equal(await region.locator('a[href="/admin/users"]').count(), 1);
+          await fits(page, `work-hub-${lang}`);
+          const poll = page.waitForResponse('**/api/notifications/summary');
+          await page.clock.fastForward(120_001);
+          await poll;
+          assert.equal(workReads, 2);
+
+          await historyTab.click();
+          await page.waitForURL('**/notifications');
+          await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
+          await page.locator(`a[href="${leaveDetail}"]`).waitFor();
+          await page.locator('main li').first().waitFor();
+          await fits(page, `notification-history-${lang}`);
+          assert.equal(await historyTab.getAttribute('aria-current'), 'page');
+          assert.equal(workReads, 2);
+          assert.equal(leaveReads, leaveAtMain + 1);
+
+          await page.goBack();
+          await page.waitForURL('**/notifications?view=work');
+          await hold.waitFor();
+          assert.equal(workReads, 3);
+          await bell(page, lang).click();
+          await page.waitForURL('**/notifications');
+          await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
+          assert.equal(workReads, 3);
+
+          await page.goto(origin + '/notifications?view=work');
+          await hold.waitFor();
+          assert.equal(workReads, 4);
+          await hold.click();
+          await page.waitForURL(`**${holidays}`);
+          assert.equal(workReads, 4);
+        } finally { await context.close(); }
+      }
+      const staff = await open(U.staffNullPart);
+      try {
+        let workReads = 0;
+        await staff.page.route('**/api/admin/work-summary', route => {
+          workReads++;
+          return route.fulfill({ status: 403, json: {} });
+        });
+        await staff.page.goto(origin + '/notifications?view=work');
+        await staff.page.getByText(notificationText.ko.empty, { exact: true }).waitFor();
+        assert.equal(await staff.page.getByRole('navigation', { name: notificationHubText.ko.navigation }).count(), 0);
+        assert.equal(workReads, 0);
+      } finally { await staff.context.close(); }
+    });
 
     await t.test('header bell: badge per user (35 / 99+ / hidden), KO/VI, 320–1280 px, header height unchanged', async () => {
       for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
@@ -205,6 +304,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     await t.test('center follows the 120 s poll, manual refresh, role change and denial; read on missing DB is not success', async () => {
       const copy = notificationText.ko;
       const { page, context } = await open(U.master, { path: '/notifications', clock: true });
+      const refresh = page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true });
       await page.locator('li').first().waitFor();
       const titles = () => page.locator('li').evaluateAll(items => items.map(li => li.querySelector('div:nth-child(2)')?.textContent));
       const before = await page.locator('li').count();
@@ -216,7 +316,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       assert.equal(await page.locator('li').count(), before + 1);
       // Manual refresh.
       await inQueue(() => seed('sales.test_manager', 'live:2', { titleKo: '수동 새로고침 알림', titleVi: 'Làm mới thủ công', href: '/work' }));
-      await page.getByRole('button', { name: copy.refresh, exact: true }).click();
+      await refresh.click();
       await page.getByText('수동 새로고침 알림', { exact: true }).waitFor();
       // Same user loses the manager-level ceiling (master -> leader): those items disappear on the next poll.
       await inQueue(() => db.query("update public.users set role='leader' where id=$1", [U.master]));
@@ -224,7 +324,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await page.waitForFunction(() => !document.body.textContent.includes('수동 새로고침 알림'));
       assert.equal(await page.getByText('실시간 신규 알림', { exact: true }).count(), 0);
       await inQueue(() => db.query("update public.users set role='master' where id=$1", [U.master]));
-      await page.getByRole('button', { name: copy.refresh, exact: true }).click();
+      await refresh.click();
       await page.getByText('수동 새로고침 알림', { exact: true }).waitFor();
       // Not-installed answer to "read" is not a success: item stays unread, error shown.
       mode = 'missing';

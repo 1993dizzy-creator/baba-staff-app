@@ -111,9 +111,14 @@ export function SharedLeavePendingBanner({ children }: { children: ReactNode }) 
   const enabled = !pathname.startsWith("/attendance");
   const summary = useLeavePendingSummary(enabled);
   return <SharedSummary.Provider value={summary}>
-    {enabled && pathname !== "/admin" && <LeavePendingView read={summary} />}
+    {enabled && pathname !== "/admin" && pathname !== "/notifications" && <LeavePendingView read={summary} />}
     {children}
   </SharedSummary.Provider>;
+}
+
+export function SharedLeavePendingNotice() {
+  const read = useContext(SharedSummary);
+  return read ? <LeavePendingView read={read} /> : null;
 }
 
 export function useAdminLeavePendingWork(lang: keyof typeof copy): WorkBannerContent | null {

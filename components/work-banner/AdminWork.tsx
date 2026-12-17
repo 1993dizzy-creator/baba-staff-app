@@ -1,23 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import { useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
-import { readWorkBannerIdentity, readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { canManageBarKeeping, normalizeBarPermissionValue } from "@/lib/bar/permissions";
 import { isInventoryPart } from "@/lib/inventory/parts";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
 import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth";
+import { notificationHubText } from "@/lib/text/notifications";
 import { holidayGenerationHoldText } from "@/lib/text/work-banner";
 import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
 import styles from "./WorkBanner.module.css";
 
 const copy = {
   ko: {
-    title: "업무 현황",
     directory: "업무 화면에서 확인",
     description: "아래 업무의 현재 상태는 각 화면에서 확인할 수 있습니다.",
     pos: "POS 재고 미차감", inventory: "입고 장부 업무", supplier: "거래처 등록대기",
@@ -26,7 +26,6 @@ const copy = {
     reserves: "준비금 확정대기", payroll: "급여 검토", holidays: "매장설정 → 공휴일 탭",
   },
   vi: {
-    title: "Tình hình công việc",
     directory: "Xem tại màn hình nghiệp vụ",
     description: "Bạn có thể kiểm tra tình trạng hiện tại tại từng màn hình nghiệp vụ.",
     pos: "POS chưa trừ kho", inventory: "Ghi sổ phiếu nhập kho", supplier: "Nhà cung cấp chờ đăng ký",
@@ -36,18 +35,28 @@ const copy = {
   },
 } as const;
 
-export function AdminWork({ lang }: { lang: keyof typeof copy }) {
-  const headingId = useId();
-  const scope = useWorkBannerScope();
+function readAdminWorkScope() {
+  const scope = readWorkBannerScope();
   const user = scope === null ? null : getUser();
-  if (scope === null || !user || !canAccessAdmin(user) || user.is_active === false || user.app_login_enabled === false) return null;
+  return user && canAccessAdmin(user) && user.is_active !== false && user.app_login_enabled !== false ? scope : null;
+}
+
+export function useAdminWorkScope() {
+  return useSyncExternalStore(subscribeWorkBannerScope, readAdminWorkScope, () => null);
+}
+
+export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?: boolean }) {
+  const headingId = useId();
+  const scope = useAdminWorkScope();
+  const user = scope === null ? null : getUser();
+  if (scope === null || !user) return null;
 
   const role = normalizeBarPermissionValue(user.role);
   const admin = isAdmin(user);
   const posHref = inventoryWorkAdminRoles.some(allowed => allowed === role) ? "/admin/sales"
     : role === "leader" && isInventoryPart(normalizeBarPermissionValue(user.part)) ? "/admin/sales/monthly" : null;
 
-  return <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} links={{
+  return <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={{
     pos: posHref,
     inventory: admin ? "/admin/ledger/entries" : null,
     supplier: admin ? ledgerSettingsHref("partners", "pending") : null,
@@ -65,7 +74,9 @@ export function AdminWork({ lang }: { lang: keyof typeof copy }) {
   }} />;
 }
 
-type WorkLink = Exclude<keyof typeof copy.ko, "title" | "directory" | "description">;
+export const notificationWorkHref = "/notifications?view=work";
+
+type WorkLink = Exclude<keyof typeof copy.ko, "directory" | "description">;
 
 const summaryCopy = {
   ko: {
@@ -120,7 +131,7 @@ function useAdminWorkSummary(scope: string) {
     let controller = new AbortController();
     const identity = readWorkBannerIdentity();
     const current = (signal: AbortSignal) => !signal.aborted &&
-      readWorkBannerScope() === scope && readWorkBannerIdentity() === identity;
+      readAdminWorkScope() === scope && readWorkBannerIdentity() === identity;
     async function load(signal: AbortSignal) {
       if (!current(signal)) return;
       const history = readAdminWorkHistory(scope);
@@ -209,10 +220,11 @@ function useAdminWorkDates() {
   return dates;
 }
 
-function AdminWorkSection({ scope, headingId, lang, links }: {
+function AdminWorkSection({ scope, headingId, lang, hub, links }: {
   scope: string;
   headingId: string;
   lang: keyof typeof copy;
+  hub: boolean;
   links: Record<WorkLink, string | null>;
 }) {
   const t = copy[lang];
@@ -261,9 +273,18 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
     rows.filter(row => row && row.key !== "holidays" && row.work.kind === "pending").length;
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
+  const directoryKeys = hub ? Object.keys(links) as WorkLink[] : adminWorkKeys;
+  const directoryLinks = directoryKeys.flatMap<{ key: string; href: string; title: string }>(key => {
+    const row = rows.find(row => row?.key === key);
+    if (row?.href && row.work.count !== 0) return [];
+    const href = row?.href ?? links[key];
+    return href ? [{ key, href, title: t[key] }] : [];
+  });
+  if (leave?.count === 0) directoryLinks.unshift({ key: "leave", href: "/attendance/leave", title: leave.title });
+  const Heading = hub ? "h1" : "h2";
   return <section aria-labelledby={headingId} className={styles.card}>
     <header className={styles.cardHeader}>
-      <h2 id={headingId}>{t.title}</h2>
+      <Heading id={headingId}>{notificationHubText[lang].work}</Heading>
       {(confirmedTypes > 0 || !hasUnconfirmedWork) && <p>{status.confirmed(confirmedTypes)}</p>}
     </header>
     {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
@@ -273,7 +294,7 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       sideAction={row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
       </Link>} />)}
-    <WorkBanner
+    {directoryLinks.length > 0 && <WorkBanner
       kind="info"
       row
       lang={lang}
@@ -281,19 +302,14 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       details={<>
         <p className="m-0 mb-2">{t.description}</p>
         <ul className="m-0 grid list-none gap-2 p-0 sm:grid-cols-2">
-          {leave?.count === 0 && <li className="min-w-0">
-            <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href="/attendance/leave" prefetch={false}>{leave.title}</Link>
-          </li>}
-          {(Object.keys(links) as WorkLink[]).map(key => {
-            const row = rows.find(row => row?.key === key);
-            if (row?.href && row.work.count !== 0) return null;
-            const href = row?.href ?? links[key];
-            return href && <li key={key} className="min-w-0">
-              <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{t[key]}</Link>
-            </li>;
-          })}
+          {directoryLinks.map(({ key, href, title }) => <li key={key} className="min-w-0">
+            <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{title}</Link>
+          </li>)}
         </ul>
       </>}
-    />
+    />}
+    {!hub && <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}>
+      {notificationHubText[lang].openWork} <span aria-hidden="true">›</span>
+    </Link>}
   </section>;
 }

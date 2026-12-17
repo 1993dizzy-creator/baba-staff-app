@@ -16,10 +16,11 @@ async function dashboardFixture() {
       const Protected=require("@/app/(protected)/layout").default;
       const Admin=require("@/app/(protected)/admin/layout").default;
       const Page=require("@/app/(protected)/admin/page").default;
+      const Notifications=require("@/app/(protected)/notifications/page").default;
       const history=require("@/lib/auth/admin-work-history");
       window.qaStartWrite=()=>history.fenceAdminWorkWrite(()=>new Promise(resolve=>{window.qaFinishWrite=resolve}));
       exports.default=()=>h(Protected,null,window.qa.pathname==="/admin"
-        ? h(Admin,null,h(Page)) : h("main",null,"Work"));`,
+        ? h(Admin,null,h(Page)) : window.qa.pathname==="/notifications" ? h(Notifications) : h("main",null,"Work"));`,
     "next/link": `const React=require("react"); module.exports=({children,prefetch,...props})=>
       React.createElement("a",{...props,"data-prefetch":String(prefetch)},children);`,
     "@/lib/styles/ui": "exports.ui={pageBg:'#fff',card:{}};",
@@ -28,19 +29,20 @@ async function dashboardFixture() {
     "@/components/UserSessionRefresher": "module.exports=()=>null;",
     "@/components/notifications/NotificationBell": `module.exports=()=>require("react").createElement("a",{href:"/notifications"},"Bell");`,
     "@/components/notifications/PushDeviceSync": "module.exports=()=>null;",
-    "@/lib/notifications/client": "exports.resetNotificationSummary=()=>{};",
+    "@/components/notifications/PushDeviceSettings": "module.exports=()=>null;",
     "@/lib/notifications/push-client": "exports.cleanupPushOnLogout=async()=>{};",
   }, { css });
 }
 
-async function open(page, user, lang = "ko") {
-  await page.evaluate(({ user, lang }) => {
+async function open(page, user, lang = "ko", hub = false) {
+  await page.evaluate(({ user, lang, hub }) => {
     window.qa.lang = lang;
-    window.qa.pathname = "/admin";
+    window.qa.pathname = hub ? "/notifications" : "/admin";
+    window.qa.query = hub ? "view=work" : "";
     window.fetch = window.qa.fetch;
     localStorage.setItem("baba_user", JSON.stringify(user));
     window.mount();
-  }, { user, lang });
+  }, { user, lang, hub });
 }
 
 async function setActor(page, user) {
@@ -79,7 +81,8 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       await expand.focus();
       await page.keyboard.press("Enter");
       const links = directory.getByRole("link");
-      assert.equal(await links.count(), 12);
+      assert.equal(await links.count(), 4);
+      assert.equal(await region.locator('a[href="/notifications?view=work"][data-prefetch="false"]').count(), 1);
       assert.ok((await links.evaluateAll(nodes => nodes.every(node => node.dataset.prefetch === "false"))));
       assert.ok((await links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")))).includes("/admin/ledger/settings?tab=partners&view=pending"));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -137,10 +140,10 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
   } finally { await close(); }
 });
 
-test("management links respect role and part and summary only reads on valid admin entries", options, async () => {
+test("hub links respect role and part and summary only reads on valid work entries", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
-    await open(page, { id: 3, role: "manager", part: "bar" });
+    await open(page, { id: 3, role: "manager", part: "bar" }, "ko", true);
     const region = page.getByRole("region", { name: "업무 현황" });
     const expand = region.getByRole("button");
     const urls = () => region.getByRole("link").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
@@ -157,7 +160,18 @@ test("management links respect role and part and summary only reads on valid adm
     assert.deepEqual(await urls(), ["/admin/settings/store"]);
     await setActor(page, { id: 4, role: "staff", part: "bar" });
     await region.waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: "알림", exact: true }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "업무 현황", exact: true }).count(), 0);
     assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 4);
+
+    await page.evaluate(() => window.qa.setQuery(""));
+    await setActor(page, { id: 3, role: "manager", part: "bar" });
+    await page.getByRole("link", { name: "알림 이력", exact: true }).waitFor();
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 4);
+    await page.evaluate(() => window.qa.setQuery("view=work"));
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url).length === 5, summaryUrl);
+    await page.evaluate(() => window.qa.setQuery(""));
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url)[4].init.signal.aborted, summaryUrl);
   } finally { await close(); }
 });
 
@@ -183,7 +197,7 @@ async function settleSummary(page, index, actor, counts, override = {}) {
   }, { index, summaryUrl, actor, counts, override });
 }
 
-test("one work card hides verified zero rows and preserves all available work links", options, async () => {
+test("main keeps direct summary links and hides verified zero rows", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     for (const [width, lang] of [[320, "vi"], [1280, "ko"]]) {
@@ -200,9 +214,9 @@ test("one work card hides verified zero rows and preserves all available work li
       const directory = card.getByRole("button", { name: lang === "ko" ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ });
       await directory.click();
       const directoryLinks = card.locator(`[id="${await directory.getAttribute("aria-controls")}"]`).getByRole("link");
-      assert.equal(await directoryLinks.count(), 9);
+      assert.equal(await directoryLinks.count(), 1);
       assert.equal(await directoryLinks.filter({ hasText: lang === "ko" ? "준비금 확정대기" : "Xác nhận khoản dự phòng" }).count(), 1);
-      assert.equal(await card.getByRole("link").count(), 13);
+      assert.equal(await card.getByRole("link").count(), 6);
       assert.ok(await card.evaluate(node => [...node.querySelectorAll("strong, a, button")]
         .filter(element => element.getClientRects().length > 0)
         .every(element => element.getBoundingClientRect().right <= innerWidth &&
@@ -222,7 +236,7 @@ test("one work card hides verified zero rows and preserves all available work li
     await page.getByText("처리 필요 확인 · 0개 유형").waitFor();
     assert.equal(await card.locator("[data-work-banner]").count(), 1);
     await card.getByRole("button", { name: /업무 화면에서 확인/ }).click();
-    assert.equal(await card.getByRole("link").count(), 13);
+    assert.equal(await card.getByRole("link").count(), 6);
     assert.equal(await card.getByRole("link", { name: "휴무 승인대기" }).getAttribute("href"), "/attendance/leave");
     assert.equal(await card.getByRole("link", { name: "매장설정 → 공휴일 탭" }).getAttribute("href"),
       "/admin/settings/store?tab=holidays&year=2027");
@@ -249,7 +263,7 @@ test("integrated banners reject stale A-B-A replies and display prior values onl
     assert.equal(await pending.getByRole("link").getAttribute("data-prefetch"), "false");
     await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
     await pending.waitFor({ state: "hidden" });
-    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await page.evaluate(() => { window.qa.pathname = "/notifications"; window.qa.query = "view=work"; window.mount(); });
     await settleSummary(page, 3, owner, ["failed", 2, 0, "out-of-season"]);
     const prior = page.locator('[data-work-banner="follow-up"]').filter({ hasText: "Nhà cung cấp" });
     await prior.getByText(/Lần kiểm tra gần nhất/).waitFor();
