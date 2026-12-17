@@ -1,7 +1,19 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
-import { autoNormalActivation } from "./table-auto-normal";
+import { autoNormalActivation, type PaymentObservation } from "./table-auto-normal";
 import { readCleaningState } from "./table-cleaning-server";
+
+/** The same auto context already holds this candidate's stored observation (current generation,
+ * autoKey and receipt, not invalidated), so the observe RPC could only insert nothing for it.
+ * Any missing, mismatched or malformed field counts as unproven and keeps the RPC. */
+function alreadyObserved(observation: PaymentObservation | undefined, receiptId: number, serverNow: string | undefined) {
+  if (!observation || typeof observation !== "object" || !Number.isSafeInteger(receiptId) || observation.receiptId !== receiptId
+    || typeof observation.firstVerifiedAt !== "string" || typeof observation.expiresAt !== "string"
+    || typeof observation.expired !== "boolean" || typeof serverNow !== "string") return false;
+  const start = Date.parse(observation.firstVerifiedAt), end = Date.parse(observation.expiresAt), now = Date.parse(serverNow);
+  return Number.isFinite(start) && Number.isFinite(now) && end - start === 30 * 60_000 && start <= now
+    && observation.expired === (now >= end);
+}
 
 /** Called with Next after() only after a successful central collection commit.
  * Independent RPC/transaction; no provider access and no effect on the collector result.
@@ -16,6 +28,11 @@ export async function observeVerifiedPayments() {
     const tables = state.base.tables.filter(t => t.state === "paid" && state.context.keys[t.id]?.autoKey)
       .map(t => ({ tableId: t.id, receiptId: state.context.keys[t.id].receiptId, autoKey: state.context.keys[t.id].autoKey }));
     if (!tables.length) return;
+    // Repeated runs re-send already observed tables; the RPC would lock, revalidate and save 0.
+    // One new or unproven candidate still sends the whole unchanged batch.
+    const observations = state.context.observations;
+    if (tables.every(t => alreadyObserved(Object.hasOwn(observations, t.tableId) ? observations[t.tableId] : undefined,
+      t.receiptId, state.context.serverNow))) return;
     const result = await supabaseServer.rpc("tables_observe_payments_v1", { p_scope: state.scope, p_day: state.day,
       p_activation: activation, p_tables: tables, p_snapshot: state.context.snapshot, p_receipts: state.context.receipts })
       .abortSignal(AbortSignal.timeout(2_000));
