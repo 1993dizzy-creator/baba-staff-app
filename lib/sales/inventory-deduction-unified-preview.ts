@@ -252,6 +252,32 @@ function hasIncompleteRecipeAncestor(
   return false;
 }
 
+/**
+ * The automatic engine's per-line blocking rule (without stock, judged by the delta writer under
+ * lock): a line whose inventory effect cannot be determined under the current mapping policy.
+ */
+export function getInventoryBlockingLineReason(
+  line: PreviewLine,
+  sourceReceipt: { source: string | null; is_modified: boolean | null }
+) {
+  const blocksForIncompleteRecipe =
+    isIncompleteRecipeLine(line) &&
+    shouldBlockIncompleteRecipe({
+      source: sourceReceipt.source,
+      isModified: sourceReceipt.is_modified,
+      isOption: line.isOption,
+    });
+  const neutral = !blocksForIncompleteRecipe && isNeutralLine(line);
+  const blocking =
+    line.blocksReceipt === true &&
+    !neutral &&
+    (blocksForIncompleteRecipe ||
+      BLOCKING_STATUSES.has(line.status) ||
+      BLOCKING_LINE_TYPES.has(line.lineType));
+  if (!blocking) return null;
+  return line.blockedReason || line.status || line.lineType || "inventory_deduction_blocked";
+}
+
 function getLineClassification(receipt: PreviewReceipt, sourceReceipt: ReceiptRow) {
   const lineByRefDetailId = new Map(
     receipt.lines
@@ -603,6 +629,18 @@ function classifyReceipt(params: {
       workIntent,
       canExecute: false,
       blockingReasons: [receipt.inventory_deduction_processing_error],
+    };
+  }
+
+  // Settled receipts (edit deltas / Owner waiver) are never recomputed from full content:
+  // no initial apply, reprocess or resurrection of a waived or failed difference.
+  if (previewReceipt?.inventorySettled === true && !isCanceled) {
+    return {
+      ...previewClassification,
+      operationType: "no_op" as const,
+      workIntent: null,
+      canExecute: false,
+      blockingReasons: [],
     };
   }
 

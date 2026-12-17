@@ -22,12 +22,17 @@ function fixture(originalQuantity=1, options={}){
    if(options.probeThrows)throw new Error('RPC unavailable');
    return {data:Object.hasOwn(options,'contractVersion')?options.contractVersion:1,error:options.probeError ?? null};
   }
-  rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcError ?? null}}};
+  rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcErrors?.[name] ?? options.rpcError ?? null}}};
  const mocks={'next/server':nextMock,'@/lib/auth/server-auth':options.auth ?? auth,'@/lib/supabase/server':{supabaseServer:db},
   '@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
-  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})}};
+  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})},
+  // POS-01 delta builder is covered by its own tests; here only the payload hand-off matters.
+  '@/lib/sales/inventory-deduction-preview':{loadInventoryDeductionCatalog:async()=>({})},
+  '@/lib/sales/receipt-edit-inventory-delta':options.delta ?? {getReceiptEditInventoryBasis:lines=>lines.map(l=>({id:l.id})),
+   hasReceiptEditInventoryLineChange:()=>false,buildReceiptEditInventoryDelta:()=>{throw new Error('unexpected')}}};
  return {writes,rpcs,probes,edit:loadTs('app/api/admin/sales/receipts/[id]/route.ts',mocks),create:loadTs('app/api/admin/sales/receipts/route.ts',mocks)};
 }
+const editRpc='admin_update_paid_sales_receipt_with_inventory_v1';
 const body=(extra={})=>({expectedRevision:0,requestId:'11111111-1111-4111-8111-111111111111',taxOverrideMode:'apply',paymentMethod:'other',lines:[{mode:'update',id:10,quantity:1}],...extra});
 const request=(method,body)=>new Request('http://fixture/receipts/1',{method,body:JSON.stringify(body)});
 const patch=(f,b)=>f.edit.PATCH(request('PATCH',b),{params:Promise.resolve({id:'1'})});
@@ -46,7 +51,26 @@ test('custom create/edit persists canonical identity and marker through atomic R
  const line=f.rpcs[0][1].p_lines.at(-1);
  assert.equal(line.ref_detail_type,3);assert.equal(line.inventory_item_type,9);assert.equal(line.item_code,null);
  assert.deepEqual(line.raw_json.appCustomItem,{source:'app',salesCategory:'food'});
- assert.equal(f.rpcs[0][0],'admin_update_paid_sales_receipt');
+ assert.equal(f.rpcs[0][0],editRpc);
+ assert.deepEqual(f.rpcs[0][1].p_inventory,{basis:[{id:10}],changes:[],blockedReason:null});
+});
+
+test('POS-01 edit falls back to the unchanged editor only when the delta writer is not installed',async()=>{
+ for(const code of ['PGRST202','42883']){
+  const f=fixture(1,{rpcErrors:{[editRpc]:{code,message:'function not found'}}});
+  assert.equal((await patch(f,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
+  assert.deepEqual(f.rpcs.map(([name])=>name),[editRpc,'admin_update_paid_sales_receipt']);
+  const {p_inventory,...legacy}=f.rpcs[0][1];assert.ok(p_inventory);assert.deepEqual(f.rpcs[1][1],legacy);
+ }
+ // Any other writer error is not retried through the legacy editor (no second execution).
+ const failed=fixture(1,{rpcErrors:{[editRpc]:{code:'57014',message:'canceling statement due to statement timeout'}}});
+ assert.equal((await patch(failed,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,500);
+ assert.deepEqual(failed.rpcs.map(([name])=>name),[editRpc]);
+ // Delta computation failure never blocks the save: it is handed to the writer as blocked.
+ const broken=fixture(1,{delta:{getReceiptEditInventoryBasis:()=>[{id:10}],hasReceiptEditInventoryLineChange:()=>true,
+  buildReceiptEditInventoryDelta:()=>{throw new Error('catalog unavailable')}}});
+ assert.equal((await patch(broken,body({lines:[{mode:'update',id:10,quantity:2}]}))).status,200);
+ assert.deepEqual(broken.rpcs[0][1].p_inventory,{basis:[{id:10}],changes:[],blockedReason:'delta_computation_failed'});
 });
 test('custom validation and invalid product IDs reject before writes/RPC, including legacy free text',async()=>{
  for(const change of [{productId:'abc'},{productId:0},{productId:true},{productId:999},{salesCategory:null},{salesCategory:['food']},{salesCategory:'drink'},{unitPrice:0.5},{unitPrice:-1},{quantity:1.5},{isOption:true},{parentClientId:'p'},{additionId:'a'}]){

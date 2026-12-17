@@ -1,0 +1,189 @@
+import "server-only";
+import {
+  evaluateInventoryDeductionPreview,
+  type InventoryDeductionCatalog,
+  type InventoryDeductionPreviewData,
+} from "@/lib/sales/inventory-deduction-preview";
+import { getInventoryBlockingLineReason } from "@/lib/sales/inventory-deduction-unified-preview";
+
+type ReceiptRow = InventoryDeductionPreviewData["receipts"][number];
+export type ReceiptEditLineRow = InventoryDeductionPreviewData["lines"][number];
+
+/** Same normalized identity the delta writer recomputes under its receipt lock. */
+export type ReceiptEditInventoryBasis = {
+  id: number;
+  ref: string | null;
+  parent: string | null;
+  item: string | null;
+  code: string | null;
+  quantity: number | null;
+  option: boolean;
+  excluded: boolean;
+  canceled: boolean;
+}[];
+
+export type ReceiptEditInventoryChange = {
+  refDetailId: string;
+  inventoryItemId: number;
+  mappingType: string;
+  mappingId: number | null;
+  recipeId: number | null;
+  posItemCode: string | null;
+  posItemName: string | null;
+  quantitySold: number;
+  deductQuantityPerUnit: number;
+  quantity: number;
+  mappingSnapshot: Record<string, unknown> | null;
+};
+
+const round = (value: number) => Number(value.toFixed(6));
+const numberOrNull = (value: unknown) =>
+  value === null || value === undefined || value === "" ? null : Number(value);
+
+export function getReceiptEditInventoryBasis(lines: ReceiptEditLineRow[]): ReceiptEditInventoryBasis {
+  return [...lines]
+    .sort((left, right) => Number(left.id) - Number(right.id))
+    .map((line) => ({
+      id: Number(line.id),
+      ref: line.ref_detail_id ?? null,
+      parent: line.parent_ref_detail_id ?? null,
+      item: line.item_id ?? null,
+      code: line.item_code ?? null,
+      quantity: numberOrNull(line.quantity),
+      option: line.is_option === true,
+      excluded: line.is_excluded === true,
+      canceled: line.is_canceled === true,
+    }));
+}
+
+function lineKey(line: Pick<ReceiptEditLineRow, "id" | "ref_detail_id">) {
+  return line.ref_detail_id ?? `line:${line.id}`;
+}
+
+function rawIdentity(raw: unknown) {
+  const value = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  return [
+    "ParentID", "InventoryItemAdditionID", "InventoryItemAdditionId", "AdditionID",
+    "AdditionId", "OptionID", "OptionId", "additionId",
+  ].map((key) => (value[key] == null ? null : String(value[key])));
+}
+
+function lineSignature(line: ReceiptEditLineRow) {
+  return JSON.stringify([
+    line.item_id ?? null, line.item_code ?? null, numberOrNull(line.quantity),
+    line.parent_ref_detail_id ?? null, line.is_option === true, line.is_excluded === true,
+    line.is_canceled === true, numberOrNull(line.ref_detail_type), numberOrNull(line.inventory_item_type),
+    rawIdentity(line.raw_json),
+  ]);
+}
+
+/** True when any line's inventory-relevant identity or quantity differs (custom lines included). */
+export function hasReceiptEditInventoryLineChange(
+  before: ReceiptEditLineRow[],
+  after: ReceiptEditLineRow[]
+) {
+  const signatures = (lines: ReceiptEditLineRow[]) =>
+    new Map(lines.filter((line) => line.is_excluded !== true).map((line) => [lineKey(line), lineSignature(line)]));
+  const left = signatures(before);
+  const right = signatures(after);
+  if (left.size !== right.size) return true;
+  for (const [key, signature] of left) if (right.get(key) !== signature) return true;
+  return false;
+}
+
+/**
+ * Gross deductions of one receipt version under today's catalog. Applied history and stock are
+ * deliberately ignored: the edit delta is after - before, never a reconciliation with the past.
+ */
+function grossDeductions(
+  receipt: ReceiptRow,
+  lines: ReceiptEditLineRow[],
+  catalog: InventoryDeductionCatalog
+) {
+  const preview = evaluateInventoryDeductionPreview(
+    { businessDateFrom: receipt.business_date, businessDateTo: receipt.business_date },
+    {
+      receipts: [receipt],
+      lines,
+      ...catalog,
+      inventoryRows: catalog.inventoryRows.map((row) => ({ ...row, quantity: null })),
+      payments: [],
+      appliedDeductions: [],
+      settledReceiptIds: [],
+    },
+    { receiptLocalStock: true }
+  );
+  return preview.receipts[0]?.lines ?? [];
+}
+
+export function buildReceiptEditInventoryDelta(input: {
+  receipt: ReceiptRow;
+  beforeLines: ReceiptEditLineRow[];
+  afterLines: ReceiptEditLineRow[];
+  catalog: InventoryDeductionCatalog;
+}) {
+  const basis = getReceiptEditInventoryBasis(input.beforeLines);
+  const changedKeys = new Set<string>();
+  const beforeByKey = new Map(input.beforeLines.filter((line) => line.is_excluded !== true).map((line) => [lineKey(line), line]));
+  const afterByKey = new Map(input.afterLines.filter((line) => line.is_excluded !== true).map((line) => [lineKey(line), line]));
+  for (const key of new Set([...beforeByKey.keys(), ...afterByKey.keys()])) {
+    const left = beforeByKey.get(key);
+    const right = afterByKey.get(key);
+    if (!left || !right || lineSignature(left) !== lineSignature(right)) changedKeys.add(key);
+  }
+  if (changedKeys.size === 0) return { basis, changes: [] as ReceiptEditInventoryChange[], blockedReason: null };
+
+  const totals = new Map<string, ReceiptEditInventoryChange>();
+  let blockedReason: string | null = null;
+  for (const [sign, lines] of [[-1, input.beforeLines], [1, input.afterLines]] as const) {
+    for (const line of grossDeductions(input.receipt, lines, input.catalog)) {
+      const key = line.refDetailId ?? `line:${line.receiptLineId}`;
+      // A changed line (or a line under a changed parent) whose effect is undeterminable fails
+      // the whole delta instead of being counted as zero.
+      const parentChanged = line.parentRefDetailId ? changedKeys.has(line.parentRefDetailId) : false;
+      if (!blockedReason && (changedKeys.has(key) || parentChanged)) {
+        blockedReason = getInventoryBlockingLineReason(line, input.receipt);
+      }
+      for (const deduction of line.deductions) {
+        const totalKey = [key, deduction.inventoryItemId, line.mappingId ?? "", deduction.recipeId ?? ""].join("|");
+        const current = totals.get(totalKey) ?? {
+          refDetailId: key,
+          inventoryItemId: deduction.inventoryItemId,
+          mappingType: line.mappingType ?? "direct",
+          mappingId: line.mappingId,
+          recipeId: deduction.recipeId,
+          posItemCode: line.posItemCode,
+          posItemName: line.itemName,
+          quantitySold: 0,
+          deductQuantityPerUnit: deduction.deductQuantityPerUnit,
+          quantity: 0,
+          mappingSnapshot: line.mappingSnapshot
+            ? {
+                ...line.mappingSnapshot,
+                recipeId: deduction.recipeId,
+                recipeVersion: deduction.recipeVersion,
+                inventoryItemId: deduction.inventoryItemId,
+                deductQuantityPerUnit: deduction.deductQuantityPerUnit,
+              }
+            : null,
+        };
+        current.quantity = round(current.quantity + sign * deduction.deductQuantity);
+        current.quantitySold = round(current.quantitySold + sign * line.quantitySold);
+        if (sign > 0) {
+          current.mappingType = line.mappingType ?? current.mappingType;
+          current.posItemCode = line.posItemCode;
+          current.posItemName = line.itemName;
+        }
+        totals.set(totalKey, current);
+      }
+    }
+  }
+
+  const changes = Array.from(totals.values())
+    .filter((change) => change.quantity !== 0)
+    .map((change) => ({ ...change, quantitySold: Math.abs(change.quantitySold) }))
+    .sort((left, right) =>
+      left.inventoryItemId - right.inventoryItemId || left.refDetailId.localeCompare(right.refDetailId)
+    );
+  return { basis, changes, blockedReason };
+}
