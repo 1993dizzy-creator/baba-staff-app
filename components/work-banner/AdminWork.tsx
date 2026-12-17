@@ -122,7 +122,7 @@ const summaryCopy = {
 } as const;
 
 const workSheetOutline = "M5 6h14v14H5z";
-const workSheetCheck = "m9 15 2 2 4-4";
+const workSheetCheck = "M9 15l2 2 4-4";
 const workIcons = {
   leave: <path d={`${workSheetOutline}M8 4v4m8-4v4M5 10h14${workSheetCheck}`} />,
   supplier: <path d="M4 20h16M6 20V6l7-2v16m0-12h5v12M9 9h1m-1 4h1m-1 4h1m6-5h1m-1 4h1" />,
