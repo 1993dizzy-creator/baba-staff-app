@@ -5,6 +5,49 @@ import { attendanceStubs, maintenanceFixture } from "./non-ledger-maintenance-br
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
+
+test("compact common banners keep failures, urgent work and controls visible at 320px", {
+  skip: !process.env.PLAYWRIGHT_MODULE_PATH,
+}, async () => {
+  const fixture = await maintenanceFixture("tests/compact-work-banner-fixture", {
+    "../tests/compact-work-banner-fixture": `const {createElement:h}=require("react");
+      const {WorkBannerGroup}=require("@/components/work-banner/WorkBannerGroup");
+      exports.default=()=>h(WorkBannerGroup,{lang:"vi",collapseExtraInfo:true,items:[
+        {id:"info",kind:"info",title:"Thông tin"},
+        {id:"extra",kind:"info",title:"Thông tin bổ sung"},
+        {id:"pending",kind:"pending",title:"Kiểm tra hồ sơ lưu giữ đang chờ xử lý",count:1200,
+          details:"Chi tiết hồ sơ cần xác minh",
+          sideAction:h("a",{href:"#details"},"Mở màn hình công việc")},
+        {id:"failure",kind:"failure",title:"Không thể kiểm tra công việc"},
+        {id:"urgent",kind:"urgent",title:"Sự cố vận hành khẩn cấp",
+          action:h("button",{onClick:()=>{window.qa.action=true}},"Xử lý sự cố")},
+      ]});`,
+  }, { css });
+  try {
+    const { page } = fixture;
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.evaluate(() => window.mount());
+    const banner = kind => page.locator(`[data-work-banner="${kind}"]`);
+    await banner("urgent").waitFor();
+    assert.equal(await banner("urgent").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(254, 242, 242)");
+    assert.equal(await banner("failure").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(254, 242, 242)");
+    assert.equal(await banner("pending").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
+    const details = banner("pending").getByText("Chi tiết hồ sơ cần xác minh");
+    assert.equal(await details.isVisible(), false);
+    await banner("pending").getByRole("button").press("Enter");
+    assert.equal(await details.isVisible(), true);
+    await banner("pending").getByRole("link").click();
+    assert.equal(new URL(page.url()).hash, "#details");
+    await banner("urgent").getByRole("button").click();
+    assert.equal(await page.evaluate(() => window.qa.action), true);
+    assert.equal(await page.getByText("Thông tin bổ sung", { exact: true }).isVisible(), false);
+    await page.getByRole("button", { name: "Xem thêm thông tin" }).click();
+    assert.equal(await page.getByText("Thông tin bổ sung", { exact: true }).isVisible(), true);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  } finally {
+    await fixture.close();
+  }
+});
 const stubs = {
   ...attendanceStubs,
   "@/lib/auth/client-session": "exports.attendanceFetch=(...args)=>window.qa.fetch(...args);",

@@ -40,7 +40,10 @@ test("leave work banner at 320px in KO and VI: exact target, stale result, scope
       await refresh();
       await settle(1, 0, 503);
       await failure.waitFor();
-      assert.match(await pending.innerText(), /3/);
+      assert.match(await failure.innerText(), /3/);
+      assert.equal(await pending.count(), 0);
+      assert.equal(await failure.getByRole("link", { name: label }).getAttribute("href"),
+        "/attendance/leave?date=2026-10-21&recordId=44");
       await refresh();
       await page.waitForFunction(() => window.qa.requests[2]);
       await page.evaluate(() => {

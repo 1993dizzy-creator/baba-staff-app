@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useId, useState } from "react";
-import { AdminLeavePendingBanner } from "@/components/attendance/LeavePendingBanner";
+import { useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -11,11 +11,13 @@ import { isInventoryPart } from "@/lib/inventory/parts";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
 import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth";
-import { WorkBanner } from "./WorkBanner";
+import { holidayGenerationHoldText } from "@/lib/text/work-banner";
+import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
+import styles from "./WorkBanner.module.css";
 
 const copy = {
   ko: {
-    title: "미처리 업무",
+    title: "업무 현황",
     directory: "업무 화면에서 확인",
     description: "아래 업무의 현재 상태는 각 화면에서 확인할 수 있습니다.",
     pos: "POS 재고 미차감", inventory: "입고 장부 업무", supplier: "거래처 등록대기",
@@ -24,7 +26,7 @@ const copy = {
     reserves: "준비금 확정대기", payroll: "급여 검토", holidays: "매장설정 → 공휴일 탭",
   },
   vi: {
-    title: "Việc chưa xử lý",
+    title: "Tình hình công việc",
     directory: "Xem tại màn hình nghiệp vụ",
     description: "Bạn có thể kiểm tra tình trạng hiện tại tại từng màn hình nghiệp vụ.",
     pos: "POS chưa trừ kho", inventory: "Ghi sổ phiếu nhập kho", supplier: "Nhà cung cấp chờ đăng ký",
@@ -67,6 +69,7 @@ type WorkLink = Exclude<keyof typeof copy.ko, "title" | "directory" | "descripti
 
 const summaryCopy = {
   ko: {
+    confirmed: (count: number) => `처리 필요 확인 · ${count}개 유형`,
     loading: "업무 확인 중",
     failed: "업무를 확인할 수 없습니다.",
     incomplete: "공휴일 원본이 불완전합니다.",
@@ -77,11 +80,12 @@ const summaryCopy = {
     open: "상세 보기",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
-    holidayRead: "공휴일 미준비 · 조회 전용",
-    holidayHold: "공휴일 생성기를 보완할 때까지 실제 생성을 보류합니다.",
+    holidayReady: "공휴일 준비",
+    readOnly: "조회 전용",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
   vi: {
+    confirmed: (count: number) => `Đã xác nhận cần xử lý · ${count} loại`,
     loading: "Đang kiểm tra công việc",
     failed: "Không thể kiểm tra công việc.",
     incomplete: "Dữ liệu gốc về ngày lễ chưa đầy đủ.",
@@ -92,13 +96,23 @@ const summaryCopy = {
     open: "Xem chi tiết",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
-    holidayRead: "Chưa chuẩn bị ngày lễ · Chỉ xem",
-    holidayHold: "Tạm hoãn tạo lịch cho đến khi hoàn tất việc cập nhật công cụ tạo ngày lễ.",
+    holidayReady: "Chuẩn bị ngày lễ",
+    readOnly: "Chỉ xem",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
 } as const;
 
+const workIcons = {
+  leave: <path d="M5 6h14v14H5zM8 4v4m8-4v4M5 10h14m-10 5 2 2 4-4" />,
+  supplier: <path d="M4 20h16M6 20V6l7-2v16m0-12h5v12M9 9h1m-1 4h1m-1 4h1m6-5h1m-1 4h1" />,
+  reserves: <><rect x="4" y="6" width="16" height="13" rx="2" /><path d="M4 10h16m-5 4h2" /></>,
+  bar: <path d="M5 5h14l-7 8-7-8Zm7 8v6m-4 0h8" />,
+  holidays: <path d="M5 6h14v14H5zM8 4v4m8-4v4M5 10h14m-10 4h6m-6 3h4" />,
+};
+
 type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; status: "ready" | "loading" | "failed" | "forbidden" | "unchecked" };
+type SummaryKey = typeof adminWorkKeys[number];
+type SummaryRow = { key: SummaryKey; work: WorkBannerContent; href?: string | null; unconfirmed?: boolean };
 
 function useAdminWorkSummary(scope: string) {
   const [read, setRead] = useState<SummaryRead>({ status: "loading" });
@@ -203,9 +217,10 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
 }) {
   const t = copy[lang];
   const status = summaryCopy[lang];
+  const leave = useAdminLeavePendingWork(lang);
   const read = useAdminWorkSummary(scope);
   const dates = useAdminWorkDates();
-  const dateMatches = (key: typeof adminWorkKeys[number], result: AdminWorkSummary) => {
+  const dateMatches = (key: SummaryKey, result: AdminWorkSummary) => {
     switch (key) {
       case "supplier": return true;
       case "reserves": return dates.reserveMonth === result.dates.reserveMonth;
@@ -213,38 +228,52 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
       case "holidays": return dates.holidayYear === result.dates.holidayYear;
     }
   };
-  const shown = new Set<WorkLink>();
-  const banners = adminWorkKeys.map(key => {
+  const rows = adminWorkKeys.map((key): SummaryRow | null => {
     const item = read.result?.work[key];
     const prior = read.previous?.work[key];
+    const title = key === "holidays" ? status.holiday : key === "bar" ? status.bar : t[key];
     const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
       (item?.status === "failed" || read.status === "failed")
       ? <div>{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
         timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
       }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
-    if (!item) return previous && <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]} description={previous} />;
+    if (!item) return previous && { key, work: { kind: "follow-up", title, description: previous } };
     if (item.status === "forbidden" || item.status === "out-of-season") return null;
     const holidayReadOnly = key === "holidays" && read.result?.holidayAccess === "read";
-    const title = key === "holidays"
-      ? `${holidayReadOnly ? status.holidayRead : status.holiday} · ${read.result?.dates.holidayYear}`
-      : key === "bar" ? status.bar : t[key];
-    if (read.result && !dateMatches(key, read.result)) return <WorkBanner key={key} lang={lang} kind="info" title={t[key]} description={status.unread} />;
-    if (item.status !== "ready") return <WorkBanner key={key} lang={lang} kind="follow-up" title={t[key]}
-      description={<>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</>} />;
-    if (item.count === 0) return null;
-    shown.add(key);
+    if (read.result && !dateMatches(key, read.result)) {
+      return { key, unconfirmed: true, work: { kind: "info", title, description: status.unread } };
+    }
+    if (item.status !== "ready") {
+      return { key, unconfirmed: true, work: { kind: "follow-up", title,
+        description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
+    }
+    const needsAction = item.count > 0 && !holidayReadOnly;
+    const holidayTitle = `${item.count > 0 ? title : status.holidayReady} · ${read.result?.dates.holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`;
     const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
-    return <WorkBanner key={key} lang={lang} kind={holidayReadOnly ? "info" : "pending"} title={title} count={holidayReadOnly ? undefined : item.count} countSuffix={status.units[key]}
-      description={key === "holidays" ? status.holidayHold : undefined}
-      action={href && <Link className="font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{status.open} · {t[key]}</Link>} />;
+    return { key, href, work: {
+      kind: needsAction ? "pending" : "info", title: key === "holidays" ? holidayTitle : title,
+      count: item.count, countSuffix: status.units[key],
+      description: key === "holidays" && item.count > 0 ? holidayGenerationHoldText[lang] : undefined,
+    } };
   });
-  return <section aria-labelledby={headingId} className="mb-4 min-w-0 space-y-2">
-    <h2 id={headingId} className="m-0 text-sm font-bold text-slate-900">{t.title}</h2>
-    <AdminLeavePendingBanner />
-    {read.status !== "ready" && <WorkBanner lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
-    {banners}
+  const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
+    rows.filter(row => row && row.key !== "holidays" && row.work.kind === "pending").length;
+  const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
+  return <section aria-labelledby={headingId} className={styles.card}>
+    <header className={styles.cardHeader}>
+      <h2 id={headingId}>{t.title}</h2>
+      {(confirmedTypes > 0 || !hasUnconfirmedWork) && <p>{status.confirmed(confirmedTypes)}</p>}
+    </header>
+    {leave && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
+    {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
+    {rows.map(row => row && <WorkBanner key={row.key} row lang={lang} {...row.work}
+      icon={row.work.count != null ? workIcons[row.key] : undefined}
+      sideAction={row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
+        {status.open} <span aria-hidden="true">›</span>
+      </Link>} />)}
     <WorkBanner
       kind="info"
+      row
       lang={lang}
       title={t.directory}
       details={<>
@@ -252,7 +281,7 @@ function AdminWorkSection({ scope, headingId, lang, links }: {
         <ul className="m-0 grid list-none gap-2 p-0 sm:grid-cols-2">
           {(Object.keys(links) as WorkLink[]).map(key => {
             const href = links[key];
-            return href && !shown.has(key) && <li key={key} className="min-w-0">
+            return href && !rows.some(row => row?.key === key && row.href) && <li key={key} className="min-w-0">
               <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{t[key]}</Link>
             </li>;
           })}

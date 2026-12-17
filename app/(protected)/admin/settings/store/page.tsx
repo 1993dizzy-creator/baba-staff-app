@@ -11,6 +11,7 @@ import NotificationSettingsTab from "@/components/notifications/NotificationSett
 import { getUser } from "@/lib/supabase/auth";
 import { isOwnerOrMasterRole } from "@/lib/common/roles";
 import { notificationSettingsText } from "@/lib/text/notifications";
+import { holidayGenerationHoldText } from "@/lib/text/work-banner";
 import { useLanguage } from "@/lib/language-context";
 import { getVietnamDateParts } from "@/lib/common/business-time";
 import {
@@ -989,6 +990,7 @@ function HolidaysTab({ lang }: { lang: "ko" | "vi" }) {
 }
 
 function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId: number }) {
+  const holdNoticeId = useId();
   const t = copy[props.lang];
   const storeToday = getVietnamDateParts();
   const nextYear = storeToday.month >= 11 && storeToday.year < 2100 ? storeToday.year + 1 : null;
@@ -1216,6 +1218,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
       {reminderActive && reminderData ? (
         <WorkBanner lang={props.lang} kind={reminderData.capabilities.mutate ? "pending" : "info"}
           title={t.reminderTitle.replace("{year}", String(reminderData.year))}
+          description={nextYear !== year ? holidayGenerationHoldText[props.lang] : undefined}
           action={reminderData.capabilities.mutate ? (
             <button type="button" style={styles.smallPrimary} onClick={() => {
               selectYear(reminderData.year);
@@ -1281,8 +1284,9 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
               {year}
               {t.notPreparedSuffix}
             </p> : null}
+            <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p>
             {canMutate ? (
-              <button type="button" style={ui.button} onClick={() => setPrepareOpen(year)}>
+              <button type="button" style={ui.button} onClick={() => setPrepareOpen(year)} aria-describedby={holdNoticeId}>
                 {t.prepareButtonPrefix}
                 {year}
                 {t.prepareButtonSuffix}
@@ -1391,6 +1395,7 @@ function PrepareHolidayYearModal(props: {
   canSubmit: boolean;
   onPrepare: (tetOption: TetOption, nationalDayOption: NationalDayOption) => Promise<void>;
 }) {
+  const holdNoticeId = useId();
   const t = copy[props.lang];
   const choices = getVietnamHolidayChoices(props.year);
   const automaticHolidays = [
@@ -1491,6 +1496,7 @@ function PrepareHolidayYearModal(props: {
           </button>
         </div>
 
+        <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p>
         <div style={styles.modalActions}>
           <button
             type="button"
@@ -1504,6 +1510,7 @@ function PrepareHolidayYearModal(props: {
             type="button"
             style={{ ...ui.button, width: "auto", flex: 1 }}
             disabled={!canSubmit}
+            aria-describedby={holdNoticeId}
             onClick={submit}
           >
             {submitting ? t.prepareSaving : t.prepareSubmit}

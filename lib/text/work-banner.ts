@@ -16,3 +16,8 @@ export const workBannerText = {
     count: (value: number) => `${value} mục`,
   },
 } as const;
+
+export const holidayGenerationHoldText = {
+  ko: "공휴일 생성기를 보완할 때까지 실제 생성을 보류합니다.",
+  vi: "Tạm hoãn tạo lịch ngày lễ cho đến khi hoàn tất việc cập nhật công cụ tạo ngày lễ.",
+} as const;

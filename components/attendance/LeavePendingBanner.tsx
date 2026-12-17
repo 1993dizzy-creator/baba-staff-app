@@ -3,6 +3,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import type { WorkBannerContent } from "@/components/work-banner/WorkBanner";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { isValidAttendanceDate } from "@/lib/attendance/api-policy";
@@ -11,10 +12,16 @@ import { isAdmin } from "@/lib/supabase/auth";
 import { useLanguage } from "@/lib/language-context";
 
 const copy = {
-  ko: { title: (count: number) => `휴무 승인대기 ${count}건`, description: "확인이 필요한 휴무 신청이 있습니다.", open: "확인",
+  ko: { label: "휴무 승인대기", title: (count: number) => `휴무 승인대기 ${count}건`, unit: "건",
+    loading: "휴무 승인대기 확인 중", incomplete: "휴무 승인대기 응답이 불완전합니다.",
+    denied: "휴무 승인대기 조회 권한이 없습니다.",
+    description: "확인이 필요한 휴무 신청이 있습니다.", open: "확인",
     refresh: "새로고침", failure: "휴무 승인대기 현황을 조회하지 못했습니다.", unknown: "현재 건수 확인 불가",
     checked: "마지막 확인" },
-  vi: { title: (count: number) => `${count} đơn nghỉ chờ duyệt`, description: "Có đơn nghỉ cần được xem xét.", open: "Xem",
+  vi: { label: "Đơn nghỉ chờ duyệt", title: (count: number) => `${count} đơn nghỉ chờ duyệt`, unit: " đơn",
+    loading: "Đang kiểm tra đơn nghỉ chờ duyệt", incomplete: "Dữ liệu đơn nghỉ chờ duyệt chưa đầy đủ.",
+    denied: "Bạn không có quyền xem đơn nghỉ chờ duyệt.",
+    description: "Có đơn nghỉ cần được xem xét.", open: "Xem",
     refresh: "Tải lại", failure: "Không tải được danh sách đơn nghỉ chờ duyệt.", unknown: "Chưa xác minh số lượng hiện tại",
     checked: "Lần kiểm tra cuối" },
 } as const;
@@ -93,7 +100,6 @@ function useLeavePendingSummary(enabled: boolean) {
     allowed,
     scope,
     current: result?.read === read ? result.data : null,
-    previous: cached?.scope === scope ? cached : null,
     refresh: () => setRevision(value => value + 1),
   };
 }
@@ -110,9 +116,27 @@ export function SharedLeavePendingBanner({ children }: { children: ReactNode }) 
   </SharedSummary.Provider>;
 }
 
-export function AdminLeavePendingBanner() {
+export function useAdminLeavePendingWork(lang: keyof typeof copy): WorkBannerContent | null {
   const read = useContext(SharedSummary);
-  return read ? <LeavePendingView read={read} embedded /> : null;
+  if (!read?.allowed) return null;
+  const t = copy[lang];
+  if (!read.current) return { kind: "info", title: t.loading };
+  const { status, summary } = read.current;
+  if (status === "denied") return { kind: "info", title: t.denied };
+  const refresh = <button className="underline" type="button" onClick={read.refresh}>{t.refresh}</button>;
+  const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
+  if (status !== "ready" || !summary) return {
+    kind: "failure", title: status === "incomplete" ? t.incomplete : t.failure,
+    description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
+    action: refresh,
+  };
+  return {
+    kind: summary.count > 0 ? "pending" : "info", title: t.label, count: summary.count, countSuffix: t.unit,
+    sideAction: <Link href={leavePendingHref(summary.count > 0 ? summary : null)} prefetch={false} aria-label={`${t.open} · ${t.label}`}>{t.open} <span aria-hidden="true">›</span></Link>,
+    details: summary.count > 0 ? <div className="flex flex-wrap justify-between gap-2">
+      <span>{t.checked} {checkedAt}</span>{refresh}
+    </div> : undefined,
+  };
 }
 
 export function LeavePendingBanner() {
@@ -120,41 +144,33 @@ export function LeavePendingBanner() {
   return <LeavePendingView read={read} />;
 }
 
-function LeavePendingView({ read, embedded = false }: {
-  read: ReturnType<typeof useLeavePendingSummary>;
-  embedded?: boolean;
-}) {
-  const { lang } = useLanguage();
-  const t = copy[lang];
-  const { allowed, scope, refresh: retry } = read;
-  const current = read.current ?? (embedded ? null : read.previous);
-  if (!allowed || current?.status === "denied") return null;
-  const previous = read.previous?.summary;
-  if (embedded && !current) {
-    return <p role="status" className="m-0 pb-1 text-xs text-slate-600">
-      {lang === "ko" ? "휴무 승인대기 확인 중" : "Đang kiểm tra đơn nghỉ chờ duyệt"}
-    </p>;
-  }
-  if (!current || (current.status === "ready" && !current.summary?.count)) return null;
-  const summary = current.summary;
-  const checkedAt = (summary ?? previous)?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
+function leavePendingHref(summary: Summary | null) {
   const query = new URLSearchParams();
   if (summary?.date) query.set("date", summary.date);
   if (summary?.date && summary.recordId) query.set("recordId", String(summary.recordId));
-  const href = query.size ? `/attendance/leave?${query}` : "/attendance/leave";
+  return query.size ? `/attendance/leave?${query}` : "/attendance/leave";
+}
+
+function LeavePendingView({ read }: { read: ReturnType<typeof useLeavePendingSummary> }) {
+  const { lang } = useLanguage();
+  const t = copy[lang];
+  const { allowed, scope, refresh: retry } = read;
+  const current = read.current;
+  if (!allowed || !current || current.status === "denied" || (current.status === "ready" && !current.summary?.count)) return null;
+  const summary = current.summary;
+  const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
+  const open = <Link href={leavePendingHref(summary)} className="underline">{t.open}</Link>;
   const refresh = <button className="underline" type="button" onClick={retry}>{t.refresh}</button>;
-  return <div className={embedded ? undefined : "mx-auto w-full max-w-3xl px-3 pt-2"}>
+  return <div className="mx-auto w-full max-w-3xl px-3 pt-2">
     <WorkBannerGroup key={scope} lang={lang} items={[
       (current.status === "failed" || current.status === "incomplete") && {
         id: "leave-summary-failed", kind: "failure",
-        title: embedded && current.status === "incomplete"
-          ? (lang === "ko" ? "휴무 승인대기 응답이 불완전합니다." : "Dữ liệu đơn nghỉ chờ duyệt chưa đầy đủ.") : t.failure,
-        description: embedded && summary && checkedAt ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}`
-          : checkedAt ? `${t.checked} ${checkedAt}${summary?.count === 0 ? " · 0" : ""}` : t.unknown,
-        action: refresh },
-      (!embedded || current.status === "ready") && !!summary?.count && { id: "leave-pending", kind: "pending", title: t.title(summary.count),
+        title: current.status === "incomplete" ? t.incomplete : t.failure,
+        description: summary ? `${t.unknown} · ${t.checked} ${checkedAt} · ${t.title(summary.count)}` : t.unknown,
+        action: refresh, sideAction: summary?.count ? open : undefined },
+      current.status === "ready" && !!summary?.count && { id: "leave-pending", kind: "pending", title: t.title(summary.count),
         description: t.description,
-        sideAction: <Link href={href} prefetch={embedded ? false : undefined} className="underline">{t.open}</Link>,
+        sideAction: open,
         details: <div className="flex flex-wrap justify-between gap-2"><span>{t.checked} {checkedAt}</span>{refresh}</div> },
     ]} />
   </div>;

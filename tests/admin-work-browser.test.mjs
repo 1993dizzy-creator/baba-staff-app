@@ -24,7 +24,6 @@ async function dashboardFixture() {
       React.createElement("a",{...props,"data-prefetch":String(prefetch)},children);`,
     "@/lib/styles/ui": "exports.ui={pageBg:'#fff',card:{}};",
     "@/lib/language-context": "exports.useLanguage=()=>({lang:window.qa.lang,toggleLang:()=>{}});",
-    "@/components/Container": "module.exports=({children})=>children;",
     "@/components/BottomNav": "module.exports=()=>null;",
     "@/components/UserSessionRefresher": "module.exports=()=>null;",
     "@/components/notifications/NotificationBell": `module.exports=()=>require("react").createElement("a",{href:"/notifications"},"Bell");`,
@@ -63,7 +62,7 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
   const { page, close } = await dashboardFixture();
   try {
     await page.setViewportSize({ width: 320, height: 700 });
-    for (const [lang, role, regionName] of [["ko", "owner", "미처리 업무"], ["vi", "master", "Việc chưa xử lý"]]) {
+    for (const [lang, role, regionName] of [["ko", "owner", "업무 현황"], ["vi", "master", "Tình hình công việc"]]) {
       await page.reload();
       await open(page, { id: 1, role }, lang);
       const region = page.getByRole("region", { name: regionName });
@@ -101,7 +100,7 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
   try {
     const owner = { id: 1, role: "owner" };
     await open(page, owner);
-    const region = page.getByRole("region", { name: "미처리 업무" });
+    const region = page.getByRole("region", { name: "업무 현황" });
     const pending = region.locator('[data-work-banner="pending"]');
     const failure = region.locator('[data-work-banner="failure"]');
     await settle(page, 0, 3);
@@ -111,6 +110,7 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
     await settle(page, 1, 0, 503);
     await failure.getByText(/현재 건수 확인 불가.*마지막 확인.*3건/).waitFor();
     assert.equal(await pending.count(), 0);
+    assert.equal(await region.getByText("처리 필요 확인 · 0개 유형").count(), 0);
     assert.ok(await page.getByRole("heading", { name: "관리자 메뉴" }).isVisible());
     await failure.getByRole("button", { name: "새로고침" }).click();
     await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[2]);
@@ -127,6 +127,7 @@ test("admin home hides stale leave work on mutation, account round trips, scope 
     await failure.getByRole("button", { name: "새로고침" }).click();
     await settle(page, 5, 0, 403);
     await failure.waitFor({ state: "hidden" });
+    await region.getByText("휴무 승인대기 조회 권한이 없습니다.").waitFor();
     assert.equal(await pending.count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event("baba_leave_work_changed")));
     await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[6]);
@@ -140,7 +141,7 @@ test("management links respect role and part and summary only reads on valid adm
   const { page, close } = await dashboardFixture();
   try {
     await open(page, { id: 3, role: "manager", part: "bar" });
-    const region = page.getByRole("region", { name: "미처리 업무" });
+    const region = page.getByRole("region", { name: "업무 현황" });
     const expand = region.getByRole("button");
     const urls = () => region.getByRole("link").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
     await expand.click();
@@ -181,6 +182,41 @@ async function settleSummary(page, index, actor, counts, override = {}) {
     }));
   }, { index, summaryUrl, actor, counts, override });
 }
+
+test("one work card counts confirmed actionable types and keeps the eight other work links", options, async () => {
+  const { page, close } = await dashboardFixture();
+  try {
+    for (const [width, lang] of [[320, "vi"], [1280, "ko"]]) {
+      await page.reload();
+      await page.setViewportSize({ width, height: 800 });
+      await page.clock.setFixedTime(new Date("2026-12-13T12:00:00+07:00"));
+      const actor = { id: 1, role: "owner" };
+      await open(page, actor, lang);
+      const card = page.getByRole("region", { name: lang === "ko" ? "업무 현황" : "Tình hình công việc" });
+      await settle(page, 0, 3);
+      await settleSummary(page, 0, actor, [12, 0, 4, 1]);
+      await card.getByText(lang === "ko" ? "처리 필요 확인 · 3개 유형" : "Đã xác nhận cần xử lý · 3 loại").waitFor();
+      await card.getByText(lang === "ko" ? "0건 예정 배정" : "0 khoản phân bổ dự kiến").waitFor();
+      const directory = card.getByRole("button", { name: lang === "ko" ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ });
+      await directory.click();
+      const directoryLinks = card.locator(`[id="${await directory.getAttribute("aria-controls")}"]`).getByRole("link");
+      assert.equal(await directoryLinks.count(), 8);
+      assert.equal(await card.getByRole("link").count(), 13);
+      assert.ok(await card.evaluate(node => [...node.querySelectorAll("strong, a, button")]
+        .filter(element => element.getClientRects().length > 0)
+        .every(element => element.getBoundingClientRect().right <= innerWidth &&
+          (!element.clientWidth || element.scrollWidth <= element.clientWidth))));
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.map(row => row.url).sort()), [summaryUrl, leaveUrl]);
+    }
+    await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
+    await page.getByText("Work", { exact: true }).waitFor();
+    await settle(page, 1, 1);
+    await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
+    await settle(page, 2, 0);
+    await settleSummary(page, 1, { id: 1, role: "owner" }, [0, 0, 0, 0]);
+    await page.getByText("처리 필요 확인 · 0개 유형").waitFor();
+  } finally { await close(); }
+});
 
 test("integrated banners reject stale A-B-A replies and display prior values only after a fresh failed read", options, async () => {
   const { page, close } = await dashboardFixture();

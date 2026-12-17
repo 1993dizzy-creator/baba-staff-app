@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
+import { holidayGenerationHoldText } from "../lib/text/work-banner.ts";
 
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
 const stubs = {
@@ -81,6 +82,12 @@ for (const lang of ["ko", "vi"]) {
       await frame();
       assert.equal(await count(), 3);
       assert.equal(await page.getByRole("dialog").count(), 0);
+      const prepare = page.getByRole("button", { name: /2027년 공휴일 준비|Chuẩn bị ngày lễ năm 2027/ });
+      assert.equal(await prepare.getAttribute("aria-describedby"), await page.getByText(holidayGenerationHoldText[lang], { exact: true }).getAttribute("id"));
+      await prepare.click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText(holidayGenerationHoldText[lang], { exact: true }).waitFor();
+      assert.equal(await count(), 3);
       assert.equal(await page.getByText("Stale year", { exact: true }).count(), 0);
       const box = await banner.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= 320);

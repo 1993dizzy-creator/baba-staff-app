@@ -32,11 +32,13 @@ const icons: Record<WorkBannerKind, ReactNode> = {
 
 type Props = WorkBannerContent & {
   lang: WorkBannerLanguage;
+  row?: boolean;
+  icon?: ReactNode;
   ref?: Ref<HTMLDivElement>;
   "data-testid"?: string;
 };
 
-export function WorkBanner({ lang, kind, title, description, count, countSuffix, sideAction, action, details, announce, ref, "data-testid": testId }: Props) {
+export function WorkBanner({ lang, kind, title, description, count, countSuffix, sideAction, action, details, announce, row, icon, ref, "data-testid": testId }: Props) {
   const detailId = useId();
   const [expanded, setExpanded] = useState(false);
   const t = workBannerText[lang];
@@ -44,15 +46,16 @@ export function WorkBanner({ lang, kind, title, description, count, countSuffix,
   const hasDetails = details != null && details !== false;
 
   return (
-    <div ref={ref} className={styles.banner} data-work-banner={kind} data-testid={testId}>
+    <div ref={ref} className={row ? `${styles.banner} ${styles.row}` : styles.banner} data-work-banner={kind} data-testid={testId}>
       <svg className={styles.icon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"
         strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        {icons[kind]}
+        {icon ?? icons[kind]}
       </svg>
       <div className={styles.body}>
         <div className={styles.copy} role={announce} aria-atomic={announce ? true : undefined}>
           <span className={styles.srOnly}>{t[kind]}{" "}</span>
-          <strong className={styles.title}>{title}{count != null && count > 0 ? ` · ${countSuffix ? count + countSuffix : t.count(count)}` : ""}</strong>
+          <strong className={styles.title}>{title}{count != null && (row ? count >= 0 : count > 0)
+            ? <> · <span className={styles.count}>{countSuffix ? count + countSuffix : t.count(count)}</span></> : null}</strong>
           {description != null ? <div className={styles.description}>{description}</div> : null}
         </div>
         {action != null ? <div className={styles.actions}>{action}</div> : null}
