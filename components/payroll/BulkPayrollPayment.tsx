@@ -34,6 +34,7 @@ const copy = {
     split: "여러 날짜·계좌로 전액 지급", transfer: "지급 건", add: "지급 건 추가", remove: "제거",
     totals: "이번 기록의 계좌별 출금", residual: "반올림 잔차", residualReason: "잔차 근거", withdrawal: "출금액",
     actualTotal: "직원별 실제 지급 합계", withdrawalTotal: "실제 출금 합계", review: "최종 확인", edit: "입력 수정", save: "확인한 지급 기록 저장",
+    fullPayment: "저장하면 선택한 직원 모두의 급여가 지급완료로 기록됩니다. 잔여 미지급액을 남기는 부분 지급은 지원하지 않습니다.",
     noAccounts: "지급계좌를 불러올 수 없습니다.", invalid: "선택 직원의 전액 지급 내역과 차액 사유를 확인해주세요.",
     stale: "급여 계산 또는 지급 상태가 바뀌었습니다. 목록을 새로 불러와 확인해주세요.",
     closed: "마감된 장부월에 해당하는 지급일이 있습니다.", residualExists: "해당 날짜·계좌에 이미 기록된 잔차가 있습니다.",
@@ -51,6 +52,7 @@ const copy = {
     split: "Chi đủ qua nhiều ngày hoặc tài khoản", transfer: "Khoản chi", add: "Thêm khoản chi", remove: "Xóa",
     totals: "Tổng chi lần này theo tài khoản", residual: "Chênh lệch làm tròn", residualReason: "Căn cứ chênh lệch làm tròn", withdrawal: "Số tiền rút",
     actualTotal: "Tổng thực chi cho nhân viên", withdrawalTotal: "Tổng tiền rút thực tế", review: "Kiểm tra lần cuối", edit: "Sửa thông tin", save: "Lưu bản ghi đã kiểm tra",
+    fullPayment: "Khi lưu, tất cả nhân viên đã chọn sẽ được ghi nhận là đã chi trả đủ. Không hỗ trợ chi trả một phần còn số dư chưa trả.",
     noAccounts: "Không thể tải tài khoản chi.", invalid: "Kiểm tra các khoản chi đủ và lý do chênh lệch của nhân viên đã chọn.",
     stale: "Kết quả tính hoặc trạng thái chi đã thay đổi. Hãy tải lại danh sách.",
     closed: "Có ngày chi thuộc tháng sổ cái đã khóa.", residualExists: "Ngày và tài khoản này đã có chênh lệch làm tròn.",
@@ -313,6 +315,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
           {!readyToReview && chosen.length > 0 ? <p>{t.invalid}</p> : null}
         </fieldset> : null}
         {review || (!pendingId && outcome !== "saved" && chosen.length > 0) ? <section className={styles.summary} aria-label={t.totals}>
+          {review ? <p>{t.fullPayment}</p> : null}
           <p>{t.selected} {review?.payments.length ?? chosen.length} · {t.actualTotal} {formatVnd(totals.actual)}</p>
           {review ? <ul>{review.payments.map(payment => {
             const employee = employees.find(item => item.userId === payment.userId);

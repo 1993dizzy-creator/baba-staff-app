@@ -250,6 +250,59 @@ begin
   return v_result;
 end $$;
 
+-- Keep the allocation-aware cancellation and its lock order. A residual is
+-- included in batch company cost even when the cash projector clears a group,
+-- so refuse an orphaned residual or a nonpositive group before changing rows.
+do $cancel_residual$
+declare
+  v_definition text := replace(pg_get_functiondef('public.payroll_cancel_employee_payment_v3(bigint,bigint,text,bigint)'::regprocedure), E'\r\n', E'\n');
+  v_anchor text := '  v_result := public.payroll_cancel_employee_payment_v2(';
+  v_guard text := $guard$
+  if nullif(btrim(p_reason), '') is not null
+     and exists (select 1 from public.payroll_payment_batches b where b.id = p_run_id and b.status = 'paying')
+     and exists (
+       with residual_groups as (
+         select r.id, r.payment_date, r.fund_account_id, r.amount
+         from public.payroll_payment_group_residuals r
+         join jsonb_array_elements(v_group_list) as touched(scope)
+           on (r.payment_date, r.fund_account_id) = ((touched.scope->>'d')::date, (touched.scope->>'f')::bigint)
+         where r.payroll_batch_id = p_run_id
+       ), paid_lines as (
+         -- Match the projector: active allocations replace the primary payment.
+         select r.id residual_id, p.id payment_id, p.actual_paid_amount amount
+         from residual_groups r
+         join public.payroll_employee_payments p on p.payroll_batch_id = p_run_id
+           and (p.payment_date, p.fund_account_id) = (r.payment_date, r.fund_account_id)
+         where p.payment_status = 'paid' and p.actual_paid_amount > 0
+           and not exists (select 1 from public.payroll_employee_payment_allocations a
+             where a.employee_payment_id = p.id and a.status = 'active')
+         union all
+         select r.id, p.id, a.amount
+         from residual_groups r
+         join public.payroll_employee_payment_allocations a on a.payroll_batch_id = p_run_id
+           and (a.payment_date, a.fund_account_id) = (r.payment_date, r.fund_account_id)
+         join public.payroll_employee_payments p on p.id = a.employee_payment_id
+         where a.status = 'active' and p.payment_status = 'paid'
+       )
+       select 1 from residual_groups r join paid_lines l on l.residual_id = r.id
+       group by r.id, r.amount
+       having bool_or(l.payment_id = v_payment_id)
+         and (count(*) filter (where l.payment_id <> v_payment_id) = 0
+           or coalesce(sum(l.amount) filter (where l.payment_id <> v_payment_id), 0) + r.amount <= 0)
+     )
+  then raise exception 'PAYROLL_CANCEL_RESIDUAL_CONFLICT' using errcode = '55000'; end if;
+
+$guard$;
+begin
+  if length(v_definition) - length(replace(v_definition, v_anchor, '')) <> length(v_anchor)
+     or strpos(v_definition, 'perform public.payroll_lock_months_v1(') = 0
+     or strpos(v_definition, 'into v_group_list') = 0
+     or strpos(v_definition, 'perform public.payroll_lock_months_v1(') >= strpos(v_definition, 'into v_group_list')
+     or strpos(v_definition, 'into v_group_list') >= strpos(v_definition, v_anchor)
+  then raise exception 'PAYROLL_CANCEL_RESIDUAL_SHAPE_MISMATCH'; end if;
+  execute replace(v_definition, v_anchor, v_guard || v_anchor);
+end $cancel_residual$;
+
 revoke execute on all functions in schema payroll_payment_private from public, anon, authenticated, service_role;
 revoke all on function public.payroll_pay_bulk_v1(date,jsonb,jsonb,jsonb,bigint,text,jsonb,bigint,uuid,text)
   from public, anon, authenticated, service_role;

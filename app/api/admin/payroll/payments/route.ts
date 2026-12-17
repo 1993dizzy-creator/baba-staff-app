@@ -13,6 +13,7 @@ const validId=(value:unknown)=>{const id=Number(value);return Number.isSafeInteg
 const validFundAccountId=(value:unknown)=>typeof value==="number"&&Number.isSafeInteger(value)&&value>0?value:null;
 const validDate=(value:unknown)=>typeof value==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(value)?value:null;
 function fail(message:string){
+  if(message.includes("PAYROLL_CANCEL_RESIDUAL_CONFLICT"))return payrollJson({ok:false,code:"PAYROLL_CANCEL_RESIDUAL_CONFLICT"},409);
   if(message.includes("PAYROLL_BATCH_TARGET_MISMATCH"))return payrollJson({ok:false,code:"PAYROLL_BATCH_TARGET_MISMATCH"},409);
   if(message.includes("PAYROLL_INVALID_PAYMENT_REQUEST"))return payrollJson({ok:false,code:"INVALID_PAYMENT"},400);
   if(message.includes("FIRST_MONTH_POLICY_REVIEW_REQUIRED"))return payrollJson({ok:false,code:"FIRST_MONTH_POLICY_REVIEW_REQUIRED"},409);

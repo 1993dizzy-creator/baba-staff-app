@@ -38,7 +38,7 @@ const bulk = (db, targets, payments, { residuals = [], actor = 1, id = randomUUI
 
 async function saved(db) {
   return { ...await state(db), ...Object.fromEntries(await Promise.all(
-    ['payroll_employee_payment_allocations', 'payroll_payment_group_residuals', 'payroll_bulk_payment_requests']
+    ['payroll_employee_payment_allocations', 'payroll_payment_group_residuals', 'payroll_bulk_payment_requests', 'ledger_month_closures']
       .map(async table => [table, (await db.query(`select * from ${table} order by 1`)).rows]),
   )) };
 }
@@ -96,11 +96,52 @@ test('partial roster, split in full over accounts and dates, additional group le
     const cancelled = await saved(db);
     assert.ok(cancelled.payroll_employee_payment_allocations.every(row => row.status === 'cancelled'));
     assert.equal(movementSum(cancelled), -(amount+1));
+    assert.equal(Number(cancelled.payroll_payment_batches[0].actual_company_cost_total), amount+1);
+    assert.deepEqual(cancelled.payroll_payment_group_residuals,before.payroll_payment_group_residuals);
     assert.equal((await pay(db,c.id,targets)).status, 'paying', 'legacy unsplit payment still works');
     assert.equal((await pay(db,a.id,targets)).status, 'completed', 'cancelled allocations do not shadow later payment');
     assert.equal((await saved(db)).ledger_transactions.filter(t=>t.source_type==='payroll_completed_batch').length,1);
   } finally { await db.close(); }
 });
+
+test('last paid employee cannot leave a positive residual in one leg of a split payment', async () => {
+  const db = await setup();
+  try {
+    const a=await newEmployee(db,'orphan-a'), b=await newEmployee(db,'orphan-b'), c=await newEmployee(db,'orphan-c');
+    const targets=roster([a,b,c]);
+    await bulk(db,targets,[
+      await payment(db,a,amount,[allocation(1000000),allocation(amount-1000000,nextDate,2)]),
+      await payment(db,b),
+    ],{residuals:[residual(1,nextDate,2)]});
+    await closeMonth(db);
+    const before=await saved(db);
+    assert.equal(movementSum(before),-(2*amount+1));
+    assert.equal(Number(before.payroll_payment_batches[0].actual_company_cost_total),2*amount+1);
+    await assert.rejects(cancel(db,a.id),/PAYROLL_CANCEL_RESIDUAL_CONFLICT/);
+    assert.deepEqual(await saved(db),before, 'both split legs and the existing closed snapshot stay intact');
+  } finally { await db.close(); }
+});
+
+for (const rounding of [-500,-501]) {
+  test(`cancellation rejects ${rounding+500 === 0 ? 'zero' : 'negative'} group withdrawal when a paid employee remains`, async () => {
+    const db=await setup();
+    try {
+      const a=await newEmployee(db,'negative-a'), b=await newEmployee(db,'negative-b'), c=await newEmployee(db,'negative-c');
+      const targets=roster([a,b,c]);
+      const original=await bulk(db,targets,[await payment(db,a),await payment(db,b,500)],{residuals:[residual(rounding)]});
+      assert.deepEqual(groups(original),[['created',amount+500+rounding]]);
+      const before=await saved(db);
+      await assert.rejects(cancel(db,a.id),/PAYROLL_CANCEL_RESIDUAL_CONFLICT/);
+      assert.deepEqual(await saved(db),before);
+      const cancelled=await cancel(db,b.id);
+      assert.deepEqual(groups(cancelled),[['rebooked',amount+rounding]]);
+      const after=await saved(db);
+      assert.equal(movementSum(after),-(amount+rounding));
+      assert.equal(Number(after.payroll_payment_batches[0].actual_company_cost_total),amount+rounding);
+      assert.deepEqual(after.payroll_payment_group_residuals,before.payroll_payment_group_residuals);
+    } finally { await db.close(); }
+  });
+}
 
 test('validation, leg failure and second ledger projection failure roll back the whole request', async () => {
   const db = await setup();
