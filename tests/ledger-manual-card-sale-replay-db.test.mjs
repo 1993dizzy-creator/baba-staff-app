@@ -13,6 +13,14 @@ const rows = async (db, sql, args) => (await db.query(sql, args)).rows;
 const pair = lines => lines.map(line => [Number(line.transactionId), Number(line.allocatedAmount)]);
 const closedMonth = async (db, month) =>
   db.query("insert into ledger_month_closures(month,summary_snapshot) values($1,'{}')", [month]);
+const sheetSales = [
+  { id: 6167, date: '2026-12-04', amount: 14681200, cell: 'J66', posId: 5691, posAmount: 2073800,
+    memo: 'Owner 승인 · GPT 12월!J66 조대표 매장 이용대금 개인 카드결제 · 시트 16755000 - POS #5691 2073800 = 14681200 VND · POS 외 영업수입 · 카드 정산대기 · 입금 미배분 · 시각 미상 정오 기장 · POS 보완 시 중복 확인' },
+  { id: 6168, date: '2026-12-14', amount: 11550000, cell: 'J217', posId: 5988, posAmount: 5803200,
+    memo: 'Owner 승인 · GPT 12월!J217 조대표 매장 이용대금 개인 카드결제 · 시트 17353200 - POS #5988 5803200 = 11550000 VND · POS 외 영업수입 · 카드 정산대기 · 입금 미배분 · 시각 미상 정오 기장 · POS 보완 시 중복 확인' },
+];
+const sheetEvidence = row => `BABA-SHEET:2026-12!${row.cell}`;
+const sheetKey = row => `baba-sheet-202612-${row.cell}-card-delta`;
 
 async function installBaseline(db) {
   await db.exec(read('20261001193526_auto_finalize_closed_month_card_fees'));
@@ -42,6 +50,15 @@ async function sale(db, id, date, amount, source = 'pos_sales_daily_payment', ac
       case when $4<>'manual' then md5($2::text) end,case when $4<>'manual' then now() end)`, [id,date,amount,source,category]);
   await db.query(`insert into ledger_movements(transaction_id,fund_account_id,amount)
     select $1,id,$2 from ledger_fund_accounts where code=$3`, [id,amount,account]);
+}
+
+async function seedSheetSales(db) {
+  for (const row of sheetSales) {
+    await sale(db, row.posId, row.date, row.posAmount);
+    await sale(db, row.id, row.date, row.amount, 'manual');
+    await db.query('update ledger_transactions set source_key=$2,memo=$3 where id=$1',
+      [row.id, sheetKey(row), row.memo]);
+  }
 }
 
 async function financialState(db) {
@@ -77,28 +94,42 @@ test('December FIFO preserves vouchers and protected October/November accounting
     assert.equal((await call(db, 'ledger_confirm_card_fee_month_v1', ['2026-11-01','November fee',1])).status, 'confirmed');
     await closedMonth(db, '2026-11-01');
 
-    for (const [id,date,amount,source] of [
-      [5655,'2026-12-02',15238458], [5691,'2026-12-03',2073800],
-      [6167,'2026-12-04',14681200,'manual'], [5721,'2026-12-05',7097600], [5743,'2026-12-06',7000000],
-      [6168,'2026-12-14',11550000,'manual'], [6020,'2026-12-15',5000000], [6037,'2026-12-16',9168200],
-    ]) await sale(db,id,date,amount,source);
+    await seedSheetSales(db);
+    for (const [id,date,amount] of [
+      [5655,'2026-12-02',15238458], [5721,'2026-12-05',7097600], [5743,'2026-12-06',11204804],
+      [5800,'2026-12-08',22224983], [6020,'2026-12-15',23783333], [6037,'2026-12-16',9168200],
+    ]) await sale(db,id,date,amount);
     await db.exec("select setval(pg_get_serial_sequence('ledger_card_reconciliations','id'),99)");
-    for (const [day,amount] of [[8,500000],[9,700000],[10,600000],[12,900000],[14,6000000],[15,4300000],[16,4597345]]) {
-      assert.equal((await autoDeposit(db, amount, `2026-12-${String(day).padStart(2,'0')}`)).status, 'created');
+    const existingDeposits = [[8,7402804],[9,2772035],[10,4003129],[11,12394031],[14,20408988],[15,14902154],[16,6730524]];
+    for (const [index, [day,amount]] of existingDeposits.entries()) {
+      const result = await autoDeposit(db, amount, `2026-12-${String(day).padStart(2,'0')}`);
+      assert.equal(result.status, 'created', JSON.stringify(result));
+      assert.equal(result.reconciliationId, 100 + index);
     }
     const preInstall = await financialState(db);
     await db.exec(read(migration));
     assert.deepEqual(await financialState(db), preInstall, 'migration never changes accounting rows');
-    assert.equal((await verification(db,6167,'terminal batch A')).status, 'verified');
-    assert.equal((await verification(db,6168,'terminal batch B')).status, 'verified');
+    for (const row of sheetSales) {
+      const [source] = await rows(db, 'select ledger_revenue_private.known_pos_reference(business_date,memo) as flagged from ledger_transactions where id=$1', [row.id]);
+      assert.equal(source.flagged, true, 'the common helper still flags the exact production memo');
+      assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'verified');
+    }
     const before = await financialState(db);
+    assert.deepEqual(before.transactions, preInstall.transactions, 'verification does not edit either memo or source voucher');
+    assert.deepEqual(before.movements, preInstall.movements);
+    assert.deepEqual(before.audits.filter(audit => audit.action === 'manual_card_sale_verified').map(audit => audit.after_snapshot.sheetDelta),
+      sheetSales.map(row => ({
+        sheetMonth: '2026-12', sheetCell: row.cell, posLedgerTransactionId: row.posId,
+        posLedgerGross: row.posAmount, sheetGross: row.posAmount + row.amount, cardDelta: row.amount,
+      })));
     const clearing = await balance(db, 'card_clearing');
     const bank = await balance(db, 'baba_corporate_bank');
     assert.equal((await autoDeposit(db,42893058,'2026-12-07')).status, 'card_fifo_preview_required');
     const preview = await replay(db);
     assert.equal(preview.status, 'preview', JSON.stringify(preview));
     assert.deepEqual(pair(preview.changes[0].after), [[5655,15238458],[5691,2073800],[6167,14681200],[5721,7097600],[5743,3802000]]);
-    assert.deepEqual(preview.changes.slice(1).map(change => change.reconciliationId), [100,101,102,103,104,105,106]);
+    assert.deepEqual(preview.changes.slice(1).map(change => [change.reconciliationId, Number(change.depositAmount)]),
+      existingDeposits.map(([, amount], index) => [100 + index, amount]));
     assert.deepEqual(await financialState(db), before, 'preview has no effects');
     assert.equal((await replay(db, '0'.repeat(64))).status, 'stale_card_fifo_preview');
     assert.deepEqual(await financialState(db), before);
@@ -136,6 +167,61 @@ test('December FIFO preserves vouchers and protected October/November accounting
     assert.equal((await cancel(db, applied.reconciliationId)).status, 'card_fifo_later_deposits');
     assert.equal((await verification(db, 6167, null, false)).status, 'card_sale_allocated');
     assert.deepEqual(await financialState(db),after);
+  } finally { await db.close(); }
+});
+
+test('sheet evidence rejects receipt references, invalid ledger operands, and ambiguous equations', async () => {
+  const db = await database();
+  try {
+    await installBaseline(db);
+    await seedSheetSales(db);
+    await db.exec(read(migration));
+    const [row, other] = sheetSales;
+    await sale(db, 7000, row.date, row.posAmount, 'manual');
+    const equation = '시트 16755000 - POS #5691 2073800 = 14681200 VND';
+    const withFormula = text => row.memo.replace(equation, text);
+    for (const [memo, label] of [
+      [withFormula('시트 16755001 - POS #5691 2073800 = 14681200 VND'), 'wrong arithmetic'],
+      [withFormula('시트 16755001 - POS #5691 2073801 = 14681200 VND'), 'balanced arithmetic with a false POS amount'],
+      [withFormula('시트 20484400 - POS #5988 5803200 = 14681200 VND'), 'balanced arithmetic from another business date'],
+      [withFormula('시트 16755000 - POS #7000 2073800 = 14681200 VND'), 'manual voucher used as POS'],
+      [withFormula('시트 16755000 - POS #7999 2073800 = 14681200 VND'), 'unknown voucher'],
+      [withFormula('시트 16755000 - POS receipt #5691 2073800 = 14681200 VND'), 'receipt marker in place of a ledger operand'],
+      [row.memo + ' · POS #880000', 'additional POS marker'],
+      [row.memo + ' · CUKCUK invoice: paid-note', 'explicit receipt marker'],
+      [row.memo + ` · ${equation}`, 'two equations'],
+      [row.memo.replace('12월!J66', '12월!J67'), 'wrong sheet cell'],
+      [row.memo.replace('12월!J66', '11월!J66'), 'wrong sheet month'],
+      [row.memo.replace('12월!J66', '12월!J66 12월!J217'), 'two cited cells'],
+    ]) {
+      await db.query('update ledger_transactions set memo=$2 where id=$1', [row.id,memo]);
+      assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', label);
+    }
+    await db.query('update ledger_transactions set memo=$2 where id=$1', [row.id,row.memo]);
+    assert.equal((await verification(db,row.id,'BABA-SHEET:2026-12!J67')).status, 'possible_pos_duplicate');
+
+    await db.query("update ledger_transactions set source_key='pos:2026-12-04:cash' where id=$1", [row.posId]);
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', 'wrong POS bucket');
+    await db.query("update ledger_transactions set source_key='pos:2026-12-04:card' where id=$1", [row.posId]);
+
+    await db.exec(`insert into pos_sales_receipts(id,business_date,ref_no,final_amount,payment_status,is_canceled)
+      values(90001,'2026-12-04','5691',200,3,false),
+            (90002,'2026-12-04','CARDRECEIPT777',14681200,3,false)`);
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', 'short receipt reference collides');
+    await db.exec('delete from pos_sales_receipts where id=90001');
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', 'same amount paid POS receipt');
+    await db.exec('update pos_sales_receipts set final_amount=200 where id=90002');
+    await db.query('update ledger_transactions set memo=$2 where id=$1', [row.id,row.memo + ' · 근거 CARDRECEIPT777']);
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', 'receipt reference outside equation');
+    await db.query('update ledger_transactions set memo=$2 where id=$1', [row.id,row.memo]);
+    await db.query(`update ledger_transactions set source_snapshot=jsonb_build_object('payments',
+      jsonb_build_array(jsonb_build_object('paymentAmount',$2::numeric))) where id=$1`, [row.posId,row.amount]);
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'possible_pos_duplicate', 'same amount POS card payment');
+    await db.query("update ledger_transactions set source_snapshot='{}' where id=$1", [row.posId]);
+    assert.deepEqual(await rows(db, 'select * from ledger_card_private.manual_sales'), []);
+    assert.equal((await verification(db,row.id,sheetEvidence(row))).status, 'verified');
+    assert.equal((await verification(db,other.id,sheetEvidence(row))).status, 'duplicate_card_evidence');
+    assert.equal((await verification(db,other.id,sheetEvidence(other))).status, 'verified');
   } finally { await db.close(); }
 });
 

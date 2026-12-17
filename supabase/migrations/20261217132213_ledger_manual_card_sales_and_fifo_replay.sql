@@ -29,6 +29,69 @@ begin
   perform pg_advisory_xact_lock(hashtext('ledger_card_clearing_balance'));
 end $$;
 
+-- Interpret the sheet delta as typed fields. Every other memo segment remains
+-- subject to the shared POS-reference check, and the numeric operand must resolve
+-- to a canonical same-day card ledger posting.
+create function ledger_card_private.sheet_card_delta(p_tx public.ledger_transactions, p_evidence text) returns jsonb
+language plpgsql stable set search_path = pg_catalog, public as $$
+declare
+  v_sheet_month text := to_char(p_tx.business_date, 'YYYY-MM');
+  v_source text[] := regexp_match(p_tx.source_key, '^baba-sheet-([0-9]{6})-([A-Z]{1,3}[1-9][0-9]{0,6})-card-delta$');
+  v_segment text;
+  v_formula text[];
+  v_citation text[];
+  v_match text[];
+  v_pos_id bigint;
+begin
+  if v_source is null or v_source[1] <> replace(v_sheet_month, '-', '')
+     or p_evidence is distinct from ('baba-sheet:' || v_sheet_month || '!' || lower(v_source[2])) then
+    return null;
+  end if;
+
+  foreach v_segment in array string_to_array(coalesce(p_tx.memo, ''), '·') loop
+    v_segment := btrim(v_segment);
+    v_match := regexp_match(v_segment, '^시트 ([1-9][0-9]{0,14}) - POS #([1-9][0-9]{0,17}) ([1-9][0-9]{0,14}) = ([1-9][0-9]{0,14}) VND$');
+    if v_match is not null then
+      if v_formula is not null then return null; end if;
+      v_formula := v_match;
+    else
+      if ledger_revenue_private.known_pos_reference(p_tx.business_date, v_segment) then return null; end if;
+      v_match := regexp_match(v_segment, '^GPT (1[0-2]|[1-9])월!([A-Z]{1,3}[1-9][0-9]{0,6})([[:space:]]|$)');
+      if v_match is not null then
+        if v_citation is not null or (select count(*) from regexp_matches(v_segment, '[0-9]월![A-Za-z]+[0-9]', 'g')) <> 1 then
+          return null;
+        end if;
+        v_citation := v_match;
+      elsif v_segment ~ '[0-9]월![A-Za-z]+[0-9]' then
+        return null;
+      end if;
+    end if;
+  end loop;
+
+  if v_citation is null or v_formula is null or v_citation[2] <> v_source[2]
+     or v_citation[1]::int <> extract(month from p_tx.business_date)
+     or v_formula[4]::numeric <> p_tx.amount
+     or v_formula[1]::numeric - v_formula[3]::numeric <> p_tx.amount then
+    return null;
+  end if;
+  v_pos_id := v_formula[2]::bigint;
+  if not exists (
+    select 1 from public.ledger_transactions pos
+    where pos.id = v_pos_id and pos.status = 'confirmed' and pos.type = 'sales'
+      and pos.source_type = 'pos_sales_daily_payment' and pos.business_date = p_tx.business_date
+      and pos.source_key = 'pos:' || to_char(p_tx.business_date, 'YYYY-MM-DD') || ':card'
+      and pos.amount = v_formula[3]::numeric and pos.economic_effect_sign = 1 and pos.correction_of_id is null
+  ) or exists (
+    select 1 from public.pos_sales_receipts r
+    where r.business_date = p_tx.business_date and (r.id = v_pos_id
+      or v_formula[2] in (ledger_revenue_private.normalized_evidence(r.ref_id), ledger_revenue_private.normalized_evidence(r.ref_no)))
+  ) then return null; end if;
+
+  return jsonb_build_object('sheetCell', v_source[2], 'sheetMonth', v_sheet_month,
+    'sheetGross', v_formula[1]::numeric, 'posLedgerTransactionId', v_pos_id,
+    'posLedgerGross', v_formula[3]::numeric, 'cardDelta', p_tx.amount);
+end $$;
+
 create function public.ledger_verify_manual_card_sale_v1(
   p_transaction_id bigint, p_evidence text, p_verified boolean, p_reason text, p_actor_user_id bigint
 ) returns jsonb
@@ -37,6 +100,7 @@ declare
   v_tx public.ledger_transactions%rowtype;
   v_registration ledger_card_private.manual_sales%rowtype;
   v_motion jsonb;
+  v_sheet_delta jsonb;
   v_month date;
   v_evidence text := ledger_revenue_private.normalized_evidence(p_evidence);
   v_reason text := nullif(btrim(p_reason), '');
@@ -98,9 +162,13 @@ begin
     select 1 from public.ledger_fund_accounts
     where id = (v_motion->>'to')::bigint and is_active and code = 'card_clearing' and type = 'card_clearing'
   ) then return jsonb_build_object('status', 'invalid_card_movement'); end if;
+  if v_tx.source_key ~* '^baba-sheet-.*-card-delta$' or v_evidence like 'baba-sheet:%' then
+    v_sheet_delta := ledger_card_private.sheet_card_delta(v_tx, v_evidence);
+    if v_sheet_delta is null then return jsonb_build_object('status', 'possible_pos_duplicate'); end if;
+  end if;
   if ledger_revenue_private.known_pos_reference(v_tx.business_date, v_evidence)
      or ledger_revenue_private.known_pos_reference(v_tx.business_date, v_tx.source_key)
-     or ledger_revenue_private.known_pos_reference(v_tx.business_date, v_tx.memo)
+     or (v_sheet_delta is null and ledger_revenue_private.known_pos_reference(v_tx.business_date, v_tx.memo))
      or ledger_revenue_private.known_pos_reference(v_tx.business_date, to_jsonb(v_tx)->'display_snapshot'->>'titleOverride')
      or ledger_revenue_private.pos_matches(v_tx.business_date, v_tx.amount) <> '[]'::jsonb
      or exists (
@@ -122,7 +190,8 @@ begin
   insert into public.ledger_audit_logs(actor_user_id, action, entity_type, entity_id, after_snapshot, reason)
   values (p_actor_user_id, 'manual_card_sale_verified', 'transaction', v_tx.id,
     to_jsonb(v_registration) || jsonb_build_object('businessDate', v_tx.business_date, 'amount', v_tx.amount,
-      'fundAccountId', v_motion->'to', 'sourceType', 'manual', 'distinctFromPos', true), v_reason);
+      'fundAccountId', v_motion->'to', 'sourceType', 'manual', 'distinctFromPos', true)
+      || case when v_sheet_delta is null then '{}'::jsonb else jsonb_build_object('sheetDelta', v_sheet_delta) end, v_reason);
   return jsonb_build_object('status', 'verified', 'transactionId', v_tx.id);
 end $$;
 
