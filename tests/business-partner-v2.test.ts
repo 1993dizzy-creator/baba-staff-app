@@ -141,8 +141,9 @@ test("partner detail routes sit under 가게 장부 > 장부설정 with the ledg
   assert.match(ledgerTabs, /active: pathname\.startsWith\("\/admin\/ledger\/settings"\) \|\| pathname\.startsWith\("\/admin\/partners"\)/);
 });
 
-test("candidate and partner lists use one-line compact rows", () => {
-  assert.match(adminPage, /className={styles\.compactRow}/);
+test("candidate rows wrap full names and keep their existing links while partner rows stay compact", () => {
+  assert.match(adminPage, /styles\.compactRow[^\n]+styles\.candidateRow[^\n]+\/admin\/partners\/candidates\//);
+  assert.match(partnerStyles, /\.candidateDetail \{[^}]*overflow-wrap: anywhere/);
   assert.match(infoPage, /styles\.compactRow[\s\S]*styles\.partnerInfoRow/);
   assert.match(partnerStyles, /grid-template-columns:minmax\(0,1fr\) auto auto auto/);
   assert.match(partnerStyles, /text-overflow:ellipsis;white-space:nowrap/);

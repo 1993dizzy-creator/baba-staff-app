@@ -337,17 +337,21 @@ function ReserveSettings({ scope, active, month, lang }: { scope: string; active
   const working = saving || read.status !== "ready";
   const work = working ? null : classifyReserveWork(reserves, snapshot?.pendingSchedulesComplete, getBusinessDate());
   const count = work ? work.previous.length + work.current.length : null;
-  const details = work && (["previous", "current"] as const).map(period => work[period].length > 0 && <div key={period}>
+  const details = work && (["previous", "current"] as const).map(period => <div key={period} data-work-detail="item">
     <strong>{workCopy[period]} · {copy.itemCount(work[period].length)}</strong>
-    <ul>{work[period].map(item => <li key={item.id}>
-      <span>{item.planName} · {copy.pendingPlanned(monthLabel(item.scheduledMonth), money(item.plannedAmount))}</span>
-      {item.panelId && <button type="button" className={styles.secondarySmall} onClick={() => {
+    {work[period].length > 0 && <ul data-work-detail="list">{work[period].map(item => <li key={item.id} data-work-detail="item">
+      <strong>{item.planName}</strong>
+      <dl data-work-detail="metrics"><div>
+        <dt>{lang === "vi" ? "Dự kiến trích lập" : "적립 예정"} · <time dateTime={item.scheduledMonth.slice(0, 7)}>{monthLabel(item.scheduledMonth)}</time></dt>
+        <dd>{money(item.plannedAmount)}</dd>
+      </div></dl>
+      {item.panelId && <div data-work-detail="actions"><button type="button" className={styles.secondarySmall} onClick={() => {
         if (!item.panelId || !activeTab.current || !currentScope() || writeInProgress.current) return;
         const panel = document.getElementById(item.panelId);
         panel?.scrollIntoView({ block: "center" });
         panel?.focus({ preventScroll: true });
-      }}>{workCopy.openPanel}</button>}
-    </li>)}</ul>
+      }}>{workCopy.openPanel}</button></div>}
+    </li>)}</ul>}
   </div>);
 
   // Keep the write lock and each entry form's request key across Settings tab changes.
@@ -361,7 +365,6 @@ function ReserveSettings({ scope, active, month, lang }: { scope: string; active
       {saving || read.status === "loading" ? <p role="status" className={styles.mutedHelp}>{saving ? workCopy.saving : workCopy.loading}</p> : null}
       {!working && (count === null ? <WorkBanner lang={lang} kind="info" title={workCopy.unavailable} />
         : <WorkBanner lang={lang} kind="pending" title={workCopy.title} count={count}
-          description={work && <>{workCopy.previous} {copy.itemCount(work.previous.length)} · {workCopy.current} {copy.itemCount(work.current.length)}</>}
           details={details} />)}
       <div className={`${styles.infoPanel} ${styles.compactInfo}`}>{copy.reserveInfo}</div>{reserveFormOpen ? <form className={styles.formGrid} onSubmit={createReserve}><label>{copy.reserveName}<input required className={styles.input} value={reserve.name} onChange={event => setReserve({ ...reserve, name: event.target.value })} /></label><label>{copy.targetAmount}<input required type="number" min="0.001" step="0.001" className={styles.input} value={reserve.targetAmount} onChange={event => setReserve({ ...reserve, targetAmount: event.target.value })} /></label><label>{copy.targetDate}<input type="date" className={styles.input} value={reserve.targetDate} onChange={event => setReserve({ ...reserve, targetDate: event.target.value })} /></label><label>{copy.linkedAccount}<select className={styles.input} value={reserve.fundAccountId} onChange={event => setReserve({ ...reserve, fundAccountId: event.target.value })}><option value="">{copy.unlinked}</option>{eligibleAccounts.map(account => <option key={account.id} value={account.id}>{account.displayName}</option>)}</select></label><label className={styles.spanTwo}>{copy.memo}<input className={styles.input} value={reserve.memo} onChange={event => setReserve({ ...reserve, memo: event.target.value })} /></label><p className={`${styles.infoPanel} ${styles.spanTwo}`}>{copy.createPlanHelp}</p><button className={styles.primary} disabled={working}>{copy.createPlan}</button></form> : null}
       <div className={styles.reserveList}>{reserves.map(row => <ReservePlanCard key={row.id} row={row} month={month} lang={lang} copy={copy} eligibleAccounts={eligibleAccounts} working={working} showPending={read.status === "ready"} savePlan={saveReservePlan} addEntry={addReserveEntry} saveRecurring={saveReserveRecurring} generateSchedule={generateReserveSchedule} resolveSchedule={resolveReserveSchedule} />)}</div></section>

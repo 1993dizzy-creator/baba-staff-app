@@ -45,26 +45,40 @@ function WorkDetails({ entries, lang }: { entries: Entry[]; lang: keyof typeof l
     group.push(entry);
     days.set(day, group);
   }
-  return [...days.entries()].sort(([a], [b]) => b.localeCompare(a)).map(([day, group]) => (
-    <details key={day} className="min-w-0 break-words py-1">
-      <summary className="cursor-pointer">{day} · {group.length}</summary>
-      <ul className="space-y-2 pt-2">
-        {group.map((entry, index) => <li key={index} className="border-t border-current/15 pt-2">
-          {entry.receiptId && <Link className="underline" prefetch={false} href={`/admin/sales/receipts?${new URLSearchParams({
+  const quantity = (value: number | null, unit: string | null) =>
+    value === null ? t.unknown : `${value}${unit ? ` ${unit}` : ""}`;
+  const renderReceiptReasons = (entry: Entry) => {
+    const reasons = entry.reasons.filter(reason => !entry.items.length || !entry.items.every(item => item.reasons.includes(reason)));
+    return reasons.length > 0 ? <div>{reasons.map(reason => t.reasons[reason]).join(" / ")}</div> : null;
+  };
+  return <div data-work-detail="list">{[...days.entries()].sort(([a], [b]) => b.localeCompare(a)).map(([day, group]) => (
+    <details key={day} data-work-detail="item">
+      <summary className="cursor-pointer font-semibold">{day} · {group.length}</summary>
+      <ul data-work-detail="list">
+        {group.map((entry, index) => <li key={entry.receiptId ?? index} data-work-detail="item">
+          {entry.receiptId && <Link className="font-semibold" prefetch={false} href={`/admin/sales/receipts?${new URLSearchParams({
             receiptId: String(entry.receiptId), ...(entry.businessDate ? { businessDate: entry.businessDate } : {}),
           })}`}>{entry.refNo || `${t.receipt} #${entry.receiptId}`}</Link>}
-          {entry.receiptId && <p>{entry.reasons.map((reason) => t.reasons[reason]).join(" / ")}</p>}
-          <p>{t.execution[entry.execution]}</p>
-          {entry.items.map((item, itemIndex) => <div key={itemIndex} className="mt-1">
+          <div>
+            <strong>{t.execution[entry.execution]}</strong>
+            {entry.receiptId ? renderReceiptReasons(entry) : null}
+          </div>
+          <ul data-work-detail="list">{entry.items.map((item, itemIndex) => <li key={itemIndex} data-work-detail="item">
             <strong>{item.name}</strong>
-              <p>{t.required} {item.required} · {t.available} {item.available ?? t.unknown} · {t.missing} {item.shortage ?? t.unknown}{item.unit ? ` (${item.unit})` : ""}</p>
-              {item.restore !== 0 && <p>{t.restore} {item.restore ?? t.unknown}{item.unit ? ` (${item.unit})` : ""}</p>}
-            <p>{item.reasons.map((reason) => t.reasons[reason]).join(" / ")}</p>
-          </div>)}
+            <dl data-work-detail="metrics">
+              <div><dt>{t.required}</dt><dd>{quantity(item.required, item.unit)}</dd></div>
+              <div><dt>{t.available}</dt><dd>{quantity(item.available, item.unit)}</dd></div>
+              <div data-work-detail={item.shortage !== null && item.shortage > 0 ? "shortage" : undefined}>
+                <dt>{t.missing}</dt><dd>{quantity(item.shortage, item.unit)}</dd>
+              </div>
+              {item.restore !== 0 && <div><dt>{t.restore}</dt><dd>{quantity(item.restore, item.unit)}</dd></div>}
+            </dl>
+            {item.reasons.length > 0 && <div>{item.reasons.map(reason => t.reasons[reason]).join(" / ")}</div>}
+          </li>)}</ul>
         </li>)}
       </ul>
     </details>
-  ));
+  ))}</div>;
 }
 
 export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }: {
@@ -123,23 +137,22 @@ export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }:
   const hasWork = status.count > 0 || status.waitingCount > 0;
   if (!hasWork && !scoped.failed) return null;
   const checkedAt = scoped.last!.checkedAt.toLocaleString(lang === "ko" ? "ko-KR" : "vi-VN");
+  const checked = <small data-work-detail="meta">{t.checkedAt} <time dateTime={scoped.last!.checkedAt.toISOString()}>{checkedAt}</time></small>;
   const work = status.entries.filter((entry) => !entry.reasons.includes("waiting"));
   const waiting = status.entries.filter((entry) => entry.reasons.includes("waiting"));
   return <div id="pos-inventory-work" className="mb-3 min-w-0 space-y-2">
     {scoped.failed && <WorkBanner lang={lang} kind="failure" title={t.failed}
-      description={`${t.stale} · ${t.checkedAt} ${checkedAt}${hasWork ? "" : ` · ${t[mode]} 0`}`}
+      description={<>{t.stale}{hasWork ? "" : ` · ${t[mode]} 0`}</>}
+      details={checked}
       action={hasWork ? undefined : refresh} />}
     <WorkBannerGroup key={`${generation}:${mode}`} lang={lang} items={[
       { id: "outstanding", kind: "pending", title: t[mode], count: status.count, action: refresh,
-        description: [
-          mode === "admin" && businessDate
-            ? `${t.selected} (${businessDate}) · ${work.filter((entry) => entry.businessDate === businessDate).length}` : null,
-          `${t.checkedAt} ${checkedAt}`,
-        ].filter(Boolean).join(" · "),
-        details: <WorkDetails lang={lang} entries={work} /> },
+        description: mode === "admin" && businessDate
+          ? `${t.selected} (${businessDate}) · ${work.filter((entry) => entry.businessDate === businessDate).length}` : null,
+        details: <><WorkDetails lang={lang} entries={work} />{checked}</> },
       { id: "waiting", kind: "pending", title: t.waiting, count: status.waitingCount,
-        description: status.count === 0 ? `${t.checkedAt} ${checkedAt}` : undefined,
-        details: <WorkDetails lang={lang} entries={waiting} />, action: status.count === 0 ? refresh : undefined },
+        details: <><WorkDetails lang={lang} entries={waiting} />{status.count === 0 && checked}</>,
+        action: status.count === 0 ? refresh : undefined },
     ]} />
   </div>;
 }

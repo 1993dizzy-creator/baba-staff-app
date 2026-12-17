@@ -19,13 +19,10 @@ export function SettlementWorkBanner({ month, businessDate, parties, lang, onOpe
     return {
       id: group, kind: group === "upcoming" ? "info" : "pending",
       title: labels[group], count: items.length, countSuffix: lang === "vi" ? " kỳ" : "건",
-      details: <ul style={{ display: "grid", gap: 4, listStyle: "none", padding: 0, margin: 0 }}>
-        {items.map(item => <li key={`${item.partyId}:${item.periodKey}`}>
-          <button type="button" onClick={() => onOpen(item)} style={{
-            border: "1px solid currentColor", borderRadius: 8, padding: "5px 8px", minHeight: 36,
-            background: "transparent", color: "inherit", cursor: "pointer", textAlign: "start", overflowWrap: "anywhere",
-          }}>
-            {item.partyName} · <span style={{ whiteSpace: "nowrap" }}>{item.referenceDate} →</span>
+      details: <ul data-work-detail="list">
+        {items.map(item => <li key={`${item.partyId}:${item.periodKey}`} data-work-detail="actions">
+          <button type="button" onClick={() => onOpen(item)}>
+            {item.partyName} · <time data-work-detail="meta" dateTime={item.referenceDate}>{item.referenceDate}</time> →
           </button>
         </li>)}
       </ul>,

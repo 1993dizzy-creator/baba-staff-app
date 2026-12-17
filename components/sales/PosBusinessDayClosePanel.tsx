@@ -99,9 +99,13 @@ export default function PosBusinessDayClosePanel({businessDate,refreshKey,onClos
   : '';
  const checkTitle=!status?.latestClose?'':!check?(status.finalCheckPending?t.pending:''):check.result==='verified_unchanged'?''
   :check.result==='metadata_changed_only'?t.metadata:check.result==='financial_drift'?t.drift:t.checkFailed;
- const checkDescription=!check||check.result==='verified_unchanged'?undefined:check.result==='metadata_changed_only'?t.metadataDetail
-  :check.result==='financial_drift'?`${t.difference} · ${signed(check.totalDelta??0)}`
-  :check.result==='sync_failed'?t.syncFailed:check.result==='month_closed'?t.monthClosed:t.sourceInvalid;
+ const checkDescription=!check||check.result==='verified_unchanged'||check.result==='financial_drift'?undefined
+  :check.result==='metadata_changed_only'?t.metadataDetail:check.result==='sync_failed'?t.syncFailed
+  :check.result==='month_closed'?t.monthClosed:t.sourceInvalid;
+ const day=<time data-work-detail='meta' dateTime={businessDate}>{businessDate}</time>;
+ const difference=(delta:number|null|undefined)=><dl data-work-detail='metrics'>
+  <div><dt>{t.difference}</dt><dd>{delta==null?(lang==='vi'?'Chưa xác minh':'미확인'):signed(delta)}</dd></div>
+ </dl>;
  return <div style={compact} aria-busy={busy||loading}>
   {loading?<p style={muted}>{t.loading}</p>:!status?(scopedRead?<WorkBanner lang={lang} kind='failure'
     title={scopedRead.accessError?t[scopedRead.accessError]:t.statusUnavailable} />:null):<>
@@ -121,11 +125,13 @@ export default function PosBusinessDayClosePanel({businessDate,refreshKey,onClos
    {closeMeta?<p style={closeTimeText}>{closeMeta}</p>:null}
    <WorkBannerGroup key={`${scope}:${businessDate}`} lang={lang} items={[
     ['closeable','past','closed'].includes(phase??'')&&pending&&{id:'pending-payment',kind:'pending',title:t.pendingTitle,
-      count:pending.count,countSuffix:t.pendingCount,description:t.pendingSummary,sideAction:<Link prefetch={false} href={receiptsHref}>{t.pendingGo}</Link>},
+      count:pending.count,countSuffix:t.pendingCount,description:t.pendingSummary,details:day,
+      sideAction:<Link prefetch={false} href={receiptsHref}>{t.pendingGo}</Link>},
     otherHoldDates.length>0&&{id:'held-days',kind:'pending',title:t.holdTitle,description:t.holdSummary,
-      details:<div style={holdLinks}>{otherHoldDates.map(date=><button key={date} type='button' style={dateLink}
-        disabled={busy||disabled||!onSelectBusinessDate} onClick={()=>onSelectBusinessDate?.(date)}>{date}</button>)}</div>},
-    !!checkTitle&&{id:'final-check',kind:!check||check.result==='metadata_changed_only'?'info':'pending',title:checkTitle,description:checkDescription},
+      details:<div data-work-detail='actions'>{otherHoldDates.map(date=><button key={date} type='button'
+        disabled={busy||disabled||!onSelectBusinessDate} onClick={()=>onSelectBusinessDate?.(date)}><time dateTime={date}>{date}</time></button>)}</div>},
+    !!checkTitle&&{id:'final-check',kind:!check||check.result==='metadata_changed_only'?'info':'pending',title:checkTitle,description:checkDescription,
+      details:check?.result==='financial_drift'?<>{day}{difference(check.totalDelta)}</>:undefined},
     (reason==='source_invalid'||!!status.latestClose&&!status.sourceValid)&&check?.result!=='source_invalid'&&
       {id:'source-invalid',kind:'pending',title:t.sourceReview,description:t.sourceInvalid},
     !!status.latestClose&&status.monthClosed&&check?.result!=='month_closed'&&{id:'month-closed',kind:'info',title:t.monthClosed},
@@ -164,6 +170,4 @@ const muted:CSSProperties={margin:0,fontSize:11,color:'#6b7280',lineHeight:1.45,
 // Close-time sub text (before close: when closing opens; after close: method · actor · time) is right aligned.
 const closeTimeText:CSSProperties={...muted,textAlign:'right'};
 const openStatus:CSSProperties={...closeButton,display:'flex',alignItems:'center',justifyContent:'center',border:'1px solid #166534',background:'#166534',color:'#fff',opacity:1};
-const holdLinks:CSSProperties={display:'flex',flexWrap:'wrap',gap:6};
-const dateLink:CSSProperties={...ui.subButton,width:'auto',padding:'5px 8px',fontSize:12};
 const notice:CSSProperties={borderRadius:12,padding:12,margin:'12px 0',fontSize:13,lineHeight:1.5,background:'#f3f4f6'};

@@ -259,7 +259,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
     const title = key === "holidays" ? status.holiday : key === "bar" ? status.bar : t[key];
     const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
       (item?.status === "failed" || read.status === "failed")
-      ? <div>{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
+      ? <div data-work-detail="meta">{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
         timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
       }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
     if (!item) return previous && { key, work: { kind: "follow-up", title, description: previous } };
