@@ -6,7 +6,7 @@ import { calculateMonthCloseCardSnapshot, type MonthCloseCardLine } from "@/lib/
 import { type CardDifferenceLine } from "@/lib/ledger/card-difference-attribution";
 import { calculateMonthCloseOperatingSummary } from "@/lib/ledger/month-close-operating";
 import { fundMovementInScope } from "@/lib/ledger/fund-account-view";
-import { loadCardRows } from "@/lib/ledger/card-settlement-data";
+import { isMissingCardSalesView, loadCardRows } from "@/lib/ledger/card-settlement-data";
 import { cardFeeRowsAsAllocationLines, cardMoney, type CardFeeAllocationRow } from "@/lib/ledger/card-settlements";
 import { supabaseServer } from "@/lib/supabase/server";
 import { calculatePayableBalances, type PayableBalanceSource, type DatedPayableAllocation } from "@/lib/ledger/payables";
@@ -59,9 +59,15 @@ export async function buildMonthCloseSnapshot(month: string, projections: readon
   if(anchorResult.error)throw new Error("PAYABLE_BALANCE_ANCHOR_LOAD_FAILED");
   // Legacy fees retain their month-end date; automatic fees consume clearing on
   // the actual finalization day, preserving the previous close's asset balances.
-  const [monthEndFeeLineResult, feeClosureResult] = await Promise.all([
+  const [monthEndFeeLineResult, feeClosureResult, manualCardSales] = await Promise.all([
     loadSnapshotRows((from,to)=>supabaseServer.from("ledger_card_fee_allocation_lines").select("id,closure_id,pos_card_transaction_id,allocated_fee_amount,closure:ledger_card_fee_closures!inner(status,fee_month,finalization_business_date)").neq("closure.status","cancelled").lt("closure.fee_month",endExclusive).order("id").range(from,to)),
     supabaseServer.from("ledger_card_fee_closures").select("id,fee_month,fee_amount,status,confirmed_at,confirmed_by,expense_transaction_id,finalization_business_date").eq("fee_month",monthStart).eq("status","confirmed").maybeSingle(),
+    loadCardRows((from,to)=>supabaseServer.from("ledger_card_sales_v1").select("id,business_date,amount")
+      .eq("source_type","manual").lt("business_date",endExclusive).order("id").range(from,to))
+      .catch(error => {
+        if (isMissingCardSalesView(error)) return [];
+        throw error;
+      }),
   ]);
   if(monthEndFeeLineResult.error) throw monthEndFeeLineResult.error;
   if(feeClosureResult.error) throw feeClosureResult.error;
@@ -106,13 +112,15 @@ export async function buildMonthCloseSnapshot(month: string, projections: readon
   const protectedReserve=reserves.reduce((sum,row)=>sum+row.currentAmount,0),liquidFunds=accounts.filter(account=>["cash","bank","personal_custody"].includes(account.type)&&account.code!=="card_clearing").reduce((sum,row)=>sum+row.balance,0);
   const cards=cardResult.data??[],cardLines:MonthCloseCardLine[]=[...(cardLineResult.data??[]) as unknown as MonthCloseCardLine[],...cardFeeRowsAsAllocationLines((monthEndFeeLineResult.data??[]) as unknown as CardFeeAllocationRow[]) as MonthCloseCardLine[]];
   const feeClosure=feeClosureResult.data as {id:number;fee_amount:number|string;confirmed_at:string;confirmed_by:number;expense_transaction_id:number|null;finalization_business_date?:string|null}|null;
-  const cardSales=txs.filter(tx=>tx.source_type==="pos_sales_daily_payment"&&tx.source_key?.endsWith(":card")&&tx.business_date<endExclusive);
+  const cardSales = [...txs.filter(tx=>tx.source_type==="pos_sales_daily_payment"&&tx.source_key?.endsWith(":card")&&tx.business_date<endExclusive), ...manualCardSales];
   let revenueReclassification;
   if (effective) {
     const businessRows = txs.filter(tx => tx.business_date >= monthStart && tx.business_date < endExclusive);
     const businessRevenue = calculateMonthCloseRevenue(businessRows);
     const deposits = cards.filter(row => row.status !== "cancelled" && row.deposit_date >= monthStart).reduce((sum, row) => sum + Number(row.deposit_amount), 0);
-    const baseIncome = businessRows.reduce((sum, tx) => tx.type === "income" ? sum + signed(tx) : sum, 0);
+    const manualCardGross = manualCardSales.filter(sale => sale.business_date >= monthStart)
+      .reduce((sum, sale) => sum + Number(sale.amount), 0);
+    const baseIncome = businessRows.reduce((sum, tx) => tx.type === "income" ? sum + signed(tx) : sum, 0) - manualCardGross;
     const receipts = calculateEffectiveReceipts(computeReceivedIncome(businessRevenue.total, businessRevenue.card, deposits), baseIncome, effective);
     revenueReclassification = {
       salesAmount: effective.reclassifiedSales,

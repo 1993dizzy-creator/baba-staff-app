@@ -361,11 +361,11 @@ test("recognized income and operating profit keep their accounting meaning", () 
   assert.match(route, /summary:\s*\{\s*income:\s*recognizedIncome,\s*salesIncome,\s*otherIncome,\s*receivedIncome,\s*expense,\s*operatingProfit:\s*recognizedIncome\s*-\s*expense/);
 });
 
-test("cardGrossSales sums this month's POS card-bucket sales by business_date", () => {
+test("cardGrossSales sums this month's eligible card sales by business_date", () => {
   const data = read("lib/ledger/card-settlement-data.ts");
-  assert.match(data, /eq\("source_type",\s*"pos_sales_daily_payment"\)/);
-  assert.match(data, /like\("source_key",\s*"pos:%:card"\)/);
-  assert.match(data, /gte\("business_date",\s*start\)\.lt\("business_date",\s*end\)/);
+  assert.match(data, /"ledger_card_sales_v1"/);
+  assert.match(data, /gte\("business_date",\s*start\)/);
+  assert.match(data, /lt\("business_date",\s*end\)/);
   assert.match(route, /cardGrossSalesPromise = loadCardSales\(monthStart, nextMonth\)/);
 });
 

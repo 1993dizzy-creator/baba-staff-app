@@ -57,7 +57,8 @@ export function entriesApi(tables, { failKind, source = readFileSync('app/api/ad
         const call = { table, columns, kind, filters: [...filters], orders: [...orders], from, to };
         calls.push(call);
         if (kind === failKind && from >= 1000) return { data: null, error: { code: 'PAGE_FAILED', kind } };
-        const rows = (tables[table] ?? []).filter(matches).sort((a, b) => {
+        const rows = (tables[table] ?? (table === 'ledger_card_sales_v1' ? (tables.ledger_transactions ?? [])
+          .filter(row => row.status === 'confirmed' && row.source_type === 'pos_sales_daily_payment' && row.source_key?.endsWith(':card')) : [])).filter(matches).sort((a, b) => {
           for (const [key, ascending] of orders) {
             const left = value(a, key), right = value(b, key);
             if (left !== right) return (left < right ? -1 : 1) * (ascending ? 1 : -1);

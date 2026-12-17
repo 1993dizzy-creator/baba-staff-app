@@ -5,13 +5,18 @@ import {createRequire} from 'node:module';
 import {dirname,join} from 'node:path';
 import ts from 'typescript';
 const require=createRequire(import.meta.url);
-function fixture(revenue){
+function fixture(revenue, { beforeCardMigration = false } = {}){
  const feeName='\uce74\ub4dc \uc815\uc0b0 \ucc28\uc561';
  const tx=(id,type,date,recognition,amount,source,movements,category='POS')=>({id,type,business_date:date,recognition_month:recognition,amount,status:'confirmed',economic_effect_sign:1,source_type:source,source_key:source==='pos_sales_daily_payment'?'pos:'+date+':card':null,category:{name:category},movements});
  const tables={ledger_transactions:[tx(1,'sales','2026-09-20','2026-09-01',100000000,'pos_sales_daily_payment',[{fund_account_id:1,amount:100000000}]),tx(2,'card_settlement_deposit','2026-09-25',null,95000000,'card_settlement_deposit',[{fund_account_id:1,amount:-95000000},{fund_account_id:2,amount:95000000}])],ledger_fund_accounts:[{id:1,code:'card_clearing',type:'card_clearing',display_name:'Card',is_active:true},{id:2,code:'baba_corporate_bank',type:'bank',display_name:'Bank',is_active:true}],ledger_card_reconciliations:[{id:1,status:'auto_allocated',deposit_date:'2026-09-25',deposit_amount:95000000,matched_gross_amount:95000000,difference_amount:0}],ledger_card_reconciliation_lines:[{id:1,pos_card_transaction_id:1,reconciliation_id:1,allocated_gross_amount:95000000,reconciliation:{status:'auto_allocated',deposit_date:'2026-09-25'}}],ledger_card_fee_closures:[],ledger_card_fee_allocation_lines:[],ledger_month_closures:[]};
  const field=(row,key)=>key.split('.').reduce((v,k)=>v?.[k],row);
  const closeCalls=[];
- const db={from(table){const filters=[];let start=0,end=999;const rows=()=> (tables[table]??[]).filter(row=>filters.every(f=>f(row)));const q={select(){return q;},order(){return q;},range(a,b){start=a;end=b;return q;},eq(k,v){filters.push(r=>field(r,k)===v);return q;},neq(k,v){filters.push(r=>field(r,k)!==v);return q;},lt(k,v){filters.push(r=>field(r,k)<v);return q;},lte(k,v){filters.push(r=>field(r,k)<=v);return q;},in(k,v){filters.push(r=>v.includes(field(r,k)));return q;},or(value){if(table==='ledger_transactions'){const match=value.match(/recognition_month\.eq\.([^,]+),business_date\.lt\.(.+)/);filters.push(r=>r.recognition_month===match[1]||r.business_date<match[2]);}return q;},maybeSingle(){return Promise.resolve({data:rows()[0]??null,error:null});},limit(n){return Promise.resolve({data:rows().slice(0,n),error:null});},then(resolve,reject){return Promise.resolve({data:rows().slice(start,end+1),error:null}).then(resolve,reject);}};return q;},async rpc(name,args){
+ const db={from(table){const filters=[];let start=0,end=999;const rows=()=> (tables[table]??[]).filter(row=>filters.every(f=>f(row)));const q={select(){return q;},order(){return q;},range(a,b){start=a;end=b;return q;},eq(k,v){filters.push(r=>field(r,k)===v);return q;},neq(k,v){filters.push(r=>field(r,k)!==v);return q;},lt(k,v){filters.push(r=>field(r,k)<v);return q;},lte(k,v){filters.push(r=>field(r,k)<=v);return q;},in(k,v){filters.push(r=>v.includes(field(r,k)));return q;},or(value){if(table==='ledger_transactions'){const match=value.match(/recognition_month\.eq\.([^,]+),business_date\.lt\.(.+)/);filters.push(r=>r.recognition_month===match[1]||r.business_date<match[2]);}return q;},maybeSingle(){return Promise.resolve({data:rows()[0]??null,error:null});},limit(n){return Promise.resolve({data:rows().slice(0,n),error:null});},then(resolve,reject){
+   const result = table === 'ledger_card_sales_v1' && beforeCardMigration
+     ? {data:null,error:{code:'PGRST205',message:'Missing public.ledger_card_sales_v1'}}
+     : {data:rows().slice(start,end+1),error:null};
+   return Promise.resolve(result).then(resolve,reject);
+ }};return q;},async rpc(name,args){
    if(name==='ledger_revenue_reclass_projection_v1')return revenue ? {data:revenue.projection,error:null}
      : {data:null,error:{code:'PGRST202',message:'Could not find the function public.ledger_revenue_reclass_projection_v1(p_from, p_to) in the schema cache'}};
    if(name==='ledger_close_month_v1'){
@@ -40,6 +45,22 @@ function fixture(revenue){
  function cancel(){tables.ledger_card_fee_closures[0].status='cancelled';const reversal=structuredClone(tables.ledger_transactions[3]);reversal.id=5;reversal.economic_effect_sign=-1;reversal.source_type='card_fee_month_close_reversal';reversal.movements[0].amount=2150000;tables.ledger_transactions.push(reversal);}
  return {tables,snapshot,route,confirm,cancel,closeCalls};
 }
+
+test('month-close reads verified manual card gross while retaining POS totals before migration', async () => {
+ const before = fixture(undefined, { beforeCardMigration:true });
+ const current = fixture();
+ const manual = { id:7,type:'income',business_date:'2026-09-22',recognition_month:'2026-09-01',
+   amount:4000000,status:'confirmed',economic_effect_sign:1,source_type:'manual',movements:[{fund_account_id:1,amount:4000000}] };
+ before.tables.ledger_transactions.push(manual);
+ current.tables.ledger_transactions.push(manual);
+ current.tables.ledger_card_sales_v1 = [manual];
+ const oldSnapshot = await before.snapshot.buildMonthCloseSnapshot('2026-09');
+ const newSnapshot = await current.snapshot.buildMonthCloseSnapshot('2026-09');
+ assert.equal(oldSnapshot.card.unsettledGross,5000000);
+ assert.equal(newSnapshot.card.unsettledGross,9000000);
+ assert.deepEqual(oldSnapshot.funds,newSnapshot.funds);
+ assert.deepEqual(oldSnapshot.operatingResult,newSnapshot.operatingResult);
+});
 test('real snapshot builder and closed GET preserve September holdings/hash, suppress expected fee drift, and recognize no October fee',async()=>{
  const f=fixture();const stored=await f.snapshot.buildMonthCloseSnapshot('2026-09');const hash=f.snapshot.snapshotHash(stored);f.tables.ledger_month_closures.push({id:1,month:'2026-09-01',status:'closed',revision:1,summary_snapshot:structuredClone(stored),snapshot_hash:hash});const original=structuredClone(f.tables.ledger_month_closures);f.confirm();
  const september=await f.snapshot.buildMonthCloseSnapshot('2026-09'),october=await f.snapshot.buildMonthCloseSnapshot('2026-10');assert.deepEqual(september.funds,stored.funds);assert.equal(september.card.unsettledGross,stored.card.unsettledGross);assert.equal(september.operatingResult.operatingProfit,stored.operatingResult.operatingProfit-2150000);assert.equal(september.expense.total,2150000);assert.equal(october.expense.total,0);

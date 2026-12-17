@@ -39,7 +39,8 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
         }
         let rows = table === "ledger_parties" ? parties : table === "ledger_card_reconciliation_lines" ? lines
           : table === "ledger_card_reconciliations" ? lines.map(l => l.reconciliation)
-          : table === "ledger_transactions" && query.select === "id,business_date,amount,source_key,memo" ? sales : [];
+          : table === "ledger_card_sales_v1" ? sales.filter(row => row.status === "confirmed"
+            && row.source_type === "pos_sales_daily_payment" && row.source_key?.endsWith(":card")) : [];
         for (const [operator, key, expected] of query.filters) {
           rows = rows.filter(row => {
             const value = key.split(".").reduce((current, part) => current?.[part], row);

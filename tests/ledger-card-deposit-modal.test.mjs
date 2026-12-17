@@ -46,6 +46,30 @@ function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = 
 const sale = (id, date, outstanding, amount = outstanding) => ({ id, business_date: date, amount, allocatedGrossAmount: amount - outstanding, outstandingGrossAmount: outstanding });
 const sources = (sales, autoFeeMonths = []) => ({ month: '2026-09', sales, autoFeeMonths });
 
+test('historical deposit requires an explicit second submit against the reviewed allocation', async () => {
+  const preview = { status:'preview', previewToken:'a'.repeat(64), changes:[{
+    reconciliationId:null, depositDate:'2026-12-07', depositAmount:10000, before:[],
+    after:[{transactionId:6167,allocatedAmount:10000,sourceType:'manual'}],
+  }] };
+  const inputs = { 0:'2026-12-07T12:00', 1:'10000', 2:'Statement', 4:'Missing deposit' };
+  const data = { ...sources([]), latestActiveDepositDate:'2026-12-08' };
+  const initial = formFixture({ sources:data, states:inputs, fetcher:() => Response.json({ result:preview }) });
+  assert.equal(initial.draft.canSubmit,true);
+  assert.equal(initial.draft.submitLabel,initial.form.cardDepositText.ko.previewReplay);
+  await initial.draft.submit();
+  assert.equal(initial.calls[0].url,'/api/admin/ledger/card-settlements/replay');
+  assert.equal(JSON.parse(initial.calls[0].options.body).previewToken,undefined);
+  const reviewed = initial.updates.find(update => update.slot === 5).value;
+  const explicit = formFixture({ sources:data, states:{...inputs,5:reviewed},
+    fetcher:() => Response.json({ result:{ status:'created',allocations:preview.changes[0].after } }) });
+  assert.match(explicit.html,/#6167/);
+  assert.equal(explicit.draft.submitLabel,explicit.form.cardDepositText.ko.applyReplay);
+  await explicit.draft.submit();
+  assert.equal(JSON.parse(explicit.calls[0].options.body).previewToken,preview.previewToken);
+  const changed = formFixture({ sources:data, states:{...inputs,1:'20000',5:reviewed} });
+  assert.equal(changed.draft.preview,null);
+});
+
 test('card deposit fields format the amount and preview FIFO allocation of exactly the deposit', () => {
   const data = sources([sale(16, '2026-09-16', 900), sale(15, '2026-09-15', 14_606_200), sale(14, '2026-09-14', 6_245_400, 7_000_000)]);
   const state = formFixture({ sources: data, states: { 0: '2026-09-15T10:00', 1: '10000000' } });

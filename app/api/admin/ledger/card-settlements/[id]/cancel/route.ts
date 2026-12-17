@@ -27,7 +27,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       const status = String(result.status ?? "CARD_CANCELLATION_FAILED");
       const httpStatus = status === "forbidden" ? 403
         : status === "not_found" ? 404
-          : ["month_closed", "already_cancelled", "invalid_state"].includes(status) ? 409
+          : ["month_closed", "already_cancelled", "invalid_state", "protected_card_month", "card_fifo_later_deposits"].includes(status) ? 409
             : 400;
       return ledgerJson({ ok: false, code: status.toUpperCase(), result }, httpStatus);
     }

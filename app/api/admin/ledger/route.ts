@@ -215,7 +215,7 @@ export async function GET(request: Request) {
       ? loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("id,type,amount,economic_effect_sign,category_id,source_type,business_date").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales", "expense_recognition"]).order("id", { ascending: true }).range(from, to))
       : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).in("type", ["income", "expense", "sales"]).order("id", { ascending: true }).range(from, to));
     const recognitionProfitPromise = dashboardOnly ? Promise.resolve(EMPTY_ROWS) : loadLedgerAggregateRows((from, to) => supabaseServer.from("ledger_transactions").select("type,amount,economic_effect_sign,category_id").eq("status", "confirmed").gte("recognition_month", monthStart).lt("recognition_month", nextMonth).eq("type", "expense_recognition").order("id", { ascending: true }).range(from, to));
-    // Card gross sales: this month's POS card-bucket sales (business_date scoped), before card-company fees.
+    // Card gross sales include verified manual card income, before card-company fees.
     const cardGrossSalesPromise = loadCardSales(monthStart, nextMonth);
     // Actual card deposits: this month's real bank deposits from the card company (deposit_date scoped, not the sale's month).
     const actualCardDepositsPromise = loadCardRows((from, to) => {
@@ -226,8 +226,8 @@ export async function GET(request: Request) {
     // Earlier sale months, actual selected-month deposits: no estimate from an
     // earlier month's outstanding balance. Every allocation page is read.
     const priorMonthCardDepositsPromise = loadCardRows((from, to) => supabaseServer.from("ledger_card_reconciliation_lines")
-      .select("reconciliation_id,allocated_gross_amount,sale:ledger_transactions!inner(business_date),reconciliation:ledger_card_reconciliations!inner(status,deposit_date,deposit_amount,matched_gross_amount)")
-      .eq("sale.status", "confirmed").eq("sale.source_type", "pos_sales_daily_payment").like("sale.source_key", "pos:%:card")
+      .select("reconciliation_id,allocated_gross_amount,sale:ledger_transactions!inner(business_date,source_type,source_key),reconciliation:ledger_card_reconciliations!inner(status,deposit_date,deposit_amount,matched_gross_amount)")
+      .eq("sale.status", "confirmed")
       .lt("sale.business_date", monthStart).neq("reconciliation.status", "cancelled")
       .gte("reconciliation.deposit_date", monthStart).lt("reconciliation.deposit_date", nextMonth)
       .order("id", { ascending: true }).range(from, to));
@@ -286,6 +286,7 @@ export async function GET(request: Request) {
     mark("card_allocations_read");
     const cardGross = calculateCardGrossAtMonthEnd(cardGrossSalesResult, lines, monthStart, nextMonth);
     const cardGrossSales = cardGross.monthlyCardGross;
+    const manualCardGross = sumCardMoney(cardGrossSalesResult.filter(row => row.source_type === "manual").map(row => row.amount));
     mark("card_gross_processing");
     const feeClosureResult = await supabaseServer.from("ledger_card_fee_closures").select("id").eq("fee_month",monthStart).eq("status","confirmed").maybeSingle();
     mark("card_fee_read");
@@ -312,9 +313,10 @@ export async function GET(request: Request) {
     const posSalesRows = businessMonthRows.filter(row => row.type === "sales" && row.source_type === "pos_sales_daily_payment");
     const receiptPosSales = useBusinessDate ? posSalesRows.reduce((sum, row) => sum + signedAmount(row), 0) : originalSales;
     const posSales = posSalesRows.filter(row => row.recognition_month === monthStart).reduce((sum, row) => sum + signedAmount(row), 0);
-    const receipts = effective && calculateEffectiveReceipts(computeReceivedIncome(baseCashSales, cardGrossSales, actualCardDeposits), baseCashIncome, effective);
+    const receipts = effective && calculateEffectiveReceipts(computeReceivedIncome(baseCashSales, cardGrossSales - manualCardGross, actualCardDeposits), baseCashIncome - manualCardGross, effective);
     const reportingSummary = {
       income: recognizedIncome, otherIncome, receivedIncome, expense, operatingProfit: recognizedIncome - expense, cardFeePending,
+      ...(manualCardGross > 0 && !effective ? { salesReceipts: receivedIncome - otherIncome + manualCardGross, otherCashIncome: otherIncome - manualCardGross } : {}),
       ...(effective && receipts ? {
         salesIncome, posSales, otherSales: salesIncome - posSales, ...receipts,
         paymentSwitchReceipts: effective.paymentSwitchReceipts, reclassifiedFundSales: effective.reclassifiedFundSales,
@@ -358,12 +360,16 @@ export async function GET(request: Request) {
     );
     const { receipts: movementReceipts, ...cashReportParts } = cashReportResult ?? { receipts: undefined };
     const cashReport = entriesOnly ? null : cashReportParts;
+    const eligiblePriorCardDeposits = priorMonthCardDepositAllocations.filter(row => {
+      const sale = row.sale as unknown as { source_type: string; source_key: string | null };
+      return sale?.source_type === "manual" || (sale?.source_type === "pos_sales_daily_payment" && sale.source_key?.endsWith(":card"));
+    });
     const salesReceiptExplanation = calculateSalesReceiptExplanation({
-      posSales: receiptPosSales, otherSalesReceipts: useBusinessDate ? baseCashSales - receiptPosSales + (effective?.salesReceipts ?? 0) : undefined,
+      posSales: receiptPosSales, otherSalesReceipts: manualCardGross + (useBusinessDate ? baseCashSales - receiptPosSales + (effective?.salesReceipts ?? 0) : 0),
       noncashWriteoff: classified.salesReduction,
-      actualSalesReceipts: movementReceipts?.salesReceipts ?? receipts?.salesReceipts ?? receivedIncome - otherIncome,
+      actualSalesReceipts: movementReceipts?.salesReceipts ?? receipts?.salesReceipts ?? receivedIncome - otherIncome + manualCardGross,
       monthEndUnsettledCardSales: cardGross.monthlyUnreconciledGross,
-      allocations: priorMonthCardDepositAllocations as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
+      allocations: eligiblePriorCardDeposits as unknown as PriorMonthCardDepositAllocation[], start: monthStart, end: nextMonth,
     });
     const reserveEntryRows = reserveEntriesResult.data ?? [];
     const accounts = buildLedgerFundAccounts({

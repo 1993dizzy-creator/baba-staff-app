@@ -1,7 +1,7 @@
 import { calculateCardGross, calculateCardGrossAtMonthEnd, calculateCardDepositSummary, calculateMonthlySettlementDifference, reconcileCardPending, sumCardMoney } from "@/lib/ledger/card-settlements";
 import { CARD_FEE_ESTIMATE_EXCEPTION_ACTION, cardFeeExceptionTransactionId, verifyCardFeeEstimateExceptions } from "@/lib/ledger/card-fee-exception";
 import { CARD_FEE_EXPENSE_CATEGORY_NAME } from "@/lib/ledger/card-fee-estimate";
-import { loadCardRows, loadCardSales, loadCardAllocationLines } from "@/lib/ledger/card-settlement-data";
+import { loadCardRows, loadCardSalesSource, loadCardAllocationLines } from "@/lib/ledger/card-settlement-data";
 import {ledgerJson,requireLedgerActor} from "@/lib/ledger/server";
 import {supabaseServer} from "@/lib/supabase/server";
 export const dynamic="force-dynamic";
@@ -38,9 +38,9 @@ export async function GET(request: Request) {
     const start = month + "-01", next = new Date(start + "T00:00:00Z");
     next.setUTCMonth(next.getUTCMonth() + 1);
     const end = next.toISOString().slice(0, 10);
-    const [accounts, saleRows, reconciliations, lines, verifiedExceptions] = await Promise.all([
+    const [accounts, { sales: saleRows, supportsManualCardSales }, reconciliations, lines, verifiedExceptions] = await Promise.all([
       loadCardRows((from, to) => supabaseServer.from("ledger_fund_accounts").select("id,code,display_name,type,is_active").order("sort_order").order("id").range(from, to)),
-      loadCardSales(),
+      loadCardSalesSource(),
       loadCardRows((from, to) => supabaseServer.from("ledger_card_reconciliations").select("id,deposit_transaction_id,deposit_date,destination_fund_account_id,deposit_amount,matched_gross_amount,difference_amount,status,confirmed_at,confirmed_by,cancelled_at,cancelled_by,cancel_reason,memo,destination:ledger_fund_accounts(display_name)").order("deposit_date", { ascending: true }).order("id", { ascending: true }).range(from, to)),
       loadCardAllocationLines(),
       loadBookedFeeExceptions().catch(error => {
@@ -58,10 +58,12 @@ export async function GET(request: Request) {
       totalUnallocatedGross: gross.totalUnreconciledGross, accountBalance: cardPendingBalance, verifiedExceptions });
     return ledgerJson({
       ok: true, month, accounts: accounts.filter(account => account.is_active),
+      canVerifyManualSales: supportsManualCardSales && auth.actor?.role === "owner",
       reconciliations: reconciliations.filter(row => row.deposit_date >= start && row.deposit_date < end),
       totalReconciliationCount: reconciliations.filter(row => row.status !== "cancelled").length,
       totalHistoryCount: reconciliations.length,
       totalCancelledCount: reconciliations.filter(row => row.status === "cancelled").length,
+      latestActiveDepositDate: supportsManualCardSales ? reconciliations.findLast(row => row.status !== "cancelled")?.deposit_date ?? null : null,
       sales: gross.sales.filter(sale => sale.outstandingGrossAmount > 0),
       monthlySales: gross.sales.filter(sale => sale.business_date >= start && sale.business_date < end),
       priorUnreconciledSales: gross.sales.filter(sale => sale.business_date < start && sale.outstandingGrossAmount > 0),
@@ -110,7 +112,7 @@ export async function POST(request: Request) {
     const result = data as { status?: string };
     if (result.status !== "created") {
       const status = result.status;
-      return ledgerJson({ ok: false, code: String(status ?? "CARD_DEPOSIT_FAILED").toUpperCase(), result }, status === "forbidden" ? 403 : ["month_closed", "insufficient_unsettled_card_sales", "insufficient_card_pending"].includes(String(status)) ? 409 : 400);
+      return ledgerJson({ ok: false, code: String(status ?? "CARD_DEPOSIT_FAILED").toUpperCase(), result }, status === "forbidden" ? 403 : ["month_closed", "insufficient_unsettled_card_sales", "insufficient_card_pending", "card_fifo_preview_required", "duplicate_card_deposit"].includes(String(status)) ? 409 : 400);
     }
     return ledgerJson({ ok: true, result }, 201);
   } catch (error) {

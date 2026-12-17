@@ -2629,7 +2629,7 @@ function ManualEntrySheet({
               ? "Đang lưu..."
               : "저장 중…"
             : cardDeposit
-              ? `💳 ${cardDepositText[lang].submitDeposit}`
+              ? `💳 ${cardDraft.submitLabel}`
               : vi
                 ? "Lưu vào sổ"
                 : "장부에 저장"}

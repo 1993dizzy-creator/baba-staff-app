@@ -29,8 +29,8 @@ async function installLatestPreflight(db){
   await db.exec(preflightDefinition);
   await db.exec(paymentVerificationPreflightPatch);
 }
-async function database({fee=true,latestPreflight=true}={}){
-  const db=new PGlite();
+async function database({fee=true,latestPreflight=true,connection}={}){
+  const db=connection ?? new PGlite();
   try{
     await initializePosCloseDatabase(db);
     await db.exec(`alter table ledger_transactions add column economic_effect_sign smallint not null default 1;

@@ -15,10 +15,11 @@ function load(path, dependencies = {}) {
 const sale = (id, date, amount) => ({ id, business_date: date, amount, status: 'confirmed', source_type: 'pos_sales_daily_payment', source_key: `pos:${date}:card` });
 const rec = (id, date, amount, status='matched', gross=amount, difference=0) => ({ id, deposit_date: date, deposit_amount: amount, status, matched_gross_amount: gross, difference_amount: difference });
 const defaultFundAccounts=[{id:1,code:'card_clearing',type:'card_clearing',display_name:'Card',is_active:true},{id:2,code:'bank',type:'bank',display_name:'Bank',is_active:true},{id:5,code:'baba_corporate_bank',type:'bank',display_name:'BABA Corporate',is_active:true}];
-function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosures=[], feeLines=[], audit=[], vouchers=[], fundAccounts=defaultFundAccounts, denied=false, failTable=null, rpcStatuses={} }={}) {
+function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosures=[], feeLines=[], audit=[], vouchers=[], fundAccounts=defaultFundAccounts, denied=false, failTable=null, viewError=null, rpcStatuses={} }={}) {
   const calls=[], rpcCalls=[];
   const tables = {
     ledger_transactions: [...sales, ...vouchers],
+    ledger_card_sales_v1: sales,
     ledger_audit_logs: audit,
     ledger_card_reconciliations: reconciliations,
     ledger_card_reconciliation_lines: lines.map(line => ({ ...line, reconciliation: reconciliations.find(row => row.id === line.reconciliation_id) ?? null })),
@@ -33,6 +34,7 @@ function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosur
       let single=false;
       const query={select(){return query},order(key,options={}){orders.push([key,options.ascending!==false]);return query},range(start,end){from=start;to=end;return query},maybeSingle(){single=true;return query},then(resolve,reject){
         calls.push({table,from,to,single});
+        if(table==='ledger_card_sales_v1' && viewError)return Promise.resolve({data:null,error:viewError}).then(resolve,reject);
         if(table===failTable)return Promise.resolve({data:null,error:{code:'LOCAL_READ_FAILURE'}}).then(resolve,reject);
         const rows=tables[table].filter(row=>filters.every(filter=>filter(row))).sort((a,b)=>{
           for(const [key,ascending] of orders){const av=field(a,key),bv=field(b,key);if(av<bv)return ascending?-1:1;if(av>bv)return ascending?1:-1;}return 0;
@@ -56,7 +58,7 @@ function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosur
       return {data:configured&&typeof configured==='object'?configured:{status:configured??fallback},error:null};
     },
   };
-  const server={requireLedgerActor:async()=>denied?{response:Response.json({ok:false},{status:403})}:{actor:{id:7}},ledgerJson:(body,status=200)=>Response.json(body,{status})};
+  const server={requireLedgerActor:async()=>denied?{response:Response.json({ok:false},{status:403})}:{actor:{id:7,role:'owner'}},ledgerJson:(body,status=200)=>Response.json(body,{status})};
   const deps={'@/lib/supabase/server':{supabaseServer:db},'@/lib/ledger/server':server};
   deps['@/lib/ledger/card-settlements']=load('lib/ledger/card-settlements.ts');
   deps['@/lib/ledger/card-difference-attribution']=load('lib/ledger/card-difference-attribution.ts');
@@ -64,9 +66,52 @@ function setup({ sales=[], reconciliations=[], lines=[], movements=[], feeClosur
   deps['@/lib/ledger/card-fee-estimate']=load('lib/ledger/card-fee-estimate.ts',{'./card-settlements.ts':deps['@/lib/ledger/card-settlements']});
   deps['@/lib/ledger/card-settlement-data']=load('lib/ledger/card-settlement-data.ts',deps);
   const api=load('app/api/admin/ledger/card-settlements/route.ts',deps),cancel=load('app/api/admin/ledger/card-settlements/[id]/cancel/route.ts',deps);
-  return {api,cancel,calls,rpcCalls};
+  const replay=load('app/api/admin/ledger/card-settlements/replay/route.ts',deps);
+  const manual=load('app/api/admin/ledger/card-settlements/manual-sales/route.ts',deps);
+  return {api,cancel,replay,manual,calls,rpcCalls};
 }
 const get=async(state,month='2026-08')=>state.api.GET(new Request(`http://local/api/admin/ledger/card-settlements?month=${month}`));
+
+test('manual eligibility is explicit on reads and writes and replay preview and apply use separate payloads', async () => {
+  const manual = { ...sale(6167,'2026-12-04',14681200), source_type:'manual', source_key:null };
+  const state = setup({
+    sales: [manual], reconciliations: [rec(100,'2026-12-08',500000,'auto_allocated'),rec(101,'2026-12-09',500000,'cancelled')],
+    rpcStatuses: { ledger_verify_manual_card_sale_v1:'verified', ledger_replay_card_deposit_fifo_v1:'preview' },
+  });
+  const data = await (await get(state,'2026-12')).json();
+  assert.equal(data.sales[0].source_type,'manual');
+  assert.equal(data.canVerifyManualSales,true);
+  assert.equal(data.latestActiveDepositDate,'2026-12-08');
+  const post = (route, body) => route.POST(new Request('http://local',{ method:'POST', body:JSON.stringify(body) }));
+  const request = { depositAt:'2026-12-07T12:00:00+07:00',amount:42893058,reason:'Statement' };
+  assert.equal((await post(state.replay,request)).status,200);
+  assert.equal(state.rpcCalls[0].args.p_preview_token,null);
+  assert.equal((await post(state.replay,{...request,previewToken:'unreviewed'})).status,400);
+  assert.equal((await post(state.replay,{...request,previewToken:'a'.repeat(64)})).status,200);
+  assert.equal(state.rpcCalls[1].args.p_preview_token,'a'.repeat(64));
+  assert.equal((await post(state.manual,{transactionId:6167,verified:true,reason:'Statement'})).status,400);
+  assert.equal((await post(state.manual,{transactionId:6167,verified:true,evidence:'Terminal batch',reason:'Statement'})).status,200);
+  assert.equal(state.rpcCalls[2].args.p_transaction_id,6167);
+  assert.equal(state.rpcCalls[2].args.p_verified,true);
+});
+
+test('app preserves POS reads before the migration and surfaces permission errors', async () => {
+  const sales = [sale(1,'2026-12-03',1000)];
+  const reconciliations = [rec(100,'2026-12-08',500,'auto_allocated')];
+  const options = { sales, reconciliations, vouchers:[{...sale(6167,'2026-12-04',14681200),source_type:'manual'}] };
+  for (const code of ['42P01','PGRST205']) {
+    const state = setup({ ...options, viewError:{code,message:'Missing public.ledger_card_sales_v1'} });
+    const response = await get(state,'2026-12');
+    const body = await response.json();
+    assert.equal(response.status,200);
+    assert.deepEqual(body.sales.map(row => row.id),[1]);
+    assert.equal(body.summary.monthlyCardGross,1000);
+    assert.equal(body.canVerifyManualSales,false);
+    assert.equal(body.latestActiveDepositDate,null);
+  }
+  const denied = setup({ ...options, viewError:{code:'42501',message:'Denied public.ledger_card_sales_v1'} });
+  assert.equal((await get(denied,'2026-12')).status,500);
+});
 
 test('GET orders card deposits by date ascending and id ascending within a day, including cancelled history',async()=>{
   const state=setup({reconciliations:[rec(28,'2026-08-28',100),rec(3,'2026-08-03',100,'cancelled'),rec(2,'2026-08-01',100),rec(4,'2026-08-03',100)]});
@@ -138,7 +183,7 @@ test('GET pages sales, reconciliation lines and clearing movements beyond 1000 r
   const sales=Array.from({length:1001},(_,i)=>sale(i+1,'2026-08-01',1000));
   const state=setup({sales,reconciliations:[rec(1,'2026-09-01',100100,'partial',100100)],lines:sales.map(row=>({id:row.id,reconciliation_id:1,pos_card_transaction_id:row.id,allocated_gross_amount:100})),movements:sales.map(row=>({id:row.id,fund_account_id:1,amount:1,transaction:{status:'confirmed'}}))});
   const body=await(await get(state)).json();assert.equal(body.summary.monthlyUnreconciledGross,1001000);assert.equal(body.summary.cardPendingBalance,1001);assert.equal(body.summary.totalUnreconciledGross,900900);
-  for(const table of ['ledger_transactions','ledger_card_reconciliation_lines','ledger_movements'])assert.equal(state.calls.filter(call=>call.table===table).length,2);
+  for(const table of ['ledger_card_sales_v1','ledger_card_reconciliation_lines','ledger_movements'])assert.equal(state.calls.filter(call=>call.table===table).length,2);
 });
 test('GET authorization, invalid month and failed reads do not silently return financial totals',async()=>{
   const denied=setup({denied:true});assert.equal((await get(denied)).status,403);assert.equal(denied.calls.length,0);

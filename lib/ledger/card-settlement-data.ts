@@ -12,13 +12,34 @@ export async function loadCardRows<T>(query: (from: number, to: number) => Promi
   }
 }
 
-export function loadCardSales(start?: string, end?: string) {
+export function isMissingCardSalesView(error: unknown) {
+  const value = error as { code?: string; message?: string } | null;
+  return (value?.code === "42P01" || value?.code === "PGRST205")
+    && value.message?.includes("ledger_card_sales_v1") === true;
+}
+
+function loadSalesRows(start?: string, end?: string, withManual = true) {
   return loadCardRows((from, to) => {
-    let query = supabaseServer.from("ledger_transactions").select("id,business_date,amount,source_key,memo")
-      .eq("status", "confirmed").eq("source_type", "pos_sales_daily_payment").like("source_key", "pos:%:card");
-    if (start && end) query = query.gte("business_date", start).lt("business_date", end);
+    let query = supabaseServer.from(withManual ? "ledger_card_sales_v1" : "ledger_transactions")
+      .select("id,business_date,amount,source_key,memo,source_type");
+    if (!withManual) query = query.eq("status", "confirmed").eq("source_type", "pos_sales_daily_payment").like("source_key", "pos:%:card");
+    if (start) query = query.gte("business_date", start);
+    if (end) query = query.lt("business_date", end);
     return query.order("business_date").order("id").range(from, to);
   });
+}
+
+export async function loadCardSalesSource(start?: string, end?: string) {
+  try {
+    return { sales: await loadSalesRows(start, end), supportsManualCardSales: true };
+  } catch (error) {
+    if (!isMissingCardSalesView(error)) throw error;
+    return { sales: await loadSalesRows(start, end, false), supportsManualCardSales: false };
+  }
+}
+
+export async function loadCardSales(start?: string, end?: string) {
+  return (await loadCardSalesSource(start, end)).sales;
 }
 
 export async function loadCardAllocationLines(saleIds?: readonly number[], includeMatchedAmounts = false): Promise<CardAllocationLine[]> {
