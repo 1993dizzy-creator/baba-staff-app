@@ -82,7 +82,7 @@ function extractMultiplier(raw: PolicyEmbed | undefined): number | null {
   return policy ? Number(policy.internal_pay_multiplier) : null;
 }
 
-function mapHoliday(row: HolidayRow): StoreHoliday {
+function mapHoliday(row: HolidayRow, calendarConfirmed = isOfficialHolidayCalendar(row.store_holiday_calendars)): StoreHoliday {
   return {
     id: Number(row.id),
     holidayDate: row.holiday_date,
@@ -93,27 +93,23 @@ function mapHoliday(row: HolidayRow): StoreHoliday {
     isPaidHoliday: Boolean(row.is_paid_holiday),
     isEmployerSelected: Boolean(row.is_employer_selected),
     internalPayMultiplier: extractMultiplier(row.store_holiday_operation_policies),
-    calendarConfirmed: isOfficialHolidayCalendar(row.store_holiday_calendars),
+    calendarConfirmed,
   };
 }
 
 const HOLIDAY_COLUMNS =
   "id,holiday_date,holiday_code,name_ko,name_vi,holiday_group,is_paid_holiday,is_employer_selected";
+const HOLIDAY_WITH_POLICY_COLUMNS = `${HOLIDAY_COLUMNS},store_holiday_operation_policies(internal_pay_multiplier)`;
 
-// store_holidays를 store_holiday_operation_policies와 LEFT JOIN해 그 해 전체
-// 법정공휴일을 반환한다(정책이 없는 날짜, 즉 200% 미적용 날짜도 그대로 포함) —
-// loadHolidayCalendar(관리자 연도 조회)와 loadHolidaysForMonth(근태 월간 조회)가
-// 공통으로 쓴다. 두 함수가 서로 다른 쿼리로 각자 필터링하면 판정이 어긋날 수
-// 있으므로, effective 필터링은 항상 이 목록을 가져온 "다음" holidays-policy.ts로
-// 한다.
+// Attendance and payroll share the same unfiltered year rows and policy mapper.
 async function loadYearHolidays(year: number): Promise<StoreHoliday[]> {
   const { data, error } = await supabaseServer
     .from("store_holidays")
-    .select<string, HolidayRow>(`${HOLIDAY_COLUMNS},store_holiday_operation_policies(internal_pay_multiplier)${holidayConfirmationEmbed(year)}`)
+    .select<string, HolidayRow>(`${HOLIDAY_WITH_POLICY_COLUMNS}${holidayConfirmationEmbed(year)}`)
     .eq("calendar_year", year)
     .order("holiday_date", { ascending: true });
   if (error) throw new Error(`Failed to load holidays: ${error.message}`);
-  return (data ?? []).map(mapHoliday);
+  return (data ?? []).map(row => mapHoliday(row));
 }
 
 // /admin/settings/store 공휴일 탭 — 연도 단위 조회(owner/master/manager/leader).
@@ -121,14 +117,22 @@ async function loadYearHolidays(year: number): Promise<StoreHoliday[]> {
 // store_holiday_calendars(year)를 FK로 참조하므로 calendar가 없으면 holidays도
 // 항상 빈 배열이다).
 export async function loadHolidayCalendar(year: number) {
-  const [calendarResult, holidays] = await Promise.all([
-    supabaseServer.from("store_holiday_calendars").select(`year,country_code,${HOLIDAY_CONFIRMATION_COLUMNS}`).eq("year", year).maybeSingle(),
-    loadYearHolidays(year),
-  ]);
-  if (calendarResult.error) throw new Error(`Failed to load holiday calendar: ${calendarResult.error.message}`);
+  // The editor submits this revision with the dates it saw. Read both, and
+  // their optional pay policies, in the same PostgREST statement.
+  const { data, error } = await supabaseServer.from("store_holiday_calendars")
+    .select<string, CalendarRow & { holidays: HolidayRow[] }>(
+      `year,country_code,${HOLIDAY_CONFIRMATION_COLUMNS},holidays:store_holidays(${HOLIDAY_WITH_POLICY_COLUMNS})`
+    )
+    .eq("year", year)
+    .order("holiday_date", { referencedTable: "holidays", ascending: true })
+    .maybeSingle();
+  if (error) throw new Error(`Failed to load holiday calendar: ${error.message}`);
+  if (!data) return { calendar: null, holidays: [] };
+
+  const calendar = mapCalendar(data);
   return {
-    calendar: calendarResult.data ? mapCalendar(calendarResult.data as CalendarRow) : null,
-    holidays,
+    calendar,
+    holidays: data.holidays.map(row => mapHoliday(row, year >= FIRST_EXPLICIT_HOLIDAY_YEAR && calendar.confirmed)),
   };
 }
 

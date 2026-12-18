@@ -318,6 +318,74 @@ function load(path, dependencies) {
   return exports;
 }
 
+test("calendar reads pin the revision, dates and pay selections to one request during a concurrent edit", async () => {
+  let finishEdit;
+  const editCommitted = new Promise(resolve => { finishEdit = resolve; });
+  const queries = [];
+  const oldDate = {
+    id: 1, holiday_date: "2027-09-01", holiday_code: "NATIONAL_DAY", holiday_group: "NATIONAL_DAY",
+    store_holiday_operation_policies: { internal_pay_multiplier: 2 },
+  };
+  const newDate = {
+    id: 2, holiday_date: "2027-09-03", holiday_code: "NATIONAL_DAY", holiday_group: "NATIONAL_DAY",
+    store_holiday_operation_policies: null,
+  };
+  const draft = { year: 2027, country_code: "VN", status: "draft", updated_at: "2026-12-18T08:00:00Z" };
+  const revised = { ...draft, updated_at: "2026-12-18T08:01:00Z" };
+  let state = { calendar: draft, holidays: [oldDate] };
+  const server = load("lib/store-settings/holidays-server.ts", {
+    "server-only": {},
+    "@/lib/store-settings/holidays-policy": policy,
+    "@/lib/store-settings/holidays-data": holidayData,
+    "@/lib/supabase/server": { supabaseServer: { from(table) {
+      let columns;
+      let year;
+      return {
+        select(value) { columns = value; return this; },
+        eq(_key, value) { year = value; return this; },
+        order(_key, options) {
+          if (table === "store_holidays") {
+            queries.push(table);
+            return Promise.resolve({ data: structuredClone(state.holidays) });
+          }
+          assert.equal(options.referencedTable, "holidays");
+          return this;
+        },
+        async maybeSingle() {
+          queries.push(table);
+          if (!columns.includes("holidays:store_holidays(")) {
+            // A separate calendar read can start after the edit while a
+            // separate date read still returns the old payload.
+            await editCommitted;
+            return { data: structuredClone(state.calendar) };
+          }
+          const snapshot = structuredClone(state);
+          await editCommitted;
+          return { data: snapshot.calendar?.year === year ? { ...snapshot.calendar, holidays: snapshot.holidays } : null };
+        },
+      };
+    } } },
+  });
+  const pending = server.loadHolidayCalendar(2027);
+  state = { calendar: revised, holidays: [newDate] };
+  finishEdit();
+  const before = await pending;
+  assert.equal(before.calendar.revision, draft.updated_at);
+  assert.deepEqual(Array.from(before.holidays, day => [day.holidayDate, day.internalPayMultiplier]),
+    [["2027-09-01", 2]]);
+  const after = await server.loadHolidayCalendar(2027);
+  assert.equal(after.calendar.revision, revised.updated_at);
+  assert.deepEqual(Array.from(after.holidays, day => [day.holidayDate, day.internalPayMultiplier]),
+    [["2027-09-03", null]]);
+  assert.deepEqual(queries, ["store_holiday_calendars", "store_holiday_calendars"]);
+
+  state = { calendar: { ...revised, status: "confirmed", source_url: "https://example.test/notice",
+    source_published_at: "2026-12-18", confirmed_at: revised.updated_at, confirmed_by: 1 }, holidays: [newDate] };
+  assert.equal((await server.loadHolidayCalendar(2027)).holidays[0].calendarConfirmed, true);
+  assert.equal((await server.loadHolidayCalendar(2028)).calendar, null);
+  assert.equal((await server.loadHolidayCalendar(2028)).holidays.length, 0);
+});
+
 test("existing schema without the migration keeps reads and legacy policy available, and future writes fail closed", async () => {
   const queries = [];
   const server = load("lib/store-settings/holidays-server.ts", {

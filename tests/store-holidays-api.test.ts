@@ -105,21 +105,22 @@ test("loadYearHolidays is the single shared query for 'all holidays in a year' â
   );
   assert.match(
     fn,
-    /\.from\("store_holidays"\)\s*\n\s*\.select<string, HolidayRow>\(`\$\{HOLIDAY_COLUMNS\},store_holiday_operation_policies\(internal_pay_multiplier\)\$\{holidayConfirmationEmbed\(year\)\}`\)/
+    /\.from\("store_holidays"\)\s*\n\s*\.select<string, HolidayRow>\(`\$\{HOLIDAY_WITH_POLICY_COLUMNS\}\$\{holidayConfirmationEmbed\(year\)\}`\)/
   );
   assert.match(fn, /\.eq\("calendar_year", year\)/);
   assert.doesNotMatch(fn, /!inner/);
 });
 
-test("loadHolidayCalendar delegates the holiday list to the shared loadYearHolidays (no duplicated query) and fetches the calendar row in parallel via Promise.all", () => {
+test("loadHolidayCalendar reads the calendar and its ordered dates with policies in one statement", () => {
   const fn = server.slice(
     server.indexOf("export async function loadHolidayCalendar"),
-    server.indexOf("export type ToggleHolidayOperationPolicyResult")
+    server.indexOf("export type HolidayReview")
   );
-  assert.match(fn, /await Promise\.all\(\[/);
   assert.match(fn, /\.from\("store_holiday_calendars"\)/);
-  assert.match(fn, /loadYearHolidays\(year\),/);
-  assert.doesNotMatch(fn, /store_holiday_operation_policies/);
+  assert.match(fn, /holidays:store_holidays\(\$\{HOLIDAY_WITH_POLICY_COLUMNS\}\)/);
+  assert.match(fn, /\.order\("holiday_date", \{ referencedTable: "holidays", ascending: true \}\)/);
+  assert.equal((fn.match(/\.from\(/g) ?? []).length, 1);
+  assert.doesNotMatch(fn, /!inner|loadYearHolidays/);
 });
 
 test("toggleHolidayOperationPolicy calls the single-date RPC and maps its result â€” never resolves date bundles (no lunar/date-array logic)", () => {
