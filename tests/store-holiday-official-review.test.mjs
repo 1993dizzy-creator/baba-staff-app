@@ -83,6 +83,11 @@ test("formal migration preserves 2026, holds 2027, and seals review audit and ge
     assert.deepEqual(await rows(`select holiday_date::text as date, holiday_code as code, name_ko as "nameKo", name_vi as "nameVi",
       is_employer_selected as "employerSelected" from public.store_holidays where calendar_year = 2028 order by holiday_date`), manifest);
     assert.deepEqual(await rows("select * from public.store_holiday_operation_policies"), []);
+    const expanded = [...buildHolidayManifest(2029, "before2", "after"), {
+      date: "2029-12-01", code: "FIXTURE", nameKo: "Fixture", nameVi: "Fixture", employerSelected: false,
+    }];
+    assert.equal(await prepare(2029, expanded), "ok");
+    assert.equal((await rows("select count(*)::int as count from public.store_holidays where calendar_year = 2029"))[0].count, expanded.length);
 
     const [single, multi] = await rows(`select id from public.store_holidays
       where calendar_year = 2028 order by holiday_date limit 2`);
@@ -90,12 +95,14 @@ test("formal migration preserves 2026, holds 2027, and seals review audit and ge
       assert.equal((await rows("select public.store_toggle_holiday_operation_policy_v1($1,true,3)->>'status' as status", [id]))[0].status, "ok");
     }
     const current = await revision();
+    assert.equal((await rows("select created_at = updated_at as unchanged from public.store_holiday_calendars where year = 2028"))[0].unchanged, true);
     assert.equal(await review(dates, current, 2), "forbidden");
     assert.equal(await review(dates, current, 1, 2026), "invalid_review");
     assert.equal(await review([...dates, dates[0]], current), "invalid_review");
     assert.equal(await review(dates.slice(1), current), "difference");
     assert.equal(await review(dates, current), "stale");
     assert.equal((await rows("select status from public.store_holiday_calendars where year = 2028"))[0].status, "draft");
+    assert.equal((await rows("select created_at < updated_at as changed from public.store_holiday_calendars where year = 2028"))[0].changed, true);
 
     const afterDifference = await revision();
     assert.deepEqual((await Promise.all([review([...dates].reverse(), afterDifference, 3), review(dates, afterDifference)])).sort(),

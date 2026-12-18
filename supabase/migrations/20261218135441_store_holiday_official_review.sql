@@ -69,6 +69,7 @@ create function public.store_prepare_holiday_calendar_v2(
 declare
   v_adjacent date;
   v_dates date[];
+  v_created_at timestamptz;
 begin
   if not exists (select 1 from public.users where id = p_actor_user_id
     and is_active and lower(role::text) in ('owner', 'master')) then
@@ -81,7 +82,7 @@ begin
   if jsonb_typeof(p_rows) is distinct from 'array' then
     return jsonb_build_object('status', 'invalid_dates');
   end if;
-  if jsonb_array_length(p_rows) <> 13 then
+  if jsonb_array_length(p_rows) not between 1 and 366 then
     return jsonb_build_object('status', 'invalid_dates');
   end if;
   if exists (
@@ -97,16 +98,17 @@ begin
     max((r->>'date')::date) filter (where (r->>'employerSelected')::boolean)
   into v_dates, v_adjacent
   from jsonb_array_elements(p_rows) r;
-  if cardinality(v_dates) <> 13 or v_adjacent is null
+  if cardinality(v_dates) <> jsonb_array_length(p_rows) or v_adjacent is null
     or (select count(*) from jsonb_array_elements(p_rows) r where (r->>'employerSelected')::boolean) <> 1
   then return jsonb_build_object('status', 'invalid_dates'); end if;
   perform pg_advisory_xact_lock(hashtext('store_holiday_calendar_prep_v1:' || p_year::text));
   if exists (select 1 from public.store_holiday_calendars where year = p_year) then
     return jsonb_build_object('status', 'year_already_exists');
   end if;
+  v_created_at := clock_timestamp();
   insert into public.store_holiday_calendars (
-    year, national_day_adjacent_date, created_by, updated_by, updated_at
-  ) values (p_year, v_adjacent, p_actor_user_id, p_actor_user_id, clock_timestamp());
+    year, national_day_adjacent_date, created_by, updated_by, created_at, updated_at
+  ) values (p_year, v_adjacent, p_actor_user_id, p_actor_user_id, v_created_at, v_created_at);
   insert into public.store_holidays (
     calendar_year, holiday_date, holiday_code, name_ko, name_vi, holiday_group,
     is_paid_holiday, is_employer_selected

@@ -105,6 +105,8 @@ const summaryCopy = {
     refresh: "업무현황 새로고침",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
+    holidayReview: "공휴일 공식 발표 확인 필요",
+    holidayDifference: "공휴일 공식 발표와 날짜 불일치",
     holidayHold: "생성 보류",
     readOnly: "조회 전용",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
@@ -126,6 +128,8 @@ const summaryCopy = {
     refresh: "Tải lại tình trạng công việc",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
+    holidayReview: "Cần xác minh công bố ngày lễ",
+    holidayDifference: "Ngày lễ khác với công bố chính thức",
     holidayHold: "Tạm hoãn tạo lịch",
     readOnly: "Chỉ xem",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
@@ -183,7 +187,8 @@ const workIcons = {
 };
 
 type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; status: "ready" | "loading" | "failed" | "forbidden" | "unchecked" };
-type SummaryKey = typeof adminWorkKeys[number];
+const summaryKeys = ["currentHoliday", ...adminWorkKeys] as const;
+type SummaryKey = typeof summaryKeys[number];
 type SummaryRow = { key: SummaryKey; work: WorkBannerContent; href?: string | null; unconfirmed?: boolean };
 
 function useAdminWorkSummary(scope: string, refreshRevision: number, includeDetails: boolean) {
@@ -301,30 +306,37 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     open: expanded[key] === true,
     toggle: () => setExpanded(current => ({ ...current, [key]: !current[key] })),
   });
+  const currentYear = Number(dates.bar.today.slice(0, 4));
+  const currentHolidayFrom = (summary: AdminWorkSummary | undefined) =>
+    summary?.dates.holidayYear === currentYear ? summary.work.holidays : summary?.currentHoliday;
   const dateMatches = (key: SummaryKey, result: AdminWorkSummary) => {
     switch (key) {
       case "supplier": return true;
       case "reserves": return dates.reserveMonth === result.dates.reserveMonth;
       case "bar": return dates.bar.today === result.dates.bar.today;
       case "holidays": return dates.holidayYear === result.dates.holidayYear;
+      case "currentHoliday": return result.dates.holidayYear === currentYear || dates.bar.today.slice(0, 4) === result.dates.bar.today.slice(0, 4);
     }
   };
-  const rows = adminWorkKeys.map((key): SummaryRow | null => {
-    const item = read.result?.work[key];
-    const prior = read.previous?.work[key];
-    const title = key === "holidays" ? status.holiday : key === "bar" ? status.bar : t[key];
+  const rows = summaryKeys.map((key): SummaryRow | null => {
+    if (key === "holidays" && dates.holidayYear === null) return null;
+    const current = key === "currentHoliday";
+    const holiday = current || key === "holidays";
+    const item = current ? currentHolidayFrom(read.result ?? undefined) : read.result?.work[key];
+    const prior = current ? currentHolidayFrom(read.previous ?? undefined) : read.previous?.work[key];
+    const title = holiday ? status.holiday : key === "bar" ? status.bar : t[key];
     const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
       (item?.status === "failed" || read.status === "failed")
       ? <div data-work-detail="meta">{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
         timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
-      }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
+      }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[holiday ? "holidays" : key]}</div> : null;
     if (!item) return previous && { key, work: { kind: "follow-up", title, description: previous } };
     if (item.status === "forbidden" || item.status === "out-of-season") return null;
     if (hub && read.status === "loading") {
       return item.status === "ready" && item.count === 0 ? null
         : { key, work: { kind: "info", title, description: status.loading } };
     }
-    const holidayReadOnly = key === "holidays" && read.result?.holidayAccess === "read";
+    const holidayReadOnly = holiday && read.result?.holidayAccess === "read";
     if (read.result && !dateMatches(key, read.result)) {
       return { key, unconfirmed: true, work: { kind: "info", title, description: status.unread } };
     }
@@ -332,17 +344,18 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       return { key, unconfirmed: true, work: { kind: "follow-up", title,
         description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
     }
-    const holidayReview = key === "holidays" && item.holidayReview === true;
-    const holidayMissing = key === "holidays" && item.count > 0 && !holidayReview;
-    const holidayHold = holidayMissing && holidayGenerationHeld(read.result?.dates.holidayYear ?? 0);
-    const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
-    const showDetails = hub && key !== "holidays" && item.count > 0 && href;
+    const holidayReview = holiday && item.holidayReview === true;
+    const holidayYear = current ? currentYear : dates.holidayYear;
+    const holidayMissing = holiday && item.count > 0 && !holidayReview;
+    const holidayHold = holidayMissing && holidayGenerationHeld(holidayYear ?? 0);
+    const href = holiday ? `/admin/settings/store?tab=holidays&year=${holidayYear}` : links[key];
+    const showDetails = hub && !holiday && item.count > 0 && href;
     return { key, href, work: {
       kind: item.count === 0 || holidayHold ? "info" : "pending",
       title: holidayMissing
-        ? `${title} · ${read.result?.dates.holidayYear}${holidayHold ? ` · ${status.holidayHold}` : ""}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
-        : holidayReview ? `${lang === "ko" ? "공휴일 공식 발표 확인 필요" : "Cần xác minh công bố ngày lễ"} · ${read.result?.dates.holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
-      count: item.count, countSuffix: status.units[key],
+        ? `${title} · ${holidayYear}${holidayHold ? ` · ${status.holidayHold}` : ""}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
+        : holidayReview ? `${item.holidayDifference ? status.holidayDifference : status.holidayReview} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
+      count: item.count, countSuffix: status.units[holiday ? "holidays" : key],
       description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
       details: showDetails ? <>
         {item.items ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
@@ -353,18 +366,19 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     } };
   });
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
-    rows.filter(row => row && row.key !== "holidays" && row.work.kind === "pending").length;
+    rows.filter(row => row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work.kind === "pending").length;
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
   const showCount = confirmedTypes > 0 || !hasUnconfirmedWork;
   if (!hub) {
+    const currentHoliday = rows.find(row => row?.key === "currentHoliday" && row.work.count === 1);
     const workCounts = rows.flatMap<{ key: keyof typeof workIcons; title: string; count: number; countSuffix?: string }>(row =>
-      row && row.key !== "holidays" && row.work.kind === "pending" && row.work.count != null
+      row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work.kind === "pending" && row.work.count != null
         ? [{ key: row.key, title: row.work.title, count: row.work.count, countSuffix: row.work.countSuffix }]
         : []);
     if (leave?.kind === "pending" && leave.count != null) {
       workCounts.unshift({ key: "leave", title: leave.title, count: leave.count, countSuffix: leave.countSuffix });
     }
-    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork;
+    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork && !currentHoliday;
     const leaveLoading = leave?.readStatus === "loading";
     const partial = read.status === "unchecked" || rows.some(row => row?.unconfirmed) ||
       (leave !== null && leave.count == null && !leaveLoading);
@@ -390,6 +404,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
             <span className={styles.srOnly}>{countSuffix}</span>
           </li>)}
         </ul>}
+        {currentHoliday && <p className={styles.mainStatus}>{currentHoliday.work.title}</p>}
         {readNotice && <p className={styles.mainStatus} role="status">{readNotice}</p>}
       </div>}
       <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}
@@ -404,6 +419,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
   }
   const directoryKeys = Object.keys(links) as WorkLink[];
   const directoryLinks = directoryKeys.flatMap<{ key: string; href: string; title: string }>(key => {
+    if (key === "holidays" && rows.some(row => row?.key === "currentHoliday" && row.href && row.work.count === 1)) return [];
     const row = rows.find(row => row?.key === key);
     if (row?.href && row.work.count !== 0) return [];
     const href = row?.href ?? links[key];
@@ -427,8 +443,8 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
     {rows.map(row => row && row.work.count !== 0 && <WorkBanner key={row.key} row lang={lang} {...row.work}
       expansion={expansion(row.key)}
-      icon={row.work.count != null ? workIcons[row.key] : undefined}
-      sideAction={row.key !== "holidays" ? row.work.sideAction : row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
+      icon={row.work.count != null ? workIcons[row.key === "currentHoliday" ? "holidays" : row.key] : undefined}
+      sideAction={row.key !== "holidays" && row.key !== "currentHoliday" ? row.work.sideAction : row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
       </Link>} />)}
     {directoryLinks.length > 0 && <WorkBanner

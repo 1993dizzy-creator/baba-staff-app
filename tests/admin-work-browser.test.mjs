@@ -389,6 +389,40 @@ test("holiday HOLD has a neutral icon and is excluded from the actionable count 
   } finally { await close(); }
 });
 
+test("current holiday notices and the seasonal next-year link reuse one summary request", options, async () => {
+  const { page, close } = await dashboardFixture();
+  const actor = { id: 1, role: "owner", part: "kitchen" };
+  try {
+    for (const [date, lang, flag, text, next] of [
+      ["2027-01-15", "ko", {}, "공휴일 미준비 · 2027 · 생성 보류", "out-of-season"],
+      ["2027-06-15", "vi", { holidayReview: true }, "Cần xác minh công bố ngày lễ · 2027", "out-of-season"],
+      ["2027-11-15", "ko", { holidayReview: true, holidayDifference: true }, "공휴일 공식 발표와 날짜 불일치 · 2027", 1],
+    ]) {
+      await page.reload();
+      await page.clock.setFixedTime(new Date(`${date}T12:00:00+07:00`));
+      await open(page, actor, lang, true);
+      await settleSummary(page, 0, actor, [0, 0, 0, next], {
+        currentHoliday: { status: "ready", count: 1, checkedAt: "2027-01-01T00:00:00.000Z", ...flag },
+      });
+      await settle(page, 0, 0);
+      await page.getByText(text, { exact: false }).first().waitFor();
+      const href = '/admin/settings/store?tab=holidays&year=2027';
+      assert.equal(await page.locator(`a[href="${href}"]`).count(), 1);
+      assert.equal(await page.locator('a[href="/admin/settings/store?tab=holidays&year=2028"]').count(), next === 1 ? 1 : 0);
+      assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
+    }
+    await page.reload();
+    await page.clock.setFixedTime(new Date("2027-07-01T12:00:00+07:00"));
+    await open(page, actor);
+    await settleSummary(page, 0, actor, [0, 0, 0, "out-of-season"], {
+      currentHoliday: { status: "ready", count: 1, checkedAt: "2027-01-01T00:00:00.000Z", holidayReview: true },
+    });
+    await settle(page, 0, 0);
+    await page.getByText("공휴일 공식 발표 확인 필요 · 2027", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
+  } finally { await close(); }
+});
+
 test("crossing the 03:00 business-month boundary hides the old reserve action without another request", options, async () => {
   const { page, close } = await dashboardFixture();
   try {

@@ -40,19 +40,28 @@ async function readWork(allowed: boolean, load: () => Promise<WorkCount>): Promi
   }
 }
 
-async function holidayWork(year: number | null, signal: AbortSignal): Promise<WorkCount> {
-  if (year === null) return { status: "out-of-season" };
+async function holidayWork(currentYear: number, nextYear: number | null, signal: AbortSignal) {
+  const years = nextYear === null ? [currentYear] : [currentYear, nextYear];
   // The validated calendar_year FK excludes orphan holidays. Limit the embedded
   // relation to one row to check existence without loading dates or pay policies.
   const { data, error } = await supabaseServer.from("store_holiday_calendars")
-    .select(`country_code,holidays:store_holidays(id),${HOLIDAY_CONFIRMATION_COLUMNS}`).eq("year", year)
-    .limit(1, { referencedTable: "holidays" }).abortSignal(signal).maybeSingle();
-  if (error) throw error;
-  if (!data) return checked(1);
-  if (data.country_code !== "VN" || data.holidays?.length !== 1) return { status: "incomplete" };
-  return year >= FIRST_EXPLICIT_HOLIDAY_YEAR && holidayCalendarNeedsReview(data)
-    ? { status: "ready", count: 1, checkedAt: new Date().toISOString(), holidayReview: true }
-    : checked(0);
+    .select(`year,country_code,created_at,holidays:store_holidays(id),${HOLIDAY_CONFIRMATION_COLUMNS}`).in("year", years)
+    .limit(1, { referencedTable: "holidays" }).limit(years.length).abortSignal(signal);
+  function status(year: number | null): WorkCount {
+    if (year === null) return { status: "out-of-season" };
+    if (error || !data) return { status: "failed" };
+    const calendar = data.find(row => row.year === year);
+    if (!calendar) return checked(1);
+    if (calendar.country_code !== "VN" || calendar.holidays?.length !== 1) return { status: "incomplete" };
+    if (year < FIRST_EXPLICIT_HOLIDAY_YEAR || !holidayCalendarNeedsReview(calendar)) return checked(0);
+    // Creation shares a timestamp with the initial revision. A difference review
+    // advances the revision while leaving the (optional) last confirmation intact.
+    const reference = calendar.confirmed_at ?? calendar.created_at;
+    const difference = calendar.updated_at && reference && Date.parse(calendar.updated_at) > Date.parse(reference);
+    return { status: "ready", count: 1, checkedAt: new Date().toISOString(), holidayReview: true,
+      ...(difference ? { holidayDifference: true as const } : {}) };
+  }
+  return { current: status(currentYear), next: status(nextYear) };
 }
 
 export async function GET(request: Request) {
@@ -66,7 +75,8 @@ export async function GET(request: Request) {
     const dates = adminWorkDates();
     const includeDetails = new URL(request.url).searchParams.get("details") === "1";
     const barFilter = `expires_at.lte.${dates.bar.through},expires_at.is.null,expires_at.gt.${KEEPING_MAX_EXPIRY_DATE}`;
-    const [supplier, reserves, bar, holidays] = await Promise.all([
+    const failedHoliday: WorkCount = { status: "failed" };
+    const [supplier, reserves, bar, holiday] = await Promise.all([
       readWork(admin, async () => {
         const table = supabaseServer.from("business_partner_supplier_aliases");
         if (!includeDetails) return checked(await exactCount(table
@@ -100,7 +110,9 @@ export async function GET(request: Request) {
           kind: "bar", id: Number(row.id), name: row.customer_name, product: row.liquor_name, expiresAt: row.expires_at,
         }));
       }),
-      readWork(true, () => holidayWork(dates.holidayYear, signal)),
+      holidayWork(Number(dates.bar.today.slice(0, 4)), dates.holidayYear, signal).catch(() => ({
+        current: failedHoliday, next: dates.holidayYear === null ? { status: "out-of-season" as const } : failedHoliday,
+      })),
     ]);
     const body: AdminWorkSummary = {
       ok: true,
@@ -108,7 +120,8 @@ export async function GET(request: Request) {
       dates,
       units: adminWorkUnits,
       holidayAccess: admin ? "manage" : "read",
-      work: { supplier, reserves, bar, holidays },
+      currentHoliday: holiday.current,
+      work: { supplier, reserves, bar, holidays: holiday.next },
     };
     return NextResponse.json(body, { headers });
   } catch {

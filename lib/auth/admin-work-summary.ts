@@ -5,7 +5,7 @@ import { readWorkDetails, type WorkDetail } from "./work-summary-details";
 
 export const adminWorkRoles = ["owner", "master", "manager", "leader"] as const;
 
-export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[]; holidayReview?: true }
+export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[]; holidayReview?: true; holidayDifference?: true }
   | { status: "failed" | "forbidden" | "out-of-season" | "incomplete" };
 
 export function adminWorkDates(now = new Date()) {
@@ -26,6 +26,7 @@ export type AdminWorkSummary = {
   dates: ReturnType<typeof adminWorkDates>;
   units: typeof adminWorkUnits;
   holidayAccess: "manage" | "read";
+  currentHoliday?: WorkCount;
   work: Record<"supplier" | "reserves" | "bar" | "holidays", WorkCount>;
 };
 
@@ -64,7 +65,10 @@ function parseWork(value: unknown, available: boolean, offSeason: boolean, key: 
     const items = holiday ? undefined : readWorkDetails(value.items, value.count, key);
     return { status: "ready", count: value.count, checkedAt: value.checkedAt,
       ...(items && { items }),
-      ...(holiday && value.count === 1 && value.holidayReview === true ? { holidayReview: true as const } : {}) };
+      ...(holiday && value.count === 1 && value.holidayReview === true ? {
+        holidayReview: true as const,
+        ...(value.holidayDifference === true ? { holidayDifference: true as const } : {}),
+      } : {}) };
   }
   return { status: holiday && value.status === "incomplete" ? "incomplete" : "failed" };
 }
@@ -87,6 +91,7 @@ export function parseAdminWorkSummary(value: unknown): AdminWorkSummary | null {
       key === "holidays" && dates.holidayYear === null, key);
   return {
     ok: true, identity: [id, role, part], dates, units: adminWorkUnits, holidayAccess,
+    ...(value.currentHoliday !== undefined ? { currentHoliday: parseWork(value.currentHoliday, true, false, "holidays") } : {}),
     work: {
       supplier: read("supplier", admin),
       reserves: read("reserves", admin),
