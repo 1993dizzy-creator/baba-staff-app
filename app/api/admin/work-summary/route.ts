@@ -45,7 +45,7 @@ async function holidayWork(currentYear: number, nextYear: number | null, signal:
   // The validated calendar_year FK excludes orphan holidays. Limit the embedded
   // relation to one row to check existence without loading dates or pay policies.
   const { data, error } = await supabaseServer.from("store_holiday_calendars")
-    .select(`year,country_code,created_at,holidays:store_holidays(id),${HOLIDAY_CONFIRMATION_COLUMNS}`).in("year", years)
+    .select(`year,country_code,holidays:store_holidays(id),${HOLIDAY_CONFIRMATION_COLUMNS}`).in("year", years)
     .limit(1, { referencedTable: "holidays" }).limit(years.length).abortSignal(signal);
   function status(year: number | null): WorkCount {
     if (year === null) return { status: "out-of-season" };
@@ -54,10 +54,9 @@ async function holidayWork(currentYear: number, nextYear: number | null, signal:
     if (!calendar) return checked(1);
     if (calendar.country_code !== "VN" || calendar.holidays?.length !== 1) return { status: "incomplete" };
     if (year < FIRST_EXPLICIT_HOLIDAY_YEAR || !holidayCalendarNeedsReview(calendar)) return checked(0);
-    // Creation shares a timestamp with the initial revision. A difference review
-    // advances the revision while leaving the (optional) last confirmation intact.
-    const reference = calendar.confirmed_at ?? calendar.created_at;
-    const difference = calendar.updated_at && reference && Date.parse(calendar.updated_at) > Date.parse(reference);
+    const difference = calendar.status === "draft"
+      ? calendar.source_url && calendar.source_published_at
+      : calendar.updated_at && calendar.confirmed_at && Date.parse(calendar.updated_at) > Date.parse(calendar.confirmed_at);
     return { status: "ready", count: 1, checkedAt: new Date().toISOString(), holidayReview: true,
       ...(difference ? { holidayDifference: true as const } : {}) };
   }

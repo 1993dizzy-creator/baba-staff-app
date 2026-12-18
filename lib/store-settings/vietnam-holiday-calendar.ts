@@ -176,3 +176,13 @@ export function resolveVietnamHolidayPreparation(year: number, tetOption: TetOpt
     nationalDayAdjacentDate: national.dates.find((date) => date !== choices.fixedDates.nationalDay)!,
   };
 }
+
+export function matchVietnamHolidayDates(year: number, tetDates: readonly string[], nationalDates: readonly string[]) {
+  const choices = getVietnamHolidayChoices(year);
+  const matches = (candidate: readonly string[], selected: readonly string[]) =>
+    candidate.length === selected.length && candidate.every(date => selected.includes(date));
+  return {
+    tetOption: choices.tetOptions.find(option => matches(option.dates, tetDates))?.id,
+    nationalDayOption: choices.nationalDayOptions.find(option => matches(option.dates, nationalDates))?.id,
+  };
+}

@@ -7,6 +7,7 @@ import ts from "typescript";
 import * as holidayData from "../lib/store-settings/holidays-data.ts";
 import * as policy from "../lib/store-settings/holidays-policy.ts";
 import { isStoreDateKey } from "../lib/store-settings/business-time-core.ts";
+import { matchVietnamHolidayDates } from "../lib/store-settings/vietnam-holiday-calendar.ts";
 
 const { buildHolidayManifest } = holidayData;
 const migrations = [
@@ -23,8 +24,17 @@ test("2027 preview contains 13 statutory dates across every approved Tết and N
       const dates = buildHolidayManifest(2027, tet, national).map(row => row.date.slice(5));
       const tetDates = Array.from({ length: 5 }, (_, i) => `02-0${i + first}`);
       assert.deepEqual(dates, ["01-01", ...tetDates, "04-16", "04-30", "05-01", "07-27", ...pair, "11-24"]);
+      assert.deepEqual(matchVietnamHolidayDates(2027, tetDates.map(date => `2027-${date}`).reverse(),
+        pair.map(date => `2027-${date}`)), { tetOption: tet, nationalDayOption: national });
     }
   }
+});
+
+test("invalid day selections cannot be converted to server options", () => {
+  assert.deepEqual(matchVietnamHolidayDates(2027,
+    ["03", "04", "06", "07", "09"].map(day => `2027-02-${day}`), ["2027-09-01", "2027-09-03"]),
+  { tetOption: undefined, nationalDayOption: undefined });
+  assert.equal(matchVietnamHolidayDates(2027, Array(5).fill("2027-02-06"), ["2027-09-02"]).tetOption, undefined);
 });
 
 test("one eligibility rule preserves 2026 and keeps all future drafts or unselected dates at zero", () => {
@@ -224,6 +234,78 @@ test("release migration allows all six 2027 manifests via v2 with confirmation a
   }
 });
 
+test("draft revision preserves retained selections, audits removal, and fences review and edits", async () => {
+  const db = new PGlite();
+  const rows = async (sql, params) => (await db.query(sql, params)).rows;
+  const initial = buildHolidayManifest(2090, "before1", "before");
+  const proposed = buildHolidayManifest(2090, "before3", "after");
+  const current = async () => (await rows("select updated_at::text as revision from public.store_holiday_calendars where year=2090"))[0].revision;
+  const days = () => rows(`select h.id, h.holiday_date::text as date, p.internal_pay_multiplier::int as premium
+    from public.store_holidays h left join public.store_holiday_operation_policies p on p.holiday_id=h.id
+    where h.calendar_year=2090 order by h.holiday_date`);
+  const revise = async (manifest, revision, actor = 1, year = 2090) => (await rows(
+    "select public.store_revise_draft_holiday_calendar_v1($1,$2::jsonb,$3,$4)->>'status' as status",
+    [year, JSON.stringify(manifest), revision, actor]
+  ))[0].status;
+  const review = async (dates, revision) => (await rows(
+    "select public.store_review_holiday_calendar_v1(2090,'https://example.test/notice','2026-12-01',$1::date[],$2,3)->>'status' as status",
+    [dates, revision]
+  ))[0].status;
+  try {
+    await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
+      create table public.users (id bigint primary key, role text, is_active boolean);
+      insert into public.users values (1,'owner',true),(2,'manager',true),(3,'master',true);
+      grant select on public.users to service_role;`);
+    for (const file of [...migrations, "20261218142949_restrict_store_holiday_review_sequence_acl.sql",
+      "20261218145222_release_2027_holiday_generation.sql", "20261218153311_revise_draft_holiday_calendar.sql"]) await apply(db, file);
+    const legacyBefore = await rows("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id");
+    await db.exec("set role service_role");
+    await rows("select public.store_prepare_holiday_calendar_v2(2090,$1::jsonb,1)", [JSON.stringify(initial)]);
+    const first = await days();
+    const kept = first.find(row => row.date === "2090-01-01");
+    const removed = first.find(row => row.date === "2090-09-01");
+    for (const row of [kept, removed]) await rows("select public.store_toggle_holiday_operation_policy_v1($1,true,1)", [row.id]);
+    const before = await days();
+    assert.equal(await review(initial.map(row => row.date).slice(1), await current()), "difference");
+    const revision = await current();
+    assert.equal(await revise(proposed, revision, 2), "forbidden");
+    assert.equal(await revise(proposed, null, 1, 2026), "calendar_locked");
+    assert.equal(await revise([proposed[1], ...proposed.slice(1)], revision), "invalid_dates");
+    assert.deepEqual(await days(), before);
+
+    // Force an audit failure after the row mutations to exercise transaction rollback.
+    await db.exec("reset role; alter table public.store_holiday_schedule_revisions add check (false); set role service_role");
+    assert.equal(await revise(proposed, revision), "invalid_dates");
+    assert.deepEqual(await days(), before);
+    assert.equal(await current(), revision);
+    await db.exec("reset role; alter table public.store_holiday_schedule_revisions drop constraint store_holiday_schedule_revisions_check; set role service_role");
+
+    assert.equal(await revise(proposed, revision, 3), "ok");
+    assert.equal(await revise(initial, revision), "stale");
+    assert.equal(await review(initial.map(row => row.date), revision), "stale");
+    const after = await days();
+    assert.deepEqual(after.map(row => row.date), proposed.map(row => row.date));
+    assert.deepEqual(after.filter(row => row.premium === 2), [{ ...kept, premium: 2 }]);
+    assert.deepEqual(await rows("select holiday_id from public.store_holiday_operation_policies where holiday_id=$1", [removed.id]), []);
+    assert.deepEqual(await rows("select source_url,source_published_at,status from public.store_holiday_calendars where year=2090"),
+      [{ source_url: null, source_published_at: null, status: "draft" }]);
+    const [audit] = await rows("select revised_by::int,previous_schedule,revised_schedule,revised_at from public.store_holiday_schedule_revisions");
+    assert.equal(audit.revised_by, 3);
+    assert.ok(audit.revised_at);
+    assert.equal(audit.previous_schedule.find(row => row.date === removed.date).internalPayMultiplier, 2);
+    assert.deepEqual(audit.revised_schedule.map(row => row.date), after.map(row => row.date));
+    assert.equal(await review(proposed.map(row => row.date), await current()), "confirmed");
+    assert.equal(await revise(initial, await current()), "calendar_locked");
+    assert.deepEqual(await days(), after);
+    assert.deepEqual(await rows("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id"), legacyBefore);
+    await assert.rejects(db.exec("delete from public.store_holiday_schedule_revisions"), /permission denied/);
+    await db.exec("reset role; set role authenticated");
+    await assert.rejects(rows("select public.store_revise_draft_holiday_calendar_v1(2090,'[]',null,1)"), /permission denied/);
+  } finally {
+    await db.close();
+  }
+});
+
 function load(path, dependencies) {
   const exports = {};
   const code = ts.transpileModule(readFileSync(path, "utf8"), {
@@ -268,6 +350,7 @@ test("existing schema without the migration keeps reads and legacy policy availa
   assert.match(queries[1][1], /store_holiday_calendars\(status/);
   assert.equal((await server.loadHolidayReviews(2027)).available, false);
   assert.equal(await server.prepareHolidayManifest(2028, [], 1), "schema_unavailable");
+  assert.equal(await server.reviseHolidayManifest(2028, [], null, 1), "schema_unavailable");
   assert.equal(await server.reviewHolidayCalendar(2028, "", "", [], null, 1), "schema_unavailable");
 });
 
@@ -331,4 +414,33 @@ test("official review route validates source, dates and role before calling the 
   assert.deepEqual(await (await post({})).json(), { ok: true, outcome: "difference" });
   outcome = "schema_unavailable";
   assert.equal((await post({})).status, 503);
+});
+
+test("draft revision route validates roles, a future year and canonical options before writing", async () => {
+  const actor = { id: 1, role: "manager" };
+  const calls = [];
+  let result = "schema_unavailable";
+  const route = load("app/api/admin/store-settings/holidays/revise-year/route.ts", {
+    "next/server": { NextResponse: { json: Response.json } },
+    "@/lib/common/business-time": { getVietnamDateParts: () => ({ year: 2026 }) },
+    "@/lib/store-settings/server": { getStoreSettingsActor: async () => ({ actor }),
+      canMutateStoreSettings: value => value.role === "owner" },
+    "@/lib/store-settings/holidays-data": holidayData,
+    "@/lib/store-settings/holidays-server": { reviseHolidayManifest: async (...args) => { calls.push(args); return result; } },
+  });
+  const request = patch => new Request("https://example.test", { method: "POST", body: JSON.stringify({
+    year: 2027, tetOption: "before2", nationalDayOption: "after", revision: null, ...patch,
+  }) });
+  assert.equal((await route.POST(request({}))).status, 403);
+  actor.role = "owner";
+  assert.equal((await route.POST(request({ tetOption: "invalid" }))).status, 400);
+  assert.equal((await route.POST(request({ revision: "invalid" }))).status, 400);
+  assert.equal((await route.POST(request({ dates: [] }))).status, 400);
+  assert.deepEqual(calls, []);
+  assert.equal((await route.POST(request({}))).status, 503);
+  assert.deepEqual(calls[0], [2027, buildHolidayManifest(2027, "before2", "after"), null, 1]);
+  result = "stale";
+  assert.equal((await route.POST(request({}))).status, 409);
+  result = "ok";
+  assert.deepEqual(await (await route.POST(request({}))).json(), { ok: true, year: 2027 });
 });

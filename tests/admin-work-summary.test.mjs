@@ -108,6 +108,9 @@ test("current holiday alerts stay active all year and both years share one bound
   assert.equal((await get()).currentHoliday.holidayReview, true);
   assert.equal((await get()).currentHoliday.holidayDifference, undefined);
   draft.updated_at = "2026-12-02T03:00:00+07:00";
+  assert.equal((await get()).currentHoliday.holidayDifference, undefined);
+  draft.source_url = "https://example.test/notice";
+  draft.source_published_at = "2026-12-01";
   assert.equal((await get()).currentHoliday.holidayDifference, true);
   Object.assign(draft, { status: "confirmed", source_url: "https://example.test/notice",
     source_published_at: "2026-12-01", confirmed_by: 1, confirmed_at: draft.updated_at });

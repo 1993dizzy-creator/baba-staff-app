@@ -17,6 +17,7 @@ export type StoreHolidayCalendar = {
   year: number;
   countryCode: string;
   confirmed: boolean;
+  draft: boolean;
   needsReview: boolean;
   sourceUrl: string | null;
   sourcePublishedAt: string | null;
@@ -65,6 +66,7 @@ function mapCalendar(row: CalendarRow): StoreHolidayCalendar {
   return {
     year, countryCode: row.country_code,
     confirmed: managed ? isOfficialHolidayCalendar(row) : row.status === "confirmed",
+    draft: row.status === "draft",
     needsReview: managed && holidayCalendarNeedsReview(row),
     sourceUrl: row.source_url ?? null, sourcePublishedAt: row.source_published_at ?? null,
     confirmedBy: row.confirmed_by ?? null, confirmedAt: row.confirmed_at ?? null,
@@ -306,5 +308,16 @@ export async function prepareHolidayManifest(
   });
   if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
   if (error) throw new Error(`Failed to prepare holiday manifest: ${error.message}`);
+  return (data as { status: string }).status;
+}
+
+export async function reviseHolidayManifest(
+  year: number, rows: ReturnType<typeof buildHolidayManifest>, revision: string | null, actorId: number
+) {
+  const { data, error } = await supabaseServer.rpc("store_revise_draft_holiday_calendar_v1", {
+    p_year: year, p_rows: rows, p_expected_revision: revision, p_actor_user_id: actorId,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
+  if (error) throw new Error(`Failed to revise holiday calendar: ${error.message}`);
   return (data as { status: string }).status;
 }

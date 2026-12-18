@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
+import { buildHolidayManifest } from "../lib/store-settings/holidays-data.ts";
+import { getVietnamHolidayChoices } from "../lib/store-settings/vietnam-holiday-calendar.ts";
 
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
 const stubs = {
@@ -74,7 +76,14 @@ for (const lang of ["ko", "vi"]) {
       await reply(2, missing(2027));
       await banner.waitFor();
       await reply(1, prepared(2026, "Stale year"));
+      const gap = async () => {
+        const box = await banner.boundingBox();
+        const card = await page.getByTestId("holiday-year-card").boundingBox();
+        return Math.round(card.y - box.y - box.height);
+      };
+      assert.equal(await gap(), 12);
       await banner.locator("button[aria-expanded=false]").press("Enter");
+      assert.equal(await gap(), 12);
       assert.equal(await count(), 3);
       const action = banner.locator(".actions").getByRole("button");
       await action.press("Enter");
@@ -87,11 +96,17 @@ for (const lang of ["ko", "vi"]) {
       await prepare.click();
       const dialog = page.getByRole("dialog");
       await dialog.waitFor();
-      const tet = dialog.getByRole("button").filter({ hasText: /02\/05.*02\/09/ });
-      await tet.click();
-      await dialog.getByRole("button", { name: lang === "ko" ? "09/01 + 09/02" : "01/09 + 02/09", exact: true }).click();
-      assert.equal(await dialog.getByRole("listitem").count(), 13);
       const submit = dialog.getByRole("button", { name: lang === "ko" ? "준비 완료" : "Hoàn tất chuẩn bị", exact: true });
+      const label = day => lang === "ko" ? `02/0${day}` : `0${day}/02`;
+      for (const day of [3, 5, 6, 7, 8]) await dialog.getByRole("checkbox", { name: label(day), exact: true }).check();
+      await dialog.getByRole("radio", { name: lang === "ko" ? "09/01" : "01/09", exact: true }).check();
+      const fixed = dialog.getByRole("checkbox", { name: lang === "ko" ? "09/02 (고정)" : "02/09 (cố định)", exact: true });
+      assert.equal(await fixed.isChecked(), true);
+      assert.equal(await fixed.isDisabled(), true);
+      assert.equal(await submit.isDisabled(), true);
+      await dialog.getByRole("checkbox", { name: label(3), exact: true }).uncheck();
+      await dialog.getByRole("checkbox", { name: label(9), exact: true }).check();
+      await dialog.getByText(lang === "ko" ? "5/5일 선택" : "Đã chọn 5/5 ngày", { exact: true }).waitFor();
       assert.equal(await submit.isEnabled(), true);
       assert.equal(await count(), 3);
       assert.equal(await page.getByText("Stale year", { exact: true }).count(), 0);
@@ -162,8 +177,10 @@ async function openPrepare(page, banner) {
   const dialog = page.getByRole("dialog");
   const submit = dialog.getByRole("button", { name: "준비 완료", exact: true });
   assert.equal(await submit.isDisabled(), true);
-  await dialog.getByRole("button").first().click();
-  await dialog.getByRole("button", { name: "09/01 + 09/02", exact: true }).click();
+  for (const date of getVietnamHolidayChoices(2028).tetOptions[0].dates) {
+    await dialog.getByRole("checkbox", { name: date.slice(5).replace("-", "/"), exact: true }).check();
+  }
+  await dialog.getByRole("radio", { name: "09/01", exact: true }).check();
   await submit.click();
 }
 
@@ -279,7 +296,7 @@ for (const lang of ["ko", "vi"]) {
       await page.getByRole("heading", { name: reviewTitle, exact: true }).waitFor();
       assert.equal(await page.locator("[data-premium]").count(), 0);
       await page.getByTestId("holiday-policy-toggle").click();
-      assert.equal(await page.getByRole("button", { name: "01/01", exact: true }).getAttribute("aria-pressed"), "true");
+      assert.equal(await page.getByTestId("holiday-policy-body").getByRole("checkbox", { name: /01\/01.*QA draft/ }).isChecked(), true);
       await page.locator('input[type="url"]').fill("https://example.test/official");
       await page.locator('input[type="date"]').fill("2027-12-01");
       await page.locator("textarea").fill("2028-01-02");
@@ -300,6 +317,84 @@ for (const lang of ["ko", "vi"]) {
     }, { lang, date: "2028-01-01T00:00:00Z" });
   });
 }
+
+test("future draft reopens with saved dates and each premium date keeps its own checkbox", options, async () => {
+  const data = (tet, national, selected, confirmed = false) => ({
+    ...prepared(2027),
+    calendar: { year: 2027, countryCode: "VN", draft: !confirmed, confirmed, needsReview: !confirmed,
+      revision: "2026-11-01T00:00:00Z" },
+    holidays: buildHolidayManifest(2027, tet, national).map((item, id) => ({
+      id: id + 1, holidayDate: item.date, holidayCode: item.code, holidayGroup: item.code,
+      nameKo: item.nameKo, nameVi: item.nameVi, internalPayMultiplier: selected.includes(item.date) ? 2 : null,
+    })),
+    review: { available: true, reviews: [] },
+  });
+  await run(async ({ page, request, reply, next, holidays, count }) => {
+    await request(1, yearUrl(2026));
+    await request(2, yearUrl(2027));
+    await reply(1, prepared(2026));
+    await reply(2, data("before1", "before", []));
+    await next.click();
+    const revise = page.getByRole("button", { name: "초안 일정 수정", exact: true });
+    await revise.waitFor();
+    const banner = page.getByTestId("holiday-banners");
+    assert.equal(Math.round((await page.getByTestId("holiday-year-card").boundingBox()).y
+      - (await banner.boundingBox()).y - (await banner.boundingBox()).height), 12);
+    await page.getByTestId("holiday-policy-toggle").click();
+    const list = page.getByTestId("holiday-policy-body");
+    assert.equal(await list.getByRole("checkbox").count(), 13);
+    const single = list.getByRole("checkbox", { name: /01\/01.*신정/ });
+    const multi = list.getByRole("checkbox", { name: /02\/09.*음력설/ });
+    assert.equal(await single.isChecked(), false);
+    assert.equal(await multi.isChecked(), false);
+    await single.click();
+    assert.deepEqual(await request(3, storeUrl + "/holidays", "POST"), { holidayId: 1, selected: true });
+    await reply(3, { ok: true });
+    await request(4, yearUrl(2027));
+    await reply(4, data("before1", "before", ["2027-01-01"]));
+    await multi.click();
+    assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { holidayId: 6, selected: true });
+    await reply(5, { ok: true });
+    await request(6, yearUrl(2027));
+    await reply(6, data("before1", "before", ["2027-01-01", "2027-02-09"]));
+    assert.equal(await single.isChecked(), true);
+    assert.equal(await multi.isChecked(), true);
+    assert.equal(await page.locator("[data-premium]").count(), 0);
+    await revise.click();
+    const modal = page.getByRole("dialog");
+    assert.equal(await modal.getByRole("checkbox", { name: "02/09", exact: true }).isChecked(), true);
+    await modal.getByRole("checkbox", { name: "02/09", exact: true }).uncheck();
+    await modal.getByRole("checkbox", { name: "02/04", exact: true }).check();
+    await modal.getByRole("radio", { name: "09/03", exact: true }).check();
+    await modal.getByText("기존 일정에서 제외 · 02/09, 09/01", { exact: true }).waitFor();
+    await modal.getByText("새 일정에 추가 · 02/04, 09/03", { exact: true }).waitFor();
+    const save = modal.getByRole("button", { name: "변경 저장", exact: true });
+    assert.equal(await save.isDisabled(), true);
+    await modal.getByRole("checkbox", { name: "변경 날짜를 확인했습니다" }).check();
+    await save.click();
+    assert.deepEqual(await request(7, storeUrl + "/holidays/revise-year", "POST"),
+      { year: 2027, tetOption: "before2", nationalDayOption: "after", revision: "2026-11-01T00:00:00Z" });
+    await reply(7, { ok: true });
+    await request(8, yearUrl(2027));
+    await reply(8, data("before2", "after", ["2027-01-01"]));
+    await modal.waitFor({ state: "detached" });
+    assert.equal(await single.isChecked(), true);
+    assert.equal(await list.getByRole("checkbox", { name: /02\/04.*음력설/ }).isChecked(), false);
+    await page.getByRole("button", { name: "운영시간", exact: true }).click();
+    await holidays.click();
+    await request(9, yearUrl(2026));
+    await request(10, yearUrl(2027));
+    await reply(9, prepared(2026));
+    await reply(10, data("before2", "after", ["2027-01-01"], true));
+    await next.click();
+    await page.getByTestId("holiday-policy-toggle").click();
+    await list.waitFor();
+    assert.equal(await single.isChecked(), true);
+    assert.equal(await revise.count(), 0);
+    assert.equal(await banner.count(), 0);
+    assert.equal(await count(), 11);
+  });
+});
 
 test("an unknown toggle plus a failed reread stays locked until a current GET clears the error", options, async () => {
   await run(async ({ page, request, reply, count, banner }) => {
@@ -373,7 +468,7 @@ for (const transition of ["year", "account and tab"]) {
       await request(3, storeUrl + "/holidays", "POST");
       if (transition === "year") {
         await next.click();
-        await page.getByText("QA 2027", { exact: true }).waitFor();
+        await page.getByTestId("holiday-list").getByText("QA 2027", { exact: true }).waitFor();
       } else {
         await page.getByRole("button", { name: "운영시간", exact: true }).click();
         await account([{ id: 2, role: "master" }]);

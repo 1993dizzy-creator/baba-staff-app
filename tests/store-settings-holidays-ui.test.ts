@@ -87,7 +87,7 @@ test("top section shows a 'not prepared' notice + prepare button (mutate-gated) 
   const fn = holidaysTabFn();
   assert.match(page, /data\.calendar === null && data\.holidays\.length === 0/);
   assert.match(fn, /holidayYearNotPrepared\(data\)/);
-  assert.match(fn, /canMutate \? \(\s*<button type="button" style=\{ui\.button\} onClick=\{\(\) => setPrepareOpen\(year\)\}/);
+  assert.match(fn, /canMutate \? \(\s*<button type="button" style=\{ui\.button\} onClick=\{\(\) => setPrepareOpen\(\{ year \}\)\}/);
 });
 
 test("top section renders the full legal holiday list from the server (MM/DD + localized name) only once calendar exists and holidays is non-empty, no status badge left over from the 202608080003 draft/confirmed concept", () => {
@@ -154,7 +154,9 @@ test("copy has the not-prepared / prepare-button / November-reminder keys for bo
 
 test("single dates are selectable with the explicit policy and preserve their legacy UI otherwise", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /if \(!explicitSelection && items\.length < 2\) continue;/);
+  assert.match(fn, /for \(const holiday of explicitSelection \? \[\] : holidays\)/);
+  assert.match(fn, /if \(items\.length < 2\) continue;/);
+  assert.match(fn, /checked=\{holiday\.internalPayMultiplier === 2\}/);
 });
 
 test("group labels come from getHolidayGroupLabel with a per-group fallback to the holiday's own localized name — not a hardcoded switch", () => {
@@ -165,7 +167,7 @@ test("group labels come from getHolidayGroupLabel with a per-group fallback to t
 
 test("selection section only renders when at least one qualifying group exists, and shows the group header as 'label · N일/ngày'", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /\{selectableGroups\.length > 0 \? \(/);
+  assert.match(fn, /explicitSelection \? holidays\.length > 0 : selectableGroups\.length > 0/);
   assert.match(fn, /\{groupEntry\.label\} · \{groupEntry\.items\.length\}\{t\.dayCountSuffix\}/);
 });
 
@@ -259,38 +261,36 @@ test("a successful write only refreshes its current year view", () => {
 
 test("modal calculates Hung Kings/Tet from the shared helper and only collects Tet and national-day choices", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /buildHolidayManifest\(props\.year, tetOption \|\| undefined, nationalDayOption \|\| undefined\)/);
-  assert.match(fn, /preview\.map\(\(holiday\) => \(/);
+  assert.match(fn, /buildHolidayManifest\(props\.year, tetOption, nationalDayOption\)/);
+  assert.match(fn, /fixedRows\.map\(\(holiday\) => \(/);
   assert.match(fn, /const choices = getVietnamHolidayChoices\(props\.year\);/);
-  assert.match(fn, /useState<TetOption \| "">\(""\)/);
-  assert.match(fn, /useState<NationalDayOption \| "">\(""\)/);
+  assert.match(fn, /matchVietnamHolidayDates\(props\.year, tetDates, \[nationalDay, adjacentDate\]\)/);
   assert.doesNotMatch(fn, /setHungKingsDate|setTetStartDate|type="date"[\s\S]*hungKings/i);
 });
 
-test("Tet renders the three calculated five-day choices with their actual start/end dates", () => {
+test("Tet renders the union of legal dates as daily checkboxes", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /choices\.tetOptions\.map\(\(option, index\) => \(/);
-  assert.match(fn, /option\.dates\[0\]/);
-  assert.match(fn, /option\.dates\[4\]/);
+  assert.match(fn, /choices\.tetOptions\.flatMap\(option => option\.dates\)/);
+  assert.match(fn, /possibleTetDates\.map\(date =>/);
+  assert.match(fn, /type="checkbox" checked=\{tetDates\.includes\(date\)\}/);
 });
 
-test("national day is a binary before/after option and both localized labels show the complete two-day pair", () => {
+test("national day fixes the main date and offers its neighbors as individual radio buttons", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /setNationalDayOption\("before"\)/);
-  assert.match(fn, /setNationalDayOption\("after"\)/);
-  assert.match(page, /nationalDayOptionBefore: "09\/01 \+ 09\/02"/);
-  assert.match(page, /nationalDayOptionAfter: "09\/02 \+ 09\/03"/);
+  assert.match(fn, /date === nationalDay \? <input type="checkbox" checked disabled/);
+  assert.match(fn, /type="radio" name=\{adjacentGroup\} checked=\{date === adjacentDate\}/);
 });
 
 test("submit is disabled until one Tet option and one national-day option are selected", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /const canSubmit = props\.canSubmit && tetOption !== "" && nationalDayOption !== "" && !submitting/);
-  assert.match(fn, /if \(!canSubmit\) return/);
+  assert.match(fn, /const canSubmit = props\.canSubmit && Boolean\(proposed\) && !submitting && \(!props\.draft \|\| changed && accepted\)/);
+  assert.match(fn, /if \(!canSubmit \|\| !tetOption \|\| !nationalDayOption\) return/);
 });
 
 test("submit posts option identifiers, not client-calculated final dates, and calls onSuccess on ok", () => {
   assert.match(prepareModalFn(), /await props\.onPrepare\(tetOption, nationalDayOption\)/);
-  assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen, "\/api\/admin\/store-settings\/holidays\/prepare-year", \{\s*year: prepareOpen, tetOption, nationalDayOption/);
+  assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen\.year, url, \{ year: prepareOpen\.year, tetOption, nationalDayOption/);
+  assert.match(holidaysTabFn(), /draft\.calendar\?\.revision/);
 });
 
 test("YEAR_ALREADY_EXISTS is mapped to a distinct, clear conflict message (not the generic invalid message)", () => {
@@ -303,15 +303,10 @@ test("prepare modal has no source URL/published-at inputs in either language", (
   assert.doesNotMatch(page, /sourceUrlLabel|sourcePublishedAtLabel|공식 발표 출처 URL|Link thông báo chính thức/);
 });
 
-test("Tet candidate cards keep a comfortable touch target while using compact two-line spacing", () => {
+test("individual date choices retain a mobile touch target", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /styles\.holidayChoiceSummary/);
-  assert.match(fn, /styles\.holidayChoiceTitle/);
-  assert.match(fn, /styles\.holidayChoiceDate/);
-  assert.match(fn, /styles\.holidayChoiceDescription/);
-  assert.match(page, /holidayChoiceGrid: \{ display: "grid", gap: 5 \}/);
-  assert.match(page, /minHeight: 48/);
-  assert.match(page, /padding: "7px 10px"/);
+  assert.match(fn, /styles\.holidayDateChoice/);
+  assert.match(page, /holidayDateChoice: \{[^}]*minHeight: 44/);
 });
 
 test("modal never touches attendance_records/leave/payroll and never creates a store_holiday_operation_policies row from the client (that stays server/RPC-only)", () => {
