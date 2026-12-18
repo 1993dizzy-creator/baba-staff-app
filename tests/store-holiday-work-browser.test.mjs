@@ -328,7 +328,6 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       assert.equal(await registered.locator("input").count(), 0);
       const review = page.locator("#holiday-official-review");
       const reviewToggle = review.locator("button[aria-expanded]");
-      const form = review.locator("form");
       const banner = page.getByTestId("holiday-banners");
       async function checkMobileLayout() {
         const card = page.getByTestId("holiday-year-card");
@@ -336,33 +335,37 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
         assert.equal(Math.round((await card.boundingBox()).y - bannerBox.y - bannerBox.height), 12);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       }
-      assert.equal(await form.isVisible(), false);
-      assert.equal(await review.locator("details").count(), 0);
+      assert.equal(await reviewToggle.count(), 0);
+      assert.equal(await page.locator('input[type="url"]').count(), 0);
       await checkMobileLayout();
       if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-schedule.png`) });
-      await reviewToggle.click();
-      assert.equal(await form.isVisible(), true);
-      assert.equal(await form.locator("input, textarea").count(), 3);
-      assert.equal(await form.locator("input").first().evaluate(node => getComputedStyle(node).borderRadius), "10px");
-      assert.equal(await form.locator("button").evaluate(node => getComputedStyle(node).color), "rgb(255, 255, 255)");
-      await checkMobileLayout();
-      if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-review.png`) });
-      await reviewToggle.click();
-      assert.equal(await form.isVisible(), false);
+      const maintenance = page.getByRole("button", { name: lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức" });
+      await maintenance.click();
+      const reviewDialog = page.getByRole("dialog");
+      assert.equal(await reviewDialog.locator("input, textarea").count(), 3);
+      assert.equal(await reviewDialog.locator("input").first().evaluate(node => getComputedStyle(node).borderRadius), "10px");
+      await page.keyboard.press("Escape");
+      await reviewDialog.waitFor({ state: "detached" });
       await registeredSingle.click();
       assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { year: 2027, date: "2027-01-01", selected: false });
       await reply(5, { ok: true });
       await request(6, yearUrl(2027));
       const rows = buildHolidayManifest(2027, "before1", "before");
       await reply(6, { ...prepared(2027),
-        calendar: { year: 2027, countryCode: "VN", confirmed: true, needsReview: false,
+        calendar: { year: 2027, countryCode: "VN", confirmed: true, needsReview: false, sourceUrl: "https://example.test/official",
+          sourcePublishedAt: "2026-12-01", confirmedAt: "2026-12-05T01:00:00Z", confirmedBy: 1,
           babaSelection: { rows, premiumDates: payload.premiumDates.filter(date => date !== "2027-01-01") } },
         holidays: rows.map((row, id) => ({ id: id + 1, holidayDate: row.date, holidayGroup: row.code,
           nameKo: row.nameKo, nameVi: row.nameVi, internalPayMultiplier: null })),
         review: { available: true, reviews: [] },
       });
-      const official = page.getByTestId("holiday-list");
+      const official = page.getByTestId("official-holiday-review-dates");
+      assert.equal(await official.isVisible(), false);
+      await reviewToggle.click();
       await official.waitFor();
+      await checkMobileLayout();
+      assert.equal(await review.getByRole("link").getAttribute("href"), "https://example.test/official");
+      assert.equal(await review.locator("form").count(), 0);
       await checkHolidayRows(official, width, [undefined]);
       await checkHolidayRows(registered, width, ["200%", "X"]);
       if (capture) {
@@ -482,8 +485,8 @@ for (const lang of ["ko", "vi"]) {
       draft.holidays[0].internalPayMultiplier = 2;
       await request(1, yearUrl(year));
       await reply(1, draft);
-      const reviewTitle = lang === "ko" ? "공식 발표 확인" : "Xác minh công bố chính thức";
-      await page.locator("#holiday-official-review").getByRole("button", { name: new RegExp(reviewTitle) }).click();
+      const reviewTitle = lang === "ko" ? "2028년 공식 공휴일" : "Ngày lễ chính thức năm 2028";
+      await page.getByRole("button", { name: lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức" }).click();
       assert.equal(await page.locator("[data-premium]").count(), 0);
       assert.equal(await pressed(page.getByTestId("holiday-list").getByRole("button", { name: /01\/01.*QA draft/ })), true);
       await page.locator('input[type="url"]').fill("https://example.test/official");
@@ -507,6 +510,23 @@ for (const lang of ["ko", "vi"]) {
     }, { lang, date: "2028-01-01T00:00:00Z" });
   });
 }
+
+test("read-only accounts can expand official evidence without accessing maintenance", options, async () => {
+  await run(async ({ page, request, reply }) => {
+    await request(1, yearUrl(2027));
+    await reply(1, { ...prepared(2027, "QA official", false),
+      calendar: { year: 2027, countryCode: "VN", confirmed: true, needsReview: false,
+        sourceUrl: "https://example.test/official", sourcePublishedAt: "2026-12-01",
+        confirmedAt: "2026-12-05T01:00:00Z", confirmedBy: 1 },
+      review: { available: true, reviews: [] },
+    });
+    const banner = page.locator("#holiday-official-review");
+    await banner.getByRole("button").click();
+    assert.equal(await banner.getByRole("link").getAttribute("href"), "https://example.test/official");
+    assert.equal(await page.getByRole("button", { name: "공식 일정 유지관리" }).count(), 0);
+    assert.equal(await page.locator('input[type="url"]').count(), 0);
+  }, { date: "2027-01-01T00:00:00Z" });
+});
 
 test("future draft reopens with saved dates and each premium date keeps its own toggle", options, async () => {
   const data = (tet, national, selected, confirmed = false) => ({

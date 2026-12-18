@@ -16,7 +16,6 @@ export type HolidayPolicyInput = {
   holidayGroup: string;
   internalPayMultiplier: number | null;
   holidayDate?: string;
-  calendarConfirmed?: boolean;
 };
 
 export type HolidayConfirmation = {
@@ -60,7 +59,7 @@ export function isBabaPremiumHoliday(
   groupSize: number
 ): boolean {
   if (usesExplicitHolidaySelection(holiday.holidayDate)) {
-    return holiday.calendarConfirmed === true && holiday.internalPayMultiplier === 2;
+    return holiday.internalPayMultiplier === 2;
   }
   if (groupSize === 1) return true;
   if (groupSize >= 2 && holiday.internalPayMultiplier === 2) return true;

@@ -99,7 +99,7 @@ test("top section renders the full legal holiday list from the server (MM/DD + l
 
 test("effective legacy holidays show a read-only 200% status sized like the editable control", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /!babaSelection && isBabaPremiumHoliday\(holiday, groupSize\) \? true : undefined/);
+  assert.match(fn, /isBabaPremiumHoliday\(holiday, groupSize\) \? true : undefined/);
   assert.match(page, /<span style=\{statusStyle\} data-premium="">\{status\}<\/span>/);
   assert.match(page, /holidayPayStatus: \{[^}]*width: 42, height: 18, borderRadius: 999/);
   assert.match(page, /holidayPayTarget: \{[^}]*width: 48, minHeight: 44/);
@@ -137,7 +137,7 @@ test("copy has the not-prepared / prepare-button / November-reminder keys for bo
 
 test("premium toggles are inline, with legacy single dates retaining their effective badge", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /const canToggle = !babaSelection && \(explicitSelection \|\| groupSize >= 2\)/);
+  assert.match(fn, /const canToggle = explicitSelection \|\| groupSize >= 2/);
   assert.match(fn, /canToggle \? holiday.internalPayMultiplier === 2/);
   assert.match(fn, /data-testid="baba-holiday-list"[\s\S]*?toggleBabaPremium\(row.date, !selected\)/);
   assert.match(page, /const status = selected \? "200%" : "X"/);

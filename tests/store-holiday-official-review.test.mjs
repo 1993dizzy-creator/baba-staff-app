@@ -41,12 +41,12 @@ test("invalid day selections cannot be converted to server options", () => {
   assert.equal(matchVietnamHolidayDates(2027, Array(5).fill("2027-02-06"), ["2027-09-02"]).tetOption, undefined);
 });
 
-test("one eligibility rule preserves 2026 and keeps all future drafts or unselected dates at zero", () => {
+test("one eligibility rule preserves 2026 and uses explicit selection regardless of official status", () => {
   for (const year of [2026, 2027]) for (const groupSize of [1, 5]) {
     for (const calendarConfirmed of [false, true]) for (const internalPayMultiplier of [null, 2]) {
       const holiday = { holidayDate: `${year}-01-01`, holidayGroup: "TEST", calendarConfirmed, internalPayMultiplier };
       const applies = year === 2026 ? groupSize === 1 || internalPayMultiplier === 2
-        : calendarConfirmed && internalPayMultiplier === 2;
+        : internalPayMultiplier === 2;
       assert.equal(policy.isBabaPremiumHoliday(holiday, groupSize), applies);
       assert.equal(policy.getEffectiveHolidayMultiplier(holiday, groupSize), applies ? 2 : null);
     }
@@ -220,7 +220,7 @@ test("release migration allows all six 2027 manifests via v2 with confirmation a
         assert.equal((await rows("select public.store_toggle_holiday_operation_policy_v1($1,true,$2)->>'status' as status",
           [id, index ? 3 : 1]))[0].status, "ok");
       }
-      assert.deepEqual(await eligible(), []);
+      assert.deepEqual(await eligible(), selectedDates);
       const [{ revision }] = await rows("select updated_at::text as revision from public.store_holiday_calendars where year=2027");
       assert.deepEqual(await rows(`select public.store_review_holiday_calendar_v1(
         2027,'https://example.test/notice','2026-12-01',$1::date[],$2,3)->>'status' as status`,
@@ -352,7 +352,7 @@ test("initial premium and calendar writes are atomic, with only selected dates s
     assert.deepEqual(saved.map(row => row.date), payDates);
     for (const row of saved) assert.equal(policy.isBabaPremiumHoliday({
       holidayDate: row.date, holidayGroup: row.holiday_group, internalPayMultiplier: row.multiplier, calendarConfirmed: false,
-    }, 1), false);
+    }, 1), true);
     assert.deepEqual(await rows("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id"), original2026);
     await db.exec("reset role");
   } finally {
@@ -475,8 +475,8 @@ test("existing schema without the migration keeps reads and legacy policy availa
     } },
   });
   assert.equal((await server.loadPayrollHolidayPremiumPoliciesForMonth("2026-01")).length, 1);
-  assert.equal((await server.loadPayrollHolidayPremiumPoliciesForMonth("2027-01")).length, 0);
-  assert.equal((await server.loadHolidaysForMonth("2027-01")).length, 0);
+  assert.equal((await server.loadPayrollHolidayPremiumPoliciesForMonth("2027-01")).length, 1);
+  assert.equal((await server.loadHolidaysForMonth("2027-01")).length, 1);
   assert.equal(queries.length, 3);
   assert.doesNotMatch(queries[0][1], /store_holiday_calendars/);
   assert.equal(queries[1][0], "store_holiday_calendars");
@@ -711,23 +711,23 @@ test("BABA selection survives official review, reload and the attendance and pay
       const submit = dialog.getByRole("button", { name: "준비 완료" });
       assert.equal(await submit.isEnabled(), true);
       const tet = ["2027-02-03", "2027-02-05", "2027-02-06", "2027-02-09"];
-      for (const date of [...tet, "2027-09-03"]) await dialog.getByRole("button", { name: date, exact: true }).click();
+      for (const date of [...tet, "2027-09-02", "2027-09-03"]) await dialog.getByRole("button", { name: date, exact: true }).click();
       const payButtons = dialog.getByTestId("holiday-prepare-premiums").getByRole("button");
-      assert.deepEqual(await payButtons.allTextContents(), Array(11).fill("200%"));
+      assert.deepEqual(await payButtons.allTextContents(), Array(12).fill("200%"));
       for (const button of await payButtons.all()) {
         if (!/^(01\/01|09\/03)/.test(await button.getAttribute("aria-label"))) await button.click();
       }
       await page.getByText("4일 선택", { exact: true }).waitFor();
-      await page.getByText("1일 선택", { exact: true }).waitFor();
+      await page.getByText("2일 선택", { exact: true }).waitFor();
       await submit.click();
       await respond(3);
       const saved = await respond(4);
       await dialog.waitFor({ state: "detached" });
-      assert.equal(await page.getByTestId("baba-holiday-list").getByRole("listitem").count(), 11);
+      assert.equal(await page.getByTestId("baba-holiday-list").getByRole("listitem").count(), 12);
       assert.equal(await page.getByTestId("baba-holiday-list").getByText("200%", { exact: true }).count(), 2);
       assert.deepEqual(saved.holidays, []);
       assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "TET").map(row => row.date), tet);
-      assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "NATIONAL_DAY").map(row => row.date), ["2027-09-03"]);
+      assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "NATIONAL_DAY").map(row => row.date), ["2027-09-02", "2027-09-03"]);
       assert.deepEqual(saved.calendar.babaSelection.premiumDates, ["2027-01-01", "2027-09-03"]);
       assert.deepEqual(await query("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id"), legacy);
       assert.deepEqual(await query("select id from public.store_holidays where calendar_year=2027"), []);
@@ -736,13 +736,22 @@ test("BABA selection survives official review, reload and the attendance and pay
       const official = buildHolidayManifest(2027, "before2", "before");
       const officialDates = official.map(row => row.date);
       const monthRequest = new Request("https://example.test/attendance/holidays?month=2027-09");
-      assert.deepEqual((await (await attendance(monthRequest)).json()).holidays, []);
-      assert.deepEqual(await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09"), []);
+      async function assertPremiumDuringReview() {
+        const attendanceDates = (await (await attendance(monthRequest)).json()).holidays;
+        assert.deepEqual(attendanceDates.map(row => [row.holidayDate, row.internalPayMultiplier, row.isPaidHoliday]),
+          [["2027-09-03", 2, false]]);
+        const premiums = await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09");
+        assert.deepEqual(premiums.map(row => [row.holidayDate, row.effectivePayMultiplier, row.id]), [["2027-09-03", 2, null]]);
+        const computed = calculateSelectionPayroll(premiums);
+        assert.deepEqual(computed.items.filter(row => row.category === "holiday_work_premium")
+          .map(row => [row.businessDate, row.amount, row.sourceSnapshot.holidayId]), [["2027-09-03", 500_000, null]]);
+        return computed;
+      }
+      const beforeReview = JSON.stringify(await assertPremiumDuringReview());
       const submitReview = async dates => {
-        const review = page.locator("#holiday-official-review");
-        const toggle = review.locator("button[aria-expanded]");
-        if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
-        const form = review.locator("form");
+        assert.equal(await page.locator("#holiday-official-review form").count(), 0);
+        await page.getByRole("button", { name: "공식 일정 유지관리" }).click();
+        const form = page.getByRole("dialog").locator("form");
         await form.locator('input[type="url"]').fill("https://example.test/notice");
         await form.locator('input[type="date"]').fill("2026-12-01");
         await form.locator("textarea").fill(dates.join("\n"));
@@ -753,6 +762,8 @@ test("BABA selection survives official review, reload and the attendance and pay
       const difference = await respond(6);
       assert.equal(difference.review.reviews[0].outcome, "difference");
       assert.deepEqual(difference.holidays, []);
+      assert.deepEqual(difference.calendar.babaSelection, saved.calendar.babaSelection);
+      assert.equal(JSON.stringify(await assertPremiumDuringReview()), beforeReview);
       await submitReview(officialDates);
       assert.deepEqual(await respond(7), { ok: true, outcome: "confirmed" });
       const confirmed = await respond(8);
@@ -760,15 +771,10 @@ test("BABA selection survives official review, reload and the attendance and pay
       assert.deepEqual(confirmed.review.reviews.map(row => row.outcome), ["confirmed", "difference"]);
       assert.deepEqual((await query("select holiday_date::text as date from public.store_holidays where calendar_year=2027 order by holiday_date"))
         .map(row => row.date), officialDates);
-      const attendanceDates = (await (await attendance(monthRequest)).json()).holidays;
-      assert.deepEqual(attendanceDates.map(row => [row.holidayDate, row.internalPayMultiplier, row.isPaidHoliday]),
-        [["2027-09-03", 2, false]]);
-      const premiums = await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09");
-      assert.deepEqual(premiums.map(row => [row.holidayDate, row.effectivePayMultiplier, row.id]), [["2027-09-03", 2, null]]);
-      const computed = calculateSelectionPayroll(premiums);
-      assert.deepEqual(computed.items.filter(row => row.category === "holiday_work_premium")
-        .map(row => [row.businessDate, row.amount, row.sourceSnapshot.holidayId]), [["2027-09-03", 500_000, null]]);
+      assert.deepEqual(confirmed.calendar.babaSelection, saved.calendar.babaSelection);
+      const computed = await assertPremiumDuringReview();
       const savedSnapshot = JSON.stringify(computed);
+      assert.equal(savedSnapshot, beforeReview);
       const switcher = page.getByTestId("baba-holiday-list").getByRole("button", { name: /^09\/03/ });
       assert.equal(await switcher.getAttribute("aria-pressed"), "true");
       await switcher.click();
