@@ -246,12 +246,46 @@ export type OtherIncomeBreakdown = {
   reclassifiedToSales: number;
   /** total - (originalTotal - reclassifiedToSales); non-zero means the rows do not explain the total. */
   difference: number;
-  rows: IncomeBreakdownRow[];
+  /** Details carry `memo` (the original memo) when the shown text was taken out of it. */
+  rows: Array<IncomeBreakdownRow & { details: Array<BreakdownRow & { memo?: string }> }>;
   /** Income rows whose memo/category detail is not among the loaded month rows. */
   rowsWithoutDetail: number;
 };
 
 export const MISSING_MEMO_PREFIX = "적요 미확인 #";
+
+// Leading references in a memo segment: who approved/checked it, a date, or where it came from.
+const MEMO_REFERENCE = [
+  /^(?:Owner|GPT|Dot)\b[\s:]*/i,
+  /^\d{4}-\d{2}-\d{2}\b\s*/,
+  /^BABA\s+Sheet\s+\d{1,2}월\s*\d+행\s*/i,
+  /^\d{1,2}월\s*!\s*[A-Z]{1,3}\d+\s*/,
+  /^\d{1,2}월\s*(?:시트|장부)\s*(?:행\s*)?[A-Z]{0,3}\d+(?:행)?\s*/,
+  /^\d{1,2}:\d{2}\s*ICT\s*기장\s*/,
+];
+// Segments that record approval, review, bookkeeping or reconciliation rather than what was received.
+const MEMO_ADMINISTRATIVE = /승인|검산|검수|정본|기장|기표|중복|확인 필요|원POS|POS 일계|원영수증|POS\/VAT|정산대기|미배분|시각 미상|입금시간|보완|vs POS|합산|^시트\s|^실제 현금 수입|^\d{1,2}월\s*(?:시트|장부)/;
+
+/**
+ * BEP-02 other income display: the transaction content inside a memo. It only selects
+ * and trims text that is already in the memo (never writes new text); null when no
+ * segment clearly describes the transaction.
+ */
+export function otherIncomeMemoContent(memo: string | null | undefined) {
+  for (const part of String(memo ?? "").split(/\s*[·•]\s*/)) {
+    let text = part.trim();
+    for (let changed = true; changed && text;) {
+      changed = false;
+      for (const pattern of MEMO_REFERENCE) {
+        const next = text.replace(pattern, "").trim();
+        if (next !== text) { text = next; changed = true; }
+      }
+    }
+    if (text && /\p{L}/u.test(text) && !MEMO_ADMINISTRATIVE.test(text)) return text;
+  }
+  return null;
+}
+const MEMO_PLACEHOLDER = "\u0000memo#";
 
 /**
  * BEP-02-UI-FIX-2: display-only composition of the P&L other income from rows the
@@ -274,8 +308,11 @@ export function buildOtherIncomeBreakdown({ categories, rows, detailRows, month,
   // Also when the loaded row's memo is null, empty or whitespace only.
   const hasMemo = (row: { id: number | string }) => String(detailById.get(String(row.id))?.memo ?? "").trim() !== "";
   const missing = incomeRows.filter(row => !hasMemo(row));
+  // The shown name is the content found in the memo; without a clear content segment the whole
+  // original memo is shown (placeholder keeps buildIncomeBreakdown from re-splitting it).
+  const originalMemo = new Map(incomeRows.filter(hasMemo).map(row => [String(row.id), String(detailById.get(String(row.id))!.memo).trim()]));
   const details = incomeRows.map(row => ({ ...(detailById.get(String(row.id)) ?? { id: row.id, type: "income" }),
-    ...(hasMemo(row) ? {} : { memo: `${MISSING_MEMO_PREFIX}${row.id}` }),
+    memo: hasMemo(row) ? otherIncomeMemoContent(originalMemo.get(String(row.id))) ?? `${MEMO_PLACEHOLDER}${row.id}` : `${MISSING_MEMO_PREFIX}${row.id}`,
     amount: row.amount, economic_effect_sign: row.economic_effect_sign, category: { id: row.category_id ?? null }, recognition_month: `${month}-01` }));
   const originalTotal = roundMoney(incomeRows.reduce((sum, row) => sum + transactionAmount(row), 0));
   const reclassified = roundMoney(reclassifiedToSales);
@@ -284,7 +321,12 @@ export function buildOtherIncomeBreakdown({ categories, rows, detailRows, month,
     originalTotal,
     reclassifiedToSales: reclassified,
     difference: roundMoney(total - (originalTotal - reclassified)),
-    rows: buildIncomeBreakdown(categories, incomeRows, details, month),
+    rows: buildIncomeBreakdown(categories, incomeRows, details, month).map(row => ({ ...row, details: row.details.map(detail => {
+      const original = originalMemo.get(String(detail.id));
+      const name = original === undefined ? detail.name : detail.name.replace(`${MEMO_PLACEHOLDER}${detail.id}`, original);
+      // Keep the original memo viewable whenever the shown text is only part of it.
+      return original !== undefined && !name.endsWith(original) ? { ...detail, name, memo: original } : { ...detail, name };
+    }) })),
     rowsWithoutDetail: missing.length,
   };
 }

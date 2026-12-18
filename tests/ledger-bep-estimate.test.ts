@@ -127,7 +127,7 @@ function loadPage(source: string) {
   return pageModule;
 }
 const pageModule = loadPage(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"));
-const { buildDashboardReport, buildOtherIncomeBreakdown } = require("../lib/ledger/dashboard-report.ts");
+const { buildDashboardReport, buildOtherIncomeBreakdown, otherIncomeMemoContent } = require("../lib/ledger/dashboard-report.ts");
 const { buildProvisionalOperatingProfit } = require("../lib/ledger/provisional-operating-profit.ts");
 
 const dashboardData = (overrides: Record<string, unknown> = {}) => ({
@@ -469,6 +469,47 @@ test("other income composition title says 'before reclassification' when a sales
     // Composition total (before) vs the P&L figure (after) stay distinct.
     assert.ok(card.indexOf("12.000.000 ₫") < card.indexOf("10.000.000 ₫"));
   }
+});
+
+// Synthetic memos in the ledger's real formats (approval prefix, sheet cell, bookkeeping notes).
+const memoCases: Array<[string, string | null]> = [
+  ["Owner 승인 · GPT 12월!J21 단체 대관 이용대금 카드결제 · 시트 100 - POS #1 50 = 50 VND · 카드 정산대기 · 입금 미배분 · 시각 미상 정오 기장", "단체 대관 이용대금 카드결제"],
+  ["Owner 기존 시트 정본·명확한 수입 반영 승인 · 12월!G33 ruou pha che · 실제 현금 수입 180000 VND · POS 일계/원영수증 합산과 중복 없음 · 정오 기장", "ruou pha che"],
+  ["Owner 승인 · GPT 12월 시트 행 146 · 12:00 ICT 기장 hoan 1% khi lap may pos", "hoan 1% khi lap may pos"],
+  ["2026-10-17 BABA Sheet 10월 246행 tien lai gui 예금이자 72,016 법인계좌", "tien lai gui 예금이자 72,016 법인계좌"],
+  ["11/27 영업분 14번 테이블 별도 현금 추가금 · 11월 장부 G456", "11/27 영업분 14번 테이블 별도 현금 추가금"],
+  ["Lãi tiền gửi", "Lãi tiền gửi"],
+  // Nothing but approval/bookkeeping text and a bare number: no content is invented.
+  ["Owner 기존 시트 정본·명확한 수입 반영 승인 · 12월!G16 14 · 실제 현금 수입 606000 VND · 정오 기장", null],
+  ["", null],
+];
+test("other income memo content: real transaction text is preferred over approval/bookkeeping notes, never invented", () => {
+  for (const [memo, expected] of memoCases) {
+    const content = otherIncomeMemoContent(memo);
+    assert.equal(content, expected, memo);
+    // Selection only: the shown text is always a piece of the original memo.
+    if (content !== null) assert.ok(memo.includes(content), memo);
+  }
+  const breakdown = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 10_000_000,
+    rows: [incomeRow(31, 1_000_000, 11), incomeRow(32, 2_000_000, 10), incomeRow(33, 3_000_000, 10), incomeRow(34, 4_000_000, 10)],
+    detailRows: [incomeDetail(31, memoCases[1][0]), incomeDetail(32, memoCases[0][0]), incomeDetail(33, memoCases[6][0]), incomeDetail(34, "Lãi tiền gửi")] });
+  const details = new Map(breakdown.rows[0].details.map((row: { id: number }) => [row.id, row]));
+  // Child category name stays in front; the original memo is attached when only part of it is shown.
+  assert.deepEqual(details.get(31), { id: 31, name: "예금이자 · ruou pha che", amount: 1_000_000, memo: memoCases[1][0] });
+  assert.deepEqual(details.get(32), { id: 32, name: "단체 대관 이용대금 카드결제", amount: 2_000_000, memo: memoCases[0][0] });
+  // No clear content: the whole original memo is the shown text (no separate memo needed).
+  assert.deepEqual(details.get(33), { id: 33, name: memoCases[6][0], amount: 3_000_000 });
+  // Plain memo: shown as is.
+  assert.deepEqual(details.get(34), { id: 34, name: "Lãi tiền gửi", amount: 4_000_000 });
+  // Amounts, totals and the missing-memo count are unchanged by the display text.
+  assert.deepEqual([breakdown.originalTotal, breakdown.difference, breakdown.rowsWithoutDetail], [10_000_000, 0, 0]);
+  // The cash receipt composition (fund flow) keeps its existing names and carries no memo field.
+  const cash = buildDashboardReport(dashboardData({ categories: incomeCategories,
+    profitTransactions: [{ type: "income", amount: 2_000_000, category_id: 10 }],
+    transactions: [{ id: 32, type: "income", amount: 2_000_000, recognition_month: "2026-12-01", memo: memoCases[0][0], category: { id: 10 } }] }));
+  const cashDetails = cash.income.flatMap((row: { details: object[] }) => row.details);
+  assert.ok(cashDetails.every((row: object) => !("memo" in row)));
+  assert.ok(cashDetails.some((row: { name: string }) => row.name === "Owner 승인"), JSON.stringify(cashDetails));
 });
 
 test("payroll lines separate estimated from finalized-but-unbooked payroll and never show 0 for unknown values", () => {
