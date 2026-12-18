@@ -8,6 +8,8 @@ import * as holidayData from "../lib/store-settings/holidays-data.ts";
 import * as policy from "../lib/store-settings/holidays-policy.ts";
 import { isStoreDateKey } from "../lib/store-settings/business-time-core.ts";
 import { matchVietnamHolidayDates } from "../lib/store-settings/vietnam-holiday-calendar.ts";
+import * as holidayCalendar from "../lib/store-settings/vietnam-holiday-calendar.ts";
+import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 
 const { buildHolidayManifest } = holidayData;
 const migrations = [
@@ -535,6 +537,7 @@ test("official review route validates source, dates and role before calling the 
     "next/server": { NextResponse: { json: Response.json } },
     "@/lib/store-settings/business-time-core": { isStoreDateKey },
     "@/lib/store-settings/holidays-data": holidayData,
+    "@/lib/store-settings/vietnam-holiday-calendar": holidayCalendar,
     "@/lib/store-settings/server": { getStoreSettingsActor: async () => ({ actor }),
       canMutateStoreSettings: value => value.role === "owner" },
     "@/lib/store-settings/holidays-server": { reviewHolidayCalendar: async (...args) => { calls.push(args); return outcome; } },
@@ -553,7 +556,7 @@ test("official review route validates source, dates and role before calling the 
   ]) assert.equal((await post(invalid)).status, 400);
   assert.deepEqual(calls, []);
   assert.equal((await post({})).status, 409);
-  assert.deepEqual(calls[0], [2028, defaults.sourceUrl, defaults.publishedAt, defaults.dates, null, 1]);
+  assert.deepEqual(calls[0], [2028, defaults.sourceUrl, defaults.publishedAt, defaults.dates, null, 1, null]);
   outcome = "difference";
   assert.deepEqual(await (await post({})).json(), { ok: true, outcome: "difference" });
   outcome = "schema_unavailable";
@@ -588,3 +591,128 @@ test("draft revision route validates roles, a future year and canonical options 
   result = "ok";
   assert.deepEqual(await (await route.POST(request({}))).json(), { ok: true, year: 2027 });
 });
+
+test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day BABA selection without statutory writes",
+  { skip: !process.env.PLAYWRIGHT_MODULE_PATH }, async () => {
+    const db = new PGlite();
+    let fixture;
+    const query = async (sql, args) => (await db.query(sql, args)).rows;
+    try {
+      await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
+        create table public.users (id bigint primary key, role text, is_active boolean);
+        insert into public.users values (1,'owner',true);
+        grant select on public.users to service_role;`);
+      for (const file of [...migrations, "20261218142949_restrict_store_holiday_review_sequence_acl.sql",
+        "20261218145222_release_2027_holiday_generation.sql", "20261218153311_revise_draft_holiday_calendar.sql",
+        "20261218162203_prepare_holiday_calendar_with_premiums.sql", "20261218171207_separate_baba_holiday_selection.sql"]) await apply(db, file);
+      const legacy = await query("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id");
+      await db.exec("set role service_role");
+      const common = {
+        "next/server": { NextResponse: { json: Response.json } },
+        "@/lib/store-settings/holidays-data": holidayData,
+        "@/lib/store-settings/vietnam-holiday-calendar": holidayCalendar,
+        "@/lib/store-settings/server": { getStoreSettingsActor: async () => ({ actor: { id: 1 } }), canMutateStoreSettings: () => true },
+      };
+      const adapter = load("lib/store-settings/holidays-server.ts", {
+        "server-only": {}, "@/lib/store-settings/holidays-data": holidayData, "@/lib/store-settings/holidays-policy": policy,
+        "@/lib/supabase/server": { supabaseServer: {
+          async rpc(name, args) {
+            assert.equal(name, "store_save_baba_holiday_selection_v1");
+            const data = await query("select public.store_save_baba_holiday_selection_v1($1,$2::jsonb,$3,$4,$5) as result",
+              [args.p_year, JSON.stringify(args.p_selection), args.p_expected_revision, args.p_actor_user_id, args.p_create]);
+            return { data: data[0].result };
+          },
+          from(table) {
+            let year;
+            return { select() { return this; }, eq(_key, value) { year = value; return this; },
+              order() { return this; },
+              async maybeSingle() {
+                assert.equal(table, "store_holiday_calendars");
+                const rows = await query(`select c.*,coalesce((select jsonb_agg(to_jsonb(h) order by h.holiday_date)
+                  from public.store_holidays h where h.calendar_year=c.year),'[]'::jsonb) as holidays
+                  from public.store_holiday_calendars c where year=$1`, [year]);
+                return { data: rows[0] ?? null };
+              },
+              limit() {
+                assert.equal(table, "store_holiday_official_reviews");
+                return query("select * from public.store_holiday_official_reviews where calendar_year=$1 order by id desc limit 20", [year])
+                  .then(data => ({ data }));
+              },
+            };
+          },
+        } },
+      });
+      const endpoints = { ...common, "@/lib/store-settings/holidays-server": adapter };
+      const prepare = load("app/api/admin/store-settings/holidays/prepare-year/route.ts", endpoints).POST;
+      const read = load("app/api/admin/store-settings/holidays/route.ts", endpoints).GET;
+      fixture = await maintenanceFixture("app/(protected)/admin/settings/store/page.tsx", {
+        "@/components/Container": "module.exports=({children})=>children;",
+        "@/components/notifications/NotificationSettingsTab": "module.exports=()=>null;",
+      });
+      const { page } = fixture;
+      await page.clock.setFixedTime(new Date("2026-12-19T12:00:00+07:00"));
+      await page.setViewportSize({ width: 320, height: 850 });
+      await page.evaluate(() => {
+        localStorage.setItem("baba_user", JSON.stringify({ id: 1, role: "owner" }));
+        window.fetch = window.qa.fetch;
+        window.mount();
+      });
+      async function respond(index) {
+        await page.waitForFunction(i => !!window.qa.requests[i], index);
+        const wire = await page.evaluate(i => {
+          const { url, init } = window.qa.requests[i];
+          return { url, method: init?.method ?? "GET", body: init?.body };
+        }, index);
+        const req = new Request(new URL(wire.url, "https://example.test"), { method: wire.method, body: wire.body });
+        const resp = wire.method === "POST" ? await prepare(req) : await read(req);
+        assert.equal(resp.status, 200);
+        const body = await resp.json();
+        await page.evaluate(({ index, body }) => window.qa.requests[index].resolve(Response.json(body)), { index, body });
+        return body;
+      }
+      await page.waitForFunction(() => !!window.qa.requests[0]);
+      await page.evaluate(() => window.qa.requests[0].resolve(Response.json({
+        ok: true, overview: { businessDate: "2026-12-19", current: null, scheduled: null }, capabilities: { mutate: true, audit: false },
+      })));
+      await page.getByRole("button", { name: "공휴일", exact: true }).click();
+      await respond(1);
+      await respond(2);
+      await page.getByRole("button", { name: "다음 연도" }).click();
+      await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).click();
+      const dialog = page.getByRole("dialog");
+      const submit = dialog.getByRole("button", { name: "준비 완료" });
+      assert.equal(await submit.isEnabled(), true);
+      const tet = ["2027-02-03", "2027-02-05", "2027-02-06", "2027-02-09"];
+      for (const date of [...tet, "2027-09-03"]) await dialog.getByRole("button", { name: date, exact: true }).click();
+      await dialog.getByRole("button", { name: /^01\/01/ }).click();
+      await dialog.getByRole("button", { name: /^09\/03/ }).click();
+      await page.getByText("4일 선택", { exact: true }).waitFor();
+      await page.getByText("1일 선택", { exact: true }).waitFor();
+      await submit.click();
+      await respond(3);
+      const saved = await respond(4);
+      await dialog.waitFor({ state: "detached" });
+      assert.equal(await page.getByTestId("baba-holiday-list").getByRole("listitem").count(), 11);
+      assert.equal(await page.getByTestId("baba-holiday-list").getByText("ON", { exact: true }).count(), 2);
+      assert.deepEqual(saved.holidays, []);
+      assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "TET").map(row => row.date), tet);
+      assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "NATIONAL_DAY").map(row => row.date), ["2027-09-03"]);
+      assert.deepEqual(saved.calendar.babaSelection.premiumDates, ["2027-01-01", "2027-09-03"]);
+      assert.deepEqual(await query("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id"), legacy);
+      assert.deepEqual(await query("select id from public.store_holidays where calendar_year=2027"), []);
+      assert.equal((await query(`select public.store_save_baba_holiday_selection_v1(
+        2028,'{"rows":[],"premiumDates":[]}',null,1,true)->>'status' as status`))[0].status, "ok");
+      const official = buildHolidayManifest(2027, "before2", "before");
+      assert.deepEqual(await query(`select public.store_confirm_baba_holiday_calendar_v1(
+        2027,'https://example.test/notice','2026-12-01',$1::date[],$2,1,$3::jsonb)->>'status' as status`,
+      [official.map(row => row.date), saved.calendar.revision, JSON.stringify(official)]), [{ status: "confirmed" }]);
+      assert.deepEqual((await query("select holiday_date::text as date from public.store_holidays where calendar_year=2027 order by holiday_date"))
+        .map(row => row.date), official.map(row => row.date));
+      assert.deepEqual(await query(`select h.holiday_date::text as date from public.store_holiday_operation_policies p
+        join public.store_holidays h on h.id=p.holiday_id where h.calendar_year=2027`), [{ date: "2027-01-01" }]);
+      assert.deepEqual(await query("select status from public.store_holiday_calendars where year=2027"), [{ status: "confirmed" }]);
+    } finally {
+      await fixture?.close();
+      await db.close();
+    }
+  });

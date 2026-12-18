@@ -167,7 +167,7 @@ test("group labels come from getHolidayGroupLabel with a per-group fallback to t
 
 test("selection section only renders when at least one qualifying group exists, and shows the group header as 'label · N일/ngày'", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /explicitSelection \? holidays\.length > 0 : selectableGroups\.length > 0/);
+  assert.match(fn, /explicitSelection \? holidays\.length > 0 && !\(babaSelection && data\?\.calendar\?\.draft\) : selectableGroups\.length > 0/);
   assert.match(fn, /\{groupEntry\.label\} · \{groupEntry\.items\.length\}\{t\.dayCountSuffix\}/);
 });
 
@@ -282,15 +282,15 @@ test("national day offers all candidate dates through the same toggle controls",
   assert.doesNotMatch(fn, /type="checkbox"|type="radio"/);
 });
 
-test("submit is disabled until one Tet option and one national-day option are selected", () => {
+test("BABA dates use a separate unrestricted draft; historic preparation keeps its official options", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /const canSubmit = props\.canSubmit && Boolean\(proposed\) && !submitting && \(!props\.draft \|\| changed && accepted\)/);
-  assert.match(fn, /if \(!canSubmit \|\| !tetOption \|\| !nationalDayOption\) return/);
+  assert.match(fn, /const proposed = baba \? buildBabaHolidaySelection\(props\.year, tetDates, nationalDates\)/);
+  assert.match(fn, /if \(!canSubmit\) return/);
 });
 
-test("submit posts option identifiers, not client-calculated final dates, and calls onSuccess on ok", () => {
-  assert.match(prepareModalFn(), /await props\.onPrepare\(tetOption, nationalDayOption, payRows\.map/);
-  assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen\.year, url, \{ year: prepareOpen\.year, tetOption, nationalDayOption/);
+test("submit sends BABA selections separately from historic official option identifiers", () => {
+  assert.match(prepareModalFn(), /if \(baba\) await props\.onPrepare\(\{ tetDates, nationalDates, premiumDates: paidDates \}\)/);
+  assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen\.year, url, \{ year: prepareOpen\.year, \.\.\.payload/);
   assert.match(holidaysTabFn(), /draft\.calendar\?\.revision/);
 });
 

@@ -106,10 +106,10 @@ for (const lang of ["ko", "vi"]) {
       assert.equal(await pressed(second), false);
       await second.click();
       assert.equal(await pressed(second), true);
-      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await submit.isEnabled(), true);
       await dayButton(dialog, "2027-02-03").click();
       await dayButton(dialog, "2027-02-09").click();
-      await dialog.getByText(lang === "ko" ? "5/5일 선택" : "Đã chọn 5/5 ngày", { exact: true }).waitFor();
+      await dialog.getByText(lang === "ko" ? "5일 선택" : "Đã chọn 5 ngày", { exact: true }).waitFor();
       assert.equal(await submit.isEnabled(), true);
       assert.equal(await count(), 3);
       assert.equal(await page.getByText("Stale year", { exact: true }).count(), 0);
@@ -118,7 +118,8 @@ for (const lang of ["ko", "vi"]) {
       assert.equal(await page.getByText(lang === "ko" ? /아직 2027년 공휴일이 준비되지/ : /Chưa chuẩn bị ngày lễ năm 2027/).count(), 0);
       await submit.click();
       assert.deepEqual(await request(3, storeUrl + "/holidays/prepare-year", "POST"),
-        { year: 2027, tetOption: "before1", nationalDayOption: "before" });
+        { year: 2027, tetDates: getVietnamHolidayChoices(2027).tetOptions[0].dates,
+          nationalDates: ["2027-09-01", "2027-09-02"], premiumDates: [] });
       await reply(3, { ok: false, code: "SCHEMA_UNAVAILABLE" }, 503);
       await dialog.getByText(lang === "ko" ? /운영 DB 적용 후/ : /sau khi cập nhật cơ sở dữ liệu/).waitFor();
     }, { lang });
@@ -179,7 +180,7 @@ async function openPrepare(page, banner) {
   await page.getByRole("button", { name: "2028년 공휴일 준비", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const submit = dialog.getByRole("button", { name: "준비 완료", exact: true });
-  assert.equal(await submit.isDisabled(), true);
+  assert.equal(await submit.isEnabled(), true);
   for (const date of getVietnamHolidayChoices(2028).tetOptions[0].dates) {
     await dayButton(dialog, date).click();
   }
@@ -217,7 +218,7 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       await national.click();
       await dayButton(dialog, "2027-09-03").click();
       assert.equal(await pressed(national), false);
-      assert.equal(await submit.isDisabled(), true);
+      assert.equal(await submit.isEnabled(), true);
       await dayButton(dialog, "2027-09-03").click();
       await national.click();
 
@@ -243,7 +244,8 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       }
       await submit.click();
       const payload = await request(3, storeUrl + "/holidays/prepare-year", "POST");
-      assert.deepEqual(payload, { year: 2027, tetOption: "before1", nationalDayOption: "before",
+      assert.deepEqual(payload, { year: 2027, tetDates: getVietnamHolidayChoices(2027).tetOptions[0].dates,
+        nationalDates: ["2027-09-01", "2027-09-02"],
         premiumDates: ["2027-01-01", "2027-02-05"] });
       await reply(3, { ok: true });
       await request(4, yearUrl(2027));
@@ -454,7 +456,8 @@ test("future draft reopens with saved dates and each premium date keeps its own 
     await modal.getByRole("button", { name: "변경 날짜를 확인했습니다" }).click();
     await save.click();
     assert.deepEqual(await request(7, storeUrl + "/holidays/revise-year", "POST"),
-      { year: 2027, tetOption: "before2", nationalDayOption: "after", revision: "2026-11-01T00:00:00Z" });
+      { year: 2027, tetDates: ["2027-02-05", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-04"],
+        nationalDates: ["2027-09-02", "2027-09-03"], premiumDates: ["2027-01-01"], revision: "2026-11-01T00:00:00Z" });
     await reply(7, { ok: true });
     await request(8, yearUrl(2027));
     await reply(8, data("before2", "after", ["2027-01-01"]));

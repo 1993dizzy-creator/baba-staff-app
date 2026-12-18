@@ -4,14 +4,13 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   countHolidayGroupSizes,
   getEffectiveHolidayMultiplier,
-  HOLIDAY_CONFIRMATION_COLUMNS,
   holidayCalendarNeedsReview,
   holidayConfirmationEmbed,
   isBabaPremiumHoliday,
   isOfficialHolidayCalendar,
   type HolidayConfirmation,
 } from "@/lib/store-settings/holidays-policy";
-import { FIRST_EXPLICIT_HOLIDAY_YEAR, type buildHolidayManifest } from "@/lib/store-settings/holidays-data";
+import { FIRST_EXPLICIT_HOLIDAY_YEAR, type BabaHolidaySelection, type buildHolidayManifest } from "@/lib/store-settings/holidays-data";
 
 export type StoreHolidayCalendar = {
   year: number;
@@ -24,6 +23,7 @@ export type StoreHolidayCalendar = {
   confirmedBy: number | null;
   confirmedAt: string | null;
   revision: string | null;
+  babaSelection?: BabaHolidaySelection;
 };
 
 export type StoreHoliday = {
@@ -43,6 +43,7 @@ export type StoreHoliday = {
 type CalendarRow = HolidayConfirmation & {
   year: number;
   country_code: string;
+  baba_selection?: BabaHolidaySelection | null;
 };
 
 type PolicyEmbed = { internal_pay_multiplier: number } | { internal_pay_multiplier: number }[] | null;
@@ -71,6 +72,7 @@ function mapCalendar(row: CalendarRow): StoreHolidayCalendar {
     sourceUrl: row.source_url ?? null, sourcePublishedAt: row.source_published_at ?? null,
     confirmedBy: row.confirmed_by ?? null, confirmedAt: row.confirmed_at ?? null,
     revision: row.updated_at ?? null,
+    ...(row.baba_selection ? { babaSelection: row.baba_selection } : {}),
   };
 }
 
@@ -121,7 +123,7 @@ export async function loadHolidayCalendar(year: number) {
   // their optional pay policies, in the same PostgREST statement.
   const { data, error } = await supabaseServer.from("store_holiday_calendars")
     .select<string, CalendarRow & { holidays: HolidayRow[] }>(
-      `year,country_code,${HOLIDAY_CONFIRMATION_COLUMNS},holidays:store_holidays(${HOLIDAY_WITH_POLICY_COLUMNS})`
+      `*,holidays:store_holidays(${HOLIDAY_WITH_POLICY_COLUMNS})`
     )
     .eq("year", year)
     .order("holiday_date", { referencedTable: "holidays", ascending: true })
@@ -157,14 +159,37 @@ export async function loadHolidayReviews(year: number) {
 }
 
 export async function reviewHolidayCalendar(
-  year: number, sourceUrl: string, publishedAt: string, dates: string[], revision: string | null, actorId: number
+  year: number, sourceUrl: string, publishedAt: string, dates: string[], revision: string | null, actorId: number,
+  officialRows?: ReturnType<typeof buildHolidayManifest> | null
 ) {
-  const { data, error } = await supabaseServer.rpc("store_review_holiday_calendar_v1", {
+  const args = {
     p_year: year, p_source_url: sourceUrl, p_source_published_at: publishedAt,
     p_official_dates: dates, p_expected_revision: revision, p_actor_user_id: actorId,
-  });
+  };
+  if (officialRows !== undefined) {
+    const initial = await supabaseServer.rpc("store_confirm_baba_holiday_calendar_v1", { ...args, p_rows: officialRows });
+    if (initial.error && initial.error.code !== "PGRST202" && initial.error.code !== "42883") {
+      throw new Error(`Failed to confirm legal holidays: ${initial.error.message}`);
+    }
+    if (!initial.error) {
+      const status = (initial.data as { status: string }).status;
+      if (status !== "not_found") return status;
+    }
+  }
+  const { data, error } = await supabaseServer.rpc("store_review_holiday_calendar_v1", args);
   if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
   if (error) throw new Error(`Failed to review holiday calendar: ${error.message}`);
+  return (data as { status: string }).status;
+}
+
+export async function saveBabaHolidaySelection(
+  year: number, selection: BabaHolidaySelection, revision: string | null, actorId: number, create: boolean
+) {
+  const { data, error } = await supabaseServer.rpc("store_save_baba_holiday_selection_v1", {
+    p_year: year, p_selection: selection, p_expected_revision: revision, p_actor_user_id: actorId, p_create: create,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
+  if (error) throw new Error(`Failed to save BABA holiday selection: ${error.message}`);
   return (data as { status: string }).status;
 }
 

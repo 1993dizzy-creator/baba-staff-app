@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
-import { prepareHolidayCalendar, prepareHolidayManifest } from "@/lib/store-settings/holidays-server";
-import { buildHolidayManifest, FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
+import { prepareHolidayCalendar, prepareHolidayManifest, saveBabaHolidaySelection } from "@/lib/store-settings/holidays-server";
+import { buildHolidayManifest, FIRST_EXPLICIT_HOLIDAY_YEAR, parseBabaHolidaySelection } from "@/lib/store-settings/holidays-data";
 import {
   resolveVietnamHolidayPreparation,
   type NationalDayOption,
@@ -30,6 +30,18 @@ export async function POST(request: Request) {
     }
 
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (body && ("tetDates" in body || "nationalDates" in body)) {
+      const year = Number(body.year);
+      const keys = ["year", "tetDates", "nationalDates", "premiumDates"];
+      const selection = isValidYear(year) && year >= FIRST_EXPLICIT_HOLIDAY_YEAR
+        && Object.keys(body).every(key => keys.includes(key)) ? parseBabaHolidaySelection(year, body) : null;
+      if (!selection) return NextResponse.json({ ok: false, code: "INVALID_PREPARE_REQUEST" }, { status: 400 });
+      const status = await saveBabaHolidaySelection(year, selection, null, auth.actor.id, true);
+      if (status === "ok") return NextResponse.json({ ok: true, year }, { headers: { "Cache-Control": "no-store" } });
+      return NextResponse.json({ ok: false, code: status.toUpperCase() }, {
+        status: status === "schema_unavailable" ? 503 : status === "year_already_exists" ? 409 : status === "forbidden" ? 403 : 400,
+      });
+    }
     const allowedKeys = new Set([
       "year",
       "tetOption",

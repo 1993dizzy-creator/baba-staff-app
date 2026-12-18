@@ -31,6 +31,7 @@ import {
 import { ui } from "@/lib/styles/ui";
 import {
   buildHolidayManifest,
+  buildBabaHolidaySelection,
   FIRST_EXPLICIT_HOLIDAY_YEAR,
   getHolidayGroupLabel,
 } from "@/lib/store-settings/holidays-data";
@@ -946,7 +947,9 @@ function holidayYearNotPrepared(data: HolidaysApiData) {
 function validHolidayRead(data: HolidaysApiData & { ok?: boolean }, year: number) {
   if (data?.ok !== true || data.year !== year || typeof data.capabilities?.mutate !== "boolean" || !Array.isArray(data.holidays)) return false;
   if (data.calendar === null) return data.holidays.length === 0;
-  return data.calendar?.year === year && data.calendar.countryCode === "VN" && data.holidays.length > 0 &&
+  const baba = data.calendar.babaSelection;
+  return data.calendar?.year === year && data.calendar.countryCode === "VN" &&
+    (data.holidays.length > 0 || Array.isArray(baba?.rows) && Array.isArray(baba.premiumDates)) &&
     data.holidays.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
       isStoreDateKey(row.holidayDate) && row.holidayDate.startsWith(`${year}-`) &&
       typeof row.nameKo === "string" && typeof row.nameVi === "string" && typeof row.holidayGroup === "string" &&
@@ -1153,6 +1156,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const unavailableText = (target: number) => t.holidayYearUnavailable.replace("{year}", String(target));
 
   const holidays = data?.holidays ?? [];
+  const babaSelection = data?.calendar?.babaSelection;
   const explicitSelection = year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
   // 200% 적용 여부(effective)는 holidays-policy.ts의 공통 함수로만 판정한다 —
   // 근태 API(loadHolidaysForMonth)와 다른 기준으로 재구현하지 않는다.
@@ -1180,7 +1184,8 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const selectedCount = (explicitSelection ? holidays : selectableGroups.flatMap(group => group.items))
     .filter(holiday => holiday.internalPayMultiplier === 2).length;
   const reviewBanner = data?.calendar?.needsReview === true && explicitSelection;
-  const canRevise = canMutate && year > storeToday.year && explicitSelection && data?.calendar?.draft === true;
+  const canRevise = canMutate && explicitSelection && data?.calendar?.draft === true &&
+    (year > storeToday.year || year === storeToday.year && Boolean(babaSelection));
 
   return (
     <>
@@ -1241,7 +1246,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         </div>
 
         {error ? <p role="alert" style={styles.error}>{error}</p> : null}
-
         {loading ? (
           <p style={styles.holidayLoading}>{t.loading}</p>
         ) : !data ? (
@@ -1263,7 +1267,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
               </button>
             ) : null}
           </div>
-        ) : (
+        ) : holidays.length ? (
           <ul style={styles.holidayList} data-testid="holiday-list">
             {holidays.map((holiday) => {
               const effective = isBabaPremiumHoliday(
@@ -1281,13 +1285,24 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
               );
             })}
           </ul>
-        )}
+        ) : <p style={styles.muted}>{props.lang === "ko" ? "공식 공휴일 확인 대기" : "Chờ xác minh ngày lễ chính thức"}</p>}
+        {babaSelection ? <section aria-label={props.lang === "ko" ? "BABA 선택 일정" : "Lịch BABA đã chọn"}>
+          <h3 style={styles.groupHeading}>{props.lang === "ko" ? "BABA 선택 일정" : "Lịch BABA đã chọn"}</h3>
+          <ul style={styles.holidayList} data-testid="baba-holiday-list">
+            {babaSelection.rows.map(row => <li key={row.date} style={styles.holidayItem}>
+              <span style={styles.holidayDate}>{monthDay(row.date)}</span>
+              <span>{props.lang === "ko" ? row.nameKo : row.nameVi}</span>
+              {data?.calendar?.draft && babaSelection.premiumDates.includes(row.date) ? <span>ON</span> : null}
+            </li>)}
+          </ul>
+        </section> : null}
         {!loading && holidays.some((holiday) => isBabaPremiumHoliday(holiday, groupSizes.get(holiday.holidayGroup) ?? 0)) ? (
           <p style={styles.legend}>{t.premiumLegend}</p>
         ) : null}
         {canRevise && data ? <button type="button" style={{ ...styles.smallPrimary, marginTop: 8 }}
           onClick={() => setPrepareOpen({ year, draft: data })}>
-          {props.lang === "ko" ? "초안 일정 수정" : "Sửa lịch dự kiến"}
+          {year === storeToday.year ? (props.lang === "ko" ? "초안 지급 선택 수정" : "Sửa lựa chọn phụ cấp")
+            : (props.lang === "ko" ? "초안 일정 수정" : "Sửa lịch dự kiến")}
         </button> : null}
       </section>
 
@@ -1311,7 +1326,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         />
       ) : null}
 
-      {(explicitSelection ? holidays.length > 0 : selectableGroups.length > 0) ? (
+      {(explicitSelection ? holidays.length > 0 && !(babaSelection && data?.calendar?.draft) : selectableGroups.length > 0) ? (
         <section style={styles.card}>
           <Disclosure
             title={t.operationPolicyTitle}
@@ -1378,15 +1393,20 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           key={prepareOpen.year}
           lang={props.lang}
           year={prepareOpen.year}
-          draft={prepareOpen.draft?.holidays}
+          draft={prepareOpen.draft?.calendar?.babaSelection?.rows ?? prepareOpen.draft?.holidays.map(row => ({
+            date: row.holidayDate, code: row.holidayCode,
+          }))}
+          draftPremiumDates={prepareOpen.draft?.calendar?.babaSelection?.premiumDates ??
+            prepareOpen.draft?.holidays.filter(row => row.internalPayMultiplier === 2).map(row => row.holidayDate)}
+          lockDates={Boolean(prepareOpen.draft && prepareOpen.year <= storeToday.year)}
           onCancel={() => setPrepareOpen(null)}
           canSubmit={canMutate}
-          onPrepare={async (tetOption, nationalDayOption, premiumDates) => {
+          onPrepare={async (payload) => {
             const startedIn = selection.current;
             const draft = prepareOpen.draft;
             const url = draft ? "/api/admin/store-settings/holidays/revise-year" : "/api/admin/store-settings/holidays/prepare-year";
-            await writeHoliday(prepareOpen.year, url, { year: prepareOpen.year, tetOption, nationalDayOption,
-              ...(draft ? { revision: draft.calendar?.revision ?? null } : premiumDates.length ? { premiumDates } : {}) });
+            await writeHoliday(prepareOpen.year, url, { year: prepareOpen.year, ...payload,
+              ...(draft ? { revision: draft.calendar?.revision ?? null } : {}) });
             if (currentScope() && selection.current === startedIn) setPrepareOpen(null);
           }}
         />
@@ -1508,7 +1528,7 @@ function HolidayDateButtons({ lang, title, dates, selected, required, disabled, 
   title: string;
   dates: string[];
   selected: string[];
-  required: number;
+  required?: number;
   disabled: boolean;
   onToggle: (date: string) => void;
 }) {
@@ -1520,7 +1540,8 @@ function HolidayDateButtons({ lang, title, dates, selected, required, disabled, 
         <div key={month}>
           <h3 style={styles.modalSectionTitle}>{title} · {monthLabel.format(new Date(`${month}-01T00:00:00Z`))}</h3>
           {index === 0 ? <p aria-live="polite" style={styles.help}>{lang === "ko"
-            ? `${selected.length}/${required}일 선택` : `Đã chọn ${selected.length}/${required} ngày`}</p> : null}
+            ? `${selected.length}${required ? `/${required}` : ""}일 선택`
+            : `Đã chọn ${selected.length}${required ? `/${required}` : ""} ngày`}</p> : null}
           <div style={styles.holidayDayGrid}>
             {dates.filter(date => date.startsWith(month)).map(date => {
               const active = selected.includes(date);
@@ -1538,23 +1559,28 @@ function HolidayDateButtons({ lang, title, dates, selected, required, disabled, 
 function PrepareHolidayYearModal(props: {
   lang: "ko" | "vi";
   year: number;
-  draft?: StoreHoliday[];
+  draft?: Array<{ date: string; code: string }>;
+  draftPremiumDates?: string[];
+  lockDates?: boolean;
   onCancel: () => void;
   canSubmit: boolean;
-  onPrepare: (tetOption: TetOption, nationalDayOption: NationalDayOption, premiumDates: string[]) => Promise<void>;
+  onPrepare: (selection: { tetDates: string[]; nationalDates: string[]; premiumDates: string[] }
+    | { tetOption: TetOption; nationalDayOption: NationalDayOption }) => Promise<void>;
 }) {
   const t = copy[props.lang];
   const ko = props.lang === "ko";
   const choices = getVietnamHolidayChoices(props.year);
   const possibleTetDates = [...new Set(choices.tetOptions.flatMap(option => option.dates))].sort();
   const possibleNationalDates = [...new Set(choices.nationalDayOptions.flatMap(option => option.dates))].sort();
-  const [tetDates, setTetDates] = useState(() => props.draft?.filter(row => row.holidayCode === "TET").map(row => row.holidayDate) ?? []);
-  const [nationalDates, setNationalDates] = useState(() => props.draft?.filter(row => row.holidayCode === "NATIONAL_DAY").map(row => row.holidayDate) ?? []);
-  const [premiumDates, setPremiumDates] = useState<string[]>([]);
+  const [tetDates, setTetDates] = useState(() => props.draft?.filter(row => row.code === "TET").map(row => row.date) ?? []);
+  const [nationalDates, setNationalDates] = useState(() => props.draft?.filter(row => row.code === "NATIONAL_DAY").map(row => row.date) ?? []);
+  const [premiumDates, setPremiumDates] = useState(() => props.draftPremiumDates ?? []);
+  const baba = props.year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
   const { tetOption, nationalDayOption } = matchVietnamHolidayDates(props.year, tetDates, nationalDates);
   const fixedRows = buildHolidayManifest(props.year).filter(row => row.code !== "NATIONAL_DAY");
-  const proposed = tetOption && nationalDayOption ? buildHolidayManifest(props.year, tetOption, nationalDayOption) : null;
-  const originalDates = props.draft?.map(row => row.holidayDate) ?? [];
+  const proposed = baba ? buildBabaHolidaySelection(props.year, tetDates, nationalDates)
+    : tetOption && nationalDayOption ? buildHolidayManifest(props.year, tetOption, nationalDayOption) : null;
+  const originalDates = props.draft?.map(row => row.date) ?? [];
   const added = proposed?.filter(row => !originalDates.includes(row.date)).map(row => row.date) ?? [];
   const removed = proposed ? originalDates.filter(date => !proposed.some(row => row.date === date)) : [];
   const changed = added.length + removed.length > 0;
@@ -1563,10 +1589,12 @@ function PrepareHolidayYearModal(props: {
   const [error, setError] = useState("");
   const labelDate = (date: string) => ko ? date.slice(5).replace("-", "/") : `${date.slice(8)}/${date.slice(5, 7)}`;
   const title = props.draft ? (ko ? "초안 일정 수정" : "Sửa lịch dự kiến") : t.prepareModalTitle;
-  const canSelectPremium = !props.draft && props.year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
-  const payRows = canSelectPremium ? proposed ?? fixedRows : [];
+  const payRows = baba ? proposed ?? fixedRows : [];
+  const paidDates = payRows.map(row => row.date).filter(date => premiumDates.includes(date));
+  const previousPremiumDates = props.draftPremiumDates ?? [];
+  const premiumChanged = paidDates.length !== previousPremiumDates.length || paidDates.some(date => !previousPremiumDates.includes(date));
 
-  const canSubmit = props.canSubmit && Boolean(proposed) && !submitting && (!props.draft || changed && accepted);
+  const canSubmit = props.canSubmit && Boolean(proposed) && !submitting && (!props.draft || (changed ? accepted : premiumChanged));
 
   const toggleDate = (date: string, dates: string[]) => dates.includes(date)
     ? dates.filter(item => item !== date) : [...dates, date];
@@ -1577,11 +1605,12 @@ function PrepareHolidayYearModal(props: {
   }
 
   async function submit() {
-    if (!canSubmit || !tetOption || !nationalDayOption) return;
+    if (!canSubmit) return;
     setSubmitting(true);
     setError("");
     try {
-      await props.onPrepare(tetOption, nationalDayOption, payRows.map(row => row.date).filter(date => premiumDates.includes(date)));
+      if (baba) await props.onPrepare({ tetDates, nationalDates, premiumDates: paidDates });
+      else if (tetOption && nationalDayOption) await props.onPrepare({ tetOption, nationalDayOption });
     } catch (reason) {
       const code = reason instanceof Error ? reason.message : "";
       setError(code === "YEAR_ALREADY_EXISTS" ? t.prepareYearExists
@@ -1611,6 +1640,8 @@ function PrepareHolidayYearModal(props: {
         </h2>
 
         {error ? <p role="alert" style={styles.error}>{error}</p> : null}
+        {baba ? <p style={styles.help}>{ko ? "BABA 운영 날짜를 선택합니다. 공식 법정공휴일은 발표 확인에서 별도로 확정합니다."
+          : "Chọn ngày áp dụng tại BABA. Ngày nghỉ lễ theo luật được xác nhận riêng theo công bố chính thức."}</p> : null}
 
         {payRows.length === 0 ? <>
           <h3 style={styles.modalSectionTitle}>{ko ? "자동 지정일" : "Ngày được xác định tự động"}</h3>
@@ -1625,14 +1656,14 @@ function PrepareHolidayYearModal(props: {
         </> : null}
 
         <HolidayDateButtons lang={props.lang} title={ko ? "음력설" : "Tết"} dates={possibleTetDates}
-          selected={tetDates} required={5} disabled={submitting} onToggle={date => changeDate(date, tetDates, setTetDates)} />
-        {tetDates.length >= 5 && !tetOption ? <p role="status" style={styles.error}>{ko
+          selected={tetDates} required={baba ? undefined : 5} disabled={submitting || !!props.lockDates} onToggle={date => changeDate(date, tetDates, setTetDates)} />
+        {!baba && tetDates.length >= 5 && !tetOption ? <p role="status" style={styles.error}>{ko
           ? "설날을 포함하는 허용된 연속 5일을 선택해 주세요."
           : "Chọn 5 ngày liên tiếp hợp lệ, bao gồm ngày mùng 1 Tết."}</p> : null}
 
         <HolidayDateButtons lang={props.lang} title={ko ? "국경일" : "Quốc khánh"} dates={possibleNationalDates}
-          selected={nationalDates} required={2} disabled={submitting} onToggle={date => changeDate(date, nationalDates, setNationalDates)} />
-        {nationalDates.length >= 2 && !nationalDayOption ? <p role="status" style={styles.error}>{ko
+          selected={nationalDates} required={baba ? undefined : 2} disabled={submitting || !!props.lockDates} onToggle={date => changeDate(date, nationalDates, setNationalDates)} />
+        {!baba && nationalDates.length >= 2 && !nationalDayOption ? <p role="status" style={styles.error}>{ko
           ? "9월 2일과 인접한 하루를 선택해 주세요." : "Chọn ngày 2/9 và một ngày liền kề."}</p> : null}
 
         {payRows.length > 0 ? (

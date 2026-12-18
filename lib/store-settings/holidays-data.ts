@@ -75,3 +75,31 @@ export function buildHolidayManifest(year: number, tetOption?: TetOption, nation
   }
   return rows.sort((a, b) => a.date.localeCompare(b.date));
 }
+
+export type HolidayManifestRow = ReturnType<typeof buildHolidayManifest>[number];
+export type BabaHolidaySelection = { rows: HolidayManifestRow[]; premiumDates: string[] };
+
+export function buildBabaHolidaySelection(year: number, tetDates: readonly string[], nationalDates: readonly string[]) {
+  const choices = getVietnamHolidayChoices(year);
+  const fixed = buildHolidayManifest(year).filter(row => row.code !== "NATIONAL_DAY");
+  const candidates = new Map(choices.tetOptions.flatMap(tet => choices.nationalDayOptions.flatMap(national =>
+    buildHolidayManifest(year, tet.id, national.id).map(row => [row.date + row.code, row] as const))));
+  const variable = [
+    ...tetDates.map(date => candidates.get(date + "TET")),
+    ...nationalDates.map(date => candidates.get(date + "NATIONAL_DAY")),
+  ];
+  if (variable.some(row => !row)) return null;
+  const rows = [...fixed, ...variable.flatMap(row => row ? [row] : [])].sort((a, b) => a.date.localeCompare(b.date));
+  return new Set(rows.map(row => row.date)).size === rows.length ? rows : null;
+}
+
+export function parseBabaHolidaySelection(year: number, input: Record<string, unknown>) {
+  const { tetDates, nationalDates, premiumDates = [] } = input;
+  const validDates = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.length <= 366 && value.every(date => typeof date === "string") &&
+    new Set(value).size === value.length;
+  if (!validDates(tetDates) || !validDates(nationalDates) || !validDates(premiumDates)) return null;
+  const rows = buildBabaHolidaySelection(year, tetDates, nationalDates);
+  if (!rows || premiumDates.some(date => !rows.some(row => row.date === date))) return null;
+  return { rows, premiumDates };
+}

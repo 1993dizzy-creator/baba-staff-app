@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { isStoreDateKey } from "@/lib/store-settings/business-time-core";
-import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
+import { buildHolidayManifest, FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
+import { getVietnamHolidayChoices, matchVietnamHolidayDates } from "@/lib/store-settings/vietnam-holiday-calendar";
 import { reviewHolidayCalendar } from "@/lib/store-settings/holidays-server";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
 
@@ -29,7 +30,14 @@ export async function POST(request: Request) {
       (revision !== null && (typeof revision !== "string" || !Number.isFinite(Date.parse(revision))))) {
       return reply("INVALID_REVIEW", 400);
     }
-    const result = await reviewHolidayCalendar(year, url.href, publishedAt, dates, revision, auth.actor.id);
+    const choices = getVietnamHolidayChoices(year);
+    const { tetOption, nationalDayOption } = matchVietnamHolidayDates(year,
+      dates.filter(date => choices.tetOptions.some(option => option.dates.includes(date))),
+      dates.filter(date => choices.nationalDayOptions.some(option => option.dates.includes(date))));
+    const candidate = tetOption && nationalDayOption ? buildHolidayManifest(year, tetOption, nationalDayOption) : [];
+    const officialRows = candidate.length === dates.length && candidate.every(row => dates.includes(row.date))
+      ? candidate : null;
+    const result = await reviewHolidayCalendar(year, url.href, publishedAt, dates, revision, auth.actor.id, officialRows);
     switch (result) {
       case "confirmed":
       case "difference":
