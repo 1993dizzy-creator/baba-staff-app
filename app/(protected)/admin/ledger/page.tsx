@@ -529,7 +529,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const salesLabel = label("판매매출", "Doanh thu bán hàng");
   const changeLabel = label("자금 증감", "Biến động quỹ");
   const profitLabel = label("관리용 손익", "Lợi nhuận quản trị");
-  const averageDailyLabel = label("평균 일매출", "Doanh thu TB/ngày");
+  const averageDailyLabel = label("POS 평균 일매출", "Doanh thu POS TB/ngày");
   const dailyBepLabel = label("일일 추정 BEP", "BEP ước tính/ngày");
   const cashDifferenceLabel = label("수입·지출 차액", "Chênh lệch thực thu và thực chi");
   const salesAmount = periodAvailable ? data.summary.salesIncome ?? data.summary.income - data.summary.otherIncome : null;
@@ -548,7 +548,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const bepReference = isBepReferenceMonth(month);
   const averageDailyNote = averageDaily === null ? (periodAvailable ? copy.needsCheck : undefined)
     : averageDaily.registeredDays === 0 ? label("등록 영업일 없음", "Chưa có ngày đã chốt")
-      : [label(averageDaily.registeredDays + "일 기준", "Theo " + averageDaily.registeredDays + " ngày"),
+      : [label("완료 일계 " + averageDaily.registeredDays + "일 기준", "Theo " + averageDaily.registeredDays + " ngày đã chốt"),
         averageDaily.unregisteredDays > 0 ? label("미확인 " + averageDaily.unregisteredDays + "일 제외", "Loại " + averageDaily.unregisteredDays + " ngày chưa xác nhận") : null,
       ].filter(Boolean).join(" · ");
   const bepNote = [label("추정 · VAT 포함", "Ước tính · gồm VAT"), bepReference ? label("참고 비교", "Tham khảo") : null].filter(Boolean).join(" · ");
@@ -964,6 +964,7 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
 
 // `expense` colors only the amount of cost rows red; labels stay neutral.
 const bepRate = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 });
+const vatFactor = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 10, maximumFractionDigits: 10 });
 
 function BepProgressCard({ lang, progress, reference, detailLabel, onDetail }: {
   lang: "ko" | "vi"; progress: ReturnType<typeof buildMonthlyBepProgress>; reference: boolean; detailLabel: string;
@@ -1009,7 +1010,7 @@ function BepDetail({ lang, month, progress, averageDaily, reference }: {
     label("월 기준은 30일 표준화 값이며 28·29·31일 월에도 바꾸지 않습니다.", "Mục tiêu tháng chuẩn hóa 30 ngày, không đổi theo tháng 28/29/31 ngày."),
     label("달성률은 장부 판매매출(VAT 포함) 기준이며 실제 수입·기타수입·투자금·카드 정산대금·준비금은 제외합니다.", "Tỷ lệ đạt dựa trên doanh thu bán hàng trong sổ (gồm VAT), không gồm thực thu, thu nhập khác, vốn đầu tư, tiền đối soát thẻ và quỹ dự phòng."),
     label("초과 매출은 기준과의 매출 차이이며 이익이 아닙니다.", "Doanh thu vượt chỉ là chênh lệch doanh thu, không phải lợi nhuận."),
-    label("평균 일매출은 POS 일계가 등록된 완료 영업일(03:00 ICT 기준)만 사용합니다. 진행 중인 오늘, 등록되지 않은 날(매출 0·휴점·누락 구분 불가), 수기·재분류·정정 매출은 제외하며 일수를 추정하지 않습니다.", "Doanh thu TB/ngày chỉ dùng các ngày kinh doanh đã chốt có sổ POS (mốc 03:00 ICT). Không gồm hôm nay đang bán, ngày chưa có sổ (không phân biệt được 0 doanh thu, nghỉ hay thiếu dữ liệu) và doanh thu nhập tay, phân loại lại, điều chỉnh; không ước lượng số ngày."),
+    label("POS 평균 일매출은 POS 일계가 등록된 완료 영업일(03:00 ICT 기준)만 사용합니다. 진행 중인 오늘, 등록되지 않은 날(매출 0·휴점·누락 구분 불가), 수기·재분류·정정 매출은 제외하며 일수를 추정하지 않습니다.", "Doanh thu POS TB/ngày chỉ dùng các ngày kinh doanh đã chốt có sổ POS (mốc 03:00 ICT). Không gồm hôm nay đang bán, ngày chưa có sổ (không phân biệt được 0 doanh thu, nghỉ hay thiếu dữ liệu) và doanh thu nhập tay, phân loại lại, điều chỉnh; không ước lượng số ngày."),
     label(`임대료 ${exactMoney(50_000_000)}는 비용에 포함하고 준비금 ${exactMoney(60_000_000)}은 별도로 두어 이중 반영하지 않습니다.`, `Tiền thuê ${exactMoney(50_000_000)} đã tính vào chi phí; quỹ dự phòng ${exactMoney(60_000_000)} tách riêng, không tính hai lần.`),
     label("2027년 VAT 변경 시 기준을 다시 검토하며 자동으로 바뀌지 않습니다.", "Khi VAT thay đổi năm 2027 sẽ xem xét lại mức chuẩn; không tự động thay đổi."),
     reference ? label(`${displayMonth(month, lang)}은 현재 채택 기준과의 참고 비교이며 당시의 실제 BEP가 아닙니다.`, `${displayMonth(month, lang)} chỉ so sánh tham khảo với mức chuẩn hiện hành, không phải BEP thực tế khi đó.`) : null,
@@ -1023,7 +1024,10 @@ function BepDetail({ lang, month, progress, averageDaily, reference }: {
       <AccrualLine label={label("채택일", "Ngày áp dụng")} value={policy.adoptedOn + " · v" + policy.version} />
       <AccrualLine label={label("산식상 월 BEP", "BEP tháng theo công thức")} value={exactMoney(policy.formulaMonthlyBep)} />
       <AccrualLine label={label("산식상 일 BEP (30일)", "BEP ngày theo công thức (30 ngày)")} value={exactMoney(policy.formulaDailyBep)} />
-      <AccrualLine label={label("추정 공헌이익률", "Tỷ suất lãi góp ước tính")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
+      <AccrualLine label={label("VAT 제외 월 BEP", "BEP tháng chưa gồm VAT")} value={exactMoney(policy.vatExclusiveMonthlyBep)} />
+      <AccrualLine label={label("VAT 포함 환산계수", "Hệ số quy đổi gồm VAT")} value={"× " + vatFactor.format(policy.vatGrossUpFactor)} />
+      <AccrualLine sub label={label("8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "Ước tính VAT hiệu dụng hỗn hợp tháng 8–11 · không phải thuế suất luật định duy nhất")} value="" />
+      <AccrualLine label={label("추정 공헌이익률 (VAT 제외 매출 기준)", "Tỷ suất lãi góp ước tính (trên doanh thu chưa gồm VAT)")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
       <AccrualLine label={label("월 고정·준고정/비정기비 예산", "Ngân sách chi phí cố định, bán cố định và không định kỳ/tháng")} value={exactMoney(policy.fixedCostBudget)} />
     </section>
     <section className={styles.reportCard}>
@@ -1033,7 +1037,7 @@ function BepDetail({ lang, month, progress, averageDaily, reference }: {
       {progress !== null && progress.excess > 0
         ? <AccrualLine label={label("초과 매출 (이익 아님)", "Doanh thu vượt (không phải lợi nhuận)")} value={exactMoney(progress.excess)} />
         : <AccrualLine label={label("잔여 매출", "Doanh thu còn thiếu")} value={progress === null ? "—" : exactMoney(progress.remaining)} />}
-      <AccrualLine label={label("평균 일매출", "Doanh thu TB/ngày")} value={averageDaily?.average == null ? "—" : exactMoney(averageDaily.average)} strong />
+      <AccrualLine label={label("POS 평균 일매출 (완료 일계 기준)", "Doanh thu POS TB/ngày (theo ngày đã chốt)")} value={averageDaily?.average == null ? "—" : exactMoney(averageDaily.average)} strong />
       <AccrualLine sub label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
       <AccrualLine sub label={label("POS 일계 등록 영업일", "Ngày đã chốt có sổ POS")} value={averageDaily ? label(averageDaily.registeredDays + "일", averageDaily.registeredDays + " ngày") : "—"} />
       <AccrualLine sub label={label("경과한 완료 영업일", "Ngày kinh doanh đã qua")} value={averageDaily ? label(averageDaily.completedDays + "일", averageDaily.completedDays + " ngày") : "—"} />

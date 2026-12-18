@@ -24,6 +24,10 @@ test("policy constants are the Owner-adopted 2026-08..11 estimate and stay inter
   assert.equal(ESTIMATED_BEP_POLICY.formulaMonthlyBep, 590_155_012);
   assert.equal(Math.round(ESTIMATED_BEP_POLICY.formulaMonthlyBep / 30), ESTIMATED_BEP_POLICY.formulaDailyBep);
   assert.equal(ESTIMATED_BEP_POLICY.contributionMarginRate, 0.5961);
+  assert.equal(ESTIMATED_BEP_POLICY.vatExclusiveMonthlyBep, 541_183_943);
+  assert.equal(ESTIMATED_BEP_POLICY.vatGrossUpFactor, 1.0904887694);
+  // VAT-excluded BEP x effective mixed-VAT factor reproduces the VAT-included formula BEP (within 1 VND).
+  assert.ok(Math.abs(ESTIMATED_BEP_POLICY.vatExclusiveMonthlyBep * ESTIMATED_BEP_POLICY.vatGrossUpFactor - ESTIMATED_BEP_POLICY.formulaMonthlyBep) < 1);
   assert.equal(ESTIMATED_BEP_POLICY.fixedCostBudget, 322_609_238);
   assert.deepEqual([ESTIMATED_BEP_POLICY.periodFrom, ESTIMATED_BEP_POLICY.periodTo, ESTIMATED_BEP_POLICY.adoptedOn], ["2026-08", "2026-11", "2026-12-18"]);
   assert.equal(isBepReferenceMonth("2026-11"), true);
@@ -92,11 +96,11 @@ const realModules: Record<string, string> = {
   "@/lib/ledger/rent-text": "../lib/ledger/rent-text.ts",
 };
 const stubComponent = () => null;
-type PageExports = { Report: (props: Record<string, unknown>) => unknown; text: Record<string, Record<string, string>> };
+type PageExports = { Report: (props: Record<string, unknown>) => unknown; BepDetail: (props: Record<string, unknown>) => unknown; text: Record<string, Record<string, string>> };
 const pageModule = { exports: {} as PageExports };
 const pageCode = ts.transpileModule(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-new Function("require", "module", "exports", pageCode + "\nexports.Report = DashboardReport; exports.text = text;")((name: string) => {
+new Function("require", "module", "exports", pageCode + "\nexports.Report = DashboardReport; exports.BepDetail = BepDetail; exports.text = text;")((name: string) => {
   if (name === "react" || name === "react/jsx-runtime") return require(name);
   if (realModules[name]) return require(realModules[name]);
   if (name.endsWith(".css")) return { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
@@ -141,8 +145,8 @@ for (const lang of ["ko", "vi"] as const) {
     const copy = pageModule.exports.text[lang];
     assert.ok(profit.indexOf('class="tabs"') < profit.indexOf('class="kpiGrid"'));
     assert.ok(cash.indexOf('class="tabs"') < cash.indexOf('class="kpiGrid"'));
-    assert.deepEqual(kpiLabels(profit), lang === "ko" ? ["판매매출", "관리용 손익", "평균 일매출", "일일 추정 BEP"]
-      : ["Doanh thu bán hàng", "Lợi nhuận quản trị", "Doanh thu TB/ngày", "BEP ước tính/ngày"]);
+    assert.deepEqual(kpiLabels(profit), lang === "ko" ? ["판매매출", "관리용 손익", "POS 평균 일매출", "일일 추정 BEP"]
+      : ["Doanh thu bán hàng", "Lợi nhuận quản trị", "Doanh thu POS TB/ngày", "BEP ước tính/ngày"]);
     assert.deepEqual(kpiLabels(cash), [copy.balance, lang === "ko" ? "자금 증감" : "Biến động quỹ", copy.receivedIncome, copy.cashExpense]);
     if (lang === "ko") assert.deepEqual(kpiLabels(cash).slice(2), ["실제 수입", "실제 지출"]);
     assert.equal((profit.match(/class="kpiCard"/g) ?? []).length, 4);
@@ -153,7 +157,7 @@ for (const lang of ["ko", "vi"] as const) {
     assert.deepEqual(titles(profit), ["400.000.000 ₫", "20.500.000 ₫", "20.000.000 ₫"]);
     assert.deepEqual(titles(cash), ["500.000.000 ₫", "80.000.000 ₫", "395.000.000 ₫", "300.000.000 ₫"]);
     // Average: 41,000,000 / 2 registered days; 15 unconfirmed days excluded, not imputed.
-    assert.ok(profit.includes(lang === "ko" ? "2일 기준 · 미확인 15일 제외" : "Theo 2 ngày · Loại 15 ngày chưa xác nhận"));
+    assert.ok(profit.includes(lang === "ko" ? "완료 일계 2일 기준 · 미확인 15일 제외" : "Theo 2 ngày đã chốt · Loại 15 ngày chưa xác nhận"));
     // Monthly progress only in the profit tab: 400M / 600M = 66.7%, remaining 200M.
     assert.ok(profit.includes("66,7%"));
     assert.ok(profit.includes("200.000.000 ₫"));
@@ -210,3 +214,16 @@ test("ledger API adds the aggregate from already-loaded rows: no new query, bep-
   assert.ok(!route.includes("bep-core"));
   assert.equal(count(route, /averageDailySales/g), 1);
 });
+
+for (const lang of ["ko", "vi"] as const) {
+  test(lang + " BEP detail shows the VAT-excluded BEP, the effective mixed-VAT factor and the margin basis", () => {
+    const html = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang, month: "2026-12",
+      progress: buildMonthlyBepProgress(400_000_000), averageDaily: dashboardData().averageDailySales, reference: false }));
+    for (const value of ["590.155.012 ₫", "541.183.943 ₫", "× 1,0904887694", "59,61%", "322.609.238 ₫", "20.500.000 ₫"]) assert.ok(html.includes(value), value);
+    const texts = lang === "ko"
+      ? ["VAT 제외 월 BEP", "VAT 포함 환산계수", "8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "추정 공헌이익률 (VAT 제외 매출 기준)", "POS 평균 일매출 (완료 일계 기준)"]
+      : ["BEP tháng chưa gồm VAT", "Hệ số quy đổi gồm VAT", "không phải thuế suất luật định duy nhất", "trên doanh thu chưa gồm VAT", "Doanh thu POS TB/ngày (theo ngày đã chốt)"];
+    for (const text of texts) assert.ok(html.includes(text), text);
+    assert.ok(!/NaN|Infinity/.test(html));
+  });
+}

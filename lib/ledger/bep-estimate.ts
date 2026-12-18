@@ -23,6 +23,11 @@ export const ESTIMATED_BEP_POLICY = {
   /** Values of the estimate formula, shown as the basis of the rounded target. */
   formulaMonthlyBep: 590_155_012,
   formulaDailyBep: 19_671_834,
+  /** Monthly BEP on VAT-excluded sales; formulaMonthlyBep = this x vatGrossUpFactor. */
+  vatExclusiveMonthlyBep: 541_183_943,
+  /** 2026-08..11 effective mixed-VAT estimate (VAT excluded -> included). Not a statutory single rate. */
+  vatGrossUpFactor: 1.0904887694,
+  /** Contribution margin on VAT-excluded sales. */
   contributionMarginRate: 0.5961,
   /** Monthly fixed, semi-fixed and irregular cost budget (rent 50M included as a cost; 60M reserve separate). */
   fixedCostBudget: 322_609_238,
