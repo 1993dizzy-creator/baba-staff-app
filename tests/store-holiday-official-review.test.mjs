@@ -63,7 +63,32 @@ test("formal migration preserves 2026, holds 2027, and seals review audit and ge
       grant select on public.users to service_role;`);
     for (const file of migrations.slice(0, -1)) await apply(db, file);
     const before = await snapshot2026();
+    await db.exec(`alter default privileges in schema public grant all on sequences to anon, authenticated, service_role;
+      create sequence public.fixture_unrelated_seq;`);
     await apply(db, migrations.at(-1));
+    const acl = name => rows(`
+      select role, has_sequence_privilege(role, $1, 'USAGE') as usage,
+        has_sequence_privilege(role, $1, 'SELECT') as read,
+        has_sequence_privilege(role, $1, 'UPDATE') as write
+      from unnest(array['anon','authenticated','service_role']) as roles(role) order by role
+    `, [name]);
+    const sequence = "public.store_holiday_official_reviews_id_seq";
+    const inherited = await acl(sequence);
+    assert.ok(inherited.every(role => role.usage && role.read && role.write));
+    await apply(db, "20261218142949_restrict_store_holiday_review_sequence_acl.sql");
+    assert.deepEqual(await acl(sequence), [
+      { role: "anon", usage: false, read: false, write: false },
+      { role: "authenticated", usage: false, read: false, write: false },
+      { role: "service_role", usage: true, read: false, write: false },
+    ]);
+    assert.deepEqual(await acl("public.fixture_unrelated_seq"), inherited);
+    await db.exec("create sequence public.fixture_future_seq");
+    assert.deepEqual(await acl("public.fixture_future_seq"), inherited);
+    for (const role of ["anon", "authenticated"]) {
+      await db.exec(`set role ${role}`);
+      await assert.rejects(rows("select nextval($1::regclass)", [sequence]), /permission denied for sequence/);
+      await db.exec("reset role");
+    }
     assert.deepEqual(await snapshot2026(), before);
 
     const manifest = buildHolidayManifest(2028, "before2", "after");
@@ -112,8 +137,9 @@ test("formal migration preserves 2026, holds 2027, and seals review audit and ge
     await assert.rejects(db.exec("delete from public.store_holidays where calendar_year = 2028"), /confirmed statutory holiday dates are immutable/);
     assert.equal(await review(dates.slice(1), await revision()), "difference");
     assert.deepEqual((await rows("select source_url,confirmed_at,confirmed_by from public.store_holiday_calendars where year = 2028"))[0], confirmed);
-    assert.deepEqual((await rows("select outcome from public.store_holiday_official_reviews order by id")).map(row => row.outcome),
-      ["difference", "confirmed", "difference"]);
+    assert.deepEqual(await rows("select id, outcome from public.store_holiday_official_reviews order by id"), [
+      { id: 1, outcome: "difference" }, { id: 2, outcome: "confirmed" }, { id: 3, outcome: "difference" },
+    ]);
     await assert.rejects(db.exec("delete from public.store_holiday_official_reviews"), /permission denied/);
     await db.exec("reset role; set role authenticated");
     await assert.rejects(db.exec("select * from public.store_holiday_official_reviews"), /permission denied/);
