@@ -100,6 +100,11 @@ export const pushRpc = {
       p_actor_user_id: actorId, p_session_iat: session.iat, p_session_expires_at: iso(session.exp), p_endpoint: endpoint,
       p_lang: lang, ...pushDeviceArgs(device), p_device_generation_ms: device.s,
     }),
+  preferences: (actorId: number, session: { iat: number; exp: number }, device: PushDevice,
+    typeCode: string | null, enabled: boolean | null) => callPushRpc("notification_push_device_preferences_v1", {
+    p_actor_user_id: actorId, p_session_iat: session.iat, p_session_expires_at: iso(session.exp),
+    ...pushDeviceArgs(device), p_device_generation_ms: device.s, p_type_code: typeCode, p_enabled: enabled,
+  }),
   open: (actorId: number, notificationId: number) => callPushRpc("notification_push_open_v1", {
     p_actor_user_id: actorId, p_notification_id: notificationId,
   }),
@@ -145,7 +150,7 @@ export function schedulePushSessionTouch(session: { uid: string; iat: number; ex
 type ClaimedDelivery = {
   deliveryId: number; claimToken: string; notificationId: number; typeCode: string; severity: string;
   lang: string; attempt: number; ttlSeconds: number; unreadCount: number;
-  endpoint: string; p256dh: string; auth: string;
+  endpoint: string; p256dh: string; auth: string; checkDevicePreference?: boolean;
 };
 /** Local clock taken just before the claim request: claim age and remaining TTL are measured from it. */
 type Claimed = ClaimedDelivery & { claimedAtMs: number };
@@ -200,7 +205,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const readiness = isLeave ? { rpc: "notification_leave_push_ready_v1", error: "leave_send_unverified" }
     : isInventoryProjection ? { rpc: "notification_inventory_projection_push_ready_v1", error: "inventory_projection_send_unverified" }
     : isSalesWork ? { rpc: "notification_sales_push_ready_v1", error: "sales_send_unverified" } : null;
-  if (readiness) {
+  if (readiness && !item.checkDevicePreference) {
     const check = await callPushRpc(readiness.rpc, {
       p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
     }, 600);
@@ -208,6 +213,18 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
       return {
         outcome: check.kind === "failed" ? "retry" : "failed",
         httpStatus: null, retryAfterSeconds: null, errorCode: readiness.error,
+      };
+    }
+  }
+  if (item.checkDevicePreference) {
+    const check = await callPushRpc("notification_push_device_preference_ready_v1", {
+      p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
+    }, 600);
+    if (check.kind !== "ok" || check.data.send !== true) {
+      return {
+        outcome: check.kind === "ok" ? "failed" : "retry",
+        httpStatus: null, retryAfterSeconds: null,
+        errorCode: check.kind === "ok" ? "device_preference_blocked" : "device_preference_unverified",
       };
     }
   }
@@ -223,7 +240,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
-    deadlineMs: readiness ? PUSH_LIMITS.sendDeadlineMs - 650 : PUSH_LIMITS.sendDeadlineMs,
+    deadlineMs: PUSH_LIMITS.sendDeadlineMs - (readiness || item.checkDevicePreference ? 650 : 0),
   }, config);
 }
 

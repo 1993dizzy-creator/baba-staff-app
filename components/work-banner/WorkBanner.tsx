@@ -34,6 +34,7 @@ type Props = WorkBannerContent & {
   lang: WorkBannerLanguage;
   row?: boolean;
   icon?: ReactNode;
+  expansion?: { open: boolean; toggle: () => void };
   ref?: Ref<HTMLDivElement>;
   "data-testid"?: string;
 };
@@ -48,9 +49,10 @@ function hasContent(content: ReactNode): boolean {
   });
 }
 
-export function WorkBanner({ lang, kind, title, description, count, countSuffix, sideAction, action, details, announce, row, icon, ref, "data-testid": testId }: Props) {
+export function WorkBanner({ lang, kind, title, description, count, countSuffix, sideAction, action, details, announce, row, icon, expansion, ref, "data-testid": testId }: Props) {
   const detailId = useId();
-  const [expanded, setExpanded] = useState(false);
+  const [localExpanded, setExpanded] = useState(false);
+  const expanded = expansion?.open ?? localExpanded;
   const t = workBannerText[lang];
   if (kind === "pending" && count === 0) return null;
   const showDescription = hasContent(description);
@@ -71,7 +73,7 @@ export function WorkBanner({ lang, kind, title, description, count, countSuffix,
       {hasDetails ? (
         <>
           <button type="button" className={styles.toggle} aria-expanded={expanded} aria-controls={detailId}
-            aria-label={`${title} · ${expanded ? t.detailsClose : t.detailsOpen}`} onClick={() => setExpanded(value => !value)}>
+            aria-label={`${title} · ${expanded ? t.detailsClose : t.detailsOpen}`} onClick={expansion?.toggle ?? (() => setExpanded(value => !value))}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
               strokeLinejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
           </button>

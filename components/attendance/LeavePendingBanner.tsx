@@ -65,11 +65,11 @@ function readSummary(scope: string) {
   return promise;
 }
 
-function useLeavePendingSummary() {
+function useLeavePendingSummary(refreshRevision = 0) {
   const pathname = usePathname();
   const scope = useWorkBannerScope();
   const [revision, setRevision] = useState(0);
-  const read = useMemo(() => ({ pathname, scope, revision }), [pathname, scope, revision]);
+  const read = useMemo(() => ({ pathname, scope, revision, refreshRevision }), [pathname, scope, revision, refreshRevision]);
   const [result, setResult] = useState<{ read: typeof read; data: Result } | null>(null);
   const mutationGeneration = useRef(0);
   const allowed = scope !== null && isAdmin();
@@ -105,8 +105,8 @@ function useLeavePendingSummary() {
 
 const SharedSummary = createContext<ReturnType<typeof useLeavePendingSummary> | null>(null);
 
-export function LeavePendingProvider({ children }: { children: ReactNode }) {
-  const summary = useLeavePendingSummary();
+export function LeavePendingProvider({ children, refreshRevision }: { children: ReactNode; refreshRevision?: number }) {
+  const summary = useLeavePendingSummary(refreshRevision);
   return <SharedSummary.Provider value={summary}>{children}</SharedSummary.Provider>;
 }
 
@@ -117,21 +117,18 @@ export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerCo
   if (!read.current) return { readStatus: "loading", kind: "info", title: t.loading };
   const { status, summary } = read.current;
   if (status === "denied") return { readStatus: status, kind: "info", title: t.denied };
-  const refresh = <button className="underline" type="button" onClick={read.refresh}>{t.refresh}</button>;
   const checkedAt = summary?.checkedAt.toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR");
   if (status !== "ready" || !summary) return {
     readStatus: status,
     kind: "failure", title: status === "incomplete" ? t.incomplete : t.failure,
     description: summary ? <>{t.unknown} · <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>
       {t.checked} {checkedAt}</time> · {t.title(summary.count)}</> : t.unknown,
-    action: refresh,
   };
   return {
     readStatus: status,
     kind: summary.count > 0 ? "pending" : "info", title: t.label, count: summary.count, countSuffix: t.unit,
     sideAction: <Link href={leavePendingHref(summary.count > 0 ? summary : null)} prefetch={false} aria-label={`${t.open} · ${t.label}`}>{t.open} <span aria-hidden="true">›</span></Link>,
     details: summary.count > 0 ? <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>{t.checked} {checkedAt}</time> : undefined,
-    action: summary.count > 0 ? refresh : undefined,
   };
 }
 

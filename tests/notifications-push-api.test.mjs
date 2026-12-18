@@ -47,6 +47,7 @@ function harness(db) {
   const h = authHarness();
   const calls = []; const afterQueue = []; const sent = []; const logs = [];
   let claimDelayMs = 0;
+  let afterClaim;
   let mode = 'db'; let responder = () => ({ statusCode: 201, headers: {} });
   const supabaseServer = {
     rpc(name, args) {
@@ -55,7 +56,11 @@ function harness(db) {
         if (name === 'notification_push_claim_v1' && claimDelayMs) await new Promise(r => setTimeout(r, claimDelayMs));
         if (mode === 'missing' && (name.startsWith('notification_push') || name === 'notification_upsert_v2'))
           return { data: null, error: { code: 'PGRST202', message: 'Could not find the function' } };
-        try { return { data: await execRpc(db, name, args), error: null }; }
+        try {
+          const data = await execRpc(db, name, args);
+          if (name === 'notification_push_claim_v1' && data.items?.length) await afterClaim?.();
+          return { data, error: null };
+        }
         catch (e) { return { data: null, error: { code: e.code, message: e.message } }; }
       };
       return { abortSignal: () => run() };
@@ -133,6 +138,7 @@ function harness(db) {
   return {
     h, calls, sent, server, push, send, afterQueue, flushAfter, cookies, logs, devices, jar,
     setMode(v) { mode = v; }, respond(fn) { responder = fn; }, claimDelay(ms) { claimDelayMs = ms; },
+    afterClaim(fn) { afterClaim = fn; },
     // Every login is a new session with its own (past, valid) second, as in real use.
     login(id, role, extra = {}, now = Math.floor(Date.now() / 1000) - 3600 + (++loginSeq)) {
       h.setActor({ id, role, is_active: true, app_login_enabled: true, ...extra });
@@ -173,6 +179,43 @@ function captureLogs(fn) {
   for (const k of Object.keys(orig)) console[k] = (...a) => lines.push(JSON.stringify(a));
   return Promise.resolve().then(fn).finally(() => Object.assign(console, orig)).then(() => lines);
 }
+
+test('device preferences route and sender enforce OFF after a claim without replay on ON', () => withEnv(PUSH_ON, async () => {
+  const db = await database();
+  try {
+    const a = harness(db);
+    const code = 'system.test_all';
+    const list = { action: 'preferences', expectUserId: U.owner };
+    const change = enabled => a.send('push', 'POST', { body: { ...list, typeCode: code, enabled } });
+    a.login(U.owner, 'owner');
+    assert.deepEqual((await a.send('push', 'POST', { body: list })).body,
+      { ok: true, available: false, reason: 'db_pending' });
+    await db.exec(readFileSync('supabase/migrations/20261218101720_notification_push_device_preferences.sql', 'utf8'));
+    await enablePushPolicy(db, code, { rules: { groups: [], userIds: [U.owner] } });
+    assert.equal((await a.send('push', 'POST', { body: list, headers: { origin: 'https://other.invalid' } })).status, 403);
+    assert.equal((await a.send('push', 'POST', { body: { ...list, deviceHash: 'other' } })).status, 400);
+    assert.equal((await a.send('push', 'POST', { body: { ...list, expectUserId: U.master } })).status, 409);
+    assert.equal((await a.send('push', 'POST', { body: list, headers: { cookie: '' } })).body.code, 'PUSH_DEVICE_INIT');
+    assert.equal((await a.register(device())).status, 200);
+    const emit = key => a.server.upsertNotification({ typeCode: code, dedupeKey: key, titleKo: 'x', titleVi: 'x' }, { push: 'none' });
+    const claimed = await emit('device-api:claimed');
+    a.afterClaim(async () => {
+      const result = await change(false);
+      assert.equal(result.body.items.find(item => item.code === code).enabled, false);
+    });
+    assert.equal((await a.push.dispatchPushDeliveries({ notificationId: claimed.id })).failed, 1);
+    assert.ok(a.calls.includes('notification_push_device_preference_ready_v1'));
+    assert.equal(a.sent.length, 0);
+    a.afterClaim(undefined);
+
+    const whileOff = await emit('device-api:off');
+    assert.equal((await change(true)).status, 200);
+    assert.equal((await a.push.dispatchPushDeliveries({ notificationId: whileOff.id })).claimed, 0);
+    const afterOn = await emit('device-api:on');
+    assert.equal((await a.push.dispatchPushDeliveries({ notificationId: afterOn.id })).accepted, 1);
+    assert.equal(a.sent.length, 1);
+  } finally { await db.close(); }
+}));
 
 test('device routes: auth, CSRF/origin, JSON only, size, SSRF endpoint and key validation, no endpoint echo', () => withEnv(PUSH_ON, async () => {
   const db = await database();
@@ -622,7 +665,8 @@ test('static contracts: sw.js headers, worker registered only from the click pat
   }
   const layout = readFileSync('app/(protected)/layout.tsx', 'utf8');
   assert.match(layout, /await fetch\("\/api\/logout", \{ method: "POST" \}\);[\s\S]*await cleanupPushOnLogout\(\)[\s\S]*localStorage\.removeItem\("baba_user"\)/);
-  assert.match(layout, /<SharedLeavePendingBanner>\{children\}<\/SharedLeavePendingBanner>/);
+  assert.doesNotMatch(layout, /<SharedLeavePendingBanner\b|<LeavePendingProvider\b/);
+  assert.match(readFileSync('app/(protected)/attendance/leave/page.tsx', 'utf8'), /<LeavePendingBanner\s*\/>/);
   assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);
   const vercel = JSON.parse(readFileSync('vercel.json', 'utf8'));
   assert.ok(!vercel.crons.some(c => /notification|push/.test(c.path)), 'no new cron');
