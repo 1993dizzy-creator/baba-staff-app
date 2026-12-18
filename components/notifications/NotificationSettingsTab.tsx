@@ -6,7 +6,9 @@ import ChevronIcon from "@/components/ChevronIcon";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { getPartMeta } from "@/lib/common/parts";
 import { notificationSettingsText } from "@/lib/text/notifications";
-import { notificationSwitchStyles } from "./NotificationSwitch";
+import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { NotificationSwitch } from "./NotificationSwitch";
+import PushWorkIcon from "./PushWorkIcon";
 import {
   NOTIFICATION_RULE_PARTS,
   NOTIFICATION_RULE_ROLES,
@@ -43,6 +45,22 @@ const typeIcon = (code: string) => TYPE_ICONS[code] ?? DOMAIN_ICONS[code.split("
 const AREA_ICONS: Record<string, string> = {
   ALL: "📣", SALES: "🧾", LEDGER: "📒", INV: "📦", PARTNER: "🤝", PAYROLL: "💵", ATT: "🗓️", STAFF: "👥", BAR: "🍸", STORE: "🏪", AUTH: "🔐",
 };
+const REQUEST_TIMEOUT_MS = 20_000;
+async function requestSettings(url: string, owner: AbortSignal, options?: RequestInit) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  owner.addEventListener("abort", abort, { once: true });
+  if (owner.aborted) abort();
+  const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...options, cache: "no-store", signal: controller.signal });
+    return { response, json: await response.json().catch(() => null) };
+  } finally {
+    clearTimeout(timer);
+    owner.removeEventListener("abort", abort);
+  }
+}
+
 const NOT_INSTALLED: NotificationPushScopes = { available: false, reason: "not_installed" };
 
 const toDraft = (type: NotificationTypePolicy): Draft => ({
@@ -55,9 +73,21 @@ const toDraft = (type: NotificationTypePolicy): Draft => ({
   userIds: [...(type.rules.userIds ?? [])],
   baseRevision: type.revision,
 });
+const ruleKey = (draft: Draft) => JSON.stringify([
+  draft.enabled, draft.inAppEnabled, draft.pushEnabled ?? null,
+  [...new Set(draft.groups.map((group) => JSON.stringify([
+    [...new Set(group.roles)].sort(), [...new Set(group.parts)].sort(),
+  ])))].sort(),
+  [...new Set(draft.userIds)].sort((a, b) => a - b),
+]);
 const sameSettings = (a: Draft | undefined, b: Draft | undefined) =>
-  !!a && !!b && JSON.stringify([a.enabled, a.inAppEnabled, a.pushEnabled ?? null, a.groups, a.userIds])
-    === JSON.stringify([b.enabled, b.inAppEnabled, b.pushEnabled ?? null, b.groups, b.userIds]);
+  !!a && !!b && ruleKey(a) === ruleKey(b);
+
+type SaveTarget = { kind: "type"; code: string; draft: Draft }
+  | { kind: "scope"; code: string; scope: NotificationPushScope; enabled: boolean };
+type MessageKey = Exclude<keyof typeof notificationSettingsText.ko, "typeNames" | "areaNames">;
+type SaveMessage = { ok: boolean; key: MessageKey };
+type PendingSave = { target: SaveTarget; outcome: "accepted" | "conflict" | "unknown" };
 const toggle = (list: string[], value: string) => (list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
 const partLabel = (part: string | null) => (part ? getPartMeta(part).label : "-");
 const toggleKey = (set: Set<string>, key: string) => {
@@ -68,6 +98,11 @@ const toggleKey = (set: Set<string>, key: string) => {
 const normalize = (value: string) => value.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/đ/gi, "d").toLowerCase().trim();
 
 export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
+  const scope = useWorkBannerScope();
+  return scope === null ? null : <AccountNotificationSettings key={scope} lang={lang} accountScope={scope} />;
+}
+
+function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accountScope: string }) {
   const t = notificationSettingsText[lang];
   const [state, setState] = useState<LoadState>("loading");
   const [types, setTypes] = useState<NotificationTypePolicy[]>([]);
@@ -76,7 +111,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   const [saved, setSaved] = useState<Record<string, Draft>>({});
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [saving, setSaving] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [messages, setMessages] = useState<Partial<Record<string, SaveMessage>>>({});
   const [openTypes, setOpenTypes] = useState<Set<string>>(() => new Set());
   const [openPeople, setOpenPeople] = useState<Set<string>>(() => new Set());
   const [openHelp, setOpenHelp] = useState<Set<string>>(() => new Set());
@@ -89,118 +124,193 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   const [pushScopes, setPushScopes] = useState<NotificationPushScopes>(NOT_INSTALLED);
   const [openAreas, setOpenAreas] = useState<Set<string>>(() => new Set());
   const [scopeSaving, setScopeSaving] = useState<string | null>(null);
-  const [scopeMessage, setScopeMessage] = useState<{ code: string; ok: boolean; text: string } | null>(null);
+  const [scopeMessage, setScopeMessage] = useState<(SaveMessage & { code: string }) | null>(null);
   // Saved state as of the previous load: a draft that still differs from it is unsaved work and
   // survives the reload (e.g. after saving another type); an untouched draft follows the server.
   const savedRef = useRef<Record<string, Draft>>({});
-  // The type whose save request is in flight: its draft is frozen until the response is handled, so an
-  // edit made meanwhile can neither be lost by the reload nor be mistaken for the saved copy.
-  const savingRef = useRef<string | null>(null);
+  const mutation = useRef<SaveTarget | null>(null);
+  const pending = useRef<PendingSave | null>(null);
+  const reading = useRef(false);
+  const stale = useRef(false);
+  const lifecycle = useRef<AbortController | null>(null);
+  const [readIssue, setReadIssue] = useState(false);
+  const [awaitingRevision, setAwaitingRevision] = useState(false);
+  const [scopeReadFailed, setScopeReadFailed] = useState(false);
+  const saveBlocked = readIssue || awaitingRevision;
+  const [refreshing, setRefreshing] = useState(false);
+  const busy = saving !== null || scopeSaving !== null || refreshing;
 
   const load = useCallback(async () => {
+    const signal = lifecycle.current?.signal;
+    const active = () => signal && !signal.aborted && readWorkBannerScope() === accountScope;
+    if (!signal || !active() || reading.current) return;
+    reading.current = true;
+    setRefreshing(true);
     try {
-      const response = await fetch("/api/admin/notification-settings", { cache: "no-store" });
-      const json = await response.json().catch(() => null);
-      if (response.status === 403) { setState("forbidden"); return; }
-      if (response.ok && json?.ok === true && json.available === false) { setState("unavailable"); return; }
-      if (!response.ok || json?.ok !== true || !Array.isArray(json.types)) { setState("error"); return; }
+      const { response, json } = await requestSettings("/api/admin/notification-settings", signal);
+      if (!active()) return;
+      if (response.status === 401 || response.status === 403) { setState("forbidden"); return; }
+      if (response.ok && json?.ok === true && json.available === false && !pending.current) {
+        setState("unavailable");
+        return;
+      }
+      if (!response.ok || json?.ok !== true || !Array.isArray(json.types)) throw new Error("Settings unavailable");
       const nextTypes = json.types as NotificationTypePolicy[];
       const nextSaved = Object.fromEntries(nextTypes.map((type) => [type.code, toDraft(type)]));
       const previousSaved = savedRef.current;
+      const scopes = json.pushScopes as NotificationPushScopes | undefined;
+      const nextScopes: NotificationPushScopes = scopes && (scopes.available === false || (
+        Array.isArray(scopes.scopes) && Array.isArray(scopes.typeAreas) && Array.isArray(scopes.audit)
+      )) ? scopes : { available: false, reason: "failed" };
+      const scopeFailed = !nextScopes.available && nextScopes.reason === "failed";
+      const check = pending.current;
+      const nextScope = check?.target.kind === "scope" && nextScopes.available
+        ? nextScopes.scopes.find((scope) => scope.code === check.target.code)
+        : undefined;
+      const target = check?.target;
+      const currentType = target?.kind === "type" ? nextSaved[target.code] : undefined;
+      const expectedRevision = target?.kind === "type" ? target.draft.baseRevision : target?.scope.revision;
+      const observedRevision = target?.kind === "type" ? currentType?.baseRevision : nextScope?.revision;
+      const comparable = typeof observedRevision === "number";
+      // The original PUT may still win CAS after a read of its starting revision.
+      const waiting = check?.outcome === "unknown" && expectedRevision !== undefined
+        && comparable && observedRevision <= expectedRevision;
+      const matches = target?.kind === "type" ? sameSettings(target.draft, currentType)
+        : target?.kind === "scope" && nextScope?.pushEnabled === target.enabled;
+
       savedRef.current = nextSaved;
       setTypes(nextTypes);
       setStaff(Array.isArray(json.staff) ? json.staff : []);
       setAudit(Array.isArray(json.audit) ? json.audit : []);
-      const scopes = json.pushScopes as NotificationPushScopes | undefined;
-      setPushScopes(scopes && (scopes.available === false || (Array.isArray(scopes.scopes) && Array.isArray(scopes.typeAreas)))
-        ? scopes : NOT_INSTALLED);
+      setScopeReadFailed(scopeFailed);
+      setPushScopes((previous) => scopeFailed && previous.available ? previous : nextScopes);
       setSaved(nextSaved);
-      setDrafts((current) => Object.fromEntries(nextTypes.map((type) => {
-        const draft = current[type.code];
-        const unsaved = draft && previousSaved[type.code] && !sameSettings(draft, previousSaved[type.code]);
-        return [type.code, unsaved ? draft : nextSaved[type.code]];
-      })));
+      setDrafts((current) => {
+        const next = { ...current };
+        for (const type of nextTypes) {
+          const draft = current[type.code];
+          const confirmed = nextSaved[type.code];
+          if (!draft || sameSettings(draft, previousSaved[type.code]) || sameSettings(draft, confirmed)) {
+            next[type.code] = confirmed;
+          }
+        }
+        return next;
+      });
+      stale.current = !!check && (!comparable || waiting);
+      setReadIssue(!!check && !comparable);
+      setAwaitingRevision(waiting);
       setState("ready");
+      if (check && comparable && !waiting) {
+        pending.current = null;
+        const ok = !!matches && check.outcome !== "conflict";
+        const message: SaveMessage = { ok, key: check.outcome === "conflict"
+          ? check.target.kind === "type" ? "conflict" : "scopeConflict"
+          : matches ? check.outcome === "accepted" ? "saved" : "saveMatched"
+            : check.outcome === "accepted" ? "saveChangedAgain" : "saveUnresolved" };
+        if (check.target.kind === "scope") setScopeMessage({ code: check.target.code, ...message });
+        else setMessages((current) => ({ ...current, [check.target.code]: message }));
+      }
     } catch {
-      setState("error");
+      if (!active()) return;
+      stale.current = true;
+      setReadIssue(true);
+      setState((current) => current === "ready" ? current : "error");
+    } finally {
+      if (active()) {
+        reading.current = false;
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [accountScope]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifecycle.current = controller;
+    reading.current = false;
+    queueMicrotask(() => { if (!controller.signal.aborted) void load(); });
+    return () => controller.abort();
+  }, [load]);
 
   const update = (code: string, change: (draft: Draft) => Draft) => {
-    if (savingRef.current === code) return;
+    if (mutation.current?.kind === "type" && mutation.current.code === code) return;
     setDrafts((current) => (current[code] ? { ...current, [code]: change(current[code]) } : current));
   };
 
-  async function save(type: NotificationTypePolicy) {
-    const draft = drafts[type.code];
-    if (!draft || saving || savingRef.current) return;
-    savingRef.current = type.code;
-    setSaving(type.code);
-    setMessages((current) => ({ ...current, [type.code]: { ok: true, text: "" } }));
-    try {
-      const response = await fetch("/api/admin/notification-settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        cache: "no-store",
-        body: JSON.stringify({
-          typeCode: type.code, expectedRevision: draft.baseRevision, enabled: draft.enabled, inAppEnabled: draft.inAppEnabled,
-          ...(typeof draft.pushEnabled === "boolean" ? { pushEnabled: draft.pushEnabled } : {}),
-          rules: { groups: draft.groups, userIds: draft.userIds },
-        }),
-      });
-      const json = await response.json().catch(() => null);
-      if (response.ok && json?.ok === true) {
-        // The saved draft is no longer unsaved work: let the reload replace it with the server copy.
-        savedRef.current = { ...savedRef.current, [type.code]: draft };
-        await load();
-        setMessages((current) => ({ ...current, [type.code]: { ok: true, text: t.saved } }));
-        return;
-      }
-      const text = json?.code === "VERSION_CONFLICT" ? t.conflict
-        : json?.code === "FORBIDDEN" ? t.forbidden
-        : json?.code === "NOTIFICATIONS_DB_PENDING" ? t.notInstalled : t.failed;
-      setMessages((current) => ({ ...current, [type.code]: { ok: false, text } }));
-    } catch {
-      setMessages((current) => ({ ...current, [type.code]: { ok: false, text: t.failed } }));
-    } finally {
-      savingRef.current = null;
-      setSaving(null);
-    }
-  }
+  async function persist(target: SaveTarget) {
+    const signal = lifecycle.current?.signal;
+    const active = () => signal && !signal.aborted && readWorkBannerScope() === accountScope;
+    if (!signal || !active() || mutation.current || reading.current || stale.current) return;
+    const draft = target.kind === "type" ? target.draft : undefined;
+    const confirmed = savedRef.current[target.code];
+    if (draft && (!confirmed || sameSettings(draft, confirmed) || draft.baseRevision !== confirmed.baseRevision)) return;
+    if (target.kind === "scope" && (scopeReadFailed || target.scope.pushEnabled === target.enabled)) return;
 
-  async function saveScope(scope: NotificationPushScope, pushEnabled: boolean) {
-    if (scopeSaving) return;
-    setScopeSaving(scope.code);
-    setScopeMessage(null);
+    const settingType = target.kind === "type";
+    const revision = target.kind === "type" ? target.draft.baseRevision : target.scope.revision;
+    const report = (message: SaveMessage) => {
+      if (settingType) setMessages((current) => ({ ...current, [target.code]: message }));
+      else setScopeMessage({ code: target.code, ...message });
+    };
+    mutation.current = target;
+    if (settingType) setSaving(target.code);
+    else setScopeSaving(target.code);
+    if (settingType) setMessages((current) => {
+      const next = { ...current };
+      delete next[target.code];
+      return next;
+    });
+    else setScopeMessage(null);
     try {
-      const response = await fetch("/api/admin/notification-settings/push-scope", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        cache: "no-store",
-        body: JSON.stringify({ scope: scope.code, expectedRevision: scope.revision, pushEnabled }),
-      });
-      const json = await response.json().catch(() => null);
-      const ok = response.ok && json?.ok === true;
-      // Success or not, the switch shows what the server holds afterwards.
+      let outcome: PendingSave["outcome"] = "unknown";
+      try {
+        const { response, json } = await requestSettings(
+          settingType ? "/api/admin/notification-settings" : "/api/admin/notification-settings/push-scope", signal, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(target.kind === "type" ? {
+            typeCode: target.code, expectedRevision: revision, enabled: target.draft.enabled, inAppEnabled: target.draft.inAppEnabled,
+            ...(typeof target.draft.pushEnabled === "boolean" ? { pushEnabled: target.draft.pushEnabled } : {}),
+            rules: { groups: target.draft.groups, userIds: target.draft.userIds },
+          } : { scope: target.code, expectedRevision: revision, pushEnabled: target.enabled }),
+        });
+        if (!active()) return;
+        if (response.ok && json?.ok === true && Number.isInteger(json.revision) && json.revision > revision
+          && (target.kind === "type" || json.pushEnabled === target.enabled)) {
+          outcome = "accepted";
+        } else if (response.status === 409 && json?.code === "VERSION_CONFLICT") {
+          outcome = "conflict";
+        } else if (response.status === 401 || response.status === 403 || json?.code === "NOTIFICATIONS_DB_PENDING"
+          || (response.status === 400 && json?.code === "INVALID_INPUT")) {
+          report({ ok: false, key: response.status === 401 || response.status === 403 ? "forbidden"
+            : json?.code === "NOTIFICATIONS_DB_PENDING" ? settingType ? "notInstalled" : "scopePending" : "failed" });
+          if (response.status === 401 || response.status === 403) setState("forbidden");
+          return;
+        }
+      } catch {
+        // A rejected fetch can occur after the server has committed.
+      }
+      if (!active()) return;
+      pending.current = { target, outcome };
+      report({ ok: false, key: outcome === "accepted" ? "saveAcceptedReadPending"
+        : outcome === "conflict" ? settingType ? "conflict" : "scopeConflict" : "saveUnknown" });
       await load();
-      setScopeMessage({
-        code: scope.code, ok,
-        text: ok ? t.scopeSaved : json?.code === "VERSION_CONFLICT" ? t.scopeConflict
-          : json?.code === "FORBIDDEN" ? t.forbidden : json?.code === "NOTIFICATIONS_DB_PENDING" ? t.scopePending : t.scopeFailedSave,
-      });
-    } catch {
-      setScopeMessage({ code: scope.code, ok: false, text: t.scopeFailedSave });
     } finally {
-      setScopeSaving(null);
+      if (active()) {
+        mutation.current = null;
+        setSaving(null);
+        setScopeSaving(null);
+      }
     }
   }
 
   function discard(code: string) {
-    if (!saved[code] || savingRef.current) return;
+    if (!saved[code] || mutation.current) return;
     setDrafts((current) => ({ ...current, [code]: saved[code] }));
-    setMessages((current) => ({ ...current, [code]: { ok: true, text: "" } }));
+    setMessages((current) => {
+      const next = { ...current };
+      delete next[code];
+      return next;
+    });
   }
 
   if (state === "loading") return <p style={styles.status}>…</p>;
@@ -227,18 +337,24 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
   const scopeList = pushScopes.available ? pushScopes.scopes : [];
   const scopeOf = (code: string) => scopeList.find((scope) => scope.code === code);
   const allScope = scopeOf("ALL");
-  const areaOfType = (code: string): string | null => (pushScopes.available && !isInAppOnlyNotification(code)
-    ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
-    : NOTIFICATION_TYPE_AREAS[code] ?? null);
-  const pushPausedBy = (code: string): "all" | "area" | "unmapped" | null => {
-    if (!pushScopes.available) return null;
-    if (allScope?.pushEnabled !== true) return "all";
-    const area = areaOfType(code);
-    if (!area) return "unmapped";
-    return scopeOf(area)?.pushEnabled === true ? null : "area";
+  const areaOfType = (code: string): string | null => {
+    if (isInAppOnlyNotification(code)) return null;
+    return pushScopes.available ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
+      : NOTIFICATION_TYPE_AREAS[code] ?? null;
   };
-  const pausedText = (by: "all" | "area" | "unmapped") =>
-    by === "all" ? t.pushPausedByAll : by === "area" ? t.pushPausedByArea : t.unmappedNote;
+  const effectivePush = (type: NotificationTypePolicy) => {
+    if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
+    if (typeof type.pushEnabled !== "boolean") return t.pushPending;
+    if (readIssue || awaitingRevision || scopeReadFailed || !pushScopes.available) return t.pushUnknown;
+    const area = areaOfType(type.code);
+    if (!area) return t.unmappedNote;
+    const areaScope = scopeOf(area);
+    if (!type.enabled || !type.pushEnabled) return t.pushOff;
+    if (!allScope || !areaScope) return t.pushUnknown;
+    if (!allScope.pushEnabled) return t.pushPausedByAll;
+    if (!areaScope.pushEnabled) return t.pushPausedByArea;
+    return type.matchedUserIds.length ? t.pushEligible : t.previewNone;
+  };
 
   const renderType = (type: NotificationTypePolicy) => {
         const draft = drafts[type.code];
@@ -252,8 +368,8 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
         const open = openTypes.has(type.code);
         const peopleOpen = openPeople.has(type.code);
         const helpOpen = openHelp.has(type.code);
-        // Upper switch OFF pauses this type's push without changing its own saved value.
-        const pausedBy = draft.enabled && draft.pushEnabled === true ? pushPausedBy(type.code) : null;
+        const staleDraft = dirty && draft.baseRevision !== saved[type.code]?.baseRevision;
+        const delivery = effectivePush(type);
         const conditions = [
           ...draft.groups.map(groupSummary),
           ...(draft.userIds.length ? [t.peopleCount.replace("{n}", String(draft.userIds.length))] : []),
@@ -278,7 +394,7 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                 onClick={() => setOpenTypes((current) => toggleKey(current, type.code))}
               >
                 <span style={{ ...styles.typeIcon, ...(draft.enabled ? null : styles.typeIconOff) }} aria-hidden="true">
-                  {typeIcon(type.code)}
+                  <PushWorkIcon code={type.code} />
                 </span>
                 <span style={styles.headerText}>
                   <span style={styles.titleRow}>
@@ -292,7 +408,6 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                       <>
                         {conditionText}
                         <span style={styles.summaryCount}> · {t.recipientsCount.replace("{n}", String(recipientCount))}</span>
-                        {pausedBy ? <span style={styles.pausedText} data-testid="notification-push-paused"> · {pausedText(pausedBy)}</span> : null}
                       </>
                     ) : (
                       <>
@@ -300,24 +415,13 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                         <span style={styles.summaryOff}>{conditionText}</span>
                       </>
                     )}
+                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective"> · {delivery}</span> : null}
                   </span>
                 </span>
                 <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
               </button>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={draft.enabled}
-                aria-label={t.enabled}
-                title={draft.enabled ? t.on : t.off}
-                disabled={locked}
-                style={styles.switchButton}
-                onClick={() => update(type.code, (d) => ({ ...d, enabled: !d.enabled }))}
-              >
-                <span aria-hidden="true" style={{ ...styles.switchTrack, ...(draft.enabled ? styles.switchTrackOn : null) }}>
-                  <span style={{ ...styles.switchKnob, ...(draft.enabled ? styles.switchKnobOn : null) }} />
-                </span>
-              </button>
+              <NotificationSwitch on={draft.enabled} aria-label={t.enabled} disabled={locked}
+                onClick={() => update(type.code, (d) => ({ ...d, enabled: !d.enabled }))} />
             </div>
 
             {open ? (
@@ -335,21 +439,18 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                       {t.inApp}
                     </label>
                     {typeof draft.pushEnabled === "boolean" ? (
-                      <label style={styles.checkRow}>
-                        <input
-                          type="checkbox"
-                          style={styles.checkbox}
-                          checked={draft.pushEnabled}
-                          onChange={(event) => update(type.code, (d) => ({ ...d, pushEnabled: event.target.checked }))}
-                        />
-                        {t.push}
-                      </label>
-                    ) : (
-                      <span style={styles.mutedNote}>{isInAppOnlyNotification(type.code) ? t.inAppOnly : t.pushPending}</span>
-                    )}
+                      <div style={styles.checkRow}>
+                        <NotificationSwitch on={draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
+                          onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
+                        <span>{t.push}</span>
+                      </div>
+                    ) : null}
                   </div>
-                  {typeof draft.pushEnabled === "boolean" ? <p style={styles.mutedNote}>{t.pushNote}</p> : null}
-                  {pausedBy ? <p style={styles.pausedNote}>{pausedText(pausedBy)} — {t.pushPausedNote}</p> : null}
+                  <p style={styles.help} data-testid="notification-push-effective">
+                    {typeof type.pushEnabled === "boolean" && !isInAppOnlyNotification(type.code)
+                      ? `${t.savedPush} ${type.pushEnabled ? t.on : t.off} · ` : ""}
+                    {delivery}
+                  </p>
                 </Section>
 
                 <Section
@@ -420,14 +521,16 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                                   wide
                                   onChange={() => setGroupValues(index, key, () => [])}
                                 />
-                                {values.map((value) => (
-                                  <CheckItem
+                                {values.map((value) => {
+                                  const outside = key === "roles" && !type.accessRoles.includes(value);
+                                  return <CheckItem
                                     key={value}
-                                    label={display(value)}
+                                    label={outside ? `${display(value)} · ${t.noAccess}` : display(value)}
                                     checked={group[key].includes(value)}
+                                    disabled={outside && !group[key].includes(value)}
                                     onChange={() => setGroupValues(index, key, (current) => toggle(current, value))}
-                                  />
-                                ))}
+                                  />;
+                                })}
                                 <p style={{ ...styles.help, gridColumn: "1 / -1" }}>{t.emptyMeansAll}</p>
                               </div>
                             ) : null}
@@ -514,12 +617,11 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                       ? recipients.map((member) => member.name).join(", ")
                       : t.previewNone}
                   </div>
-                  <p style={styles.help}>{t.applyNote}</p>
                 </div>
               </fieldset>
             ) : null}
 
-            {open || dirty || message?.text ? (
+            {open || dirty || message ? (
               <div style={styles.footer}>
                 <span style={styles.meta}>
                   {t.revision} {type.revision}
@@ -527,19 +629,20 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                 </span>
                 <span style={styles.actions}>
                   {dirty ? (
-                    <button type="button" style={styles.secondary} disabled={saving !== null} onClick={() => discard(type.code)}>
+                    <button type="button" style={styles.secondary} disabled={busy || saveBlocked} onClick={() => discard(type.code)}>
                       {t.discard}
                     </button>
                   ) : null}
-                  <button type="button" style={styles.primary} disabled={saving !== null} onClick={() => void save(type)}>
+                  <button type="button" style={styles.primary} disabled={busy || saveBlocked || !dirty || draft.baseRevision !== saved[type.code]?.baseRevision} onClick={() => void persist({ kind: "type", code: type.code, draft })}>
                     {saving === type.code ? t.saving : t.save}
                   </button>
                 </span>
               </div>
             ) : null}
-            {message?.text ? (
+            {staleDraft ? <p role="alert" style={styles.message}>{t.draftConflict}</p> : null}
+            {message ? (
               <p role={message.ok ? "status" : "alert"} style={{ ...styles.message, color: message.ok ? "#047857" : "#b91c1c" }}>
-                {message.ok ? "✓ " : ""}{message.text}
+                {message.ok ? "✓ " : ""}{t[message.key]}
               </p>
             ) : null}
           </div>
@@ -551,30 +654,19 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
     const on = scope?.pushEnabled === true;
     const busy = scopeSaving === code;
     return (
-      <button
-        type="button"
-        role="switch"
-        aria-checked={on}
-        aria-label={label}
-        aria-busy={busy}
-        title={!scope ? (pushScopes.available ? t.scopeFailed : t.scopePending) : on ? t.pushOn : t.pushOff}
-        disabled={!scope || scopeSaving !== null}
+      <NotificationSwitch on={on} aria-label={label} aria-busy={busy}
+        disabled={!scope || saving !== null || scopeSaving !== null || refreshing || saveBlocked || scopeReadFailed}
         data-testid={`push-scope-switch-${code}`}
-        style={{ ...styles.switchButton, ...(!scope ? styles.switchDisabled : null) }}
-        onClick={() => { if (scope) void saveScope(scope, !on); }}
-      >
-        <span aria-hidden="true" style={{ ...styles.switchTrack, ...(on ? styles.switchTrackOn : null), ...(busy ? styles.switchBusy : null) }}>
-          <span style={{ ...styles.switchKnob, ...(on ? styles.switchKnobOn : null) }} />
-        </span>
-      </button>
+        onClick={() => { if (scope) void persist({ kind: "scope", code, scope, enabled: !on }); }} />
     );
   };
-  const scopeNote = (code: string) => (scopeMessage?.code === code && scopeMessage.text ? (
+  const scopeNote = (code: string) => (scopeMessage?.code === code ? (
     <p role={scopeMessage.ok ? "status" : "alert"} style={{ ...styles.message, color: scopeMessage.ok ? "#047857" : "#b91c1c" }}>
-      {scopeMessage.ok ? "✓ " : ""}{scopeMessage.text}
+      {scopeMessage.ok ? "✓ " : ""}{t[scopeMessage.key]}
     </p>
   ) : null);
-  const unmapped = types.filter((type) => !areaOfType(type.code));
+  const unmapped = types.filter((type) => !areaOfType(type.code) && !isInAppOnlyNotification(type.code));
+  const appOnly = types.filter((type) => isInAppOnlyNotification(type.code));
   const scopeAudit = pushScopes.available ? pushScopes.audit : [];
   const history = [
     ...audit.map((entry) => ({ key: `t${entry.id}`, at: entry.changedAt, icon: typeIcon(entry.typeCode),
@@ -586,19 +678,25 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
 
   return (
     <section>
-      <p style={styles.intro}>{t.intro}</p>
+      {readIssue || awaitingRevision || scopeReadFailed ? (
+        <div style={styles.errorBox} role="alert">
+          <span>{readIssue ? t.saveReadFailed : awaitingRevision ? t.saveAwaitingRevision
+            : pushScopes.available ? t.scopeReadRetained : t.scopeFailed}</span>
+          <button type="button" style={styles.secondary} disabled={busy} onClick={() => void load()}>{t.retryRead}</button>
+        </div>
+      ) : null}
       <div style={styles.card} data-testid="notification-push-all" data-push={allScope ? String(allScope.pushEnabled) : "unknown"}>
         <div style={styles.cardHeader}>
           <div style={styles.headerStatic}>
-            <span style={{ ...styles.typeIcon, ...(allScope?.pushEnabled === false ? styles.typeIconOff : null) }} aria-hidden="true">{AREA_ICONS.ALL}</span>
+            <span style={{ ...styles.typeIcon, ...(allScope?.pushEnabled === false ? styles.typeIconOff : null) }} aria-hidden="true"><PushWorkIcon /></span>
             <span style={styles.headerText}>
               <span style={styles.cardTitle}>{t.allPushTitle}</span>
-              <span style={styles.summary}>{t.allPushHelp}</span>
+              <span style={styles.summary}>{allScope ? `${t.savedPush} ${allScope.pushEnabled ? t.on : t.off} · ` : ""}{t.allPushHelp}</span>
             </span>
           </div>
           {scopeSwitch("ALL", t.allPushTitle)}
         </div>
-        {!pushScopes.available ? (
+        {!pushScopes.available && !scopeReadFailed ? (
           <p style={styles.scopeNotice} data-testid="push-scope-unavailable">
             {pushScopes.reason === "failed" ? t.scopeFailed : t.scopePending}
           </p>
@@ -611,7 +709,11 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
         const areaTypes = types.filter((type) => areaOfType(type.code) === area);
         const open = openAreas.has(area);
         const scope = scopeOf(area);
-        const status = !scope ? null : allScope?.pushEnabled !== true ? t.pushPausedShort : scope.pushEnabled ? t.pushOn : t.pushOff;
+        const status = !scope ? t.pushUnknown : [
+          `${t.savedPush} ${scope.pushEnabled ? t.on : t.off}`,
+          saveBlocked || scopeReadFailed || !allScope ? t.pushUnknown : !scope.pushEnabled ? null
+            : !allScope.pushEnabled ? t.pushPausedByAll : null,
+        ].filter(Boolean).join(" · ");
         return (
           <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scope ? String(scope.pushEnabled) : "unknown"}>
             <div style={styles.cardHeader}>
@@ -626,8 +728,8 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
                 <span style={styles.headerText}>
                   <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
                   <span style={styles.summary} data-testid="notification-area-summary">
-                    {areaTypes.length ? t.areaTypes.replace("{n}", String(areaTypes.length)) : t.areaEmpty}
-                    {status ? <span style={scope?.pushEnabled && allScope?.pushEnabled ? styles.summaryCount : styles.pausedText}> · {status}</span> : null}
+                    {areaTypes.length ? `${t.areaTypes.replace("{n}", String(areaTypes.length))} · ` : `${t.areaEmpty} · `}
+                    {status}
                   </span>
                 </span>
                 <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
@@ -653,6 +755,16 @@ export default function NotificationSettingsTab({ lang }: { lang: Lang }) {
             </span>
           </div>
           <div style={styles.areaBody}>{unmapped.map(renderType)}</div>
+        </div>
+      ) : null}
+
+      {appOnly.length > 0 ? (
+        <div style={styles.card} data-testid="notification-area-app-only">
+          <div style={styles.headerStatic}>
+            <span style={styles.typeIcon} aria-hidden="true"><PushWorkIcon /></span>
+            <span style={styles.cardTitle}>{t.inAppOnly}</span>
+          </div>
+          <div style={styles.areaBody}>{appOnly.map(renderType)}</div>
         </div>
       ) : null}
 
@@ -704,10 +816,10 @@ function Section(props: { title: string; aside?: ReactNode; children: ReactNode 
   );
 }
 
-function CheckItem(props: { label: string; checked: boolean; wide?: boolean; onChange: () => void }) {
+function CheckItem(props: { label: string; checked: boolean; wide?: boolean; disabled?: boolean; onChange: () => void }) {
   return (
-    <label style={{ ...styles.checkItem, ...(props.checked ? styles.checkItemOn : null), ...(props.wide ? styles.checkItemWide : null) }}>
-      <input type="checkbox" style={styles.checkbox} checked={props.checked} onChange={props.onChange} />
+    <label style={{ ...styles.checkItem, ...(props.checked ? styles.checkItemOn : null), ...(props.wide ? styles.checkItemWide : null), ...(props.disabled ? styles.personRowBlocked : null) }}>
+      <input type="checkbox" style={styles.checkbox} checked={props.checked} disabled={props.disabled} onChange={props.onChange} />
       <span style={styles.checkItemText}>{props.label}</span>
     </label>
   );
@@ -720,7 +832,6 @@ const styles = {
     display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: 12, borderRadius: 12,
     background: "#fef2f2", border: "1px solid #fecaca", color: "#b91c1c", fontSize: 13, fontWeight: 700,
   },
-  intro: { fontSize: 12, color: "#6b7280", lineHeight: 1.5, margin: "0 0 10px" },
   card: {
     background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, boxShadow: "0 1px 2px rgba(15,23,42,0.04)",
     padding: "10px 12px", marginBottom: 10, minWidth: 0,
@@ -742,6 +853,7 @@ const styles = {
   cardTitleOff: { color: "#6b7280" },
   summary: { fontSize: 12, color: "#4b5563", lineHeight: 1.4, wordBreak: "break-word" },
   summaryCount: { color: "#9ca3af", whiteSpace: "nowrap" },
+  delivery: { color: "#4b5563" },
   summaryOff: { color: "#9ca3af" },
   offTag: {
     display: "inline-block", marginRight: 6, padding: "0 6px", borderRadius: 999, background: "#f3f4f6", color: "#6b7280",
@@ -751,7 +863,6 @@ const styles = {
     padding: "1px 7px", borderRadius: 999, background: "#fffbeb", color: "#b45309",
     borderWidth: 1, borderStyle: "solid", borderColor: "#fde68a", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap",
   },
-  ...notificationSwitchStyles,
   headerStatic: {
     flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr)", alignItems: "center", gap: 10, padding: "2px 0",
   },
@@ -760,8 +871,6 @@ const styles = {
     margin: "8px 0 0", padding: "8px 10px", borderRadius: 8, background: "#f9fafb", border: "1px solid #e5e7eb",
     color: "#4b5563", fontSize: 12, lineHeight: 1.45,
   },
-  pausedText: { color: "#b45309", fontWeight: 700 },
-  pausedNote: { fontSize: 11.5, color: "#b45309", lineHeight: 1.45, margin: 0 },
   body: {
     margin: "10px 0 0", padding: 0, borderWidth: "1px 0 0", borderStyle: "solid", borderColor: "#f1f2f4", minWidth: 0, display: "grid", gap: 0,
   },
@@ -769,9 +878,9 @@ const styles = {
   sectionHead: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 },
   sectionTitle: { fontSize: 12.5, fontWeight: 800, color: "#111827" },
   row: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 12px" },
+  channelSwitch: { border: 0, padding: 0 },
   checkRow: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "#111827" },
   checkbox: { width: 16, height: 16, margin: 0, flexShrink: 0, accentColor: "#111827" },
-  mutedNote: { fontSize: 11.5, color: "#9ca3af" },
   helpButton: { display: "inline-flex", alignItems: "center", gap: 3, border: 0, background: "transparent", padding: "2px 0", color: "#6b7280", fontSize: 11.5, fontWeight: 700, cursor: "pointer" },
   help: { fontSize: 11.5, color: "#6b7280", lineHeight: 1.45, margin: 0 },
   helpBox: { background: "#f9fafb", borderRadius: 8, padding: "8px 10px", display: "grid", gap: 4 },

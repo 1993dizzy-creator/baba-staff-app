@@ -405,7 +405,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await page.getByRole('button', { name: copy.tab, exact: true }).click();
       await page.getByTestId('notification-area-INV').getByTestId('notification-area-toggle').click(); // 04A: areas start folded
       const card = page.getByTestId('notification-type-inventory.pos_deduction_pending');
-      await card.getByLabel(copy.enabled).check();
+      const enabled = card.getByRole('switch', { name: copy.enabled, exact: true });
+      if (!(await enabled.isChecked())) await enabled.click();
+      assert.equal(await enabled.isChecked(), true);
       await card.getByTestId('notification-details-toggle').click();
       await card.getByRole('button', { name: copy.removeGroup }).click();
       await card.getByRole('button', { name: `+ ${copy.addGroup}` }).click();
