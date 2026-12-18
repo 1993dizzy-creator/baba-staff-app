@@ -152,7 +152,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           const holidays = '/admin/settings/store?tab=holidays&year=2027';
           let workReads = 0, leaveReads = 0;
           await page.clock.setFixedTime(new Date('2026-12-13T12:00:00+07:00'));
-          await page.route('**/api/admin/work-summary', route => {
+          await page.route(/\/api\/admin\/work-summary(?:\?details=1)?$/, route => {
             workReads++;
             const checkedAt = '2026-12-13T05:00:00.000Z';
             return route.fulfill({ json: {
@@ -165,7 +165,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
               },
             } });
           });
-          await page.route('**/api/attendance/leave-pending-summary', route => {
+          await page.route(/\/api\/attendance\/leave-pending-summary(?:\?details=1)?$/, route => {
             leaveReads++;
             return route.fulfill({ json: { ok: true, pendingCount: 2, oldestWorkDate: '2026-12-09', oldestRecordId: 44 } });
           });
@@ -246,7 +246,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       const staff = await open(U.staffNullPart);
       try {
         let workReads = 0;
-        await staff.page.route('**/api/admin/work-summary', route => {
+        await staff.page.route(/\/api\/admin\/work-summary(?:\?details=1)?$/, route => {
           workReads++;
           return route.fulfill({ status: 403, json: {} });
         });

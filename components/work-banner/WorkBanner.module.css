@@ -59,6 +59,14 @@
 .details [data-work-detail="item"] { display: grid; min-width: 0; gap: 8px; }
 .details [data-work-detail="item"] + [data-work-detail="item"] { border-top: 1px solid var(--banner-border); padding-top: 8px; }
 .details [data-work-detail="meta"] { font-size: .75rem; font-variant-numeric: tabular-nums; }
+.detailLine {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  overflow-wrap: anywhere;
+}
+.detailLine > a { padding: 4px 6px; font-size: .75rem; font-weight: 650; }
 .details [data-work-detail="heading"] { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
 .details [data-work-detail="metrics"] { display: grid; gap: 4px; margin: 0; }
 .details [data-work-detail="metrics"] > div {

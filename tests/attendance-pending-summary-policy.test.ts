@@ -16,7 +16,7 @@ test("pending leave summary is restricted to owner and master", () => {
   }
 });
 
-test("pending summary route uses server session and returns only summary data", () => {
+test("pending summary uses server session and bounds the opt-in details", () => {
   const route = read("app/api/attendance/leave-pending-summary/route.ts");
 
   assert.match(route, /requireAttendanceActor\(\)/);
@@ -27,7 +27,10 @@ test("pending summary route uses server session and returns only summary data", 
   assert.match(route, /pendingCount/);
   assert.match(route, /hasPending/);
   assert.match(route, /oldestWorkDate/);
-  assert.doesNotMatch(route, /searchParams|headers\(|cookies\(\).*role/);
+  assert.match(route, /searchParams\.get\("details"\) === "1"/);
+  assert.match(route, /\.limit\(includeDetails \? WORK_DETAIL_LIMIT : 1\)/);
+  assert.match(route, /\.select\("id,name"\)\.in\("id", ids\)/);
+  assert.doesNotMatch(route, /headers\(|cookies\(\).*role/);
   assert.doesNotMatch(route, /note|birth_date|gender|latitude|longitude/);
 });
 
@@ -35,7 +38,7 @@ test("protected layout no longer reads attendance tables from the browser", () =
   const layout = read("app/(protected)/layout.tsx");
   const banner = read("components/attendance/LeavePendingBanner.tsx");
 
-  assert.match(banner, /fetch\("\/api\/attendance\/leave-pending-summary"/);
+  assert.match(banner, /fetch\(`\/api\/attendance\/leave-pending-summary\$\{/);
   assert.doesNotMatch(layout, /@\/lib\/supabase\/client/);
   assert.doesNotMatch(layout, /\.from\(["']attendance_(?:records|check_logs)["']\)/);
   assert.doesNotMatch(layout, /baba_leave_pending_alert_shown/);

@@ -54,8 +54,8 @@ async function setActor(page, user) {
 }
 
 async function settle(page, index, count, status = 200) {
-  await page.waitForFunction(({ index, leaveUrl }) => window.qa.requests.filter(row => row.url === leaveUrl)[index], { index, leaveUrl });
-  await page.evaluate(({ index, count, status, leaveUrl }) => window.qa.requests.filter(row => row.url === leaveUrl)[index].resolve(Response.json(
+  await page.waitForFunction(({ index, leaveUrl }) => window.qa.requests.filter(row => row.url.split("?")[0] === leaveUrl)[index], { index, leaveUrl });
+  await page.evaluate(({ index, count, status, leaveUrl }) => window.qa.requests.filter(row => row.url.split("?")[0] === leaveUrl)[index].resolve(Response.json(
     { ok: status === 200, pendingCount: count, oldestWorkDate: "2026-12-09", oldestRecordId: 44 }, { status },
   )), { index, count, status, leaveUrl });
 }
@@ -108,7 +108,7 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       await region.getByText(zero, { exact: true }).waitFor();
       assert.equal(await counts.count(), 0);
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
-      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl]);
+      assert.deepEqual(await page.evaluate(() => window.qa.requests.filter(row => row.url.split("?")[0] === "/api/attendance/leave-pending-summary").map(row => row.url)), [leaveUrl, leaveUrl]);
     }
   } finally { await close(); }
 });
@@ -132,11 +132,11 @@ test("hub hides stale leave work on mutation, account round trips, scope denial 
     assert.equal(await region.getByText("처리 필요 확인 · 0개 유형").count(), 0);
     assert.ok(await page.getByRole("heading", { name: "업무 현황" }).isVisible());
     await failure.getByRole("button", { name: "새로고침" }).click();
-    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[2]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url.split("?")[0] === "/api/attendance/leave-pending-summary")[2]);
     await setActor(page, { id: 2, role: "master" });
-    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[3]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url.split("?")[0] === "/api/attendance/leave-pending-summary")[3]);
     await setActor(page, owner);
-    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[4]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url.split("?")[0] === "/api/attendance/leave-pending-summary")[4]);
     await settle(page, 2, 77);
     await settle(page, 3, 88);
     await settle(page, 4, null);
@@ -150,7 +150,7 @@ test("hub hides stale leave work on mutation, account round trips, scope denial 
     await region.getByText("휴무 승인대기 조회 권한이 없습니다.").waitFor();
     assert.equal(await pending.count(), 0);
     await page.evaluate(() => window.dispatchEvent(new Event("baba_leave_work_changed")));
-    await page.waitForFunction(() => window.qa.requests.filter(row => row.url === "/api/attendance/leave-pending-summary")[6]);
+    await page.waitForFunction(() => window.qa.requests.filter(row => row.url.split("?")[0] === "/api/attendance/leave-pending-summary")[6]);
     await setActor(page, null);
     await settle(page, 6, 9);
     await region.waitFor({ state: "hidden" });
@@ -179,21 +179,21 @@ test("hub links respect role and part and summary only reads on valid work entri
     await region.waitFor({ state: "hidden" });
     await page.getByRole("heading", { name: "알림", exact: true }).waitFor();
     assert.equal(await page.getByRole("link", { name: "업무 현황", exact: true }).count(), 0);
-    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 4);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 4);
 
     await page.evaluate(() => window.qa.setQuery(""));
     await setActor(page, { id: 3, role: "manager", part: "bar" });
     await page.getByRole("link", { name: "알림 이력", exact: true }).waitFor();
-    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 4);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 4);
     await page.evaluate(() => window.qa.setQuery("view=work"));
-    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url).length === 5, summaryUrl);
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length === 5, summaryUrl);
     await page.evaluate(() => window.qa.setQuery(""));
-    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url)[4].init.signal.aborted, summaryUrl);
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url.split("?")[0] === url)[4].init.signal.aborted, summaryUrl);
   } finally { await close(); }
 });
 
 async function settleSummary(page, index, actor, counts, override = {}) {
-  await page.waitForFunction(({ index, summaryUrl }) => window.qa.requests.filter(row => row.url === summaryUrl)[index],
+  await page.waitForFunction(({ index, summaryUrl }) => window.qa.requests.filter(row => row.url.split("?")[0] === summaryUrl)[index],
     { index, summaryUrl });
   await page.evaluate(({ index, summaryUrl, actor, counts, override }) => {
     const local = new Date(Date.now() + 7 * 3_600_000);
@@ -204,7 +204,7 @@ async function settleSummary(page, index, actor, counts, override = {}) {
       ? { status: "ready", count: counts[i], checkedAt: new Date().toISOString() }
       : typeof counts[i] === "string" ? { status: counts[i] } : counts[i]]).filter(([, item]) => item !== null));
     const through = new Date(Date.parse(today) + 14 * 86_400_000).toISOString().slice(0, 10);
-    window.qa.requests.filter(row => row.url === summaryUrl)[index].resolve(Response.json({
+    window.qa.requests.filter(row => row.url.split("?")[0] === summaryUrl)[index].resolve(Response.json({
       ok: true, identity: [actor.id, actor.role, actor.part ?? null], work,
       dates: { reserveMonth: business, bar: { today, through }, holidayYear: local.getUTCMonth() >= 10 ? local.getUTCFullYear() + 1 : null },
       units: { supplier: "alias", reserves: "allocation", bar: "keeping", holidays: "year" },
@@ -233,8 +233,8 @@ test("main distinguishes loading, partial and failed reads without showing stale
       if (counts) {
         await settleSummary(page, 0, actor, counts);
       } else {
-        await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
-        await page.evaluate(url => window.qa.requests.find(row => row.url === url).resolve(Response.json({}, { status: 503 })), summaryUrl);
+        await page.waitForFunction(url => window.qa.requests.some(row => row.url.split("?")[0] === url), summaryUrl);
+        await page.evaluate(url => window.qa.requests.find(row => row.url.split("?")[0] === url).resolve(Response.json({}, { status: 503 })), summaryUrl);
       }
       await settle(page, 0, 0, leaveStatus);
       await card.getByRole("status").filter({ hasText: notice }).waitFor();
@@ -253,9 +253,9 @@ test("integrated banners reject stale A-B-A replies and display prior values onl
     const owner = { id: 1, role: "owner" };
     const other = { id: 2, role: "master" };
     await open(page, owner, "vi", true);
-    await page.waitForFunction(url => window.qa.requests.some(row => row.url === url), summaryUrl);
+    await page.waitForFunction(url => window.qa.requests.some(row => row.url.split("?")[0] === url), summaryUrl);
     await setActor(page, other);
-    await page.waitForFunction(url => window.qa.requests.filter(row => row.url === url).length === 2, summaryUrl);
+    await page.waitForFunction(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length === 2, summaryUrl);
     await setActor(page, owner);
     await settleSummary(page, 0, owner, [777, 0, 0, "out-of-season"]);
     await settleSummary(page, 1, other, [888, 0, 0, "out-of-season"]);
@@ -296,7 +296,7 @@ test("reentry while a save is unresolved suppresses the unconfirmed result and d
     await settleSummary(page, 1, owner, [16, 0, 0, "out-of-season"]);
     await page.getByText(/업무 변경 중에는/).waitFor();
     await page.evaluate(() => window.qaFinishWrite());
-    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 2);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 2);
     assert.equal(await pending.count(), 0);
     await page.evaluate(() => { window.qa.pathname = "/work"; window.mount(); });
     await page.getByText("Work", { exact: true }).waitFor();
@@ -351,7 +351,7 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
       assert.equal(await failed.getByRole("link").count(), 0);
       assert.equal(await pending.count(), 0);
     }
-    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 9);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 9);
   } finally { await close(); }
 });
 
@@ -384,7 +384,7 @@ test("holiday HOLD has a neutral icon and is excluded from the actionable count 
       if (process.env.ADMIN_WORK_CAPTURE_DIR) {
         await page.screenshot({ path: `${process.env.ADMIN_WORK_CAPTURE_DIR}/final-holidays-${role}-${lang}.png` });
       }
-      assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 1);
+      assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
     }
   } finally { await close(); }
 });
@@ -406,6 +406,6 @@ test("crossing the 03:00 business-month boundary hides the old reserve action wi
     await stale.waitFor();
     assert.equal(await stale.getByRole("link").count(), 0);
     await page.locator('[data-work-banner="pending"]').getByText(/2개 별칭/).waitFor();
-    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url === url).length, summaryUrl), 1);
+    assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
   } finally { await close(); }
 });

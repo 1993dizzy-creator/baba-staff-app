@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminWorkDates, adminWorkRoles, adminWorkUnits, type AdminWorkSummary, type WorkCount } from "@/lib/auth/admin-work-summary";
 import { requireRole } from "@/lib/auth/server-auth";
+import { WORK_DETAIL_LIMIT, type WorkDetail } from "@/lib/auth/work-summary-details";
 import { KEEPING_MAX_EXPIRY_DATE } from "@/lib/bar/keeping";
 import { canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { activePendingReserveSchedules } from "@/lib/ledger/reserve-schedules-server";
@@ -17,8 +18,15 @@ async function exactCount(read: CountRead) {
   return count;
 }
 
-function checked(count: number): WorkCount {
-  return { status: "ready", count, checkedAt: new Date().toISOString() };
+function checked(count: number, items?: WorkDetail[]): WorkCount {
+  return { status: "ready", count, checkedAt: new Date().toISOString(), ...(items && { items }) };
+}
+
+function checkedDetails<Row>(result: { data: Row[] | null; count: number | null; error: unknown },
+  toItem: (row: Row) => WorkDetail): WorkCount {
+  const { data, count, error } = result;
+  if (error || count === null) throw new Error("Exact count unavailable");
+  return checked(count, data?.length === Math.min(count, WORK_DETAIL_LIMIT) ? data.map(toItem) : undefined);
 }
 
 async function readWork(allowed: boolean, load: () => Promise<WorkCount>): Promise<WorkCount> {
@@ -52,14 +60,42 @@ export async function GET(request: Request) {
     const { actor } = auth;
     const admin = actor.role === "owner" || actor.role === "master";
     const dates = adminWorkDates();
+    const includeDetails = new URL(request.url).searchParams.get("details") === "1";
+    const barFilter = `expires_at.lte.${dates.bar.through},expires_at.is.null,expires_at.gt.${KEEPING_MAX_EXPIRY_DATE}`;
     const [supplier, reserves, bar, holidays] = await Promise.all([
-      readWork(admin, async () => checked(await exactCount(supabaseServer.from("business_partner_supplier_aliases")
-        .select("id", { count: "exact", head: true }).eq("status", "pending").abortSignal(signal)))),
-      readWork(admin, async () => checked(await exactCount(activePendingReserveSchedules("id,plan:ledger_reserve_plans!inner()", { count: "exact", head: true })
-        .lte("scheduled_month", dates.reserveMonth).abortSignal(signal)))),
-      readWork(canReactivateBarKeeping({ ...actor, is_active: true }), async () => checked(await exactCount(supabaseServer.from("bar_keepings")
-        .select("id", { count: "exact", head: true }).eq("status", "active")
-        .or(`expires_at.lte.${dates.bar.through},expires_at.is.null,expires_at.gt.${KEEPING_MAX_EXPIRY_DATE}`).abortSignal(signal)))),
+      readWork(admin, async () => {
+        const table = supabaseServer.from("business_partner_supplier_aliases");
+        if (!includeDetails) return checked(await exactCount(table
+          .select("id", { count: "exact", head: true }).eq("status", "pending").abortSignal(signal)));
+        const result = await table.select("id,supplier_name,business_partner_id", { count: "exact" })
+          .eq("status", "pending").order("last_seen_at", { ascending: false }).order("id").limit(WORK_DETAIL_LIMIT).abortSignal(signal);
+        return checkedDetails(result, row => ({
+          kind: "supplier", id: Number(row.id), name: row.supplier_name, unlinked: row.business_partner_id === null,
+        }));
+      }),
+      readWork(admin, async () => {
+        if (!includeDetails) return checked(await exactCount(activePendingReserveSchedules(
+          "id,plan:ledger_reserve_plans!inner()", { count: "exact", head: true })
+          .lte("scheduled_month", dates.reserveMonth).abortSignal(signal)));
+        const result = await activePendingReserveSchedules(
+          "id,scheduled_month,planned_amount,plan:ledger_reserve_plans!inner(name)", { count: "exact" })
+          .lte("scheduled_month", dates.reserveMonth).order("scheduled_month").order("id").limit(WORK_DETAIL_LIMIT).abortSignal(signal);
+        return checkedDetails(result, row => {
+          const plan = Array.isArray(row.plan) ? row.plan[0] : row.plan;
+          return { kind: "reserves", id: Number(row.id), name: plan?.name ?? null,
+            month: row.scheduled_month, amount: Number(row.planned_amount) };
+        });
+      }),
+      readWork(canReactivateBarKeeping({ ...actor, is_active: true }), async () => {
+        const table = supabaseServer.from("bar_keepings");
+        if (!includeDetails) return checked(await exactCount(table
+          .select("id", { count: "exact", head: true }).eq("status", "active").or(barFilter).abortSignal(signal)));
+        const result = await table.select("id,customer_name,liquor_name,expires_at", { count: "exact" })
+          .eq("status", "active").or(barFilter).order("expires_at").order("id").limit(WORK_DETAIL_LIMIT).abortSignal(signal);
+        return checkedDetails(result, row => ({
+          kind: "bar", id: Number(row.id), name: row.customer_name, product: row.liquor_name, expiresAt: row.expires_at,
+        }));
+      }),
       readWork(true, () => holidayWork(dates.holidayYear, signal)),
     ]);
     const body: AdminWorkSummary = {

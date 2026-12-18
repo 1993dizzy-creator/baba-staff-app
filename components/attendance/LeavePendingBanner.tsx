@@ -5,6 +5,8 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { WorkBannerContent } from "@/components/work-banner/WorkBanner";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
+import { WorkDetailLine } from "@/components/work-banner/WorkDetailLine";
+import { validWorkDetailCount, type LeaveWorkDetail } from "@/lib/auth/work-summary-details";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { isValidAttendanceDate } from "@/lib/attendance/api-policy";
 import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
@@ -17,26 +19,27 @@ const copy = {
     denied: "휴무 승인대기 조회 권한이 없습니다.",
     description: "확인이 필요한 휴무 신청이 있습니다.", open: "확인",
     refresh: "새로고침", failure: "휴무 승인대기 현황을 조회하지 못했습니다.", unknown: "현재 건수 확인 불가",
-    checked: "마지막 확인" },
+    checked: "마지막 확인", all: "전체 보기", missingName: "직원명 확인 불가", detailError: "휴무 목록을 확인하지 못했습니다." },
   vi: { label: "Đơn nghỉ chờ duyệt", title: (count: number) => `${count} đơn nghỉ chờ duyệt`, unit: " đơn",
     loading: "Đang kiểm tra đơn nghỉ chờ duyệt", incomplete: "Dữ liệu đơn nghỉ chờ duyệt chưa đầy đủ.",
     denied: "Bạn không có quyền xem đơn nghỉ chờ duyệt.",
     description: "Có đơn nghỉ cần được xem xét.", open: "Xem",
     refresh: "Tải lại", failure: "Không tải được danh sách đơn nghỉ chờ duyệt.", unknown: "Chưa xác minh số lượng hiện tại",
-    checked: "Lần kiểm tra cuối" },
+    checked: "Lần kiểm tra cuối", all: "Xem tất cả", missingName: "Chưa xác định tên nhân viên", detailError: "Không tải được danh sách đơn nghỉ." },
 } as const;
 
-type Summary = { count: number; date: string | null; recordId: number | null; checkedAt: Date };
+type Summary = { count: number; date: string | null; recordId: number | null; checkedAt: Date; items?: LeaveWorkDetail[] };
 type Result = { scope: string; summary: Summary | null; status: "ready" | "failed" | "incomplete" | "denied" };
 let cached: Result | null = null;
-let request: { scope: string; promise: Promise<Result> } | null = null;
+const requests = new Map<boolean, { scope: string; promise: Promise<Result> }>();
 
-function readSummary(scope: string) {
+function readSummary(scope: string, includeDetails: boolean) {
+  const request = requests.get(includeDetails);
   if (request?.scope === scope) return request.promise;
   const promise = (async (): Promise<Result> => {
     const previous = () => cached?.scope === scope ? cached.summary : null;
     try {
-      const response = await fetch("/api/attendance/leave-pending-summary", {
+      const response = await fetch(`/api/attendance/leave-pending-summary${includeDetails ? "?details=1" : ""}`, {
         cache: "no-store", signal: AbortSignal.timeout(6000),
       });
       if (response.status === 401 || response.status === 403) return { scope, summary: null, status: "denied" };
@@ -46,30 +49,36 @@ function readSummary(scope: string) {
           (typeof body.hasPending === "boolean" && body.hasPending !== (body.pendingCount > 0))) {
         return { scope, status: "incomplete", summary: previous() };
       }
+      const rawItems: unknown = body.items;
+      const items = includeDetails && validWorkDetailCount(rawItems, body.pendingCount) &&
+        rawItems.every(item => typeof item.userId === "number" && Number.isSafeInteger(item.userId) && item.userId > 0 &&
+          (typeof item.name === "string" || item.name === null) && typeof item.date === "string" && isValidAttendanceDate(item.date))
+        ? rawItems as LeaveWorkDetail[] : undefined;
       return { scope, status: "ready", summary: {
         count: body.pendingCount,
         date: isValidAttendanceDate(body.oldestWorkDate) ? body.oldestWorkDate : null,
         recordId: Number.isSafeInteger(body.oldestRecordId) && body.oldestRecordId > 0 ? body.oldestRecordId : null,
         checkedAt: new Date(),
+        items,
       } };
     } catch {
       return { scope, status: "failed", summary: previous() };
     }
   })().then((result) => {
-    if (readWorkBannerScope() === scope && request?.promise === promise) cached = result;
+    if (readWorkBannerScope() === scope && requests.get(includeDetails)?.promise === promise) cached = result;
     return result;
   }).finally(() => {
-    if (request?.promise === promise) request = null;
+    if (requests.get(includeDetails)?.promise === promise) requests.delete(includeDetails);
   });
-  request = { scope, promise };
+  requests.set(includeDetails, { scope, promise });
   return promise;
 }
 
-function useLeavePendingSummary(refreshRevision = 0) {
+function useLeavePendingSummary(refreshRevision = 0, includeDetails = false) {
   const pathname = usePathname();
   const scope = useWorkBannerScope();
   const [revision, setRevision] = useState(0);
-  const read = useMemo(() => ({ pathname, scope, revision, refreshRevision }), [pathname, scope, revision, refreshRevision]);
+  const read = useMemo(() => ({ pathname, scope, revision, refreshRevision, includeDetails }), [pathname, scope, revision, refreshRevision, includeDetails]);
   const [result, setResult] = useState<{ read: typeof read; data: Result } | null>(null);
   const mutationGeneration = useRef(0);
   const allowed = scope !== null && isAdmin();
@@ -78,16 +87,16 @@ function useLeavePendingSummary(refreshRevision = 0) {
     if (!allowed || scope === null || readWorkBannerScope() !== scope) return;
     let mounted = true;
     const generation = mutationGeneration.current;
-    void readSummary(scope).then((data) => {
+    void readSummary(scope, includeDetails).then((data) => {
       if (mounted && generation === mutationGeneration.current && readWorkBannerScope() === scope) setResult({ read, data });
     });
     return () => { mounted = false; };
-  }, [allowed, read, scope]);
+  }, [allowed, read, scope, includeDetails]);
 
   useEffect(() => {
     const refresh = () => {
       // A pre-mutation read cannot satisfy a request that follows a successful mutation.
-      request = null;
+      requests.clear();
       mutationGeneration.current += 1;
       setRevision((value) => value + 1);
     };
@@ -105,12 +114,14 @@ function useLeavePendingSummary(refreshRevision = 0) {
 
 const SharedSummary = createContext<ReturnType<typeof useLeavePendingSummary> | null>(null);
 
-export function LeavePendingProvider({ children, refreshRevision }: { children: ReactNode; refreshRevision?: number }) {
-  const summary = useLeavePendingSummary(refreshRevision);
+export function LeavePendingProvider({ children, refreshRevision, includeDetails }: {
+  children: ReactNode; refreshRevision?: number; includeDetails?: boolean;
+}) {
+  const summary = useLeavePendingSummary(refreshRevision, includeDetails);
   return <SharedSummary.Provider value={summary}>{children}</SharedSummary.Provider>;
 }
 
-export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerContent & { readStatus: Result["status"] | "loading" }) | null {
+export function useAdminLeavePendingWork(lang: keyof typeof copy, includeDetails = false): (WorkBannerContent & { readStatus: Result["status"] | "loading" }) | null {
   const read = useContext(SharedSummary);
   if (!read?.allowed) return null;
   const t = copy[lang];
@@ -124,6 +135,27 @@ export function useAdminLeavePendingWork(lang: keyof typeof copy): (WorkBannerCo
     description: summary ? <>{t.unknown} · <time data-work-detail="meta" dateTime={summary.checkedAt.toISOString()}>
       {t.checked} {checkedAt}</time> · {t.title(summary.count)}</> : t.unknown,
   };
+  if (includeDetails && summary.count > 0) {
+    const groups = new Map<number, LeaveWorkDetail[]>();
+    for (const item of summary.items ?? []) {
+      const group = groups.get(item.userId);
+      if (group) group.push(item);
+      else groups.set(item.userId, [item]);
+    }
+    const format = new Intl.DateTimeFormat(lang === "ko" ? "ko-KR" : "vi-VN", { dateStyle: "medium", timeZone: "UTC" });
+    return {
+      readStatus: status, kind: "pending", title: t.label, count: summary.count, countSuffix: t.unit,
+      details: summary.items ? <ul data-work-detail="list">{[...groups].map(([userId, dates]) =>
+        <li key={userId} data-work-detail="item">
+          <strong>{dates[0].name || t.missingName}</strong>
+          {dates.map(item => <WorkDetailLine key={item.id} href={leavePendingHref({ date: item.date, recordId: item.id })} label={t.open}>
+            <time dateTime={item.date}>{format.format(new Date(item.date))}</time>
+          </WorkDetailLine>)}
+        </li>)}</ul> : t.detailError,
+      sideAction: (!summary.items || summary.items.length < summary.count) &&
+        <Link href={leavePendingHref(summary)} prefetch={false}>{t.all}</Link>,
+    };
+  }
   return {
     readStatus: status,
     kind: summary.count > 0 ? "pending" : "info", title: t.label, count: summary.count, countSuffix: t.unit,
@@ -137,7 +169,7 @@ export function LeavePendingBanner() {
   return <LeavePendingView read={read} />;
 }
 
-function leavePendingHref(summary: Summary | null) {
+function leavePendingHref(summary: Pick<Summary, "date" | "recordId"> | null) {
   const query = new URLSearchParams();
   if (summary?.date) query.set("date", summary.date);
   if (summary?.date && summary.recordId) query.set("recordId", String(summary.recordId));

@@ -7,6 +7,8 @@ import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/adm
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { canManageBarKeeping, normalizeBarPermissionValue } from "@/lib/bar/permissions";
+import { KEEPING_MAX_EXPIRY_DATE, keepingExpiryState } from "@/lib/bar/keeping";
+import type { WorkDetail } from "@/lib/auth/work-summary-details";
 import { isInventoryPart } from "@/lib/inventory/parts";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
 import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
@@ -14,6 +16,7 @@ import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth"
 import { notificationHubText } from "@/lib/text/notifications";
 import { holidayGenerationHoldText } from "@/lib/text/work-banner";
 import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
+import { WorkDetailLine } from "./WorkDetailLine";
 import styles from "./WorkBanner.module.css";
 
 const copy = {
@@ -73,7 +76,7 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
     payroll: admin ? "/admin/payroll" : null,
     holidays: "/admin/settings/store",
   };
-  return <LeavePendingProvider refreshRevision={refreshRevision}>
+  return <LeavePendingProvider refreshRevision={refreshRevision} includeDetails={hub}>
     <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links}
       refreshRevision={refreshRevision} refresh={() => setRefreshRevision(value => value + 1)} />
   </LeavePendingProvider>;
@@ -128,20 +131,45 @@ const summaryCopy = {
   },
 } as const;
 
-const workReasons = {
+const detailCopy = {
   ko: {
-    leave: "휴무 신청 내용을 확인하고 승인 여부를 결정하세요.",
-    supplier: "미등록 거래처 별칭을 기존 거래처에 연결하거나 새 거래처로 등록하세요.",
-    reserves: "적립 예정인 준비금 배정의 금액과 대상 월을 확인하세요.",
-    bar: "만료됐거나 만료가 임박했거나 기한을 확인할 수 없는 BAR 키핑을 확인하세요.",
+    unlinked: "거래처 미연결", missingPlan: "준비금명 확인 불가", expired: "만료",
+    expires: "만료 예정", checkExpiry: "만료일 확인 필요", detailError: "업무 목록을 확인하지 못했습니다.",
+    all: "전체 보기", open: "확인",
   },
   vi: {
-    leave: "Kiểm tra nội dung đơn xin nghỉ để quyết định có duyệt hay không.",
-    supplier: "Kiểm tra tên chưa đăng ký để liên kết hoặc tạo nhà cung cấp.",
-    reserves: "Kiểm tra số tiền và tháng dự kiến trích lập của các khoản dự phòng.",
-    bar: "Kiểm tra hồ sơ giữ rượu tại BAR đã hết hạn, sắp hết hạn hoặc chưa rõ hạn.",
+    unlinked: "Chưa liên kết nhà cung cấp", missingPlan: "Chưa xác định tên quỹ", expired: "Đã hết hạn",
+    expires: "Sắp hết hạn", checkExpiry: "Cần kiểm tra hạn lưu giữ", detailError: "Không tải được danh sách công việc.",
+    all: "Xem tất cả", open: "Xem",
   },
 };
+
+function AdminWorkDetails({ items, lang, today, href }: { items: WorkDetail[]; lang: keyof typeof copy; today: string; href: string }) {
+  const t = detailCopy[lang];
+  const locale = lang === "ko" ? "ko-KR" : "vi-VN";
+  const month = new Intl.DateTimeFormat(locale, { year: "numeric", month: "long", timeZone: "UTC" });
+  const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
+  const money = new Intl.NumberFormat(locale, { style: "currency", currency: "VND" });
+  return <ul data-work-detail="list">{items.map(item => {
+    const itemHref = item.kind === "supplier" ? `/admin/partners/candidates/${item.id}`
+      : item.kind === "bar" ? `/bar/keeping/${item.id}` : href;
+    let description = null;
+    if (item.kind === "supplier") description = item.unlinked ? t.unlinked : null;
+    if (item.kind === "reserves") description = `${month.format(new Date(item.month))} · ${money.format(item.amount)}`;
+    if (item.kind === "bar") {
+      const expiry = keepingExpiryState(item.expiresAt, today);
+      const expiryText = !item.expiresAt || item.expiresAt > KEEPING_MAX_EXPIRY_DATE || expiry.remainingDays === null
+        ? t.checkExpiry : `${expiry.isExpired ? t.expired : t.expires} · ${date.format(new Date(item.expiresAt))}`;
+      description = `${item.product} · ${expiryText}`;
+    }
+    return <li key={item.id} data-work-detail="item">
+      <WorkDetailLine href={itemHref} label={t.open}>
+        <strong>{item.name ?? t.missingPlan}</strong>
+        {description && <div data-work-detail="meta">{description}</div>}
+      </WorkDetailLine>
+    </li>;
+  })}</ul>;
+}
 
 const workSheetOutline = "M5 6h14v14H5z";
 const workSheetCheck = "M9 15l2 2 4-4";
@@ -157,7 +185,7 @@ type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; sta
 type SummaryKey = typeof adminWorkKeys[number];
 type SummaryRow = { key: SummaryKey; work: WorkBannerContent; href?: string | null; unconfirmed?: boolean };
 
-function useAdminWorkSummary(scope: string, refreshRevision: number) {
+function useAdminWorkSummary(scope: string, refreshRevision: number, includeDetails: boolean) {
   const [read, setRead] = useState<SummaryRead>({ status: "loading" });
   useEffect(() => {
     let controller = new AbortController();
@@ -169,7 +197,7 @@ function useAdminWorkSummary(scope: string, refreshRevision: number) {
       if (!current(signal)) return;
       const history = readAdminWorkHistory(scope);
       try {
-        const response = await fetch("/api/admin/work-summary", { cache: "no-store", signal });
+        const response = await fetch(`/api/admin/work-summary${includeDetails ? "?details=1" : ""}`, { cache: "no-store", signal });
         if (!current(signal)) return;
         if (response.status === 401 || response.status === 403) {
           invalidateAdminWorkHistory();
@@ -229,7 +257,7 @@ function useAdminWorkSummary(scope: string, refreshRevision: number) {
       window.removeEventListener("pagehide", suspend);
       window.removeEventListener("pageshow", restore);
     };
-  }, [scope, refreshRevision]);
+  }, [scope, refreshRevision, includeDetails]);
   return read;
 }
 
@@ -264,8 +292,8 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
 }) {
   const t = copy[lang];
   const status = summaryCopy[lang];
-  const leave = useAdminLeavePendingWork(lang);
-  const read = useAdminWorkSummary(scope, refreshRevision);
+  const leave = useAdminLeavePendingWork(lang, hub);
+  const read = useAdminWorkSummary(scope, refreshRevision, hub);
   const dates = useAdminWorkDates();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const expansion = (key: string) => ({
@@ -305,6 +333,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     }
     const holidayHold = key === "holidays" && item.count > 0;
     const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
+    const showDetails = hub && key !== "holidays" && item.count > 0 && href;
     return { key, href, work: {
       kind: item.count === 0 || holidayHold ? "info" : "pending",
       title: holidayHold
@@ -312,6 +341,11 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
         : title,
       count: item.count, countSuffix: status.units[key],
       description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
+      details: showDetails ? item.items
+        ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
+        : detailCopy[lang].detailError : undefined,
+      sideAction: showDetails && (!item.items || item.items.length < item.count)
+        ? <Link href={href} prefetch={false}>{detailCopy[lang].all}</Link> : undefined,
     } };
   });
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
@@ -385,15 +419,12 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       </button>
     </header>
     {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} expansion={expansion("leave")}
-      description={leave.readStatus === "denied" ? leave.description
-        : <>{workReasons[lang].leave}{leave.description && <div>{leave.description}</div>}</>}
       icon={leave.count != null ? workIcons.leave : undefined} />}
     {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
     {rows.map(row => row && row.work.count !== 0 && <WorkBanner key={row.key} row lang={lang} {...row.work}
       expansion={expansion(row.key)}
-      details={row.key !== "holidays" && workReasons[lang][row.key]}
       icon={row.work.count != null ? workIcons[row.key] : undefined}
-      sideAction={row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
+      sideAction={row.key !== "holidays" ? row.work.sideAction : row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
       </Link>} />)}
     {directoryLinks.length > 0 && <WorkBanner

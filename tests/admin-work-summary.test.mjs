@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { settingsApi } from "./helpers/ledger-settings-api-fixture.mjs";
+import { loadTs } from "./helpers/sales-auth-harness.mjs";
 
 const path = "/api/admin/work-summary";
 const at = "2026-12-01T03:00:00+07:00";
@@ -75,6 +76,111 @@ test("role/part boundaries, failure isolation, seasonal transitions, and holiday
   t.mock.timers.tick(1000);
   assert.equal((await get()).holidays.status, "out-of-season");
   assert.deepEqual(api.rpcs, []);
+});
+
+test("opt-in details reuse the four reads, keep exact totals and expose only permitted work", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(at) });
+  const api = settingsApi();
+  api.tables.business_partner_supplier_aliases = Array.from({ length: 10 }, (_, index) => ({
+    id: index + 1, supplier_name: `Alias ${index + 1}`, status: "pending",
+    last_seen_at: "2026-12-01", business_partner_id: index === 0 ? null : 90,
+  }));
+  api.tables.ledger_reserve_scheduled_allocations = [
+    { id: 26, reserve_plan_id: 91, scheduled_month: "2026-12-01", planned_amount: 500, status: "pending" },
+    { id: 27, reserve_plan_id: 91, scheduled_month: "2027-01-01", planned_amount: 500, status: "pending" },
+  ];
+  api.tables.bar_keepings = [
+    { id: 31, customer_name: "Customer", liquor_name: "Product", expires_at: null, status: "active" },
+    { id: 32, customer_name: "Closed", liquor_name: "Product", expires_at: null, status: "closed" },
+  ];
+  const response = await api.request(path + "?details=1");
+  const { work: details } = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(details.supplier.count, 10);
+  assert.equal(details.supplier.items.length, 8);
+  assert.deepEqual(details.supplier.items.slice(0, 2), [
+    { kind: "supplier", id: 1, name: "Alias 1", unlinked: true },
+    { kind: "supplier", id: 2, name: "Alias 2", unlinked: false },
+  ]);
+  assert.deepEqual(details.reserves.items, [
+    { kind: "reserves", id: 26, name: api.tables.ledger_reserve_plans[0].name, month: "2026-12-01", amount: 500 },
+  ]);
+  assert.deepEqual(details.bar.items, [
+    { kind: "bar", id: 31, name: "Customer", product: "Product", expiresAt: null },
+  ]);
+  assert.equal(api.calls.length, 4);
+  assert.ok(api.calls.every(call => call.rows <= 8));
+  assert.deepEqual(api.rpcs, []);
+
+  const restricted = settingsApi({ actor: { id: 5, role: "leader", part: "bar" } });
+  const body = await (await restricted.request(path + "?details=1")).json();
+  assert.deepEqual(body.work.supplier, { status: "forbidden" });
+  assert.deepEqual(body.work.reserves, { status: "forbidden" });
+  assert.ok(!restricted.calls.some(call => call.table === "business_partner_supplier_aliases" ||
+    call.table === "ledger_reserve_scheduled_allocations"));
+});
+
+test("leave details keep the same count and scope and batch names for the limited rows", async () => {
+  const reads = [];
+  let role = "owner";
+  let nameError = null;
+  const rows = Array.from({ length: 10 }, (_, index) => ({
+    id: index + 1, work_date: `2026-12-${index + 10}`, user_id: index % 2 === 0 ? 21 : 22,
+  }));
+  const supabaseServer = { from(table) {
+    const read = { table };
+    reads.push(read);
+    const query = {
+      select(columns, options) { Object.assign(read, { columns, options }); return query; },
+      eq(column, value) { read.eq = [column, value]; return query; },
+      or(filter) { read.filter = filter; return query; },
+      order() { return query; },
+      limit(limit) { read.limit = limit; return query; },
+      in(column, values) { read.in = [column, values]; return query; },
+      abortSignal() { return query; },
+      then(resolve) {
+        return resolve(table === "users"
+          ? { data: [{ id: 21, name: "Tester" }], error: nameError }
+          : { count: rows.length, data: rows.slice(0, read.limit), error: null });
+      },
+    };
+    return query;
+  } };
+  const { GET } = loadTs("app/api/attendance/leave-pending-summary/route.ts", {
+    "@/lib/attendance/api-policy": await import("../lib/attendance/api-policy.ts"),
+    "@/lib/attendance/status": await import("../lib/attendance/status.ts"),
+    "@/lib/auth/work-summary-details": await import("../lib/auth/work-summary-details.ts"),
+    "@/lib/attendance/server-api": {
+      requireAttendanceActor: async () => ({ ok: true, actor: { role } }),
+      attendanceJson: (body, status = 200) => Response.json(body, { status }),
+    },
+    "@/lib/supabase/server": { supabaseServer },
+    "@/lib/notifications/leave-pending": { scheduleLeaveNotificationRecovery() {} },
+  });
+  const request = (query = "") => GET(new Request("http://localhost/api/attendance/leave-pending-summary" + query));
+  const summary = await (await request()).json();
+  assert.equal(summary.pendingCount, 10);
+  assert.equal(summary.oldestRecordId, 1);
+  assert.equal(summary.items, undefined);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].limit, 1);
+  const detail = await (await request("?details=1")).json();
+  assert.equal(detail.pendingCount, summary.pendingCount);
+  assert.equal(detail.oldestRecordId, summary.oldestRecordId);
+  assert.equal(detail.items.length, 8);
+  assert.equal(reads[1].limit, 8);
+  assert.equal(reads[0].filter, reads[1].filter);
+  assert.deepEqual(reads[2].in, ["id", [21, 22]]);
+  assert.equal(detail.items[0].name, "Tester");
+  assert.equal(detail.items[1].name, null);
+  nameError = { code: "TEST" };
+  const partial = await (await request("?details=1")).json();
+  assert.equal(partial.pendingCount, 10);
+  assert.equal(partial.items, undefined);
+  role = "staff";
+  const before = reads.length;
+  assert.equal((await request("?details=1")).status, 403);
+  assert.equal(reads.length, before);
 });
 
 test("pending partner details match the exact summary beyond a server row cap", async () => {

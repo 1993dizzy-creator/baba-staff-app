@@ -1,10 +1,11 @@
 import { keepingExpiryWindow, vietnamToday } from "@/lib/bar/keeping";
 import { canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { getBusinessDate } from "@/lib/common/business-time";
+import { readWorkDetails, type WorkDetail } from "./work-summary-details";
 
 export const adminWorkRoles = ["owner", "master", "manager", "leader"] as const;
 
-export type WorkCount = { status: "ready"; count: number; checkedAt: string }
+export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[] }
   | { status: "failed" | "forbidden" | "out-of-season" | "incomplete" };
 
 export function adminWorkDates(now = new Date()) {
@@ -53,13 +54,15 @@ function parseDates(value: unknown): AdminWorkSummary["dates"] | null {
   return { reserveMonth: value.reserveMonth, bar: early.bar, holidayYear: early.holidayYear };
 }
 
-function parseWork(value: unknown, available: boolean, offSeason: boolean, holiday: boolean): WorkCount {
+function parseWork(value: unknown, available: boolean, offSeason: boolean, key: typeof adminWorkKeys[number]): WorkCount {
+  const holiday = key === "holidays";
   if (!record(value)) return { status: "failed" };
   if (!available) return { status: value.status === "forbidden" ? "forbidden" : "failed" };
   if (offSeason) return { status: value.status === "out-of-season" ? "out-of-season" : "failed" };
   if (value.status === "ready" && typeof value.count === "number" && Number.isSafeInteger(value.count) &&
     value.count >= 0 && (!holiday || value.count <= 1) && isoInstant(value.checkedAt)) {
-    return { status: "ready", count: value.count, checkedAt: value.checkedAt };
+    const items = holiday ? undefined : readWorkDetails(value.items, value.count, key);
+    return { status: "ready", count: value.count, checkedAt: value.checkedAt, ...(items && { items }) };
   }
   return { status: holiday && value.status === "incomplete" ? "incomplete" : "failed" };
 }
@@ -79,7 +82,7 @@ export function parseAdminWorkSummary(value: unknown): AdminWorkSummary | null {
   const { work, units } = value;
   const read = (key: typeof adminWorkKeys[number], available = true) =>
     parseWork(units[key] === adminWorkUnits[key] ? work[key] : null, available,
-      key === "holidays" && dates.holidayYear === null, key === "holidays");
+      key === "holidays" && dates.holidayYear === null, key);
   return {
     ok: true, identity: [id, role, part], dates, units: adminWorkUnits, holidayAccess,
     work: {
