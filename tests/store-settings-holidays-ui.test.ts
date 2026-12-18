@@ -102,7 +102,7 @@ test("effective (200%) holidays render bold with an aligned 200% badge — judge
   const fn = holidaysTabFn();
   assert.match(
     fn,
-    /const effective = isBabaPremiumHoliday\(\s*\n\s*holiday,\s*\n\s*groupSizes\.get\(holiday\.holidayGroup\) \?\? 0\s*\n\s*\);/
+    /const effective = !babaSelection && isBabaPremiumHoliday\(\s*\n\s*holiday,\s*\n\s*groupSizes\.get\(holiday\.holidayGroup\) \?\? 0\s*\n\s*\);/
   );
   assert.match(fn, /style=\{effective \? styles\.holidayNameActive : styles\.holidayName\}/);
   assert.match(fn, /\{effective \? <span style=\{styles\.premiumBadge\} data-premium="">200%<\/span> : null\}/);
@@ -167,7 +167,7 @@ test("group labels come from getHolidayGroupLabel with a per-group fallback to t
 
 test("selection section only renders when at least one qualifying group exists, and shows the group header as 'label · N일/ngày'", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /explicitSelection \? holidays\.length > 0 && !\(babaSelection && data\?\.calendar\?\.draft\) : selectableGroups\.length > 0/);
+  assert.match(fn, /babaSelection \? babaSelection\.rows\.length > 0 : explicitSelection \? holidays\.length > 0 : selectableGroups\.length > 0/);
   assert.match(fn, /\{groupEntry\.label\} · \{groupEntry\.items\.length\}\{t\.dayCountSuffix\}/);
 });
 

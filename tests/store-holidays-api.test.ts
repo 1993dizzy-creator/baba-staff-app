@@ -40,7 +40,7 @@ test("GET: response includes capabilities.mutate derived from canMutateStoreSett
 test("the old tetOption bundle-selection contract is completely gone from the route (no year/tetOption body, no isTetOption/getTetOptionDates import)", () => {
   assert.doesNotMatch(route, /tetOption/);
   assert.doesNotMatch(route, /isTetOption|getTetOptionDates|setHolidayTetOption/);
-  assert.doesNotMatch(route.slice(route.indexOf("export async function POST")), /loadHolidayReviews|FIRST_EXPLICIT_HOLIDAY_YEAR/);
+  assert.doesNotMatch(route.slice(route.indexOf("export async function POST")), /loadHolidayReviews|buildHolidayManifest/);
 });
 
 test("POST: requires canMutateStoreSettings (owner/master) â€” manager/leader get 403 before any write", () => {
@@ -105,7 +105,7 @@ test("loadYearHolidays is the single shared query for 'all holidays in a year' â
   );
   assert.match(
     fn,
-    /\.from\("store_holidays"\)\s*\n\s*\.select<string, HolidayRow>\(`\$\{HOLIDAY_WITH_POLICY_COLUMNS\}\$\{holidayConfirmationEmbed\(year\)\}`\)/
+    /\.from\("store_holidays"\)\s*\n\s*\.select<string, HolidayRow>\(HOLIDAY_WITH_POLICY_COLUMNS\)/
   );
   assert.match(fn, /\.eq\("calendar_year", year\)/);
   assert.doesNotMatch(fn, /!inner/);

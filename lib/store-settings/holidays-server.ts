@@ -5,7 +5,6 @@ import {
   countHolidayGroupSizes,
   getEffectiveHolidayMultiplier,
   holidayCalendarNeedsReview,
-  holidayConfirmationEmbed,
   isBabaPremiumHoliday,
   isOfficialHolidayCalendar,
   type HolidayConfirmation,
@@ -58,7 +57,6 @@ type HolidayRow = {
   is_paid_holiday: boolean;
   is_employer_selected: boolean;
   store_holiday_operation_policies?: PolicyEmbed;
-  store_holiday_calendars?: HolidayConfirmation | null;
 };
 
 function mapCalendar(row: CalendarRow): StoreHolidayCalendar {
@@ -84,7 +82,7 @@ function extractMultiplier(raw: PolicyEmbed | undefined): number | null {
   return policy ? Number(policy.internal_pay_multiplier) : null;
 }
 
-function mapHoliday(row: HolidayRow, calendarConfirmed = isOfficialHolidayCalendar(row.store_holiday_calendars)): StoreHoliday {
+function mapHoliday(row: HolidayRow, calendarConfirmed = false): StoreHoliday {
   return {
     id: Number(row.id),
     holidayDate: row.holiday_date,
@@ -104,10 +102,28 @@ const HOLIDAY_COLUMNS =
 const HOLIDAY_WITH_POLICY_COLUMNS = `${HOLIDAY_COLUMNS},store_holiday_operation_policies(internal_pay_multiplier)`;
 
 // Attendance and payroll share the same unfiltered year rows and policy mapper.
-async function loadYearHolidays(year: number): Promise<StoreHoliday[]> {
+type HolidayPayDay = Omit<StoreHoliday, "id"> & { id: number | null };
+
+async function loadYearHolidays(year: number): Promise<HolidayPayDay[]> {
+  if (year >= FIRST_EXPLICIT_HOLIDAY_YEAR) {
+    const { calendar, holidays } = await loadHolidayCalendar(year);
+    const baba = calendar?.babaSelection;
+    if (!baba) return holidays;
+    const officialByDate = new Map(holidays.map(row => [row.holidayDate, row]));
+    const selected = new Set(baba.premiumDates);
+    return baba.rows.map(row => {
+      const official = officialByDate.get(row.date);
+      return {
+        id: official?.id ?? null, holidayDate: row.date, holidayCode: row.code,
+        nameKo: row.nameKo, nameVi: row.nameVi, holidayGroup: row.code,
+        isPaidHoliday: official?.isPaidHoliday ?? false, isEmployerSelected: official?.isEmployerSelected ?? false,
+        calendarConfirmed: calendar?.confirmed === true, internalPayMultiplier: selected.has(row.date) ? 2 : null,
+      };
+    });
+  }
   const { data, error } = await supabaseServer
     .from("store_holidays")
-    .select<string, HolidayRow>(`${HOLIDAY_WITH_POLICY_COLUMNS}${holidayConfirmationEmbed(year)}`)
+    .select<string, HolidayRow>(HOLIDAY_WITH_POLICY_COLUMNS)
     .eq("calendar_year", year)
     .order("holiday_date", { ascending: true });
   if (error) throw new Error(`Failed to load holidays: ${error.message}`);
@@ -160,14 +176,16 @@ export async function loadHolidayReviews(year: number) {
 
 export async function reviewHolidayCalendar(
   year: number, sourceUrl: string, publishedAt: string, dates: string[], revision: string | null, actorId: number,
-  officialRows?: ReturnType<typeof buildHolidayManifest> | null
+  officialRows?: ReturnType<typeof buildHolidayManifest> | null, calculatedDates?: string[]
 ) {
   const args = {
     p_year: year, p_source_url: sourceUrl, p_source_published_at: publishedAt,
     p_official_dates: dates, p_expected_revision: revision, p_actor_user_id: actorId,
   };
   if (officialRows !== undefined) {
-    const initial = await supabaseServer.rpc("store_confirm_baba_holiday_calendar_v1", { ...args, p_rows: officialRows });
+    const initial = await supabaseServer.rpc("store_confirm_baba_holiday_calendar_v1", {
+      ...args, p_rows: officialRows, ...(calculatedDates ? { p_calculated_dates: calculatedDates } : {}),
+    });
     if (initial.error && initial.error.code !== "PGRST202" && initial.error.code !== "42883") {
       throw new Error(`Failed to confirm legal holidays: ${initial.error.message}`);
     }
@@ -190,6 +208,15 @@ export async function saveBabaHolidaySelection(
   });
   if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
   if (error) throw new Error(`Failed to save BABA holiday selection: ${error.message}`);
+  return (data as { status: string }).status;
+}
+
+export async function toggleBabaHolidayPremium(year: number, date: string, selected: boolean, actorId: number) {
+  const { data, error } = await supabaseServer.rpc("store_toggle_baba_holiday_premium_v1", {
+    p_year: year, p_date: date, p_selected: selected, p_actor_user_id: actorId,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
+  if (error) throw new Error(`Failed to toggle BABA holiday premium: ${error.message}`);
   return (data as { status: string }).status;
 }
 
@@ -233,7 +260,7 @@ export async function toggleHolidayOperationPolicy(
 // 그 해 전체 공휴일을 가져온 뒤(그룹 크기를 알아야 판정할 수 있으므로) holidays-
 // policy.ts의 공통 판정 함수로 "실제 200% 적용일"만 걸러내고, 마지막에 요청된
 // 달로 좁힌다 — 클라이언트는 이 결과를 그대로 믿고 추가로 재판정하지 않는다.
-export async function loadHolidaysForMonth(month: string): Promise<StoreHoliday[]> {
+export async function loadHolidaysForMonth(month: string): Promise<HolidayPayDay[]> {
   const year = Number(month.slice(0, 4));
   const start = `${month}-01`;
   const next = new Date(`${start}T00:00:00Z`);
@@ -251,7 +278,7 @@ export async function loadHolidaysForMonth(month: string): Promise<StoreHoliday[
   );
 }
 
-export type PayrollHolidayPremiumPolicy = StoreHoliday & {
+export type PayrollHolidayPremiumPolicy = HolidayPayDay & {
   holidayGroupSize: number;
   effectivePayMultiplier: number;
 };

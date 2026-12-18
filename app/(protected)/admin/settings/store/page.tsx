@@ -977,7 +977,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const [reads, setReads] = useState<Record<number, HolidayRead>>({});
   const requests = useRef(new Map<number, AbortController>());
   const verifiedReads = useRef(new Map<number, number>());
-  const [busyHolidayId, setBusyHolidayId] = useState<number | null>(null);
+  const [busyHolidayId, setBusyHolidayId] = useState<number | string | null>(null);
   const [writeError, setWriteError] = useState<{ year: number; kind: "rejected" | "unknown" } | null>(null);
   const [prepareOpen, setPrepareOpen] = useState<{ year: number; draft?: HolidaysApiData } | null>(null);
   const [policyOpen, setPolicyOpen] = useState(false);
@@ -1151,6 +1151,22 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
     }
   }
 
+  async function toggleBabaPremium(date: string, selected: boolean) {
+    if (busyHolidayId !== null || !canMutate) return;
+    const startedIn = selection.current;
+    setBusyHolidayId(date);
+    setWriteError(null);
+    try {
+      await writeHoliday(year, "/api/admin/store-settings/holidays", { year, date, selected });
+    } catch (reason) {
+      if (!currentScope() || selection.current !== startedIn) return;
+      if (reason instanceof Error && ["HOLIDAY_VIEW_CHANGED", "RELOGIN_REQUIRED"].includes(reason.message)) return;
+      setWriteError({ year, kind: reason instanceof HolidayToggleRejected ? "rejected" : "unknown" });
+    } finally {
+      if (currentScope()) setBusyHolidayId(null);
+    }
+  }
+
   const reminderData = reminder?.status === "ready" ? reminder.data : null;
   const reminderActive = reminderData !== null && holidayYearNotPrepared(reminderData);
   const unavailableText = (target: number) => t.holidayYearUnavailable.replace("{year}", String(target));
@@ -1181,7 +1197,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
     }
   }
 
-  const selectedCount = (explicitSelection ? holidays : selectableGroups.flatMap(group => group.items))
+  const selectedCount = babaSelection?.premiumDates.length ?? (explicitSelection ? holidays : selectableGroups.flatMap(group => group.items))
     .filter(holiday => holiday.internalPayMultiplier === 2).length;
   const reviewBanner = data?.calendar?.needsReview === true && explicitSelection;
   const canRevise = canMutate && explicitSelection && data?.calendar?.draft === true &&
@@ -1270,7 +1286,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         ) : holidays.length ? (
           <ul style={styles.holidayList} data-testid="holiday-list">
             {holidays.map((holiday) => {
-              const effective = isBabaPremiumHoliday(
+              const effective = !babaSelection && isBabaPremiumHoliday(
                 holiday,
                 groupSizes.get(holiday.holidayGroup) ?? 0
               );
@@ -1292,11 +1308,13 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
             {babaSelection.rows.map(row => <li key={row.date} style={styles.holidayItem}>
               <span style={styles.holidayDate}>{monthDay(row.date)}</span>
               <span>{props.lang === "ko" ? row.nameKo : row.nameVi}</span>
-              {data?.calendar?.draft && babaSelection.premiumDates.includes(row.date) ? <span>ON</span> : null}
+              {babaSelection.premiumDates.includes(row.date)
+                ? (data?.calendar?.confirmed ? <span style={styles.premiumBadge} data-premium="">200%</span> : <span>ON</span>)
+                : null}
             </li>)}
           </ul>
         </section> : null}
-        {!loading && holidays.some((holiday) => isBabaPremiumHoliday(holiday, groupSizes.get(holiday.holidayGroup) ?? 0)) ? (
+        {!loading && !babaSelection && holidays.some((holiday) => isBabaPremiumHoliday(holiday, groupSizes.get(holiday.holidayGroup) ?? 0)) ? (
           <p style={styles.legend}>{t.premiumLegend}</p>
         ) : null}
         {canRevise && data ? <button type="button" style={{ ...styles.smallPrimary, marginTop: 8 }}
@@ -1326,7 +1344,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         />
       ) : null}
 
-      {(explicitSelection ? holidays.length > 0 && !(babaSelection && data?.calendar?.draft) : selectableGroups.length > 0) ? (
+      {(babaSelection ? babaSelection.rows.length > 0 : explicitSelection ? holidays.length > 0 : selectableGroups.length > 0) ? (
         <section style={styles.card}>
           <Disclosure
             title={t.operationPolicyTitle}
@@ -1345,7 +1363,12 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
                 : "Lựa chọn từng ngày chỉ áp dụng cho phụ cấp nội bộ sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p> : null}
               {explicitSelection ? (
                 <div style={styles.holidaySelectionList}>
-                  {holidays.map(holiday => (
+                  {babaSelection ? babaSelection.rows.map(row => (
+                    <HolidayPayRow key={row.date} date={row.date} name={props.lang === "ko" ? row.nameKo : row.nameVi}
+                      selected={babaSelection.premiumDates.includes(row.date)}
+                      disabled={busyHolidayId !== null || !canMutate}
+                      onToggle={() => void toggleBabaPremium(row.date, !babaSelection.premiumDates.includes(row.date))} />
+                  )) : holidays.map(holiday => (
                     <HolidayPayRow key={holiday.id} date={holiday.holidayDate}
                       name={props.lang === "ko" ? holiday.nameKo : holiday.nameVi}
                       selected={holiday.internalPayMultiplier === 2}

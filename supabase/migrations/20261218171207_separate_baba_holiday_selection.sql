@@ -78,13 +78,13 @@ $$;
 -- legal rows. A BABA choice outside that manifest never becomes statutory.
 create function public.store_confirm_baba_holiday_calendar_v1(
   p_year integer, p_source_url text, p_source_published_at date, p_official_dates date[],
-  p_expected_revision timestamptz, p_actor_user_id bigint, p_rows jsonb
+  p_expected_revision timestamptz, p_actor_user_id bigint, p_rows jsonb, p_calculated_dates date[] default null
 ) returns jsonb language plpgsql security invoker set search_path = pg_catalog, public as $$
 declare
   v_calendar public.store_holiday_calendars%rowtype;
   v_result jsonb;
   v_has_official_draft boolean;
-  v_holiday_id bigint;
+  v_verified_at timestamptz;
 begin
   if not exists (select 1 from public.users where id = p_actor_user_id
     and is_active and lower(role::text) in ('owner','master')) then
@@ -98,6 +98,29 @@ begin
     return jsonb_build_object('status','stale');
   end if;
   v_has_official_draft := exists (select 1 from public.store_holidays where calendar_year=p_year);
+  if not v_has_official_draft and p_rows is null then
+    if p_year not between 2027 and 2100
+      or p_source_url is null or length(p_source_url) > 2048 or p_source_url !~ '^https://[^[:space:]/]+'
+      or p_source_published_at is null or not isfinite(p_source_published_at)
+      or p_source_published_at > (clock_timestamp() at time zone 'Asia/Ho_Chi_Minh')::date
+      or coalesce(cardinality(p_official_dates), 0) not between 1 and 31
+      or coalesce(cardinality(p_calculated_dates), 0) not between 1 and 31
+      or exists (select 1 from unnest(p_official_dates || p_calculated_dates) d
+        where d is null or not isfinite(d) or extract(year from d) <> p_year)
+      or (select count(distinct d) from unnest(p_official_dates) d) <> cardinality(p_official_dates)
+      or (select count(distinct d) from unnest(p_calculated_dates) d) <> cardinality(p_calculated_dates)
+    then return jsonb_build_object('status','invalid_review'); end if;
+    v_verified_at := greatest(clock_timestamp(), v_calendar.updated_at + interval '1 millisecond');
+    insert into public.store_holiday_official_reviews
+      (calendar_year, source_url, source_published_at, official_dates, calculated_dates, verified_at, verified_by, outcome)
+      values (p_year, p_source_url, p_source_published_at,
+        array(select d from unnest(p_official_dates) d order by d),
+        array(select d from unnest(p_calculated_dates) d order by d),
+        v_verified_at, p_actor_user_id, 'difference');
+    update public.store_holiday_calendars set source_url=p_source_url, source_published_at=p_source_published_at,
+      updated_at=v_verified_at, updated_by=p_actor_user_id where year=p_year;
+    return jsonb_build_object('status','difference');
+  end if;
   if not v_has_official_draft and jsonb_typeof(p_rows) is distinct from 'array' then
     return jsonb_build_object('status','invalid_review');
   end if;
@@ -128,16 +151,6 @@ begin
           where r->>'code'='NATIONAL_DAY' and (r->>'employerSelected')::boolean)
         where year=p_year;
     end if;
-    for v_holiday_id in select id from public.store_holidays where calendar_year=p_year order by id loop
-      perform pg_advisory_xact_lock(hashtext('store_holiday_operation_policy_v1:' || v_holiday_id::text));
-    end loop;
-    delete from public.store_holiday_operation_policies p using public.store_holidays h
-      where p.holiday_id=h.id and h.calendar_year=p_year
-        and not (v_calendar.baba_selection->'premiumDates' ? h.holiday_date::text);
-    insert into public.store_holiday_operation_policies (holiday_id, internal_pay_multiplier, updated_by)
-    select h.id, 2, p_actor_user_id from public.store_holidays h where h.calendar_year=p_year
-      and v_calendar.baba_selection->'premiumDates' ? h.holiday_date::text
-    on conflict (holiday_id) do nothing;
   exception when no_data_found then
     return coalesce(v_result, jsonb_build_object('status','invalid_review'));
   end;
@@ -145,11 +158,59 @@ begin
 end;
 $$;
 
+create function public.store_toggle_baba_holiday_premium_v1(
+  p_year integer, p_date date, p_selected boolean, p_actor_user_id bigint
+) returns jsonb language plpgsql security invoker set search_path = pg_catalog, public as $$
+declare
+  v_calendar public.store_holiday_calendars%rowtype;
+  v_premiums jsonb;
+  v_after jsonb;
+  v_now timestamptz;
+begin
+  if not exists (select 1 from public.users where id = p_actor_user_id
+    and is_active and lower(role::text) in ('owner','master')) then
+    return jsonb_build_object('status','forbidden');
+  end if;
+  if p_year is null or p_year not between 2027 and 2100 or p_date is null or not isfinite(p_date)
+    or extract(year from p_date) <> p_year or p_selected is null then
+    return jsonb_build_object('status','invalid_request');
+  end if;
+  select * into v_calendar from public.store_holiday_calendars where year=p_year and country_code='VN' for update;
+  if not found or v_calendar.baba_selection is null or not exists (
+    select 1 from jsonb_array_elements(v_calendar.baba_selection->'rows') r where r->>'date'=to_char(p_date,'YYYY-MM-DD')
+  ) then return jsonb_build_object('status','not_found'); end if;
+  v_premiums := v_calendar.baba_selection->'premiumDates';
+  if (v_premiums ? to_char(p_date,'YYYY-MM-DD')) = p_selected then
+    return jsonb_build_object('status','ok');
+  end if;
+  if p_selected then
+    v_premiums := v_premiums || jsonb_build_array(to_char(p_date,'YYYY-MM-DD'));
+  else
+    v_premiums := v_premiums - to_char(p_date,'YYYY-MM-DD');
+  end if;
+  v_after := jsonb_set(v_calendar.baba_selection, '{premiumDates}', v_premiums);
+  v_now := greatest(clock_timestamp(), v_calendar.updated_at + interval '1 millisecond');
+  -- Fence draft edits against premium toggles without changing the official
+  -- review revision of an already confirmed calendar.
+  update public.store_holiday_calendars set baba_selection=v_after,
+    updated_at=case when status='draft' then v_now else updated_at end,
+    updated_by=case when status='draft' then p_actor_user_id else updated_by end
+    where year=p_year;
+  insert into public.store_holiday_schedule_revisions
+    (calendar_year, revised_by, revised_at, previous_schedule, revised_schedule)
+    values (p_year, p_actor_user_id, v_now, v_calendar.baba_selection, v_after);
+  return jsonb_build_object('status','ok');
+end;
+$$;
+
 revoke all on function public.store_save_baba_holiday_selection_v1(integer,jsonb,timestamptz,bigint,boolean)
   from public, anon, authenticated;
-revoke all on function public.store_confirm_baba_holiday_calendar_v1(integer,text,date,date[],timestamptz,bigint,jsonb)
+revoke all on function public.store_confirm_baba_holiday_calendar_v1(integer,text,date,date[],timestamptz,bigint,jsonb,date[])
+  from public, anon, authenticated;
+revoke all on function public.store_toggle_baba_holiday_premium_v1(integer,date,boolean,bigint)
   from public, anon, authenticated;
 grant execute on function public.store_save_baba_holiday_selection_v1(integer,jsonb,timestamptz,bigint,boolean) to service_role;
-grant execute on function public.store_confirm_baba_holiday_calendar_v1(integer,text,date,date[],timestamptz,bigint,jsonb) to service_role;
+grant execute on function public.store_confirm_baba_holiday_calendar_v1(integer,text,date,date[],timestamptz,bigint,jsonb,date[]) to service_role;
+grant execute on function public.store_toggle_baba_holiday_premium_v1(integer,date,boolean,bigint) to service_role;
 
 commit;

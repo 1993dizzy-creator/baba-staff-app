@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { PGlite } from "@electric-sql/pglite";
@@ -457,10 +459,16 @@ test("existing schema without the migration keeps reads and legacy policy availa
         },
         eq(_column, value) { this.year = value; return this; },
         order() {
-          if (name === "store_holiday_official_reviews") return this;
+          if (name !== "store_holidays") return this;
           return { data: [{ id: 1, holiday_date: `${this.year}-01-01`, holiday_group: "NEW_YEAR",
             store_holiday_operation_policies: { internal_pay_multiplier: 2 },
             store_holiday_calendars: { status: "draft" } }], error: null };
+        },
+        maybeSingle() {
+          return { data: { year: this.year, country_code: "VN", status: "draft", holidays: [
+            { id: 1, holiday_date: `${this.year}-01-01`, holiday_group: "NEW_YEAR",
+              store_holiday_operation_policies: { internal_pay_multiplier: 2 } },
+          ] } };
         },
         limit() { return { error: { code: "PGRST205" } }; },
       }),
@@ -471,7 +479,8 @@ test("existing schema without the migration keeps reads and legacy policy availa
   assert.equal((await server.loadHolidaysForMonth("2027-01")).length, 0);
   assert.equal(queries.length, 3);
   assert.doesNotMatch(queries[0][1], /store_holiday_calendars/);
-  assert.match(queries[1][1], /store_holiday_calendars\(status/);
+  assert.equal(queries[1][0], "store_holiday_calendars");
+  assert.match(queries[1][1], /holidays:store_holidays/);
   assert.equal((await server.loadHolidayReviews(2027)).available, false);
   assert.equal(await server.prepareHolidayManifest(2028, [], 1), "schema_unavailable");
   const dates = ["2028-01-01"];
@@ -556,7 +565,8 @@ test("official review route validates source, dates and role before calling the 
   ]) assert.equal((await post(invalid)).status, 400);
   assert.deepEqual(calls, []);
   assert.equal((await post({})).status, 409);
-  assert.deepEqual(calls[0], [2028, defaults.sourceUrl, defaults.publishedAt, defaults.dates, null, 1, null]);
+  assert.deepEqual(calls[0].slice(0, 7), [2028, defaults.sourceUrl, defaults.publishedAt, defaults.dates, null, 1, null]);
+  assert.deepEqual(calls[0][7], buildHolidayManifest(2028, "before2", "before").map(row => row.date));
   outcome = "difference";
   assert.deepEqual(await (await post({})).json(), { ok: true, outcome: "difference" });
   outcome = "schema_unavailable";
@@ -592,7 +602,7 @@ test("draft revision route validates roles, a future year and canonical options 
   assert.deepEqual(await (await route.POST(request({}))).json(), { ok: true, year: 2027 });
 });
 
-test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day BABA selection without statutory writes",
+test("BABA selection survives official review, reload and the attendance and payroll premium calculation",
   { skip: !process.env.PLAYWRIGHT_MODULE_PATH }, async () => {
     const db = new PGlite();
     let fixture;
@@ -609,6 +619,7 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
       await db.exec("set role service_role");
       const common = {
         "next/server": { NextResponse: { json: Response.json } },
+        "@/lib/store-settings/business-time-core": { isStoreDateKey },
         "@/lib/store-settings/holidays-data": holidayData,
         "@/lib/store-settings/vietnam-holiday-calendar": holidayCalendar,
         "@/lib/store-settings/server": { getStoreSettingsActor: async () => ({ actor: { id: 1 } }), canMutateStoreSettings: () => true },
@@ -617,9 +628,17 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
         "server-only": {}, "@/lib/store-settings/holidays-data": holidayData, "@/lib/store-settings/holidays-policy": policy,
         "@/lib/supabase/server": { supabaseServer: {
           async rpc(name, args) {
-            assert.equal(name, "store_save_baba_holiday_selection_v1");
-            const data = await query("select public.store_save_baba_holiday_selection_v1($1,$2::jsonb,$3,$4,$5) as result",
-              [args.p_year, JSON.stringify(args.p_selection), args.p_expected_revision, args.p_actor_user_id, args.p_create]);
+            const calls = {
+              store_save_baba_holiday_selection_v1: ["$1,$2::jsonb,$3,$4,$5",
+                [args.p_year, JSON.stringify(args.p_selection), args.p_expected_revision, args.p_actor_user_id, args.p_create]],
+              store_confirm_baba_holiday_calendar_v1: ["$1,$2,$3,$4::date[],$5,$6,$7::jsonb,$8::date[]",
+                [args.p_year, args.p_source_url, args.p_source_published_at, args.p_official_dates, args.p_expected_revision,
+                  args.p_actor_user_id, args.p_rows && JSON.stringify(args.p_rows), args.p_calculated_dates]],
+              store_toggle_baba_holiday_premium_v1: ["$1,$2,$3,$4", [args.p_year, args.p_date, args.p_selected, args.p_actor_user_id]],
+            };
+            assert.ok(Object.hasOwn(calls, name), name);
+            const [placeholders, values] = calls[name];
+            const data = await query(`select public.${name}(${placeholders}) as result`, values);
             return { data: data[0].result };
           },
           from(table) {
@@ -628,8 +647,10 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
               order() { return this; },
               async maybeSingle() {
                 assert.equal(table, "store_holiday_calendars");
-                const rows = await query(`select c.*,coalesce((select jsonb_agg(to_jsonb(h) order by h.holiday_date)
-                  from public.store_holidays h where h.calendar_year=c.year),'[]'::jsonb) as holidays
+                const rows = await query(`select c.*,coalesce((select jsonb_agg(to_jsonb(h) ||
+                  jsonb_build_object('store_holiday_operation_policies', to_jsonb(p)) order by h.holiday_date)
+                  from public.store_holidays h left join public.store_holiday_operation_policies p on p.holiday_id=h.id
+                  where h.calendar_year=c.year),'[]'::jsonb) as holidays
                   from public.store_holiday_calendars c where year=$1`, [year]);
                 return { data: rows[0] ?? null };
               },
@@ -644,7 +665,13 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
       });
       const endpoints = { ...common, "@/lib/store-settings/holidays-server": adapter };
       const prepare = load("app/api/admin/store-settings/holidays/prepare-year/route.ts", endpoints).POST;
-      const read = load("app/api/admin/store-settings/holidays/route.ts", endpoints).GET;
+      const review = load("app/api/admin/store-settings/holidays/review/route.ts", endpoints).POST;
+      const { GET: read, POST: toggle } = load("app/api/admin/store-settings/holidays/route.ts", endpoints);
+      const { GET: attendance } = load("app/api/attendance/holidays/route.ts", {
+        "@/lib/attendance/server-api": { requireAttendanceActor: async () => ({ ok: true }),
+          attendanceJson: (body, status) => Response.json(body, { status }) },
+        "@/lib/store-settings/holidays-server": adapter,
+      });
       fixture = await maintenanceFixture("app/(protected)/admin/settings/store/page.tsx", {
         "@/components/Container": "module.exports=({children})=>children;",
         "@/components/notifications/NotificationSettingsTab": "module.exports=()=>null;",
@@ -664,7 +691,8 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
           return { url, method: init?.method ?? "GET", body: init?.body };
         }, index);
         const req = new Request(new URL(wire.url, "https://example.test"), { method: wire.method, body: wire.body });
-        const resp = wire.method === "POST" ? await prepare(req) : await read(req);
+        const post = wire.url.endsWith("/prepare-year") ? prepare : wire.url.endsWith("/review") ? review : toggle;
+        const resp = wire.method === "POST" ? await post(req) : await read(req);
         assert.equal(resp.status, 200);
         const body = await resp.json();
         await page.evaluate(({ index, body }) => window.qa.requests[index].resolve(Response.json(body)), { index, body });
@@ -703,16 +731,100 @@ test("real holiday screen saves and reloads a 4-day Tet and 1-day National Day B
       assert.equal((await query(`select public.store_save_baba_holiday_selection_v1(
         2028,'{"rows":[],"premiumDates":[]}',null,1,true)->>'status' as status`))[0].status, "ok");
       const official = buildHolidayManifest(2027, "before2", "before");
-      assert.deepEqual(await query(`select public.store_confirm_baba_holiday_calendar_v1(
-        2027,'https://example.test/notice','2026-12-01',$1::date[],$2,1,$3::jsonb)->>'status' as status`,
-      [official.map(row => row.date), saved.calendar.revision, JSON.stringify(official)]), [{ status: "confirmed" }]);
+      const officialDates = official.map(row => row.date);
+      const monthRequest = new Request("https://example.test/attendance/holidays?month=2027-09");
+      assert.deepEqual((await (await attendance(monthRequest)).json()).holidays, []);
+      assert.deepEqual(await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09"), []);
+      const submitReview = async dates => {
+        const form = page.locator("#holiday-official-review form").last();
+        await form.locator('input[type="url"]').fill("https://example.test/notice");
+        await form.locator('input[type="date"]').fill("2026-12-01");
+        await form.locator("textarea").fill(dates.join("\n"));
+        await form.getByRole("button", { name: "비교 후 확인 기록" }).click();
+      };
+      await submitReview([...officialDates.slice(0, -1), "2027-12-01"]);
+      assert.deepEqual(await respond(5), { ok: true, outcome: "difference" });
+      const difference = await respond(6);
+      assert.equal(difference.review.reviews[0].outcome, "difference");
+      assert.deepEqual(difference.holidays, []);
+      await submitReview(officialDates);
+      assert.deepEqual(await respond(7), { ok: true, outcome: "confirmed" });
+      const confirmed = await respond(8);
+      assert.deepEqual(confirmed.calendar.babaSelection.premiumDates, ["2027-01-01", "2027-09-03"]);
+      assert.deepEqual(confirmed.review.reviews.map(row => row.outcome), ["confirmed", "difference"]);
       assert.deepEqual((await query("select holiday_date::text as date from public.store_holidays where calendar_year=2027 order by holiday_date"))
-        .map(row => row.date), official.map(row => row.date));
-      assert.deepEqual(await query(`select h.holiday_date::text as date from public.store_holiday_operation_policies p
-        join public.store_holidays h on h.id=p.holiday_id where h.calendar_year=2027`), [{ date: "2027-01-01" }]);
-      assert.deepEqual(await query("select status from public.store_holiday_calendars where year=2027"), [{ status: "confirmed" }]);
+        .map(row => row.date), officialDates);
+      const attendanceDates = (await (await attendance(monthRequest)).json()).holidays;
+      assert.deepEqual(attendanceDates.map(row => [row.holidayDate, row.internalPayMultiplier, row.isPaidHoliday]),
+        [["2027-09-03", 2, false]]);
+      const premiums = await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09");
+      assert.deepEqual(premiums.map(row => [row.holidayDate, row.effectivePayMultiplier, row.id]), [["2027-09-03", 2, null]]);
+      const computed = calculateSelectionPayroll(premiums);
+      assert.deepEqual(computed.items.filter(row => row.category === "holiday_work_premium")
+        .map(row => [row.businessDate, row.amount, row.sourceSnapshot.holidayId]), [["2027-09-03", 500_000, null]]);
+      const savedSnapshot = JSON.stringify(computed);
+      await page.getByTestId("holiday-policy-toggle").click();
+      const switcher = page.getByTestId("holiday-policy-body").getByRole("button", { name: /^09\/03/ });
+      assert.equal(await switcher.getAttribute("aria-pressed"), "true");
+      await switcher.click();
+      assert.equal((await respond(9)).selected, false);
+      const off = await respond(10);
+      assert.equal(off.calendar.revision, confirmed.calendar.revision);
+      assert.equal(off.calendar.needsReview, false);
+      assert.deepEqual(off.calendar.babaSelection.premiumDates, ["2027-01-01"]);
+      assert.deepEqual((await (await attendance(monthRequest)).json()).holidays, []);
+      assert.equal(calculateSelectionPayroll(await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09"))
+        .items.some(row => row.category === "holiday_work_premium"), false);
+      assert.equal(JSON.stringify(computed), savedSnapshot);
+      await switcher.click();
+      assert.equal((await respond(11)).selected, true);
+      assert.equal((await respond(12)).calendar.revision, confirmed.calendar.revision);
+      assert.equal((await (await attendance(monthRequest)).json()).holidays[0].holidayDate, "2027-09-03");
     } finally {
       await fixture?.close();
       await db.close();
     }
   });
+
+function calculateSelectionPayroll(policies) {
+  const requirePackage = createRequire(import.meta.url);
+  const modules = new Map();
+  function local(file) {
+    if (modules.has(file)) return modules.get(file).exports;
+    const module = { exports: {} };
+    modules.set(file, module);
+    const compiled = ts.transpileModule(readFileSync(file, "utf8"), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    new Function("require", "module", "exports", compiled)(name => {
+      if (name === "server-only" || name === "@/lib/supabase/server") return {};
+      if (name.startsWith("@/") || name.startsWith(".")) {
+        const path = name.startsWith("@/") ? name.slice(2) : resolve(dirname(file), name);
+        return local(resolve(path.endsWith(".ts") ? path : path + ".ts"));
+      }
+      return requirePackage(name);
+    }, module, module.exports);
+    return module.exports;
+  }
+  const { calculatePayrollBatch } = local(resolve("lib/payroll/monthly-run.ts"));
+  const dates = ["2027-09-02", "2027-09-03"];
+  return calculatePayrollBatch({
+    month: "2027-09", dates,
+    users: [{ id: 1, name: "Isolated employee", username: "fixture", role: "staff", is_active: true,
+      hire_date: "2025-11-13", is_system_account: false, payroll_eligible_override: true, level_program_enabled: false }],
+    attendance: dates.map((date, index) => ({ id: index + 1, user_id: 1, status: "done", work_date: date,
+      check_in_at: `${date}T09:00:00+07:00`, check_out_at: `${date}T18:00:00+07:00`,
+      approval_status: "approved", late_minutes: 0, early_leave_minutes: 0, work_minutes: 540 })),
+    contracts: [{ id: 1, userId: 1, payType: "daily", calculationBasis: "minute", baseSalary: 500_000, fixedRaiseAmount: 0,
+      standardWorkdays: 26, standardMinutesPerDay: 540, timeBlockMinutes: 1, roundingMode: "none",
+      lateAdjustmentMode: "separate", earlyLeaveAdjustmentMode: "separate", overtimeMode: "requires_approval",
+      paidLeaveMode: "unpaid", effectiveFrom: "2026-01-01", effectiveTo: null, revision: 1 }],
+    schedules: [{ id: 1, userId: 1, startTime: "09:00", endTime: "18:00", unpaidBreakMinutes: 0,
+      effectiveFrom: "2026-01-01", effectiveTo: null, revision: 1 }],
+    lateNormalizedRecordIds: new Set(), settingsByDate: new Map(), extraWorkSettingsByDate: new Map(),
+    holidayPremiumByDate: new Map(policies.map(row => [row.holidayDate, row])),
+    decisionsByAttendanceId: new Map(), insuranceVersionsByUser: new Map(),
+    insuranceGlobal: { employeeRateBp: 0, employerRateBp: 0, directorEnabled: false },
+    penaltySettings: { lateMajorThresholdMinutes: 20, lateMinorPenaltyMinutes: 60, lateMajorPenaltyRateBp: 5000, unauthorizedAbsencePenaltyDays: 3 },
+  })[0];
+}

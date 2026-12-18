@@ -99,7 +99,7 @@ test("[scenario 1] selected-date header uses one wrapping row with the localized
   );
   assert.match(detailBlock, /<div style=\{selectedDateHeaderStyle\}>/);
   assert.match(detailBlock, /\{selectedHoliday && \(/);
-  assert.match(detailBlock, /<span style=\{selectedHolidayBadgeStyle\}>\{copy\.holidayPremiumNotice\}<\/span>/);
+  assert.match(detailBlock, /<span style=\{selectedHolidayBadgeStyle\}>\{selectedHoliday\.id === null[\s\S]*?: copy\.holidayPremiumNotice\}<\/span>/);
   assert.doesNotMatch(detailBlock, /selectedHoliday\.nameKo|selectedHoliday\.nameVi|holidayNoticeStyle|holidayPremiumLineStyle/);
 });
 

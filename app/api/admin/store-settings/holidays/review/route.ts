@@ -34,10 +34,11 @@ export async function POST(request: Request) {
     const { tetOption, nationalDayOption } = matchVietnamHolidayDates(year,
       dates.filter(date => choices.tetOptions.some(option => option.dates.includes(date))),
       dates.filter(date => choices.nationalDayOptions.some(option => option.dates.includes(date))));
-    const candidate = tetOption && nationalDayOption ? buildHolidayManifest(year, tetOption, nationalDayOption) : [];
-    const officialRows = candidate.length === dates.length && candidate.every(row => dates.includes(row.date))
+    const candidate = buildHolidayManifest(year, tetOption ?? "before2", nationalDayOption ?? "before");
+    const officialRows = tetOption && nationalDayOption && candidate.length === dates.length && candidate.every(row => dates.includes(row.date))
       ? candidate : null;
-    const result = await reviewHolidayCalendar(year, url.href, publishedAt, dates, revision, auth.actor.id, officialRows);
+    const result = await reviewHolidayCalendar(year, url.href, publishedAt, dates, revision, auth.actor.id,
+      officialRows, candidate.map(row => row.date));
     switch (result) {
       case "confirmed":
       case "difference":

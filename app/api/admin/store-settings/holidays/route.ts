@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
-import { loadHolidayCalendar, loadHolidayReviews, toggleHolidayOperationPolicy } from "@/lib/store-settings/holidays-server";
+import { loadHolidayCalendar, loadHolidayReviews, toggleBabaHolidayPremium, toggleHolidayOperationPolicy } from "@/lib/store-settings/holidays-server";
 import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
+import { isStoreDateKey } from "@/lib/store-settings/business-time-core";
 
 // 매장 공휴일 관리 — store_setting_versions와 독립된 모듈이므로 기존
 // /api/admin/store-settings에 합치지 않고 별도 route로 둔다. 인증/mutate 권한은
@@ -53,6 +54,21 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: false, code: "FORBIDDEN" }, { status: 403 });
     }
     const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+    if (body && (Object.hasOwn(body, "date") || Object.hasOwn(body, "year"))) {
+      const { year, date, selected } = body;
+      if (Object.keys(body).some(key => !["year", "date", "selected"].includes(key)) ||
+        typeof year !== "number" || !isValidYear(year) || year < FIRST_EXPLICIT_HOLIDAY_YEAR ||
+        !isStoreDateKey(date) || typeof date !== "string" || !date.startsWith(`${year}-`) || typeof selected !== "boolean") {
+        return NextResponse.json({ ok: false, code: "INVALID_HOLIDAY_REQUEST" }, { status: 400 });
+      }
+      const status = await toggleBabaHolidayPremium(year, date, selected, auth.actor.id);
+      if (status !== "ok") {
+        const httpStatus = status === "schema_unavailable" ? 503 : status === "forbidden" ? 403
+          : status === "not_found" ? 404 : 400;
+        return NextResponse.json({ ok: false, code: status.toUpperCase() }, { status: httpStatus });
+      }
+      return NextResponse.json({ ok: true, year, date, selected }, { headers: { "Cache-Control": "no-store" } });
+    }
     const allowedKeys = new Set(["holidayId", "selected"]);
     const holidayId = Number(body?.holidayId);
     const selected = body?.selected;

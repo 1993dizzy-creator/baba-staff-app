@@ -59,7 +59,7 @@ function regularExtraWork(raw: PayrollRunEmployeeInput): PayrollSourceExtraWorkI
 }
 
 function holidayWorkPremium(raw: PayrollRunEmployeeInput): PayrollSourceHolidayWorkPremiumItem[] {
-  return raw.items.filter(item=>item.category==="holiday_work_premium"&&item.direction==="addition").map(item=>({businessDate:item.businessDate??String(item.sourceSnapshot.holidayDate??""),holidayId:Number(item.sourceSnapshot.holidayId),holidayCode:String(item.sourceSnapshot.holidayCode??""),holidayGroup:String(item.sourceSnapshot.holidayGroup??""),internalPayMultiplier:item.sourceSnapshot.internalPayMultiplier==null?null:Number(item.sourceSnapshot.internalPayMultiplier),effectiveMultiplier:Number(item.sourceSnapshot.effectiveMultiplier),premiumCalculationBaseAmount:Number(item.sourceSnapshot.premiumCalculationBaseAmount),premiumAmount:item.amount}));
+  return raw.items.filter(item=>item.category==="holiday_work_premium"&&item.direction==="addition").map(item=>({businessDate:item.businessDate??String(item.sourceSnapshot.holidayDate??""),holidayId:item.sourceSnapshot.holidayId===null?null:Number(item.sourceSnapshot.holidayId),holidayCode:String(item.sourceSnapshot.holidayCode??""),holidayGroup:String(item.sourceSnapshot.holidayGroup??""),internalPayMultiplier:item.sourceSnapshot.internalPayMultiplier==null?null:Number(item.sourceSnapshot.internalPayMultiplier),effectiveMultiplier:Number(item.sourceSnapshot.effectiveMultiplier),premiumCalculationBaseAmount:Number(item.sourceSnapshot.premiumCalculationBaseAmount),premiumAmount:item.amount}));
 }
 
 function buildEmployee(input:{overview:ExportOverview;employee:PayrollOverviewEmployee;raw:PayrollRunEmployeeInput;meal:MealReference["currentByUser"][number]|null}):PayrollSourceEmployee{

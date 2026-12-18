@@ -45,7 +45,7 @@ export type PayrollSourceExtraWorkItem = {
 
 export type PayrollSourceHolidayWorkPremiumItem = {
   businessDate: string;
-  holidayId: number;
+  holidayId: number | null;
   holidayCode: string;
   holidayGroup: string;
   internalPayMultiplier: number | null;

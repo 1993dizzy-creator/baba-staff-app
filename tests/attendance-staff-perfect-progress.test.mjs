@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
-import * as holidayPolicy from "../lib/store-settings/holidays-policy.ts";
 import { createHash } from "node:crypto";
 import { isAttendanceAdminRole, resolveAttendanceRecordsPolicy } from "../lib/attendance/api-policy.ts";
 import { evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed } from "../lib/attendance/monthly-standing.ts";
@@ -65,7 +64,7 @@ function standingLoader({ records = [], normalizedIds = [], period = getPayrollO
       payrollMonthDates: (month) => Array.from({ length: 31 }, (_, i) => `${month}-${String(i + 1).padStart(2, "0")}`) },
     "@/lib/payroll/store-setting-timeline": { resolvePayrollAttendancePolicyByDate: () => new Map() },
     "@/lib/store-settings/business-time-adapter-core": { resolveStoreClosedByDate: () => new Map() },
-    "@/lib/store-settings/holidays-policy": holidayPolicy,
+    "@/lib/store-settings/holidays-server": { loadHolidaysForMonth: async () => [] },
   });
   return { load: async (staffCurrent = true) => (await loadMonthlyAttendanceStandings("2026-10", { staffCurrent })).standings.get(1), queries };
 }

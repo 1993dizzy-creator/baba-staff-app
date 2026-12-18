@@ -65,7 +65,7 @@ type Feedback = {
 // "이 날짜는 법정공휴일이다"만 의미하며, 휴무 자동 생성·승인 자동 변경·급여 가산
 // 등 어떤 부수효과도 갖지 않는다.
 type Holiday = {
-  id: number;
+  id: number | null;
   holidayDate: string;
   holidayCode: string;
   nameKo: string;
@@ -1028,7 +1028,9 @@ function AttendanceLeaveCalendar() {
               {(selectedHoliday || selectedBirthdayUsers.length > 0) && (
                 <span style={selectedDateIndicatorsStyle}>
                   {selectedHoliday && (
-                    <span style={selectedHolidayBadgeStyle}>{copy.holidayPremiumNotice}</span>
+                    <span style={selectedHolidayBadgeStyle}>{selectedHoliday.id === null
+                      ? (lang === "ko" ? "BABA 내부 수당 (200%)" : "Phụ cấp nội bộ BABA (200%)")
+                      : copy.holidayPremiumNotice}</span>
                   )}
                   {selectedHoliday && selectedBirthdayUsers.length > 0 ? <span>·</span> : null}
                   {selectedBirthdayUsers.length > 0 ? (

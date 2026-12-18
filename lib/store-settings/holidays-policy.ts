@@ -28,8 +28,6 @@ export type HolidayConfirmation = {
   updated_at?: string | null;
 };
 
-export const HOLIDAY_CONFIRMATION_COLUMNS = "status,source_url,source_published_at,confirmed_at,confirmed_by,updated_at";
-
 export function isOfficialHolidayCalendar(calendar: HolidayConfirmation | null | undefined) {
   return Boolean(calendar?.status === "confirmed" && calendar.source_url && calendar.source_published_at &&
     calendar.confirmed_at && calendar.confirmed_by);
@@ -42,10 +40,6 @@ export function holidayCalendarNeedsReview(calendar: HolidayConfirmation) {
 
 export function usesExplicitHolidaySelection(date: string | undefined) {
   return Boolean(date && Number(date.slice(0, 4)) >= FIRST_EXPLICIT_HOLIDAY_YEAR);
-}
-
-export function holidayConfirmationEmbed(year: number): string {
-  return year < FIRST_EXPLICIT_HOLIDAY_YEAR ? "" : `,store_holiday_calendars(${HOLIDAY_CONFIRMATION_COLUMNS})`;
 }
 
 // 그룹 크기는 "그 해에 실제로 존재하는 같은 holiday_group 날짜 수"다. 호출자가
