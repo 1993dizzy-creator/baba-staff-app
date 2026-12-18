@@ -101,7 +101,7 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
     closeSync(serverLog);
     const origin = `http://127.0.0.1:${port}`;
     for (let n = 0; n < 200; n++) { try { if ((await fetch(origin + '/login')).ok) break; } catch {} await new Promise(resolve => setTimeout(resolve, 50)); }
-    const { chromium } = await import(pathToFileURL(path.resolve('.local/browser-qa/node_modules/playwright/index.mjs')).href);
+    const { chromium } = await import(pathToFileURL(path.resolve(process.env.PLAYWRIGHT_MODULE_PATH || '.local/browser-qa/node_modules/playwright', 'index.mjs')).href);
     browser = await chromium.launch({ channel: 'chrome', headless: true });
     const errors = []; const consoleErrors = [];
     const NAMES = { [U.owner]: ['Owner A', 'owner'], [U.master]: ['Master B', 'master'], [U.leaderBar]: ['Leader Bar', 'leader'] };
@@ -139,7 +139,7 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
         assert.match(await area(page, 'SALES').getByTestId('notification-area-summary').textContent(), new RegExp(copy.areaEmpty));
         assert.match(await area(page, 'ATT').getByTestId('notification-area-summary').textContent(), new RegExp(copy.areaTypes.replace('{n}', '1')));
         // Test-only types without an area are listed apart and marked as never pushed.
-        await page.getByTestId('notification-area-unmapped').getByText(copy.unmappedNote).waitFor();
+        await page.getByTestId('notification-area-unmapped').getByText(copy.unmappedNote, { exact: true }).waitFor();
         await fits(page, `layout-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `areas-${lang}-${width}.png`), fullPage: true });
         await area(page, 'INV').getByTestId('notification-area-toggle').click();
@@ -158,27 +158,27 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       const { page, context } = await open(U.owner);
       await area(page, 'INV').getByTestId('notification-area-toggle').click();
       const card = page.getByTestId(`notification-type-${POS}`);
-      assert.equal(await card.getByTestId('notification-push-paused').count(), 0);
+      await card.getByTestId('notification-push-effective').getByText(copy.pushEligible, { exact: false }).waitFor();
       await scopeSwitch(page, 'ALL').click();
-      await page.getByTestId('notification-push-all').getByText(copy.scopeSaved).waitFor();
+      await page.getByTestId('notification-push-all').getByText(copy.saved).waitFor();
       assert.equal(await scopeSwitch(page, 'ALL').getAttribute('aria-checked'), 'false');
       assert.equal((await scopeDb('ALL')).push_enabled, false);
-      await card.getByTestId('notification-push-paused').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
-      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.pushPausedShort));
+      await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
+      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.pushPausedByAll));
       await card.getByTestId('notification-details-toggle').click();
-      assert.equal(await card.getByRole('checkbox', { name: copy.push }).isChecked(), true, 'the type keeps its own push ON');
-      await card.getByText(copy.pushPausedNote, { exact: false }).waitFor();
+      assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isChecked(), true, 'the type keeps its own push ON');
+      await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
       await page.screenshot({ path: path.join(shots, 'paused-all-ko-390.png'), fullPage: true });
       await scopeSwitch(page, 'ALL').click();
-      await page.getByTestId('notification-push-all').getByText(copy.scopeSaved).waitFor();
+      await page.getByTestId('notification-push-all').getByText(copy.saved).waitFor();
       await scopeSwitch(page, 'INV').click();
-      await area(page, 'INV').getByText(copy.scopeSaved).waitFor();
+      await area(page, 'INV').getByText(copy.saved).waitFor();
       assert.equal((await scopeDb('INV')).push_enabled, false);
-      await card.getByTestId('notification-push-paused').getByText(copy.pushPausedByArea, { exact: false }).waitFor();
-      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.pushOff));
+      await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByArea, { exact: false }).waitFor();
+      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(`${copy.savedPush} ${copy.off}`));
       await scopeSwitch(page, 'INV').click();
-      await area(page, 'INV').getByText(copy.scopeSaved).waitFor();
-      assert.equal(await card.getByTestId('notification-push-paused').count(), 0);
+      await area(page, 'INV').getByText(copy.saved).waitFor();
+      await card.getByTestId('notification-push-effective').getByText(copy.pushEligible, { exact: false }).waitFor();
       assert.deepEqual(await policyDb(), before, 'per-type policy untouched by every upper change');
       assert.deepEqual([(await scopeDb('ALL')).revision, (await scopeDb('INV')).revision], [3, 3]);
       await context.close();
@@ -213,8 +213,8 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
           await area(page, 'INV').getByTestId('notification-area-toggle').click();
           const card = page.getByTestId(`notification-type-${POS}`);
           await card.waitFor();
-          assert.equal(await card.getByTestId('notification-push-paused').count(), 0, 'no pause claim without the 04A DB');
-          assert.equal(await page.getByTestId('notification-area-unmapped').getByText(copy.unmappedNote).count(), 0);
+          await card.getByTestId('notification-push-effective').getByText(copy.pushUnknown, { exact: false }).waitFor();
+          assert.equal(await page.getByTestId('notification-area-unmapped').getByText(copy.unmappedNote, { exact: true }).count(), 0);
           await fits(page, `no04a-${lang}`);
           await page.screenshot({ path: path.join(shots, `no04a-${lang}-390.png`), fullPage: true });
           if (lang === 'ko') {

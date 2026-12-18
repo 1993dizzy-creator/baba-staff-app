@@ -46,6 +46,21 @@ const AREA_ICONS: Record<string, string> = {
   ALL: "📣", SALES: "🧾", LEDGER: "📒", INV: "📦", PARTNER: "🤝", PAYROLL: "💵", ATT: "🗓️", STAFF: "👥", BAR: "🍸", STORE: "🏪", AUTH: "🔐",
 };
 const REQUEST_TIMEOUT_MS = 20_000;
+async function requestSettings(url: string, owner: AbortSignal, options?: RequestInit) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  owner.addEventListener("abort", abort, { once: true });
+  if (owner.aborted) abort();
+  const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { ...options, cache: "no-store", signal: controller.signal });
+    return { response, json: await response.json().catch(() => null) };
+  } finally {
+    clearTimeout(timer);
+    owner.removeEventListener("abort", abort);
+  }
+}
+
 const NOT_INSTALLED: NotificationPushScopes = { available: false, reason: "not_installed" };
 
 const toDraft = (type: NotificationTypePolicy): Draft => ({
@@ -119,6 +134,9 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const stale = useRef(false);
   const lifecycle = useRef<AbortController | null>(null);
   const [readIssue, setReadIssue] = useState(false);
+  const [awaitingRevision, setAwaitingRevision] = useState(false);
+  const [scopeReadFailed, setScopeReadFailed] = useState(false);
+  const saveBlocked = readIssue || awaitingRevision;
   const [refreshing, setRefreshing] = useState(false);
   const busy = saving !== null || scopeSaving !== null || refreshing;
 
@@ -129,10 +147,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     reading.current = true;
     setRefreshing(true);
     try {
-      const response = await fetch("/api/admin/notification-settings", {
-        cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-      });
-      const json = await response.json().catch(() => null);
+      const { response, json } = await requestSettings("/api/admin/notification-settings", signal);
       if (!active()) return;
       if (response.status === 401 || response.status === 403) { setState("forbidden"); return; }
       if (response.ok && json?.ok === true && json.available === false && !pending.current) {
@@ -144,16 +159,22 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       const nextSaved = Object.fromEntries(nextTypes.map((type) => [type.code, toDraft(type)]));
       const previousSaved = savedRef.current;
       const scopes = json.pushScopes as NotificationPushScopes | undefined;
-      const nextScopes = scopes && (scopes.available === false || (
+      const nextScopes: NotificationPushScopes = scopes && (scopes.available === false || (
         Array.isArray(scopes.scopes) && Array.isArray(scopes.typeAreas) && Array.isArray(scopes.audit)
-      )) ? scopes : NOT_INSTALLED;
+      )) ? scopes : { available: false, reason: "failed" };
+      const scopeFailed = !nextScopes.available && nextScopes.reason === "failed";
       const check = pending.current;
       const nextScope = check?.target.kind === "scope" && nextScopes.available
         ? nextScopes.scopes.find((scope) => scope.code === check.target.code)
         : undefined;
       const target = check?.target;
       const currentType = target?.kind === "type" ? nextSaved[target.code] : undefined;
-      const comparable = target?.kind === "type" ? !!currentType : !!nextScope;
+      const expectedRevision = target?.kind === "type" ? target.draft.baseRevision : target?.scope.revision;
+      const observedRevision = target?.kind === "type" ? currentType?.baseRevision : nextScope?.revision;
+      const comparable = typeof observedRevision === "number";
+      // The original PUT may still win CAS after a read of its starting revision.
+      const waiting = check?.outcome === "unknown" && expectedRevision !== undefined
+        && comparable && observedRevision <= expectedRevision;
       const matches = target?.kind === "type" ? sameSettings(target.draft, currentType)
         : target?.kind === "scope" && nextScope?.pushEnabled === target.enabled;
 
@@ -161,7 +182,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       setTypes(nextTypes);
       setStaff(Array.isArray(json.staff) ? json.staff : []);
       setAudit(Array.isArray(json.audit) ? json.audit : []);
-      setPushScopes(nextScopes);
+      setScopeReadFailed(scopeFailed);
+      setPushScopes((previous) => scopeFailed && previous.available ? previous : nextScopes);
       setSaved(nextSaved);
       setDrafts((current) => {
         const next = { ...current };
@@ -174,10 +196,11 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         }
         return next;
       });
-      stale.current = !!check && !comparable;
-      setReadIssue(stale.current);
+      stale.current = !!check && (!comparable || waiting);
+      setReadIssue(!!check && !comparable);
+      setAwaitingRevision(waiting);
       setState("ready");
-      if (check && comparable) {
+      if (check && comparable && !waiting) {
         pending.current = null;
         const ok = !!matches && check.outcome !== "conflict";
         const message: SaveMessage = { ok, key: check.outcome === "conflict"
@@ -220,7 +243,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     const draft = target.kind === "type" ? target.draft : undefined;
     const confirmed = savedRef.current[target.code];
     if (draft && (!confirmed || sameSettings(draft, confirmed) || draft.baseRevision !== confirmed.baseRevision)) return;
-    if (target.kind === "scope" && target.scope.pushEnabled === target.enabled) return;
+    if (target.kind === "scope" && (scopeReadFailed || target.scope.pushEnabled === target.enabled)) return;
 
     const settingType = target.kind === "type";
     const revision = target.kind === "type" ? target.draft.baseRevision : target.scope.revision;
@@ -240,18 +263,16 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     try {
       let outcome: PendingSave["outcome"] = "unknown";
       try {
-        const response = await fetch(settingType ? "/api/admin/notification-settings" : "/api/admin/notification-settings/push-scope", {
+        const { response, json } = await requestSettings(
+          settingType ? "/api/admin/notification-settings" : "/api/admin/notification-settings/push-scope", signal, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          cache: "no-store",
-          signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
           body: JSON.stringify(target.kind === "type" ? {
             typeCode: target.code, expectedRevision: revision, enabled: target.draft.enabled, inAppEnabled: target.draft.inAppEnabled,
             ...(typeof target.draft.pushEnabled === "boolean" ? { pushEnabled: target.draft.pushEnabled } : {}),
             rules: { groups: target.draft.groups, userIds: target.draft.userIds },
           } : { scope: target.code, expectedRevision: revision, pushEnabled: target.enabled }),
         });
-        const json = await response.json().catch(() => null);
         if (!active()) return;
         if (response.ok && json?.ok === true && Number.isInteger(json.revision) && json.revision > revision
           && (target.kind === "type" || json.pushEnabled === target.enabled)) {
@@ -324,7 +345,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const effectivePush = (type: NotificationTypePolicy) => {
     if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
     if (typeof type.pushEnabled !== "boolean") return t.pushPending;
-    if (readIssue || !pushScopes.available) return t.pushUnknown;
+    if (readIssue || awaitingRevision || scopeReadFailed || !pushScopes.available) return t.pushUnknown;
     const area = areaOfType(type.code);
     if (!area) return t.unmappedNote;
     const areaScope = scopeOf(area);
@@ -394,7 +415,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                         <span style={styles.summaryOff}>{conditionText}</span>
                       </>
                     )}
-                    {!open ? <span style={styles.delivery}> · {delivery}</span> : null}
+                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective"> · {delivery}</span> : null}
                   </span>
                 </span>
                 <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
@@ -608,11 +629,11 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 </span>
                 <span style={styles.actions}>
                   {dirty ? (
-                    <button type="button" style={styles.secondary} disabled={busy || readIssue} onClick={() => discard(type.code)}>
+                    <button type="button" style={styles.secondary} disabled={busy || saveBlocked} onClick={() => discard(type.code)}>
                       {t.discard}
                     </button>
                   ) : null}
-                  <button type="button" style={styles.primary} disabled={busy || readIssue || !dirty || draft.baseRevision !== saved[type.code]?.baseRevision} onClick={() => void persist({ kind: "type", code: type.code, draft })}>
+                  <button type="button" style={styles.primary} disabled={busy || saveBlocked || !dirty || draft.baseRevision !== saved[type.code]?.baseRevision} onClick={() => void persist({ kind: "type", code: type.code, draft })}>
                     {saving === type.code ? t.saving : t.save}
                   </button>
                 </span>
@@ -634,7 +655,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     const busy = scopeSaving === code;
     return (
       <NotificationSwitch on={on} aria-label={label} aria-busy={busy}
-        disabled={!scope || saving !== null || scopeSaving !== null || refreshing || readIssue}
+        disabled={!scope || saving !== null || scopeSaving !== null || refreshing || saveBlocked || scopeReadFailed}
         data-testid={`push-scope-switch-${code}`}
         onClick={() => { if (scope) void persist({ kind: "scope", code, scope, enabled: !on }); }} />
     );
@@ -657,9 +678,10 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
 
   return (
     <section>
-      {readIssue ? (
+      {readIssue || awaitingRevision || scopeReadFailed ? (
         <div style={styles.errorBox} role="alert">
-          <span>{t.saveReadFailed}</span>
+          <span>{readIssue ? t.saveReadFailed : awaitingRevision ? t.saveAwaitingRevision
+            : pushScopes.available ? t.scopeReadRetained : t.scopeFailed}</span>
           <button type="button" style={styles.secondary} disabled={busy} onClick={() => void load()}>{t.retryRead}</button>
         </div>
       ) : null}
@@ -674,7 +696,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
           </div>
           {scopeSwitch("ALL", t.allPushTitle)}
         </div>
-        {!pushScopes.available ? (
+        {!pushScopes.available && !scopeReadFailed ? (
           <p style={styles.scopeNotice} data-testid="push-scope-unavailable">
             {pushScopes.reason === "failed" ? t.scopeFailed : t.scopePending}
           </p>
@@ -689,8 +711,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const scope = scopeOf(area);
         const status = !scope ? t.pushUnknown : [
           `${t.savedPush} ${scope.pushEnabled ? t.on : t.off}`,
-          readIssue || !allScope ? t.pushUnknown : !scope.pushEnabled ? null
-            : !allScope.pushEnabled ? t.pushPausedByAll : areaTypes.length ? null : t.areaEmpty,
+          saveBlocked || scopeReadFailed || !allScope ? t.pushUnknown : !scope.pushEnabled ? null
+            : !allScope.pushEnabled ? t.pushPausedByAll : null,
         ].filter(Boolean).join(" · ");
         return (
           <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scope ? String(scope.pushEnabled) : "unknown"}>
@@ -706,7 +728,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 <span style={styles.headerText}>
                   <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
                   <span style={styles.summary} data-testid="notification-area-summary">
-                    {areaTypes.length ? `${t.areaTypes.replace("{n}", String(areaTypes.length))} · ` : ""}
+                    {areaTypes.length ? `${t.areaTypes.replace("{n}", String(areaTypes.length))} · ` : `${t.areaEmpty} · `}
                     {status}
                   </span>
                 </span>
