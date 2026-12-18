@@ -127,7 +127,7 @@ test("Vietnam first-of-month 00:00 through 02:59 belong to previous business mon
   }
   const page = readFileSync("app/(protected)/attendance/staff/page.tsx", "utf8");
   assert.match(page, /const businessDate = getBusinessDate\(\)/);
-  assert.match(page, /useMonthlyAttendanceSummary\(businessDate\.slice\(0, 7\), `\$\{businessDate\}:\$\{summaryRefreshKey\}`, true\)/);
+  assert.match(page, /useMonthlyAttendanceSummary\(\s*businessDate\.slice\(0, 7\),/);
 });
 
 function hookHarness() {
@@ -196,7 +196,7 @@ test("month rollover, read failure and remount never reuse a settled monthly Pro
 
 function staffRefreshKey(records, summaryRevision) {
   const page = readFileSync("app/(protected)/attendance/staff/page.tsx", "utf8");
-  const expression = page.slice(page.indexOf("const summaryRefreshKey ="), page.indexOf("const perfectSummary ="));
+  const expression = page.slice(page.indexOf("const summaryRefreshKey ="), page.indexOf("const recordsContext ="));
   return vm.runInNewContext(expression + ";summaryRefreshKey", { records, summaryRevision, useMemo: (fn) => fn() });
 }
 

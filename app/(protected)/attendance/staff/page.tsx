@@ -63,6 +63,10 @@ type LoginUser = {
 
 type StaffAttendanceResponse = { records: AttendanceRecord[]; summaryRevision: string };
 
+function staffRecordsContext(workDate: string, user: LoginUser | null) {
+  return JSON.stringify([workDate, user?.id, user?.role]);
+}
+
 function formatTime(value: string | null) {
   if (!value) return "-";
 
@@ -120,19 +124,26 @@ export default function AttendanceStaffPage() {
   const [users, setUsers] = useState<UserRow[]>([]);
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [summaryRevision, setSummaryRevision] = useState("");
+  const [readyRecordsContext, setReadyRecordsContext] = useState<string | null>(null);
+  const [loginUser, setLoginUser] = useState<LoginUser | null>(null);
   const businessDate = getBusinessDate();
   // Stable across identical polls; local mutations still invalidate immediately.
   const summaryRefreshKey = useMemo(() => JSON.stringify([
     summaryRevision,
     [...records].sort((a, b) => a.id - b.id),
   ]), [summaryRevision, records]);
-  const perfectSummary = useMonthlyAttendanceSummary(businessDate.slice(0, 7), `${businessDate}:${summaryRefreshKey}`, true);
+  const recordsContext = staffRecordsContext(businessDate, loginUser);
+  const perfectSummary = useMonthlyAttendanceSummary(
+    businessDate.slice(0, 7),
+    `${recordsContext}:${summaryRefreshKey}`,
+    true,
+    readyRecordsContext === recordsContext
+  );
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [usersLoadFailed, setUsersLoadFailed] = useState(false);
   const [recordsLoadFailed, setRecordsLoadFailed] = useState(false);
   const [retryBusy, setRetryBusy] = useState(false);
-  const [loginUser, setLoginUser] = useState<LoginUser | null>(null);
   const canManage = isAdmin(loginUser);
   const isMountedRef = useRef(true);
   const usersRequestRef = useRef<Promise<UserRow[]> | null>(null);
@@ -140,6 +151,7 @@ export default function AttendanceStaffPage() {
     new Map<string, Promise<StaffAttendanceResponse>>()
   );
   const recordsRequestSequenceRef = useRef(0);
+  const recordsContextRef = useRef<string | null>(null);
   const mutationInFlightRef = useRef(false);
 
   const [manualModal, setManualModal] = useState<{
@@ -227,7 +239,19 @@ export default function AttendanceStaffPage() {
 
   const fetchAttendanceRecords = useCallback(async () => {
     const workDate = getBusinessDate();
+    const user = getUser();
+    const context = staffRecordsContext(workDate, user);
+    if (recordsContextRef.current !== context) {
+      recordsContextRef.current = context;
+      recordsRequestsRef.current.clear();
+      setReadyRecordsContext(null);
+      setLoginUser(user);
+    }
     const requestSequence = ++recordsRequestSequenceRef.current;
+    const isCurrentRequest = () =>
+      isMountedRef.current &&
+      requestSequence === recordsRequestSequenceRef.current &&
+      context === staffRecordsContext(getBusinessDate(), getUser());
     let request = recordsRequestsRef.current.get(workDate);
 
     if (!request) {
@@ -247,20 +271,15 @@ export default function AttendanceStaffPage() {
 
     try {
       const recordData = await request;
-      if (
-        isMountedRef.current &&
-        requestSequence === recordsRequestSequenceRef.current
-      ) {
+      if (isCurrentRequest()) {
         setRecords(recordData.records);
         setSummaryRevision(recordData.summaryRevision);
+        setReadyRecordsContext(context);
         setRecordsLoadFailed(false);
       }
     } catch (error) {
       console.log("fetch attendance records error:", error);
-      if (
-        isMountedRef.current &&
-        requestSequence === recordsRequestSequenceRef.current
-      ) {
+      if (isCurrentRequest()) {
         setRecordsLoadFailed(true);
       }
     } finally {
@@ -297,8 +316,6 @@ export default function AttendanceStaffPage() {
 
   useEffect(() => {
     isMountedRef.current = true;
-    setLoginUser(getUser());
-
     void Promise.allSettled([fetchUsers(), fetchAttendanceRecords()]).finally(
       () => {
         if (isMountedRef.current) setIsLoading(false);
@@ -312,6 +329,10 @@ export default function AttendanceStaffPage() {
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === "baba_user" || event.key === null) void fetchAttendanceRecords();
+    };
+    window.addEventListener("storage", handleStorageChange);
 
     const pollingTimer = window.setInterval(() => {
       void fetchAttendanceRecords();
@@ -320,6 +341,7 @@ export default function AttendanceStaffPage() {
     return () => {
       isMountedRef.current = false;
       document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("storage", handleStorageChange);
       window.clearInterval(pollingTimer);
     };
   }, [fetchAttendanceRecords, fetchUsers]);

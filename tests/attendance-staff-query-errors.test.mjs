@@ -10,7 +10,7 @@ const copy={ko:{retry:'다시 시도',empty:'데이터 없음',users:'직원 목
 async function mount(page,lang) {
   await page.reload();
   await page.evaluate(lang=>{window.qa.lang=lang;window.fetch=(...args)=>window.qa.fetch(...args);window.mount();},lang);
-  await page.waitForFunction(()=>window.qa.requests.length===2);
+  await page.waitForFunction(()=>window.qa.requests.filter(r=>!r.url.includes('/monthly-summary')).length===2);
 }
 async function settle(page,kind,index,data,mode='success') {
   await page.evaluate(({kind,index,data,mode})=>{
@@ -22,6 +22,77 @@ async function settle(page,kind,index,data,mode='success') {
 }
 const users=(rows=[user])=>({ok:true,users:rows});
 const records=(rows=[])=>({ok:true,records:rows,summaryRevision:'fixture'});
+
+test('staff requests one initial monthly summary after a successful records response', options, async () => {
+  const stubs = { ...attendanceStubs };
+  delete stubs['@/components/attendance/useMonthlyAttendanceSummary'];
+  const f = await maintenanceFixture('app/(protected)/attendance/staff/page.tsx', stubs);
+  try {
+    for (const rows of [[record], []]) {
+      await mount(f.page, 'ko');
+      await settle(f.page, 'users', 0, users());
+      await settle(f.page, 'records', 0, records(rows));
+      await f.page.getByText(rows.length ? copy.ko.working : copy.ko.before, { exact: true }).waitFor();
+      await f.page.waitForFunction(() => window.qa.requests.some(r => r.url.includes('/monthly-summary') && !r.init.signal.aborted));
+      const requests = await f.page.evaluate(() => window.qa.requests.filter(r => r.url.includes('/monthly-summary')).map(r => r.url));
+      assert.deepEqual(requests, ['/api/attendance/monthly-summary?month=2026-10&scope=staff_current']);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test('monthly summary waits through initial retry and drops obsolete account, role and month requests', options, async () => {
+  const stubs = {
+    ...attendanceStubs,
+    '@/lib/supabase/auth': 'exports.getUser=()=>window.qa.user ?? {id:99,role:"owner"};exports.isAdmin=user=>user?.role==="owner";',
+    '@/lib/common/business-time': 'exports.getBusinessDate=()=>window.qa.date ?? "2026-10-01";',
+    '@/components/attendance/AttendancePerfectScoreBadge': 'module.exports=({show})=>show?"Fixture badge":null;',
+  };
+  delete stubs['@/components/attendance/useMonthlyAttendanceSummary'];
+  const f = await maintenanceFixture('app/(protected)/attendance/staff/page.tsx', stubs);
+  const { page } = f;
+  const count = kind => page.evaluate(kind => window.qa.requests.filter(r => r.url.includes('/' + kind)).length, kind);
+  const waitForCount = (kind, n) => page.waitForFunction(
+    ([kind, n]) => window.qa.requests.filter(r => r.url.includes('/' + kind)).length === n, [kind, n]
+  );
+  try {
+    await mount(page, 'ko');
+    await settle(page, 'users', 0, users());
+    await settle(page, 'records', 0, null, 'network');
+    const retry = page.getByRole('alert').getByRole('button');
+    await retry.waitFor();
+    assert.equal(await count('monthly-summary'), 0);
+    await retry.click();
+    await waitForCount('records', 2);
+    await settle(page, 'records', 1, records());
+    await waitForCount('monthly-summary', 1);
+
+    const changes = [
+      { user: { id: 100, role: 'owner' }, date: '2026-10-01' },
+      { user: { id: 100, role: 'staff' }, date: '2026-10-01' },
+      { user: { id: 100, role: 'staff' }, date: '2026-11-01' },
+    ];
+    for (const [index, change] of changes.entries()) {
+      await page.evaluate(({ user, date }) => {
+        Object.assign(window.qa, { user, date });
+        window.dispatchEvent(new StorageEvent('storage', { key: 'baba_user' }));
+      }, change);
+      await waitForCount('records', index + 3);
+      await page.waitForFunction(i => window.qa.requests.filter(r => r.url.includes('/monthly-summary'))[i].init.signal.aborted, index);
+      await settle(page, 'monthly-summary', index, { summaries: [{ userId: 1, perfectAttendanceCurrent: true }] });
+      assert.equal(await page.getByText('Fixture badge').count(), 0);
+      assert.equal(await count('monthly-summary'), index + 1);
+      await settle(page, 'records', index + 2, records());
+      await waitForCount('monthly-summary', index + 2);
+    }
+    assert.match(await page.evaluate(() => window.qa.requests.at(-1).url), /month=2026-11&scope=staff_current$/);
+    await settle(page, 'monthly-summary', 3, { summaries: [{ userId: 1, perfectAttendanceCurrent: true }] });
+    await page.getByText('Fixture badge').waitFor();
+  } finally {
+    await f.close();
+  }
+});
 
 test('staff distinguishes users-only, records-only and combined initial failures from empty results in KO/VI; retries recover',options,async()=>{
   const f=await maintenanceFixture('app/(protected)/attendance/staff/page.tsx',attendanceStubs);
