@@ -15,6 +15,7 @@ import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
 import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth";
 import { notificationHubText } from "@/lib/text/notifications";
 import { holidayGenerationHoldText } from "@/lib/text/work-banner";
+import { holidayGenerationHeld } from "@/lib/store-settings/holidays-data";
 import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
 import { WorkDetailLine, WorkDetailMore } from "./WorkDetailLine";
 import styles from "./WorkBanner.module.css";
@@ -331,14 +332,16 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       return { key, unconfirmed: true, work: { kind: "follow-up", title,
         description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
     }
-    const holidayHold = key === "holidays" && item.count > 0;
+    const holidayReview = key === "holidays" && item.holidayReview === true;
+    const holidayMissing = key === "holidays" && item.count > 0 && !holidayReview;
+    const holidayHold = holidayMissing && holidayGenerationHeld(read.result?.dates.holidayYear ?? 0);
     const href = key === "holidays" ? `/admin/settings/store?tab=holidays&year=${read.result?.dates.holidayYear}` : links[key];
     const showDetails = hub && key !== "holidays" && item.count > 0 && href;
     return { key, href, work: {
       kind: item.count === 0 || holidayHold ? "info" : "pending",
-      title: holidayHold
-        ? `${title} · ${read.result?.dates.holidayYear} · ${status.holidayHold}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
-        : title,
+      title: holidayMissing
+        ? `${title} · ${read.result?.dates.holidayYear}${holidayHold ? ` · ${status.holidayHold}` : ""}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
+        : holidayReview ? `${lang === "ko" ? "공휴일 공식 발표 확인 필요" : "Cần xác minh công bố ngày lễ"} · ${read.result?.dates.holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
       count: item.count, countSuffix: status.units[key],
       description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
       details: showDetails ? <>

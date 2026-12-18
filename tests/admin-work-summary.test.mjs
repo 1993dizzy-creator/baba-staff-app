@@ -67,10 +67,20 @@ test("role/part boundaries, failure isolation, seasonal transitions, and holiday
   api.tables.store_holiday_calendars = [{ year: 2027, country_code: "VN" }];
   assert.equal((await get()).holidays.status, "incomplete");
   api.tables.store_holidays = [{ id: 1, calendar_year: 2027 }];
+  const draft = await get();
+  assert.equal(draft.holidays.count, 1);
+  assert.equal(draft.holidays.holidayReview, true);
+  Object.assign(api.tables.store_holiday_calendars[0], {
+    status: "confirmed", source_url: "https://example.test/notice", source_published_at: "2026-12-01",
+    confirmed_by: 1, confirmed_at: at, updated_at: at,
+  });
   const ready = await get();
   assert.equal(ready.holidays.count, 0);
   assert.equal(ready.bar.status, "failed");
   assert.equal(ready.supplier.count, 1);
+  api.tables.store_holiday_calendars[0].updated_at = "2026-12-02T03:00:00+07:00";
+  assert.equal((await get()).holidays.holidayReview, true);
+  api.tables.store_holiday_calendars[0].updated_at = at;
   t.mock.timers.setTime(Date.parse("2026-12-31T23:59:59+07:00"));
   assert.equal((await get()).holidays.count, 0);
   t.mock.timers.tick(1000);
@@ -93,8 +103,11 @@ test("opt-in details reuse the four reads, keep exact totals and expose only per
     { id: 31, customer_name: "Customer", liquor_name: "Product", expires_at: null, status: "active" },
     { id: 32, customer_name: "Closed", liquor_name: "Product", expires_at: null, status: "closed" },
   ];
+  api.tables.store_holiday_calendars = [{ year: 2027, country_code: "VN" }];
+  api.tables.store_holidays = [{ id: 1, calendar_year: 2027 }];
   const response = await api.request(path + "?details=1");
-  const { work: details } = await response.json();
+  const payload = await response.json();
+  const { work: details } = payload;
   assert.equal(response.status, 200);
   assert.equal(details.supplier.count, 10);
   assert.equal(details.supplier.items.length, 8);
@@ -108,9 +121,31 @@ test("opt-in details reuse the four reads, keep exact totals and expose only per
   assert.deepEqual(details.bar.items, [
     { kind: "bar", id: 31, name: "Customer", product: "Product", expiresAt: null },
   ]);
+  assert.equal(details.holidays.count, 1);
+  assert.equal(details.holidays.holidayReview, true);
+  assert.equal(details.holidays.items, undefined);
   assert.equal(api.calls.length, 4);
   assert.ok(api.calls.every(call => call.rows <= 8));
   assert.deepEqual(api.rpcs, []);
+
+  const { parseAdminWorkSummary } = loadTs("lib/auth/admin-work-summary.ts", {
+    "@/lib/bar/keeping": await import("../lib/bar/keeping.ts"),
+    "@/lib/bar/permissions": await import("../lib/bar/permissions.ts"),
+    "@/lib/common/business-time": await import("../lib/common/business-time.ts"),
+    "./work-summary-details": await import("../lib/auth/work-summary-details.ts"),
+  });
+  const parsed = parseAdminWorkSummary(payload);
+  assert.deepEqual(parsed?.work, details);
+  const countsOnly = await (await api.request(path)).json();
+  assert.equal(parseAdminWorkSummary(countsOnly)?.work.holidays.holidayReview, true);
+  assert.equal(countsOnly.work.supplier.items, undefined);
+
+  payload.work.supplier.holidayReview = true;
+  payload.work.holidays.items = details.supplier.items.slice(0, 1);
+  const mismatched = parseAdminWorkSummary(payload);
+  assert.equal(mismatched?.work.supplier.holidayReview, undefined);
+  assert.equal(mismatched?.work.holidays.items, undefined);
+  assert.equal(mismatched?.work.holidays.holidayReview, true);
 
   const restricted = settingsApi({ actor: { id: 5, role: "leader", part: "bar" } });
   const body = await (await restricted.request(path + "?details=1")).json();

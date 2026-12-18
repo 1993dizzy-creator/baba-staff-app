@@ -31,9 +31,12 @@ import {
 } from "@/lib/store-settings/types";
 import { ui } from "@/lib/styles/ui";
 import {
-  FIXED_HOLIDAY_DEFINITIONS,
+  buildHolidayManifest,
+  FIRST_EXPLICIT_HOLIDAY_YEAR,
   getHolidayGroupLabel,
+  holidayGenerationHeld,
 } from "@/lib/store-settings/holidays-data";
+import type { HolidayReview, StoreHoliday, StoreHolidayCalendar } from "@/lib/store-settings/holidays-server";
 import { countHolidayGroupSizes, isBabaPremiumHoliday } from "@/lib/store-settings/holidays-policy";
 import {
   getVietnamHolidayChoices,
@@ -51,26 +54,11 @@ type ApiData = {
     audit: boolean;
   };
 };
-type StoreHoliday = {
-  id: number;
-  holidayDate: string;
-  holidayCode: string;
-  nameKo: string;
-  nameVi: string;
-  holidayGroup: string;
-  isPaidHoliday: boolean;
-  isEmployerSelected: boolean;
-  /** BABA 내부 운영 지침 배율(매장 영업 + 200% 적용) — 법정 지급률이 아니다. null이면 미적용. */
-  internalPayMultiplier: number | null;
-};
-type StoreHolidayCalendar = {
-  year: number;
-  countryCode: string;
-};
 type HolidaysApiData = {
   year: number;
   calendar: StoreHolidayCalendar | null;
   holidays: StoreHoliday[];
+  review?: { available: boolean; reviews: HolidayReview[] };
   capabilities: { mutate: boolean };
 };
 
@@ -1181,12 +1169,10 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const unavailableText = (target: number) => t.holidayYearUnavailable.replace("{year}", String(target));
 
   const holidays = data?.holidays ?? [];
+  const explicitSelection = year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
   // 200% 적용 여부(effective)는 holidays-policy.ts의 공통 함수로만 판정한다 —
   // 근태 API(loadHolidaysForMonth)와 다른 기준으로 재구현하지 않는다.
   const groupSizes = countHolidayGroupSizes(holidays);
-  // 같은 holiday_group이 2일 이상인 것만 개별 선택 UI를 만든다(1일짜리는 상단
-  // 목록에만 표시되고 자동 200%다 — 선택/해제 대상이 아니다). holiday_group 순서는
-  // store_holidays.id insert 순서를 그대로 따르므로 날짜순 정렬만 다시 맞춘다.
   const selectableGroups: Array<{ group: string; label: string; items: StoreHoliday[] }> = [];
   {
     const byGroup = new Map<string, StoreHoliday[]>();
@@ -1196,7 +1182,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
       byGroup.set(holiday.holidayGroup, list);
     }
     for (const [group, items] of byGroup) {
-      if (items.length < 2) continue;
+      if (!explicitSelection && items.length < 2) continue;
       const sorted = [...items].sort((a, b) => a.holidayDate.localeCompare(b.holidayDate));
       const fallbackName = props.lang === "vi" ? sorted[0].nameVi : sorted[0].nameKo;
       selectableGroups.push({
@@ -1209,7 +1195,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
 
   const selectedCount = selectableGroups.reduce(
     (count, groupEntry) =>
-      count + groupEntry.items.filter((holiday) => isBabaPremiumHoliday(holiday, groupEntry.items.length)).length,
+      count + groupEntry.items.filter((holiday) => holiday.internalPayMultiplier === 2).length,
     0
   );
 
@@ -1218,7 +1204,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
       {reminderActive && reminderData ? (
         <WorkBanner lang={props.lang} kind={reminderData.capabilities.mutate ? "pending" : "info"}
           title={t.reminderTitle.replace("{year}", String(reminderData.year))}
-          description={nextYear !== year ? holidayGenerationHoldText[props.lang] : undefined}
+          description={nextYear !== year && holidayGenerationHeld(reminderData.year) ? holidayGenerationHoldText[props.lang] : undefined}
           action={reminderData.capabilities.mutate ? (
             <button type="button" style={styles.smallPrimary} onClick={() => {
               selectYear(reminderData.year);
@@ -1284,12 +1270,12 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
               {year}
               {t.notPreparedSuffix}
             </p> : null}
-            <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p>
+            {holidayGenerationHeld(year) ? <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p> : null}
             {canMutate ? (
-              <button type="button" style={ui.button} onClick={() => setPrepareOpen(year)} aria-describedby={holdNoticeId}>
-                {t.prepareButtonPrefix}
-                {year}
-                {t.prepareButtonSuffix}
+              <button type="button" style={ui.button} onClick={() => setPrepareOpen(year)}
+                aria-describedby={holidayGenerationHeld(year) ? holdNoticeId : undefined}>
+                {holidayGenerationHeld(year) ? (props.lang === "ko" ? "공휴일 미리보기" : "Xem trước ngày lễ")
+                  : `${t.prepareButtonPrefix}${year}${t.prepareButtonSuffix}`}
               </button>
             ) : null}
           </div>
@@ -1317,6 +1303,26 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         ) : null}
       </section>
 
+      {data?.calendar && explicitSelection ? (
+        <HolidayOfficialReview
+          key={year}
+          lang={props.lang}
+          calendar={data.calendar}
+          review={data.review}
+          canMutate={canMutate}
+          onSave={async (body) => {
+            const startedIn = selection.current;
+            setWriteError(null);
+            try {
+            await writeHoliday(year, "/api/admin/store-settings/holidays/review", body);
+            } catch (reason) {
+              if (currentScope() && selection.current === startedIn) setWriteError({ year, kind: "unknown" });
+              throw reason;
+            }
+          }}
+        />
+      ) : null}
+
       {selectableGroups.length > 0 ? (
         <section style={styles.card}>
           <Disclosure
@@ -1331,6 +1337,9 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           {policyOpen ? (
             <div style={styles.editBody} data-testid="holiday-policy-body">
               <p style={styles.help}>{t.operationPolicyDescription}</p>
+              {explicitSelection ? <p style={styles.help}>{props.lang === "ko"
+                ? "날짜별 선택은 공식 확정 후 내부 추가수당에 반영됩니다. 법정 지급 의무는 별도로 유지됩니다."
+                : "Lựa chọn từng ngày chỉ áp dụng cho phụ cấp nội bộ sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p> : null}
               {selectableGroups.map((groupEntry) => (
                 <div key={groupEntry.group} style={styles.holidayGroupBlock}>
                   <h3 style={styles.groupHeading}>
@@ -1338,7 +1347,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
                   </h3>
                   <div style={styles.holidayToggleGrid}>
                     {groupEntry.items.map((holiday) => {
-                      const active = isBabaPremiumHoliday(holiday, groupEntry.items.length);
+                      const active = holiday.internalPayMultiplier === 2;
                       const isBusy = busyHolidayId === holiday.id;
                       const disabled = busyHolidayId !== null || !canMutate;
                       return (
@@ -1372,7 +1381,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           lang={props.lang}
           year={prepareOpen}
           onCancel={() => setPrepareOpen(null)}
-          canSubmit={canMutate}
+          canSubmit={canMutate && !holidayGenerationHeld(prepareOpen)}
           onPrepare={async (tetOption, nationalDayOption) => {
             const startedIn = selection.current;
             await writeHoliday(prepareOpen, "/api/admin/store-settings/holidays/prepare-year", {
@@ -1388,6 +1397,92 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
 
 // 연도만으로 고정일/음력일을 계산하고, 법적으로 가능한 Tet/국경일 구성만 선택한다.
 // 같은 순수 helper를 API에서도 다시 실행하므로 클라이언트 계산값은 저장에 신뢰하지 않는다.
+function HolidayOfficialReview({ lang, calendar, review, canMutate, onSave }: {
+  lang: "ko" | "vi";
+  calendar: StoreHolidayCalendar;
+  review: HolidaysApiData["review"];
+  canMutate: boolean;
+  onSave: (body: object) => Promise<void>;
+}) {
+  const [sourceUrl, setSourceUrl] = useState("");
+  const [publishedAt, setPublishedAt] = useState("");
+  const [officialDates, setOfficialDates] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const ko = lang === "ko";
+  const dateTime = (value: string) => new Intl.DateTimeFormat(lang, {
+    timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
+  }).format(new Date(value));
+  const sourceLink = (source: string) => URL.parse(source)?.protocol === "https:"
+    ? <a href={source} target="_blank" rel="noreferrer">{source}</a> : source;
+
+  return (
+    <section style={{ ...styles.card, overflowWrap: "anywhere" }}>
+      <h3>{ko ? "공식 발표 확인" : "Xác minh công bố chính thức"}</h3>
+      <p>{calendar.needsReview ? (ko ? "공식 발표 확인 필요" : "Cần xác minh công bố chính thức")
+        : (ko ? "확정" : "Đã xác nhận")}</p>
+      {calendar.confirmed && calendar.sourceUrl && calendar.confirmedAt ? (
+        <p>{ko ? "현재 확정 근거" : "Căn cứ đã xác nhận"} · {sourceLink(calendar.sourceUrl)}<br />
+          {ko ? "발표일" : "Ngày công bố"} {calendar.sourcePublishedAt} · {ko ? "확인" : "Xác minh"} {dateTime(calendar.confirmedAt)} · #{calendar.confirmedBy}
+        </p>
+      ) : null}
+      {!review?.available ? (
+        <p>{ko ? "공식 확인 기록 기능은 운영 DB 적용 후 사용할 수 있습니다."
+          : "Có thể ghi nhận xác minh sau khi cập nhật cơ sở dữ liệu vận hành."}</p>
+      ) : canMutate ? (
+        <form onSubmit={async (event) => {
+          event.preventDefault();
+          if (saving) return;
+          setSaving(true);
+          setFailed(false);
+          try {
+            await onSave({ year: calendar.year, revision: calendar.revision, sourceUrl: sourceUrl.trim(),
+              publishedAt, dates: officialDates.trim().split(/[\s,]+/) });
+          } catch {
+            setFailed(true);
+          } finally {
+            setSaving(false);
+          }
+        }} style={styles.editBody}>
+          <label>{ko ? "공식 출처 URL" : "URL nguồn chính thức"}<br />
+            <input type="url" required maxLength={2048} value={sourceUrl} onChange={e => setSourceUrl(e.target.value)} />
+          </label>
+          <label>{ko ? "발표일" : "Ngày công bố"}<br />
+            <input type="date" required value={publishedAt} onChange={e => setPublishedAt(e.target.value)} />
+          </label>
+          <label>{ko ? "공식 법정공휴일 날짜 전체 (YYYY-MM-DD, 줄바꿈 또는 쉼표)" :
+            "Tất cả ngày nghỉ lễ theo luật trong công bố (YYYY-MM-DD, xuống dòng hoặc dấu phẩy)"}<br />
+            <textarea required rows={4} maxLength={500} value={officialDates} onChange={e => setOfficialDates(e.target.value)} />
+          </label>
+          <p>{ko ? "날짜가 일치하면 확정하고, 차이가 있으면 확인 이력에 남깁니다."
+            : "Xác nhận khi các ngày trùng khớp. Nếu có chênh lệch, lưu vào lịch sử xác minh."}</p>
+          <button type="submit" style={ui.button} disabled={saving}>{ko ? "비교 후 확인 기록" : "So sánh và ghi nhận"}</button>
+          {failed ? <p role="alert">{ko ? "확인 결과를 저장하지 못했습니다. 날짜와 현재 상태를 다시 확인해 주세요."
+            : "Không thể lưu xác minh. Vui lòng kiểm tra lại ngày và trạng thái hiện tại."}</p> : null}
+        </form>
+      ) : null}
+      {review?.reviews.length ? (
+        <details open={calendar.needsReview}>
+          <summary>{ko ? "최근 확인 이력" : "Lịch sử xác minh gần đây"}</summary>
+          <ul>
+            {review.reviews.map(item => {
+              const missing = item.calculated_dates.filter(date => !item.official_dates.includes(date));
+              const extra = item.official_dates.filter(date => !item.calculated_dates.includes(date));
+              return <li key={item.id}>
+                {dateTime(item.verified_at)} · #{item.verified_by} · {item.outcome === "confirmed"
+                  ? (ko ? "확정" : "Đã xác nhận") : (ko ? "날짜 차이" : "Chênh lệch ngày")}<br />
+                {ko ? "발표일" : "Ngày công bố"} {item.source_published_at} · {sourceLink(item.source_url)}
+                {missing.length ? <div>{ko ? "계산에만 포함" : "Chỉ có trong lịch tính"} · {missing.join(", ")}</div> : null}
+                {extra.length ? <div>{ko ? "공식 발표에만 포함" : "Chỉ có trong công bố"} · {extra.join(", ")}</div> : null}
+              </li>;
+            })}
+          </ul>
+        </details>
+      ) : null}
+    </section>
+  );
+}
+
 function PrepareHolidayYearModal(props: {
   lang: "ko" | "vi";
   year: number;
@@ -1398,16 +1493,9 @@ function PrepareHolidayYearModal(props: {
   const holdNoticeId = useId();
   const t = copy[props.lang];
   const choices = getVietnamHolidayChoices(props.year);
-  const automaticHolidays = [
-    ...FIXED_HOLIDAY_DEFINITIONS.map((definition) => ({
-      code: definition.code,
-      date: `${props.year}-${definition.monthDay}`,
-      name: props.lang === "vi" ? definition.nameVi : definition.nameKo,
-    })),
-    { code: "HUNG_KINGS", date: choices.hungKingsDate, name: t.hungKingsLabel },
-  ].sort((left, right) => left.date.localeCompare(right.date));
   const [tetOption, setTetOption] = useState<TetOption | "">("");
   const [nationalDayOption, setNationalDayOption] = useState<NationalDayOption | "">("");
+  const preview = buildHolidayManifest(props.year, tetOption || undefined, nationalDayOption || undefined);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -1422,6 +1510,8 @@ function PrepareHolidayYearModal(props: {
     } catch (reason) {
       const code = reason instanceof Error ? reason.message : "";
       setError(code === "YEAR_ALREADY_EXISTS" ? t.prepareYearExists
+        : code === "SCHEMA_UNAVAILABLE" ? (props.lang === "ko" ? "운영 DB 적용 후 공휴일을 준비할 수 있습니다."
+          : "Có thể chuẩn bị lịch ngày lễ sau khi cập nhật cơ sở dữ liệu vận hành.")
         : code === "FORBIDDEN" ? t.holidaysFailed
         : code === "INVALID_PREPARE_REQUEST" || code === "INVALID_DATES" || code === "INVALID_NATIONAL_DAY_ADJACENT"
           ? t.prepareInvalid : t.prepareFailed);
@@ -1448,10 +1538,10 @@ function PrepareHolidayYearModal(props: {
 
         <h3 style={styles.modalSectionTitle}>{t.holidaysTitle}</h3>
         <ul style={styles.holidayList}>
-          {automaticHolidays.map((holiday) => (
-            <li key={holiday.code} style={styles.holidayItem}>
+          {preview.map((holiday) => (
+            <li key={`${holiday.date}:${holiday.code}`} style={styles.holidayItem}>
               <span style={styles.holidayDate}>{monthDay(holiday.date).replace("-", "/")}</span>
-              <span>{holiday.name}</span>
+              <span>{props.lang === "vi" ? holiday.nameVi : holiday.nameKo}</span>
             </li>
           ))}
         </ul>
@@ -1496,7 +1586,7 @@ function PrepareHolidayYearModal(props: {
           </button>
         </div>
 
-        <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p>
+        {holidayGenerationHeld(props.year) ? <p id={holdNoticeId} style={styles.muted}>{holidayGenerationHoldText[props.lang]}</p> : null}
         <div style={styles.modalActions}>
           <button
             type="button"
@@ -1510,7 +1600,7 @@ function PrepareHolidayYearModal(props: {
             type="button"
             style={{ ...ui.button, width: "auto", flex: 1 }}
             disabled={!canSubmit}
-            aria-describedby={holdNoticeId}
+            aria-describedby={holidayGenerationHeld(props.year) ? holdNoticeId : undefined}
             onClick={submit}
           >
             {submitting ? t.prepareSaving : t.prepareSubmit}

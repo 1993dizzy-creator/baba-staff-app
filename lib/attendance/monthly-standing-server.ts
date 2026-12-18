@@ -9,7 +9,7 @@ import { payrollMonthDates, resolvePayrollOverviewPeriod, type AttendanceRow } f
 import { resolvePayrollAttendancePolicyByDate, type PayrollStoreSettingTimelineRead, type PayrollStoreSettingTimelineRow } from "@/lib/payroll/store-setting-timeline";
 import type { WorkScheduleVersion } from "@/lib/payroll/types";
 import { resolveStoreClosedByDate } from "@/lib/store-settings/business-time-adapter-core";
-import { countHolidayGroupSizes, isBabaPremiumHoliday } from "@/lib/store-settings/holidays-policy";
+import { countHolidayGroupSizes, holidayConfirmationEmbed, isBabaPremiumHoliday, isOfficialHolidayCalendar, type HolidayConfirmation } from "@/lib/store-settings/holidays-policy";
 import type { PayrollOverviewPeriod } from "@/lib/payroll/overview-period";
 
 export type MonthlyStandingUser = {
@@ -55,7 +55,9 @@ export async function loadMonthlyAttendanceStandings(
     // Reused only when the caller's read covers exactly this loader's lastDate (staffCurrent can differ).
     lastDate && options?.settingTimelineRead?.lastDate === lastDate ? options.settingTimelineRead.promise :
     lastDate ? supabaseServer.from("store_setting_versions").select("id,revision,effective_from_business_date,store_attendance_policies(late_grace_minutes,early_leave_grace_minutes),store_business_hours(weekday,is_closed,open_time,close_time)").eq("state", "active").lte("effective_from_business_date", lastDate).order("effective_from_business_date").order("id") : Promise.resolve({ data: [], error: null }),
-    supabaseServer.from("store_holidays").select("holiday_date,holiday_group,store_holiday_operation_policies(internal_pay_multiplier)").eq("calendar_year", Number(month.slice(0, 4))),
+    supabaseServer.from("store_holidays").select<string, Record<string, unknown>>(
+      `holiday_date,holiday_group,store_holiday_operation_policies(internal_pay_multiplier)${holidayConfirmationEmbed(Number(month.slice(0, 4)))}`
+    ).eq("calendar_year", Number(month.slice(0, 4))),
   ]);
   if (userResult.error || attendanceResult.error || scheduleResult.error || settingResult.error || holidayResult.error) {
     throw new Error("MONTHLY_ATTENDANCE_STANDING_READ_FAILED");
@@ -81,10 +83,12 @@ export async function loadMonthlyAttendanceStandings(
   });
   const settings = resolvePayrollAttendancePolicyByDate(dates, settingTimeline);
   const storeClosedByDate = resolveStoreClosedByDate(dates, storeHoursTimeline);
-  const holidays = ((holidayResult.data ?? []) as Record<string, unknown>[]).map((row) => {
+  const holidays = (holidayResult.data ?? []).map((row) => {
     const rawPolicy = row.store_holiday_operation_policies as Record<string, unknown> | Record<string, unknown>[] | null;
     const operationPolicy = Array.isArray(rawPolicy) ? rawPolicy[0] ?? null : rawPolicy;
-    return { holidayDate: String(row.holiday_date), holidayGroup: String(row.holiday_group), internalPayMultiplier: operationPolicy?.internal_pay_multiplier == null ? null : Number(operationPolicy.internal_pay_multiplier) };
+    return { holidayDate: String(row.holiday_date), holidayGroup: String(row.holiday_group),
+      calendarConfirmed: isOfficialHolidayCalendar(row.store_holiday_calendars as HolidayConfirmation | null),
+      internalPayMultiplier: operationPolicy?.internal_pay_multiplier == null ? null : Number(operationPolicy.internal_pay_multiplier) };
   });
   const holidayGroupSizes = countHolidayGroupSizes(holidays);
   const premiumHolidayDates = new Set(holidays.filter((holiday) => isBabaPremiumHoliday(holiday, holidayGroupSizes.get(holiday.holidayGroup) ?? 0)).map((holiday) => holiday.holidayDate));

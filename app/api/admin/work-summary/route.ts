@@ -6,6 +6,8 @@ import { KEEPING_MAX_EXPIRY_DATE } from "@/lib/bar/keeping";
 import { canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { activePendingReserveSchedules } from "@/lib/ledger/reserve-schedules-server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
+import { HOLIDAY_CONFIRMATION_COLUMNS, holidayCalendarNeedsReview } from "@/lib/store-settings/holidays-policy";
 
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
@@ -43,12 +45,14 @@ async function holidayWork(year: number | null, signal: AbortSignal): Promise<Wo
   // The validated calendar_year FK excludes orphan holidays. Limit the embedded
   // relation to one row to check existence without loading dates or pay policies.
   const { data, error } = await supabaseServer.from("store_holiday_calendars")
-    .select("country_code,holidays:store_holidays(id)").eq("year", year)
+    .select(`country_code,holidays:store_holidays(id),${HOLIDAY_CONFIRMATION_COLUMNS}`).eq("year", year)
     .limit(1, { referencedTable: "holidays" }).abortSignal(signal).maybeSingle();
   if (error) throw error;
   if (!data) return checked(1);
-  return data.country_code === "VN" && data.holidays?.length === 1
-    ? checked(0) : { status: "incomplete" };
+  if (data.country_code !== "VN" || data.holidays?.length !== 1) return { status: "incomplete" };
+  return year >= FIRST_EXPLICIT_HOLIDAY_YEAR && holidayCalendarNeedsReview(data)
+    ? { status: "ready", count: 1, checkedAt: new Date().toISOString(), holidayReview: true }
+    : checked(0);
 }
 
 export async function GET(request: Request) {

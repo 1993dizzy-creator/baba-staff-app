@@ -245,8 +245,18 @@ export function buildTableOverview(input: {
       contradictoryNames.add(nameKey(receipt.tableName!));
     }
   }
+  // A quarantined order's own last composite TableName ("BAR6, BAR4") whose every part is exactly one
+  // catalog table: its unknown is confined to those tables instead of every table of the store. Last
+  // facts only: never a merge relation, a current seat, a payment or a receipt link.
+  const quarantineOnly = new Set<string>();
+  const quarantinedComposite = (order: TableOrder) => {
+    const name = order.quarantined ? byId.get(order.id)?.tableName : null;
+    const tokens = mergeTableTokens(name);
+    return tokens && tokens.length > 1 && tokens.every(uniqueName) ? tokens.map(nameKey) : null;
+  };
   for (const order of projected) {
-    const keys = locate(order.tableName, order.id);
+    let keys = locate(order.tableName, order.id);
+    if (!keys && (keys = quarantinedComposite(order))) quarantineOnly.add(order.id);
     if (keys) order.locations = keys.map(key => catalogName.get(key) ?? key);
   }
   const locationKeys = (order: TableOrder) => order.locations?.map(nameKey) ?? [];
@@ -254,7 +264,7 @@ export function buildTableOverview(input: {
   // A pending link is shown through its target only while the target is placed at the member's
   // table. Otherwise the member stays an ordinary unverified order of its table (unknown).
   const linkedIds = new Set(projected.filter(order => {
-    if (!order.mergedInto) return false;
+    if (!order.mergedInto || quarantineOnly.has(order.mergedInto.orderId)) return false;
     const target = projectedById.get(order.mergedInto.orderId);
     const table = mergeTableTokens(order.tableName);
     return !!target && table?.length === 1 && locationKeys(target).includes(nameKey(table[0]));
@@ -314,7 +324,7 @@ export function buildTableOverview(input: {
     // precedence over a merge that merely covers it.
     let merge: TableTile["merge"];
     const spanning = state === "occupied" || state === "unknown" && paymentPending
-      ? current.find(order => (order.locations?.length ?? 0) > 1)
+      ? current.find(order => (order.locations?.length ?? 0) > 1 && !quarantineOnly.has(order.id))
       : state === "paid" && last ? projectedById.get(last.orderId) : undefined;
     const spanTables = state === "paid" && last ? receiptTables(last) : spanning ? locationKeys(spanning) : [];
     if (spanning && spanTables.length > 1 && spanTables.includes(here)) {

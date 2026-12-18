@@ -20,7 +20,7 @@ export function invalidateMonthlyAttendanceSummary(month: string) {
   window.dispatchEvent(new CustomEvent(invalidationEvent, { detail: month }));
 }
 
-export function useMonthlyAttendanceSummary(month: string, refreshKey?: unknown, staffCurrent = false) {
+export function useMonthlyAttendanceSummary(month: string, refreshKey?: unknown, staffCurrent = false, enabled = true) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const invalidate = (event: Event) => {
@@ -37,7 +37,10 @@ export function useMonthlyAttendanceSummary(month: string, refreshKey?: unknown,
     rows: PublicMonthlyAttendanceSummary[];
   } | null>(null);
 
+  if (!enabled && snapshot) setSnapshot(null);
+
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     const controller = staffCurrent ? new AbortController() : null;
     const url = `/api/attendance/monthly-summary?month=${month}` + (staffCurrent ? "&scope=staff_current" : "");
@@ -63,12 +66,12 @@ export function useMonthlyAttendanceSummary(month: string, refreshKey?: unknown,
       active = false;
       controller?.abort();
     };
-  }, [month, refreshKey, staffCurrent, revision]);
+  }, [month, refreshKey, staffCurrent, revision, enabled]);
 
   return useMemo(() => {
     // Hide obsolete badges while a replacement month or revision is loading.
-    const rows = snapshot?.month === month && snapshot.refreshKey === refreshKey && snapshot.staffCurrent === staffCurrent && snapshot.revision === revision
+    const rows = enabled && snapshot?.month === month && snapshot.refreshKey === refreshKey && snapshot.staffCurrent === staffCurrent && snapshot.revision === revision
         ? snapshot.rows : [];
     return new Map(rows.map((row) => [row.userId, row]));
-  }, [snapshot, month, refreshKey, staffCurrent, revision]);
+  }, [snapshot, month, refreshKey, staffCurrent, revision, enabled]);
 }

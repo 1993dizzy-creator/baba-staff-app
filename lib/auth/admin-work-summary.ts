@@ -5,7 +5,7 @@ import { readWorkDetails, type WorkDetail } from "./work-summary-details";
 
 export const adminWorkRoles = ["owner", "master", "manager", "leader"] as const;
 
-export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[] }
+export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[]; holidayReview?: true }
   | { status: "failed" | "forbidden" | "out-of-season" | "incomplete" };
 
 export function adminWorkDates(now = new Date()) {
@@ -62,7 +62,9 @@ function parseWork(value: unknown, available: boolean, offSeason: boolean, key: 
   if (value.status === "ready" && typeof value.count === "number" && Number.isSafeInteger(value.count) &&
     value.count >= 0 && (!holiday || value.count <= 1) && isoInstant(value.checkedAt)) {
     const items = holiday ? undefined : readWorkDetails(value.items, value.count, key);
-    return { status: "ready", count: value.count, checkedAt: value.checkedAt, ...(items && { items }) };
+    return { status: "ready", count: value.count, checkedAt: value.checkedAt,
+      ...(items && { items }),
+      ...(holiday && value.count === 1 && value.holidayReview === true ? { holidayReview: true as const } : {}) };
   }
   return { status: holiday && value.status === "incomplete" ? "incomplete" : "failed" };
 }

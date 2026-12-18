@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
-import { loadHolidayCalendar, toggleHolidayOperationPolicy } from "@/lib/store-settings/holidays-server";
+import { loadHolidayCalendar, loadHolidayReviews, toggleHolidayOperationPolicy } from "@/lib/store-settings/holidays-server";
+import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
 
 // 매장 공휴일 관리 — store_setting_versions와 독립된 모듈이므로 기존
 // /api/admin/store-settings에 합치지 않고 별도 route로 둔다. 인증/mutate 권한은
@@ -25,12 +26,15 @@ export async function GET(request: Request) {
       return NextResponse.json({ ok: false, code: "INVALID_YEAR" }, { status: 400 });
     }
     const { calendar, holidays } = await loadHolidayCalendar(year);
+    const review = calendar && year >= FIRST_EXPLICIT_HOLIDAY_YEAR
+      ? await loadHolidayReviews(year) : { available: false, reviews: [] };
     return NextResponse.json(
       {
         ok: true,
         year,
         calendar,
         holidays,
+        review,
         capabilities: { mutate: canMutateStoreSettings(auth.actor) },
       },
       { headers: { "Cache-Control": "no-store" } }
