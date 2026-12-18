@@ -55,6 +55,7 @@ export async function GET() {
 }
 
 type Action =
+  | { action: "preferences"; expectUserId: number; typeCode: string | null; enabled: boolean | null }
   | { action: "subscribe"; subscription: PushSubscriptionInput; lang: "ko" | "vi" | null; oldEndpoint: string | null; expectUserId: number | null }
   | { action: "unsubscribe"; endpoint: string; expectUserId: number }
   | { action: "sync"; endpoint: string; lang: "ko" | "vi" | null; expectUserId: number }
@@ -64,6 +65,15 @@ function parseAction(body: unknown): Action | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
   const keys = Object.keys(record);
+  if (record.action === "preferences") {
+    if (keys.some(key => !["action", "expectUserId", "typeCode", "enabled"].includes(key))) return null;
+    const { expectUserId, typeCode, enabled } = record;
+    if (typeof expectUserId !== "number" || !Number.isSafeInteger(expectUserId) || expectUserId < 1) return null;
+    if (typeCode === undefined && enabled === undefined) return { action: "preferences", expectUserId, typeCode: null, enabled: null };
+    if (typeof typeCode !== "string" || typeCode.length > 100 || !/^[a-z][a-z0-9_.]+$/.test(typeCode) ||
+        typeof enabled !== "boolean") return null;
+    return { action: "preferences", expectUserId, typeCode, enabled };
+  }
   if (record.action === "subscribe") {
     if (keys.some((key) => !["action", "subscription", "lang", "oldEndpoint", "expectUserId"].includes(key))) return null;
     const subscription = parsePushSubscription(record.subscription);
@@ -172,13 +182,16 @@ export async function POST(request: Request) {
       ? await pushRpc.subscribe(auth.actor.id, sessionRef, input.subscription, input.lang, input.oldEndpoint, device)
       : input.action === "unsubscribe"
         ? await pushRpc.unsubscribe(auth.actor.id, sessionRef, input.endpoint, device)
-        : await pushRpc.sync(auth.actor.id, sessionRef, input.endpoint, input.lang, device);
+        : input.action === "preferences"
+          ? await pushRpc.preferences(auth.actor.id, sessionRef, device, input.typeCode, input.enabled)
+          : await pushRpc.sync(auth.actor.id, sessionRef, input.endpoint, input.lang, device);
     if (outcome.kind === "missing") return notificationJson({ ok: true, available: false, reason: "db_pending" });
     if (outcome.kind === "failed") return notificationJson({ ok: false, code: "NOTIFICATIONS_UNAVAILABLE" }, 503);
     const status = outcome.data.status;
     if (status === "ok") {
       return notificationJson({
         ok: true, available: true,
+        ...(input.action === "preferences" ? { items: outcome.data.items } : {}),
         ...(input.action === "sync" ? { device: outcome.data.device } : {}),
         ...(input.action === "unsubscribe" ? { revoked: Number(outcome.data.revoked) || 0 } : {}),
       });

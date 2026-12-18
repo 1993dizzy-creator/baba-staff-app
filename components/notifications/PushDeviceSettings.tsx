@@ -4,6 +4,8 @@ import { Component, useCallback, useEffect, useRef, useState, type CSSProperties
 import { useLanguage } from "@/lib/language-context";
 import { notificationText } from "@/lib/text/notifications";
 import { readCachedUserKey } from "@/lib/notifications/client";
+import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import PushDevicePreferences from "./PushDevicePreferences";
 import {
   currentPermission,
   detectPushSupport,
@@ -26,6 +28,9 @@ type PanelState ="checking" | "on" | "off" | "unsupported" | "needs_install" | "
 function Panel() {
   const { lang } = useLanguage();
   const t = notificationText[lang].push;
+  const scope = useWorkBannerScope();
+  const [openedScope, setOpenedScope] = useState<string | null>(null);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
   const [state, setState] = useState<PanelState>("checking");
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -39,6 +44,10 @@ function Panel() {
   const pendingTestRef = useRef<string | null>(null);
   const receivedTestsRef = useRef(new Set<string>());
   const testTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    if (detailsRef.current?.open) setOpenedScope(scope);
+  }, [scope]);
 
   useEffect(() => {
     const stop = listenForTestPush((id) => {
@@ -145,12 +154,13 @@ function Panel() {
 
   return (
     <section style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
-      <details>
+      <details ref={detailsRef} onToggle={event => { if (event.currentTarget.open) setOpenedScope(scope); }}>
         <summary style={styles.summary}>
           <span style={styles.title}>{t.title}</span>
           {" · "}
           <span style={attention ? styles.statusAttention : undefined}>
-            {t.state[state]}{failed && state !== "error" ? ` · ${t.state.error}` : ""}
+            {lang === "ko" ? "기기 전체 " : "Toàn thiết bị "}{t.state[state]}
+            {failed && state !== "error" ? ` · ${t.state.error}` : ""}
           </span>
         </summary>
         <div style={styles.details}>
@@ -179,6 +189,7 @@ function Panel() {
               {t.test[testStatus]}
             </p>
           ) : null}
+          {scope !== null && openedScope === scope && <PushDevicePreferences key={scope} scope={scope} lang={lang} />}
         </div>
       </details>
       {failed && <p style={styles.actionError}>{t.hint.error}</p>}

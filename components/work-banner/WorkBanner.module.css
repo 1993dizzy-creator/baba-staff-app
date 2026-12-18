@@ -156,3 +156,24 @@
 .row:last-child { border-radius: 0 0 13px 13px; }
 .row[data-work-banner="info"] { --banner-bg: #fff; }
 .row .count { font-weight: 650; }
+
+.hubHeader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 36px;
+  align-items: center;
+}
+.hubHeader p { grid-row: 2; }
+.refresh {
+  grid-area: 1 / 2 / 3 / 3;
+  display: grid;
+  place-items: center;
+  margin-inline-start: auto;
+  flex: 0 0 36px;
+  height: 36px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #fff;
+  color: #334155;
+  cursor: pointer;
+}
+.refresh:disabled { opacity: .5; cursor: default; }

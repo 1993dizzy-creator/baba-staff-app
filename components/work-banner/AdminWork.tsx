@@ -47,6 +47,7 @@ export function useAdminWorkScope() {
 
 export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?: boolean }) {
   const headingId = useId();
+  const [refreshRevision, setRefreshRevision] = useState(0);
   const scope = useAdminWorkScope();
   const user = scope === null ? null : getUser();
   if (scope === null || !user) return null;
@@ -72,8 +73,9 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
     payroll: admin ? "/admin/payroll" : null,
     holidays: "/admin/settings/store",
   };
-  return <LeavePendingProvider>
-    <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links} />
+  return <LeavePendingProvider refreshRevision={refreshRevision}>
+    <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links}
+      refreshRevision={refreshRevision} refresh={() => setRefreshRevision(value => value + 1)} />
   </LeavePendingProvider>;
 }
 
@@ -96,6 +98,7 @@ const summaryCopy = {
     unchecked: "업무 변경 중에는 결과를 확정할 수 없습니다. 메인에 다시 들어오면 확인합니다.",
     previous: "마지막 확인",
     open: "상세 보기",
+    refresh: "업무현황 새로고침",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
     holidayHold: "생성 보류",
@@ -116,6 +119,7 @@ const summaryCopy = {
     unchecked: "Chưa thể xác nhận trong lúc cập nhật. Quay lại trang chính để kiểm tra.",
     previous: "Lần kiểm tra gần nhất",
     open: "Xem chi tiết",
+    refresh: "Tải lại tình trạng công việc",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
     holidayHold: "Tạm hoãn tạo lịch",
@@ -123,6 +127,21 @@ const summaryCopy = {
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
 } as const;
+
+const workReasons = {
+  ko: {
+    leave: "휴무 신청 내용을 확인하고 승인 여부를 결정하세요.",
+    supplier: "미등록 거래처 별칭을 기존 거래처에 연결하거나 새 거래처로 등록하세요.",
+    reserves: "적립 예정인 준비금 배정의 금액과 대상 월을 확인하세요.",
+    bar: "만료됐거나 만료가 임박했거나 기한을 확인할 수 없는 BAR 키핑을 확인하세요.",
+  },
+  vi: {
+    leave: "Kiểm tra nội dung đơn xin nghỉ để quyết định có duyệt hay không.",
+    supplier: "Kiểm tra tên chưa đăng ký để liên kết hoặc tạo nhà cung cấp.",
+    reserves: "Kiểm tra số tiền và tháng dự kiến trích lập của các khoản dự phòng.",
+    bar: "Kiểm tra hồ sơ giữ rượu tại BAR đã hết hạn, sắp hết hạn hoặc chưa rõ hạn.",
+  },
+};
 
 const workSheetOutline = "M5 6h14v14H5z";
 const workSheetCheck = "M9 15l2 2 4-4";
@@ -138,10 +157,11 @@ type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; sta
 type SummaryKey = typeof adminWorkKeys[number];
 type SummaryRow = { key: SummaryKey; work: WorkBannerContent; href?: string | null; unconfirmed?: boolean };
 
-function useAdminWorkSummary(scope: string) {
+function useAdminWorkSummary(scope: string, refreshRevision: number) {
   const [read, setRead] = useState<SummaryRead>({ status: "loading" });
   useEffect(() => {
     let controller = new AbortController();
+    if (refreshRevision > 0) setRead(current => ({ status: "loading", result: current.result }));
     const identity = readWorkBannerIdentity();
     const current = (signal: AbortSignal) => !signal.aborted &&
       readAdminWorkScope() === scope && readWorkBannerIdentity() === identity;
@@ -209,7 +229,7 @@ function useAdminWorkSummary(scope: string) {
       window.removeEventListener("pagehide", suspend);
       window.removeEventListener("pageshow", restore);
     };
-  }, [scope]);
+  }, [scope, refreshRevision]);
   return read;
 }
 
@@ -233,18 +253,25 @@ function useAdminWorkDates() {
   return dates;
 }
 
-function AdminWorkSection({ scope, headingId, lang, hub, links }: {
+function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision, refresh }: {
   scope: string;
   headingId: string;
   lang: keyof typeof copy;
   hub: boolean;
+  refreshRevision: number;
+  refresh: () => void;
   links: Record<WorkLink, string | null>;
 }) {
   const t = copy[lang];
   const status = summaryCopy[lang];
   const leave = useAdminLeavePendingWork(lang);
-  const read = useAdminWorkSummary(scope);
+  const read = useAdminWorkSummary(scope, refreshRevision);
   const dates = useAdminWorkDates();
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const expansion = (key: string) => ({
+    open: expanded[key] === true,
+    toggle: () => setExpanded(current => ({ ...current, [key]: !current[key] })),
+  });
   const dateMatches = (key: SummaryKey, result: AdminWorkSummary) => {
     switch (key) {
       case "supplier": return true;
@@ -264,6 +291,10 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
       }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[key]}</div> : null;
     if (!item) return previous && { key, work: { kind: "follow-up", title, description: previous } };
     if (item.status === "forbidden" || item.status === "out-of-season") return null;
+    if (hub && read.status === "loading") {
+      return item.status === "ready" && item.count === 0 ? null
+        : { key, work: { kind: "info", title, description: status.loading } };
+    }
     const holidayReadOnly = key === "holidays" && read.result?.holidayAccess === "read";
     if (read.result && !dateMatches(key, read.result)) {
       return { key, unconfirmed: true, work: { kind: "info", title, description: status.unread } };
@@ -342,13 +373,25 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
   });
   if (leave?.count === 0) directoryLinks.unshift({ key: "leave", href: "/attendance/leave", title: leave.title });
   return <section aria-labelledby={headingId} className={styles.card}>
-    <header className={styles.cardHeader}>
+    <header className={`${styles.cardHeader} ${styles.hubHeader}`}>
       <h1 id={headingId}>{notificationHubText[lang].work}</h1>
-      {showCount && <p>{status.confirmed(confirmedTypes)}</p>}
+      {showCount && read.status !== "loading" && leave?.readStatus !== "loading" && <p>{status.confirmed(confirmedTypes)}</p>}
+      <button type="button" className={styles.refresh} aria-label={status.refresh} title={status.refresh}
+        disabled={read.status === "loading" || leave?.readStatus === "loading"} onClick={refresh}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
+          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6" />
+        </svg>
+      </button>
     </header>
-    {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} icon={leave.count != null ? workIcons.leave : undefined} />}
+    {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} expansion={expansion("leave")}
+      description={leave.readStatus === "denied" ? leave.description
+        : <>{workReasons[lang].leave}{leave.description && <div>{leave.description}</div>}</>}
+      icon={leave.count != null ? workIcons.leave : undefined} />}
     {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
     {rows.map(row => row && row.work.count !== 0 && <WorkBanner key={row.key} row lang={lang} {...row.work}
+      expansion={expansion(row.key)}
+      details={row.key !== "holidays" && workReasons[lang][row.key]}
       icon={row.work.count != null ? workIcons[row.key] : undefined}
       sideAction={row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
@@ -358,6 +401,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links }: {
       row
       lang={lang}
       title={t.directory}
+      expansion={expansion("directory")}
       details={<>
         <p className="m-0 mb-2">{t.description}</p>
         <ul className="m-0 grid list-none gap-2 p-0 sm:grid-cols-2">

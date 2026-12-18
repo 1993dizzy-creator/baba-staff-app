@@ -383,7 +383,12 @@ test("03 actual Push guards: channel histories, scopes, stale claims, source req
   const db = await setup();
   try {
     await db.exec(finalMigration);
+    await db.exec(read("20261218101720_notification_push_device_preferences.sql"));
     await addDevice(db,U.owner);
+    const hash = String(U.owner).repeat(43);
+    const nonce = "n".repeat(22);
+    await db.query(`insert into notification_private.push_devices(device_hash,issued_ms,generation,nonce,user_id,session_iat)
+      values($1,1000,1,$2,$3,1790000000)`,[hash,nonce,U.owner]);
     await policy(db,true,false);
     const channelOff = await insert(db,"2026-12-15");
     await policy(db,true,true);
@@ -407,9 +412,20 @@ test("03 actual Push guards: channel histories, scopes, stale claims, source req
     const activeEvent = await sync(db,active);
     const activeClaim = (await claim(db,activeEvent.id)).items[0];
     assert.ok(activeClaim);
+    assert.equal(activeClaim.checkDevicePreference,true);
+    const combined = () => call(db,"notification_push_device_preference_ready_v1",activeClaim.deliveryId,activeClaim.claimToken);
+    assert.deepEqual(await combined(),{send:true});
     await db.exec("update users set role='staff' where id=1");
     assert.deepEqual(await ready(db,activeClaim),{send:false});
+    assert.deepEqual(await combined(),{send:false});
     await db.exec("update users set role='owner' where id=1");
+    for (const enabled of [false,true]) {
+      const [saved] = await rows(db,`select notification_push_device_preferences_v1(
+        $1,1790000000,now()+interval '1 day',$2,1,$3,1000,1,$4,$5) result`,[U.owner,hash,nonce,type,enabled]);
+      assert.equal(saved.result.status,"ok");
+      assert.deepEqual(await combined(),{send:false});
+    }
+    await db.query("delete from notification_private.push_device_preferences where user_id=$1",[U.owner]);
     for (const [code,day] of [["ALL",18],["ATT",20]]) {
       await scope(db,code,false);
       const whileOff = await insert(db,`2026-12-${day}`);

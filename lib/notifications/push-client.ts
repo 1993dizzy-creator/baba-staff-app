@@ -134,6 +134,27 @@ export async function fetchPushServerState(signal?: AbortSignal): Promise<PushSe
   }
 }
 
+export type PushDevicePreference = { code: string; enabled: boolean; allowed: boolean };
+
+export async function requestPushDevicePreferences(stillCurrent: () => boolean, update?: { typeCode: string; enabled: boolean }) {
+  const userKey = readCachedUserKey();
+  const expectUserId = Number(userKey);
+  if (!Number.isSafeInteger(expectUserId) || expectUserId < 1) return "error";
+  try {
+    const { status, json, skipped } = await postDevice({ action: "preferences", expectUserId, ...update },
+      () => stillCurrent() && readCachedUserKey() === userKey);
+    if (skipped || readCachedUserKey() !== userKey || status === 401 || status === 403 ||
+        (status === 409 && json?.code !== "PUSH_DEVICE_INIT")) return "denied";
+    if (status === 200 && json?.ok === true && json.available === false) return "unavailable";
+    if (status !== 200 || json?.ok !== true || !Array.isArray(json.items) ||
+        !json.items.every(item => typeof item?.code === "string" && typeof item.enabled === "boolean" &&
+          typeof item.allowed === "boolean")) return "error";
+    return json.items as PushDevicePreference[];
+  } catch {
+    return "error";
+  }
+}
+
 function keyBytes(base64Url: string) {
   const padded = base64Url.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(base64Url.length / 4) * 4, "=");
   const raw = atob(padded);

@@ -422,6 +422,7 @@ test('Sales notifications on disposable native PostgreSQL', {
   });
 
   await t.test('claim and ready verify current policy, actor row and actual payment', async () => {
+    await db.exec(readMigration('20261218101720_notification_push_device_preferences.sql'));
     await reconcile(db);
     await setPolicy(db,payment,true,true);
     await db.query(`select notification_push_scope_update_v1(1,'ALL',1,true)`);
@@ -451,9 +452,28 @@ test('Sales notifications on disposable native PostgreSQL', {
     assert.notEqual(claim.claimToken,originalClaim.claimToken);
     const ready=async()=> (await db.query('select notification_sales_push_ready_v1($1,$2) result',
       [claim.deliveryId,claim.claimToken])).rows[0].result.send;
+    const combined=async()=> (await db.query('select notification_push_device_preference_ready_v1($1,$2) result',
+      [claim.deliveryId,claim.claimToken])).rows[0].result.send;
+    const preference=async enabled => (await db.query(`select notification_push_device_preferences_v1(
+      5,1000,now()+interval '1 day',$1,1,$2,1000,1,$3,$4) result`,
+      ['s'.repeat(43),'n'.repeat(22),payment,enabled])).rows[0].result;
+    assert.equal(claim.checkDevicePreference,true);
     assert.equal(await ready(),true);
+    assert.equal(await combined(),true);
+    assert.equal((await preference(false)).status,'ok');
+    assert.equal(await combined(),false);
+    assert.equal((await preference(true)).status,'ok');
+    assert.equal(await combined(),false);
+    for (const [minutes, allowed] of [[1,false],[3,true]]) {
+      await db.query(`update notification_private.push_device_preferences p
+        set blocked_through = n.occurred_at - make_interval(mins => $1)
+        from notification_private.notifications n
+        where n.id=$2 and p.type_code=n.type_code and p.user_id=5`, [minutes,first.id]);
+      assert.equal(await combined(),allowed);
+    }
     await db.query(`update users set role='staff' where id=5`);
     assert.equal(await ready(),false);
+    assert.equal(await combined(),false);
     await db.query(`update users set role='master' where id=5`);
     assert.equal(await ready(),false);
     await reconcile(db);
