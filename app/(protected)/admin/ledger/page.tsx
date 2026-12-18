@@ -1266,7 +1266,19 @@ function BreakdownCard({ detailEmoji, initiallyExpanded, title, total, rows, lan
 }
 
 function IncomeRow({ detailEmoji, row, total, lang, newLabel, expanded, onToggle, month, salesReceiptExplanation }: { detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>; row: DashboardReportData["income"][number]; total: number; lang: "ko" | "vi"; newLabel: string; expanded: boolean; onToggle: () => void; month: string; salesReceiptExplanation: DashboardLedgerData["salesReceiptExplanation"] }) {
-  return <CategoryRow name={categoryLabel(row.name, lang)} change={<MonthChange change={row.change} increaseIsGood newLabel={newLabel} />} amount={row.amount} total={total} barClass={styles.barFillIncome} details={row.details} detailEmoji={(detail) => detailEmoji(detail, "income", row.id)} detailName={(name) => name} expandedContent={row.id === -1 ? <SalesReceiptDetails month={month} data={salesReceiptExplanation} lang={lang} /> : undefined} expandable={row.id === -1 || row.details.length > 0} expanded={expanded} onToggle={onToggle} />;
+  return <CategoryRow name={categoryLabel(row.name, lang)} change={<MonthChange change={row.change} increaseIsGood newLabel={newLabel} />} amount={row.amount} total={total} barClass={styles.barFillIncome} details={row.details} detailEmoji={(detail) => detailEmoji(detail, "income", row.id)} detailName={(name) => name} expandedContent={row.id === -1 ? <SalesReceiptDetails month={month} data={salesReceiptExplanation} lang={lang} />
+    : row.details.some(hasOriginalMemo) ? <OriginalMemoDetails details={row.details} detailEmoji={detail => detailEmoji(detail, "income", row.id)} lang={lang} /> : undefined} expandable={row.id === -1 || row.details.length > 0} expanded={expanded} onToggle={onToggle} />;
+}
+
+// Other income details only: the shown text is part of the memo, so the full memo stays one tap away.
+const hasOriginalMemo = (detail: object): detail is { memo: string } => typeof (detail as { memo?: unknown }).memo === "string";
+
+function OriginalMemoDetails({ details, detailEmoji, lang }: { details: DashboardReportData["income"][number]["details"];
+  detailEmoji: (detail: DashboardReportData["income"][number]["details"][number]) => string; lang: "ko" | "vi" }) {
+  return <>{details.map(detail => <div key={detail.id}>
+    <DashboardDetailRow emoji={detailEmoji(detail)} name={detail.name} amount={money(detail.amount)} />
+    {hasOriginalMemo(detail) ? <details className={styles.detailMemo}><summary>{lang === "ko" ? "원본 적요" : "Diễn giải gốc"}</summary><p>{detail.memo}</p></details> : null}
+  </div>)}</>;
 }
 
 function ExpenseRow({ detailEmoji, row, total, lang, newLabel, expanded, onToggle }: { detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>; row: DashboardReportData["expenses"][number]; total: number; lang: "ko" | "vi"; newLabel: string; expanded: boolean; onToggle: () => void }) {

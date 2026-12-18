@@ -897,6 +897,13 @@ button.chartButton { min-height: 44px; }
 .sheetRowDetails[open] > summary > .comparisonName::after { content: " ▾"; }
 .sheetRowDetailsBody { display: grid; gap: 6px; padding: 0 0 8px; }
 .sheetRowDetailsBody > .reportCard { margin: 0; }
+/* Other income detail: collapsed original memo under the shown transaction content. */
+.detailMemo { margin: 1px 0 3px 25px; color: #6b7280; font-size: 10px; }
+.detailMemo > summary { width: fit-content; min-height: 24px; list-style: none; color: #315a86; font-weight: 750; cursor: pointer; }
+.detailMemo > summary::-webkit-details-marker { display: none; }
+.detailMemo > summary::before { content: "▸ "; }
+.detailMemo[open] > summary::before { content: "▾ "; }
+.detailMemo > p { margin: 2px 0 0; line-height: 1.45; white-space: normal; overflow-wrap: break-word; word-break: keep-all; }
 @media (min-width: 850px) {
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .waterfall { --plot-height: 165px; grid-template-columns: 48px minmax(0, 1fr); }
