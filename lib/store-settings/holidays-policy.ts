@@ -7,12 +7,7 @@
 // 쓴다(재구현하지 않는다). DB 접근이 전혀 없는 순수 함수라 양쪽에서 안전하게
 // 공유할 수 있다.
 //
-// 정책(확정, 2026-08-09):
-//   - 해당 연도 동일 holiday_group의 날짜가 1개뿐이면 → 관리자 선택 없이 자동 200% 적용.
-//     예: NEW_YEAR, HUNG_KINGS, REUNIFICATION_DAY, LABOR_DAY.
-//   - 동일 holiday_group이 2일 이상이면 → store_holiday_operation_policies에서
-//     실제로 선택된(internal_pay_multiplier=2) 날짜만 200% 적용.
-//     예: TET(5일), NATIONAL_DAY(2일).
+import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "./holidays-data.ts";
 //
 // 이름에 "법정 지급률"을 암시하는 단어(statutory/legal)를 쓰지 않는다 — 이 200%는
 // 어디까지나 BABA 내부 운영 지침이다.
@@ -20,7 +15,38 @@
 export type HolidayPolicyInput = {
   holidayGroup: string;
   internalPayMultiplier: number | null;
+  holidayDate?: string;
+  calendarConfirmed?: boolean;
 };
+
+export type HolidayConfirmation = {
+  status?: string;
+  source_url?: string | null;
+  source_published_at?: string | null;
+  confirmed_at?: string | null;
+  confirmed_by?: number | null;
+  updated_at?: string | null;
+};
+
+export const HOLIDAY_CONFIRMATION_COLUMNS = "status,source_url,source_published_at,confirmed_at,confirmed_by,updated_at";
+
+export function isOfficialHolidayCalendar(calendar: HolidayConfirmation | null | undefined) {
+  return Boolean(calendar?.status === "confirmed" && calendar.source_url && calendar.source_published_at &&
+    calendar.confirmed_at && calendar.confirmed_by);
+}
+
+export function holidayCalendarNeedsReview(calendar: HolidayConfirmation) {
+  return !isOfficialHolidayCalendar(calendar) ||
+    Boolean(calendar.updated_at && calendar.confirmed_at && Date.parse(calendar.updated_at) > Date.parse(calendar.confirmed_at));
+}
+
+export function usesExplicitHolidaySelection(date: string | undefined) {
+  return Boolean(date && Number(date.slice(0, 4)) >= FIRST_EXPLICIT_HOLIDAY_YEAR);
+}
+
+export function holidayConfirmationEmbed(year: number): string {
+  return year < FIRST_EXPLICIT_HOLIDAY_YEAR ? "" : `,store_holiday_calendars(${HOLIDAY_CONFIRMATION_COLUMNS})`;
+}
 
 // 그룹 크기는 "그 해에 실제로 존재하는 같은 holiday_group 날짜 수"다. 호출자가
 // 연도 전체 holiday 목록에서 미리 계산해 전달한다(이 함수 자체는 목록을 다시
@@ -39,6 +65,9 @@ export function isBabaPremiumHoliday(
   holiday: HolidayPolicyInput,
   groupSize: number
 ): boolean {
+  if (usesExplicitHolidaySelection(holiday.holidayDate)) {
+    return holiday.calendarConfirmed === true && holiday.internalPayMultiplier === 2;
+  }
   if (groupSize === 1) return true;
   if (groupSize >= 2 && holiday.internalPayMultiplier === 2) return true;
   return false;

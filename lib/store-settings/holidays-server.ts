@@ -4,27 +4,25 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   countHolidayGroupSizes,
   getEffectiveHolidayMultiplier,
+  HOLIDAY_CONFIRMATION_COLUMNS,
+  holidayCalendarNeedsReview,
+  holidayConfirmationEmbed,
   isBabaPremiumHoliday,
+  isOfficialHolidayCalendar,
+  type HolidayConfirmation,
 } from "@/lib/store-settings/holidays-policy";
-
-// 베트남 법정공휴일 1차 기반 — store_setting_versions와 완전히 분리된 독립 모듈이다.
-// store_holidays(법정공휴일 원본, 절대 삭제하지 않음)와 store_holiday_operation_policies
-// (BABA 내부 "매장 영업 + 200% 적용" 선택, 정책 row가 없으면 기본적으로 미적용) 두
-// 테이블만 읽고 쓰며, 매장 운영시간/근태 설정 로직(server.ts)이나 payroll 계산에는
-// 전혀 관여하지 않는다.
-//
-// store_holiday_calendars / store_set_holiday_tet_option_v1(202608080003)은 이전
-// "음력설 날짜 묶음 선택" UX를 위한 것이었고, 이 파일은 더 이상 그것을 읽거나
-// 호출하지 않는다 — 운영 DB에 이미 적용된 이력이라 테이블/RPC 자체는 남아있지만
-// 활성 코드 경로에서는 완전히 빠졌다.
-//
-// 200% 적용 여부(effective)는 이 파일도, 관리자 UI(page.tsx)도 절대 각자 판정하지
-// 않는다 — lib/store-settings/holidays-policy.ts의 순수 함수 하나만 쓴다(1일짜리는
-// 자동 적용, 2일 이상 그룹은 실제 선택된 날짜만 적용).
+import { FIRST_EXPLICIT_HOLIDAY_YEAR, type buildHolidayManifest } from "@/lib/store-settings/holidays-data";
 
 export type StoreHolidayCalendar = {
   year: number;
   countryCode: string;
+  confirmed: boolean;
+  needsReview: boolean;
+  sourceUrl: string | null;
+  sourcePublishedAt: string | null;
+  confirmedBy: number | null;
+  confirmedAt: string | null;
+  revision: string | null;
 };
 
 export type StoreHoliday = {
@@ -36,13 +34,12 @@ export type StoreHoliday = {
   holidayGroup: string;
   isPaidHoliday: boolean;
   isEmployerSelected: boolean;
-  /** BABA 내부 운영 지침 배율 — 법정 지급률이 아니다. null이면 이 날짜에 대한 선택
-   * row 자체가 없다는 뜻(2일 이상 그룹에서 미선택 상태). 1일짜리 공휴일은 이 값이
-   * null이어도 holidays-policy.ts 판정상 자동으로 200% 적용된다. */
+  /** Stored BABA selection. The shared policy derives effective eligibility. */
   internalPayMultiplier: number | null;
+  calendarConfirmed?: boolean;
 };
 
-type CalendarRow = {
+type CalendarRow = HolidayConfirmation & {
   year: number;
   country_code: string;
 };
@@ -59,10 +56,20 @@ type HolidayRow = {
   is_paid_holiday: boolean;
   is_employer_selected: boolean;
   store_holiday_operation_policies?: PolicyEmbed;
+  store_holiday_calendars?: HolidayConfirmation | null;
 };
 
 function mapCalendar(row: CalendarRow): StoreHolidayCalendar {
-  return { year: Number(row.year), countryCode: row.country_code };
+  const year = Number(row.year);
+  const managed = year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
+  return {
+    year, countryCode: row.country_code,
+    confirmed: managed ? isOfficialHolidayCalendar(row) : row.status === "confirmed",
+    needsReview: managed && holidayCalendarNeedsReview(row),
+    sourceUrl: row.source_url ?? null, sourcePublishedAt: row.source_published_at ?? null,
+    confirmedBy: row.confirmed_by ?? null, confirmedAt: row.confirmed_at ?? null,
+    revision: row.updated_at ?? null,
+  };
 }
 
 // PostgREST가 1:0..1 관계를 단일 객체로 임베드하든 배열로 임베드하든(카디널리티
@@ -84,6 +91,7 @@ function mapHoliday(row: HolidayRow): StoreHoliday {
     isPaidHoliday: Boolean(row.is_paid_holiday),
     isEmployerSelected: Boolean(row.is_employer_selected),
     internalPayMultiplier: extractMultiplier(row.store_holiday_operation_policies),
+    calendarConfirmed: isOfficialHolidayCalendar(row.store_holiday_calendars),
   };
 }
 
@@ -99,22 +107,20 @@ const HOLIDAY_COLUMNS =
 async function loadYearHolidays(year: number): Promise<StoreHoliday[]> {
   const { data, error } = await supabaseServer
     .from("store_holidays")
-    .select(`${HOLIDAY_COLUMNS},store_holiday_operation_policies(internal_pay_multiplier)`)
+    .select<string, HolidayRow>(`${HOLIDAY_COLUMNS},store_holiday_operation_policies(internal_pay_multiplier)${holidayConfirmationEmbed(year)}`)
     .eq("calendar_year", year)
     .order("holiday_date", { ascending: true });
   if (error) throw new Error(`Failed to load holidays: ${error.message}`);
-  return ((data ?? []) as HolidayRow[]).map(mapHoliday);
+  return (data ?? []).map(mapHoliday);
 }
 
 // /admin/settings/store 공휴일 탭 — 연도 단위 조회(owner/master/manager/leader).
 // calendar가 null이면 그 연도가 아직 준비되지 않았다는 뜻이다(store_holidays는
 // store_holiday_calendars(year)를 FK로 참조하므로 calendar가 없으면 holidays도
 // 항상 빈 배열이다).
-export async function loadHolidayCalendar(
-  year: number
-): Promise<{ calendar: StoreHolidayCalendar | null; holidays: StoreHoliday[] }> {
+export async function loadHolidayCalendar(year: number) {
   const [calendarResult, holidays] = await Promise.all([
-    supabaseServer.from("store_holiday_calendars").select("year,country_code").eq("year", year).maybeSingle(),
+    supabaseServer.from("store_holiday_calendars").select(`year,country_code,${HOLIDAY_CONFIRMATION_COLUMNS}`).eq("year", year).maybeSingle(),
     loadYearHolidays(year),
   ]);
   if (calendarResult.error) throw new Error(`Failed to load holiday calendar: ${calendarResult.error.message}`);
@@ -124,15 +130,43 @@ export async function loadHolidayCalendar(
   };
 }
 
+export type HolidayReview = {
+  id: number;
+  source_url: string;
+  source_published_at: string;
+  official_dates: string[];
+  calculated_dates: string[];
+  verified_at: string;
+  verified_by: number;
+  outcome: "confirmed" | "difference";
+};
+
+export async function loadHolidayReviews(year: number) {
+  const { data, error } = await supabaseServer.from("store_holiday_official_reviews")
+    .select("id,source_url,source_published_at,official_dates,calculated_dates,verified_at,verified_by,outcome")
+    .eq("calendar_year", year).order("id", { ascending: false }).limit(20);
+  if (error?.code === "PGRST205" || error?.code === "42P01") return { available: false, reviews: [] };
+  if (error) throw new Error(`Failed to load holiday reviews: ${error.message}`);
+  return { available: true, reviews: (data ?? []) as HolidayReview[] };
+}
+
+export async function reviewHolidayCalendar(
+  year: number, sourceUrl: string, publishedAt: string, dates: string[], revision: string | null, actorId: number
+) {
+  const { data, error } = await supabaseServer.rpc("store_review_holiday_calendar_v1", {
+    p_year: year, p_source_url: sourceUrl, p_source_published_at: publishedAt,
+    p_official_dates: dates, p_expected_revision: revision, p_actor_user_id: actorId,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
+  if (error) throw new Error(`Failed to review holiday calendar: ${error.message}`);
+  return (data as { status: string }).status;
+}
+
 export type ToggleHolidayOperationPolicyResult =
   | { status: "ok"; holidayId: number; selected: boolean; internalPayMultiplier: number | null }
   | { status: "forbidden" | "not_found" | "invalid_request" };
 
-// owner/master만 호출(route에서 canMutateStoreSettings로 먼저 걸러도, RPC 자체도
-// actor role을 다시 확인한다 — store_schedule_settings_v1과 동일한 이중 방어).
-// 날짜 1개씩 즉시 저장하는 UX다 — store_holidays 원본은 절대 지우지 않고, 이
-// 테이블의 정책 row만 추가/삭제한다. 1일짜리 공휴일은 애초에 이 RPC를 호출할 UI
-// 자체가 없다(자동 200%이므로 선택/해제 대상이 아니다).
+// The existing owner/master RPC changes only the selected day's internal policy.
 export async function toggleHolidayOperationPolicy(
   holidayId: number,
   selected: boolean,
@@ -235,10 +269,7 @@ export type PrepareHolidayCalendarResult =
         | "invalid_national_day_adjacent";
     };
 
-// 새 연도(예: 2027) 공휴일 원본을 코드/신규 seed Migration 없이 owner/master가
-// 직접 만든다. 이미 존재하는 연도는 RPC가 절대 덮어쓰지 않고 year_already_exists를
-// 반환한다 — store_holiday_operation_policies는 이 함수에서 전혀 생성하지 않는다
-// (여러 날짜짜리 그룹은 준비 직후 전부 미선택 상태로 시작한다).
+// The historical route retains the original RPC contract.
 export async function prepareHolidayCalendar(
   input: PrepareHolidayCalendarInput,
   actorUserId: number
@@ -265,4 +296,15 @@ export async function prepareHolidayCalendar(
     };
   }
   return { status: "ok", year: Number(result.year) };
+}
+
+export async function prepareHolidayManifest(
+  year: number, rows: ReturnType<typeof buildHolidayManifest>, actorId: number
+) {
+  const { data, error } = await supabaseServer.rpc("store_prepare_holiday_calendar_v2", {
+    p_year: year, p_rows: rows, p_actor_user_id: actorId,
+  });
+  if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
+  if (error) throw new Error(`Failed to prepare holiday manifest: ${error.message}`);
+  return (data as { status: string }).status;
 }

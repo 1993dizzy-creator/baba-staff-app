@@ -84,11 +84,16 @@ for (const lang of ["ko", "vi"]) {
       await frame();
       assert.equal(await count(), 3);
       assert.equal(await page.getByRole("dialog").count(), 0);
-      const prepare = page.getByRole("button", { name: lang === "ko" ? "2027년 공휴일 준비" : "Chuẩn bị ngày lễ năm 2027", exact: true });
+      const prepare = page.getByRole("button", { name: lang === "ko" ? "공휴일 미리보기" : "Xem trước ngày lễ", exact: true });
       assert.equal(await prepare.getAttribute("aria-describedby"), await page.getByText(holidayGenerationHoldText[lang], { exact: true }).getAttribute("id"));
       await prepare.click();
       const dialog = page.getByRole("dialog");
       await dialog.getByText(holidayGenerationHoldText[lang], { exact: true }).waitFor();
+      const tet = dialog.getByRole("button").filter({ hasText: /02\/05.*02\/09/ });
+      await tet.click();
+      await dialog.getByRole("button", { name: lang === "ko" ? "09/01 + 09/02" : "01/09 + 02/09", exact: true }).click();
+      assert.equal(await dialog.getByRole("listitem").count(), 13);
+      assert.equal(await dialog.getByRole("button", { name: lang === "ko" ? "준비 완료" : "Hoàn tất chuẩn bị", exact: true }).isDisabled(), true);
       assert.equal(await count(), 3);
       assert.equal(await page.getByText("Stale year", { exact: true }).count(), 0);
       const box = await banner.boundingBox();
@@ -141,7 +146,7 @@ test("malformed and failed reads stay unavailable; year and account round trips 
     assert.equal(await banner.count(), 0);
     assert.equal(await reminder.locator(".actions button").count(), 0);
     await next.click();
-    assert.equal(await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "공휴일 미리보기", exact: true }).count(), 0);
     assert.equal(await count(), 7);
   });
 });
@@ -149,7 +154,7 @@ test("malformed and failed reads stay unavailable; year and account round trips 
 async function openPrepare(page, banner) {
   await banner.locator("button[aria-expanded=false]").click();
   await banner.locator(".actions").getByRole("button").click();
-  await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).click();
+  await page.getByRole("button", { name: "2028년 공휴일 준비", exact: true }).click();
   const dialog = page.getByRole("dialog");
   const submit = dialog.getByRole("button", { name: "준비 완료", exact: true });
   assert.equal(await submit.isDisabled(), true);
@@ -161,15 +166,15 @@ async function openPrepare(page, banner) {
 test("successful prepare and concurrent 409 both require a GET to establish the year state", options, async () => {
   for (const status of [200, 409, 500]) {
     await run(async ({ page, request, reply, frame, count, banner }) => {
-      await request(1, yearUrl(2026));
-      await request(2, yearUrl(2027));
-      await reply(1, prepared(2026));
-      await reply(2, missing(2027));
+      await request(1, yearUrl(2027));
+      await request(2, yearUrl(2028));
+      await reply(1, prepared(2027));
+      await reply(2, missing(2028));
       await openPrepare(page, banner);
       const sent = await request(3, storeUrl + "/holidays/prepare-year", "POST");
-      assert.equal(sent.year, 2027);
+      assert.equal(sent.year, 2028);
       assert.equal(await banner.count(), 0);
-      await reply(3, status === 200 ? { ok: true, year: 2027 }
+      await reply(3, status === 200 ? { ok: true, year: 2028 }
         : { ok: false, code: status === 409 ? "YEAR_ALREADY_EXISTS" : "STORE_HOLIDAYS_PREPARE_FAILED" }, status);
       if (status !== 200) {
         await page.getByRole("dialog").waitFor();
@@ -178,16 +183,16 @@ test("successful prepare and concurrent 409 both require a GET to establish the 
         assert.equal(await count(), 4);
         await page.getByRole("button", { name: "다시 조회", exact: true }).click();
       }
-      await request(4, yearUrl(2027));
+      await request(4, yearUrl(2028));
       assert.equal(await page.getByTestId("holiday-list").count(), 0);
-      await reply(4, status === 500 ? missing(2027) : prepared(2027));
+      await reply(4, status === 500 ? missing(2028) : prepared(2028));
       if (status === 500) await banner.waitFor();
       else {
         await page.getByTestId("holiday-list").waitFor();
         assert.equal(await banner.count(), 0);
       }
       assert.equal(await count(), 5);
-    });
+    }, { date: "2027-10-31T17:00:00Z" });
   }
 });
 
@@ -205,44 +210,44 @@ test("next-year GET 401 uses the existing session expiry path", options, async (
 
 test("an old prepare callback cannot revive work after account and holiday tab reentry", options, async () => {
   await run(async ({ page, request, reply, frame, count, banner, account, holidays, next }) => {
-    await request(1, yearUrl(2026));
-    await request(2, yearUrl(2027));
-    await reply(1, prepared(2026));
-    await reply(2, missing(2027));
+    await request(1, yearUrl(2027));
+    await request(2, yearUrl(2028));
+    await reply(1, prepared(2027));
+    await reply(2, missing(2028));
     await openPrepare(page, banner);
     await request(3, storeUrl + "/holidays/prepare-year", "POST");
     await account([{ id: 2, role: "master" }]);
     await page.getByRole("dialog").waitFor({ state: "detached" });
     await page.getByRole("button", { name: "운영시간", exact: true }).click();
     await holidays.click();
-    await request(6, yearUrl(2026));
-    await request(7, yearUrl(2027));
-    await reply(6, prepared(2026));
-    await reply(7, missing(2027, false));
-    await page.locator('[data-work-banner="info"]').filter({ hasText: "2027년 공휴일 준비 필요" }).waitFor();
+    await request(6, yearUrl(2027));
+    await request(7, yearUrl(2028));
+    await reply(6, prepared(2027));
+    await reply(7, missing(2028, false));
+    await page.locator('[data-work-banner="info"]').filter({ hasText: "2028년 공휴일 준비 필요" }).waitFor();
     await account([{ id: 1, role: "owner" }]);
-    await request(8, yearUrl(2026));
-    await reply(8, prepared(2026));
+    await request(8, yearUrl(2027));
+    await reply(8, prepared(2027));
     await next.click();
     await frame();
     assert.equal(await count(), 9);
     assert.equal(await banner.count(), 0);
-    await reply(3, { ok: true, year: 2027 });
+    await reply(3, { ok: true, year: 2028 });
     const retry = page.getByRole("button", { name: "다시 조회", exact: true });
     await retry.waitFor();
     assert.equal(await count(), 9);
     assert.equal(await banner.count(), 0);
     await retry.click();
-    await request(9, yearUrl(2027));
-    await reply(9, { ...prepared(2027), holidays: [] });
+    await request(9, yearUrl(2028));
+    await reply(9, { ...prepared(2028), holidays: [] });
     await page.getByText("공휴일 정보를 불러오지 못했습니다.", { exact: true }).waitFor();
     assert.equal(await banner.count(), 0);
     await retry.click();
-    await request(10, yearUrl(2027));
-    await reply(10, prepared(2027));
-    await page.getByText("QA 2027", { exact: true }).waitFor();
+    await request(10, yearUrl(2028));
+    await reply(10, prepared(2028));
+    await page.getByText("QA 2028", { exact: true }).waitFor();
     assert.equal(await count(), 11);
-  });
+  }, { date: "2027-10-31T17:00:00Z" });
 });
 
 const toggleYear = (year, selected = false) => ({
@@ -252,6 +257,45 @@ const toggleYear = (year, selected = false) => ({
     nameKo: "국경일", nameVi: "Quốc khánh", internalPayMultiplier: selected && index === 0 ? 2 : null,
   })),
 });
+
+for (const lang of ["ko", "vi"]) {
+  test(`${lang}: a draft exposes single-date selection without a payroll badge and records official differences`, options, async () => {
+    await run(async ({ page, request, reply, count }) => {
+      const year = 2028;
+      const revision = "2028-01-01T01:00:00+00:00";
+      const draft = {
+        ...prepared(year, "QA draft"),
+        calendar: { year, countryCode: "VN", confirmed: false, needsReview: true, revision },
+        review: { available: true, reviews: [] },
+      };
+      draft.holidays[0].internalPayMultiplier = 2;
+      await request(1, yearUrl(year));
+      await reply(1, draft);
+      const reviewTitle = lang === "ko" ? "공식 발표 확인" : "Xác minh công bố chính thức";
+      await page.getByRole("heading", { name: reviewTitle, exact: true }).waitFor();
+      assert.equal(await page.locator("[data-premium]").count(), 0);
+      await page.getByTestId("holiday-policy-toggle").click();
+      assert.equal(await page.getByRole("button", { name: "01/01", exact: true }).getAttribute("aria-pressed"), "true");
+      await page.locator('input[type="url"]').fill("https://example.test/official");
+      await page.locator('input[type="date"]').fill("2027-12-01");
+      await page.locator("textarea").fill("2028-01-02");
+      await page.getByRole("button", { name: lang === "ko" ? "비교 후 확인 기록" : "So sánh và ghi nhận" }).click();
+      assert.deepEqual(await request(2, storeUrl + "/holidays/review", "POST"), {
+        year, revision, sourceUrl: "https://example.test/official", publishedAt: "2027-12-01", dates: ["2028-01-02"],
+      });
+      await reply(2, { ok: true, outcome: "difference" });
+      await request(3, yearUrl(year));
+      await reply(3, { ...draft, review: { available: true, reviews: [{
+        id: 1, source_url: "https://example.test/official", source_published_at: "2027-12-01",
+        verified_at: "2028-01-01T02:00:00Z", verified_by: 1, outcome: "difference",
+        calculated_dates: ["2028-01-01"], official_dates: ["2028-01-02"],
+      }] } });
+      await page.getByText(lang === "ko" ? /공식 발표에만 포함.*2028-01-02/ : /Chỉ có trong công bố.*2028-01-02/).waitFor();
+      assert.equal(await page.locator("[data-premium]").count(), 0);
+      assert.equal(await count(), 4);
+    }, { lang, date: "2028-01-01T00:00:00Z" });
+  });
+}
 
 test("an unknown toggle plus a failed reread stays locked until a current GET clears the error", options, async () => {
   await run(async ({ page, request, reply, count, banner }) => {

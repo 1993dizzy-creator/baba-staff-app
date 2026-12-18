@@ -40,7 +40,7 @@ test("GET: response includes capabilities.mutate derived from canMutateStoreSett
 test("the old tetOption bundle-selection contract is completely gone from the route (no year/tetOption body, no isTetOption/getTetOptionDates import)", () => {
   assert.doesNotMatch(route, /tetOption/);
   assert.doesNotMatch(route, /isTetOption|getTetOptionDates|setHolidayTetOption/);
-  assert.doesNotMatch(route, /holidays-data/);
+  assert.doesNotMatch(route.slice(route.indexOf("export async function POST")), /loadHolidayReviews|FIRST_EXPLICIT_HOLIDAY_YEAR/);
 });
 
 test("POST: requires canMutateStoreSettings (owner/master) — manager/leader get 403 before any write", () => {
@@ -105,7 +105,7 @@ test("loadYearHolidays is the single shared query for 'all holidays in a year' �
   );
   assert.match(
     fn,
-    /\.from\("store_holidays"\)\s*\n\s*\.select\(`\$\{HOLIDAY_COLUMNS\},store_holiday_operation_policies\(internal_pay_multiplier\)`\)/
+    /\.from\("store_holidays"\)\s*\n\s*\.select<string, HolidayRow>\(`\$\{HOLIDAY_COLUMNS\},store_holiday_operation_policies\(internal_pay_multiplier\)\$\{holidayConfirmationEmbed\(year\)\}`\)/
   );
   assert.match(fn, /\.eq\("calendar_year", year\)/);
   assert.doesNotMatch(fn, /!inner/);
@@ -122,7 +122,7 @@ test("loadHolidayCalendar delegates the holiday list to the shared loadYearHolid
   assert.doesNotMatch(fn, /store_holiday_operation_policies/);
 });
 
-test("toggleHolidayOperationPolicy calls the single-date RPC and maps its result — never resolves date bundles (no holidays-data.ts import, no lunar/date-array logic)", () => {
+test("toggleHolidayOperationPolicy calls the single-date RPC and maps its result — never resolves date bundles (no lunar/date-array logic)", () => {
   const fn = server.slice(
     server.indexOf("export async function toggleHolidayOperationPolicy"),
     server.indexOf("export async function loadHolidaysForMonth")
@@ -130,7 +130,7 @@ test("toggleHolidayOperationPolicy calls the single-date RPC and maps its result
   assert.match(fn, /supabaseServer\.rpc\("store_toggle_holiday_operation_policy_v1", \{/);
   assert.match(fn, /p_holiday_id: holidayId,/);
   assert.match(fn, /p_selected: selected,/);
-  assert.doesNotMatch(server, /holidays-data/);
+  assert.doesNotMatch(fn, /buildHolidayManifest|resolveVietnamHolidayPreparation/);
 });
 
 test("loadHolidaysForMonth fetches the whole year via loadYearHolidays (not a month-scoped query), then filters with the shared isBabaPremiumHoliday/countHolidayGroupSizes helpers — the DB query itself no longer does the selection filtering (single-day holidays have no policy row to INNER JOIN against)", () => {

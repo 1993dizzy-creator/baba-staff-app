@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
-import { prepareHolidayCalendar } from "@/lib/store-settings/holidays-server";
+import { prepareHolidayCalendar, prepareHolidayManifest } from "@/lib/store-settings/holidays-server";
+import { buildHolidayManifest, FIRST_EXPLICIT_HOLIDAY_YEAR, holidayGenerationHeld } from "@/lib/store-settings/holidays-data";
 import {
   resolveVietnamHolidayPreparation,
   type NationalDayOption,
@@ -45,6 +46,20 @@ export async function POST(request: Request) {
       !(["before", "after"] as unknown[]).includes(nationalDayOption)
     ) {
       return NextResponse.json({ ok: false, code: "INVALID_PREPARE_REQUEST" }, { status: 400 });
+    }
+
+    if (holidayGenerationHeld(year)) {
+      return NextResponse.json({ ok: false, code: "GENERATION_HELD" }, { status: 409 });
+    }
+    if (year >= FIRST_EXPLICIT_HOLIDAY_YEAR) {
+      const rows = buildHolidayManifest(year, tetOption as TetOption, nationalDayOption as NationalDayOption);
+      const status = await prepareHolidayManifest(year, rows, auth.actor.id);
+      if (status !== "ok") {
+        const code = status === "schema_unavailable" ? 503 : status === "forbidden" ? 403
+          : ["year_already_exists", "generation_held"].includes(status) ? 409 : 400;
+        return NextResponse.json({ ok: false, code: status.toUpperCase() }, { status: code });
+      }
+      return NextResponse.json({ ok: true, year }, { headers: { "Cache-Control": "no-store" } });
     }
 
     const calculated = resolveVietnamHolidayPreparation(

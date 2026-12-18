@@ -5,6 +5,7 @@ import test from "node:test";
 
 const read = (path: string) => readFileSync(join(process.cwd(), path), "utf8");
 const page = read("app/(protected)/admin/settings/store/page.tsx");
+const types = read("lib/store-settings/holidays-server.ts");
 
 // ---------------------------------------------------------------------------
 // /admin/settings/store — 세 번째 탭 "공휴일 / Ngày lễ". store_setting_versions와
@@ -20,7 +21,7 @@ const page = read("app/(protected)/admin/settings/store/page.tsx");
 // ---------------------------------------------------------------------------
 
 function holidaysTabFn() {
-  return page.slice(page.indexOf("function HolidaysTab"), page.indexOf("function PrepareHolidayYearModal"));
+  return page.slice(page.indexOf("function HolidaysTab"), page.indexOf("function HolidayOfficialReview"));
 }
 
 function prepareModalFn() {
@@ -32,7 +33,7 @@ test("holidays tab is wired independently of the hours/attendance data gate — 
 });
 
 test("StoreHoliday type carries internalPayMultiplier (null = BABA 200% not applied), not a legal/statutory field name", () => {
-  const typeDef = page.slice(page.indexOf("type StoreHoliday = {"), page.indexOf("type StoreHolidayCalendar = {"));
+  const typeDef = types.slice(types.indexOf("type StoreHoliday = {"), types.indexOf("type CalendarRow"));
   assert.match(typeDef, /internalPayMultiplier: number \| null;/);
   for (const forbidden of ["statutoryPayRate", "legalPayMultiplier", "legallyPaid", "statutory200"]) {
     assert.doesNotMatch(typeDef, new RegExp(forbidden, "i"));
@@ -40,10 +41,12 @@ test("StoreHoliday type carries internalPayMultiplier (null = BABA 200% not appl
 });
 
 test("StoreHolidayCalendar is now just { year, countryCode } — no status/tetOption/confirmedBy fields left over from the old bundle-selection design", () => {
-  const typeDef = page.slice(page.indexOf("type StoreHolidayCalendar = {"), page.indexOf("type HolidaysApiData = {"));
+  const typeDef = types.slice(types.indexOf("type StoreHolidayCalendar = {"), types.indexOf("type StoreHoliday = {"));
   assert.match(typeDef, /year: number;/);
   assert.match(typeDef, /countryCode: string;/);
-  assert.doesNotMatch(typeDef, /status|tetOption|confirmedBy|confirmedAt|nationalDayAdjacentDate/i);
+  assert.match(typeDef, /confirmedBy: number \| null/);
+  assert.match(typeDef, /needsReview: boolean/);
+  assert.doesNotMatch(typeDef, /tetOption|nationalDayAdjacentDate/i);
 });
 
 test("the old persisted Tet bundle-selection contract is gone; the new TetOption is only a prepare-year candidate", () => {
@@ -53,10 +56,10 @@ test("the old persisted Tet bundle-selection contract is gone; the new TetOption
   assert.match(page, /type TetOption/);
 });
 
-test("page imports the shared holidays-policy judge functions (isBabaPremiumHoliday/countHolidayGroupSizes) instead of reimplementing the effective-premium decision, and the FIXED_HOLIDAY_DEFINITIONS common definition for the prepare-year preview", () => {
+test("page imports the shared holidays-policy judge functions (isBabaPremiumHoliday/countHolidayGroupSizes) instead of reimplementing the effective-premium decision, and the shared manifest for the prepare-year preview", () => {
   assert.match(
     page,
-    /import \{\s*\n\s*FIXED_HOLIDAY_DEFINITIONS,\s*\n\s*getHolidayGroupLabel,\s*\n\s*\} from "@\/lib\/store-settings\/holidays-data";/
+    /buildHolidayManifest,[\s\S]*from "@\/lib\/store-settings\/holidays-data";/
   );
   assert.match(
     page,
@@ -149,9 +152,9 @@ test("copy has the not-prepared / prepare-button / November-reminder keys for bo
   assert.match(page, /prepareButtonPrefix: "Chuẩn bị ngày lễ năm "/);
 });
 
-test("groups with 2+ dates in the year get an individual per-date toggle grid; groups with exactly 1 date (New Year/Hung Kings/Reunification/Labor Day) get no selection UI at all", () => {
+test("single dates are selectable with the explicit policy and preserve their legacy UI otherwise", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /if \(items\.length < 2\) continue;/);
+  assert.match(fn, /if \(!explicitSelection && items\.length < 2\) continue;/);
 });
 
 test("group labels come from getHolidayGroupLabel with a per-group fallback to the holiday's own localized name — not a hardcoded switch", () => {
@@ -166,9 +169,9 @@ test("selection section only renders when at least one qualifying group exists, 
   assert.match(fn, /\{groupEntry\.label\} · \{groupEntry\.items\.length\}\{t\.dayCountSuffix\}/);
 });
 
-test("each date in a qualifying group renders its own toggle button (MM/DD), active judged via the shared isBabaPremiumHoliday helper (not raw internalPayMultiplier !== null), using the existing black 'active' visual style", () => {
+test("each date in a qualifying group renders its own toggle button (MM/DD), selection shown independently of the effective payroll result, using the existing black 'active' visual style", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /const active = isBabaPremiumHoliday\(holiday, groupEntry\.items\.length\);/);
+  assert.match(fn, /const active = holiday\.internalPayMultiplier === 2;/);
   assert.match(fn, /\.\.\.\(active \? styles\.holidayToggleButtonActive : null\)/);
   assert.match(fn, /\{isBusy \? t\.operationPolicySaving : monthDay\(holiday\.holidayDate\)\}/);
 });
@@ -209,9 +212,9 @@ test("mobile: the 3 tabs still share the existing flex:1 subNavTab layout — no
 
 test("November-onward reminder is judged on BABA's Asia/Ho_Chi_Minh calendar date (getVietnamDateParts), not the browser/server's local new Date() — month is 1-12 from that helper, so the check is >= 11 (not the 0-indexed >= 10 a raw Date.getMonth() would need)", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /const storeToday = getVietnamDateParts\(\);/);
+  assert.match(fn, /const storeToday = getVietnamDateParts\([^;]*\);/);
   assert.match(fn, /storeToday\.month >= 11/);
-  assert.match(fn, /useState\(storeToday\.year\)/);
+  assert.match(fn, /return requested === nextYear \? requested : storeToday\.year/);
   assert.doesNotMatch(fn, /new Date\(\)\.getFullYear/);
 });
 
@@ -256,8 +259,8 @@ test("a successful write only refreshes its current year view", () => {
 
 test("modal calculates Hung Kings/Tet from the shared helper and only collects Tet and national-day choices", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /FIXED_HOLIDAY_DEFINITIONS\.map\(\(definition\) => \(/);
-  assert.match(fn, /automaticHolidays\.map\(\(holiday\) => \(/);
+  assert.match(fn, /buildHolidayManifest\(props\.year, tetOption \|\| undefined, nationalDayOption \|\| undefined\)/);
+  assert.match(fn, /preview\.map\(\(holiday\) => \(/);
   assert.match(fn, /const choices = getVietnamHolidayChoices\(props\.year\);/);
   assert.match(fn, /useState<TetOption \| "">\(""\)/);
   assert.match(fn, /useState<NationalDayOption \| "">\(""\)/);

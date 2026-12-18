@@ -66,10 +66,20 @@ test("role/part boundaries, failure isolation, seasonal transitions, and holiday
   api.tables.store_holiday_calendars = [{ year: 2027, country_code: "VN" }];
   assert.equal((await get()).holidays.status, "incomplete");
   api.tables.store_holidays = [{ id: 1, calendar_year: 2027 }];
+  const draft = await get();
+  assert.equal(draft.holidays.count, 1);
+  assert.equal(draft.holidays.holidayReview, true);
+  Object.assign(api.tables.store_holiday_calendars[0], {
+    status: "confirmed", source_url: "https://example.test/notice", source_published_at: "2026-12-01",
+    confirmed_by: 1, confirmed_at: at, updated_at: at,
+  });
   const ready = await get();
   assert.equal(ready.holidays.count, 0);
   assert.equal(ready.bar.status, "failed");
   assert.equal(ready.supplier.count, 1);
+  api.tables.store_holiday_calendars[0].updated_at = "2026-12-02T03:00:00+07:00";
+  assert.equal((await get()).holidays.holidayReview, true);
+  api.tables.store_holiday_calendars[0].updated_at = at;
   t.mock.timers.setTime(Date.parse("2026-12-31T23:59:59+07:00"));
   assert.equal((await get()).holidays.count, 0);
   t.mock.timers.tick(1000);
