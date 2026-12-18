@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import type { WorkBannerContent } from "@/components/work-banner/WorkBanner";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
-import { WorkDetailLine } from "@/components/work-banner/WorkDetailLine";
+import { WorkDetailLine, WorkDetailMore } from "@/components/work-banner/WorkDetailLine";
 import { validWorkDetailCount, type LeaveWorkDetail } from "@/lib/auth/work-summary-details";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { isValidAttendanceDate } from "@/lib/attendance/api-policy";
@@ -142,18 +142,36 @@ export function useAdminLeavePendingWork(lang: keyof typeof copy, includeDetails
       if (group) group.push(item);
       else groups.set(item.userId, [item]);
     }
-    const format = new Intl.DateTimeFormat(lang === "ko" ? "ko-KR" : "vi-VN", { dateStyle: "medium", timeZone: "UTC" });
     return {
       readStatus: status, kind: "pending", title: t.label, count: summary.count, countSuffix: t.unit,
-      details: summary.items ? <ul data-work-detail="list">{[...groups].map(([userId, dates]) =>
-        <li key={userId} data-work-detail="item">
-          <strong>{dates[0].name || t.missingName}</strong>
-          {dates.map(item => <WorkDetailLine key={item.id} href={leavePendingHref({ date: item.date, recordId: item.id })} label={t.open}>
-            <time dateTime={item.date}>{format.format(new Date(item.date))}</time>
-          </WorkDetailLine>)}
-        </li>)}</ul> : t.detailError,
-      sideAction: (!summary.items || summary.items.length < summary.count) &&
-        <Link href={leavePendingHref(summary)} prefetch={false}>{t.all}</Link>,
+      details: <>
+        {summary.items ? <ul data-work-detail="list">{[...groups].map(([userId, dates]) => {
+          const first = dates[0];
+          const name = first.name || t.missingName;
+          const multipleYears = dates.some(item => item.date.slice(0, 4) !== first.date.slice(0, 4));
+          return <li key={userId} data-work-detail="item">
+            <WorkDetailLine href={leavePendingHref({ date: first.date, recordId: first.id })} label={t.open}>
+              <strong>{name}</strong>{" · "}
+              {dates.map((item, index) => {
+                const [year, month, day] = item.date.split("-");
+                const sameMonth = index > 0 && item.date.slice(0, 7) === dates[index - 1].date.slice(0, 7);
+                const numericDate = lang === "ko" ? `${Number(month)}/${Number(day)}` : `${Number(day)}/${Number(month)}`;
+                const shortDate = sameMonth ? `${Number(day)}${lang === "ko" ? "일" : ""}`
+                  : multipleYears ? (lang === "ko" ? `${year}/${numericDate}` : `${numericDate}/${year}`) : numericDate;
+                return <span key={item.id}>
+                  {index > 0 && ", "}
+                  <Link href={leavePendingHref({ date: item.date, recordId: item.id })} prefetch={false}
+                    aria-label={`${name} · ${item.date} · ${t.open}`}>
+                    <time dateTime={item.date}>{shortDate}</time>
+                  </Link>
+                </span>;
+              })}
+            </WorkDetailLine>
+          </li>;
+        })}</ul> : t.detailError}
+        <WorkDetailMore href={leavePendingHref(summary)} label={t.all} lang={lang}
+          total={summary.count} shown={summary.items?.length} />
+      </>,
     };
   }
   return {

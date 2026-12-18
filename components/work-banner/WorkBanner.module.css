@@ -67,6 +67,13 @@
   overflow-wrap: anywhere;
 }
 .detailLine > a { padding: 4px 6px; font-size: .75rem; font-weight: 650; }
+.detailMore {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--banner-border);
+}
+.detailMore > .detailLine { width: 100%; }
+.detailLine time { white-space: nowrap; }
 .details [data-work-detail="heading"] { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
 .details [data-work-detail="metrics"] { display: grid; gap: 4px; margin: 0; }
 .details [data-work-detail="metrics"] > div {

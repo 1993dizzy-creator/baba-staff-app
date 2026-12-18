@@ -16,7 +16,7 @@ import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth"
 import { notificationHubText } from "@/lib/text/notifications";
 import { holidayGenerationHoldText } from "@/lib/text/work-banner";
 import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
-import { WorkDetailLine } from "./WorkDetailLine";
+import { WorkDetailLine, WorkDetailMore } from "./WorkDetailLine";
 import styles from "./WorkBanner.module.css";
 
 const copy = {
@@ -133,12 +133,12 @@ const summaryCopy = {
 
 const detailCopy = {
   ko: {
-    unlinked: "거래처 미연결", missingPlan: "준비금명 확인 불가", expired: "만료",
+    unlinked: "거래처 미연결", reviewRegistration: "등록 검토 필요", missingPlan: "준비금명 확인 불가", expired: "만료",
     expires: "만료 예정", checkExpiry: "만료일 확인 필요", detailError: "업무 목록을 확인하지 못했습니다.",
     all: "전체 보기", open: "확인",
   },
   vi: {
-    unlinked: "Chưa liên kết nhà cung cấp", missingPlan: "Chưa xác định tên quỹ", expired: "Đã hết hạn",
+    unlinked: "Chưa liên kết nhà cung cấp", reviewRegistration: "Cần xem xét đăng ký", missingPlan: "Chưa xác định tên quỹ", expired: "Đã hết hạn",
     expires: "Sắp hết hạn", checkExpiry: "Cần kiểm tra hạn lưu giữ", detailError: "Không tải được danh sách công việc.",
     all: "Xem tất cả", open: "Xem",
   },
@@ -154,7 +154,6 @@ function AdminWorkDetails({ items, lang, today, href }: { items: WorkDetail[]; l
     const itemHref = item.kind === "supplier" ? `/admin/partners/candidates/${item.id}`
       : item.kind === "bar" ? `/bar/keeping/${item.id}` : href;
     let description = null;
-    if (item.kind === "supplier") description = item.unlinked ? t.unlinked : null;
     if (item.kind === "reserves") description = `${month.format(new Date(item.month))} · ${money.format(item.amount)}`;
     if (item.kind === "bar") {
       const expiry = keepingExpiryState(item.expiresAt, today);
@@ -165,6 +164,7 @@ function AdminWorkDetails({ items, lang, today, href }: { items: WorkDetail[]; l
     return <li key={item.id} data-work-detail="item">
       <WorkDetailLine href={itemHref} label={t.open}>
         <strong>{item.name ?? t.missingPlan}</strong>
+        {item.kind === "supplier" && <>{" · "}{item.unlinked ? t.unlinked : t.reviewRegistration}</>}
         {description && <div data-work-detail="meta">{description}</div>}
       </WorkDetailLine>
     </li>;
@@ -341,11 +341,12 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
         : title,
       count: item.count, countSuffix: status.units[key],
       description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
-      details: showDetails ? item.items
-        ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
-        : detailCopy[lang].detailError : undefined,
-      sideAction: showDetails && (!item.items || item.items.length < item.count)
-        ? <Link href={href} prefetch={false}>{detailCopy[lang].all}</Link> : undefined,
+      details: showDetails ? <>
+        {item.items ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
+          : detailCopy[lang].detailError}
+        <WorkDetailMore href={href} label={detailCopy[lang].all} lang={lang}
+          total={item.count} shown={item.items?.length} />
+      </> : undefined,
     } };
   });
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
