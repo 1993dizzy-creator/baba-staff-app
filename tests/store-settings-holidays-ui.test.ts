@@ -156,7 +156,7 @@ test("single dates are selectable with the explicit policy and preserve their le
   const fn = holidaysTabFn();
   assert.match(fn, /for \(const holiday of explicitSelection \? \[\] : holidays\)/);
   assert.match(fn, /if \(items\.length < 2\) continue;/);
-  assert.match(fn, /checked=\{holiday\.internalPayMultiplier === 2\}/);
+  assert.match(fn, /selected=\{holiday\.internalPayMultiplier === 2\}/);
 });
 
 test("group labels come from getHolidayGroupLabel with a per-group fallback to the holiday's own localized name — not a hardcoded switch", () => {
@@ -264,21 +264,22 @@ test("modal calculates Hung Kings/Tet from the shared helper and only collects T
   assert.match(fn, /buildHolidayManifest\(props\.year, tetOption, nationalDayOption\)/);
   assert.match(fn, /fixedRows\.map\(\(holiday\) => \(/);
   assert.match(fn, /const choices = getVietnamHolidayChoices\(props\.year\);/);
-  assert.match(fn, /matchVietnamHolidayDates\(props\.year, tetDates, \[nationalDay, adjacentDate\]\)/);
+  assert.match(fn, /matchVietnamHolidayDates\(props\.year, tetDates, nationalDates\)/);
   assert.doesNotMatch(fn, /setHungKingsDate|setTetStartDate|type="date"[\s\S]*hungKings/i);
 });
 
-test("Tet renders the union of legal dates as daily checkboxes", () => {
+test("Tet renders the union of legal dates as daily toggle buttons", () => {
   const fn = prepareModalFn();
   assert.match(fn, /choices\.tetOptions\.flatMap\(option => option\.dates\)/);
-  assert.match(fn, /possibleTetDates\.map\(date =>/);
-  assert.match(fn, /type="checkbox" checked=\{tetDates\.includes\(date\)\}/);
+  assert.match(fn, /dates=\{possibleTetDates\}/);
+  assert.match(page, /aria-label=\{date\} aria-pressed=\{active\}/);
 });
 
-test("national day fixes the main date and offers its neighbors as individual radio buttons", () => {
+test("national day offers all candidate dates through the same toggle controls", () => {
   const fn = prepareModalFn();
-  assert.match(fn, /date === nationalDay \? <input type="checkbox" checked disabled/);
-  assert.match(fn, /type="radio" name=\{adjacentGroup\} checked=\{date === adjacentDate\}/);
+  assert.match(fn, /dates=\{possibleNationalDates\}/);
+  assert.match(fn, /changeDate\(date, nationalDates, setNationalDates\)/);
+  assert.doesNotMatch(fn, /type="checkbox"|type="radio"/);
 });
 
 test("submit is disabled until one Tet option and one national-day option are selected", () => {
@@ -288,7 +289,7 @@ test("submit is disabled until one Tet option and one national-day option are se
 });
 
 test("submit posts option identifiers, not client-calculated final dates, and calls onSuccess on ok", () => {
-  assert.match(prepareModalFn(), /await props\.onPrepare\(tetOption, nationalDayOption\)/);
+  assert.match(prepareModalFn(), /await props\.onPrepare\(tetOption, nationalDayOption, payRows\.map/);
   assert.match(holidaysTabFn(), /writeHoliday\(prepareOpen\.year, url, \{ year: prepareOpen\.year, tetOption, nationalDayOption/);
   assert.match(holidaysTabFn(), /draft\.calendar\?\.revision/);
 });
@@ -303,10 +304,9 @@ test("prepare modal has no source URL/published-at inputs in either language", (
   assert.doesNotMatch(page, /sourceUrlLabel|sourcePublishedAtLabel|공식 발표 출처 URL|Link thông báo chính thức/);
 });
 
-test("individual date choices retain a mobile touch target", () => {
-  const fn = prepareModalFn();
-  assert.match(fn, /styles\.holidayDateChoice/);
-  assert.match(page, /holidayDateChoice: \{[^}]*minHeight: 44/);
+test("date toggles are square and wrap on mobile", () => {
+  assert.match(page, /holidayDayButton: \{[^}]*width: 44, height: 44/);
+  assert.match(page, /holidayDayGrid: \{[^}]*flexWrap: "wrap"/);
 });
 
 test("modal never touches attendance_records/leave/payroll and never creates a store_holiday_operation_policies row from the client (that stays server/RPC-only)", () => {

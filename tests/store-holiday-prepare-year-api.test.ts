@@ -10,12 +10,14 @@ test("prepare-year API keeps owner/master mutation authorization", () => {
   assert.match(route, /code: "FORBIDDEN"/);
 });
 
-test("prepare-year API accepts only year and option identifiers", () => {
+test("prepare-year API accepts option identifiers and optional premium dates within the server manifest", () => {
   assert.match(route, /"tetOption"/);
   assert.match(route, /"nationalDayOption"/);
   assert.doesNotMatch(route, /"hungKingsDate"|"tetDates"|"nationalDayAdjacentDate"/);
   const allowedKeys = route.slice(route.indexOf("const allowedKeys"), route.indexOf("const year"));
+  assert.match(allowedKeys, /"premiumDates"/);
   assert.doesNotMatch(allowedKeys, /sourceUrl|sourcePublishedAt/);
+  assert.match(route, /premiumDates\.some\(date => !validDates\.has\(date\)\)/);
 });
 
 test("server derives all final dates with the shared calculator before the existing RPC adapter", () => {

@@ -34,23 +34,32 @@ export async function POST(request: Request) {
       "year",
       "tetOption",
       "nationalDayOption",
+      "premiumDates",
     ]);
     const year = Number(body?.year);
     const tetOption = body?.tetOption;
     const nationalDayOption = body?.nationalDayOption;
+    const premiumDates = body?.premiumDates === undefined ? [] : body.premiumDates;
     if (
       !body ||
       Object.keys(body).some((key) => !allowedKeys.has(key)) ||
       !isValidYear(year) ||
       !(["before1", "before2", "before3"] as unknown[]).includes(tetOption) ||
-      !(["before", "after"] as unknown[]).includes(nationalDayOption)
+      !(["before", "after"] as unknown[]).includes(nationalDayOption) ||
+      !Array.isArray(premiumDates) || premiumDates.length > 366 ||
+      premiumDates.some(date => typeof date !== "string") || new Set(premiumDates).size !== premiumDates.length ||
+      (year < FIRST_EXPLICIT_HOLIDAY_YEAR && premiumDates.length > 0)
     ) {
       return NextResponse.json({ ok: false, code: "INVALID_PREPARE_REQUEST" }, { status: 400 });
     }
 
     if (year >= FIRST_EXPLICIT_HOLIDAY_YEAR) {
       const rows = buildHolidayManifest(year, tetOption as TetOption, nationalDayOption as NationalDayOption);
-      const status = await prepareHolidayManifest(year, rows, auth.actor.id);
+      const validDates = new Set(rows.map(row => row.date));
+      if (premiumDates.some(date => !validDates.has(date))) {
+        return NextResponse.json({ ok: false, code: "INVALID_PREMIUM_DATES" }, { status: 400 });
+      }
+      const status = await prepareHolidayManifest(year, rows, auth.actor.id, premiumDates);
       if (status !== "ok") {
         const awaitingMigration = status === "schema_unavailable" || status === "generation_held";
         const code = awaitingMigration ? 503 : status === "forbidden" ? 403

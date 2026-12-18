@@ -305,11 +305,14 @@ export async function prepareHolidayCalendar(
 }
 
 export async function prepareHolidayManifest(
-  year: number, rows: ReturnType<typeof buildHolidayManifest>, actorId: number
+  year: number, rows: ReturnType<typeof buildHolidayManifest>, actorId: number, premiumDates: string[] = []
 ) {
-  const { data, error } = await supabaseServer.rpc("store_prepare_holiday_calendar_v2", {
+  const args = {
     p_year: year, p_rows: rows, p_actor_user_id: actorId,
-  });
+  };
+  const { data, error } = premiumDates.length > 0
+    ? await supabaseServer.rpc("store_prepare_holiday_calendar_with_premiums_v1", { ...args, p_premium_dates: premiumDates })
+    : await supabaseServer.rpc("store_prepare_holiday_calendar_v2", args);
   if (error?.code === "PGRST202" || error?.code === "42883") return "schema_unavailable";
   if (error) throw new Error(`Failed to prepare holiday manifest: ${error.message}`);
   return (data as { status: string }).status;
