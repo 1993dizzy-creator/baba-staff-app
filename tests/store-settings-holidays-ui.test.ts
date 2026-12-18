@@ -101,7 +101,8 @@ test("effective legacy holidays show a read-only 200% status sized like the edit
   const fn = holidaysTabFn();
   assert.match(fn, /!babaSelection && isBabaPremiumHoliday\(holiday, groupSize\) \? true : undefined/);
   assert.match(page, /<span style=\{statusStyle\} data-premium="">\{status\}<\/span>/);
-  assert.match(page, /holidayPayStatus: \{[^}]*width: 54, height: 44/);
+  assert.match(page, /holidayPayStatus: \{[^}]*width: 42, height: 18, borderRadius: 999/);
+  assert.match(page, /holidayPayTarget: \{[^}]*width: 48, minHeight: 44/);
 });
 
 test("groupSizes is computed once via countHolidayGroupSizes(holidays) and reused by both the top list and the toggle-active judgement — a single source of truth per render, not two divergent computations", () => {

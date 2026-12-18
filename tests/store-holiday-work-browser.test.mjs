@@ -32,18 +32,24 @@ const pressed = async button => (await button.getAttribute("aria-pressed")) === 
 
 async function checkHolidayRows(list, width, expected) {
   const rows = await list.getByRole("listitem").evaluateAll(nodes => nodes.map(row => {
-    const [date, name, status] = row.children;
+    const [date, name, control] = row.children;
+    const target = control?.tagName === "BUTTON" ? control : null;
+    const status = target?.firstElementChild ?? control;
     const box = row.getBoundingClientRect();
     const rowStyle = getComputedStyle(row);
     const nameStyle = getComputedStyle(name);
     const statusStyle = status && getComputedStyle(status);
     return {
       fits: box.left >= 0 && box.right <= innerWidth,
-      layout: [box.height, date.getBoundingClientRect().width, rowStyle.padding, rowStyle.backgroundColor,
+      height: box.height,
+      background: rowStyle.backgroundColor,
+      lines: Math.round((name.getBoundingClientRect().height - 8) / parseFloat(nameStyle.lineHeight)),
+      layout: [date.getBoundingClientRect().width, rowStyle.padding,
         nameStyle.fontFamily, nameStyle.fontSize, nameStyle.fontWeight, nameStyle.lineHeight],
+      target: target && [target.offsetWidth, target.offsetHeight],
       gap: status && Math.round(box.right - status.getBoundingClientRect().right),
       status: status && [status.offsetWidth, status.offsetHeight, statusStyle.borderRadius,
-        statusStyle.backgroundColor, statusStyle.color, statusStyle.borderColor, statusStyle.fontWeight],
+        statusStyle.backgroundColor, statusStyle.color, statusStyle.borderColor, statusStyle.fontWeight, statusStyle.fontSize],
       label: status?.textContent,
     };
   }));
@@ -52,13 +58,17 @@ async function checkHolidayRows(list, width, expected) {
   for (const row of rows) {
     assert.equal(row.fits, true);
     assert.deepEqual(row.layout, rows[0].layout);
-    assert.deepEqual(row.layout.slice(0, 4), [66, 44, "6px 8px", "rgb(255, 255, 255)"]);
+    assert.deepEqual(row.layout.slice(0, 2), [44, "0px 8px"]);
+    assert.equal(row.background, row.label === "X" ? "rgb(238, 240, 243)" : "rgb(255, 255, 255)");
+    assert.ok(row.height >= 44);
+    if (row.lines <= 2) assert.equal(row.height, 44);
+    if (row.target) assert.deepEqual(row.target, [48, 44]);
     if (!row.status) continue;
-    assert.equal(row.gap, 8);
-    assert.deepEqual(row.status.slice(0, 3), [54, 44, "10px"]);
+    assert.equal(row.gap, 11);
+    assert.deepEqual(row.status.slice(0, 3), [42, 18, "999px"]);
     assert.deepEqual(row.status.slice(3), row.label === "200%"
-      ? ["rgb(17, 24, 39)", "rgb(255, 255, 255)", "rgb(17, 24, 39)", "700"]
-      : ["rgb(255, 255, 255)", "rgb(55, 65, 81)", "rgb(229, 231, 235)", "700"]);
+      ? ["rgb(17, 24, 39)", "rgb(255, 255, 255)", "rgb(17, 24, 39)", "800", "11px"]
+      : ["rgb(255, 255, 255)", "rgb(55, 65, 81)", "rgb(209, 213, 219)", "800", "11px"]);
   }
   assert.deepEqual(new Set(rows.map(row => row.label)), new Set(expected));
 }
@@ -278,11 +288,11 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       const single = premiums.getByRole("button", { name: /^01\/01/ });
       const multi = premiums.getByRole("button", { name: /^02\/05/ });
       assert.equal(await pressed(single), true);
-      assert.equal(await single.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(17, 24, 39)");
-      await single.click();
+      assert.equal(await single.locator("span").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(17, 24, 39)");
+      await single.click({ position: { x: 24, y: 5 } });
       assert.equal(await pressed(single), false);
       assert.equal(await single.textContent(), "X");
-      assert.equal(await single.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
+      assert.equal(await single.locator("span").evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
       await single.click();
       await multi.click();
       await dayButton(dialog, "2027-02-05").click();

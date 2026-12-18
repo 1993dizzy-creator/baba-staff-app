@@ -1431,15 +1431,17 @@ function HolidayRow({ date, dateLabel = monthDay(date), name, selected, disabled
   onToggle?: () => void;
 }) {
   const status = selected ? "200%" : "X";
-  const statusStyle = { ...styles.holidayToggleButton, ...styles.holidayPayStatus,
+  const statusStyle = { ...styles.holidayPayStatus,
     ...(selected ? styles.holidayToggleButtonActive : null) };
   return (
-    <li style={styles.holidayRow}>
+    <li style={selected === false ? { ...styles.holidayRow, background: "#eef0f3" } : styles.holidayRow}>
       <span style={styles.holidayDate}>{dateLabel}</span>
       <span style={styles.holidayName}>{name}</span>
       {onToggle ? (
         <button type="button" aria-label={`${dateLabel} ${name}`} aria-pressed={selected}
-          disabled={disabled} onClick={onToggle} style={statusStyle}>{status}</button>
+          disabled={disabled} onClick={onToggle} style={styles.holidayPayTarget}>
+          <span style={statusStyle}>{status}</span>
+        </button>
       ) : selected !== undefined ? <span style={statusStyle} data-premium="">{status}</span> : null}
     </li>
   );
@@ -2484,12 +2486,12 @@ const styles: Record<string, CSSProperties> = {
   },
   holidayRow: {
     display: "grid",
-    gridTemplateColumns: "44px minmax(0, 1fr) 54px",
+    gridTemplateColumns: "44px minmax(0, 1fr) 48px",
     alignItems: "center",
     gap: 8,
-    minHeight: 66,
+    minHeight: 44,
     boxSizing: "border-box",
-    padding: "6px 8px",
+    padding: "0 8px",
     background: "#fff",
     fontSize: 13,
   },
@@ -2498,7 +2500,7 @@ const styles: Record<string, CSSProperties> = {
     color: "#b91c1c",
     fontVariantNumeric: "tabular-nums",
   },
-  holidayName: { minWidth: 0, color: "#374151", lineHeight: 1.35, overflowWrap: "anywhere" },
+  holidayName: { minWidth: 0, padding: "4px 0", color: "#374151", lineHeight: 1.35, overflowWrap: "break-word" },
   groupHeading: {
     margin: 0,
     fontSize: 12.5,
@@ -2533,9 +2535,14 @@ const styles: Record<string, CSSProperties> = {
   holidayBanners: { display: "grid", gap: 8, marginBottom: 12 },
   holidayReviewDetails: { display: "grid", gap: 8, overflowWrap: "anywhere" },
   holidayReviewField: { display: "grid", gap: 4, minWidth: 0 },
-  holidayPayStatus: {
+  holidayPayTarget: {
     display: "grid", placeItems: "center", boxSizing: "border-box",
-    width: 54, height: 44, padding: 0, fontFamily: "inherit", lineHeight: 1,
+    width: 48, minHeight: 44, padding: 0, border: 0, background: "transparent", font: "inherit",
+  },
+  holidayPayStatus: {
+    display: "grid", placeItems: "center", justifySelf: "center", boxSizing: "border-box",
+    width: 42, height: 18, borderRadius: 999, border: "1px solid #d1d5db", background: "#fff",
+    color: "#374151", fontSize: 11, fontWeight: 800, lineHeight: 1,
   },
   holidayDateChoices: { display: "grid", gap: 8, margin: "12px 0", minWidth: 0 },
   holidayDayGrid: { display: "flex", flexWrap: "wrap", gap: 6 },
