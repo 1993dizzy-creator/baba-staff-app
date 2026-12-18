@@ -5,6 +5,7 @@ import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
+import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { notificationHubText, notificationText } from "@/lib/text/notifications";
@@ -331,20 +332,13 @@ function NotificationHistory() {
         <h1 style={styles.title}>{t.title}</h1>
         <div style={styles.headerActions}>
           {state === "ready" || state === "error" ? (
-            <button
-              type="button"
-              style={styles.refreshButton}
+            <NotificationRefreshButton
               aria-label={t.refresh}
               aria-busy={refreshing}
               title={refreshing ? t.loading : t.refresh}
               disabled={refreshing || busyId !== null}
               onClick={() => void refreshNotificationSummary("manual")}
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
-                strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-                <path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6" />
-              </svg>
-            </button>
+            />
           ) : null}
           {state === "ready" && hasUnread ? (
             <button type="button" style={styles.secondaryButton} disabled={busyId !== null} onClick={markAll}>
@@ -441,10 +435,6 @@ const styles = {
   viewActive: { color: "#111827", background: "#fff", boxShadow: "0 1px 3px rgba(15,23,42,0.12)", fontWeight: 800 },
   headerRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
   headerActions: { display: "flex", flexWrap: "wrap", gap: 8 },
-  refreshButton: {
-    display: "grid", placeItems: "center", width: 36, height: 36, padding: 0,
-    border: "1px solid #d1d5db", borderRadius: 8, background: "#fff", color: "#374151", cursor: "pointer",
-  },
   title: { margin: 0, fontSize: 20, fontWeight: 800, color: "#111827" },
   filters: { display: "flex", borderBottom: "1px solid #e5e7eb", marginBottom: 12 },
   filter: {

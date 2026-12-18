@@ -30,6 +30,7 @@ async function dashboardFixture() {
     "@/components/notifications/NotificationBell": `module.exports=()=>require("react").createElement("a",{href:"/notifications"},"Bell");`,
     "@/components/notifications/PushDeviceSync": "module.exports=()=>null;",
     "@/components/notifications/PushDeviceSettings": "module.exports=()=>null;",
+    "./NotificationRefreshButton.module.css": 'module.exports={button:"notificationRefreshButton"};',
     "@/lib/notifications/push-client": "exports.cleanupPushOnLogout=async()=>{};",
   }, { css });
 }

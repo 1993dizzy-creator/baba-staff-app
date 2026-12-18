@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { readWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { requestPushDevicePreferences, type PushDevicePreference } from "@/lib/notifications/push-client";
 import { notificationSettingsText } from "@/lib/text/notifications";
+import { NotificationSwitch } from "./NotificationSwitch";
 
 const copy = {
   ko: {
@@ -91,13 +92,12 @@ export default function PushDevicePreferences({ lang, scope }: { lang: "ko" | "v
     {items.length > 0 && <ul className="m-0 list-none p-0">
       {items.map(item => {
         const label = notificationSettingsText[lang].typeNames[item.code] ?? item.code;
-        const on = item.enabled;
+        const on = item.allowed && item.enabled;
         return <li className="flex min-w-0 items-center justify-between gap-2 border-b border-slate-200 py-2" key={item.code}>
           <span className="min-w-0 break-words">{label}{!item.allowed && <small className="block text-slate-600">{t.policyOff}</small>}</span>
-          <button type="button" role="switch" aria-checked={on} aria-label={label} data-type={item.code}
-            className={`min-h-9 min-w-16 shrink-0 rounded-full border px-2 text-xs font-semibold disabled:opacity-60 ${on
-              ? "border-emerald-700 bg-emerald-700 text-white" : "border-slate-400 bg-slate-100 text-slate-800"}`}
-            disabled={!item.allowed || busy || state !== "ready"} onClick={() => void save(item)}>{on ? t.on : t.off}</button>
+          <NotificationSwitch on={on} aria-label={label} data-type={item.code}
+            title={!item.allowed ? t.policyOff : on ? t.on : t.off}
+            disabled={!item.allowed || busy || state !== "ready"} onClick={() => void save(item)} />
         </li>;
       })}
     </ul>}

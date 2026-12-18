@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import { LeavePendingProvider, useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
+import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -393,13 +394,8 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     <header className={`${styles.cardHeader} ${styles.hubHeader}`}>
       <h1 id={headingId}>{notificationHubText[lang].work}</h1>
       {showCount && read.status !== "loading" && leave?.readStatus !== "loading" && <p>{status.confirmed(confirmedTypes)}</p>}
-      <button type="button" className={styles.refresh} aria-label={status.refresh} title={status.refresh}
-        disabled={read.status === "loading" || leave?.readStatus === "loading"} onClick={refresh}>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
-          strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M20 11a8 8 0 1 0-2 6.3M20 5v6h-6" />
-        </svg>
-      </button>
+      <NotificationRefreshButton className={styles.refresh} aria-label={status.refresh} title={status.refresh}
+        disabled={read.status === "loading" || leave?.readStatus === "loading"} onClick={refresh} />
     </header>
     {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} expansion={expansion("leave")}
       icon={leave.count != null ? workIcons.leave : undefined} />}
