@@ -33,7 +33,6 @@ import {
   buildHolidayManifest,
   buildBabaHolidaySelection,
   FIRST_EXPLICIT_HOLIDAY_YEAR,
-  getHolidayGroupLabel,
 } from "@/lib/store-settings/holidays-data";
 import type { HolidayReview, StoreHoliday, StoreHolidayCalendar } from "@/lib/store-settings/holidays-server";
 import { countHolidayGroupSizes, isBabaPremiumHoliday } from "@/lib/store-settings/holidays-policy";
@@ -145,11 +144,7 @@ const copy = {
     holidayToggleUnknown: "공휴일 적용 변경의 저장 결과를 확인하지 못했습니다. 다시 조회해 주세요.",
     holidaysYearPrefix: "",
     holidaysYearSuffix: "년",
-    operationPolicyTitle: "BABA 200% 적용일",
-    operationPolicyDescription: "선택한 날짜는 매장 영업 및 내부 200% 적용일로 관리됩니다.",
     operationPolicySaving: "저장 중…",
-    dayCountSuffix: "일",
-    selectedDays: "{n}일 적용",
     holidayCount: "{n}일",
     premiumLegend: "200% = BABA 수당 적용일",
     prevYear: "이전 연도",
@@ -244,12 +239,7 @@ const copy = {
     holidayToggleUnknown: "Chưa thể xác nhận kết quả lưu thay đổi áp dụng ngày lễ. Vui lòng tải lại.",
     holidaysYearPrefix: "Năm ",
     holidaysYearSuffix: "",
-    operationPolicyTitle: "Ngày áp dụng 200% nội bộ BABA",
-    operationPolicyDescription:
-      "Ngày đã chọn được quản lý là ngày cửa hàng hoạt động và áp dụng mức 200% theo quy định nội bộ.",
     operationPolicySaving: "Đang lưu…",
-    dayCountSuffix: "ngày",
-    selectedDays: "Áp dụng {n} ngày",
     holidayCount: "{n} ngày",
     premiumLegend: "200% = ngày áp dụng phụ cấp BABA",
     prevYear: "Năm trước",
@@ -980,7 +970,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const [busyHolidayId, setBusyHolidayId] = useState<number | string | null>(null);
   const [writeError, setWriteError] = useState<{ year: number; kind: "rejected" | "unknown" } | null>(null);
   const [prepareOpen, setPrepareOpen] = useState<{ year: number; draft?: HolidaysApiData } | null>(null);
-  const [policyOpen, setPolicyOpen] = useState(false);
   const [focusYear, setFocusYear] = useState<number | null>(null);
   const yearCard = useRef<HTMLElement>(null);
   const mounted = useRef(false);
@@ -1177,48 +1166,41 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   // 200% 적용 여부(effective)는 holidays-policy.ts의 공통 함수로만 판정한다 —
   // 근태 API(loadHolidaysForMonth)와 다른 기준으로 재구현하지 않는다.
   const groupSizes = countHolidayGroupSizes(holidays);
-  const selectableGroups: Array<{ group: string; label: string; items: StoreHoliday[] }> = [];
-  {
-    const byGroup = new Map<string, StoreHoliday[]>();
-    for (const holiday of explicitSelection ? [] : holidays) {
-      const list = byGroup.get(holiday.holidayGroup) ?? [];
-      list.push(holiday);
-      byGroup.set(holiday.holidayGroup, list);
-    }
-    for (const [group, items] of byGroup) {
-      if (items.length < 2) continue;
-      const sorted = [...items].sort((a, b) => a.holidayDate.localeCompare(b.holidayDate));
-      const fallbackName = props.lang === "vi" ? sorted[0].nameVi : sorted[0].nameKo;
-      selectableGroups.push({
-        group,
-        label: getHolidayGroupLabel(group, props.lang, fallbackName),
-        items: sorted,
-      });
-    }
-  }
-
-  const selectedCount = babaSelection?.premiumDates.length ?? (explicitSelection ? holidays : selectableGroups.flatMap(group => group.items))
-    .filter(holiday => holiday.internalPayMultiplier === 2).length;
-  const reviewBanner = data?.calendar?.needsReview === true && explicitSelection;
   const canRevise = canMutate && explicitSelection && data?.calendar?.draft === true &&
     (year > storeToday.year || year === storeToday.year && Boolean(babaSelection));
 
   return (
     <>
-      {reminderActive || reviewBanner ? (
+      {reminderActive || (data?.calendar && explicitSelection) ? (
         <div style={styles.holidayBanners} data-testid="holiday-banners">
-        {reminderActive && reminderData ? <WorkBanner lang={props.lang} kind={reminderData.capabilities.mutate ? "pending" : "info"}
-          title={t.reminderTitle.replace("{year}", String(reminderData.year))}
-          action={reminderData.capabilities.mutate ? (
-            <button type="button" style={styles.smallPrimary} onClick={() => {
-              selectYear(reminderData.year);
-              setFocusYear(reminderData.year);
-            }}>{t.checkHolidayYear}</button>
+          {reminderActive && reminderData ? <WorkBanner lang={props.lang} kind={reminderData.capabilities.mutate ? "pending" : "info"}
+            title={t.reminderTitle.replace("{year}", String(reminderData.year))}
+            action={reminderData.capabilities.mutate ? (
+              <button type="button" style={styles.smallPrimary} onClick={() => {
+                selectYear(reminderData.year);
+                setFocusYear(reminderData.year);
+              }}>{t.checkHolidayYear}</button>
+            ) : null}
+          /> : null}
+          {data?.calendar && explicitSelection ? (
+            <HolidayOfficialReview
+              key={year}
+              lang={props.lang}
+              calendar={data.calendar}
+              review={data.review}
+              canMutate={canMutate}
+              onSave={async (body) => {
+                const startedIn = selection.current;
+                setWriteError(null);
+                try {
+                  await writeHoliday(year, "/api/admin/store-settings/holidays/review", body);
+                } catch (reason) {
+                  if (currentScope() && selection.current === startedIn) setWriteError({ year, kind: "unknown" });
+                  throw reason;
+                }
+              }}
+            />
           ) : null}
-        /> : null}
-        {reviewBanner ? <WorkBanner lang={props.lang} kind={canMutate ? "pending" : "info"}
-          title={props.lang === "ko" ? "공휴일 공식 발표 확인 필요" : "Cần xác minh công bố ngày lễ"}
-          action={<a href="#holiday-official-review" style={styles.smallPrimary}>{t.checkHolidayYear}</a>} /> : null}
         </div>
       ) : null}
       {nextYear !== null && nextYear !== year && !writeStatus(nextYear)?.pending &&
@@ -1233,7 +1215,9 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           <CardTitle icon="📅">
             {t.holidaysTitle}
             {data?.calendar && !loading ? (
-              <span style={styles.countPill}>{t.holidayCount.replace("{n}", String(holidays.length))}</span>
+              <span style={styles.countPill}>{data.calendar.draft && holidays.length === 0
+                ? (props.lang === "ko" ? "공식 확인 대기" : "Chờ xác minh chính thức")
+                : t.holidayCount.replace("{n}", String(holidays.length))}</span>
             ) : null}
           </CardTitle>
           <div style={styles.yearStepper}>
@@ -1290,6 +1274,13 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
                 holiday,
                 groupSizes.get(holiday.holidayGroup) ?? 0
               );
+              if (!babaSelection && (explicitSelection || (groupSizes.get(holiday.holidayGroup) ?? 0) >= 2)) {
+                return <li key={holiday.id}>
+                  <HolidayPayRow date={holiday.holidayDate} name={props.lang === "ko" ? holiday.nameKo : holiday.nameVi}
+                    selected={holiday.internalPayMultiplier === 2} disabled={busyHolidayId !== null || !canMutate}
+                    onToggle={() => void toggleHoliday(holiday)} />
+                </li>;
+              }
               return (
                 <li key={holiday.id} style={styles.holidayItem}>
                   <span style={styles.holidayDate}>{monthDay(holiday.holidayDate)}</span>
@@ -1301,17 +1292,21 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
               );
             })}
           </ul>
-        ) : <p style={styles.muted}>{props.lang === "ko" ? "공식 공휴일 확인 대기" : "Chờ xác minh ngày lễ chính thức"}</p>}
+        ) : null}
         {babaSelection ? <section aria-label={props.lang === "ko" ? "BABA 선택 일정" : "Lịch BABA đã chọn"}>
           <h3 style={styles.groupHeading}>{props.lang === "ko" ? "BABA 선택 일정" : "Lịch BABA đã chọn"}</h3>
+          <p style={styles.help}>{props.lang === "ko"
+            ? "내부 추가수당은 공식 확정 후 반영됩니다. 법정 지급 의무는 별도로 유지됩니다."
+            : "Phụ cấp nội bộ áp dụng sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p>
           <ul style={styles.holidayList} data-testid="baba-holiday-list">
-            {babaSelection.rows.map(row => <li key={row.date} style={styles.holidayItem}>
-              <span style={styles.holidayDate}>{monthDay(row.date)}</span>
-              <span>{props.lang === "ko" ? row.nameKo : row.nameVi}</span>
-              {babaSelection.premiumDates.includes(row.date)
-                ? (data?.calendar?.confirmed ? <span style={styles.premiumBadge} data-premium="">200%</span> : <span>ON</span>)
-                : null}
-            </li>)}
+            {babaSelection.rows.map(row => {
+              const selected = babaSelection.premiumDates.includes(row.date);
+              return <li key={row.date}>
+                <HolidayPayRow date={row.date} name={props.lang === "ko" ? row.nameKo : row.nameVi}
+                  selected={selected} disabled={busyHolidayId !== null || !canMutate}
+                  onToggle={() => void toggleBabaPremium(row.date, !selected)} />
+              </li>;
+            })}
           </ul>
         </section> : null}
         {!loading && !babaSelection && holidays.some((holiday) => isBabaPremiumHoliday(holiday, groupSizes.get(holiday.holidayGroup) ?? 0)) ? (
@@ -1323,93 +1318,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
             : (props.lang === "ko" ? "초안 일정 수정" : "Sửa lịch dự kiến")}
         </button> : null}
       </section>
-
-      {data?.calendar && explicitSelection ? (
-        <HolidayOfficialReview
-          key={year}
-          lang={props.lang}
-          calendar={data.calendar}
-          review={data.review}
-          canMutate={canMutate}
-          onSave={async (body) => {
-            const startedIn = selection.current;
-            setWriteError(null);
-            try {
-            await writeHoliday(year, "/api/admin/store-settings/holidays/review", body);
-            } catch (reason) {
-              if (currentScope() && selection.current === startedIn) setWriteError({ year, kind: "unknown" });
-              throw reason;
-            }
-          }}
-        />
-      ) : null}
-
-      {(babaSelection ? babaSelection.rows.length > 0 : explicitSelection ? holidays.length > 0 : selectableGroups.length > 0) ? (
-        <section style={styles.card}>
-          <Disclosure
-            title={t.operationPolicyTitle}
-            icon="✨"
-            summary={<span style={styles.pill}>{t.selectedDays.replace("{n}", String(selectedCount))}</span>}
-            open={policyOpen}
-            onToggle={() => setPolicyOpen((value) => !value)}
-            testId="holiday-policy-toggle"
-            flush
-          />
-          {policyOpen ? (
-            <div style={styles.editBody} data-testid="holiday-policy-body">
-              <p style={styles.help}>{t.operationPolicyDescription}</p>
-              {explicitSelection ? <p style={styles.help}>{props.lang === "ko"
-                ? "날짜별 선택은 공식 확정 후 내부 추가수당에 반영됩니다. 법정 지급 의무는 별도로 유지됩니다."
-                : "Lựa chọn từng ngày chỉ áp dụng cho phụ cấp nội bộ sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p> : null}
-              {explicitSelection ? (
-                <div style={styles.holidaySelectionList}>
-                  {babaSelection ? babaSelection.rows.map(row => (
-                    <HolidayPayRow key={row.date} date={row.date} name={props.lang === "ko" ? row.nameKo : row.nameVi}
-                      selected={babaSelection.premiumDates.includes(row.date)}
-                      disabled={busyHolidayId !== null || !canMutate}
-                      onToggle={() => void toggleBabaPremium(row.date, !babaSelection.premiumDates.includes(row.date))} />
-                  )) : holidays.map(holiday => (
-                    <HolidayPayRow key={holiday.id} date={holiday.holidayDate}
-                      name={props.lang === "ko" ? holiday.nameKo : holiday.nameVi}
-                      selected={holiday.internalPayMultiplier === 2}
-                      disabled={busyHolidayId !== null || !canMutate} onToggle={() => void toggleHoliday(holiday)} />
-                  ))}
-                </div>
-              ) : selectableGroups.map((groupEntry) => (
-                <div key={groupEntry.group} style={styles.holidayGroupBlock}>
-                  <h3 style={styles.groupHeading}>
-                    {groupEntry.label} · {groupEntry.items.length}{t.dayCountSuffix}
-                  </h3>
-                  <div style={styles.holidayToggleGrid}>
-                    {groupEntry.items.map((holiday) => {
-                      const active = holiday.internalPayMultiplier === 2;
-                      const isBusy = busyHolidayId === holiday.id;
-                      const disabled = busyHolidayId !== null || !canMutate;
-                      return (
-                        <button
-                          key={holiday.id}
-                          type="button"
-                          disabled={disabled}
-                          aria-pressed={active}
-                          onClick={() => toggleHoliday(holiday)}
-                          style={{
-                            ...styles.holidayToggleButton,
-                            ...(active ? styles.holidayToggleButtonActive : null),
-                            cursor: disabled ? "not-allowed" : "pointer",
-                            opacity: disabled && !isBusy ? 0.6 : 1,
-                          }}
-                        >
-                          {isBusy ? t.operationPolicySaving : monthDay(holiday.holidayDate)}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
 
       {prepareOpen !== null ? (
         <PrepareHolidayYearModal
@@ -1453,6 +1361,8 @@ function HolidayOfficialReview({ lang, calendar, review, canMutate, onSave }: {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
   const ko = lang === "ko";
+  const showDetails = !review?.available || canMutate || Boolean(review.reviews.length) ||
+    Boolean(calendar.confirmed && calendar.sourceUrl && calendar.confirmedAt);
   const dateTime = (value: string) => new Intl.DateTimeFormat(lang, {
     timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
   }).format(new Date(value));
@@ -1460,68 +1370,68 @@ function HolidayOfficialReview({ lang, calendar, review, canMutate, onSave }: {
     ? <a href={source} target="_blank" rel="noreferrer">{source}</a> : source;
 
   return (
-    <section id="holiday-official-review" style={{ ...styles.card, overflowWrap: "anywhere" }}>
-      <h3>{ko ? "공식 발표 확인" : "Xác minh công bố chính thức"}</h3>
-      <p>{calendar.needsReview ? (ko ? "공식 발표 확인 필요" : "Cần xác minh công bố chính thức")
-        : (ko ? "확정" : "Đã xác nhận")}</p>
-      {calendar.confirmed && calendar.sourceUrl && calendar.confirmedAt ? (
-        <p>{ko ? "현재 확정 근거" : "Căn cứ đã xác nhận"} · {sourceLink(calendar.sourceUrl)}<br />
-          {ko ? "발표일" : "Ngày công bố"} {calendar.sourcePublishedAt} · {ko ? "확인" : "Xác minh"} {dateTime(calendar.confirmedAt)} · #{calendar.confirmedBy}
-        </p>
-      ) : null}
-      {!review?.available ? (
-        <p>{ko ? "공식 확인 기록 기능은 운영 DB 적용 후 사용할 수 있습니다."
-          : "Có thể ghi nhận xác minh sau khi cập nhật cơ sở dữ liệu vận hành."}</p>
-      ) : canMutate ? (
-        <form onSubmit={async (event) => {
-          event.preventDefault();
-          if (saving) return;
-          setSaving(true);
-          setFailed(false);
-          try {
-            await onSave({ year: calendar.year, revision: calendar.revision, sourceUrl: sourceUrl.trim(),
-              publishedAt, dates: officialDates.trim().split(/[\s,]+/) });
-          } catch {
-            setFailed(true);
-          } finally {
-            setSaving(false);
-          }
-        }} style={styles.editBody}>
-          <label>{ko ? "공식 출처 URL" : "URL nguồn chính thức"}<br />
-            <input type="url" required maxLength={2048} value={sourceUrl} onChange={e => setSourceUrl(e.target.value)} />
-          </label>
-          <label>{ko ? "발표일" : "Ngày công bố"}<br />
-            <input type="date" required value={publishedAt} onChange={e => setPublishedAt(e.target.value)} />
-          </label>
-          <label>{ko ? "공식 법정공휴일 날짜 전체 (YYYY-MM-DD, 줄바꿈 또는 쉼표)" :
-            "Tất cả ngày nghỉ lễ theo luật trong công bố (YYYY-MM-DD, xuống dòng hoặc dấu phẩy)"}<br />
-            <textarea required rows={4} maxLength={500} value={officialDates} onChange={e => setOfficialDates(e.target.value)} />
-          </label>
-          <p>{ko ? "날짜가 일치하면 확정하고, 차이가 있으면 확인 이력에 남깁니다."
-            : "Xác nhận khi các ngày trùng khớp. Nếu có chênh lệch, lưu vào lịch sử xác minh."}</p>
-          <button type="submit" style={ui.button} disabled={saving}>{ko ? "비교 후 확인 기록" : "So sánh và ghi nhận"}</button>
-          {failed ? <p role="alert">{ko ? "확인 결과를 저장하지 못했습니다. 날짜와 현재 상태를 다시 확인해 주세요."
-            : "Không thể lưu xác minh. Vui lòng kiểm tra lại ngày và trạng thái hiện tại."}</p> : null}
-        </form>
-      ) : null}
-      {review?.reviews.length ? (
-        <details open={calendar.needsReview}>
-          <summary>{ko ? "최근 확인 이력" : "Lịch sử xác minh gần đây"}</summary>
-          <ul>
-            {review.reviews.map(item => {
-              const missing = item.calculated_dates.filter(date => !item.official_dates.includes(date));
-              const extra = item.official_dates.filter(date => !item.calculated_dates.includes(date));
-              return <li key={item.id}>
-                {dateTime(item.verified_at)} · #{item.verified_by} · {item.outcome === "confirmed"
-                  ? (ko ? "확정" : "Đã xác nhận") : (ko ? "날짜 차이" : "Chênh lệch ngày")}<br />
-                {ko ? "발표일" : "Ngày công bố"} {item.source_published_at} · {sourceLink(item.source_url)}
-                {missing.length ? <div>{ko ? "계산에만 포함" : "Chỉ có trong lịch tính"} · {missing.join(", ")}</div> : null}
-                {extra.length ? <div>{ko ? "공식 발표에만 포함" : "Chỉ có trong công bố"} · {extra.join(", ")}</div> : null}
-              </li>;
-            })}
-          </ul>
-        </details>
-      ) : null}
+    <section id="holiday-official-review" style={{ minWidth: 0 }}>
+      <WorkBanner lang={lang} kind={calendar.needsReview ? "pending" : "success"}
+        title={ko ? `공식 발표 확인 · ${calendar.needsReview ? "확인 필요" : "확정"}`
+          : `Xác minh công bố chính thức · ${calendar.needsReview ? "Cần xác minh" : "Đã xác nhận"}`}
+        details={showDetails ? <div style={styles.holidayReviewDetails}>
+          {calendar.confirmed && calendar.sourceUrl && calendar.confirmedAt ? (
+            <p style={styles.help}>{ko ? "현재 확정 근거" : "Căn cứ đã xác nhận"} · {sourceLink(calendar.sourceUrl)}<br />
+              {ko ? "발표일" : "Ngày công bố"} {calendar.sourcePublishedAt} · {ko ? "확인" : "Xác minh"} {dateTime(calendar.confirmedAt)} · #{calendar.confirmedBy}
+            </p>
+          ) : null}
+          {!review?.available ? (
+            <p style={styles.help}>{ko ? "공식 확인 기록 기능은 운영 DB 적용 후 사용할 수 있습니다."
+              : "Có thể ghi nhận xác minh sau khi cập nhật cơ sở dữ liệu vận hành."}</p>
+          ) : canMutate ? (
+            <form onSubmit={async (event) => {
+              event.preventDefault();
+              if (saving) return;
+              setSaving(true);
+              setFailed(false);
+              try {
+                await onSave({ year: calendar.year, revision: calendar.revision, sourceUrl: sourceUrl.trim(),
+                  publishedAt, dates: officialDates.trim().split(/[\s,]+/) });
+              } catch {
+                setFailed(true);
+              } finally {
+                setSaving(false);
+              }
+            }} style={styles.editBody}>
+              <label style={styles.holidayReviewField}>{ko ? "공식 출처 URL" : "URL nguồn chính thức"}
+                <input style={styles.input} type="url" required maxLength={2048} value={sourceUrl} onChange={e => setSourceUrl(e.target.value)} />
+              </label>
+              <label style={styles.holidayReviewField}>{ko ? "발표일" : "Ngày công bố"}
+                <input style={styles.input} type="date" required value={publishedAt} onChange={e => setPublishedAt(e.target.value)} />
+              </label>
+              <label style={styles.holidayReviewField}>{ko ? "공식 법정공휴일 날짜 전체 (YYYY-MM-DD, 줄바꿈 또는 쉼표)" :
+                "Tất cả ngày nghỉ lễ theo luật trong công bố (YYYY-MM-DD, xuống dòng hoặc dấu phẩy)"}
+                <textarea style={{ ...styles.input, height: "auto", resize: "vertical" }} required rows={4} maxLength={500} value={officialDates} onChange={e => setOfficialDates(e.target.value)} />
+              </label>
+              <button type="submit" style={ui.button} disabled={saving}>{ko ? "비교 후 확인 기록" : "So sánh và ghi nhận"}</button>
+              {failed ? <p role="alert">{ko ? "확인 결과를 저장하지 못했습니다. 날짜와 현재 상태를 다시 확인해 주세요."
+                : "Không thể lưu xác minh. Vui lòng kiểm tra lại ngày và trạng thái hiện tại."}</p> : null}
+            </form>
+          ) : null}
+          {review?.reviews.length ? (
+            <details open={calendar.needsReview}>
+              <summary>{ko ? "최근 확인 이력" : "Lịch sử xác minh gần đây"}</summary>
+              <ul data-work-detail="list">
+                {review.reviews.map(item => {
+                  const missing = item.calculated_dates.filter(date => !item.official_dates.includes(date));
+                  const extra = item.official_dates.filter(date => !item.calculated_dates.includes(date));
+                  return <li key={item.id} data-work-detail="item">
+                    {dateTime(item.verified_at)} · #{item.verified_by} · {item.outcome === "confirmed"
+                      ? (ko ? "확정" : "Đã xác nhận") : (ko ? "날짜 차이" : "Chênh lệch ngày")}<br />
+                    {ko ? "발표일" : "Ngày công bố"} {item.source_published_at} · {sourceLink(item.source_url)}
+                    {missing.length ? <div>{ko ? "계산에만 포함" : "Chỉ có trong lịch tính"} · {missing.join(", ")}</div> : null}
+                    {extra.length ? <div>{ko ? "공식 발표에만 포함" : "Chỉ có trong công bố"} · {extra.join(", ")}</div> : null}
+                  </li>;
+                })}
+              </ul>
+            </details>
+          ) : null}
+        </div> : null} />
     </section>
   );
 }
@@ -1540,7 +1450,7 @@ function HolidayPayRow({ date, name, selected, disabled, onToggle }: {
       <button type="button" aria-label={`${monthDay(date)} ${name}`} aria-pressed={selected} disabled={disabled}
         onClick={onToggle} style={{ ...styles.holidayToggleButton, ...styles.holidayPayToggle,
           ...(selected ? styles.holidayToggleButtonActive : null) }}>
-        {selected ? "ON" : "OFF"}
+        {selected ? "200%" : "X"}
       </button>
     </div>
   );
@@ -1597,7 +1507,7 @@ function PrepareHolidayYearModal(props: {
   const possibleNationalDates = [...new Set(choices.nationalDayOptions.flatMap(option => option.dates))].sort();
   const [tetDates, setTetDates] = useState(() => props.draft?.filter(row => row.code === "TET").map(row => row.date) ?? []);
   const [nationalDates, setNationalDates] = useState(() => props.draft?.filter(row => row.code === "NATIONAL_DAY").map(row => row.date) ?? []);
-  const [premiumDates, setPremiumDates] = useState(() => props.draftPremiumDates ?? []);
+  const [premiumOverrides, setPremiumOverrides] = useState<Record<string, boolean>>({});
   const baba = props.year >= FIRST_EXPLICIT_HOLIDAY_YEAR;
   const { tetOption, nationalDayOption } = matchVietnamHolidayDates(props.year, tetDates, nationalDates);
   const fixedRows = buildHolidayManifest(props.year).filter(row => row.code !== "NATIONAL_DAY");
@@ -1613,8 +1523,9 @@ function PrepareHolidayYearModal(props: {
   const labelDate = (date: string) => ko ? date.slice(5).replace("-", "/") : `${date.slice(8)}/${date.slice(5, 7)}`;
   const title = props.draft ? (ko ? "초안 일정 수정" : "Sửa lịch dự kiến") : t.prepareModalTitle;
   const payRows = baba ? proposed ?? fixedRows : [];
-  const paidDates = payRows.map(row => row.date).filter(date => premiumDates.includes(date));
   const previousPremiumDates = props.draftPremiumDates ?? [];
+  const paidDates = payRows.map(row => row.date).filter(date =>
+    premiumOverrides[date] ?? (!originalDates.includes(date) || previousPremiumDates.includes(date)));
   const premiumChanged = paidDates.length !== previousPremiumDates.length || paidDates.some(date => !previousPremiumDates.includes(date));
 
   const canSubmit = props.canSubmit && Boolean(proposed) && !submitting && (!props.draft || (changed ? accepted : premiumChanged));
@@ -1623,7 +1534,6 @@ function PrepareHolidayYearModal(props: {
     ? dates.filter(item => item !== date) : [...dates, date];
   function changeDate(date: string, dates: string[], setDates: (dates: string[]) => void) {
     setDates(toggleDate(date, dates));
-    if (dates.includes(date)) setPremiumDates(current => current.filter(item => item !== date));
     setAccepted(false);
   }
 
@@ -1695,9 +1605,12 @@ function PrepareHolidayYearModal(props: {
             <p style={styles.help}>{ko ? "공식 확정 후 내부 추가수당에 반영됩니다. 법정 지급 의무는 별도로 유지됩니다."
               : "Phụ cấp nội bộ áp dụng sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p>
             <div style={styles.holidaySelectionList}>
-              {payRows.map(row => <HolidayPayRow key={row.date} date={row.date} name={ko ? row.nameKo : row.nameVi}
-                selected={premiumDates.includes(row.date)} disabled={submitting}
-                onToggle={() => setPremiumDates(current => toggleDate(row.date, current))} />)}
+              {payRows.map(row => {
+                const selected = paidDates.includes(row.date);
+                return <HolidayPayRow key={row.date} date={row.date} name={ko ? row.nameKo : row.nameVi}
+                  selected={selected} disabled={submitting}
+                  onToggle={() => setPremiumOverrides(current => ({ ...current, [row.date]: !selected }))} />;
+              })}
             </div>
           </section>
         ) : null}
@@ -2614,20 +2527,11 @@ const styles: Record<string, CSSProperties> = {
     fontWeight: 800,
     whiteSpace: "nowrap",
   },
-  holidayGroupBlock: {
-    display: "grid",
-    gap: 6,
-  },
   groupHeading: {
     margin: 0,
     fontSize: 12.5,
     fontWeight: 800,
     color: "#374151",
-  },
-  holidayToggleGrid: {
-    display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(56px, 1fr))",
-    gap: 6,
   },
   holidayToggleButton: {
     border: "1px solid #e5e7eb",
@@ -2655,6 +2559,8 @@ const styles: Record<string, CSSProperties> = {
   },
   holidayLoading: { margin: 0, padding: "16px 0", textAlign: "center", color: "#6b7280", fontSize: 12.5 },
   holidayBanners: { display: "grid", gap: 8, marginBottom: 12 },
+  holidayReviewDetails: { display: "grid", gap: 8, overflowWrap: "anywhere" },
+  holidayReviewField: { display: "grid", gap: 4, minWidth: 0 },
   holidaySelectionList: { display: "grid", gap: 4 },
   holidayPayRow: {
     display: "grid", gridTemplateColumns: "auto minmax(0, 1fr) auto", alignItems: "center", gap: 8,

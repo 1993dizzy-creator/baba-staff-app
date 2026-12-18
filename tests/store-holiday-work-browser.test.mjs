@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import ts from "typescript";
 import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 import { buildHolidayManifest } from "../lib/store-settings/holidays-data.ts";
 import { getVietnamHolidayChoices } from "../lib/store-settings/vietnam-holiday-calendar.ts";
 
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
 const stubs = {
+  "@/lib/styles/ui": ts.transpileModule(readFileSync("lib/styles/ui.ts", "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText,
   "@/components/Container": "module.exports=({children})=>children;",
   "@/components/notifications/NotificationSettingsTab": "module.exports=()=>null;",
 };
@@ -119,7 +123,8 @@ for (const lang of ["ko", "vi"]) {
       await submit.click();
       assert.deepEqual(await request(3, storeUrl + "/holidays/prepare-year", "POST"),
         { year: 2027, tetDates: getVietnamHolidayChoices(2027).tetOptions[0].dates,
-          nationalDates: ["2027-09-01", "2027-09-02"], premiumDates: [] });
+          nationalDates: ["2027-09-01", "2027-09-02"],
+          premiumDates: buildHolidayManifest(2027, "before1", "before").map(row => row.date) });
       await reply(3, { ok: false, code: "SCHEMA_UNAVAILABLE" }, 503);
       await dialog.getByText(lang === "ko" ? /운영 DB 적용 후/ : /sau khi cập nhật cơ sở dữ liệu/).waitFor();
     }, { lang });
@@ -225,14 +230,20 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       const premiums = dialog.getByTestId("holiday-prepare-premiums");
       const buttons = premiums.getByRole("button");
       assert.equal(await buttons.count(), 13);
-      assert.deepEqual(await buttons.allTextContents(), Array(13).fill("OFF"));
+      assert.deepEqual(await buttons.allTextContents(), Array(13).fill("200%"));
       const single = premiums.getByRole("button", { name: /^01\/01/ });
       const multi = premiums.getByRole("button", { name: /^02\/05/ });
-      await single.click();
+      assert.equal(await pressed(single), true);
+      assert.equal(await single.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(17, 24, 39)");
       await single.click();
       assert.equal(await pressed(single), false);
+      assert.equal(await single.textContent(), "X");
+      assert.equal(await single.evaluate(node => getComputedStyle(node).backgroundColor), "rgb(255, 255, 255)");
       await single.click();
       await multi.click();
+      await dayButton(dialog, "2027-02-05").click();
+      await dayButton(dialog, "2027-02-05").click();
+      assert.equal(await pressed(multi), false);
       const capture = process.env.HOLIDAY_CAPTURE_DIR;
       if (capture) {
         await dialog.getByRole("heading").first().scrollIntoViewIfNeeded();
@@ -244,24 +255,47 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       }
       await submit.click();
       const payload = await request(3, storeUrl + "/holidays/prepare-year", "POST");
-      assert.deepEqual(payload, { year: 2027, tetDates: getVietnamHolidayChoices(2027).tetOptions[0].dates,
+      assert.deepEqual(payload, { year: 2027, tetDates: getVietnamHolidayChoices(2027).tetOptions[0].dates.filter(date => date !== "2027-02-05").concat("2027-02-05"),
         nationalDates: ["2027-09-01", "2027-09-02"],
-        premiumDates: ["2027-01-01", "2027-02-05"] });
+        premiumDates: buildHolidayManifest(2027, "before1", "before").map(row => row.date).filter(date => date !== "2027-02-05") });
       await reply(3, { ok: true });
       await request(4, yearUrl(2027));
-      await reply(4, { ...prepared(2027), holidays: buildHolidayManifest(2027, "before1", "before").map((row, i) => ({
-        id: i + 1, holidayDate: row.date, holidayCode: row.code, holidayGroup: row.code,
-        nameKo: row.nameKo, nameVi: row.nameVi, internalPayMultiplier: payload.premiumDates.includes(row.date) ? 2 : null,
-      })) });
+      await reply(4, { ...prepared(2027), holidays: [],
+        calendar: { year: 2027, countryCode: "VN", draft: true, needsReview: true,
+          babaSelection: { rows: buildHolidayManifest(2027, "before1", "before"), premiumDates: payload.premiumDates } },
+        review: { available: true, reviews: [] },
+      });
       await dialog.waitFor({ state: "detached" });
-      await page.getByTestId("holiday-policy-toggle").click();
-      const registered = page.getByTestId("holiday-policy-body");
+      const registered = page.getByTestId("baba-holiday-list");
       const registeredSingle = registered.getByRole("button", { name: /^01\/01/ });
       assert.equal(await pressed(registeredSingle), true);
-      assert.equal(await pressed(registered.getByRole("button", { name: /^02\/05/ })), true);
+      assert.equal(await pressed(registered.getByRole("button", { name: /^02\/05/ })), false);
       assert.equal(await registered.locator("input").count(), 0);
+      const review = page.locator("#holiday-official-review");
+      const reviewToggle = review.locator("button[aria-expanded]");
+      const form = review.locator("form");
+      const banner = page.getByTestId("holiday-banners");
+      async function checkMobileLayout() {
+        const card = page.getByTestId("holiday-year-card");
+        const bannerBox = await banner.boundingBox();
+        assert.equal(Math.round((await card.boundingBox()).y - bannerBox.y - bannerBox.height), 12);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      }
+      assert.equal(await form.isVisible(), false);
+      assert.equal(await review.locator("details").count(), 0);
+      await checkMobileLayout();
+      if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-schedule.png`) });
+      await reviewToggle.click();
+      assert.equal(await form.isVisible(), true);
+      assert.equal(await form.locator("input, textarea").count(), 3);
+      assert.equal(await form.locator("input").first().evaluate(node => getComputedStyle(node).borderRadius), "10px");
+      assert.equal(await form.locator("button").evaluate(node => getComputedStyle(node).color), "rgb(255, 255, 255)");
+      await checkMobileLayout();
+      if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-review.png`) });
+      await reviewToggle.click();
+      assert.equal(await form.isVisible(), false);
       await registeredSingle.click();
-      assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { holidayId: 1, selected: false });
+      assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { year: 2027, date: "2027-01-01", selected: false });
     }, { lang, width });
   });
 }
@@ -375,10 +409,9 @@ for (const lang of ["ko", "vi"]) {
       await request(1, yearUrl(year));
       await reply(1, draft);
       const reviewTitle = lang === "ko" ? "공식 발표 확인" : "Xác minh công bố chính thức";
-      await page.getByRole("heading", { name: reviewTitle, exact: true }).waitFor();
+      await page.locator("#holiday-official-review").getByRole("button", { name: new RegExp(reviewTitle) }).click();
       assert.equal(await page.locator("[data-premium]").count(), 0);
-      await page.getByTestId("holiday-policy-toggle").click();
-      assert.equal(await pressed(page.getByTestId("holiday-policy-body").getByRole("button", { name: /01\/01.*QA draft/ })), true);
+      assert.equal(await pressed(page.getByTestId("holiday-list").getByRole("button", { name: /01\/01.*QA draft/ })), true);
       await page.locator('input[type="url"]').fill("https://example.test/official");
       await page.locator('input[type="date"]').fill("2027-12-01");
       await page.locator("textarea").fill("2028-01-02");
@@ -393,6 +426,7 @@ for (const lang of ["ko", "vi"]) {
         verified_at: "2028-01-01T02:00:00Z", verified_by: 1, outcome: "difference",
         calculated_dates: ["2028-01-01"], official_dates: ["2028-01-02"],
       }] } });
+      await page.locator("#holiday-official-review").getByRole("button", { name: new RegExp(reviewTitle) }).click();
       await page.getByText(lang === "ko" ? /공식 발표에만 포함.*2028-01-02/ : /Chỉ có trong công bố.*2028-01-02/).waitFor();
       assert.equal(await page.locator("[data-premium]").count(), 0);
       assert.equal(await count(), 4);
@@ -422,8 +456,7 @@ test("future draft reopens with saved dates and each premium date keeps its own 
     const banner = page.getByTestId("holiday-banners");
     assert.equal(Math.round((await page.getByTestId("holiday-year-card").boundingBox()).y
       - (await banner.boundingBox()).y - (await banner.boundingBox()).height), 12);
-    await page.getByTestId("holiday-policy-toggle").click();
-    const list = page.getByTestId("holiday-policy-body");
+    const list = page.getByTestId("holiday-list");
     assert.equal(await list.getByRole("button").count(), 13);
     const single = list.getByRole("button", { name: /01\/01.*신정/ });
     const multi = list.getByRole("button", { name: /02\/09.*음력설/ });
@@ -451,31 +484,35 @@ test("future draft reopens with saved dates and each premium date keeps its own 
     await dayButton(modal, "2027-09-03").click();
     await modal.getByText("기존 일정에서 제외 · 02/09, 09/01", { exact: true }).waitFor();
     await modal.getByText("새 일정에 추가 · 02/04, 09/03", { exact: true }).waitFor();
+    const premiums = modal.getByTestId("holiday-prepare-premiums");
+    assert.equal(await pressed(premiums.getByRole("button", { name: /^01\/01/ })), true);
+    assert.equal(await pressed(premiums.getByRole("button", { name: /^02\/05/ })), false);
+    assert.equal(await pressed(premiums.getByRole("button", { name: /^02\/04/ })), true);
+    assert.equal(await pressed(premiums.getByRole("button", { name: /^09\/03/ })), true);
     const save = modal.getByRole("button", { name: "변경 저장", exact: true });
     assert.equal(await save.isDisabled(), true);
     await modal.getByRole("button", { name: "변경 날짜를 확인했습니다" }).click();
     await save.click();
     assert.deepEqual(await request(7, storeUrl + "/holidays/revise-year", "POST"),
       { year: 2027, tetDates: ["2027-02-05", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-04"],
-        nationalDates: ["2027-09-02", "2027-09-03"], premiumDates: ["2027-01-01"], revision: "2026-11-01T00:00:00Z" });
+        nationalDates: ["2027-09-02", "2027-09-03"], premiumDates: ["2027-01-01", "2027-02-04", "2027-09-03"], revision: "2026-11-01T00:00:00Z" });
     await reply(7, { ok: true });
     await request(8, yearUrl(2027));
-    await reply(8, data("before2", "after", ["2027-01-01"]));
+    await reply(8, data("before2", "after", ["2027-01-01", "2027-02-04", "2027-09-03"]));
     await modal.waitFor({ state: "detached" });
     assert.equal(await pressed(single), true);
-    assert.equal(await pressed(list.getByRole("button", { name: /02\/04.*음력설/ })), false);
+    assert.equal(await pressed(list.getByRole("button", { name: /02\/04.*음력설/ })), true);
     await page.getByRole("button", { name: "운영시간", exact: true }).click();
     await holidays.click();
     await request(9, yearUrl(2026));
     await request(10, yearUrl(2027));
     await reply(9, prepared(2026));
-    await reply(10, data("before2", "after", ["2027-01-01"], true));
+    await reply(10, data("before2", "after", ["2027-01-01", "2027-02-04", "2027-09-03"], true));
     await next.click();
-    await page.getByTestId("holiday-policy-toggle").click();
     await list.waitFor();
     assert.equal(await pressed(single), true);
     assert.equal(await revise.count(), 0);
-    assert.equal(await banner.count(), 0);
+    assert.equal(await banner.locator('[data-work-banner="success"]').count(), 1);
     assert.equal(await count(), 11);
   });
 });
@@ -487,8 +524,7 @@ test("an unknown toggle plus a failed reread stays locked until a current GET cl
     await reply(1, toggleYear(2026));
     await reply(2, missing(2027));
     await banner.waitFor();
-    await page.getByTestId("holiday-policy-toggle").click();
-    const toggle = page.getByRole("button", { name: "09/01", exact: true });
+    const toggle = page.getByRole("button", { name: /^09\/01/ });
     const retry = page.getByRole("button", { name: "다시 조회", exact: true });
     await toggle.click();
     assert.deepEqual(await request(3, storeUrl + "/holidays", "POST"), { holidayId: 20, selected: true });
@@ -520,8 +556,7 @@ test("a definite toggle rejection is kept separately from a verified reread", op
     await request(2, yearUrl(2027));
     await reply(1, toggleYear(2026));
     await reply(2, prepared(2027));
-    await page.getByTestId("holiday-policy-toggle").click();
-    const toggle = page.getByRole("button", { name: "09/01", exact: true });
+    const toggle = page.getByRole("button", { name: /^09\/01/ });
     await toggle.click();
     await request(3, storeUrl + "/holidays", "POST");
     await reply(3, { ok: false, code: "FORBIDDEN" }, 403);
@@ -547,8 +582,7 @@ for (const transition of ["year", "account and tab"]) {
       await request(2, yearUrl(2027));
       await reply(1, toggleYear(2026));
       await reply(2, prepared(2027));
-      await page.getByTestId("holiday-policy-toggle").click();
-      await page.getByRole("button", { name: "09/01", exact: true }).click();
+      await page.getByRole("button", { name: /^09\/01/ }).click();
       await request(3, storeUrl + "/holidays", "POST");
       if (transition === "year") {
         await next.click();

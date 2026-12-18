@@ -712,8 +712,11 @@ test("BABA selection survives official review, reload and the attendance and pay
       assert.equal(await submit.isEnabled(), true);
       const tet = ["2027-02-03", "2027-02-05", "2027-02-06", "2027-02-09"];
       for (const date of [...tet, "2027-09-03"]) await dialog.getByRole("button", { name: date, exact: true }).click();
-      await dialog.getByRole("button", { name: /^01\/01/ }).click();
-      await dialog.getByRole("button", { name: /^09\/03/ }).click();
+      const payButtons = dialog.getByTestId("holiday-prepare-premiums").getByRole("button");
+      assert.deepEqual(await payButtons.allTextContents(), Array(11).fill("200%"));
+      for (const button of await payButtons.all()) {
+        if (!/^(01\/01|09\/03)/.test(await button.getAttribute("aria-label"))) await button.click();
+      }
       await page.getByText("4일 선택", { exact: true }).waitFor();
       await page.getByText("1일 선택", { exact: true }).waitFor();
       await submit.click();
@@ -721,7 +724,7 @@ test("BABA selection survives official review, reload and the attendance and pay
       const saved = await respond(4);
       await dialog.waitFor({ state: "detached" });
       assert.equal(await page.getByTestId("baba-holiday-list").getByRole("listitem").count(), 11);
-      assert.equal(await page.getByTestId("baba-holiday-list").getByText("ON", { exact: true }).count(), 2);
+      assert.equal(await page.getByTestId("baba-holiday-list").getByText("200%", { exact: true }).count(), 2);
       assert.deepEqual(saved.holidays, []);
       assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "TET").map(row => row.date), tet);
       assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "NATIONAL_DAY").map(row => row.date), ["2027-09-03"]);
@@ -736,7 +739,10 @@ test("BABA selection survives official review, reload and the attendance and pay
       assert.deepEqual((await (await attendance(monthRequest)).json()).holidays, []);
       assert.deepEqual(await adapter.loadPayrollHolidayPremiumPoliciesForMonth("2027-09"), []);
       const submitReview = async dates => {
-        const form = page.locator("#holiday-official-review form").last();
+        const review = page.locator("#holiday-official-review");
+        const toggle = review.locator("button[aria-expanded]");
+        if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+        const form = review.locator("form");
         await form.locator('input[type="url"]').fill("https://example.test/notice");
         await form.locator('input[type="date"]').fill("2026-12-01");
         await form.locator("textarea").fill(dates.join("\n"));
@@ -763,8 +769,7 @@ test("BABA selection survives official review, reload and the attendance and pay
       assert.deepEqual(computed.items.filter(row => row.category === "holiday_work_premium")
         .map(row => [row.businessDate, row.amount, row.sourceSnapshot.holidayId]), [["2027-09-03", 500_000, null]]);
       const savedSnapshot = JSON.stringify(computed);
-      await page.getByTestId("holiday-policy-toggle").click();
-      const switcher = page.getByTestId("holiday-policy-body").getByRole("button", { name: /^09\/03/ });
+      const switcher = page.getByTestId("baba-holiday-list").getByRole("button", { name: /^09\/03/ });
       assert.equal(await switcher.getAttribute("aria-pressed"), "true");
       await switcher.click();
       assert.equal((await respond(9)).selected, false);
@@ -791,8 +796,8 @@ function calculateSelectionPayroll(policies) {
   const modules = new Map();
   function local(file) {
     if (modules.has(file)) return modules.get(file).exports;
-    const module = { exports: {} };
-    modules.set(file, module);
+    const entry = { exports: {} };
+    modules.set(file, entry);
     const compiled = ts.transpileModule(readFileSync(file, "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText;
@@ -803,8 +808,8 @@ function calculateSelectionPayroll(policies) {
         return local(resolve(path.endsWith(".ts") ? path : path + ".ts"));
       }
       return requirePackage(name);
-    }, module, module.exports);
-    return module.exports;
+    }, entry, entry.exports);
+    return entry.exports;
   }
   const { calculatePayrollBatch } = local(resolve("lib/payroll/monthly-run.ts"));
   const dates = ["2027-09-02", "2027-09-03"];

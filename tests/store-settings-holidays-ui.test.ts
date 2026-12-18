@@ -130,20 +130,6 @@ test("copy no longer has the old status/tet/national-day-specific keys", () => {
   }
 });
 
-test("copy has the new BABA-internal-policy keys (ko/vi), and description text never implies a legal/statutory rate", () => {
-  assert.match(page, /operationPolicyTitle: "BABA 200% 적용일"/);
-  assert.match(page, /operationPolicyDescription: "선택한 날짜는 매장 영업 및 내부 200% 적용일로 관리됩니다\."/);
-  assert.match(page, /operationPolicySaving: "저장 중…"/);
-  assert.match(page, /dayCountSuffix: "일"/);
-  assert.match(page, /operationPolicyTitle: "Ngày áp dụng 200% nội bộ BABA"/);
-  assert.match(page, /operationPolicySaving: "Đang lưu…"/);
-  assert.match(page, /dayCountSuffix: "ngày"/);
-  for (const forbidden of ["법정", "statutory", "legal"]) {
-    const descLine = page.slice(page.indexOf('operationPolicyDescription: "선택한'), page.indexOf('operationPolicyDescription: "선택한') + 120);
-    assert.doesNotMatch(descLine, new RegExp(forbidden, "i"));
-  }
-});
-
 test("copy has the not-prepared / prepare-button / November-reminder keys for both languages", () => {
   assert.match(page, /notPreparedPrefix: "아직 "/);
   assert.match(page, /prepareButtonSuffix: "년 공휴일 준비"/);
@@ -152,30 +138,13 @@ test("copy has the not-prepared / prepare-button / November-reminder keys for bo
   assert.match(page, /prepareButtonPrefix: "Chuẩn bị ngày lễ năm "/);
 });
 
-test("single dates are selectable with the explicit policy and preserve their legacy UI otherwise", () => {
+test("premium toggles are inline, with legacy single dates retaining their effective badge", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /for \(const holiday of explicitSelection \? \[\] : holidays\)/);
-  assert.match(fn, /if \(items\.length < 2\) continue;/);
-  assert.match(fn, /selected=\{holiday\.internalPayMultiplier === 2\}/);
-});
-
-test("group labels come from getHolidayGroupLabel with a per-group fallback to the holiday's own localized name — not a hardcoded switch", () => {
-  const fn = holidaysTabFn();
-  assert.match(fn, /const fallbackName = props\.lang === "vi" \? sorted\[0\]\.nameVi : sorted\[0\]\.nameKo;/);
-  assert.match(fn, /label: getHolidayGroupLabel\(group, props\.lang, fallbackName\),/);
-});
-
-test("selection section only renders when at least one qualifying group exists, and shows the group header as 'label · N일/ngày'", () => {
-  const fn = holidaysTabFn();
-  assert.match(fn, /babaSelection \? babaSelection\.rows\.length > 0 : explicitSelection \? holidays\.length > 0 : selectableGroups\.length > 0/);
-  assert.match(fn, /\{groupEntry\.label\} · \{groupEntry\.items\.length\}\{t\.dayCountSuffix\}/);
-});
-
-test("each date in a qualifying group renders its own toggle button (MM/DD), selection shown independently of the effective payroll result, using the existing black 'active' visual style", () => {
-  const fn = holidaysTabFn();
-  assert.match(fn, /const active = holiday\.internalPayMultiplier === 2;/);
-  assert.match(fn, /\.\.\.\(active \? styles\.holidayToggleButtonActive : null\)/);
-  assert.match(fn, /\{isBusy \? t\.operationPolicySaving : monthDay\(holiday\.holidayDate\)\}/);
+  assert.match(fn, /explicitSelection \|\| \(groupSizes.get\(holiday.holidayGroup\) \?\? 0\) >= 2/);
+  assert.match(fn, /selected=\{holiday.internalPayMultiplier === 2\}/);
+  assert.match(fn, /data-testid="baba-holiday-list"[\s\S]*?toggleBabaPremium\(row.date, !selected\)/);
+  assert.match(page, /\{selected \? "200%" : "X"\}/);
+  assert.doesNotMatch(fn, /holiday-policy-toggle|holiday-policy-body/);
 });
 
 test("holidayToggleButtonActive reuses the existing black 'active' style (border/background #111827), not a new color scheme", () => {
@@ -194,7 +163,7 @@ test("clicking a toggle button saves immediately (POST {holidayId, selected}) an
 });
 
 test("only one date can be in-flight at a time (busyHolidayId is a single id, not a Set) — every button is disabled while any save is in progress, matching the previous single-flight save pattern", () => {
-  assert.match(holidaysTabFn(), /const disabled = busyHolidayId !== null \|\| !canMutate;/);
+  assert.match(holidaysTabFn(), /disabled=\{busyHolidayId !== null \|\| !canMutate\}/);
 });
 
 test("HolidaysTab never touches attendance_records, leave requests, or payroll — display/toggle-only per the design principle", () => {
