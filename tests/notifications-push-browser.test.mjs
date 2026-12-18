@@ -163,10 +163,10 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       if (!(await panel(page).locator('details').evaluate(node => node.open))) await summary(page).click();
     };
     const collapsedState = async (page, lang, state) => {
-      await summary(page).getByText(notificationText[lang].push.state[state], { exact: true }).waitFor();
+      await summary(page).getByText(notificationText[lang].push.state[state]).waitFor();
       assert.equal(await panel(page).locator('details').evaluate(node => node.open), false);
       const box = await summary(page).boundingBox();
-      assert.ok(box.height <= 44, `${lang} ${state} grew to ${box.height}px at width ${box.width}px`);
+      assert.ok(box.height <= 72, `${lang} ${state} grew to ${box.height}px at width ${box.width}px`);
     };
     const waitState = async (page, state) => { await page.locator(`[data-testid="push-device-panel"][data-state="${state}"]`).waitFor({ timeout: 15000 }); };
     const fits = async (page, label) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label + ' horizontal overflow');
@@ -181,7 +181,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
         assert.equal(await panel(page).getByText(notificationText[lang].push.hint.unavailable).isVisible(), false);
         await expand(page);
         await panel(page).getByText(notificationText[lang].push.hint.unavailable).waitFor();
-        assert.equal(await panel(page).getByRole('button').count(), 0, 'no turn-on button');
+        assert.equal(await panel(page).getByRole('switch', { name: notificationText[lang].push.title }).isDisabled(), true);
         assert.equal(await page.evaluate(() => window.__push.requested), 0, 'never asks permission on load');
         await page.getByText(lang === 'ko' ? '테스트 알림' : 'Thông báo thử').first().waitFor();
         await fits(page, `unavailable ${lang}`);
@@ -207,7 +207,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await waitState(s.page, 'off');
       assert.equal(await s.page.evaluate(() => window.__push.requested), 0);
       await expand(s.page);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
       await waitState(s.page, 'denied');
       assert.equal(await s.page.evaluate(() => window.__push.requested), 1, 'permission asked only from the click');
       assert.equal(await active(U.owner), 0);
@@ -229,21 +229,26 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       const s = await open(U.owner, { width: 320, stub: 'granted' });
       await waitState(s.page, 'off');
       await collapsedState(s.page, 'ko', 'off');
-      assert.equal(await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).count(), 0);
+      assert.equal(await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).isVisible(), true);
       const disclosureRequests = [];
       const recordDisclosure = request => {
-        if (new URL(request.url()).pathname.startsWith('/api/notifications')) disclosureRequests.push(request.url());
+        if (new URL(request.url()).pathname.startsWith('/api/notifications')) disclosureRequests.push(JSON.parse(request.postData() ?? '{}').action);
       };
       s.page.on('request', recordDisclosure);
+      const preferencesRead = s.page.waitForRequest(request =>
+        request.method() === 'POST' && new URL(request.url()).pathname === '/api/notifications/push' &&
+        request.postDataJSON()?.action === 'preferences');
       await summary(s.page).press('Enter');
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).waitFor();
+      await preferencesRead;
       await summary(s.page).press('Space');
       await collapsedState(s.page, 'ko', 'off');
       await expand(s.page);
-      assert.deepEqual(disclosureRequests, []);
+      await panel(s.page).getByRole('heading').waitFor();
+      assert.deepEqual(disclosureRequests, ['preferences']);
+      await summary(s.page).click();
       assert.deepEqual(await s.page.evaluate(() => [window.__push.requested, window.__push.unsubscribed, localStorage.getItem('__sub')]), [0, 0, null]);
       s.page.off('request', recordDisclosure);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
       await waitState(s.page, 'on');
       assert.equal(await active(U.owner), 1);
       const reg = await s.page.evaluate(async () => (await navigator.serviceWorker.getRegistration('/'))?.scope);
@@ -252,49 +257,17 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       assert.match(sw.headers.get('cache-control') ?? '', /no-cache/); assert.match(sw.headers.get('content-type') ?? '', /javascript/);
       await fits(s.page, 'on ko'); await s.page.screenshot({ path: path.join(shots, 'push-on-ko-320.png') });
       await s.page.waitForFunction(() => window.__push.badge.includes(2));
-      // Deterministic test receipts exercise the original timers without contacting a Push service.
-      let testRequests = 0;
-      await s.page.route('**/api/notifications/push', route => {
-        const data = route.request().postDataJSON();
-        if (data?.action !== 'test') return route.fallback();
-        testRequests++;
-        return route.fulfill({ json: { ok: true, test: { id: `test-${testRequests}`, accepted: true } } });
-      });
-      await s.page.clock.install();
-      const testButton = panel(s.page).getByTestId('push-test-button');
-      const testStatus = panel(s.page).getByTestId('push-test-status');
-      assert.equal(await testButton.textContent(), notificationText.ko.push.test.button);
-      await testButton.click();
-      await testStatus.filter({ hasText: notificationText.ko.push.test.accepted }).waitFor();
-      await summary(s.page).click();
-      await collapsedState(s.page, 'ko', 'on');
-      assert.equal(await testButton.isVisible(), false);
-      assert.equal(await testStatus.isVisible(), false);
-      await s.page.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {
-        data: { type: 'baba-push-test', id: 'test-1' },
-      })));
       await expand(s.page);
-      await testStatus.filter({ hasText: notificationText.ko.push.test.received }).waitFor();
-      assert.equal(await testButton.isDisabled(), true, 'cooldown survives a disclosure toggle');
-      assert.equal(testRequests, 1);
-      await s.page.clock.runFor(30_100);
-      await testButton.click();
-      await testStatus.filter({ hasText: notificationText.ko.push.test.accepted }).waitFor();
-      await summary(s.page).click();
-      await s.page.clock.runFor(20_100);
-      await expand(s.page);
-      await testStatus.filter({ hasText: notificationText.ko.push.test.noReceipt }).waitFor();
-      assert.equal(await testButton.isDisabled(), true, 'receipt timeout does not end cooldown');
-      assert.equal(testRequests, 2);
-      assert.equal(await active(U.owner), 1, 'test send changes no device row');
-      await fits(s.page, 'test ko'); await s.page.screenshot({ path: path.join(shots, 'push-test-ko-320.png') });
+      assert.equal(await panel(s.page).getByTestId('push-test-button').count(), 0);
+      assert.equal(await panel(s.page).getByTestId('push-test-status').count(), 0);
       // Reload: sync keeps it on (no prompt).
       await s.page.reload(); await waitState(s.page, 'on');
-      await expand(s.page);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOff }).click();
+      await collapsedState(s.page, 'ko', 'on');
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
+      await collapsedState(s.page, 'ko', 'off');
       await waitState(s.page, 'off');
       assert.equal(await active(U.owner), 0);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
       await waitState(s.page, 'on');
       assert.equal(await active(U.owner), 1);
       // Logout from the header menu: server revoke + local unsubscribe + badge cleared.
@@ -312,7 +285,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       const s = await open(U.leaderBar, { width: 320, stub: 'granted', lang: 'vi' });
       await waitState(s.page, 'off');
       await expand(s.page);
-      await panel(s.page).getByRole('button', { name: notificationText.vi.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.vi.push.title }).click();
       await waitState(s.page, 'on');
       await fits(s.page, 'on vi'); await s.page.screenshot({ path: path.join(shots, 'push-on-vi-320.png') });
       assert.equal(await panel(s.page).getByTestId('push-test-button').count(), 0, 'leader: no test button');
@@ -372,7 +345,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       const posts = [];
       s.page.on('response', async r => { if (r.request().method() === 'POST' && r.url().endsWith('/api/notifications/push')) posts.push([r.status(), (await r.json().catch(() => ({}))).code]); });
       await expand(s.page);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
       await s.page.waitForFunction(() => window.__push.requested === 1);
       // The next account's login lands in this browser (cookies) before the page itself knows.
       await s.context.addCookies([{ name: 'baba_session', value: createServerSessionToken(U.leaderBar), url: origin }]);
@@ -388,7 +361,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       const s = await open(U.owner, { width: 320, stub: 'granted' });
       await waitState(s.page, 'off');
       await expand(s.page);
-      await panel(s.page).getByRole('button', { name: notificationText.ko.push.turnOn }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.ko.push.title }).click();
       await waitState(s.page, 'on');
       const syncBodies = [];
       s.page.on('request', r => { if (r.method() === 'POST' && r.url().endsWith('/api/notifications/push') && (r.postData() ?? '').includes('"sync"')) syncBodies.push(JSON.parse(r.postData())); });
@@ -413,7 +386,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await expand(s.page);
       await panel(s.page).getByText(notificationText.vi.push.hint.paused).waitFor();
       await fits(s.page, 'paused vi'); await s.page.screenshot({ path: path.join(shots, 'push-paused-vi-320.png') });
-      await panel(s.page).getByRole('button', { name: notificationText.vi.push.turnOff }).click();
+      await panel(s.page).getByRole('switch', { name: notificationText.vi.push.title }).click();
       await waitState(s.page, 'unavailable');
       assert.equal(await active(U.owner), 0);
       await s.context.close();

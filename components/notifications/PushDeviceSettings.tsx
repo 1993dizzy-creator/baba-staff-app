@@ -6,20 +6,15 @@ import { notificationText } from "@/lib/text/notifications";
 import { readCachedUserKey } from "@/lib/notifications/client";
 import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import PushDevicePreferences from "./PushDevicePreferences";
+import { NotificationSwitch } from "./NotificationSwitch";
 import {
   currentPermission,
   detectPushSupport,
   disablePushOnThisDevice,
   enablePushOnThisDevice,
   fetchPushServerState,
-  listenForTestPush,
-  sendTestPushToThisDevice,
   syncPushDevice,
 } from "@/lib/notifications/push-client";
-
-type TestStatus = "accepted" | "received" | "noReceipt" | "rejected" | "rateLimited" | "notRegistered" | "failed";
-const TEST_COOLDOWN_MS = 30_000;
-const TEST_RECEIPT_WAIT_MS = 20_000;
 
 type PanelState ="checking" | "on" | "off" | "unsupported" | "needs_install" | "denied" | "unavailable" | "paused" | "error";
 
@@ -36,56 +31,9 @@ function Panel() {
   const [failed, setFailed] = useState(false);
   const publicKeyRef = useRef<string | null>(null);
   const generationRef = useRef(0);
-  // Owner/master device test (01B-TEST).
-  const [canTest, setCanTest] = useState(false);
-  const [testBusy, setTestBusy] = useState(false);
-  const [testCooling, setTestCooling] = useState(false);
-  const [testStatus, setTestStatus] = useState<TestStatus | null>(null);
-  const pendingTestRef = useRef<string | null>(null);
-  const receivedTestsRef = useRef(new Set<string>());
-  const testTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
-
   useEffect(() => {
     if (detailsRef.current?.open) setOpenedScope(scope);
   }, [scope]);
-
-  useEffect(() => {
-    const stop = listenForTestPush((id) => {
-      receivedTestsRef.current.add(id);
-      if (pendingTestRef.current === id) { pendingTestRef.current = null; setTestStatus("received"); }
-    });
-    const timers = testTimersRef.current;
-    return () => { stop(); timers.forEach(clearTimeout); };
-  }, []);
-
-  async function sendTest() {
-    if (testBusy || testCooling) return;
-    setTestBusy(true);
-    setTestCooling(true);
-    setTestStatus(null);
-    pendingTestRef.current = null;
-    let coolMs = TEST_COOLDOWN_MS;
-    try {
-      const result = await sendTestPushToThisDevice(lang);
-      if (result.kind === "accepted") {
-        if (receivedTestsRef.current.has(result.id)) { setTestStatus("received"); return; }
-        pendingTestRef.current = result.id;
-        setTestStatus("accepted");
-        testTimersRef.current.push(setTimeout(() => {
-          if (pendingTestRef.current === result.id) { pendingTestRef.current = null; setTestStatus("noReceipt"); }
-        }, TEST_RECEIPT_WAIT_MS));
-      } else if (result.kind === "rate_limited") {
-        coolMs = result.retryAfterSeconds * 1000;
-        setTestStatus("rateLimited");
-      } else if (result.kind === "rejected") setTestStatus("rejected");
-      else if (result.kind === "not_registered") setTestStatus("notRegistered");
-      else if (result.kind === "user_changed") setTestStatus(null);
-      else setTestStatus("failed");
-    } finally {
-      setTestBusy(false);
-      testTimersRef.current.push(setTimeout(() => setTestCooling(false), coolMs));
-    }
-  }
 
   const check = useCallback(async () => {
     const generation = ++generationRef.current;
@@ -96,7 +44,6 @@ function Panel() {
     if (!current()) return;
     if (server === "denied" || server === "error") { setState("error"); return; }
     publicKeyRef.current = server.publicKey;
-    setCanTest(server.canTest);
     const device = await syncPushDevice(lang);
     if (!current()) return;
     // Service switched off / not configured: never shown as "on", even if this device is registered.
@@ -150,7 +97,8 @@ function Panel() {
   }
 
   const attention = failed || (state !== "on" && state !== "off" && state !== "checking");
-  const hasActions = state === "on" || state === "off" || state === "paused";
+  const deviceOn = state === "on" || state === "paused";
+  const switchLabel = deviceOn ? t.turnOff : t.turnOn;
 
   return (
     <section style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
@@ -165,33 +113,12 @@ function Panel() {
         </summary>
         <div style={styles.details}>
           <p style={styles.hint}>{t.hint[state]}</p>
-          {hasActions && <div style={styles.actions}>
-            {state === "off" ? (
-              <button type="button" style={styles.primaryButton} disabled={busy} onClick={() => void turnOn()}>
-                {busy ? t.working : t.turnOn}
-              </button>
-            ) : null}
-            {state === "on" && canTest ? (
-              <button type="button" style={styles.secondaryButton} disabled={busy || testBusy || testCooling}
-                data-testid="push-test-button" onClick={() => void sendTest()}>
-                {testBusy ? t.test.sending : t.test.button}
-              </button>
-            ) : null}
-            {state === "on" || state === "paused" ? (
-              <button type="button" style={styles.secondaryButton} disabled={busy} onClick={() => void turnOff()}>
-                {busy ? t.working : t.turnOff}
-              </button>
-            ) : null}
-          </div>}
-          {state === "on" && canTest && testStatus ? (
-            <p style={{ ...styles.hint, ...(testStatus === "received" ? styles.testOk : testStatus === "accepted" ? null : styles.statusAttention) }}
-              data-testid="push-test-status" data-status={testStatus}>
-              {t.test[testStatus]}
-            </p>
-          ) : null}
           {scope !== null && openedScope === scope && <PushDevicePreferences key={scope} scope={scope} lang={lang} />}
         </div>
       </details>
+      <NotificationSwitch on={deviceOn} aria-label={t.title} aria-busy={busy}
+        title={busy ? t.working : switchLabel} disabled={busy || (!deviceOn && state !== "off")}
+        style={styles.deviceSwitch} onClick={() => void (deviceOn ? turnOff() : turnOn())} />
       {failed && <p style={styles.actionError}>{t.hint.error}</p>}
     </section>
   );
@@ -214,21 +141,13 @@ export default function PushDeviceSettings() {
 
 const styles = {
   card: {
-    background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
+    position: "relative", background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
   },
-  summary: { padding: "10px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
+  summary: { boxSizing: "border-box", minHeight: 48, padding: "13px 70px 10px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
   title: { fontWeight: 750, color: "#111827" },
   statusAttention: { color: "#92400e", fontWeight: 650 },
   details: { borderTop: "1px solid #e2e8f0", padding: "4px 12px 10px" },
-  actions: { display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 },
+  deviceSwitch: { position: "absolute", top: 6, insetInlineEnd: 12 },
   hint: { margin: "6px 0 0", fontSize: 12, color: "#475569", lineHeight: 1.5, overflowWrap: "anywhere" },
   actionError: { margin: "0 12px 10px", fontSize: 12, color: "#b91c1c", overflowWrap: "anywhere" },
-  testOk: { color: "#047857", fontWeight: 700 },
-  primaryButton: {
-    border: 0, borderRadius: 10, padding: "7px 12px", background: "#111827", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer",
-  },
-  secondaryButton: {
-    border: "1px solid #d1d5db", borderRadius: 10, padding: "7px 12px", background: "#fff", color: "#111827",
-    fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap",
-  },
 } satisfies Record<string, CSSProperties>;

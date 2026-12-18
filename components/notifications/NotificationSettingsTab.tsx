@@ -6,6 +6,7 @@ import ChevronIcon from "@/components/ChevronIcon";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { getPartMeta } from "@/lib/common/parts";
 import { notificationSettingsText } from "@/lib/text/notifications";
+import { notificationSwitchStyles } from "./NotificationSwitch";
 import {
   NOTIFICATION_RULE_PARTS,
   NOTIFICATION_RULE_ROLES,
@@ -750,23 +751,7 @@ const styles = {
     padding: "1px 7px", borderRadius: 999, background: "#fffbeb", color: "#b45309",
     borderWidth: 1, borderStyle: "solid", borderColor: "#fde68a", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap",
   },
-  // Same sliding switch as the employee settings toggles (green when on).
-  switchButton: {
-    display: "flex", alignItems: "center", gap: 6, flexShrink: 0, minHeight: 36, padding: "0 0 0 8px",
-    borderWidth: "0 0 0 1px", borderStyle: "solid", borderColor: "#f1f2f4", background: "transparent", cursor: "pointer",
-  },
-  switchTrack: {
-    position: "relative", display: "inline-block", flexShrink: 0, width: 40, height: 22, borderRadius: 999,
-    background: "#d1d5db", transition: "background-color 0.18s ease",
-  },
-  switchTrackOn: { background: "#16a34a" },
-  switchKnob: {
-    position: "absolute", top: 2, left: 2, width: 18, height: 18, borderRadius: 999, background: "#fff",
-    boxShadow: "0 1px 3px rgba(0,0,0,.3)", transition: "transform 0.18s ease",
-  },
-  switchKnobOn: { transform: "translateX(18px)" },
-  switchDisabled: { cursor: "not-allowed", opacity: 0.5 },
-  switchBusy: { opacity: 0.6 },
+  ...notificationSwitchStyles,
   headerStatic: {
     flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr)", alignItems: "center", gap: 10, padding: "2px 0",
   },
