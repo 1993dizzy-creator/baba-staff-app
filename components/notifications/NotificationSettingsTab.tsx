@@ -342,6 +342,15 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     return pushScopes.available ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
       : NOTIFICATION_TYPE_AREAS[code] ?? null;
   };
+  const activePushCount = (area: string, areaTypes: NotificationTypePolicy[]) =>
+    allScope?.pushEnabled && scopeOf(area)?.pushEnabled
+      ? areaTypes.filter((type) => type.enabled && type.pushEnabled === true).length : 0;
+  const areas = NOTIFICATION_PUSH_AREAS.map((area) => {
+    const areaTypes = types.filter((type) => areaOfType(type.code) === area);
+    return { area, areaTypes, active: activePushCount(area, areaTypes) };
+  });
+  const allActive = areas.some(({ active }) => active > 0);
+
   const effectivePush = (type: NotificationTypePolicy) => {
     if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
     if (typeof type.pushEnabled !== "boolean") return t.pushPending;
@@ -649,15 +658,25 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         );
   };
 
-  const scopeSwitch = (code: string, label: string) => {
+  const scopeSwitch = (code: string, label: string, active: boolean) => {
     const scope = scopeOf(code);
-    const on = scope?.pushEnabled === true;
-    const busy = scopeSaving === code;
+    const savingScope = scopeSaving === code;
+    const locked = !scope || busy || saveBlocked || scopeReadFailed;
+    const inactivePolicyOn = scope?.pushEnabled === true && !active;
+    const togglePolicy = () => {
+      if (scope) void persist({ kind: "scope", code, scope, enabled: !scope.pushEnabled });
+    };
     return (
-      <NotificationSwitch on={on} aria-label={label} aria-busy={busy}
-        disabled={!scope || saving !== null || scopeSaving !== null || refreshing || saveBlocked || scopeReadFailed}
-        data-testid={`push-scope-switch-${code}`}
-        onClick={() => { if (scope) void persist({ kind: "scope", code, scope, enabled: !on }); }} />
+      <div style={styles.scopeControls}>
+        {inactivePolicyOn ? (
+          <button type="button" style={styles.scopeAction} disabled={locked}
+            aria-label={`${label} · ${t.scopeTurnOff}`} data-testid={`push-scope-stop-${code}`} onClick={togglePolicy}>
+            {t.scopeTurnOff}
+          </button>
+        ) : null}
+        <NotificationSwitch on={active} aria-label={label} aria-busy={savingScope}
+          disabled={locked || inactivePolicyOn} data-testid={`push-scope-switch-${code}`} onClick={togglePolicy} />
+      </div>
     );
   };
   const scopeNote = (code: string) => (scopeMessage?.code === code ? (
@@ -688,13 +707,13 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       <div style={styles.card} data-testid="notification-push-all" data-push={allScope ? String(allScope.pushEnabled) : "unknown"}>
         <div style={styles.cardHeader}>
           <div style={styles.headerStatic}>
-            <span style={{ ...styles.typeIcon, ...(allScope?.pushEnabled === false ? styles.typeIconOff : null) }} aria-hidden="true"><PushWorkIcon /></span>
+            <span style={{ ...styles.typeIcon, ...(!allActive ? styles.typeIconOff : null) }} aria-hidden="true"><PushWorkIcon /></span>
             <span style={styles.headerText}>
               <span style={styles.cardTitle}>{t.allPushTitle}</span>
               <span style={styles.summary}>{allScope ? `${t.savedPush} ${allScope.pushEnabled ? t.on : t.off} · ` : ""}{t.allPushHelp}</span>
             </span>
           </div>
-          {scopeSwitch("ALL", t.allPushTitle)}
+          {scopeSwitch("ALL", t.allPushTitle, allActive)}
         </div>
         {!pushScopes.available && !scopeReadFailed ? (
           <p style={styles.scopeNotice} data-testid="push-scope-unavailable">
@@ -705,9 +724,9 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       </div>
 
       {types.length === 0 ? <p style={styles.status}>{t.noTypes}</p> : null}
-      {NOTIFICATION_PUSH_AREAS.map((area) => {
-        const areaTypes = types.filter((type) => areaOfType(type.code) === area);
-        const open = openAreas.has(area);
+      {areas.map(({ area, areaTypes, active }) => {
+        const empty = areaTypes.length === 0;
+        const open = !empty && openAreas.has(area);
         const scope = scopeOf(area);
         const status = !scope ? t.pushUnknown : [
           `${t.savedPush} ${scope.pushEnabled ? t.on : t.off}`,
@@ -721,6 +740,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 type="button"
                 style={styles.headerButton}
                 aria-expanded={open}
+                disabled={empty}
                 data-testid="notification-area-toggle"
                 onClick={() => setOpenAreas((current) => toggleKey(current, area))}
               >
@@ -728,18 +748,19 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 <span style={styles.headerText}>
                   <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
                   <span style={styles.summary} data-testid="notification-area-summary">
-                    {areaTypes.length ? `${t.areaTypes.replace("{n}", String(areaTypes.length))} · ` : `${t.areaEmpty} · `}
+                    {empty ? t.areaEmpty : t.areaActive.replace("{active}", String(active)).replace("{total}", String(areaTypes.length))}
+                    {" · "}
                     {status}
                   </span>
                 </span>
-                <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
+                {!empty ? <span style={styles.headerChevron}><ChevronIcon open={open} /></span> : null}
               </button>
-              {scopeSwitch(area, `${t.areaNames[area] ?? area} ${t.areaPush}`)}
+              {scopeSwitch(area, `${t.areaNames[area] ?? area} ${t.areaPush}`, active > 0)}
             </div>
             {scopeNote(area)}
             {open ? (
               <div style={styles.areaBody} data-testid="notification-area-body">
-                {areaTypes.length ? areaTypes.map(renderType) : <p style={styles.help}>{t.areaEmptyDetail}</p>}
+                {areaTypes.map(renderType)}
               </div>
             ) : null}
           </div>
@@ -836,6 +857,8 @@ const styles = {
     background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, boxShadow: "0 1px 2px rgba(15,23,42,0.04)",
     padding: "10px 12px", marginBottom: 10, minWidth: 0,
   },
+  scopeControls: { display: "flex", alignItems: "center", flexShrink: 0, gap: 4 },
+  scopeAction: { border: 0, padding: "6px 2px", background: "transparent", color: "#4b5563", fontSize: 11, maxWidth: 54, cursor: "pointer" },
   cardHeader: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
   headerButton: {
     flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr) 14px", alignItems: "center", gap: 10,
