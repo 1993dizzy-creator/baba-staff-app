@@ -545,6 +545,9 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
     (operatingResult.payroll.status === "review_required" && operatingResult.payroll.batchStatus !== "completed");
   const assetChange = hasFunds ? cashFlow.closingBalance - cashFlow.openingBalance : null;
   const fundMismatch = Math.abs(cashFlow.reconciliationDifference) >= 0.0005;
+  // Fund-movement net (balance identity) vs the KPI difference: both contracts stay; label when they differ.
+  const fundNet = cashFlow.receivedIncome - cashFlow.actualCashOutflow;
+  const fundNetDiffers = Math.abs(fundNet - report.kpis.cashDifference) >= 0.0005;
   // BEP-02: display-only estimate from the versioned policy; no profit/cash value changes.
   const averageDaily = periodAvailable ? data.averageDailySales ?? null : null;
   const bepProgress = periodAvailable ? buildMonthlyBepProgress(salesAmount) : null;
@@ -796,13 +799,16 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
         <h3 className={styles.sheetSubTitle}>{label("자금 변동 내역", "Chi tiết biến động quỹ")}</h3>
         {/* Same cashFlow terms as the reconciliation: these rows always add up to the fund change. */}
         <div className={styles.sheetRows}>
-          <SummaryRow label={label("수입·지출 차액", "Chênh lệch thu chi")} value={signedMoney(cashFlow.receivedIncome - cashFlow.actualCashOutflow)} />
+          <SummaryRow label={fundNetDiffers ? label("수입·지출 차액 (자금 변동 기준)", "Chênh lệch thu chi (theo biến động quỹ)") : label("수입·지출 차액", "Chênh lệch thu chi")}
+            value={signedMoney(fundNet)} />
           {cashFlow.reclassifiedMovements ? <SummaryRow label={label("매출 재분류 자금", "Dòng tiền phân loại lại")}
             value={signedMoney(cashFlow.reclassifiedMovements.incoming - cashFlow.reclassifiedMovements.outgoing)} /> : null}
           <SummaryRow label={label("투자금 입출금", "Vốn góp vào/rút ra")} value={signedMoney(cashFlow.investmentCashFlow)} />
           <SummaryRow label={label("기타 자금조정", "Điều chỉnh quỹ khác")} value={signedMoney(cashFlow.otherFundAdjustment)} />
           <SummaryRow label={copy.cashFlowMatched} value={signedMoney(fundMismatch ? cashFlow.reconciliationDifference : 0)} tone={fundMismatch ? "warn" : undefined} />
         </div>
+        {fundNetDiffers ? <p className={styles.sheetNote}>{label(`위 차액은 보유금 변동 기준이며, 실제 수입·지출 KPI 기준 차액 ${signedMoney(report.kpis.cashDifference)}과 집계 기준이 다릅니다.`,
+          `Chênh lệch trên theo biến động số dư; khác cơ sở với chênh lệch theo KPI thực thu và thực chi ${signedMoney(report.kpis.cashDifference)}.`)}</p> : null}
         {fundMismatch ? <p className={styles.sheetWarning} role="status">{copy.reconciliationWarning + " " + signedMoney(cashFlow.reconciliationDifference)}</p> : null}
       </> : <p className={styles.sheetNote}>{label("보유금 자료를 확인할 수 없습니다.", "Không xác định được số dư quỹ.")}</p>}
       {data.cardDepositDifference && data.cardDepositDifference.movement !== data.cardDepositDifference.reconciliation
@@ -1111,15 +1117,15 @@ function AverageDailyDetail({ lang, averageDaily, fallback }: {
   const difference = average === null ? null : average - target;
   const rate = difference === null ? null : difference / target * 100;
   const days = (count: number) => label(count + "일", count + " ngày");
-  const basis = !averageDaily ? fallback : averageDaily.registeredDays === 0
+  const basis = !averageDaily ? fallback : [averageDaily.registeredDays === 0
     ? label("완료 일계가 없어 산정할 수 없습니다", "Chưa có ngày đã chốt nên không tính được")
-    : [label(`완료 일계 ${averageDaily.registeredDays}일 기준`, `Theo ${averageDaily.registeredDays} ngày đã chốt`),
-      averageDaily.unregisteredDays > 0 ? label(`미확인 ${averageDaily.unregisteredDays}일 제외`, `Loại ${averageDaily.unregisteredDays} ngày chưa xác nhận`) : null].filter(Boolean).join(" · ");
+    : label(`완료 일계 ${averageDaily.registeredDays}일 기준`, `Theo ${averageDaily.registeredDays} ngày đã chốt`),
+  averageDaily.unregisteredDays > 0 ? label(`미확인 ${averageDaily.unregisteredDays}일 제외`, `Loại ${averageDaily.unregisteredDays} ngày chưa xác nhận`) : null].filter(Boolean).join(" · ");
   return <>
     <SheetHeadline value={average === null ? "—" : exactMoney(average)} note={basis} />
     <div className={styles.sheetRows}>
-      <SummaryRow label={label("POS 누적 매출", "Doanh thu POS lũy kế")} value={average === null || !averageDaily ? "—" : exactMoney(averageDaily.sales)} />
-      <SummaryRow label={label("영업일수", "Số ngày kinh doanh")} value={average === null || !averageDaily ? "—" : days(averageDaily.registeredDays)} />
+      <SummaryRow label={label("POS 누적 매출", "Doanh thu POS lũy kế")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
+      <SummaryRow label={label("영업일수", "Số ngày kinh doanh")} value={averageDaily ? days(averageDaily.registeredDays) : "—"} />
       <SummaryRow label={label("일일 추정 BEP", "BEP ước tính/ngày")} value={exactMoney(target)} />
     </div>
     {difference !== null && rate !== null ? <div className={styles.sheetCompare} data-tone={difference > 0 ? "up" : difference < 0 ? "down" : undefined}>
@@ -1129,7 +1135,7 @@ function AverageDailyDetail({ lang, averageDaily, fallback }: {
           : label("BEP와 같음", "Bằng BEP")}</span>
     </div> : null}
     <SheetDetails summary={label("집계 기준", "Cơ sở tổng hợp")}>
-      <AccrualLine label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={average === null || !averageDaily ? "—" : exactMoney(averageDaily.sales)} />
+      <AccrualLine label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
       <AccrualLine label={label("POS 일계 등록 영업일", "Ngày đã chốt có sổ POS")} value={averageDaily ? days(averageDaily.registeredDays) : "—"} />
       <AccrualLine label={label("경과한 완료 영업일", "Ngày kinh doanh đã qua")} value={averageDaily ? days(averageDaily.completedDays) : "—"} />
       <AccrualLine tone={averageDaily && averageDaily.unregisteredDays > 0 ? "warn" : undefined}
