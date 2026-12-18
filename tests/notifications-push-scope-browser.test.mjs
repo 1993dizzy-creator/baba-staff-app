@@ -144,7 +144,8 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
         await page.screenshot({ path: path.join(shots, `areas-${lang}-${width}.png`), fullPage: true });
         await area(page, 'INV').getByTestId('notification-area-toggle').click();
         await page.getByTestId(`notification-type-${POS}`).waitFor();
-        assert.equal(await area(page, 'PARTNER').getByTestId('notification-area-toggle').isDisabled(), true);
+        assert.equal(await area(page, 'PARTNER').getByTestId('notification-area-toggle').getAttribute('aria-expanded'), 'false');
+        assert.equal(await page.getByTestId('push-scope-policy-PARTNER').count(), 0);
         await area(page, 'PARTNER').getByText(copy.areaEmpty, { exact: false }).waitFor();
         await fits(page, `open-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `areas-open-${lang}-${width}.png`), fullPage: true });
@@ -164,7 +165,7 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       assert.equal(await scopeSwitch(page, 'ALL').getAttribute('aria-checked'), 'false');
       assert.equal((await scopeDb('ALL')).push_enabled, false);
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
-      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.pushPausedByAll));
+      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.areaActive.replace("{active}", "0").replace("{total}", "1")));
       await card.getByTestId('notification-details-toggle').click();
       assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isChecked(), true, 'the type keeps its own push ON');
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
@@ -175,7 +176,7 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       await area(page, 'INV').getByText(copy.saved).waitFor();
       assert.equal((await scopeDb('INV')).push_enabled, false);
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByArea, { exact: false }).waitFor();
-      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(`${copy.savedPush} ${copy.off}`));
+      assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.areaActive.replace("{active}", "0").replace("{total}", "1")));
       await scopeSwitch(page, 'INV').click();
       await area(page, 'INV').getByText(copy.saved).waitFor();
       await card.getByTestId('notification-push-effective').getByText(copy.pushEligible, { exact: false }).waitFor();
@@ -191,7 +192,8 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       const { revision } = await scopeDb('BAR');
       assert.equal((await inQueue(() => exec('notification_push_scope_update_v1', { p_actor_user_id: U.owner, p_scope_code: 'BAR', p_expected_revision: revision, p_push_enabled: false }))).status, 'ok');
       assert.equal(await scopeSwitch(page, 'BAR').getAttribute('aria-checked'), 'false', 'unmapped area has no effective Push');
-      await page.getByTestId('push-scope-stop-BAR').click(); // tries to turn it OFF from a stale revision
+      await area(page, 'BAR').getByTestId('notification-area-toggle').click();
+      await page.getByTestId('push-scope-policy-BAR').click(); // tries to turn it OFF from a stale revision
       await area(page, 'BAR').getByText(copy.scopeConflict).waitFor();
       assert.equal(await scopeSwitch(page, 'BAR').getAttribute('aria-checked'), 'false', 'reloaded to the saved state');
       assert.equal((await scopeDb('BAR')).revision, 2, 'the stale save never applied');
