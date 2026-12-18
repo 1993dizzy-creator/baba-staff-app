@@ -2,6 +2,8 @@
 // tab-specific ledger dashboard KPIs (synthetic fixtures only, no DB or POS access).
 // BABA-LEDGER-BEP-02-UI-FIX: the four KPI detail sheets show a short default view and keep
 // every existing figure in a collapsed evidence section.
+// BABA-LEDGER-BEP-02-UI-FIX-2: other income composition, profit evidence order, whole-VND POS
+// display and the BEP source/calculation steps.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -123,7 +125,7 @@ function loadPage(source: string) {
   return pageModule;
 }
 const pageModule = loadPage(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"));
-const { buildDashboardReport } = require("../lib/ledger/dashboard-report.ts");
+const { buildDashboardReport, buildOtherIncomeBreakdown } = require("../lib/ledger/dashboard-report.ts");
 const { buildProvisionalOperatingProfit } = require("../lib/ledger/provisional-operating-profit.ts");
 
 const dashboardData = (overrides: Record<string, unknown> = {}) => ({
@@ -235,17 +237,25 @@ for (const lang of ["ko", "vi"] as const) {
   test(lang + " BEP detail shows the VAT-excluded BEP, the effective mixed-VAT factor and the margin basis", () => {
     const html = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang, month: "2026-12",
       progress: buildMonthlyBepProgress(400_000_000), reference: false }));
-    for (const value of ["590.155.012 ₫", "19.671.834 ₫", "541.183.943 ₫", "× 1,0904887694", "59,61%", "322.609.238 ₫", "600.000.000 ₫", "20.000.000 ₫"]) assert.ok(html.includes(value), value);
+    for (const value of ["590.155.012 ₫", "19.671.834 ₫", "541.183.943 ₫", "× 1,0904887694", "59,61%", "40,39%", "59,6117535%", "322.609.238 ₫", "600.000.000 ₫", "20.000.000 ₫",
+      "3.001.754.410 ₫", "≈ 2.752.668.798 ₫", "50.000.000 ₫", "60.000.000 ₫"]) assert.ok(html.includes(value), value);
     const texts = lang === "ko"
-      ? ["VAT 제외 월 BEP", "VAT 포함 환산계수", "8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "추정 공헌이익률 (VAT 제외 매출 기준)", "2026-12-18 · v1", "2026년 8~11월"]
-      : ["BEP tháng chưa gồm VAT", "Hệ số quy đổi gồm VAT", "không phải thuế suất luật định duy nhất", "trên doanh thu chưa gồm VAT", "2026-12-18 · v1", "Tháng 8–11/2026"];
+      ? ["산정 출처 (2026년 8~11월 장부)", "120영업일", "법정 단일세율 아님", "추정 변동비율", "추정 공헌이익률 (100% − 변동비율)", "11월 인건비(최신)와 8~11월 평균 비용 기준", "2026년 8~11월"]
+      : ["Nguồn số liệu (sổ tháng 8–11/2026)", "120 ngày", "không phải thuế suất luật định duy nhất", "Tỷ lệ biến phí ước tính", "Lương tháng 11", "Tháng 8–11/2026"];
     for (const text of texts) assert.ok(html.includes(text), text);
+    // Calculation order: VAT-excluded month -> VAT-included month -> day -> management target.
+    const steps = ["①", "②", "③", "④"].map(step => html.indexOf(step));
+    assert.ok(steps.every((index, i) => index > 0 && (i === 0 || index > steps[i - 1])), String(steps));
+    assert.ok(html.indexOf("541.183.943 ₫") < html.indexOf("590.155.012 ₫") && html.indexOf("590.155.012 ₫") < html.indexOf("19.671.834 ₫"));
+    // Adoption date/version are not displayed; "formula" wording is replaced by "estimate".
+    for (const text of ["2026-12-18", " v1", "산식", "theo công thức", "Ngày áp dụng", "채택일"]) assert.ok(!html.includes(text), text);
     assert.ok(!/NaN|Infinity/.test(html));
   });
 }
 
 // ---- BEP-02-UI-FIX: short default view, collapsed evidence, warnings outside it ----
-const defaultPart = (html: string) => html.slice(0, html.indexOf("<details") < 0 ? html.length : html.indexOf("<details"));
+// Default view = everything before the collapsed evidence section (a row's own composition is part of its row).
+const defaultPart = (html: string) => { const index = html.search(/<details class="sheetDetails"/); return index < 0 ? html : html.slice(0, index); };
 const detailsCount = (html: string) => (html.match(/<details/g) ?? []).length;
 const openDetails = (html: string) => (html.match(/<details[^>]*\sopen=""/g) ?? []).length;
 const amount = (text: string) => Number(text.replace(/[^0-9,−+-]/g, "").replace("−", "-").replace(",", "."));
@@ -293,7 +303,10 @@ test("POS average sheet: average, basis, simple BEP comparison; never profit, ne
   for (const text of ["−10%", "일평균 2.000.000 ₫ 미달"]) assert.ok(defaultPart(below).includes(text), text);
   assert.ok(defaultPart(render(make([20_000_000]))).includes("BEP와 같음"));
   // Spec example: 24,407,707 average → +22.04% and 4,407,707 above the daily target.
-  const example = render({ basis: "pos_daily_registered", sales: 414_931_019, registeredDays: 17, completedDays: 17, unregisteredDays: 0, throughDate: "2026-12-17", average: 24_407_707 });
+  const example = render({ basis: "pos_daily_registered", sales: 414_931_020, registeredDays: 17, completedDays: 17, unregisteredDays: 0, throughDate: "2026-12-17", average: 414_931_020 / 17 });
+  // Whole VND on screen (24,407,707.06 -> 24,407,707); the rate still uses the unrounded average.
+  assert.match(defaultPart(example), /sheetHeadlineAmount">24\.407\.707 ₫</);
+  assert.ok(!/24\.407\.707,|4\.407\.707,/.test(example));
   for (const text of ["+22,04%", "일평균 4.407.707 ₫ 초과 매출 (이익 아님)", "완료 일계 17일 기준"]) assert.ok(defaultPart(example).includes(text), text);
   assert.ok(!defaultPart(example).includes("미확인"));
   for (const [state, expected] of [[render(make([])), "완료 일계가 없어 산정할 수 없습니다 · 미확인 17일 제외"], [render(null), "계산 확인 필요"]] as const) {
@@ -327,8 +340,12 @@ test("management profit sheet: sales + other income − total cost = profit by d
     const html = renderDashboard({ sheet: "profit", data, payroll });
     const head = defaultPart(html.slice(html.indexOf('data-title="관리용 손익')));
     const rows = summaryRows(head);
-    assert.deepEqual(rows.map(row => row[0]), ["판매매출", "기타수입", "총비용"]);
-    const [sales, other, cost] = rows.map(row => amount(row[1]));
+    assert.deepEqual(rows.map(row => row[0]), ["판매매출", "총비용"]);
+    // Other income is a collapsed summary row between sales and total cost.
+    const otherRow = head.match(/<details class="sheetRowDetails"><summary><span class="comparisonName">기타수입<\/span><strong class="comparisonAmount">([^<]*)</);
+    assert.ok(otherRow && head.indexOf("판매매출") < head.indexOf("sheetRowDetails") && head.indexOf("sheetRowDetails") < head.indexOf("총비용"));
+    const [sales, cost] = rows.map(row => amount(row[1]));
+    const other = amount(otherRow![1]);
     assert.equal(sales + other + cost, amount(profitText), profitText);
     assert.match(head, new RegExp(`sheetHeadlineAmount">${profitText}<`));
     assert.ok(head.includes("인건비 예상분 반영"));
@@ -337,11 +354,20 @@ test("management profit sheet: sales + other income − total cost = profit by d
     const result = buildProvisionalOperatingProfit({ isCurrentMonth: true, summary: data.summary, payroll, payrollLoading: false, currentCard: null, previousCard: null });
     const evidence = html.slice(html.indexOf("상세 산출 근거"));
     for (const text of [copy.managementNote, copy.accrualSales, copy.otherIncome, copy.ledgerExpense, copy.currentSalesProfit, copy.currentLedgerProfit,
-      copy.payrollCompanyTotal, copy.payrollRecognized, "+ " + copy.payrollAdjustment, "+ " + copy.cardFeeEstimate, copy.provisionalExpense]) assert.ok(evidence.includes(text), text);
+      copy.payrollCompanyTotal, copy.payrollRecognized, "+ 예상 인건비 (미확정)", "+ " + copy.cardFeeEstimate, copy.provisionalExpense, "추가 반영 비용 합계"]) assert.ok(evidence.includes(text), text);
     for (const value of [result.recognizedRevenue - result.otherIncome, result.otherIncome, result.bookedExpense, result.salesLedgerProfit, result.ledgerProfit,
       result.payroll.amount, result.payroll.recognizedAmount, result.payrollAdjustment, result.provisionalExpense]) {
       assert.ok(evidence.includes(new Intl.NumberFormat("vi-VN").format(value) + " ₫"), String(value));
     }
+    // Order: current ledger -> added costs -> final management profit (verification nested and closed).
+    const order = ["① 현재 장부 기준", "② 추가 반영 비용", "③ 최종 관리용 손익", "검산 근거"].map(text => evidence.indexOf(text));
+    assert.ok(order.every((index, i) => index > 0 && (i === 0 || index > order[i - 1])), String(order));
+    const final = evidence.slice(order[2], order[3]);
+    const finalValues = [...final.matchAll(/<strong class="comparisonAmount[^"]*">([^<]*)</g)].map(match => amount(match[1]));
+    assert.equal(finalValues.length, 3);
+    assert.equal(finalValues[0] - finalValues[1], finalValues[2]);
+    assert.equal(finalValues[2], result.operatingProfit);
+    assert.equal(finalValues[1], result.payrollAdjustment + (result.estimatedCardFee ?? 0));
     assert.equal(openDetails(html), 0);
   }
   const unavailable = renderDashboard({ sheet: "profit", data });
@@ -350,6 +376,75 @@ test("management profit sheet: sales + other income − total cost = profit by d
   assert.ok(head.includes("급여 산출 불가"));
   const mismatch = renderDashboard({ sheet: "profit", data, payroll: { ...payrollPredicted, status: "review_required", reason: "PAYROLL_RECOGNITION_MISMATCH", reviewCount: 2 } });
   assert.ok(defaultPart(mismatch.slice(mismatch.indexOf('data-title="관리용 손익'))).includes('class="sheetWarning"'));
+});
+
+const incomeCategories = [{ id: 10, name: "영업외수입", kind: "income", parent_id: null }, { id: 11, name: "예금이자", kind: "income", parent_id: 10 }];
+const incomeRow = (id: number, value: number, category: number | null, sign = 1) => ({ id, type: "income", amount: value, economic_effect_sign: sign, category_id: category });
+const incomeDetail = (id: number, memo: string) => ({ id, type: "income", amount: 0, memo, category: null, recognition_month: "2026-12-01" });
+test("other income composition: signed recognition rows minus the sales reclassification equal the P&L other income", () => {
+  const breakdown = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 2_000_000, total: 7_000_000,
+    rows: [incomeRow(1, 5_000_000, 11), incomeRow(2, 3_000_000, 10), incomeRow(3, 1_000_000, 10, -1), incomeRow(4, 2_000_000, null),
+      { id: 5, type: "sales", amount: 9_000_000, economic_effect_sign: 1, category_id: 10 }],
+    detailRows: [incomeDetail(1, "12월 예금이자"), incomeDetail(2, "폐유 판매"), incomeDetail(3, "폐유 판매 정정")] });
+  assert.equal(breakdown.originalTotal, 9_000_000);
+  assert.equal(breakdown.reclassifiedToSales, 2_000_000);
+  assert.equal(breakdown.difference, 0);
+  assert.equal(breakdown.rowsWithoutDetail, 1);
+  assert.equal(breakdown.rows.reduce((sum: number, row: { amount: number }) => sum + row.amount, 0), breakdown.originalTotal);
+  const group = breakdown.rows.find((row: { id: number }) => row.id === 10);
+  assert.equal(group.amount, 7_000_000);
+  // A correction keeps its economic sign; the child category stays visible on the detail.
+  assert.deepEqual(group.details.map((row: { name: string; amount: number }) => [row.name, row.amount]),
+    [["예금이자 · 12월 예금이자", 5_000_000], ["폐유 판매", 3_000_000], ["폐유 판매 정정", -1_000_000]]);
+  // A row without a loaded memo is listed by its transaction number; nothing is made up.
+  const uncategorized = breakdown.rows.find((row: { id: number }) => row.id === -2);
+  assert.deepEqual([uncategorized.amount, uncategorized.details.map((row: { name: string; amount: number }) => [row.name, row.amount])], [2_000_000, [["적요 미확인 #4", 2_000_000]]]);
+  // Rows that do not explain the P&L figure are reported as a difference, never filled in.
+  const gap = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 10_000_000, rows: [incomeRow(1, 9_000_000, 10)], detailRows: [] });
+  assert.deepEqual([gap.difference, gap.rowsWithoutDetail], [1_000_000, 1]);
+  const none = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 0, rows: [], detailRows: [] });
+  assert.deepEqual([none.originalTotal, none.difference, none.rows.length], [0, 0, 0]);
+});
+
+test("profit sheet other income row: collapsed composition, reclassification, zero, gap and load-failure states", () => {
+  const withBreakdown = (breakdown: unknown, summary: Record<string, number> = {}) => {
+    const data = dashboardData({ summary: { ...dashboardData().summary, ...summary }, otherIncomeBreakdown: breakdown }) as DashboardFixture;
+    const html = renderDashboard({ sheet: "profit", data, payroll: payrollPredicted });
+    return html.slice(html.indexOf('data-title="관리용 손익'));
+  };
+  const breakdown = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 2_000_000, total: 10_000_000,
+    rows: [incomeRow(1, 9_000_000, 11), incomeRow(2, 3_000_000, 10)], detailRows: [incomeDetail(1, "12월 예금이자"), incomeDetail(2, "폐유 판매")] });
+  const sheet = withBreakdown(breakdown);
+  const row = sheet.slice(sheet.indexOf('<details class="sheetRowDetails">'), sheet.indexOf("</details>", sheet.indexOf('<details class="sheetRowDetails">')));
+  assert.ok(!/<details class="sheetRowDetails" open/.test(sheet));
+  for (const text of ["기타수입 구성", "12.000.000 ₫", "영업외수입", "− 매출로 재분류", "2.000.000 ₫", "손익 반영 기타수입", "10.000.000 ₫"]) assert.ok(row.includes(text), text);
+  assert.ok(!defaultPart(sheet).includes("차이"));
+  // Not the cash receipt composition.
+  assert.ok(!row.includes(">" + pageModule.exports.text.ko.incomeComposition + "<"));
+  const zero = withBreakdown(buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 0, rows: [], detailRows: [] }), { otherIncome: 0, income: 400_000_000 });
+  assert.ok(zero.includes("이번 달 기타수입 거래가 없습니다."));
+  const failed = withBreakdown(undefined);
+  assert.ok(failed.includes("기타수입 구성 자료를 불러오지 못했습니다. 합계만 확인할 수 있습니다."));
+  assert.ok(!failed.includes("이번 달 기타수입 거래가 없습니다."));
+  const gap = withBreakdown(buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 10_000_000, rows: [incomeRow(1, 9_000_000, 10)], detailRows: [] }));
+  assert.ok(defaultPart(gap).includes("기타수입 구성 합계와 손익 반영액 차이 +1.000.000 ₫"));
+  assert.ok(gap.includes("1건은 이번 달 원본 행에서 적요를 찾지 못해 거래번호로만 표시합니다."));
+  const vi = renderDashboard({ sheet: "profit", lang: "vi", payroll: payrollPredicted, data: dashboardData({ otherIncomeBreakdown: breakdown }) as DashboardFixture });
+  for (const text of ["Cơ cấu thu nhập khác", "Phân loại lại thành doanh thu", "① Theo sổ hiện tại", "Chi phí lương dự kiến (chưa chốt)"]) assert.ok(vi.includes(text), text);
+});
+
+test("payroll lines separate estimated from finalized-but-unbooked payroll and never show 0 for unknown values", () => {
+  const evidenceOf = (payroll: Record<string, unknown> | null) => { const html = renderDashboard({ sheet: "profit", payroll }); return html.slice(html.indexOf("상세 산출 근거")); };
+  assert.ok(evidenceOf(payrollPredicted).includes("+ 예상 인건비 (미확정)"));
+  const finalized = evidenceOf({ ...payrollPredicted, status: "finalized", batchStatus: "completed", recognizedAmount: 100_000_000, adjustment: 20_000_000 });
+  assert.ok(finalized.includes("+ 확정 인건비 미반영분"));
+  assert.ok(!finalized.includes("예상 인건비 (미확정)"));
+  assert.ok(evidenceOf({ ...payrollPredicted, status: "review_required", batchStatus: "completed", reason: "PAYROLL_RECOGNITION_MISMATCH" }).includes("확정 인건비 미반영분 · 검토 필요"));
+  const unavailable = evidenceOf(null);
+  const section = unavailable.slice(unavailable.indexOf("② 추가 반영 비용"), unavailable.indexOf("검산 근거"));
+  assert.ok(!/>0 ₫</.test(section), section);
+  assert.ok(section.includes(pageModule.exports.text.ko.estimateUnavailable));
+  assert.ok(section.includes("계산 확인 필요"));
 });
 
 test("fund change sheet: default movement rows always add up to the actual change; gaps warn outside the details", () => {

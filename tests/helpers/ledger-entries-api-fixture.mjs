@@ -110,7 +110,7 @@ export function entriesApi(tables, { failKind, source = readFileSync('app/api/ad
       },
     },
   };
-  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'bep-estimate', 'accrual-report', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'entries-diagnostics', 'operating-residual', 'rent-contracts', 'supplier-prepayments']) {
+  for (const name of ['reserve-balances', 'fund-account-view', 'dashboard-cash-report', 'bep-estimate', 'dashboard-report', 'accrual-report', 'manual-entry-policy', 'payables', 'summary', 'cash-outflow', 'entries-diagnostics', 'operating-residual', 'rent-contracts', 'supplier-prepayments']) {
     dependencies['@/lib/ledger/' + name] = require('../../lib/ledger/' + name + '.ts');
   }
   dependencies['@/lib/partners/emoji'] = require('../../lib/partners/emoji.ts');

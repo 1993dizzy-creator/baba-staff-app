@@ -67,6 +67,7 @@ async function summary(sales, lines, { failAllocations = false, parties = [] } =
     require(name) {
       if (name === "@/lib/ledger/dashboard-cash-report") return require("../lib/ledger/dashboard-cash-report.ts");
       if (name === "@/lib/ledger/bep-estimate") return require("../lib/ledger/bep-estimate.ts");
+      if (name === "@/lib/ledger/dashboard-report") return require("../lib/ledger/dashboard-report.ts");
       if (name === "@/lib/ledger/accrual-report") return require("../lib/ledger/accrual-report.ts");
       if (name === "@/lib/ledger/effective-revenue") return require("../lib/ledger/effective-revenue.ts");
       if (name === "@/lib/ledger/effective-revenue-read") return require("../lib/ledger/effective-revenue-read.ts");

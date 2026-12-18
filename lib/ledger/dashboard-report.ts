@@ -80,6 +80,8 @@ export type DashboardLedgerData = {
   cashTrend?: Array<{ month: string; balance: number }>;
   /** BEP-02 display-only POS daily average (registered business days only). */
   averageDailySales?: AverageDailySales;
+  /** BEP-02-UI-FIX-2 display-only composition of the P&L other income (recognition month). */
+  otherIncomeBreakdown?: OtherIncomeBreakdown;
   periodAvailable?: boolean;
   cashReport: {
     expenseBreakdown: ExpenseBreakdownRow[];
@@ -119,6 +121,8 @@ const numberValue = (value: number | string | null | undefined) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+// Display sums only: trims floating-point noise without rounding real ₫ fractions.
+const roundMoney = (value: number) => Math.round(value * 1000) / 1000;
 const transactionAmount = (transaction: DashboardProfitTransaction) =>
   numberValue(transaction.amount) * numberValue(transaction.economic_effect_sign ?? 1);
 
@@ -231,6 +235,55 @@ export function incomeDetailName(memo: string | null | undefined, fallback: stri
     .filter(Boolean)
     .filter((part) => !/(\d{1,2}월\s*시트|현금\s*수입|계정\s*수입|monthly\s*sheet|cash\s*income|account\s*income)/i.test(part));
   return parts[0] ?? fallback;
+}
+
+export type OtherIncomeBreakdown = {
+  /** summary.otherIncome, the figure the management P&L uses. */
+  total: number;
+  /** Recognition-month income rows with their economic sign, before the sales reclassification. */
+  originalTotal: number;
+  /** Share of those rows reclassified to sales (subtracted from other income). */
+  reclassifiedToSales: number;
+  /** total - (originalTotal - reclassifiedToSales); non-zero means the rows do not explain the total. */
+  difference: number;
+  rows: IncomeBreakdownRow[];
+  /** Income rows whose memo/category detail is not among the loaded month rows. */
+  rowsWithoutDetail: number;
+};
+
+export const MISSING_MEMO_PREFIX = "적요 미확인 #";
+
+/**
+ * BEP-02-UI-FIX-2: display-only composition of the P&L other income from rows the
+ * dashboard API already loads (recognition-month income rows, economic sign,
+ * sales reclassification). It never feeds a calculation and is not the cash
+ * receipt composition.
+ */
+export function buildOtherIncomeBreakdown({ categories, rows, detailRows, month, reclassifiedToSales, total }: {
+  categories: readonly DashboardCategory[];
+  rows: readonly (DashboardProfitTransaction & { id: number | string })[];
+  detailRows: readonly DashboardIncomeDetailTransaction[];
+  month: string;
+  reclassifiedToSales: number;
+  total: number;
+}): OtherIncomeBreakdown {
+  const incomeRows = rows.filter(row => row.type === "income");
+  const detailById = new Map(detailRows.filter(row => row.type === "income").map(row => [String(row.id), row]));
+  // Details carry the P&L row's own amount and category; the loaded row only adds the memo.
+  // A row whose memo is not loaded is listed by its transaction number, never with a made-up memo.
+  const missing = incomeRows.filter(row => !detailById.has(String(row.id)));
+  const details = incomeRows.map(row => ({ ...(detailById.get(String(row.id)) ?? { id: row.id, type: "income", memo: `${MISSING_MEMO_PREFIX}${row.id}` }),
+    amount: row.amount, economic_effect_sign: row.economic_effect_sign, category: { id: row.category_id ?? null }, recognition_month: `${month}-01` }));
+  const originalTotal = roundMoney(incomeRows.reduce((sum, row) => sum + transactionAmount(row), 0));
+  const reclassified = roundMoney(reclassifiedToSales);
+  return {
+    total,
+    originalTotal,
+    reclassifiedToSales: reclassified,
+    difference: roundMoney(total - (originalTotal - reclassified)),
+    rows: buildIncomeBreakdown(categories, incomeRows, details, month),
+    rowsWithoutDetail: missing.length,
+  };
 }
 
 export function buildExpenseBreakdown(
