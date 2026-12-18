@@ -14,6 +14,7 @@ import { businessFundMovementNet, computeActualCashOutflow } from "@/lib/ledger/
 import { getBusinessDate, getBusinessMonthEndBoundary } from "@/lib/common/business-time";
 import { buildFundAccountView, fundAccountViewMode, fundMovementInScope, fundOpeningBoundaries, normalizeFundMovementRows, type FundAccountReservePlan, type FundAccountViewMode, type FundMovement, type FundMovementSourceRow } from "@/lib/ledger/fund-account-view";
 import { buildDashboardCashReport, type PayableAllocationCategory } from "@/lib/ledger/dashboard-cash-report";
+import { buildAverageDailySales } from "@/lib/ledger/bep-estimate";
 import { cashClassificationStatus, classifyDashboardCash, readDashboardCashClassifications } from "@/lib/ledger/dashboard-cash-classification";
 import { prepaymentApplicationDate } from "@/lib/ledger/supplier-prepayments";
 import { buildAccrualReport, type AccrualCloseSnapshot, type AccrualCorrectionRow } from "@/lib/ledger/accrual-report";
@@ -491,6 +492,8 @@ export async function GET(request: Request) {
             && row.movements?.some(movement => Number(movement.amount) < 0)),
         cardPending: { monthEnd: cardGross.monthlyUnreconciledGross, outstanding: currentGross.monthlyUnreconciledGross },
         cashTrend,
+        // Display-only BEP-02 aggregate of the rows loaded above (no extra query).
+        averageDailySales: buildAverageDailySales({ month, currentBusinessDate, rows: businessMonthRows }),
         cashReport,
         accounts: accounts.map(({ code, type, display_name, is_business_fund, balance, openingBalance }) => ({ code, type, display_name, is_business_fund, balance, openingBalance })),
         categories: (categoriesResult.data ?? []).map(({ id, name, kind, parent_id }) => ({ id, name, kind, parent_id })),
