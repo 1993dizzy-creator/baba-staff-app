@@ -7,6 +7,7 @@ import { readCachedUserKey } from "@/lib/notifications/client";
 import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import PushDevicePreferences from "./PushDevicePreferences";
 import { NotificationSwitch } from "./NotificationSwitch";
+import layout from "./PushDeviceSettings.module.css";
 import PushWorkIcon from "./PushWorkIcon";
 import {
   currentPermission,
@@ -102,14 +103,18 @@ function Panel() {
   const switchLabel = deviceOn ? t.turnOff : t.turnOn;
 
   return (
-    <section style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
-      <details ref={detailsRef} onToggle={event => { if (event.currentTarget.open) setOpenedScope(scope); }}>
-        <summary style={styles.summary}>
-          <span style={styles.title}><PushWorkIcon />{t.title}</span>
-          {" · "}
-          <span style={attention ? styles.statusAttention : undefined}>
-            {lang === "ko" ? "기기 전체 " : "Toàn thiết bị "}{t.state[state]}
-            {failed && state !== "error" ? ` · ${t.state.error}` : ""}
+    <section className={layout.card} style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
+      <details className={layout.disclosure} ref={detailsRef} onToggle={event => { if (event.currentTarget.open) setOpenedScope(scope); }}>
+        <summary className={layout.summary} style={styles.summary}>
+          <span className={layout.marker} aria-hidden="true" />
+          <PushWorkIcon />
+          <span className={layout.summaryText}>
+            <span style={styles.title}>{t.title}</span>
+            {" · "}
+            <span style={attention ? styles.statusAttention : undefined}>
+              {lang === "ko" ? "기기 전체 " : "Toàn thiết bị "}{t.state[state]}
+              {failed && state !== "error" ? ` · ${t.state.error}` : ""}
+            </span>
           </span>
         </summary>
         <div style={styles.details}>
@@ -119,8 +124,8 @@ function Panel() {
       </details>
       <NotificationSwitch on={deviceOn} aria-label={t.title} aria-busy={busy}
         title={busy ? t.working : switchLabel} disabled={busy || (!deviceOn && state !== "off")}
-        style={styles.deviceSwitch} onClick={() => void (deviceOn ? turnOff() : turnOn())} />
-      {failed && <p style={styles.actionError}>{t.hint.error}</p>}
+        className={layout.switch} onClick={() => void (deviceOn ? turnOff() : turnOn())} />
+      {failed && <p className={layout.error} style={styles.actionError}>{t.hint.error}</p>}
     </section>
   );
 }
@@ -142,13 +147,12 @@ export default function PushDeviceSettings() {
 
 const styles = {
   card: {
-    position: "relative", background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
+    background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
   },
-  summary: { boxSizing: "border-box", minHeight: 48, padding: "13px 70px 10px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
-  title: { display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 750, color: "#111827" },
+  summary: { boxSizing: "border-box", minHeight: 48, padding: "11.5px 70px 11.5px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
+  title: { fontWeight: 750, color: "#111827" },
   statusAttention: { color: "#92400e", fontWeight: 650 },
   details: { borderTop: "1px solid #e2e8f0", padding: "4px 12px 10px" },
-  deviceSwitch: { position: "absolute", top: 6, insetInlineEnd: 12 },
   hint: { margin: "6px 0 0", fontSize: 12, color: "#475569", lineHeight: 1.5, overflowWrap: "anywhere" },
   actionError: { margin: "0 12px 10px", fontSize: 12, color: "#b91c1c", overflowWrap: "anywhere" },
 } satisfies Record<string, CSSProperties>;
