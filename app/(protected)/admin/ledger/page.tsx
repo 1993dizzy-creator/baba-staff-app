@@ -508,7 +508,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   activeTab: "profit" | "cash";
   setActiveTab: (tab: "profit" | "cash") => void;
 }) {
-  type Sheet = "sales" | "profit" | "funds" | "cash" | "expense" | "income" | "outflow" | "bep";
+  type Sheet = "sales" | "profit" | "funds" | "cash" | "expense" | "income" | "outflow" | "bep" | "bepMonthly" | "average";
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [expenseIndex, setExpenseIndex] = useState(0);
   const [incomeCategory, setIncomeCategory] = useState<number | undefined>();
@@ -539,9 +539,15 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
     : managementProfit / operatingResult.recognizedRevenue * 100;
   const percent = margin === null ? "—" : `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 }).format(margin)}%`;
   const profitPending = operatingResult.mode === "provisional" || data.insuranceReview;
+  const profitNote = [operatingResult.payroll.status === "loading" ? copy.checking : managementProfit === null ? copy.needsCheck : profitPending ? copy.provisional : null,
+    margin === null ? null : label("손익률", "Biên lợi nhuận") + " " + percent].filter(Boolean).join(" · ");
   const payrollEstimated = operatingResult.payroll.status === "predicted" ||
     (operatingResult.payroll.status === "review_required" && operatingResult.payroll.batchStatus !== "completed");
   const assetChange = hasFunds ? cashFlow.closingBalance - cashFlow.openingBalance : null;
+  const fundMismatch = Math.abs(cashFlow.reconciliationDifference) >= 0.0005;
+  // Fund-movement net (balance identity) vs the KPI difference: both contracts stay; label when they differ.
+  const fundNet = cashFlow.receivedIncome - cashFlow.actualCashOutflow;
+  const fundNetDiffers = Math.abs(fundNet - report.kpis.cashDifference) >= 0.0005;
   // BEP-02: display-only estimate from the versioned policy; no profit/cash value changes.
   const averageDaily = periodAvailable ? data.averageDailySales ?? null : null;
   const bepProgress = periodAvailable ? buildMonthlyBepProgress(salesAmount) : null;
@@ -642,12 +648,10 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
 
     {activeTab === "profit" ? <section className={styles.kpiGrid} aria-label="KPI">
       <KpiCard label={salesLabel} amount={salesAmount} tone="up" onClick={periodAvailable ? event => open("sales", event) : undefined} />
-      <KpiCard label={profitLabel} amount={managementProfit} tone="up"
-        note={[operatingResult.payroll.status === "loading" ? copy.checking : managementProfit === null ? copy.needsCheck : profitPending ? copy.provisional : null,
-          margin === null ? null : label("손익률", "Biên lợi nhuận") + " " + percent].filter(Boolean).join(" · ")}
+      <KpiCard label={profitLabel} amount={managementProfit} tone="up" note={profitNote}
         onClick={periodAvailable ? event => open("profit", event) : undefined} />
       <KpiCard label={averageDailyLabel} amount={averageDaily?.average ?? null} tone="up" note={averageDailyNote}
-        onClick={periodAvailable ? event => open("bep", event) : undefined} />
+        onClick={periodAvailable ? event => open("average", event) : undefined} />
       <KpiCard label={dailyBepLabel} amount={ESTIMATED_BEP_POLICY.dailyTarget} note={bepNote} onClick={event => open("bep", event)} />
     </section> : <section className={styles.kpiGrid} aria-label="KPI">
       <KpiCard label={closingLabel} amount={hasFunds ? cashFlow.closingBalance : null} onClick={hasFunds ? event => open("funds", event) : undefined} />
@@ -681,7 +685,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
 
     <div hidden={activeTab !== "profit"} className={styles.tabPanel}>
       <BepProgressCard lang={lang} progress={bepProgress} reference={bepReference} detailLabel={copy.detail}
-        onDetail={event => open("bep", event)} />
+        onDetail={event => open("bepMonthly", event)} />
       <div className={styles.charts}>
         <Waterfall title={label("손익 계산", "Diễn biến lợi nhuận")} detail={detail("profit")} estimateLabel={label("예상", "Ước tính")} rows={[
           { label: label("총 발생수입", "Tổng thu nhập dồn tích"), shortLabel: label("총수익", "Tổng thu"), amount: periodAvailable ? operatingResult.recognizedRevenue : null, total: true, tone: periodAvailable && operatingResult.recognizedRevenue > 0 ? "up" : undefined },
@@ -751,10 +755,13 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
         empty={label("비교 가능한 마감 보유금 없음", "Chưa có số dư đã chốt để so sánh")} />
     </div> : null}
 
-    {sheet === "profit" ? <OperatingProfitSheet copy={copy} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close} /> : null}
+    {sheet === "profit" ? <OperatingProfitSheet copy={copy} lang={lang} statusNote={profitNote} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close} /> : null}
 
-    {sheet === "bep" ? <BarSheet kind="full" compact trapFocus title={label("추정 BEP 산정 근거", "Cơ sở BEP ước tính")} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
-      <BepDetail lang={lang} month={month} progress={bepProgress} averageDaily={averageDaily} reference={bepReference} />
+    {sheet === "bep" || sheet === "bepMonthly" ? <BarSheet kind="full" compact trapFocus title={sheet === "bep" ? dailyBepLabel : label("월간 추정 BEP 달성률", "Tỷ lệ đạt BEP ước tính tháng")} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <BepDetail lang={lang} month={month} progress={bepProgress} reference={bepReference} monthlyOpen={sheet === "bepMonthly"} />
+    </BarSheet> : null}
+    {sheet === "average" ? <BarSheet kind="full" compact trapFocus title={averageDailyLabel} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <AverageDailyDetail lang={lang} averageDaily={averageDaily} fallback={copy.needsCheck} />
     </BarSheet> : null}
     {sheet === "sales" ? <BarSheet kind="full" compact trapFocus title={salesLabel} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
       <ReportValue label={salesLabel} amount={salesAmount} emphasis />
@@ -780,10 +787,35 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
             <ReportValue label={copy.cardFeeEstimate} amount={operatingResult.estimatedCardFee} />
           </div>}
     </BarSheet> : null}
-    {sheet === "cash" || sheet === "income" || sheet === "outflow" ? <BarSheet kind="full" compact trapFocus title={sheet === "income" ? copy.incomeComposition : sheet === "outflow" ? copy.expenseComposition : copy.cashFlow} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
-      {sheet === "cash" && hasFunds ? <>
-        <ReportValue label={changeLabel} amount={assetChange} emphasis />
-        <section className={styles.reportCard}>
+    {sheet === "cash" ? <BarSheet kind="full" compact trapFocus title={copy.cashFlow} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <SheetHeadline value={assetChange === null ? "—" : signedMoney(assetChange)} tone={assetChange === null || assetChange === 0 ? undefined : assetChange > 0 ? "up" : "down"}
+        note={assetChange === null ? copy.needsCheck : assetChange > 0 ? label("월초 대비 보유금 증가", "Số dư tăng so với đầu tháng")
+          : assetChange < 0 ? label("월초 대비 보유금 감소", "Số dư giảm so với đầu tháng") : label("월초 대비 변동 없음", "Không đổi so với đầu tháng")} />
+      {hasFunds ? <>
+        <div className={styles.sheetRows}>
+          <SummaryRow label={copy.openingBalance} value={exactMoney(cashFlow.openingBalance)} />
+          <SummaryRow label={closingLabel} value={exactMoney(cashFlow.closingBalance)} />
+        </div>
+        <h3 className={styles.sheetSubTitle}>{label("자금 변동 내역", "Chi tiết biến động quỹ")}</h3>
+        {/* Same cashFlow terms as the reconciliation: these rows always add up to the fund change. */}
+        <div className={styles.sheetRows}>
+          <SummaryRow label={fundNetDiffers ? label("수입·지출 차액 (자금 변동 기준)", "Chênh lệch thu chi (theo biến động quỹ)") : label("수입·지출 차액", "Chênh lệch thu chi")}
+            value={signedMoney(fundNet)} />
+          {cashFlow.reclassifiedMovements ? <SummaryRow label={label("매출 재분류 자금", "Dòng tiền phân loại lại")}
+            value={signedMoney(cashFlow.reclassifiedMovements.incoming - cashFlow.reclassifiedMovements.outgoing)} /> : null}
+          <SummaryRow label={label("투자금 입출금", "Vốn góp vào/rút ra")} value={signedMoney(cashFlow.investmentCashFlow)} />
+          <SummaryRow label={label("기타 자금조정", "Điều chỉnh quỹ khác")} value={signedMoney(cashFlow.otherFundAdjustment)} />
+          <SummaryRow label={copy.cashFlowMatched} value={signedMoney(fundMismatch ? cashFlow.reconciliationDifference : 0)} tone={fundMismatch ? "warn" : undefined} />
+        </div>
+        {fundNetDiffers ? <p className={styles.sheetNote}>{label(`위 차액은 보유금 변동 기준이며, 실제 수입·지출 KPI 기준 차액 ${signedMoney(report.kpis.cashDifference)}과 집계 기준이 다릅니다.`,
+          `Chênh lệch trên theo biến động số dư; khác cơ sở với chênh lệch theo KPI thực thu và thực chi ${signedMoney(report.kpis.cashDifference)}.`)}</p> : null}
+        {fundMismatch ? <p className={styles.sheetWarning} role="status">{copy.reconciliationWarning + " " + signedMoney(cashFlow.reconciliationDifference)}</p> : null}
+      </> : <p className={styles.sheetNote}>{label("보유금 자료를 확인할 수 없습니다.", "Không xác định được số dư quỹ.")}</p>}
+      {data.cardDepositDifference && data.cardDepositDifference.movement !== data.cardDepositDifference.reconciliation
+        ? <p className={styles.sheetWarning} role="status">{label("카드 입금 차이 확인 필요", "Cần kiểm tra chênh lệch tiền thẻ") + " " + signedMoney(data.cardDepositDifference.movement - data.cardDepositDifference.reconciliation)}</p> : null}
+      <p className={styles.sheetNote}>{label("자금 증감은 보유금의 실제 변화이며 영업손익이 아닙니다.", "Biến động quỹ là thay đổi số dư thực tế, không phải lợi nhuận kinh doanh.")}</p>
+      <SheetDetails summary={label("상세 자금 변동 근거", "Cơ sở biến động quỹ chi tiết")}>
+        {hasFunds ? <section className={styles.reportCard}>
           <div className={styles.cashFlow}>
             <div className={styles.cashBalance}><span>{copy.openingBalance}</span><strong>{money(report.cashFlow.openingBalance)}</strong></div>
             <div className={styles.cashArrow}>↓</div>
@@ -805,16 +837,12 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
             <div className={styles.cashArrow}>↓</div>
             <div className={styles.cashBalance}><span>{fundsMode === "live" ? copy.balance : copy.monthEndBalance}</span><strong>{money(report.cashFlow.closingBalance)}</strong></div>
           </div>
+        </section> : null}
+        <BreakdownCard title={copy.incomeComposition} total={report.kpis.income} rows={report.income} detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={report.kpis.incomeChange} month={month} salesReceiptExplanation={salesReceiptExplanation} />
+        <section className={styles.reportCard}>
+          <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{copy.expenseComposition}<CompositionChange change={report.kpis.expenseChange} /></h2><strong className={styles.sectionTotal}>{money(report.kpis.expense)}</strong></div>
+          {report.expenses.length ? <div className={styles.breakdownList}>{report.expenses.map((row) => <ExpenseRow detailEmoji={detailEmoji} key={row.id} row={row} total={report.kpis.expense} lang={lang} newLabel={copy.newItem} expanded={expandedExpenses.has(row.id)} onToggle={() => onToggleExpense(row.id)} />)}</div> : <p className={styles.empty}>{copy.empty}</p>}
         </section>
-
-      </> : null}
-      {sheet !== "outflow" ? <BreakdownCard initiallyExpanded={sheet === "income" ? incomeCategory : undefined} title={copy.incomeComposition} total={report.kpis.income} rows={report.income} detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={report.kpis.incomeChange} month={month} salesReceiptExplanation={salesReceiptExplanation} /> : null}
-
-      {sheet !== "income" ? <section className={styles.reportCard}>
-        <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{copy.expenseComposition}<CompositionChange change={report.kpis.expenseChange} /></h2><strong className={styles.sectionTotal}>{money(report.kpis.expense)}</strong></div>
-        {report.expenses.length ? <div className={styles.breakdownList}>{report.expenses.map((row) => <ExpenseRow detailEmoji={detailEmoji} key={row.id} row={row} total={report.kpis.expense} lang={lang} newLabel={copy.newItem} expanded={expandedExpenses.has(row.id)} onToggle={() => onToggleExpense(row.id)} />)}</div> : <p className={styles.empty}>{copy.empty}</p>}
-      </section> : null}
-      {sheet === "cash" ? <>
         {data.cashReceiptEvidence?.length ? <section className={styles.reportCard}>
           <h2 className={styles.sectionTitle}>{label("수입·지출 제외 근거", "Chứng từ loại trừ khỏi thu chi")}</h2>
           {data.cashReceiptEvidence.map(row => <div key={row.transactionId}>
@@ -842,14 +870,23 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
             data.summary.balanceAdjustmentRemainder ? copy.balanceAdjustmentNote(signedMoney(data.summary.balanceAdjustmentRemainder)) : null,
           ].filter(Boolean).join(" · ")}</p>
         </section> : null}
+      </SheetDetails>
+    </BarSheet> : null}
+    {sheet === "income" || sheet === "outflow" ? <BarSheet kind="full" compact trapFocus title={sheet === "income" ? copy.incomeComposition : copy.expenseComposition} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      {sheet === "income" ? <BreakdownCard initiallyExpanded={incomeCategory} title={copy.incomeComposition} total={report.kpis.income} rows={report.income} detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={report.kpis.incomeChange} month={month} salesReceiptExplanation={salesReceiptExplanation} /> : null}
 
-      </> : null}
+      {sheet === "outflow" ? <section className={styles.reportCard}>
+        <div className={styles.sectionHeader}><h2 className={styles.sectionTitle}>{copy.expenseComposition}<CompositionChange change={report.kpis.expenseChange} /></h2><strong className={styles.sectionTotal}>{money(report.kpis.expense)}</strong></div>
+        {report.expenses.length ? <div className={styles.breakdownList}>{report.expenses.map((row) => <ExpenseRow detailEmoji={detailEmoji} key={row.id} row={row} total={report.kpis.expense} lang={lang} newLabel={copy.newItem} expanded={expandedExpenses.has(row.id)} onToggle={() => onToggleExpense(row.id)} />)}</div> : <p className={styles.empty}>{copy.empty}</p>}
+      </section> : null}
     </BarSheet> : null}
   </>;
 }
 
-function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef, onClose }: {
+function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapshot, returnFocusRef, onClose }: {
   copy: DashboardText;
+  lang: "ko" | "vi";
+  statusNote: string;
   operatingResult: ProvisionalOperatingProfit;
   snapshot?: NonNullable<DashboardLedgerData["accrual"]>["close"];
   returnFocusRef: RefObject<HTMLButtonElement | null>;
@@ -869,27 +906,48 @@ function OperatingProfitSheet({ copy, operatingResult, snapshot, returnFocusRef,
   const payrollNote = payroll.reason === "PAYROLL_RECOGNITION_MISMATCH" ? copy.payrollMismatch
     : payroll.reason === "PAYROLL_BATCH_COST_UNAVAILABLE" ? copy.payrollBatchCostUnavailable
       : payroll.reason === "PAYROLL_CALCULATION_UNAVAILABLE" ? copy.payrollCalculationFailed : null;
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  const profit = operatingResult.operatingProfit;
+  const expense = operatingResult.provisionalExpense;
+  const payrollEstimated = payroll.status === "predicted" || (payroll.status === "review_required" && payroll.batchStatus !== "completed");
+  // Cost status shown on the summary; the formula stays the existing provisional operating profit.
+  const costStatus = [
+    payroll.status === "loading" ? copy.checking : payroll.status === "unavailable" || operatingResult.payrollAdjustment === null ? label("급여 산출 불가", "Không tính được chi phí lương")
+      : payroll.status === "review_required" ? copy.payrollReview : payrollEstimated ? label("인건비 예상분 반영", "Đã tính chi phí lương dự kiến") : null,
+    cardStatus === "estimated" ? label("카드수수료 예상액 반영", "Đã tính phí thẻ ước tính")
+      : cardStatus === "past_unconfirmed" || cardStatus === "fifo_unconfirmed" || cardStatus === "rate_unavailable" ? label("미확정 카드수수료 제외", "Chưa tính phí thẻ chưa xác nhận")
+        : cardStatus === "unavailable" ? label("카드 정산 자료 조회 불가", "Không tải được dữ liệu đối soát thẻ") : null,
+  ].filter(Boolean);
   return <BarSheet kind="full" compact trapFocus title={copy.managementProfit} closeLabel={copy.close} onClose={onClose} returnFocusRef={returnFocusRef}
     footer={<button type="button" className={styles.sheetCloseButton} onClick={onClose}>{copy.close}</button>}>
-    <ReportValue label={copy.managementProfit} amount={operatingResult.operatingProfit} fallback={payroll.status === "loading" ? copy.checking : copy.needsCheck} emphasis />
-    <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
-    <div className={styles.comparisonList}>
-      {snapshot ? <ReportValue label={copy.closedProfit(snapshot.revision)} amount={snapshot.snapshotOperatingProfit} /> : null}
-      <ReportValue label={copy.accrualSales} amount={operatingResult.recognizedRevenue - operatingResult.otherIncome} />
-      <ReportValue label={copy.otherIncome} amount={operatingResult.otherIncome} />
-      <ReportValue label={copy.ledgerExpense} amount={operatingResult.bookedExpense} expense />
-      {operatingResult.cardAttributionAdjustment ? <ReportValue label={copy.cardAttribution} amount={operatingResult.cardAttributionAdjustment} expense /> : null}
-      <ReportValue label={copy.currentSalesProfit} amount={operatingResult.salesLedgerProfit} fallback={copy.needsCheck} />
-      <ReportValue label={copy.currentLedgerProfit} amount={operatingResult.ledgerProfit} fallback={copy.needsCheck} total />
-      <ReportValue label={`${copy.payrollCompanyTotal} · ${payrollBasis}${payroll.reviewCount ? ` (${payroll.reviewCount})` : ""}`} amount={payroll.amount} fallback={payrollLabel} />
-      <ReportValue label={copy.payrollRecognized} amount={payroll.recognizedAmount} fallback={copy.needsCheck} />
-      <ReportValue label={`+ ${copy.payrollAdjustment}`} amount={operatingResult.payrollAdjustment} fallback={payrollLabel} expense />
-      <ReportValue label={`+ ${copy.cardFeeEstimate}`} amount={operatingResult.estimatedCardFee} fallback={cardLabel} expense />
-      <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={copy.needsCheck} total expense />
+    <SheetHeadline value={profit === null ? (payroll.status === "loading" ? copy.checking : copy.needsCheck) : profit < 0 ? signedMoney(profit) : exactMoney(profit)}
+      tone={profit === null || profit === 0 ? undefined : profit > 0 ? "up" : "down"} note={profit === null ? undefined : statusNote || undefined} />
+    <div className={styles.sheetRows}>
+      <SummaryRow label={label("판매매출", "Doanh thu bán hàng")} value={exactMoney(operatingResult.recognizedRevenue - operatingResult.otherIncome)} />
+      <SummaryRow label={copy.otherIncome} value={exactMoney(operatingResult.otherIncome)} />
+      <SummaryRow label={label("총비용", "Tổng chi phí")} value={expense === null ? copy.needsCheck : signedMoney(-expense)} tone={expense === null ? "warn" : "down"} />
     </div>
-    {payrollNote ? <p className={styles.sectionNote}>{payrollNote}</p> : null}
-    {cardStatus === "past_unconfirmed" ? <p className={styles.sectionNote}>{copy.cardFeePendingNote}</p> : null}
-    {operatingResult.cardAttributionAdjustment === null ? <p className={styles.sectionNote}>{copy.cardAttributionUnavailable}</p> : null}
+    {costStatus.length ? <p className={styles.sheetNote}>{costStatus.join(" · ")}</p> : null}
+    {payrollNote ? <p className={styles.sheetWarning}>{payrollNote}</p> : null}
+    {cardStatus === "past_unconfirmed" ? <p className={styles.sheetWarning}>{copy.cardFeePendingNote}</p> : null}
+    {operatingResult.cardAttributionAdjustment === null ? <p className={styles.sheetWarning}>{copy.cardAttributionUnavailable}</p> : null}
+    <SheetDetails summary={label("상세 산출 근거", "Cơ sở tính chi tiết")}>
+      <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
+      <div className={styles.comparisonList}>
+        {snapshot ? <ReportValue label={copy.closedProfit(snapshot.revision)} amount={snapshot.snapshotOperatingProfit} /> : null}
+        <ReportValue label={copy.accrualSales} amount={operatingResult.recognizedRevenue - operatingResult.otherIncome} />
+        <ReportValue label={copy.otherIncome} amount={operatingResult.otherIncome} />
+        <ReportValue label={copy.ledgerExpense} amount={operatingResult.bookedExpense} expense />
+        {operatingResult.cardAttributionAdjustment ? <ReportValue label={copy.cardAttribution} amount={operatingResult.cardAttributionAdjustment} expense /> : null}
+        <ReportValue label={copy.currentSalesProfit} amount={operatingResult.salesLedgerProfit} fallback={copy.needsCheck} />
+        <ReportValue label={copy.currentLedgerProfit} amount={operatingResult.ledgerProfit} fallback={copy.needsCheck} total />
+        <ReportValue label={`${copy.payrollCompanyTotal} · ${payrollBasis}${payroll.reviewCount ? ` (${payroll.reviewCount})` : ""}`} amount={payroll.amount} fallback={payrollLabel} />
+        <ReportValue label={copy.payrollRecognized} amount={payroll.recognizedAmount} fallback={copy.needsCheck} />
+        <ReportValue label={`+ ${copy.payrollAdjustment}`} amount={operatingResult.payrollAdjustment} fallback={payrollLabel} expense />
+        <ReportValue label={`+ ${copy.cardFeeEstimate}`} amount={operatingResult.estimatedCardFee} fallback={cardLabel} expense />
+        <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={copy.needsCheck} total expense />
+      </div>
+    </SheetDetails>
   </BarSheet>;
 }
 
@@ -996,59 +1054,118 @@ function BepProgressCard({ lang, progress, reference, detailLabel, onDetail }: {
   </section>;
 }
 
-function BepDetail({ lang, month, progress, averageDaily, reference }: {
-  lang: "ko" | "vi"; month: string; progress: ReturnType<typeof buildMonthlyBepProgress>;
-  averageDaily: DashboardLedgerData["averageDailySales"] | null; reference: boolean;
+function BepDetail({ lang, month, progress, reference, monthlyOpen = false }: {
+  lang: "ko" | "vi"; month: string; progress: ReturnType<typeof buildMonthlyBepProgress>; reference: boolean; monthlyOpen?: boolean;
 }) {
   const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
   const policy = ESTIMATED_BEP_POLICY;
   const [fromYear, fromMonth] = policy.periodFrom.split("-");
   const toMonth = Number(policy.periodTo.slice(5));
   const period = label(`${fromYear}년 ${Number(fromMonth)}~${toMonth}월`, `Tháng ${Number(fromMonth)}–${toMonth}/${fromYear}`);
+  const referenceNote = reference ? label(`${displayMonth(month, lang)}은 현재 채택 기준과의 참고 비교이며 당시의 실제 BEP가 아닙니다.`, `${displayMonth(month, lang)} chỉ so sánh tham khảo với mức chuẩn hiện hành, không phải BEP thực tế khi đó.`) : null;
   const limits = [
     label("관리용 추정치이며 정밀 BEP가 아닙니다.", "Đây là ước tính quản trị, không phải BEP chính xác."),
     label("월 기준은 30일 표준화 값이며 28·29·31일 월에도 바꾸지 않습니다.", "Mục tiêu tháng chuẩn hóa 30 ngày, không đổi theo tháng 28/29/31 ngày."),
-    label("달성률은 장부 판매매출(VAT 포함) 기준이며 실제 수입·기타수입·투자금·카드 정산대금·준비금은 제외합니다.", "Tỷ lệ đạt dựa trên doanh thu bán hàng trong sổ (gồm VAT), không gồm thực thu, thu nhập khác, vốn đầu tư, tiền đối soát thẻ và quỹ dự phòng."),
     label("초과 매출은 기준과의 매출 차이이며 이익이 아닙니다.", "Doanh thu vượt chỉ là chênh lệch doanh thu, không phải lợi nhuận."),
-    label("POS 평균 일매출은 POS 일계가 등록된 완료 영업일(03:00 ICT 기준)만 사용합니다. 진행 중인 오늘, 등록되지 않은 날(매출 0·휴점·누락 구분 불가), 수기·재분류·정정 매출은 제외하며 일수를 추정하지 않습니다.", "Doanh thu POS TB/ngày chỉ dùng các ngày kinh doanh đã chốt có sổ POS (mốc 03:00 ICT). Không gồm hôm nay đang bán, ngày chưa có sổ (không phân biệt được 0 doanh thu, nghỉ hay thiếu dữ liệu) và doanh thu nhập tay, phân loại lại, điều chỉnh; không ước lượng số ngày."),
     label(`임대료 ${exactMoney(50_000_000)}는 비용에 포함하고 준비금 ${exactMoney(60_000_000)}은 별도로 두어 이중 반영하지 않습니다.`, `Tiền thuê ${exactMoney(50_000_000)} đã tính vào chi phí; quỹ dự phòng ${exactMoney(60_000_000)} tách riêng, không tính hai lần.`),
     label("2027년 VAT 변경 시 기준을 다시 검토하며 자동으로 바뀌지 않습니다.", "Khi VAT thay đổi năm 2027 sẽ xem xét lại mức chuẩn; không tự động thay đổi."),
-    reference ? label(`${displayMonth(month, lang)}은 현재 채택 기준과의 참고 비교이며 당시의 실제 BEP가 아닙니다.`, `${displayMonth(month, lang)} chỉ so sánh tham khảo với mức chuẩn hiện hành, không phải BEP thực tế khi đó.`) : null,
-  ].filter(Boolean);
+  ];
   return <>
-    <ReportValue label={label("일일 추정 BEP (관리 기준, VAT 포함)", "BEP ước tính/ngày (mục tiêu quản trị, gồm VAT)")} amount={policy.dailyTarget} emphasis />
-    <ReportValue label={label("월간 관리 기준 (30일 표준화)", "Mục tiêu tháng (chuẩn hóa 30 ngày)")} amount={policy.monthlyTarget} />
-    <section className={styles.reportCard}>
-      <h2 className={styles.sectionTitle}>{label("산정 근거", "Cơ sở tính")}</h2>
-      <AccrualLine label={label("기준 기간", "Kỳ dữ liệu")} value={period} />
+    <SheetHeadline value={exactMoney(policy.dailyTarget)}
+      note={label("VAT 포함 관리용 추정치 · 실제 소비원가 기반 정밀 BEP 아님", "Ước tính quản trị gồm VAT · không phải BEP chính xác theo giá vốn thực tế")} />
+    <div className={styles.sheetRows}>
+      <SummaryRow label={label("월간 관리 기준 (30일 표준화)", "Mục tiêu tháng (chuẩn hóa 30 ngày)")} value={exactMoney(policy.monthlyTarget)} />
+      <SummaryRow label={label("월 고정·준고정/비정기 비용 예산", "Ngân sách chi phí cố định, bán cố định và không định kỳ/tháng")} value={exactMoney(policy.fixedCostBudget)} />
+      <SummaryRow label={label("추정 공헌이익률 (VAT 제외 매출 기준)", "Tỷ suất lãi góp ước tính (trên doanh thu chưa gồm VAT)")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
+      <SummaryRow label={label("산정 기준 기간", "Kỳ dữ liệu")} value={period} />
+    </div>
+    {referenceNote ? <p className={styles.sheetNote}>{referenceNote}</p> : null}
+    <SheetDetails summary={label("상세 계산 근거", "Cơ sở tính chi tiết")}>
       <AccrualLine label={label("채택일", "Ngày áp dụng")} value={policy.adoptedOn + " · v" + policy.version} />
       <AccrualLine label={label("산식상 월 BEP", "BEP tháng theo công thức")} value={exactMoney(policy.formulaMonthlyBep)} />
       <AccrualLine label={label("산식상 일 BEP (30일)", "BEP ngày theo công thức (30 ngày)")} value={exactMoney(policy.formulaDailyBep)} />
       <AccrualLine label={label("VAT 제외 월 BEP", "BEP tháng chưa gồm VAT")} value={exactMoney(policy.vatExclusiveMonthlyBep)} />
       <AccrualLine label={label("VAT 포함 환산계수", "Hệ số quy đổi gồm VAT")} value={"× " + vatFactor.format(policy.vatGrossUpFactor)} />
       <AccrualLine sub label={label("8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "Ước tính VAT hiệu dụng hỗn hợp tháng 8–11 · không phải thuế suất luật định duy nhất")} value="" />
-      <AccrualLine label={label("추정 공헌이익률 (VAT 제외 매출 기준)", "Tỷ suất lãi góp ước tính (trên doanh thu chưa gồm VAT)")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
-      <AccrualLine label={label("월 고정·준고정/비정기비 예산", "Ngân sách chi phí cố định, bán cố định và không định kỳ/tháng")} value={exactMoney(policy.fixedCostBudget)} />
-    </section>
-    <section className={styles.reportCard}>
-      <h2 className={styles.sectionTitle}>{label("이번 달 기준 비교", "So sánh tháng này")}</h2>
+      <AccrualLine label={label("공헌이익률 산정 기준", "Cơ sở tỷ suất lãi góp")} value={label("VAT 제외 매출", "Doanh thu chưa gồm VAT")} />
+      <ul className={styles.bepLimits}>{limits.map(item => <li key={item}>{item}</li>)}</ul>
+    </SheetDetails>
+    <SheetDetails open={monthlyOpen} summary={label("월간 달성률 산출 근거", "Cơ sở tỷ lệ đạt tháng")}>
       <AccrualLine label={label("누적 판매매출 (VAT 포함)", "Doanh thu bán hàng lũy kế (gồm VAT)")} value={progress === null ? "—" : exactMoney(progress.sales)} />
+      <AccrualLine label={label("월간 관리 기준", "Mục tiêu tháng")} value={exactMoney(policy.monthlyTarget)} />
       <AccrualLine label={label("달성률", "Tỷ lệ đạt")} value={progress === null ? "—" : formatLedgerShare(progress.rate)} strong />
       {progress !== null && progress.excess > 0
         ? <AccrualLine label={label("초과 매출 (이익 아님)", "Doanh thu vượt (không phải lợi nhuận)")} value={exactMoney(progress.excess)} />
         : <AccrualLine label={label("잔여 매출", "Doanh thu còn thiếu")} value={progress === null ? "—" : exactMoney(progress.remaining)} />}
-      <AccrualLine label={label("POS 평균 일매출 (완료 일계 기준)", "Doanh thu POS TB/ngày (theo ngày đã chốt)")} value={averageDaily?.average == null ? "—" : exactMoney(averageDaily.average)} strong />
-      <AccrualLine sub label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
-      <AccrualLine sub label={label("POS 일계 등록 영업일", "Ngày đã chốt có sổ POS")} value={averageDaily ? label(averageDaily.registeredDays + "일", averageDaily.registeredDays + " ngày") : "—"} />
-      <AccrualLine sub label={label("경과한 완료 영업일", "Ngày kinh doanh đã qua")} value={averageDaily ? label(averageDaily.completedDays + "일", averageDaily.completedDays + " ngày") : "—"} />
-      <AccrualLine sub tone={averageDaily && averageDaily.unregisteredDays > 0 ? "warn" : undefined}
-        label={label("미확인 영업일 (분모 제외)", "Ngày chưa xác nhận (không tính)")} value={averageDaily ? label(averageDaily.unregisteredDays + "일", averageDaily.unregisteredDays + " ngày") : "—"} />
-    </section>
-    <section className={styles.reportCard}>
-      <h2 className={styles.sectionTitle}>{label("추정 한계", "Giới hạn ước tính")}</h2>
-      <ul className={styles.bepLimits}>{limits.map(item => <li key={item}>{item}</li>)}</ul>
-    </section>
+      <ul className={styles.bepLimits}>
+        <li>{label("판매매출 ÷ ", "Doanh thu bán hàng ÷ ") + exactMoney(policy.monthlyTarget) + label(" (30일 표준화)", " (chuẩn hóa 30 ngày)")}</li>
+        <li>{label("달성률은 장부 판매매출(VAT 포함) 기준이며 실제 수입·기타수입·투자금·카드 정산대금·준비금은 제외합니다.", "Tỷ lệ đạt dựa trên doanh thu bán hàng trong sổ (gồm VAT), không gồm thực thu, thu nhập khác, vốn đầu tư, tiền đối soát thẻ và quỹ dự phòng.")}</li>
+        <li>{label("100%를 넘으면 실제 달성률과 초과 매출을 표시하며, 초과 매출은 이익이 아닙니다.", "Khi vượt 100%, hiển thị tỷ lệ thực tế và doanh thu vượt; doanh thu vượt không phải lợi nhuận.")}</li>
+        {referenceNote ? <li>{referenceNote}</li> : null}
+      </ul>
+    </SheetDetails>
   </>;
+}
+
+function AverageDailyDetail({ lang, averageDaily, fallback }: {
+  lang: "ko" | "vi"; averageDaily: DashboardLedgerData["averageDailySales"] | null; fallback: string;
+}) {
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  const target = ESTIMATED_BEP_POLICY.dailyTarget;
+  const average = averageDaily?.average ?? null;
+  // Simple comparison of the existing average with the adopted daily target; never profit.
+  const difference = average === null ? null : average - target;
+  const rate = difference === null ? null : difference / target * 100;
+  const days = (count: number) => label(count + "일", count + " ngày");
+  const basis = !averageDaily ? fallback : [averageDaily.registeredDays === 0
+    ? label("완료 일계가 없어 산정할 수 없습니다", "Chưa có ngày đã chốt nên không tính được")
+    : label(`완료 일계 ${averageDaily.registeredDays}일 기준`, `Theo ${averageDaily.registeredDays} ngày đã chốt`),
+  averageDaily.unregisteredDays > 0 ? label(`미확인 ${averageDaily.unregisteredDays}일 제외`, `Loại ${averageDaily.unregisteredDays} ngày chưa xác nhận`) : null].filter(Boolean).join(" · ");
+  return <>
+    <SheetHeadline value={average === null ? "—" : exactMoney(average)} note={basis} />
+    <div className={styles.sheetRows}>
+      <SummaryRow label={label("POS 누적 매출", "Doanh thu POS lũy kế")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
+      <SummaryRow label={label("영업일수", "Số ngày kinh doanh")} value={averageDaily ? days(averageDaily.registeredDays) : "—"} />
+      <SummaryRow label={label("일일 추정 BEP", "BEP ước tính/ngày")} value={exactMoney(target)} />
+    </div>
+    {difference !== null && rate !== null ? <div className={styles.sheetCompare} data-tone={difference > 0 ? "up" : difference < 0 ? "down" : undefined}>
+      <span>{label("BEP 대비", "So với BEP")} <strong>{(rate > 0 ? "+" : rate < 0 ? "−" : "") + bepRate.format(Math.abs(rate)) + "%"}</strong></span>
+      <span>{difference > 0 ? label(`일평균 ${exactMoney(difference)} 초과 매출 (이익 아님)`, `Vượt trung bình ${exactMoney(difference)}/ngày (không phải lợi nhuận)`)
+        : difference < 0 ? label(`일평균 ${exactMoney(-difference)} 미달`, `Thiếu trung bình ${exactMoney(-difference)}/ngày`)
+          : label("BEP와 같음", "Bằng BEP")}</span>
+    </div> : null}
+    <SheetDetails summary={label("집계 기준", "Cơ sở tổng hợp")}>
+      <AccrualLine label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
+      <AccrualLine label={label("POS 일계 등록 영업일", "Ngày đã chốt có sổ POS")} value={averageDaily ? days(averageDaily.registeredDays) : "—"} />
+      <AccrualLine label={label("경과한 완료 영업일", "Ngày kinh doanh đã qua")} value={averageDaily ? days(averageDaily.completedDays) : "—"} />
+      <AccrualLine tone={averageDaily && averageDaily.unregisteredDays > 0 ? "warn" : undefined}
+        label={label("미확인 영업일 (분모 제외)", "Ngày chưa xác nhận (không tính)")} value={averageDaily ? days(averageDaily.unregisteredDays) : "—"} />
+      <ul className={styles.bepLimits}>
+        <li>{label("POS 평균 일매출은 POS 일계가 등록된 완료 영업일(03:00 ICT 기준)만 사용합니다. 진행 중인 오늘, 등록되지 않은 날(매출 0·휴점·누락 구분 불가), 수기·재분류·정정 매출은 제외하며 일수를 추정하지 않습니다.", "Doanh thu POS TB/ngày chỉ dùng các ngày kinh doanh đã chốt có sổ POS (mốc 03:00 ICT). Không gồm hôm nay đang bán, ngày chưa có sổ (không phân biệt được 0 doanh thu, nghỉ hay thiếu dữ liệu) và doanh thu nhập tay, phân loại lại, điều chỉnh; không ước lượng số ngày.")}</li>
+        <li>{label(`BEP 비교는 평균 일매출과 일일 관리 기준 ${exactMoney(target)}의 단순 비교이며, 초과 매출은 이익이 아닙니다.`, `So sánh BEP chỉ là so sánh đơn giản giữa doanh thu TB/ngày và mục tiêu ${exactMoney(target)}/ngày; doanh thu vượt không phải lợi nhuận.`)}</li>
+      </ul>
+    </SheetDetails>
+  </>;
+}
+
+function SheetHeadline({ value, note, tone }: { value: string; note?: ReactNode; tone?: "up" | "down" }) {
+  return <div className={styles.sheetHeadline} data-tone={tone}>
+    <strong className={styles.sheetHeadlineAmount}>{value}</strong>
+    {note ? <span className={styles.sheetHeadlineNote}>{note}</span> : null}
+  </div>;
+}
+
+/** Detailed evidence stays one tap away and is closed by default; warnings are never placed here. */
+function SheetDetails({ summary, open = false, children }: { summary: string; open?: boolean; children: ReactNode }) {
+  return <details className={styles.sheetDetails} open={open}>
+    <summary>{summary}</summary>
+    <div className={styles.sheetDetailsBody}>{children}</div>
+  </details>;
+}
+
+function SummaryRow({ label, value, tone }: { label: string; value: string; tone?: "down" | "warn" }) {
+  return <div className={`${styles.comparisonRow} ${styles.reportValueRow}`}><span className={styles.comparisonName}>{label}</span>
+    <strong className={`${styles.comparisonAmount} ${tone === "down" ? styles.expenseAmount : tone === "warn" ? styles.sheetWarnText : ""}`}>{value}</strong></div>;
 }
 
 function ReportValue({ label, amount, expense = false, fallback = "-", total = false, emphasis = false }: { label: string; amount: number | null; expense?: boolean; fallback?: string; total?: boolean; emphasis?: boolean }) {

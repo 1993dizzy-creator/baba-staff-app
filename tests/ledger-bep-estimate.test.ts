@@ -1,9 +1,10 @@
 // BABA-LEDGER-BEP-02: estimated BEP policy, POS-registered average daily sales and the
 // tab-specific ledger dashboard KPIs (synthetic fixtures only, no DB or POS access).
+// BABA-LEDGER-BEP-02-UI-FIX: the four KPI detail sheets show a short default view and keep
+// every existing figure in a collapsed evidence section.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import ts from "typescript";
 import {
@@ -96,20 +97,32 @@ const realModules: Record<string, string> = {
   "@/lib/ledger/rent-text": "../lib/ledger/rent-text.ts",
 };
 const stubComponent = () => null;
-type PageExports = { Report: (props: Record<string, unknown>) => unknown; BepDetail: (props: Record<string, unknown>) => unknown; text: Record<string, Record<string, string>> };
-const pageModule = { exports: {} as PageExports };
-const pageCode = ts.transpileModule(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-new Function("require", "module", "exports", pageCode + "\nexports.Report = DashboardReport; exports.BepDetail = BepDetail; exports.text = text;")((name: string) => {
-  if (name === "react" || name === "react/jsx-runtime") return require(name);
-  if (realModules[name]) return require(realModules[name]);
-  if (name.endsWith(".css")) return { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
-  if (name === "./DashboardCharts") return { CashComparison: stubComponent, Distribution: stubComponent, MonthlyBalances: stubComponent,
-    Waterfall: stubComponent, expenseCategoryColor: () => "#000" };
-  if (name === "@/components/bar/keeping/KeepingUi") return { BarSheet: ({ children }: { children: unknown }) => React.createElement("dialog", null, children) };
-  if (name === "@/lib/ledger/operating-residual") return { calculateOperatingResidual: () => null };
-  return { __esModule: true, default: stubComponent };
-}, pageModule, pageModule.exports);
+type Render = (props: Record<string, unknown>) => unknown;
+type PageExports = { Report: Render; BepDetail: Render; AverageDailyDetail: Render; OperatingProfitSheet: Render; text: Record<string, Record<string, string>> };
+// Test-only: the sheet state can start open so a sheet renders in static markup (no clicks in SSR).
+const initialSheet: { value: string | null } = { value: null };
+function loadPage(source: string) {
+  const pageModule = { exports: {} as PageExports };
+  const patched = source.replace("useState<Sheet | null>(null)", "useState<Sheet | null>(__initialSheet.value as Sheet | null)");
+  assert.notEqual(patched, source);
+  const pageCode = ts.transpileModule(patched, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  const exportsCode = ["Report = DashboardReport", "BepDetail = BepDetail", "text = text",
+    ...(source.includes("function AverageDailyDetail") ? ["AverageDailyDetail = AverageDailyDetail"] : []), "OperatingProfitSheet = OperatingProfitSheet"];
+  new Function("require", "module", "exports", "__initialSheet", pageCode + "\n" + exportsCode.map(line => "exports." + line + ";").join("\n"))((name: string) => {
+    if (name === "react" || name === "react/jsx-runtime") return require(name);
+    if (realModules[name]) return require(realModules[name]);
+    if (name.endsWith(".css")) return { __esModule: true, default: new Proxy({}, { get: (_, key) => String(key) }) };
+    if (name === "./DashboardCharts") return { CashComparison: stubComponent, Distribution: stubComponent, MonthlyBalances: stubComponent,
+      Waterfall: stubComponent, expenseCategoryColor: () => "#000" };
+    if (name === "@/components/bar/keeping/KeepingUi") return { BarSheet: ({ title, children }: { title: string; children: unknown }) =>
+      React.createElement("dialog", { "data-title": title }, children) };
+    if (name === "@/lib/ledger/operating-residual") return { calculateOperatingResidual: () => null };
+    return { __esModule: true, default: stubComponent };
+  }, pageModule, pageModule.exports, initialSheet);
+  return pageModule;
+}
+const pageModule = loadPage(readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8"));
 const { buildDashboardReport } = require("../lib/ledger/dashboard-report.ts");
 const { buildProvisionalOperatingProfit } = require("../lib/ledger/provisional-operating-profit.ts");
 
@@ -125,15 +138,18 @@ const dashboardData = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-type DashboardFixture = ReturnType<typeof dashboardData> & { fundsView: { mode: string }; summary: Record<string, number> };
-function renderDashboard({ lang = "ko", tab = "profit", data = dashboardData() as DashboardFixture, month = "2026-12" }: { lang?: "ko" | "vi"; tab?: "profit" | "cash"; data?: DashboardFixture; month?: string } = {}) {
+type DashboardFixture = ReturnType<typeof dashboardData> & { fundsView: { mode: string }; summary: Record<string, number>; cardDepositDifference?: { movement: number; reconciliation: number } };
+function renderDashboard({ lang = "ko", tab = "profit", data = dashboardData() as DashboardFixture, month = "2026-12", sheet = null, payroll = null, page = pageModule }: {
+  lang?: "ko" | "vi"; tab?: "profit" | "cash"; data?: DashboardFixture; month?: string; sheet?: string | null; payroll?: Record<string, unknown> | null; page?: typeof pageModule;
+} = {}) {
   const report = buildDashboardReport(data);
   const operatingResult = buildProvisionalOperatingProfit({ isCurrentMonth: month === "2026-12", summary: data.summary,
-    payroll: null, payrollLoading: false, currentCard: null, previousCard: null });
-  return renderToStaticMarkup(React.createElement(pageModule.exports.Report, {
+    payroll, payrollLoading: false, currentCard: null, previousCard: null });
+  initialSheet.value = sheet;
+  try { return renderToStaticMarkup(React.createElement(page.exports.Report, {
     copy: pageModule.exports.text[lang], lang, fundsMode: data.fundsView.mode, data, report, month, detailEmoji: () => "",
     salesReceiptExplanation: undefined, operatingResult, accrual: undefined, expandedExpenses: new Set(), onToggleExpense() {},
-    activeTab: tab, setActiveTab() {} }));
+    activeTab: tab, setActiveTab() {} })); } finally { initialSheet.value = null; }
 }
 const kpiLabels = (html: string) => [...(html.match(/<section class="kpiGrid" aria-label="KPI">.*?<\/section>/)?.[0] ?? "")
   .matchAll(/<span class="kpiLabel">([^<]*)/g)].map(match => match[1]);
@@ -197,9 +213,9 @@ test("rendering either tab performs no request and the page keeps one month-keye
   } finally { globalThis.fetch = original; }
   assert.equal(calls, 0);
   const page = readFileSync("app/(protected)/admin/ledger/page.tsx", "utf8");
-  const before = execFileSync("git", ["show", "origin/main:app/(protected)/admin/ledger/page.tsx"], { encoding: "utf8" });
   const count = (source: string, pattern: RegExp) => (source.match(pattern) ?? []).length;
-  assert.equal(count(page, /fetch\(/g), count(before, /fetch\(/g));
+  // Fixed contract: the page keeps its two existing fetch sites (dashboard load + entries load).
+  assert.equal(count(page, /fetch\(/g), 2);
   assert.match(page, /\}, \[month, previousMonth, isCurrentMonth\]\);/);
   assert.ok(!/useEffect\([^]*?\[[^\]]*activeTab[^\]]*\]\)/.test(page));
   assert.ok(!page.includes("bep-core"));
@@ -207,9 +223,9 @@ test("rendering either tab performs no request and the page keeps one month-keye
 
 test("ledger API adds the aggregate from already-loaded rows: no new query, bep-core stays unconnected", () => {
   const route = readFileSync("app/api/admin/ledger/route.ts", "utf8");
-  const before = execFileSync("git", ["show", "origin/main:app/api/admin/ledger/route.ts"], { encoding: "utf8" });
   const count = (source: string, pattern: RegExp) => (source.match(pattern) ?? []).length;
-  for (const pattern of [/\.from\(/g, /\.rpc\(/g, /loadLedgerAggregateRows\(/g]) assert.equal(count(route, pattern), count(before, pattern), String(pattern));
+  // Fixed contract (route as of BEP-02, unchanged by UI-FIX): no query was added for the average.
+  for (const [pattern, expected] of [[/\.from\(/g, 37], [/\.rpc\(/g, 1], [/loadLedgerAggregateRows\(/g, 11]] as const) assert.equal(count(route, pattern), expected, String(pattern));
   assert.match(route, /averageDailySales: buildAverageDailySales\(\{ month, currentBusinessDate, rows: businessMonthRows \}\)/);
   assert.ok(!route.includes("bep-core"));
   assert.equal(count(route, /averageDailySales/g), 1);
@@ -218,12 +234,203 @@ test("ledger API adds the aggregate from already-loaded rows: no new query, bep-
 for (const lang of ["ko", "vi"] as const) {
   test(lang + " BEP detail shows the VAT-excluded BEP, the effective mixed-VAT factor and the margin basis", () => {
     const html = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang, month: "2026-12",
-      progress: buildMonthlyBepProgress(400_000_000), averageDaily: dashboardData().averageDailySales, reference: false }));
-    for (const value of ["590.155.012 ₫", "541.183.943 ₫", "× 1,0904887694", "59,61%", "322.609.238 ₫", "20.500.000 ₫"]) assert.ok(html.includes(value), value);
+      progress: buildMonthlyBepProgress(400_000_000), reference: false }));
+    for (const value of ["590.155.012 ₫", "19.671.834 ₫", "541.183.943 ₫", "× 1,0904887694", "59,61%", "322.609.238 ₫", "600.000.000 ₫", "20.000.000 ₫"]) assert.ok(html.includes(value), value);
     const texts = lang === "ko"
-      ? ["VAT 제외 월 BEP", "VAT 포함 환산계수", "8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "추정 공헌이익률 (VAT 제외 매출 기준)", "POS 평균 일매출 (완료 일계 기준)"]
-      : ["BEP tháng chưa gồm VAT", "Hệ số quy đổi gồm VAT", "không phải thuế suất luật định duy nhất", "trên doanh thu chưa gồm VAT", "Doanh thu POS TB/ngày (theo ngày đã chốt)"];
+      ? ["VAT 제외 월 BEP", "VAT 포함 환산계수", "8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "추정 공헌이익률 (VAT 제외 매출 기준)", "2026-12-18 · v1", "2026년 8~11월"]
+      : ["BEP tháng chưa gồm VAT", "Hệ số quy đổi gồm VAT", "không phải thuế suất luật định duy nhất", "trên doanh thu chưa gồm VAT", "2026-12-18 · v1", "Tháng 8–11/2026"];
     for (const text of texts) assert.ok(html.includes(text), text);
     assert.ok(!/NaN|Infinity/.test(html));
   });
 }
+
+// ---- BEP-02-UI-FIX: short default view, collapsed evidence, warnings outside it ----
+const defaultPart = (html: string) => html.slice(0, html.indexOf("<details") < 0 ? html.length : html.indexOf("<details"));
+const detailsCount = (html: string) => (html.match(/<details/g) ?? []).length;
+const openDetails = (html: string) => (html.match(/<details[^>]*\sopen=""/g) ?? []).length;
+const amount = (text: string) => Number(text.replace(/[^0-9,−+-]/g, "").replace("−", "-").replace(",", "."));
+const summaryRows = (html: string) => [...html.matchAll(/<div class="comparisonRow reportValueRow"><span class="comparisonName">([^<]*)<\/span><strong class="comparisonAmount[^"]*">([^<]*)<\/strong><\/div>/g)]
+  .map(match => [match[1], match[2]] as const);
+
+test("daily BEP sheet: headline and adopted basis by default, formula and monthly progress collapsed", () => {
+  const html = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang: "ko", month: "2026-12",
+    progress: buildMonthlyBepProgress(400_000_000), reference: false }));
+  const head = defaultPart(html);
+  for (const text of ["20.000.000 ₫", "VAT 포함 관리용 추정치 · 실제 소비원가 기반 정밀 BEP 아님", "600.000.000 ₫", "322.609.238 ₫", "59,61%", "2026년 8~11월"]) assert.ok(head.includes(text), text);
+  // Formula, VAT conversion and the monthly achievement stay out of the default view.
+  for (const text of ["590.155.012 ₫", "541.183.943 ₫", "1,0904887694", "달성률", "잔여 매출", "초과 매출"]) assert.ok(!head.includes(text), text);
+  assert.equal(detailsCount(html), 2);
+  assert.equal(openDetails(html), 0);
+  for (const text of ["상세 계산 근거", "월간 달성률 산출 근거", "66,7%", "200.000.000 ₫", "50.000.000 ₫", "60.000.000 ₫", "2027년 VAT"]) assert.ok(html.includes(text), text);
+  // The monthly BEP card opens the same sheet with its achievement basis already expanded.
+  const monthly = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang: "ko", month: "2026-12",
+    progress: buildMonthlyBepProgress(660_000_000), reference: false, monthlyOpen: true }));
+  assert.equal(openDetails(monthly), 1);
+  assert.match(monthly, /<details class="sheetDetails" open=""><summary>월간 달성률 산출 근거/);
+  for (const text of ["110%", "초과 매출 (이익 아님)", "60.000.000 ₫"]) assert.ok(monthly.includes(text), text);
+  assert.ok(!monthly.includes("잔여 매출"));
+  const reference = renderToStaticMarkup(React.createElement(pageModule.exports.BepDetail, { lang: "ko", month: "2026-11",
+    progress: buildMonthlyBepProgress(400_000_000), reference: true }));
+  assert.ok(defaultPart(reference).includes("현재 채택 기준과의 참고 비교"));
+  const page = renderDashboard({ sheet: "bepMonthly" });
+  assert.ok(page.includes('data-title="월간 추정 BEP 달성률"'));
+  assert.match(page, /open=""><summary>월간 달성률 산출 근거/);
+  assert.ok(renderDashboard({ sheet: "bep" }).includes('data-title="일일 추정 BEP"'));
+});
+
+test("POS average sheet: average, basis, simple BEP comparison; never profit, never invented", () => {
+  const render = (averageDaily: unknown, lang: "ko" | "vi" = "ko") => renderToStaticMarkup(React.createElement(pageModule.exports.AverageDailyDetail,
+    { lang, averageDaily, fallback: pageModule.exports.text[lang].needsCheck }));
+  const make = (amounts: number[]) => buildAverageDailySales({ month: "2026-12", currentBusinessDate: "2026-12-18",
+    rows: amounts.map((value, index) => pos(`2026-12-${String(index + 1).padStart(2, "0")}`, value)) });
+  const above = render(make([22_000_000, 19_000_000]));
+  const head = defaultPart(above);
+  for (const text of ["20.500.000 ₫", "완료 일계 2일 기준 · 미확인 15일 제외", "41.000.000 ₫", "2일", "20.000.000 ₫", "+2,5%", "일평균 500.000 ₫ 초과 매출 (이익 아님)"]) assert.ok(head.includes(text), text);
+  assert.ok(!head.includes("이익입니다"));
+  for (const text of ["집계 기준", "경과한 완료 영업일", "17일", "미확인 영업일 (분모 제외)", "15일", "03:00 ICT"]) assert.ok(above.includes(text), text);
+  assert.equal(openDetails(above), 0);
+  const below = render(make([18_000_000, 18_000_000]));
+  for (const text of ["−10%", "일평균 2.000.000 ₫ 미달"]) assert.ok(defaultPart(below).includes(text), text);
+  assert.ok(defaultPart(render(make([20_000_000]))).includes("BEP와 같음"));
+  // Spec example: 24,407,707 average → +22.04% and 4,407,707 above the daily target.
+  const example = render({ basis: "pos_daily_registered", sales: 414_931_019, registeredDays: 17, completedDays: 17, unregisteredDays: 0, throughDate: "2026-12-17", average: 24_407_707 });
+  for (const text of ["+22,04%", "일평균 4.407.707 ₫ 초과 매출 (이익 아님)", "완료 일계 17일 기준"]) assert.ok(defaultPart(example).includes(text), text);
+  assert.ok(!defaultPart(example).includes("미확인"));
+  for (const [state, expected] of [[render(make([])), "완료 일계가 없어 산정할 수 없습니다 · 미확인 17일 제외"], [render(null), "계산 확인 필요"]] as const) {
+    assert.ok(defaultPart(state).includes(expected), expected);
+    assert.ok(!state.includes("BEP 대비"));
+    assert.ok(!/NaN|Infinity/.test(state));
+    assert.match(defaultPart(state), /sheetHeadlineAmount">—</);
+  }
+  // A confirmed zero aggregate (no completed close yet) is shown as such; only an unavailable aggregate is "—".
+  const zero = render(make([]));
+  const zeroRows = summaryRows(defaultPart(zero));
+  assert.deepEqual(zeroRows.slice(0, 2), [["POS 누적 매출", "0 ₫"], ["영업일수", "0일"]]);
+  for (const text of ["POS 일계 매출 합계", "0 ₫", "경과한 완료 영업일", "17일", "미확인 영업일 (분모 제외)"]) assert.ok(zero.includes(text), text);
+  const missing = render(null);
+  assert.deepEqual(summaryRows(defaultPart(missing)).slice(0, 2), [["POS 누적 매출", "—"], ["영업일수", "—"]]);
+  assert.ok(!/>0 ₫<|>0일</.test(missing));
+  assert.ok(defaultPart(render(make([]), "vi")).includes("Chưa có ngày đã chốt nên không tính được · Loại 17 ngày chưa xác nhận"));
+  const vi = render(make([22_000_000, 19_000_000]), "vi");
+  for (const text of ["Theo 2 ngày đã chốt · Loại 15 ngày chưa xác nhận", "So với BEP", "(không phải lợi nhuận)", "Cơ sở tổng hợp"]) assert.ok(vi.includes(text), text);
+  // Opened from its own KPI card, separate from the BEP sheet.
+  const page = renderDashboard({ sheet: "average" });
+  assert.ok(page.includes('data-title="POS 평균 일매출"'));
+  assert.ok(!page.includes("상세 계산 근거"));
+});
+
+const payrollPredicted = { month: "2026-12", status: "predicted", amount: 120_000_000, recognizedAmount: 0, adjustment: 120_000_000, batchStatus: null };
+test("management profit sheet: sales + other income − total cost = profit by default, every existing line kept collapsed", () => {
+  const data = dashboardData() as DashboardFixture;
+  for (const [payroll, profitText] of [[payrollPredicted, "40.000.000 ₫"], [{ ...payrollPredicted, amount: 300_000_000, adjustment: 300_000_000 }, "−140.000.000 ₫"],
+    [{ ...payrollPredicted, amount: 160_000_000, adjustment: 160_000_000 }, "0 ₫"]] as const) {
+    const html = renderDashboard({ sheet: "profit", data, payroll });
+    const head = defaultPart(html.slice(html.indexOf('data-title="관리용 손익')));
+    const rows = summaryRows(head);
+    assert.deepEqual(rows.map(row => row[0]), ["판매매출", "기타수입", "총비용"]);
+    const [sales, other, cost] = rows.map(row => amount(row[1]));
+    assert.equal(sales + other + cost, amount(profitText), profitText);
+    assert.match(head, new RegExp(`sheetHeadlineAmount">${profitText}<`));
+    assert.ok(head.includes("인건비 예상분 반영"));
+    // Every existing evidence line stays one tap away (fixed labels and the profit contract's own values).
+    const copy = pageModule.exports.text.ko as Record<string, string>;
+    const result = buildProvisionalOperatingProfit({ isCurrentMonth: true, summary: data.summary, payroll, payrollLoading: false, currentCard: null, previousCard: null });
+    const evidence = html.slice(html.indexOf("상세 산출 근거"));
+    for (const text of [copy.managementNote, copy.accrualSales, copy.otherIncome, copy.ledgerExpense, copy.currentSalesProfit, copy.currentLedgerProfit,
+      copy.payrollCompanyTotal, copy.payrollRecognized, "+ " + copy.payrollAdjustment, "+ " + copy.cardFeeEstimate, copy.provisionalExpense]) assert.ok(evidence.includes(text), text);
+    for (const value of [result.recognizedRevenue - result.otherIncome, result.otherIncome, result.bookedExpense, result.salesLedgerProfit, result.ledgerProfit,
+      result.payroll.amount, result.payroll.recognizedAmount, result.payrollAdjustment, result.provisionalExpense]) {
+      assert.ok(evidence.includes(new Intl.NumberFormat("vi-VN").format(value) + " ₫"), String(value));
+    }
+    assert.equal(openDetails(html), 0);
+  }
+  const unavailable = renderDashboard({ sheet: "profit", data });
+  const head = defaultPart(unavailable.slice(unavailable.indexOf('data-title="관리용 손익')));
+  assert.match(head, /sheetHeadlineAmount">계산 확인 필요<\/strong><\/div>/);
+  assert.ok(head.includes("급여 산출 불가"));
+  const mismatch = renderDashboard({ sheet: "profit", data, payroll: { ...payrollPredicted, status: "review_required", reason: "PAYROLL_RECOGNITION_MISMATCH", reviewCount: 2 } });
+  assert.ok(defaultPart(mismatch.slice(mismatch.indexOf('data-title="관리용 손익'))).includes('class="sheetWarning"'));
+});
+
+test("fund change sheet: default movement rows always add up to the actual change; gaps warn outside the details", () => {
+  const base = dashboardData() as DashboardFixture;
+  const variants: DashboardFixture[] = [
+    base,
+    dashboardData({ cashReport: { ...base.cashReport, investmentCashFlow: -157_000_000, otherFundAdjustment: 29_670 } }) as DashboardFixture,
+    dashboardData({ cashBasis: "legacy", summary: { ...base.summary, netReceipts: undefined },
+      cashReport: { ...base.cashReport, reclassifiedFundMovements: { incoming: 12_000_000, outgoing: 2_000_000 }, operatingIncomeMovement: 380_000_000 },
+      cardDepositDifference: { movement: 50_000_000, reconciliation: 49_500_000 } }) as DashboardFixture,
+    // Legacy month whose fund-movement net differs from the KPI difference (395M − 300M vs 380M − 310M).
+    dashboardData({ cashBasis: "legacy", cashReport: { ...base.cashReport, operatingIncomeMovement: 380_000_000, actualCashOutflowMovement: 310_000_000 } }) as DashboardFixture,
+    dashboardData({ accounts: [{ ...base.accounts[0], balance: 420_000_000 }], summary: { ...base.summary, receivedIncome: 300_000_000, netReceipts: 300_000_000 },
+      cashReport: { ...base.cashReport, operatingIncomeMovement: 300_000_000 } }) as DashboardFixture,
+  ];
+  const netCases = new Set<boolean>();
+  for (const data of variants) for (const lang of ["ko", "vi"] as const) {
+    const html = renderDashboard({ sheet: "cash", data, lang, tab: "cash" });
+    const sheet = html.slice(html.indexOf('data-title="' + pageModule.exports.text[lang].cashFlow));
+    assert.ok(sheet.length < html.length);
+    const head = defaultPart(sheet);
+    const report = buildDashboardReport(data);
+    const change = report.cashFlow.closingBalance - report.cashFlow.openingBalance;
+    const rows = summaryRows(head);
+    assert.equal(rows.length, report.cashFlow.reclassifiedMovements ? 7 : 6);
+    const [opening, closing, ...movements] = rows.map(row => amount(row[1]));
+    assert.equal(opening, report.cashFlow.openingBalance);
+    assert.equal(closing, report.cashFlow.closingBalance);
+    assert.equal(movements.reduce((sum, value) => sum + value, 0), change, JSON.stringify(rows));
+    assert.ok(head.includes((change > 0 ? "+" : change < 0 ? "−" : "") + new Intl.NumberFormat("vi-VN").format(Math.abs(change))), String(change));
+    assert.equal(rows.some(row => row[0] === (lang === "ko" ? "매출 재분류 자금" : "Dòng tiền phân loại lại")), Boolean(report.cashFlow.reclassifiedMovements));
+    const mismatch = Math.abs(report.cashFlow.reconciliationDifference) >= 0.0005;
+    assert.equal(head.includes(pageModule.exports.text[lang].reconciliationWarning), mismatch);
+    if (data.cardDepositDifference) assert.ok(head.includes(lang === "ko" ? "카드 입금 차이 확인 필요 +500.000 ₫" : "Cần kiểm tra chênh lệch tiền thẻ +500.000 ₫"));
+    assert.ok(head.includes(lang === "ko" ? "영업손익이 아닙니다" : "không phải lợi nhuận kinh doanh"));
+    assert.equal(openDetails(sheet), 0);
+    // Fund-movement net vs the actual income/expense KPI difference: both kept, the basis is named when they differ.
+    const fundNet = report.cashFlow.receivedIncome - report.cashFlow.actualCashOutflow;
+    const differs = fundNet !== report.kpis.cashDifference;
+    netCases.add(differs);
+    assert.equal(rows[2][0], differs ? (lang === "ko" ? "수입·지출 차액 (자금 변동 기준)" : "Chênh lệch thu chi (theo biến động quỹ)") : (lang === "ko" ? "수입·지출 차액" : "Chênh lệch thu chi"));
+    const kpiNet = (report.kpis.cashDifference > 0 ? "+" : report.kpis.cashDifference < 0 ? "−" : "") + new Intl.NumberFormat("vi-VN").format(Math.abs(report.kpis.cashDifference)) + " ₫";
+    assert.equal(head.includes(lang === "ko" ? "실제 수입·지출 KPI 기준 차액 " + kpiNet : "theo KPI thực thu và thực chi " + kpiNet), differs);
+    // Existing evidence stays inside the details (fixed labels, report values).
+    const copy = pageModule.exports.text[lang] as Record<string, string>;
+    const evidence = sheet.slice(sheet.indexOf("<details"));
+    const money = (value: number) => new Intl.NumberFormat("vi-VN").format(value) + " ₫";
+    for (const text of [copy.openingBalance, copy.receivedIncome, copy.cashExpense, copy.investment, copy.otherAdjustment, copy.balance,
+      lang === "ko" ? "수입·지출 차액" : "Chênh lệch thực thu và thực chi", copy.incomeComposition, copy.expenseComposition,
+      money(report.cashFlow.openingBalance), money(Math.abs(report.cashFlow.receivedIncome)), money(Math.abs(report.cashFlow.actualCashOutflow)),
+      money(report.kpis.cashDifference), money(report.cashFlow.closingBalance)]) assert.ok(evidence.includes(text), text);
+    assert.ok(evidence.includes(mismatch ? copy.reconciliationWarning : copy.cashFlowMatched));
+    if (report.cashFlow.reclassifiedMovements) for (const text of [copy.reclassifiedIncoming, copy.reclassifiedOutgoing]) assert.ok(evidence.includes(text), text);
+    if (data.cardDepositDifference) for (const value of [data.cardDepositDifference.movement, data.cardDepositDifference.reconciliation]) assert.ok(evidence.includes(money(value)), String(value));
+  }
+  assert.deepEqual([...netCases].sort(), [false, true]);
+  const noFunds = renderDashboard({ sheet: "cash", tab: "cash", data: dashboardData({ accounts: [] }) as DashboardFixture });
+  assert.ok(noFunds.includes("보유금 자료를 확인할 수 없습니다."));
+  assert.ok(!/NaN|Infinity/.test(noFunds));
+});
+
+test("income, outflow, sales and funds sheets keep their original single-card layout", () => {
+  const data = dashboardData({ categories: [{ id: 1, name: "영업수입", kind: "income", parent_id: null }],
+    profitTransactions: [{ type: "income", amount: 10_000_000, category_id: 1 }],
+    cashReport: { ...dashboardData().cashReport, expenseBreakdown: [{ id: 2, name: "식자재", amount: 300_000_000, details: [{ id: 3, name: "식자재 매입", amount: 300_000_000 }] }] } }) as DashboardFixture;
+  for (const lang of ["ko", "vi"] as const) {
+    const copy = pageModule.exports.text[lang] as Record<string, string>;
+    const dialog = (sheet: string) => { const html = renderDashboard({ sheet, data, lang, tab: "cash" }); return html.slice(html.indexOf("<dialog"), html.indexOf("</dialog>")); };
+    const expected: Record<string, [string, string[], string[]]> = {
+      income: [copy.incomeComposition, [copy.incomeComposition, "10.000.000 ₫"], [copy.expenseComposition, copy.openingBalance]],
+      outflow: [copy.expenseComposition, [copy.expenseComposition, "300.000.000 ₫", "breakdownName", ...(lang === "ko" ? ["식자재"] : [])], [copy.incomeComposition, copy.openingBalance]],
+      sales: [lang === "ko" ? "판매매출" : "Doanh thu bán hàng", ["400.000.000 ₫"], []],
+      funds: [copy.balance, ["500.000.000 ₫"], []],
+    };
+    for (const [sheet, [title, present, absent]] of Object.entries(expected)) {
+      const html = dialog(sheet);
+      assert.ok(html.startsWith('<dialog data-title="' + title + '"'), sheet + " " + lang);
+      // The UI-FIX structure (headline, collapsed details) is not applied to these sheets.
+      assert.ok(!/<details|sheetHeadline|sheetRows/.test(html), sheet);
+      for (const text of present) assert.ok(html.includes(text), sheet + " " + text);
+      for (const text of absent) assert.ok(!html.includes(text), sheet + " " + text);
+    }
+  }
+});
