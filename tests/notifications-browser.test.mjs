@@ -212,13 +212,16 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           await poll;
           assert.equal(workReads, 2);
 
-          const historyDocument = page.waitForRequest(request =>
-            request.isNavigationRequest() && new URL(request.url()).pathname === '/notifications');
+          const documentToken = await page.evaluate(() => {
+            const token = crypto.randomUUID();
+            window.qaNotificationsDocument = token;
+            return token;
+          });
           await historyTab.click();
-          await historyDocument;
           await page.waitForURL('**/notifications');
           await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
           await page.locator('main li').first().waitFor();
+          assert.equal(await page.evaluate(() => window.qaNotificationsDocument), documentToken);
           assert.equal(await leave.count(), 0);
           assert.equal(await page.locator('[data-work-banner]').count(), 0);
           await fits(page, `notification-history-${lang}`);

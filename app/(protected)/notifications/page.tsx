@@ -62,11 +62,7 @@ export default function NotificationsPage() {
   return <Suspense fallback={null}><NotificationHub /></Suspense>;
 }
 
-function keepCurrentView(event: MouseEvent<HTMLAnchorElement>) {
-  if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-    event.preventDefault();
-  }
-}
+const VIEW_COMMIT_TIMEOUT_MS = 2000;
 
 function NotificationHub() {
   const { lang } = useLanguage();
@@ -74,13 +70,60 @@ function NotificationHub() {
   const workScope = useAdminWorkScope();
   const showWork = workScope !== null && params?.get("view") === "work";
   const t = notificationHubText[lang];
+  const committedView = useRef(showWork);
+  const pendingView = useRef<{ href: string; work: boolean; timeout: number } | null>(null);
+  const cancelView = useCallback(() => {
+    if (!pendingView.current) return;
+    window.clearTimeout(pendingView.current.timeout);
+    pendingView.current = null;
+  }, []);
+
+  useEffect(() => {
+    committedView.current = showWork;
+    if (workScope === null || pendingView.current?.work === showWork) cancelView();
+  }, [cancelView, showWork, workScope]);
+
+  useEffect(() => {
+    window.addEventListener("popstate", cancelView);
+    return () => {
+      window.removeEventListener("popstate", cancelView);
+      cancelView();
+    };
+  }, [cancelView]);
+
+  function switchView(event: MouseEvent<HTMLAnchorElement>, work: boolean) {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const href = event.currentTarget.href;
+    const from = window.location.href;
+    if (new URL(href).pathname !== window.location.pathname) return;
+    event.preventDefault();
+    if (pendingView.current?.href === href) return;
+    const urlShowsWork = new URL(from).searchParams.get("view") === "work";
+    if (showWork === work && urlShowsWork === work) return;
+    cancelView();
+
+    pendingView.current = { href, work, timeout: window.setTimeout(() => {
+      pendingView.current = null;
+      // Reuse the entry created by pushState. A later navigation owns any other URL.
+      if (window.location.href === href) {
+        if (committedView.current !== work) window.location.replace(href);
+      }
+      else if (window.location.href === from) window.location.assign(href);
+    }, VIEW_COMMIT_TIMEOUT_MS) };
+    // These two views use the same mounted route. Avoid a server component request from an older PWA shell.
+    try {
+      window.history.pushState(null, "", href);
+    } catch {
+      cancelView();
+      window.location.assign(href);
+    }
+  }
 
   return <Container>
     {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
-      {/* A document navigation lets an already-open PWA load the current deployment's app shell. */}
-      <a href={notificationWorkHref} aria-current={showWork ? "page" : undefined} onClick={showWork ? keepCurrentView : undefined}
+      <a href={notificationWorkHref} aria-current={showWork ? "page" : undefined} onClick={event => switchView(event, true)}
         style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</a>
-      <a href="/notifications" aria-current={showWork ? undefined : "page"} onClick={showWork ? undefined : keepCurrentView}
+      <a href="/notifications" aria-current={showWork ? undefined : "page"} onClick={event => switchView(event, false)}
         style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</a>
     </nav>}
     {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
