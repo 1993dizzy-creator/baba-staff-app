@@ -14,6 +14,7 @@ import {
   shiftLedgerMonth,
   type BreakdownChange,
   type DashboardLedgerData,
+  MISSING_MEMO_PREFIX,
 } from "@/lib/ledger/dashboard-report";
 import { ledgerMonthHref, selectedLedgerMonth } from "@/lib/ledger/month-query";
 import {
@@ -755,7 +756,8 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
         empty={label("비교 가능한 마감 보유금 없음", "Chưa có số dư đã chốt để so sánh")} />
     </div> : null}
 
-    {sheet === "profit" ? <OperatingProfitSheet copy={copy} lang={lang} statusNote={profitNote} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close} /> : null}
+    {sheet === "profit" ? <OperatingProfitSheet copy={copy} lang={lang} statusNote={profitNote} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close}
+      otherIncome={data.otherIncomeBreakdown} detailEmoji={detailEmoji} month={month} /> : null}
 
     {sheet === "bep" || sheet === "bepMonthly" ? <BarSheet kind="full" compact trapFocus title={sheet === "bep" ? dailyBepLabel : label("월간 추정 BEP 달성률", "Tỷ lệ đạt BEP ước tính tháng")} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
       <BepDetail lang={lang} month={month} progress={bepProgress} reference={bepReference} monthlyOpen={sheet === "bepMonthly"} />
@@ -883,10 +885,13 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   </>;
 }
 
-function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapshot, returnFocusRef, onClose }: {
+function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapshot, returnFocusRef, onClose, otherIncome, detailEmoji, month }: {
   copy: DashboardText;
   lang: "ko" | "vi";
   statusNote: string;
+  otherIncome?: DashboardLedgerData["otherIncomeBreakdown"];
+  detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>;
+  month: string;
   operatingResult: ProvisionalOperatingProfit;
   snapshot?: NonNullable<DashboardLedgerData["accrual"]>["close"];
   returnFocusRef: RefObject<HTMLButtonElement | null>;
@@ -909,6 +914,14 @@ function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapsho
   const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
   const profit = operatingResult.operatingProfit;
   const expense = operatingResult.provisionalExpense;
+  // Display only: the costs added on top of the ledger, already inside provisionalExpense.
+  const additionalCost = operatingResult.payrollAdjustment === null ? null : operatingResult.payrollAdjustment + (operatingResult.estimatedCardFee ?? 0);
+  // Estimated payroll vs finalized payroll not yet booked in the ledger.
+  const payrollLineLabel = payroll.status === "predicted" ? label("예상 인건비 (미확정)", "Chi phí lương dự kiến (chưa chốt)")
+    : payroll.status === "finalized" ? label("확정 인건비 미반영분", "Chi phí lương đã chốt chưa ghi sổ")
+      : payroll.status === "review_required" ? (payroll.batchStatus === "completed" ? label("확정 인건비 미반영분 · 검토 필요", "Chi phí lương đã chốt chưa ghi sổ · cần kiểm tra")
+        : label("예상 인건비 (미확정) · 검토 필요", "Chi phí lương dự kiến (chưa chốt) · cần kiểm tra")) : copy.payrollAdjustment;
+  const otherIncomeGap = otherIncome && Math.abs(otherIncome.difference) >= 0.0005 ? otherIncome.difference : 0;
   const payrollEstimated = payroll.status === "predicted" || (payroll.status === "review_required" && payroll.batchStatus !== "completed");
   // Cost status shown on the summary; the formula stays the existing provisional operating profit.
   const costStatus = [
@@ -924,31 +937,81 @@ function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapsho
       tone={profit === null || profit === 0 ? undefined : profit > 0 ? "up" : "down"} note={profit === null ? undefined : statusNote || undefined} />
     <div className={styles.sheetRows}>
       <SummaryRow label={label("판매매출", "Doanh thu bán hàng")} value={exactMoney(operatingResult.recognizedRevenue - operatingResult.otherIncome)} />
-      <SummaryRow label={copy.otherIncome} value={exactMoney(operatingResult.otherIncome)} />
+      <OtherIncomeDetails copy={copy} lang={lang} amount={operatingResult.otherIncome} breakdown={otherIncome} detailEmoji={detailEmoji} month={month} />
       <SummaryRow label={label("총비용", "Tổng chi phí")} value={expense === null ? copy.needsCheck : signedMoney(-expense)} tone={expense === null ? "warn" : "down"} />
     </div>
     {costStatus.length ? <p className={styles.sheetNote}>{costStatus.join(" · ")}</p> : null}
     {payrollNote ? <p className={styles.sheetWarning}>{payrollNote}</p> : null}
     {cardStatus === "past_unconfirmed" ? <p className={styles.sheetWarning}>{copy.cardFeePendingNote}</p> : null}
     {operatingResult.cardAttributionAdjustment === null ? <p className={styles.sheetWarning}>{copy.cardAttributionUnavailable}</p> : null}
+    {otherIncomeGap ? <p className={styles.sheetWarning} role="status">{label("기타수입 구성 합계와 손익 반영액 차이 ", "Chênh lệch giữa cơ cấu và thu nhập khác đã ghi nhận ") + signedMoney(otherIncomeGap)}</p> : null}
     <SheetDetails summary={label("상세 산출 근거", "Cơ sở tính chi tiết")}>
-      <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
+      <h3 className={styles.sheetSubTitle}>{label("① 현재 장부 기준", "① Theo sổ hiện tại")}</h3>
       <div className={styles.comparisonList}>
-        {snapshot ? <ReportValue label={copy.closedProfit(snapshot.revision)} amount={snapshot.snapshotOperatingProfit} /> : null}
         <ReportValue label={copy.accrualSales} amount={operatingResult.recognizedRevenue - operatingResult.otherIncome} />
         <ReportValue label={copy.otherIncome} amount={operatingResult.otherIncome} />
         <ReportValue label={copy.ledgerExpense} amount={operatingResult.bookedExpense} expense />
         {operatingResult.cardAttributionAdjustment ? <ReportValue label={copy.cardAttribution} amount={operatingResult.cardAttributionAdjustment} expense /> : null}
-        <ReportValue label={copy.currentSalesProfit} amount={operatingResult.salesLedgerProfit} fallback={copy.needsCheck} />
         <ReportValue label={copy.currentLedgerProfit} amount={operatingResult.ledgerProfit} fallback={copy.needsCheck} total />
-        <ReportValue label={`${copy.payrollCompanyTotal} · ${payrollBasis}${payroll.reviewCount ? ` (${payroll.reviewCount})` : ""}`} amount={payroll.amount} fallback={payrollLabel} />
-        <ReportValue label={copy.payrollRecognized} amount={payroll.recognizedAmount} fallback={copy.needsCheck} />
-        <ReportValue label={`+ ${copy.payrollAdjustment}`} amount={operatingResult.payrollAdjustment} fallback={payrollLabel} expense />
-        <ReportValue label={`+ ${copy.cardFeeEstimate}`} amount={operatingResult.estimatedCardFee} fallback={cardLabel} expense />
-        <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={copy.needsCheck} total expense />
       </div>
+      <h3 className={styles.sheetSubTitle}>{label("② 추가 반영 비용", "② Chi phí tính thêm")}</h3>
+      <div className={styles.comparisonList}>
+        <ReportValue label={`+ ${payrollLineLabel}`} amount={operatingResult.payrollAdjustment} fallback={payrollLabel} expense />
+        <ReportValue label={`+ ${copy.cardFeeEstimate}`} amount={operatingResult.estimatedCardFee} fallback={cardLabel} expense />
+        <ReportValue label={label("추가 반영 비용 합계", "Tổng chi phí tính thêm")} amount={additionalCost} fallback={copy.needsCheck} total expense />
+      </div>
+      <h3 className={styles.sheetSubTitle}>{label("③ 최종 관리용 손익", "③ Lợi nhuận quản trị cuối cùng")}</h3>
+      <div className={styles.comparisonList}>
+        <ReportValue label={copy.currentLedgerProfit} amount={operatingResult.ledgerProfit} fallback={copy.needsCheck} />
+        <ReportValue label={label("− 추가 반영 비용", "− Chi phí tính thêm")} amount={additionalCost} fallback={copy.needsCheck} expense />
+        <ReportValue label={copy.managementProfit} amount={operatingResult.operatingProfit} fallback={copy.needsCheck} total />
+      </div>
+      <SheetDetails summary={label("검산 근거", "Cơ sở đối chiếu")}>
+        <p className={styles.sectionNote}>{snapshot ? `${copy.snapshotNote} ` : ""}{copy.managementNote}</p>
+        <div className={styles.comparisonList}>
+          {snapshot ? <ReportValue label={copy.closedProfit(snapshot.revision)} amount={snapshot.snapshotOperatingProfit} /> : null}
+          <ReportValue label={copy.currentSalesProfit} amount={operatingResult.salesLedgerProfit} fallback={copy.needsCheck} />
+          <ReportValue label={`${copy.payrollCompanyTotal} · ${payrollBasis}${payroll.reviewCount ? ` (${payroll.reviewCount})` : ""}`} amount={payroll.amount} fallback={payrollLabel} />
+          <ReportValue label={copy.payrollRecognized} amount={payroll.recognizedAmount} fallback={copy.needsCheck} />
+          <ReportValue label={copy.provisionalExpense} amount={operatingResult.provisionalExpense} fallback={copy.needsCheck} total expense />
+        </div>
+      </SheetDetails>
     </SheetDetails>
   </BarSheet>;
+}
+
+/** Localized "memo not found" marker; it may follow a child category name ("예금이자 · 적요 미확인 #4"). */
+function otherIncomeDetailName(name: string, lang: "ko" | "vi") {
+  return lang === "vi" && name.includes(MISSING_MEMO_PREFIX) ? name.replace(MISSING_MEMO_PREFIX, "Chưa có diễn giải #") : name;
+}
+
+/** Other income row with its collapsed composition (recognition month, not the cash receipts). */
+function OtherIncomeDetails({ copy, lang, amount, breakdown, detailEmoji, month }: {
+  copy: DashboardText; lang: "ko" | "vi"; amount: number; breakdown?: DashboardLedgerData["otherIncomeBreakdown"];
+  detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>; month: string;
+}) {
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  // Before the sales reclassification the composition total differs from the P&L figure: say so.
+  const title = breakdown?.reclassifiedToSales ? label("기타수입 구성 (매출 재분류 전)", "Cơ cấu thu nhập khác (trước phân loại lại thành doanh thu)") : label("기타수입 구성", "Cơ cấu thu nhập khác");
+  return <details className={styles.sheetRowDetails}>
+    <summary><span className={styles.comparisonName}>{copy.otherIncome}</span><strong className={styles.comparisonAmount}>{exactMoney(amount)}</strong></summary>
+    <div className={styles.sheetRowDetailsBody}>
+      {!breakdown ? <p className={styles.sheetWarning}>{label("기타수입 구성 자료를 불러오지 못했습니다. 합계만 확인할 수 있습니다.", "Không tải được cơ cấu thu nhập khác; chỉ xác nhận được tổng.")}</p>
+        : breakdown.rows.length === 0 && breakdown.originalTotal === 0 && breakdown.reclassifiedToSales === 0
+          ? <p className={styles.sheetNote}>{label("이번 달 기타수입 거래가 없습니다.", "Tháng này không có giao dịch thu nhập khác.")}</p>
+          : <>
+            <BreakdownCard title={title} total={breakdown.originalTotal} rows={breakdown.rows.map(row => ({ ...row, change: { kind: "none" as const },
+                details: row.details.map(detail => ({ ...detail, name: otherIncomeDetailName(detail.name, lang) })) }))}
+              detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={null} month={month} salesReceiptExplanation={undefined} />
+            <div className={styles.comparisonList}>
+              {breakdown.reclassifiedToSales ? <ReportValue label={label("− 매출로 재분류", "− Phân loại lại thành doanh thu")} amount={breakdown.reclassifiedToSales} expense /> : null}
+              <ReportValue label={label("손익 반영 기타수입", "Thu nhập khác ghi nhận vào lãi lỗ")} amount={breakdown.total} total />
+            </div>
+            {breakdown.rowsWithoutDetail > 0 ? <p className={styles.sheetNote}>{label(`${breakdown.rowsWithoutDetail}건은 이번 달 원본 행에서 적요를 찾지 못해 거래번호로만 표시합니다.`,
+              `${breakdown.rowsWithoutDetail} giao dịch không tìm thấy diễn giải trong dữ liệu tháng này; chỉ hiển thị số giao dịch.`)}</p> : null}
+          </>}
+    </div>
+  </details>;
 }
 
 function KpiCard({ label, amount, note, signed, tone = "base", onClick }: {
@@ -1022,6 +1085,8 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
 
 // `expense` colors only the amount of cost rows red; labels stay neutral.
 const bepRate = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 });
+/** BEP-01 approved source (2026-08..11, 120 business days); display text only, not a calculation input. */
+const BEP_SOURCE = { salesVatIncluded: 3_001_754_410 } as const;
 const vatFactor = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 10, maximumFractionDigits: 10 });
 
 function BepProgressCard({ lang, progress, reference, detailLabel, onDetail }: {
@@ -1064,11 +1129,9 @@ function BepDetail({ lang, month, progress, reference, monthlyOpen = false }: {
   const period = label(`${fromYear}년 ${Number(fromMonth)}~${toMonth}월`, `Tháng ${Number(fromMonth)}–${toMonth}/${fromYear}`);
   const referenceNote = reference ? label(`${displayMonth(month, lang)}은 현재 채택 기준과의 참고 비교이며 당시의 실제 BEP가 아닙니다.`, `${displayMonth(month, lang)} chỉ so sánh tham khảo với mức chuẩn hiện hành, không phải BEP thực tế khi đó.`) : null;
   const limits = [
-    label("관리용 추정치이며 정밀 BEP가 아닙니다.", "Đây là ước tính quản trị, không phải BEP chính xác."),
-    label("월 기준은 30일 표준화 값이며 28·29·31일 월에도 바꾸지 않습니다.", "Mục tiêu tháng chuẩn hóa 30 ngày, không đổi theo tháng 28/29/31 ngày."),
-    label("초과 매출은 기준과의 매출 차이이며 이익이 아닙니다.", "Doanh thu vượt chỉ là chênh lệch doanh thu, không phải lợi nhuận."),
-    label(`임대료 ${exactMoney(50_000_000)}는 비용에 포함하고 준비금 ${exactMoney(60_000_000)}은 별도로 두어 이중 반영하지 않습니다.`, `Tiền thuê ${exactMoney(50_000_000)} đã tính vào chi phí; quỹ dự phòng ${exactMoney(60_000_000)} tách riêng, không tính hai lần.`),
-    label("2027년 VAT 변경 시 기준을 다시 검토하며 자동으로 바뀌지 않습니다.", "Khi VAT thay đổi năm 2027 sẽ xem xét lại mức chuẩn; không tự động thay đổi."),
+    label("실제 소비원가가 아닌 장부 기반 관리용 추정치입니다.", "Ước tính quản trị từ sổ sách, không phải giá vốn tiêu hao thực tế."),
+    label(`준비금 월 ${exactMoney(60_000_000)}은 비용이 아니며 임대료 ${exactMoney(50_000_000)}와 중복 반영하지 않습니다.`, `Quỹ dự phòng ${exactMoney(60_000_000)}/tháng không phải chi phí, không tính trùng với tiền thuê ${exactMoney(50_000_000)}.`),
+    label("2027년 VAT 변경 시 다시 검토합니다.", "Sẽ xem xét lại khi VAT thay đổi năm 2027."),
   ];
   return <>
     <SheetHeadline value={exactMoney(policy.dailyTarget)}
@@ -1081,13 +1144,24 @@ function BepDetail({ lang, month, progress, reference, monthlyOpen = false }: {
     </div>
     {referenceNote ? <p className={styles.sheetNote}>{referenceNote}</p> : null}
     <SheetDetails summary={label("상세 계산 근거", "Cơ sở tính chi tiết")}>
-      <AccrualLine label={label("채택일", "Ngày áp dụng")} value={policy.adoptedOn + " · v" + policy.version} />
-      <AccrualLine label={label("산식상 월 BEP", "BEP tháng theo công thức")} value={exactMoney(policy.formulaMonthlyBep)} />
-      <AccrualLine label={label("산식상 일 BEP (30일)", "BEP ngày theo công thức (30 ngày)")} value={exactMoney(policy.formulaDailyBep)} />
-      <AccrualLine label={label("VAT 제외 월 BEP", "BEP tháng chưa gồm VAT")} value={exactMoney(policy.vatExclusiveMonthlyBep)} />
-      <AccrualLine label={label("VAT 포함 환산계수", "Hệ số quy đổi gồm VAT")} value={"× " + vatFactor.format(policy.vatGrossUpFactor)} />
-      <AccrualLine sub label={label("8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "Ước tính VAT hiệu dụng hỗn hợp tháng 8–11 · không phải thuế suất luật định duy nhất")} value="" />
-      <AccrualLine label={label("공헌이익률 산정 기준", "Cơ sở tỷ suất lãi góp")} value={label("VAT 제외 매출", "Doanh thu chưa gồm VAT")} />
+      <h3 className={styles.sheetSubTitle}>{label("산정 출처 (2026년 8~11월 장부)", "Nguồn số liệu (sổ tháng 8–11/2026)")}</h3>
+      <AccrualLine label={label("판매매출 (VAT 포함) · 120영업일", "Doanh thu bán hàng (gồm VAT) · 120 ngày")} value={exactMoney(BEP_SOURCE.salesVatIncluded)} />
+      <AccrualLine label={label("VAT 제외 환산 매출", "Doanh thu quy đổi chưa gồm VAT")} value={"≈ " + exactMoney(Math.round(BEP_SOURCE.salesVatIncluded / policy.vatGrossUpFactor))} />
+      <AccrualLine sub label={label(`VAT 환산계수 × ${vatFactor.format(policy.vatGrossUpFactor)} · 기간 실효 VAT 혼합 추정 (법정 단일세율 아님)`,
+        `Hệ số VAT × ${vatFactor.format(policy.vatGrossUpFactor)} · ước tính VAT hiệu dụng hỗn hợp (không phải thuế suất luật định duy nhất)`)} value="" />
+      <AccrualLine label={label("추정 변동비율 (VAT 제외 매출 대비)", "Tỷ lệ biến phí ước tính (trên doanh thu chưa gồm VAT)")} value={bepRate.format((1 - policy.contributionMarginRate) * 100) + "%"} />
+      <AccrualLine sub label={label("매입 기반 재료비 등 추정치 · 실제 소비원가 아님", "Ước tính từ chi phí mua hàng · không phải giá vốn tiêu hao thực tế")} value="" />
+      <AccrualLine label={label("추정 공헌이익률 (100% − 변동비율)", "Tỷ suất lãi góp ước tính (100% − biến phí)")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
+      <AccrualLine label={label("월 고정·준고정/비정기 비용 예산", "Ngân sách chi phí cố định, bán cố định và không định kỳ/tháng")} value={exactMoney(policy.fixedCostBudget)} />
+      <AccrualLine sub label={label(`11월 인건비(최신)와 8~11월 평균 비용 기준 · 임대료 월 ${exactMoney(50_000_000)} 포함`,
+        `Lương tháng 11 (mới nhất) và chi phí bình quân tháng 8–11 · đã gồm tiền thuê ${exactMoney(50_000_000)}/tháng`)} value="" />
+      <h3 className={styles.sheetSubTitle}>{label("계산 과정", "Các bước tính")}</h3>
+      <AccrualLine label={label("① VAT 제외 월 추정 BEP (비용 예산 ÷ 공헌이익률)", "① BEP tháng ước tính chưa gồm VAT (ngân sách ÷ lãi góp)")} value={exactMoney(policy.vatExclusiveMonthlyBep)} />
+      <AccrualLine sub label={label("공헌이익률 원값 59,6117535% 적용 (표시값은 반올림)", "Dùng tỷ suất gốc 59,6117535% (giá trị hiển thị đã làm tròn)")} value="" />
+      <AccrualLine label={label("② VAT 포함 월 추정 BEP (① × VAT 환산계수)", "② BEP tháng ước tính gồm VAT (① × hệ số VAT)")} value={exactMoney(policy.formulaMonthlyBep)} />
+      <AccrualLine label={label("③ 일 추정 BEP (② ÷ 30일)", "③ BEP ngày ước tính (② ÷ 30 ngày)")} value={exactMoney(policy.formulaDailyBep)} />
+      <AccrualLine strong label={label("④ 관리 기준 (③ 반올림, 일)", "④ Mục tiêu quản trị (làm tròn ③, ngày)")} value={exactMoney(policy.dailyTarget)} />
+      <AccrualLine sub label={label("월 관리 기준 (× 30일)", "Mục tiêu tháng (× 30 ngày)")} value={exactMoney(policy.monthlyTarget)} />
       <ul className={styles.bepLimits}>{limits.map(item => <li key={item}>{item}</li>)}</ul>
     </SheetDetails>
     <SheetDetails open={monthlyOpen} summary={label("월간 달성률 산출 근거", "Cơ sở tỷ lệ đạt tháng")}>
@@ -1116,13 +1190,15 @@ function AverageDailyDetail({ lang, averageDaily, fallback }: {
   // Simple comparison of the existing average with the adopted daily target; never profit.
   const difference = average === null ? null : average - target;
   const rate = difference === null ? null : difference / target * 100;
+  // Display only: whole VND for the average and the gap (internal values and money format unchanged).
+  const wholeDifference = difference === null ? null : Math.round(difference);
   const days = (count: number) => label(count + "일", count + " ngày");
   const basis = !averageDaily ? fallback : [averageDaily.registeredDays === 0
     ? label("완료 일계가 없어 산정할 수 없습니다", "Chưa có ngày đã chốt nên không tính được")
     : label(`완료 일계 ${averageDaily.registeredDays}일 기준`, `Theo ${averageDaily.registeredDays} ngày đã chốt`),
   averageDaily.unregisteredDays > 0 ? label(`미확인 ${averageDaily.unregisteredDays}일 제외`, `Loại ${averageDaily.unregisteredDays} ngày chưa xác nhận`) : null].filter(Boolean).join(" · ");
   return <>
-    <SheetHeadline value={average === null ? "—" : exactMoney(average)} note={basis} />
+    <SheetHeadline value={average === null ? "—" : exactMoney(Math.round(average))} note={basis} />
     <div className={styles.sheetRows}>
       <SummaryRow label={label("POS 누적 매출", "Doanh thu POS lũy kế")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
       <SummaryRow label={label("영업일수", "Số ngày kinh doanh")} value={averageDaily ? days(averageDaily.registeredDays) : "—"} />
@@ -1130,8 +1206,8 @@ function AverageDailyDetail({ lang, averageDaily, fallback }: {
     </div>
     {difference !== null && rate !== null ? <div className={styles.sheetCompare} data-tone={difference > 0 ? "up" : difference < 0 ? "down" : undefined}>
       <span>{label("BEP 대비", "So với BEP")} <strong>{(rate > 0 ? "+" : rate < 0 ? "−" : "") + bepRate.format(Math.abs(rate)) + "%"}</strong></span>
-      <span>{difference > 0 ? label(`일평균 ${exactMoney(difference)} 초과 매출 (이익 아님)`, `Vượt trung bình ${exactMoney(difference)}/ngày (không phải lợi nhuận)`)
-        : difference < 0 ? label(`일평균 ${exactMoney(-difference)} 미달`, `Thiếu trung bình ${exactMoney(-difference)}/ngày`)
+      <span>{difference > 0 ? label(`일평균 ${exactMoney(wholeDifference!)} 초과 매출 (이익 아님)`, `Vượt trung bình ${exactMoney(wholeDifference!)}/ngày (không phải lợi nhuận)`)
+        : difference < 0 ? label(`일평균 ${exactMoney(-wholeDifference!)} 미달`, `Thiếu trung bình ${exactMoney(-wholeDifference!)}/ngày`)
           : label("BEP와 같음", "Bằng BEP")}</span>
     </div> : null}
     <SheetDetails summary={label("집계 기준", "Cơ sở tổng hợp")}>

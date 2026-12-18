@@ -888,6 +888,15 @@ button.chartButton { min-height: 44px; }
 .sheetDetails[open] > summary::before { content: "▾"; }
 .sheetDetailsBody { display: grid; gap: 8px; padding-bottom: 4px; }
 .sheetDetailsBody > .reportCard { margin: 0; }
+/* BEP-02-UI-FIX-2: a summary row that opens its own composition (other income). */
+.sheetRowDetails { border-bottom: 1px solid #eef0f2; }
+.sheetRowDetails > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 6px 0; list-style: none; font-size: 12px; cursor: pointer; }
+.sheetRowDetails > summary::-webkit-details-marker { display: none; }
+.sheetRowDetails > summary > .comparisonName { white-space: normal; overflow-wrap: anywhere; }
+.sheetRowDetails > summary > .comparisonName::after { content: " ▸"; color: #315a86; }
+.sheetRowDetails[open] > summary > .comparisonName::after { content: " ▾"; }
+.sheetRowDetailsBody { display: grid; gap: 6px; padding: 0 0 8px; }
+.sheetRowDetailsBody > .reportCard { margin: 0; }
 @media (min-width: 850px) {
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .waterfall { --plot-height: 165px; grid-template-columns: 48px minmax(0, 1fr); }
