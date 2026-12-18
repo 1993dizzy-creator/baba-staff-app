@@ -30,6 +30,39 @@ const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const dayButton = (dialog, date) => dialog.getByRole("button", { name: date, exact: true });
 const pressed = async button => (await button.getAttribute("aria-pressed")) === "true";
 
+async function checkHolidayRows(list, width, expected) {
+  const rows = await list.getByRole("listitem").evaluateAll(nodes => nodes.map(row => {
+    const [date, name, status] = row.children;
+    const box = row.getBoundingClientRect();
+    const rowStyle = getComputedStyle(row);
+    const nameStyle = getComputedStyle(name);
+    const statusStyle = status && getComputedStyle(status);
+    return {
+      fits: box.left >= 0 && box.right <= innerWidth,
+      layout: [box.height, date.getBoundingClientRect().width, rowStyle.padding, rowStyle.backgroundColor,
+        nameStyle.fontFamily, nameStyle.fontSize, nameStyle.fontWeight, nameStyle.lineHeight],
+      gap: status && Math.round(box.right - status.getBoundingClientRect().right),
+      status: status && [status.offsetWidth, status.offsetHeight, statusStyle.borderRadius,
+        statusStyle.backgroundColor, statusStyle.color, statusStyle.borderColor, statusStyle.fontWeight],
+      label: status?.textContent,
+    };
+  }));
+  assert.equal(await list.evaluate(() => innerWidth), width);
+  assert.ok(rows.length >= 3);
+  for (const row of rows) {
+    assert.equal(row.fits, true);
+    assert.deepEqual(row.layout, rows[0].layout);
+    assert.deepEqual(row.layout.slice(0, 4), [66, 44, "6px 8px", "rgb(255, 255, 255)"]);
+    if (!row.status) continue;
+    assert.equal(row.gap, 8);
+    assert.deepEqual(row.status.slice(0, 3), [54, 44, "10px"]);
+    assert.deepEqual(row.status.slice(3), row.label === "200%"
+      ? ["rgb(17, 24, 39)", "rgb(255, 255, 255)", "rgb(17, 24, 39)", "700"]
+      : ["rgb(255, 255, 255)", "rgb(55, 65, 81)", "rgb(229, 231, 235)", "700"]);
+  }
+  assert.deepEqual(new Set(rows.map(row => row.label)), new Set(expected));
+}
+
 async function run(fn, { lang = "ko", date = "2026-10-31T17:00:00Z", width = 320 } = {}) {
   const { page, close } = await maintenanceFixture("app/(protected)/admin/settings/store/page.tsx", stubs, { css });
   try {
@@ -199,8 +232,19 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
     await run(async ({ page, request, reply, next }) => {
       await request(1, yearUrl(2026));
       await request(2, yearUrl(2027));
-      await reply(1, prepared(2026));
+      const capture = process.env.HOLIDAY_CAPTURE_DIR;
+      await reply(1, { ...prepared(2026), holidays: [
+        { id: 1, holidayDate: "2026-01-01", holidayGroup: "NEW_YEAR", nameKo: "신정",
+          nameVi: "Tết Dương lịch", internalPayMultiplier: null },
+        ...toggleYear(2026, true).holidays,
+      ] });
       await reply(2, missing(2027));
+      const legacy = page.getByTestId("holiday-list");
+      await legacy.waitFor();
+      await checkHolidayRows(legacy, width, ["200%", "X"]);
+      assert.equal(await legacy.getByRole("button").count(), 2);
+      assert.equal(await legacy.locator("[data-premium]").textContent(), "200%");
+      if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-2026.png`) });
       await next.click();
       await page.getByRole("button", { name: lang === "ko" ? "2027년 공휴일 준비" : "Chuẩn bị ngày lễ năm 2027", exact: true }).click();
       const dialog = page.getByRole("dialog");
@@ -244,7 +288,7 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       await dayButton(dialog, "2027-02-05").click();
       await dayButton(dialog, "2027-02-05").click();
       assert.equal(await pressed(multi), false);
-      const capture = process.env.HOLIDAY_CAPTURE_DIR;
+      await checkHolidayRows(premiums.getByRole("list"), width, ["200%", "X"]);
       if (capture) {
         await dialog.getByRole("heading").first().scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(capture, `${lang}-${width}-dates.png`) });
@@ -267,6 +311,7 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       });
       await dialog.waitFor({ state: "detached" });
       const registered = page.getByTestId("baba-holiday-list");
+      await checkHolidayRows(registered, width, ["200%", "X"]);
       const registeredSingle = registered.getByRole("button", { name: /^01\/01/ });
       assert.equal(await pressed(registeredSingle), true);
       assert.equal(await pressed(registered.getByRole("button", { name: /^02\/05/ })), false);
@@ -296,6 +341,25 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       assert.equal(await form.isVisible(), false);
       await registeredSingle.click();
       assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { year: 2027, date: "2027-01-01", selected: false });
+      await reply(5, { ok: true });
+      await request(6, yearUrl(2027));
+      const rows = buildHolidayManifest(2027, "before1", "before");
+      await reply(6, { ...prepared(2027),
+        calendar: { year: 2027, countryCode: "VN", confirmed: true, needsReview: false,
+          babaSelection: { rows, premiumDates: payload.premiumDates.filter(date => date !== "2027-01-01") } },
+        holidays: rows.map((row, id) => ({ id: id + 1, holidayDate: row.date, holidayGroup: row.code,
+          nameKo: row.nameKo, nameVi: row.nameVi, internalPayMultiplier: null })),
+        review: { available: true, reviews: [] },
+      });
+      const official = page.getByTestId("holiday-list");
+      await official.waitFor();
+      await checkHolidayRows(official, width, [undefined]);
+      await checkHolidayRows(registered, width, ["200%", "X"]);
+      if (capture) {
+        await page.screenshot({ path: join(capture, `${lang}-${width}-2027-official.png`) });
+        await registered.getByRole("listitem").first().scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(capture, `${lang}-${width}-2027-baba.png`) });
+      }
     }, { lang, width });
   });
 }

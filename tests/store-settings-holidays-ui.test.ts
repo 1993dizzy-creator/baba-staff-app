@@ -93,19 +93,15 @@ test("top section shows a 'not prepared' notice + prepare button (mutate-gated) 
 test("top section renders the full legal holiday list from the server (MM/DD + localized name) only once calendar exists and holidays is non-empty, no status badge left over from the 202608080003 draft/confirmed concept", () => {
   const fn = holidaysTabFn();
   assert.match(fn, /holidays\.map\(\(holiday\) => \{/);
-  assert.match(fn, /\{monthDay\(holiday\.holidayDate\)\}/);
+  assert.match(fn, /<HolidayRow key=\{holiday.id\} date=\{holiday.holidayDate\}/);
   assert.doesNotMatch(fn, /holidaysStatus|calendar\.status|calendar\?\.status/);
 });
 
-// BABA-STORE-UI-REFINE: the 200% mark moved from a " (200%)" name suffix to an aligned right-hand badge.
-test("effective (200%) holidays render bold with an aligned 200% badge — judged via the shared isBabaPremiumHoliday helper, not re-derived ad hoc", () => {
+test("effective legacy holidays show a read-only 200% status sized like the editable control", () => {
   const fn = holidaysTabFn();
-  assert.match(
-    fn,
-    /const effective = !babaSelection && isBabaPremiumHoliday\(\s*\n\s*holiday,\s*\n\s*groupSizes\.get\(holiday\.holidayGroup\) \?\? 0\s*\n\s*\);/
-  );
-  assert.match(fn, /style=\{effective \? styles\.holidayNameActive : styles\.holidayName\}/);
-  assert.match(fn, /\{effective \? <span style=\{styles\.premiumBadge\} data-premium="">200%<\/span> : null\}/);
+  assert.match(fn, /!babaSelection && isBabaPremiumHoliday\(holiday, groupSize\) \? true : undefined/);
+  assert.match(page, /<span style=\{statusStyle\} data-premium="">\{status\}<\/span>/);
+  assert.match(page, /holidayPayStatus: \{[^}]*width: 54, height: 44/);
 });
 
 test("groupSizes is computed once via countHolidayGroupSizes(holidays) and reused by both the top list and the toggle-active judgement — a single source of truth per render, not two divergent computations", () => {
@@ -140,10 +136,10 @@ test("copy has the not-prepared / prepare-button / November-reminder keys for bo
 
 test("premium toggles are inline, with legacy single dates retaining their effective badge", () => {
   const fn = holidaysTabFn();
-  assert.match(fn, /explicitSelection \|\| \(groupSizes.get\(holiday.holidayGroup\) \?\? 0\) >= 2/);
-  assert.match(fn, /selected=\{holiday.internalPayMultiplier === 2\}/);
+  assert.match(fn, /const canToggle = !babaSelection && \(explicitSelection \|\| groupSize >= 2\)/);
+  assert.match(fn, /canToggle \? holiday.internalPayMultiplier === 2/);
   assert.match(fn, /data-testid="baba-holiday-list"[\s\S]*?toggleBabaPremium\(row.date, !selected\)/);
-  assert.match(page, /\{selected \? "200%" : "X"\}/);
+  assert.match(page, /const status = selected \? "200%" : "X"/);
   assert.doesNotMatch(fn, /holiday-policy-toggle|holiday-policy-body/);
 });
 

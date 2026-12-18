@@ -1270,26 +1270,14 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         ) : holidays.length ? (
           <ul style={styles.holidayList} data-testid="holiday-list">
             {holidays.map((holiday) => {
-              const effective = !babaSelection && isBabaPremiumHoliday(
-                holiday,
-                groupSizes.get(holiday.holidayGroup) ?? 0
-              );
-              if (!babaSelection && (explicitSelection || (groupSizes.get(holiday.holidayGroup) ?? 0) >= 2)) {
-                return <li key={holiday.id}>
-                  <HolidayPayRow date={holiday.holidayDate} name={props.lang === "ko" ? holiday.nameKo : holiday.nameVi}
-                    selected={holiday.internalPayMultiplier === 2} disabled={busyHolidayId !== null || !canMutate}
-                    onToggle={() => void toggleHoliday(holiday)} />
-                </li>;
-              }
-              return (
-                <li key={holiday.id} style={styles.holidayItem}>
-                  <span style={styles.holidayDate}>{monthDay(holiday.holidayDate)}</span>
-                  <span style={effective ? styles.holidayNameActive : styles.holidayName}>
-                    {props.lang === "vi" ? holiday.nameVi : holiday.nameKo}
-                  </span>
-                  {effective ? <span style={styles.premiumBadge} data-premium="">200%</span> : null}
-                </li>
-              );
+              const groupSize = groupSizes.get(holiday.holidayGroup) ?? 0;
+              const canToggle = !babaSelection && (explicitSelection || groupSize >= 2);
+              const selected = canToggle ? holiday.internalPayMultiplier === 2
+                : !babaSelection && isBabaPremiumHoliday(holiday, groupSize) ? true : undefined;
+              return <HolidayRow key={holiday.id} date={holiday.holidayDate}
+                name={props.lang === "ko" ? holiday.nameKo : holiday.nameVi}
+                selected={selected} disabled={busyHolidayId !== null || !canMutate}
+                onToggle={canToggle ? () => void toggleHoliday(holiday) : undefined} />;
             })}
           </ul>
         ) : null}
@@ -1301,11 +1289,9 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
           <ul style={styles.holidayList} data-testid="baba-holiday-list">
             {babaSelection.rows.map(row => {
               const selected = babaSelection.premiumDates.includes(row.date);
-              return <li key={row.date}>
-                <HolidayPayRow date={row.date} name={props.lang === "ko" ? row.nameKo : row.nameVi}
-                  selected={selected} disabled={busyHolidayId !== null || !canMutate}
-                  onToggle={() => void toggleBabaPremium(row.date, !selected)} />
-              </li>;
+              return <HolidayRow key={row.date} date={row.date} name={props.lang === "ko" ? row.nameKo : row.nameVi}
+                selected={selected} disabled={busyHolidayId !== null || !canMutate}
+                onToggle={() => void toggleBabaPremium(row.date, !selected)} />;
             })}
           </ul>
         </section> : null}
@@ -1436,23 +1422,26 @@ function HolidayOfficialReview({ lang, calendar, review, canMutate, onSave }: {
   );
 }
 
-function HolidayPayRow({ date, name, selected, disabled, onToggle }: {
+function HolidayRow({ date, dateLabel = monthDay(date), name, selected, disabled, onToggle }: {
   date: string;
+  dateLabel?: string;
   name: string;
-  selected: boolean;
-  disabled: boolean;
-  onToggle: () => void;
+  selected?: boolean;
+  disabled?: boolean;
+  onToggle?: () => void;
 }) {
+  const status = selected ? "200%" : "X";
+  const statusStyle = { ...styles.holidayToggleButton, ...styles.holidayPayStatus,
+    ...(selected ? styles.holidayToggleButtonActive : null) };
   return (
-    <div style={styles.holidayPayRow}>
-      <span style={styles.holidayDate}>{monthDay(date)}</span>
-      <span>{name}</span>
-      <button type="button" aria-label={`${monthDay(date)} ${name}`} aria-pressed={selected} disabled={disabled}
-        onClick={onToggle} style={{ ...styles.holidayToggleButton, ...styles.holidayPayToggle,
-          ...(selected ? styles.holidayToggleButtonActive : null) }}>
-        {selected ? "200%" : "X"}
-      </button>
-    </div>
+    <li style={styles.holidayRow}>
+      <span style={styles.holidayDate}>{dateLabel}</span>
+      <span style={styles.holidayName}>{name}</span>
+      {onToggle ? (
+        <button type="button" aria-label={`${dateLabel} ${name}`} aria-pressed={selected}
+          disabled={disabled} onClick={onToggle} style={statusStyle}>{status}</button>
+      ) : selected !== undefined ? <span style={statusStyle} data-premium="">{status}</span> : null}
+    </li>
   );
 }
 
@@ -1580,10 +1569,8 @@ function PrepareHolidayYearModal(props: {
           <h3 style={styles.modalSectionTitle}>{ko ? "자동 지정일" : "Ngày được xác định tự động"}</h3>
           <ul style={styles.holidayList}>
             {fixedRows.map((holiday) => (
-            <li key={`${holiday.date}:${holiday.code}`} style={styles.holidayItem}>
-              <span style={styles.holidayDate}>{labelDate(holiday.date)}</span>
-              <span>{props.lang === "vi" ? holiday.nameVi : holiday.nameKo}</span>
-            </li>
+              <HolidayRow key={holiday.date} date={holiday.date} dateLabel={labelDate(holiday.date)}
+                name={ko ? holiday.nameKo : holiday.nameVi} />
             ))}
           </ul>
         </> : null}
@@ -1604,14 +1591,14 @@ function PrepareHolidayYearModal(props: {
             <h3 style={styles.modalSectionTitle}>{ko ? "200% 추가수당 지급 설정" : "Cài đặt phụ cấp nội bộ 200%"}</h3>
             <p style={styles.help}>{ko ? "공식 확정 후 내부 추가수당에 반영됩니다. 법정 지급 의무는 별도로 유지됩니다."
               : "Phụ cấp nội bộ áp dụng sau khi xác nhận chính thức. Nghĩa vụ trả lương theo luật vẫn áp dụng."}</p>
-            <div style={styles.holidaySelectionList}>
+            <ul style={styles.holidayList}>
               {payRows.map(row => {
                 const selected = paidDates.includes(row.date);
-                return <HolidayPayRow key={row.date} date={row.date} name={ko ? row.nameKo : row.nameVi}
+                return <HolidayRow key={row.date} date={row.date} name={ko ? row.nameKo : row.nameVi}
                   selected={selected} disabled={submitting}
                   onToggle={() => setPremiumOverrides(current => ({ ...current, [row.date]: !selected }))} />;
               })}
-            </div>
+            </ul>
           </section>
         ) : null}
 
@@ -2495,13 +2482,14 @@ const styles: Record<string, CSSProperties> = {
     borderRadius: 10,
     overflow: "hidden",
   },
-  holidayItem: {
+  holidayRow: {
     display: "grid",
-    gridTemplateColumns: "44px minmax(0, 1fr) auto",
+    gridTemplateColumns: "44px minmax(0, 1fr) 54px",
     alignItems: "center",
     gap: 8,
-    minHeight: 36,
-    padding: "7px 10px",
+    minHeight: 66,
+    boxSizing: "border-box",
+    padding: "6px 8px",
     background: "#fff",
     fontSize: 13,
   },
@@ -2510,23 +2498,7 @@ const styles: Record<string, CSSProperties> = {
     color: "#b91c1c",
     fontVariantNumeric: "tabular-nums",
   },
-  holidayName: { minWidth: 0, color: "#374151", lineHeight: 1.35 },
-  holidayNameActive: {
-    minWidth: 0,
-    fontWeight: 800,
-    color: "#111827",
-    lineHeight: 1.35,
-  },
-  premiumBadge: {
-    gridColumn: 3,
-    padding: "1px 7px",
-    borderRadius: 999,
-    background: "#111827",
-    color: "#fff",
-    fontSize: 11,
-    fontWeight: 800,
-    whiteSpace: "nowrap",
-  },
+  holidayName: { minWidth: 0, color: "#374151", lineHeight: 1.35, overflowWrap: "anywhere" },
   groupHeading: {
     margin: 0,
     fontSize: 12.5,
@@ -2561,12 +2533,10 @@ const styles: Record<string, CSSProperties> = {
   holidayBanners: { display: "grid", gap: 8, marginBottom: 12 },
   holidayReviewDetails: { display: "grid", gap: 8, overflowWrap: "anywhere" },
   holidayReviewField: { display: "grid", gap: 4, minWidth: 0 },
-  holidaySelectionList: { display: "grid", gap: 4 },
-  holidayPayRow: {
-    display: "grid", gridTemplateColumns: "auto minmax(0, 1fr) auto", alignItems: "center", gap: 8,
-    minHeight: 44, borderBottom: "1px solid #e5e7eb", padding: "4px 2px",
+  holidayPayStatus: {
+    display: "grid", placeItems: "center", boxSizing: "border-box",
+    width: 54, height: 44, padding: 0, fontFamily: "inherit", lineHeight: 1,
   },
-  holidayPayToggle: { minWidth: 54, minHeight: 44, padding: "0 8px" },
   holidayDateChoices: { display: "grid", gap: 8, margin: "12px 0", minWidth: 0 },
   holidayDayGrid: { display: "flex", flexWrap: "wrap", gap: 6 },
   holidayDayButton: {
