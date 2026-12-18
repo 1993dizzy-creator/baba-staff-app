@@ -12,8 +12,6 @@ import type { WorkDetail } from "@/lib/auth/work-summary-details";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
 import { canAccessAdmin, getUser, isAdmin } from "@/lib/supabase/auth";
 import { notificationHubText } from "@/lib/text/notifications";
-import { holidayGenerationHoldText } from "@/lib/text/work-banner";
-import { holidayGenerationHeld } from "@/lib/store-settings/holidays-data";
 import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
 import { WorkDetailLine, WorkDetailMore } from "./WorkDetailLine";
 import styles from "./WorkBanner.module.css";
@@ -85,7 +83,6 @@ const summaryCopy = {
     holiday: "공휴일 미준비",
     holidayReview: "공휴일 공식 발표 확인 필요",
     holidayDifference: "공휴일 공식 발표와 날짜 불일치",
-    holidayHold: "생성 보류",
     readOnly: "조회 전용",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
@@ -108,7 +105,6 @@ const summaryCopy = {
     holiday: "Chưa chuẩn bị ngày lễ",
     holidayReview: "Cần xác minh công bố ngày lễ",
     holidayDifference: "Ngày lễ khác với công bố chính thức",
-    holidayHold: "Tạm hoãn tạo lịch",
     readOnly: "Chỉ xem",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
@@ -325,16 +321,14 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     const holidayReview = holiday && item.holidayReview === true;
     const holidayYear = current ? currentYear : dates.holidayYear;
     const holidayMissing = holiday && item.count > 0 && !holidayReview;
-    const holidayHold = holidayMissing && holidayGenerationHeld(holidayYear ?? 0);
     const href = holiday ? `/admin/settings/store?tab=holidays&year=${holidayYear}` : links[key];
     const showDetails = hub && !holiday && item.count > 0 && href;
     return { key, href, work: {
-      kind: item.count === 0 || holidayHold ? "info" : "pending",
+      kind: item.count === 0 || holidayMissing && holidayReadOnly ? "info" : "pending",
       title: holidayMissing
-        ? `${title} · ${holidayYear}${holidayHold ? ` · ${status.holidayHold}` : ""}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
+        ? `${title} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
         : holidayReview ? `${item.holidayDifference ? status.holidayDifference : status.holidayReview} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
       count: item.count, countSuffix: status.units[holiday ? "holidays" : key],
-      description: holidayHold ? holidayGenerationHoldText[lang] : undefined,
       details: showDetails ? <>
         {item.items ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
           : detailCopy[lang].detailError}

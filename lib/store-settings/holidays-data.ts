@@ -55,10 +55,6 @@ export const NATIONAL_DAY_ADJACENT_HOLIDAY_NAME = {
 
 export const FIRST_EXPLICIT_HOLIDAY_YEAR = 2027;
 
-export function holidayGenerationHeld(year: number) {
-  return year === 2027;
-}
-
 export function buildHolidayManifest(year: number, tetOption?: TetOption, nationalDayOption?: NationalDayOption) {
   const choices = getVietnamHolidayChoices(year);
   const rows = FIXED_HOLIDAY_DEFINITIONS.flatMap(({ code, nameKo, nameVi, monthDay, effectiveFrom }) => {

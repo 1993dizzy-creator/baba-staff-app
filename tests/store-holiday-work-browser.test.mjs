@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
-import { holidayGenerationHoldText } from "../lib/text/work-banner.ts";
 
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
 const stubs = {
@@ -84,21 +83,26 @@ for (const lang of ["ko", "vi"]) {
       await frame();
       assert.equal(await count(), 3);
       assert.equal(await page.getByRole("dialog").count(), 0);
-      const prepare = page.getByRole("button", { name: lang === "ko" ? "공휴일 미리보기" : "Xem trước ngày lễ", exact: true });
-      assert.equal(await prepare.getAttribute("aria-describedby"), await page.getByText(holidayGenerationHoldText[lang], { exact: true }).getAttribute("id"));
+      const prepare = page.getByRole("button", { name: lang === "ko" ? "2027년 공휴일 준비" : "Chuẩn bị ngày lễ năm 2027", exact: true });
       await prepare.click();
       const dialog = page.getByRole("dialog");
-      await dialog.getByText(holidayGenerationHoldText[lang], { exact: true }).waitFor();
+      await dialog.waitFor();
       const tet = dialog.getByRole("button").filter({ hasText: /02\/05.*02\/09/ });
       await tet.click();
       await dialog.getByRole("button", { name: lang === "ko" ? "09/01 + 09/02" : "01/09 + 02/09", exact: true }).click();
       assert.equal(await dialog.getByRole("listitem").count(), 13);
-      assert.equal(await dialog.getByRole("button", { name: lang === "ko" ? "준비 완료" : "Hoàn tất chuẩn bị", exact: true }).isDisabled(), true);
+      const submit = dialog.getByRole("button", { name: lang === "ko" ? "준비 완료" : "Hoàn tất chuẩn bị", exact: true });
+      assert.equal(await submit.isEnabled(), true);
       assert.equal(await count(), 3);
       assert.equal(await page.getByText("Stale year", { exact: true }).count(), 0);
       const box = await banner.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= 320);
       assert.equal(await page.getByText(lang === "ko" ? /아직 2027년 공휴일이 준비되지/ : /Chưa chuẩn bị ngày lễ năm 2027/).count(), 0);
+      await submit.click();
+      assert.deepEqual(await request(3, storeUrl + "/holidays/prepare-year", "POST"),
+        { year: 2027, tetOption: "before1", nationalDayOption: "before" });
+      await reply(3, { ok: false, code: "SCHEMA_UNAVAILABLE" }, 503);
+      await dialog.getByText(lang === "ko" ? /운영 DB 적용 후/ : /sau khi cập nhật cơ sở dữ liệu/).waitFor();
     }, { lang });
   });
 }
@@ -146,7 +150,7 @@ test("malformed and failed reads stay unavailable; year and account round trips 
     assert.equal(await banner.count(), 0);
     assert.equal(await reminder.locator(".actions button").count(), 0);
     await next.click();
-    assert.equal(await page.getByRole("button", { name: "공휴일 미리보기", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "2027년 공휴일 준비", exact: true }).count(), 0);
     assert.equal(await count(), 7);
   });
 });

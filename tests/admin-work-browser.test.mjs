@@ -356,7 +356,7 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
   } finally { await close(); }
 });
 
-test("holiday HOLD has a neutral icon and is excluded from the actionable count at 320px", options, async () => {
+test("holiday preparation remains accessible by role and outside the work-type count at 320px", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     await page.setViewportSize({ width: 320, height: 780 });
@@ -369,17 +369,15 @@ test("holiday HOLD has a neutral icon and is excluded from the actionable count 
       await settleSummary(page, 0, actor, [...Array(3).fill(readOnly ? "forbidden" : 0), 1]);
       if (!readOnly) await settle(page, 0, 0);
       const href = '/admin/settings/store?tab=holidays&year=2027';
-      const panel = page.locator('[data-work-banner="info"]')
+      const panel = page.locator(`[data-work-banner="${readOnly ? "info" : "pending"}"]`)
         .filter({ has: page.locator(`a[href="${href}"]`) });
       const link = panel.getByRole("link");
       await panel.locator("button[aria-expanded=false]").click();
       await link.waitFor();
       assert.equal(await link.getAttribute("data-prefetch"), "false");
       assert.equal(await panel.getByRole("button").count(), 1);
-      assert.match(await panel.locator("strong").innerText(), lang === "ko" ? /생성 보류/ : /Tạm hoãn tạo lịch/);
-      assert.match(await panel.innerText(), lang === "ko" ? /실제 생성을 보류/ : /Tạm hoãn tạo lịch/);
+      assert.match(await panel.locator("strong").innerText(), lang === "ko" ? /공휴일 미준비 · 2027/ : /Chưa chuẩn bị ngày lễ · 2027/);
       assert.equal((await panel.innerText()).includes(lang === "ko" ? "조회 전용" : "Chỉ xem"), readOnly);
-      assert.equal(await panel.locator(":scope > svg").evaluate(node => getComputedStyle(node).color), "rgb(55, 65, 81)");
       await page.getByText(lang === "ko" ? "처리 필요 확인 · 0개 유형" : "Đã xác nhận cần xử lý · 0 loại").waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       if (process.env.ADMIN_WORK_CAPTURE_DIR) {
@@ -395,7 +393,7 @@ test("current holiday notices and the seasonal next-year link reuse one summary 
   const actor = { id: 1, role: "owner", part: "kitchen" };
   try {
     for (const [date, lang, flag, text, next] of [
-      ["2027-01-15", "ko", {}, "공휴일 미준비 · 2027 · 생성 보류", "out-of-season"],
+      ["2027-01-15", "ko", {}, "공휴일 미준비 · 2027", "out-of-season"],
       ["2027-06-15", "vi", { holidayReview: true }, "Cần xác minh công bố ngày lễ · 2027", "out-of-season"],
       ["2027-11-15", "ko", { holidayReview: true, holidayDifference: true }, "공휴일 공식 발표와 날짜 불일치 · 2027", 1],
     ]) {
