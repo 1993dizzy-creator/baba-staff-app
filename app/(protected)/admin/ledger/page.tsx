@@ -980,13 +980,19 @@ function OperatingProfitSheet({ copy, lang, statusNote, operatingResult, snapsho
   </BarSheet>;
 }
 
+/** Localized "memo not found" marker; it may follow a child category name ("예금이자 · 적요 미확인 #4"). */
+function otherIncomeDetailName(name: string, lang: "ko" | "vi") {
+  return lang === "vi" && name.includes(MISSING_MEMO_PREFIX) ? name.replace(MISSING_MEMO_PREFIX, "Chưa có diễn giải #") : name;
+}
+
 /** Other income row with its collapsed composition (recognition month, not the cash receipts). */
 function OtherIncomeDetails({ copy, lang, amount, breakdown, detailEmoji, month }: {
   copy: DashboardText; lang: "ko" | "vi"; amount: number; breakdown?: DashboardLedgerData["otherIncomeBreakdown"];
   detailEmoji: ReturnType<typeof buildDashboardDetailEmoji>; month: string;
 }) {
   const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
-  const title = label("기타수입 구성", "Cơ cấu thu nhập khác");
+  // Before the sales reclassification the composition total differs from the P&L figure: say so.
+  const title = breakdown?.reclassifiedToSales ? label("기타수입 구성 (매출 재분류 전)", "Cơ cấu thu nhập khác (trước phân loại lại thành doanh thu)") : label("기타수입 구성", "Cơ cấu thu nhập khác");
   return <details className={styles.sheetRowDetails}>
     <summary><span className={styles.comparisonName}>{copy.otherIncome}</span><strong className={styles.comparisonAmount}>{exactMoney(amount)}</strong></summary>
     <div className={styles.sheetRowDetailsBody}>
@@ -995,7 +1001,7 @@ function OtherIncomeDetails({ copy, lang, amount, breakdown, detailEmoji, month 
           ? <p className={styles.sheetNote}>{label("이번 달 기타수입 거래가 없습니다.", "Tháng này không có giao dịch thu nhập khác.")}</p>
           : <>
             <BreakdownCard title={title} total={breakdown.originalTotal} rows={breakdown.rows.map(row => ({ ...row, change: { kind: "none" as const },
-                details: row.details.map(detail => lang === "vi" && detail.name.startsWith(MISSING_MEMO_PREFIX) ? { ...detail, name: "Chưa có diễn giải #" + detail.name.slice(MISSING_MEMO_PREFIX.length) } : detail) }))}
+                details: row.details.map(detail => ({ ...detail, name: otherIncomeDetailName(detail.name, lang) })) }))}
               detailEmoji={detailEmoji} lang={lang} empty={copy.empty} newLabel={copy.newItem} change={null} month={month} salesReceiptExplanation={undefined} />
             <div className={styles.comparisonList}>
               {breakdown.reclassifiedToSales ? <ReportValue label={label("− 매출로 재분류", "− Phân loại lại thành doanh thu")} amount={breakdown.reclassifiedToSales} expense /> : null}

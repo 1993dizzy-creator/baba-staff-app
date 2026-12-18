@@ -271,8 +271,11 @@ export function buildOtherIncomeBreakdown({ categories, rows, detailRows, month,
   const detailById = new Map(detailRows.filter(row => row.type === "income").map(row => [String(row.id), row]));
   // Details carry the P&L row's own amount and category; the loaded row only adds the memo.
   // A row whose memo is not loaded is listed by its transaction number, never with a made-up memo.
-  const missing = incomeRows.filter(row => !detailById.has(String(row.id)));
-  const details = incomeRows.map(row => ({ ...(detailById.get(String(row.id)) ?? { id: row.id, type: "income", memo: `${MISSING_MEMO_PREFIX}${row.id}` }),
+  // Also when the loaded row's memo is null, empty or whitespace only.
+  const hasMemo = (row: { id: number | string }) => String(detailById.get(String(row.id))?.memo ?? "").trim() !== "";
+  const missing = incomeRows.filter(row => !hasMemo(row));
+  const details = incomeRows.map(row => ({ ...(detailById.get(String(row.id)) ?? { id: row.id, type: "income" }),
+    ...(hasMemo(row) ? {} : { memo: `${MISSING_MEMO_PREFIX}${row.id}` }),
     amount: row.amount, economic_effect_sign: row.economic_effect_sign, category: { id: row.category_id ?? null }, recognition_month: `${month}-01` }));
   const originalTotal = roundMoney(incomeRows.reduce((sum, row) => sum + transactionAmount(row), 0));
   const reclassified = roundMoney(reclassifiedToSales);

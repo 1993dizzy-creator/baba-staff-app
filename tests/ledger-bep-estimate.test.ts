@@ -100,7 +100,8 @@ const realModules: Record<string, string> = {
 };
 const stubComponent = () => null;
 type Render = (props: Record<string, unknown>) => unknown;
-type PageExports = { Report: Render; BepDetail: Render; AverageDailyDetail: Render; OperatingProfitSheet: Render; text: Record<string, Record<string, string>> };
+type PageExports = { Report: Render; BepDetail: Render; AverageDailyDetail: Render; OperatingProfitSheet: Render; text: Record<string, Record<string, string>>;
+  otherIncomeDetailName: (name: string, lang: "ko" | "vi") => string };
 // Test-only: the sheet state can start open so a sheet renders in static markup (no clicks in SSR).
 const initialSheet: { value: string | null } = { value: null };
 function loadPage(source: string) {
@@ -110,6 +111,7 @@ function loadPage(source: string) {
   const pageCode = ts.transpileModule(patched, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const exportsCode = ["Report = DashboardReport", "BepDetail = BepDetail", "text = text",
+    ...(source.includes("function otherIncomeDetailName") ? ["otherIncomeDetailName = otherIncomeDetailName"] : []),
     ...(source.includes("function AverageDailyDetail") ? ["AverageDailyDetail = AverageDailyDetail"] : []), "OperatingProfitSheet = OperatingProfitSheet"];
   new Function("require", "module", "exports", "__initialSheet", pageCode + "\n" + exportsCode.map(line => "exports." + line + ";").join("\n"))((name: string) => {
     if (name === "react" || name === "react/jsx-runtime") return require(name);
@@ -431,6 +433,42 @@ test("profit sheet other income row: collapsed composition, reclassification, ze
   assert.ok(gap.includes("1건은 이번 달 원본 행에서 적요를 찾지 못해 거래번호로만 표시합니다."));
   const vi = renderDashboard({ sheet: "profit", lang: "vi", payroll: payrollPredicted, data: dashboardData({ otherIncomeBreakdown: breakdown }) as DashboardFixture });
   for (const text of ["Cơ cấu thu nhập khác", "Phân loại lại thành doanh thu", "① Theo sổ hiện tại", "Chi phí lương dự kiến (chưa chốt)"]) assert.ok(vi.includes(text), text);
+});
+
+test("other income memo gaps: missing, null, empty or blank memos all show the transaction no. in KO and VI", () => {
+  const breakdown = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 0, total: 10_000_000,
+    rows: [incomeRow(21, 1_000_000, 11), incomeRow(22, 2_000_000, 11), incomeRow(23, 3_000_000, 10), incomeRow(24, 4_000_000, 10)],
+    detailRows: [{ ...incomeDetail(21, ""), memo: null }, incomeDetail(22, ""), incomeDetail(23, "   ")] });
+  assert.equal(breakdown.rowsWithoutDetail, 4);
+  assert.equal(breakdown.difference, 0);
+  const names = breakdown.rows[0].details.map((row: { name: string }) => row.name).sort();
+  // Child-category rows keep the category name in front of the marker.
+  assert.deepEqual(names, ["예금이자 · 적요 미확인 #21", "예금이자 · 적요 미확인 #22", "적요 미확인 #23", "적요 미확인 #24"]);
+  // Detail rows render only after a category is opened; the shown names come from this mapping.
+  const name = pageModule.exports.otherIncomeDetailName;
+  assert.deepEqual(names.map((value: string) => name(value, "ko")), names);
+  assert.deepEqual(names.map((value: string) => name(value, "vi")),
+    ["예금이자 · Chưa có diễn giải #21", "예금이자 · Chưa có diễn giải #22", "Chưa có diễn giải #23", "Chưa có diễn giải #24"]);
+  assert.equal(name("폐유 판매", "vi"), "폐유 판매");
+  const render = (lang: "ko" | "vi") => renderDashboard({ sheet: "profit", lang, payroll: payrollPredicted,
+    data: dashboardData({ otherIncomeBreakdown: breakdown }) as DashboardFixture });
+  const ko = render("ko");
+  assert.ok(ko.includes("4건은 이번 달 원본 행에서 적요를 찾지 못해 거래번호로만 표시합니다."));
+  assert.ok(render("vi").includes("4 giao dịch không tìm thấy diễn giải"));
+  // No reclassification: plain title.
+  assert.ok(ko.includes(">기타수입 구성<") && !ko.includes("매출 재분류 전"));
+});
+
+test("other income composition title says 'before reclassification' when a sales reclassification is subtracted", () => {
+  const breakdown = buildOtherIncomeBreakdown({ categories: incomeCategories, month: "2026-12", reclassifiedToSales: 2_000_000, total: 10_000_000,
+    rows: [incomeRow(1, 12_000_000, 10)], detailRows: [incomeDetail(1, "단체 대관")] });
+  for (const [lang, title] of [["ko", "기타수입 구성 (매출 재분류 전)"], ["vi", "Cơ cấu thu nhập khác (trước phân loại lại thành doanh thu)"]] as const) {
+    const html = renderDashboard({ sheet: "profit", lang, payroll: payrollPredicted, data: dashboardData({ otherIncomeBreakdown: breakdown }) as DashboardFixture });
+    const card = html.slice(html.indexOf(">" + title + "<"));
+    assert.ok(card.length < html.length, title);
+    // Composition total (before) vs the P&L figure (after) stay distinct.
+    assert.ok(card.indexOf("12.000.000 ₫") < card.indexOf("10.000.000 ₫"));
+  }
 });
 
 test("payroll lines separate estimated from finalized-but-unbooked payroll and never show 0 for unknown values", () => {
