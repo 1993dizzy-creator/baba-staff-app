@@ -9,10 +9,8 @@ import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope }
 import { canManageBarKeeping, normalizeBarPermissionValue } from "@/lib/bar/permissions";
 import { KEEPING_MAX_EXPIRY_DATE, keepingExpiryState } from "@/lib/bar/keeping";
 import type { WorkDetail } from "@/lib/auth/work-summary-details";
-import { isInventoryPart } from "@/lib/inventory/parts";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
-import { inventoryWorkAdminRoles } from "@/lib/sales/inventory-work-status";
-import { canAccessAdmin, getUser, isAdmin, isManage } from "@/lib/supabase/auth";
+import { canAccessAdmin, getUser, isAdmin } from "@/lib/supabase/auth";
 import { notificationHubText } from "@/lib/text/notifications";
 import { holidayGenerationHoldText } from "@/lib/text/work-banner";
 import { holidayGenerationHeld } from "@/lib/store-settings/holidays-data";
@@ -22,20 +20,12 @@ import styles from "./WorkBanner.module.css";
 
 const copy = {
   ko: {
-    directory: "업무 화면에서 확인",
-    description: "아래 업무의 현재 상태는 각 화면에서 확인할 수 있습니다.",
-    pos: "POS 재고 미차감", inventory: "입고 장부 업무", supplier: "거래처 등록대기",
-    sales: "POS 결제·영업 마감", attendance: "근태 확인", extra: "추가근무 확인",
-    employees: "직원 설정 확인", bar: "BAR 키핑 만료", settlement: "거래처 정산",
-    reserves: "준비금 확정대기", payroll: "급여 검토", holidays: "매장설정 → 공휴일 탭",
+    supplier: "거래처 등록대기",
+    reserves: "준비금 확정대기",
   },
   vi: {
-    directory: "Xem tại màn hình nghiệp vụ",
-    description: "Bạn có thể kiểm tra tình trạng hiện tại tại từng màn hình nghiệp vụ.",
-    pos: "POS chưa trừ kho", inventory: "Ghi sổ phiếu nhập kho", supplier: "Nhà cung cấp chờ đăng ký",
-    sales: "Thanh toán POS và chốt ngày", attendance: "Kiểm tra chấm công", extra: "Kiểm tra làm thêm",
-    employees: "Kiểm tra cài đặt nhân viên", bar: "Hạn lưu giữ rượu tại BAR", settlement: "Quyết toán với đối tác",
-    reserves: "Xác nhận khoản dự phòng", payroll: "Kiểm tra lương", holidays: "Cài đặt cửa hàng → Thẻ ngày lễ",
+    supplier: "Nhà cung cấp chờ đăng ký",
+    reserves: "Xác nhận khoản dự phòng",
   },
 } as const;
 
@@ -56,26 +46,14 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
   const user = scope === null ? null : getUser();
   if (scope === null || !user) return null;
 
-  const role = normalizeBarPermissionValue(user.role);
   const admin = isAdmin(user);
-  const posHref = inventoryWorkAdminRoles.some(allowed => allowed === role) ? "/admin/sales"
-    : role === "leader" && isInventoryPart(normalizeBarPermissionValue(user.part)) ? "/admin/sales/monthly" : null;
 
   const links = {
-    pos: posHref,
-    inventory: admin ? "/admin/ledger/entries" : null,
     supplier: admin ? ledgerSettingsHref("partners", "pending") : null,
-    sales: isManage(user) ? "/admin/sales" : null,
-    attendance: admin ? "/admin/payroll/attendance" : null,
-    extra: admin ? "/admin/payroll" : null,
-    employees: admin ? "/admin/users" : null,
     // The existing session returns an active actor without an is_active field.
     // This is link visibility only; the BAR endpoint authorizes every read.
     bar: canManageBarKeeping({ ...user, is_active: true }) ? "/bar/keeping" : null,
-    settlement: admin ? "/admin/ledger/entries" : null,
     reserves: admin ? ledgerSettingsHref("reserves") : null,
-    payroll: admin ? "/admin/payroll" : null,
-    holidays: "/admin/settings/store",
   };
   return <LeavePendingProvider refreshRevision={refreshRevision} includeDetails={hub}>
     <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links}
@@ -85,7 +63,7 @@ export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?
 
 export const notificationWorkHref = "/notifications?view=work";
 
-type WorkLink = Exclude<keyof typeof copy.ko, "directory" | "description">;
+type WorkLink = "supplier" | "reserves" | "bar";
 
 const summaryCopy = {
   ko: {
@@ -417,15 +395,6 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       </Link>
     </section>;
   }
-  const directoryKeys = Object.keys(links) as WorkLink[];
-  const directoryLinks = directoryKeys.flatMap<{ key: string; href: string; title: string }>(key => {
-    if (key === "holidays" && rows.some(row => row?.key === "currentHoliday" && row.href && row.work.count === 1)) return [];
-    const row = rows.find(row => row?.key === key);
-    if (row?.href && row.work.count !== 0) return [];
-    const href = row?.href ?? links[key];
-    return href ? [{ key, href, title: t[key] }] : [];
-  });
-  if (leave?.count === 0) directoryLinks.unshift({ key: "leave", href: "/attendance/leave", title: leave.title });
   return <section aria-labelledby={headingId} className={styles.card}>
     <header className={`${styles.cardHeader} ${styles.hubHeader}`}>
       <h1 id={headingId}>{notificationHubText[lang].work}</h1>
@@ -447,20 +416,5 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       sideAction={row.key !== "holidays" && row.key !== "currentHoliday" ? row.work.sideAction : row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
         {status.open} <span aria-hidden="true">›</span>
       </Link>} />)}
-    {directoryLinks.length > 0 && <WorkBanner
-      kind="info"
-      row
-      lang={lang}
-      title={t.directory}
-      expansion={expansion("directory")}
-      details={<>
-        <p className="m-0 mb-2">{t.description}</p>
-        <ul className="m-0 grid list-none gap-2 p-0 sm:grid-cols-2">
-          {directoryLinks.map(({ key, href, title }) => <li key={key} className="min-w-0">
-            <Link className="block break-words rounded-md px-2 py-1.5 font-semibold underline focus-visible:outline-2" href={href} prefetch={false}>{title}</Link>
-          </li>)}
-        </ul>
-      </>}
-    />}
   </section>;
 }

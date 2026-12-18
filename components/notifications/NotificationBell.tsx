@@ -1,7 +1,6 @@
 "use client";
 
 import { Component, useEffect, useSyncExternalStore, type ReactNode } from "react";
-import Link from "next/link";
 import { useLanguage } from "@/lib/language-context";
 import { notificationText } from "@/lib/text/notifications";
 import { formatUnreadBadge } from "@/lib/notifications/types";
@@ -59,7 +58,8 @@ function Bell() {
     : badge ? `${t.bellLabel} ${badge}` : t.bellLabel;
 
   return (
-    <Link
+    // Enter the center using the current deployment's document, even from an older open app shell.
+    <a
       href="/notifications"
       aria-label={label}
       title={label}
@@ -103,7 +103,7 @@ function Bell() {
           {badge}
         </span>
       ) : null}
-    </Link>
+    </a>
   );
 }
 

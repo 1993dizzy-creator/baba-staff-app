@@ -1,8 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { CSSProperties } from "react";
-import Link from "next/link";
+import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
@@ -63,6 +62,12 @@ export default function NotificationsPage() {
   return <Suspense fallback={null}><NotificationHub /></Suspense>;
 }
 
+function keepCurrentView(event: MouseEvent<HTMLAnchorElement>) {
+  if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+  }
+}
+
 function NotificationHub() {
   const { lang } = useLanguage();
   const params = useSearchParams();
@@ -72,10 +77,11 @@ function NotificationHub() {
 
   return <Container>
     {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
-      <Link href={notificationWorkHref} prefetch={false} aria-current={showWork ? "page" : undefined}
-        style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</Link>
-      <Link href="/notifications" prefetch={false} aria-current={showWork ? undefined : "page"}
-        style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</Link>
+      {/* A document navigation lets an already-open PWA load the current deployment's app shell. */}
+      <a href={notificationWorkHref} aria-current={showWork ? "page" : undefined} onClick={showWork ? keepCurrentView : undefined}
+        style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</a>
+      <a href="/notifications" aria-current={showWork ? undefined : "page"} onClick={showWork ? undefined : keepCurrentView}
+        style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</a>
     </nav>}
     {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
   </Container>;
