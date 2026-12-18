@@ -1,6 +1,7 @@
 import type { AccrualReport } from "./accrual-report";
 import type { SalesReceiptExplanation } from "./card-settlements";
 import type { CardSettlementSource } from "./provisional-operating-profit";
+import type { AverageDailySales } from "./bep-estimate";
 
 export type DashboardCategory = {
   id: number | string;
@@ -77,6 +78,8 @@ export type DashboardLedgerData = {
   insuranceReview?: boolean;
   cardPending?: { monthEnd: number; outstanding: number };
   cashTrend?: Array<{ month: string; balance: number }>;
+  /** BEP-02 display-only POS daily average (registered business days only). */
+  averageDailySales?: AverageDailySales;
   periodAvailable?: boolean;
   cashReport: {
     expenseBreakdown: ExpenseBreakdownRow[];

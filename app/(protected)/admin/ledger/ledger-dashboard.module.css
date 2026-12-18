@@ -857,6 +857,14 @@ button.chartButton { min-height: 44px; }
 .accrualDisclosure > summary { min-height: 36px; padding: 8px 0; cursor: pointer; color: #315a86; font-size: 12px; font-weight: 750; }
 .reportEmphasisRow { padding: 10px 8px; margin-bottom: 7px; border: 0; border-radius: 8px; background: #f2f6fa; }
 .reportEmphasisRow .comparisonAmount { font-size: 15px; }
+/* BEP-02 estimated BEP progress: bar width is capped at 100%, the rate is not. */
+.bepHeadline { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; margin-top: 6px; }
+.bepRate { color: #111827; font-size: clamp(22px, 5vw, 30px); font-weight: 900; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.bepTarget { color: #55677b; font-size: 11px; font-weight: 750; }
+.bepBar { height: 10px; margin: 8px 0 10px; overflow: hidden; border-radius: 999px; background: #e8eef4; }
+.bepBar > span { display: block; height: 100%; max-width: 100%; border-radius: inherit; background: #2f6fb3; }
+.bepBar > span[data-over="true"] { background: #1f8a5b; }
+.bepLimits { display: grid; gap: 6px; margin: 6px 0 0; padding-inline-start: 18px; color: #475569; font-size: 12px; line-height: 1.5; }
 @media (min-width: 850px) {
   .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .waterfall { --plot-height: 165px; grid-template-columns: 48px minmax(0, 1fr); }

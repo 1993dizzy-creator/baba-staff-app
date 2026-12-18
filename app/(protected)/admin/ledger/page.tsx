@@ -26,6 +26,7 @@ import { useLanguage } from "@/lib/language-context";
 import { calculateOperatingResidual } from "@/lib/ledger/operating-residual";
 import { rentText } from "@/lib/ledger/rent-text";
 import { compactLedgerMoney, formatLedgerShare } from "@/lib/ledger/dashboard-money";
+import { buildMonthlyBepProgress, ESTIMATED_BEP_POLICY, isBepReferenceMonth } from "@/lib/ledger/bep-estimate";
 import { CashComparison, Distribution, expenseCategoryColor, MonthlyBalances, Waterfall } from "./DashboardCharts";
 import styles from "./ledger-dashboard.module.css";
 
@@ -507,7 +508,7 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   activeTab: "profit" | "cash";
   setActiveTab: (tab: "profit" | "cash") => void;
 }) {
-  type Sheet = "sales" | "profit" | "funds" | "cash" | "expense" | "income" | "outflow";
+  type Sheet = "sales" | "profit" | "funds" | "cash" | "expense" | "income" | "outflow" | "bep";
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [expenseIndex, setExpenseIndex] = useState(0);
   const [incomeCategory, setIncomeCategory] = useState<number | undefined>();
@@ -528,6 +529,8 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const salesLabel = label("판매매출", "Doanh thu bán hàng");
   const changeLabel = label("자금 증감", "Biến động quỹ");
   const profitLabel = label("관리용 손익", "Lợi nhuận quản trị");
+  const averageDailyLabel = label("POS 평균 일매출", "Doanh thu POS TB/ngày");
+  const dailyBepLabel = label("일일 추정 BEP", "BEP ước tính/ngày");
   const cashDifferenceLabel = label("수입·지출 차액", "Chênh lệch thực thu và thực chi");
   const salesAmount = periodAvailable ? data.summary.salesIncome ?? data.summary.income - data.summary.otherIncome : null;
   const funds = data.accounts.filter(account => account.is_business_fund && account.type !== "card_clearing" && account.code !== "card_clearing");
@@ -539,6 +542,16 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const payrollEstimated = operatingResult.payroll.status === "predicted" ||
     (operatingResult.payroll.status === "review_required" && operatingResult.payroll.batchStatus !== "completed");
   const assetChange = hasFunds ? cashFlow.closingBalance - cashFlow.openingBalance : null;
+  // BEP-02: display-only estimate from the versioned policy; no profit/cash value changes.
+  const averageDaily = periodAvailable ? data.averageDailySales ?? null : null;
+  const bepProgress = periodAvailable ? buildMonthlyBepProgress(salesAmount) : null;
+  const bepReference = isBepReferenceMonth(month);
+  const averageDailyNote = averageDaily === null ? (periodAvailable ? copy.needsCheck : undefined)
+    : averageDaily.registeredDays === 0 ? label("등록 영업일 없음", "Chưa có ngày đã chốt")
+      : [label("완료 일계 " + averageDaily.registeredDays + "일 기준", "Theo " + averageDaily.registeredDays + " ngày đã chốt"),
+        averageDaily.unregisteredDays > 0 ? label("미확인 " + averageDaily.unregisteredDays + "일 제외", "Loại " + averageDaily.unregisteredDays + " ngày chưa xác nhận") : null,
+      ].filter(Boolean).join(" · ");
+  const bepNote = [label("추정 · VAT 포함", "Ước tính · gồm VAT"), bepReference ? label("참고 비교", "Tham khảo") : null].filter(Boolean).join(" · ");
   const compositionLabels = {
     empty: copy.empty, otherLabel: label("나머지 항목", "Các mục còn lại"), moreLabel: label("나머지 항목 보기", "Xem các mục còn lại"),
     signedNote: label("음수 조정의 금액과 부호를 표시합니다.", "Biểu đồ giữ nguyên số tiền và dấu của khoản điều chỉnh âm."),
@@ -622,16 +635,29 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
   const closeCount = activeCloseGroups.reduce((total, group) => total + group.items.length, 0);
   const footer = <button type="button" className={styles.sheetCloseButton} onClick={close}>{copy.close}</button>;
   return <>
-    <section className={styles.kpiGrid} aria-label="KPI">
+    <nav className={styles.tabs} aria-label={label("장부 대시보드", "Bảng điều hành sổ quỹ")}>
+      <button type="button" aria-pressed={activeTab === "profit"} onClick={() => setActiveTab("profit")}>{label("경영 손익", "Kết quả kinh doanh")}</button>
+      <button type="button" aria-pressed={activeTab === "cash"} onClick={() => setActiveTab("cash")}>{label("자금 흐름", "Dòng tiền")}</button>
+    </nav>
+
+    {activeTab === "profit" ? <section className={styles.kpiGrid} aria-label="KPI">
       <KpiCard label={salesLabel} amount={salesAmount} tone="up" onClick={periodAvailable ? event => open("sales", event) : undefined} />
       <KpiCard label={profitLabel} amount={managementProfit} tone="up"
         note={[operatingResult.payroll.status === "loading" ? copy.checking : managementProfit === null ? copy.needsCheck : profitPending ? copy.provisional : null,
           margin === null ? null : label("손익률", "Biên lợi nhuận") + " " + percent].filter(Boolean).join(" · ")}
         onClick={periodAvailable ? event => open("profit", event) : undefined} />
+      <KpiCard label={averageDailyLabel} amount={averageDaily?.average ?? null} tone="up" note={averageDailyNote}
+        onClick={periodAvailable ? event => open("bep", event) : undefined} />
+      <KpiCard label={dailyBepLabel} amount={ESTIMATED_BEP_POLICY.dailyTarget} note={bepNote} onClick={event => open("bep", event)} />
+    </section> : <section className={styles.kpiGrid} aria-label="KPI">
       <KpiCard label={closingLabel} amount={hasFunds ? cashFlow.closingBalance : null} onClick={hasFunds ? event => open("funds", event) : undefined} />
       <KpiCard label={changeLabel} amount={assetChange} tone="up" signed
         note={label("월초 대비", "So với đầu tháng")} onClick={hasFunds ? event => open("cash", event) : undefined} />
-    </section>
+      <KpiCard label={copy.receivedIncome} amount={periodAvailable ? report.kpis.income : null} tone="up"
+        onClick={periodAvailable ? event => { setIncomeCategory(undefined); open("income", event); } : undefined} />
+      <KpiCard label={copy.cashExpense} amount={periodAvailable ? report.kpis.expense : null}
+        onClick={periodAvailable ? event => open("outflow", event) : undefined} />
+    </section>}
 
     {periodAvailable && closeCount > 0 ? <details className={styles.reviewPanel} data-cash-review={cashReview}>
       <summary>
@@ -653,12 +679,9 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
       </div>
     </details> : null}
 
-    <nav className={styles.tabs} aria-label={label("장부 대시보드", "Bảng điều hành sổ quỹ")}>
-      <button type="button" aria-pressed={activeTab === "profit"} onClick={() => setActiveTab("profit")}>{label("경영 손익", "Kết quả kinh doanh")}</button>
-      <button type="button" aria-pressed={activeTab === "cash"} onClick={() => setActiveTab("cash")}>{label("자금 흐름", "Dòng tiền")}</button>
-    </nav>
-
     <div hidden={activeTab !== "profit"} className={styles.tabPanel}>
+      <BepProgressCard lang={lang} progress={bepProgress} reference={bepReference} detailLabel={copy.detail}
+        onDetail={event => open("bep", event)} />
       <div className={styles.charts}>
         <Waterfall title={label("손익 계산", "Diễn biến lợi nhuận")} detail={detail("profit")} estimateLabel={label("예상", "Ước tính")} rows={[
           { label: label("총 발생수입", "Tổng thu nhập dồn tích"), shortLabel: label("총수익", "Tổng thu"), amount: periodAvailable ? operatingResult.recognizedRevenue : null, total: true, tone: periodAvailable && operatingResult.recognizedRevenue > 0 ? "up" : undefined },
@@ -730,6 +753,9 @@ function DashboardReport({ detailEmoji, copy, lang, fundsMode, data, report, mon
 
     {sheet === "profit" ? <OperatingProfitSheet copy={copy} operatingResult={operatingResult} snapshot={accrual?.close} returnFocusRef={returnFocusRef} onClose={close} /> : null}
 
+    {sheet === "bep" ? <BarSheet kind="full" compact trapFocus title={label("추정 BEP 산정 근거", "Cơ sở BEP ước tính")} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
+      <BepDetail lang={lang} month={month} progress={bepProgress} averageDaily={averageDaily} reference={bepReference} />
+    </BarSheet> : null}
     {sheet === "sales" ? <BarSheet kind="full" compact trapFocus title={salesLabel} closeLabel={copy.close} returnFocusRef={returnFocusRef} onClose={close} footer={footer}>
       <ReportValue label={salesLabel} amount={salesAmount} emphasis />
       <ReportValue label={label("POS 판매매출", "Doanh thu bán hàng POS")} amount={data.salesBreakdown?.pos ?? null} />
@@ -937,6 +963,94 @@ function OperatingResidualCard({ month, lang, operatingProfit }: { month: string
 }
 
 // `expense` colors only the amount of cost rows red; labels stay neutral.
+const bepRate = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 2 });
+const vatFactor = new Intl.NumberFormat("vi-VN", { minimumFractionDigits: 10, maximumFractionDigits: 10 });
+
+function BepProgressCard({ lang, progress, reference, detailLabel, onDetail }: {
+  lang: "ko" | "vi"; progress: ReturnType<typeof buildMonthlyBepProgress>; reference: boolean; detailLabel: string;
+  onDetail: (event: MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  const over = progress !== null && progress.excess > 0;
+  return <section className={styles.reportCard} data-bep-progress>
+    <div className={styles.sectionHeader}>
+      <h2 className={styles.sectionTitle}>{label("월간 추정 BEP 달성률", "Tỷ lệ đạt BEP ước tính tháng")}</h2>
+      <button type="button" className={styles.kpiDetailButton} aria-haspopup="dialog" onClick={onDetail}>{detailLabel} ›</button>
+    </div>
+    <div className={styles.bepHeadline}>
+      <strong className={styles.bepRate}>{progress === null ? "—" : formatLedgerShare(progress.rate)}</strong>
+      <span className={styles.bepTarget}>{label("월 관리 기준", "Mục tiêu tháng")} {compactLedgerMoney(ESTIMATED_BEP_POLICY.monthlyTarget)}</span>
+    </div>
+    <div className={styles.bepBar} role="progressbar" aria-label={label("월간 추정 BEP 달성률", "Tỷ lệ đạt BEP ước tính tháng")}
+      aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress === null ? undefined : Math.round(progress.barPercent * 100) / 100}
+      aria-valuetext={progress === null ? "—" : formatLedgerShare(progress.rate)}>
+      <span data-over={over ? "true" : undefined} style={{ width: (progress?.barPercent ?? 0) + "%" }} />
+    </div>
+    <ReportValue label={label("누적 판매매출 (VAT 포함)", "Doanh thu bán hàng lũy kế (gồm VAT)")} amount={progress?.sales ?? null} />
+    {over ? <ReportValue label={label("초과 매출 (이익 아님)", "Doanh thu vượt mục tiêu (không phải lợi nhuận)")} amount={progress.excess} />
+      : <ReportValue label={label("잔여 매출", "Doanh thu còn thiếu")} amount={progress?.remaining ?? null} />}
+    <p className={styles.chartNote}>{[
+      label("판매매출 ÷ ", "Doanh thu bán hàng ÷ ") + exactMoney(ESTIMATED_BEP_POLICY.monthlyTarget) + label(" (30일 표준화)", " (chuẩn hóa 30 ngày)"),
+      reference ? label("현재 채택 기준의 참고 비교", "So sánh tham khảo theo mức chuẩn hiện hành") : null,
+    ].filter(Boolean).join(" · ")}</p>
+  </section>;
+}
+
+function BepDetail({ lang, month, progress, averageDaily, reference }: {
+  lang: "ko" | "vi"; month: string; progress: ReturnType<typeof buildMonthlyBepProgress>;
+  averageDaily: DashboardLedgerData["averageDailySales"] | null; reference: boolean;
+}) {
+  const label = (ko: string, vi: string) => lang === "ko" ? ko : vi;
+  const policy = ESTIMATED_BEP_POLICY;
+  const [fromYear, fromMonth] = policy.periodFrom.split("-");
+  const toMonth = Number(policy.periodTo.slice(5));
+  const period = label(`${fromYear}년 ${Number(fromMonth)}~${toMonth}월`, `Tháng ${Number(fromMonth)}–${toMonth}/${fromYear}`);
+  const limits = [
+    label("관리용 추정치이며 정밀 BEP가 아닙니다.", "Đây là ước tính quản trị, không phải BEP chính xác."),
+    label("월 기준은 30일 표준화 값이며 28·29·31일 월에도 바꾸지 않습니다.", "Mục tiêu tháng chuẩn hóa 30 ngày, không đổi theo tháng 28/29/31 ngày."),
+    label("달성률은 장부 판매매출(VAT 포함) 기준이며 실제 수입·기타수입·투자금·카드 정산대금·준비금은 제외합니다.", "Tỷ lệ đạt dựa trên doanh thu bán hàng trong sổ (gồm VAT), không gồm thực thu, thu nhập khác, vốn đầu tư, tiền đối soát thẻ và quỹ dự phòng."),
+    label("초과 매출은 기준과의 매출 차이이며 이익이 아닙니다.", "Doanh thu vượt chỉ là chênh lệch doanh thu, không phải lợi nhuận."),
+    label("POS 평균 일매출은 POS 일계가 등록된 완료 영업일(03:00 ICT 기준)만 사용합니다. 진행 중인 오늘, 등록되지 않은 날(매출 0·휴점·누락 구분 불가), 수기·재분류·정정 매출은 제외하며 일수를 추정하지 않습니다.", "Doanh thu POS TB/ngày chỉ dùng các ngày kinh doanh đã chốt có sổ POS (mốc 03:00 ICT). Không gồm hôm nay đang bán, ngày chưa có sổ (không phân biệt được 0 doanh thu, nghỉ hay thiếu dữ liệu) và doanh thu nhập tay, phân loại lại, điều chỉnh; không ước lượng số ngày."),
+    label(`임대료 ${exactMoney(50_000_000)}는 비용에 포함하고 준비금 ${exactMoney(60_000_000)}은 별도로 두어 이중 반영하지 않습니다.`, `Tiền thuê ${exactMoney(50_000_000)} đã tính vào chi phí; quỹ dự phòng ${exactMoney(60_000_000)} tách riêng, không tính hai lần.`),
+    label("2027년 VAT 변경 시 기준을 다시 검토하며 자동으로 바뀌지 않습니다.", "Khi VAT thay đổi năm 2027 sẽ xem xét lại mức chuẩn; không tự động thay đổi."),
+    reference ? label(`${displayMonth(month, lang)}은 현재 채택 기준과의 참고 비교이며 당시의 실제 BEP가 아닙니다.`, `${displayMonth(month, lang)} chỉ so sánh tham khảo với mức chuẩn hiện hành, không phải BEP thực tế khi đó.`) : null,
+  ].filter(Boolean);
+  return <>
+    <ReportValue label={label("일일 추정 BEP (관리 기준, VAT 포함)", "BEP ước tính/ngày (mục tiêu quản trị, gồm VAT)")} amount={policy.dailyTarget} emphasis />
+    <ReportValue label={label("월간 관리 기준 (30일 표준화)", "Mục tiêu tháng (chuẩn hóa 30 ngày)")} amount={policy.monthlyTarget} />
+    <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("산정 근거", "Cơ sở tính")}</h2>
+      <AccrualLine label={label("기준 기간", "Kỳ dữ liệu")} value={period} />
+      <AccrualLine label={label("채택일", "Ngày áp dụng")} value={policy.adoptedOn + " · v" + policy.version} />
+      <AccrualLine label={label("산식상 월 BEP", "BEP tháng theo công thức")} value={exactMoney(policy.formulaMonthlyBep)} />
+      <AccrualLine label={label("산식상 일 BEP (30일)", "BEP ngày theo công thức (30 ngày)")} value={exactMoney(policy.formulaDailyBep)} />
+      <AccrualLine label={label("VAT 제외 월 BEP", "BEP tháng chưa gồm VAT")} value={exactMoney(policy.vatExclusiveMonthlyBep)} />
+      <AccrualLine label={label("VAT 포함 환산계수", "Hệ số quy đổi gồm VAT")} value={"× " + vatFactor.format(policy.vatGrossUpFactor)} />
+      <AccrualLine sub label={label("8~11월 실효 VAT 혼합 추정 · 법정 단일세율 아님", "Ước tính VAT hiệu dụng hỗn hợp tháng 8–11 · không phải thuế suất luật định duy nhất")} value="" />
+      <AccrualLine label={label("추정 공헌이익률 (VAT 제외 매출 기준)", "Tỷ suất lãi góp ước tính (trên doanh thu chưa gồm VAT)")} value={bepRate.format(policy.contributionMarginRate * 100) + "%"} />
+      <AccrualLine label={label("월 고정·준고정/비정기비 예산", "Ngân sách chi phí cố định, bán cố định và không định kỳ/tháng")} value={exactMoney(policy.fixedCostBudget)} />
+    </section>
+    <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("이번 달 기준 비교", "So sánh tháng này")}</h2>
+      <AccrualLine label={label("누적 판매매출 (VAT 포함)", "Doanh thu bán hàng lũy kế (gồm VAT)")} value={progress === null ? "—" : exactMoney(progress.sales)} />
+      <AccrualLine label={label("달성률", "Tỷ lệ đạt")} value={progress === null ? "—" : formatLedgerShare(progress.rate)} strong />
+      {progress !== null && progress.excess > 0
+        ? <AccrualLine label={label("초과 매출 (이익 아님)", "Doanh thu vượt (không phải lợi nhuận)")} value={exactMoney(progress.excess)} />
+        : <AccrualLine label={label("잔여 매출", "Doanh thu còn thiếu")} value={progress === null ? "—" : exactMoney(progress.remaining)} />}
+      <AccrualLine label={label("POS 평균 일매출 (완료 일계 기준)", "Doanh thu POS TB/ngày (theo ngày đã chốt)")} value={averageDaily?.average == null ? "—" : exactMoney(averageDaily.average)} strong />
+      <AccrualLine sub label={label("POS 일계 매출 합계", "Tổng doanh thu sổ POS")} value={averageDaily ? exactMoney(averageDaily.sales) : "—"} />
+      <AccrualLine sub label={label("POS 일계 등록 영업일", "Ngày đã chốt có sổ POS")} value={averageDaily ? label(averageDaily.registeredDays + "일", averageDaily.registeredDays + " ngày") : "—"} />
+      <AccrualLine sub label={label("경과한 완료 영업일", "Ngày kinh doanh đã qua")} value={averageDaily ? label(averageDaily.completedDays + "일", averageDaily.completedDays + " ngày") : "—"} />
+      <AccrualLine sub tone={averageDaily && averageDaily.unregisteredDays > 0 ? "warn" : undefined}
+        label={label("미확인 영업일 (분모 제외)", "Ngày chưa xác nhận (không tính)")} value={averageDaily ? label(averageDaily.unregisteredDays + "일", averageDaily.unregisteredDays + " ngày") : "—"} />
+    </section>
+    <section className={styles.reportCard}>
+      <h2 className={styles.sectionTitle}>{label("추정 한계", "Giới hạn ước tính")}</h2>
+      <ul className={styles.bepLimits}>{limits.map(item => <li key={item}>{item}</li>)}</ul>
+    </section>
+  </>;
+}
+
 function ReportValue({ label, amount, expense = false, fallback = "-", total = false, emphasis = false }: { label: string; amount: number | null; expense?: boolean; fallback?: string; total?: boolean; emphasis?: boolean }) {
   return <div className={`${styles.comparisonRow} ${styles.reportValueRow} ${total ? styles.reportTotalRow : ""} ${emphasis ? styles.reportEmphasisRow : ""}`}><span className={styles.comparisonName}>{label}</span><strong className={`${styles.comparisonAmount} ${amount === null ? styles.reportPending : expense ? styles.expenseAmount : ""}`}>{amount === null ? fallback : exactMoney(amount)}</strong></div>;
 }
