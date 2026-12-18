@@ -38,8 +38,8 @@ export const notificationText = {
       },
       hint: {
         checking: "이 기기의 푸시 알림 상태를 확인하고 있습니다.",
-        on: "앱을 닫아도 이 기기로 업무 알림을 받습니다. 잠금화면에는 일반 안내 문구만 표시됩니다.",
-        off: "켜면 앱을 닫아도 이 기기로 업무 알림을 받습니다. 로그아웃하면 자동으로 꺼집니다.",
+        on: "앱을 닫아도 받습니다. 잠금화면에는 일반 안내만 표시됩니다.",
+        off: "켜면 앱을 닫아도 받습니다. 로그아웃하면 꺼집니다.",
         unsupported: "이 브라우저는 백그라운드 푸시 알림을 지원하지 않습니다. 앱 안의 알림은 그대로 사용할 수 있습니다.",
         needs_install: "iPhone·iPad는 Safari 공유 메뉴의 '홈 화면에 추가'로 설치한 BABA 앱에서만 켤 수 있습니다(iOS 16.4 이상).",
         denied: "알림 권한이 거부되어 있습니다. 기기 또는 브라우저 설정에서 BABA 알림을 허용한 뒤 다시 시도해주세요.",
@@ -86,8 +86,8 @@ export const notificationText = {
       },
       hint: {
         checking: "Đang kiểm tra trạng thái thông báo đẩy của thiết bị này.",
-        on: "Thiết bị này nhận thông báo công việc cả khi đã đóng ứng dụng. Màn hình khóa chỉ hiện nội dung chung.",
-        off: "Bật để nhận thông báo công việc cả khi đã đóng ứng dụng. Đăng xuất sẽ tự động tắt.",
+        on: "Vẫn nhận khi đóng ứng dụng. Màn hình khóa chỉ hiện nội dung chung.",
+        off: "Bật để nhận khi đóng ứng dụng. Tự tắt khi đăng xuất.",
         unsupported: "Trình duyệt này không hỗ trợ thông báo đẩy nền. Vẫn dùng được thông báo trong ứng dụng.",
         needs_install: "Trên iPhone/iPad chỉ bật được trong ứng dụng BABA đã thêm bằng 'Thêm vào MH chính' trong menu chia sẻ Safari (iOS 16.4 trở lên).",
         denied: "Quyền thông báo đang bị từ chối. Hãy cho phép thông báo BABA trong cài đặt thiết bị/trình duyệt rồi thử lại.",

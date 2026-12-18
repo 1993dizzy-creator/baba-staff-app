@@ -7,6 +7,7 @@ import { readCachedUserKey } from "@/lib/notifications/client";
 import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import PushDevicePreferences from "./PushDevicePreferences";
 import { NotificationSwitch } from "./NotificationSwitch";
+import PushWorkIcon from "./PushWorkIcon";
 import {
   currentPermission,
   detectPushSupport,
@@ -104,7 +105,7 @@ function Panel() {
     <section style={styles.card} data-testid="push-device-panel" data-state={state} aria-live="polite">
       <details ref={detailsRef} onToggle={event => { if (event.currentTarget.open) setOpenedScope(scope); }}>
         <summary style={styles.summary}>
-          <span style={styles.title}>{t.title}</span>
+          <span style={styles.title}><PushWorkIcon />{t.title}</span>
           {" · "}
           <span style={attention ? styles.statusAttention : undefined}>
             {lang === "ko" ? "기기 전체 " : "Toàn thiết bị "}{t.state[state]}
@@ -144,7 +145,7 @@ const styles = {
     position: "relative", background: "#fff", border: "1px solid #d8dce3", borderRadius: 12, marginBottom: 12, minWidth: 0,
   },
   summary: { boxSizing: "border-box", minHeight: 48, padding: "13px 70px 10px 12px", borderRadius: 12, fontSize: 13, lineHeight: 1.5, color: "#475569", cursor: "pointer", overflowWrap: "anywhere" },
-  title: { fontWeight: 750, color: "#111827" },
+  title: { display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 750, color: "#111827" },
   statusAttention: { color: "#92400e", fontWeight: 650 },
   details: { borderTop: "1px solid #e2e8f0", padding: "4px 12px 10px" },
   deviceSwitch: { position: "absolute", top: 6, insetInlineEnd: 12 },
