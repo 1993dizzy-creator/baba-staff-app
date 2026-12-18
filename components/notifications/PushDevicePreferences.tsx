@@ -5,11 +5,12 @@ import { readWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { requestPushDevicePreferences, type PushDevicePreference } from "@/lib/notifications/push-client";
 import { notificationSettingsText } from "@/lib/text/notifications";
 import { NotificationSwitch } from "./NotificationSwitch";
+import PushWorkIcon from "./PushWorkIcon";
 
 const copy = {
   ko: {
-    title: "이 기기의 유형별 수신 설정",
-    hint: "실제 수신에는 기기 푸시와 해당 유형의 매장 정책이 모두 켜져 있어야 합니다.",
+    title: "유형별 푸시",
+    hint: "기기 푸시와 매장 정책이 모두 켜져야 받습니다.",
     loading: "수신 대상을 확인하고 있습니다.",
     unavailable: "기기별 Push 설정을 준비 중입니다.",
     empty: "이 기기에 설정할 Push 수신 대상이 없습니다.",
@@ -22,8 +23,8 @@ const copy = {
     off: "꺼짐",
   },
   vi: {
-    title: "Cài đặt nhận theo loại trên thiết bị này",
-    hint: "Chỉ nhận khi thiết bị bật thông báo đẩy và cửa hàng cho phép loại đó.",
+    title: "Thông báo đẩy theo loại",
+    hint: "Chỉ nhận khi thiết bị bật và cửa hàng cho phép.",
     loading: "Đang kiểm tra loại thông báo được nhận.",
     unavailable: "Đang chuẩn bị cài đặt thông báo đẩy theo thiết bị.",
     empty: "Bạn không được chỉ định nhận loại thông báo đẩy nào.",
@@ -94,7 +95,10 @@ export default function PushDevicePreferences({ lang, scope }: { lang: "ko" | "v
         const label = notificationSettingsText[lang].typeNames[item.code] ?? item.code;
         const on = item.allowed && item.enabled;
         return <li className="flex min-w-0 items-center justify-between gap-2 border-b border-slate-200 py-2" key={item.code}>
-          <span className="min-w-0 break-words">{label}{!item.allowed && <small className="block text-slate-600">{t.policyOff}</small>}</span>
+          <div className="flex min-w-0 items-start gap-2">
+            <PushWorkIcon code={item.code} />
+            <span className="min-w-0 break-words">{label}{!item.allowed && <small className="block text-slate-600">{t.policyOff}</small>}</span>
+          </div>
           <NotificationSwitch on={on} aria-label={label} data-type={item.code}
             title={!item.allowed ? t.policyOff : on ? t.on : t.off}
             disabled={!item.allowed || busy || state !== "ready"} onClick={() => void save(item)} />
