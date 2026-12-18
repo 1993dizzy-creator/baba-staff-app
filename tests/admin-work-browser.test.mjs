@@ -157,24 +157,25 @@ test("hub hides stale leave work on mutation, account round trips, scope denial 
   } finally { await close(); }
 });
 
-test("hub links respect role and part and summary only reads on valid work entries", options, async () => {
+test("hub has no generic directory, and summary only reads on valid work entries", options, async () => {
   const { page, close } = await dashboardFixture();
   try {
     await open(page, { id: 3, role: "manager", part: "bar" }, "ko", true);
     const region = page.getByRole("region", { name: "업무 현황" });
-    const expand = region.getByRole("button");
-    const urls = () => region.getByRole("link").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
-    await expand.click();
-    assert.deepEqual(await urls(), ["/admin/sales", "/admin/sales", "/admin/settings/store"]);
-    await setActor(page, { id: 4, role: "leader", part: "bar" });
-    await expand.click();
-    assert.deepEqual(await urls(), ["/admin/sales/monthly", "/bar/keeping", "/admin/settings/store"]);
-    await setActor(page, { id: 4, role: "leader", part: "kitchen" });
-    await expand.click();
-    assert.deepEqual(await urls(), ["/admin/sales/monthly", "/admin/settings/store"]);
-    await setActor(page, { id: 4, role: "leader", part: "cleaning" });
-    await expand.click();
-    assert.deepEqual(await urls(), ["/admin/settings/store"]);
+    for (const [index, actor] of [
+      { id: 3, role: "manager", part: "bar" },
+      { id: 4, role: "leader", part: "bar" },
+      { id: 4, role: "leader", part: "kitchen" },
+      { id: 4, role: "leader", part: "cleaning" },
+    ].entries()) {
+      await setActor(page, actor);
+      await page.waitForFunction(({ url, count }) =>
+        window.qa.requests.filter(row => row.url.split("?")[0] === url).length === count,
+      { url: summaryUrl, count: index + 1 });
+      await region.getByRole("heading", { name: "업무 현황" }).waitFor();
+      assert.equal(await region.getByRole("button", { name: /업무 화면에서 확인/ }).count(), 0);
+      assert.equal(await region.getByRole("link").count(), 0);
+    }
     await setActor(page, { id: 4, role: "staff", part: "bar" });
     await region.waitFor({ state: "hidden" });
     await page.getByRole("heading", { name: "알림", exact: true }).waitFor();

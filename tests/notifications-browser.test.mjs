@@ -204,21 +204,24 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           assert.equal(leaveReads, leaveAtMain + 1);
           assert.equal(await page.locator(`a[href="${leaveDetail}"]`).count(), 1);
           assert.equal(await page.getByTestId('notification-badge').textContent(), '35');
-          await region.getByRole('button', { name: lang === 'ko' ? /업무 화면에서 확인/ : /Xem tại màn hình nghiệp vụ/ }).click();
-          assert.equal(await region.getByRole('link').count(), 13);
-          assert.equal(await region.locator('a[href="/admin/sales"]').count(), 2);
-          assert.equal(await region.locator('a[href="/admin/ledger/entries"]').count(), 2);
-          assert.equal(await region.locator('a[href="/admin/users"]').count(), 1);
+          assert.equal(await region.getByRole('button', { name: /업무 화면에서 확인|Xem tại màn hình nghiệp vụ/ }).count(), 0);
+          assert.equal(await region.locator('a[href="/admin/sales"], a[href="/admin/ledger/entries"], a[href="/admin/users"]').count(), 0);
           await fits(page, `work-hub-${lang}`);
           const poll = page.waitForResponse('**/api/notifications/summary');
           await page.clock.fastForward(120_001);
           await poll;
           assert.equal(workReads, 2);
 
+          const documentToken = await page.evaluate(() => {
+            const token = crypto.randomUUID();
+            window.qaNotificationsDocument = token;
+            return token;
+          });
           await historyTab.click();
           await page.waitForURL('**/notifications');
           await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
           await page.locator('main li').first().waitFor();
+          assert.equal(await page.evaluate(() => window.qaNotificationsDocument), documentToken);
           assert.equal(await leave.count(), 0);
           assert.equal(await page.locator('[data-work-banner]').count(), 0);
           await fits(page, `notification-history-${lang}`);
@@ -230,9 +233,13 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           await page.waitForURL('**/notifications?view=work');
           await expand(hold);
           assert.equal(workReads, 3);
+          const bellDocument = page.waitForRequest(request =>
+            request.isNavigationRequest() && new URL(request.url()).pathname === '/notifications');
           await bell(page, lang).click();
+          await bellDocument;
           await page.waitForURL('**/notifications');
           await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
+          await page.locator('main li').first().waitFor();
           assert.equal(workReads, 3);
 
           await page.goto(origin + '/notifications?view=work');
