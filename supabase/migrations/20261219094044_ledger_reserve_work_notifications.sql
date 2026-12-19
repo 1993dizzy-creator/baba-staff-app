@@ -16,23 +16,21 @@ values ('ledger.reserve_allocation_pending',false,true,false,
 insert into notification_private.type_push_areas(type_code,area_code,requires_occurred_at)
 values ('ledger.reserve_allocation_pending','LEDGER',true);
 
--- One row per allocation that was ever evaluated as work. 'disabled' = it became work while the
--- type was OFF (or changed since): never sent later, even after the type is turned ON.
+-- One row per allocation decided as work. 'disabled' = it became work while the type was OFF (or
+-- before its latest policy change): never sent later, even after the type is turned ON.
+-- 'created' keeps the policy revision of that decision; push requires it to be unchanged.
+-- A transient failure leaves no row, so the next sweep retries it.
 create table notification_private.reserve_work_occurrences (
   allocation_id bigint primary key,
   occurred_at timestamptz not null,
   state text not null check (state in ('disabled','created')),
+  policy_revision integer,
   notification_id bigint references notification_private.notifications(id),
-  recorded_at timestamptz not null default now()
+  recorded_at timestamptz not null default now(),
+  constraint reserve_work_occurrences_created_check check (state <> 'created' or policy_revision is not null)
 );
 alter table notification_private.reserve_work_occurrences enable row level security;
 revoke all on notification_private.reserve_work_occurrences from public,anon,authenticated,service_role;
-
--- Existing work at install is never sent, whenever the type is turned ON later.
-insert into notification_private.reserve_work_occurrences(allocation_id,occurred_at,state)
-select s.id,now(),'disabled' from public.ledger_reserve_scheduled_allocations s
-join public.ledger_reserve_plans p on p.id = s.reserve_plan_id
-where s.status = 'pending' and p.is_active;
 
 -- Business month of an instant: Vietnam calendar minus the 03:00 business-day boundary
 -- (same rule as getBusinessDate and the reserve RPCs).
@@ -56,17 +54,8 @@ language sql stable set search_path = pg_catalog, public as $$
       and s.scheduled_month <= notification_private.reserve_business_month(now()))
 $$;
 
--- ON now and unchanged since the work occurred (2-minute clock margin, as for the upper switches):
--- work that appeared while OFF, or before any later policy change, is never sent retroactively.
-create function notification_private.reserve_policy_steady(p_since timestamptz, p_push boolean) returns boolean
-language sql stable set search_path = pg_catalog as $$
-  select coalesce(p_since is not null and p.enabled and (not p_push or p.push_enabled is true) and not exists (
-    select 1 from notification_private.policy_audit a
-    where a.type_code = p.type_code and a.changed_at > p_since - interval '2 minutes'), false)
-  from notification_private.policies p
-  where p.type_code = 'ledger.reserve_allocation_pending'
-$$;
-
+-- Push only while the work is still current, recent, and decided under the policy revision that is
+-- still in force (any later policy change, including push OFF -> ON, stops it: same rule as sales).
 create function notification_private.reserve_push_current(p_type text,p_key text,p_subject text,p_at timestamptz)
 returns boolean language sql stable set search_path = pg_catalog, public as $$
   select case when p_type is distinct from 'ledger.reserve_allocation_pending' then true
@@ -74,8 +63,8 @@ returns boolean language sql stable set search_path = pg_catalog, public as $$
       and p_subject ~ '^[1-9][0-9]{0,15}$' and p_key = 'reserve-allocation:' || p_subject
       and notification_private.reserve_work_due(p_subject::bigint)
       and exists (select 1 from notification_private.reserve_work_occurrences o
-        where o.allocation_id = p_subject::bigint and o.state = 'created')
-      and notification_private.reserve_policy_steady(p_at,true)
+        join notification_private.policies p on p.type_code = p_type and p.revision = o.policy_revision
+        where o.allocation_id = p_subject::bigint and o.state = 'created' and o.occurred_at = p_at)
     end
 $$;
 
@@ -91,6 +80,7 @@ declare
   v_event bigint;
   v_state text;
   v_at timestamptz;
+  v_policy record;
   v_name text;
   v_amount text;
   v_result jsonb;
@@ -119,8 +109,11 @@ begin
   if v_state is not null then return jsonb_build_object('status','disabled'); end if;
 
   v_at := greatest(a.created_at, notification_private.reserve_month_due_at(a.scheduled_month));
-  perform 1 from notification_private.policies where type_code = v_type for share nowait;
-  if not notification_private.reserve_policy_steady(v_at,false) then
+  -- Same rule as sales: eligible only if the type was already ON, with no later policy change,
+  -- when the work occurred (the policy row is shared until this decision commits).
+  select enabled,revision,updated_at into v_policy from notification_private.policies
+    where type_code = v_type for share nowait;
+  if not coalesce(v_policy.enabled and v_policy.updated_at <= v_at, false) then
     insert into notification_private.reserve_work_occurrences(allocation_id,occurred_at,state)
     values (p_allocation_id,v_at,'disabled') on conflict (allocation_id) do nothing;
     return jsonb_build_object('status','disabled');
@@ -128,8 +121,8 @@ begin
   perform 1 from notification_private.push_scopes where code in ('ALL','LEDGER') order by code for share nowait;
 
   -- Recorded before the upsert: the push enqueue trigger (same statement) checks this row.
-  insert into notification_private.reserve_work_occurrences(allocation_id,occurred_at,state)
-  values (p_allocation_id,v_at,'created');
+  insert into notification_private.reserve_work_occurrences(allocation_id,occurred_at,state,policy_revision)
+  values (p_allocation_id,v_at,'created',v_policy.revision);
   v_name := left(coalesce(regexp_replace(nullif(btrim(a.name),''),'[[:cntrl:]]',' ','g'),'#' || p_allocation_id),60);
   v_amount := to_char(round(a.planned_amount),'FM999,999,999,999,990');
   v_result := public.notification_upsert_v2(v_type,v_key,jsonb_build_object(
@@ -141,10 +134,18 @@ begin
     'subjectType','reserve_allocation','subjectId',p_allocation_id::text,
     'href','/admin/ledger/settings?tab=reserves'
   ),v_at);
-  update notification_private.reserve_work_occurrences
-  set state = case when v_result->>'status' in ('created','observed') then 'created' else 'disabled' end,
-      notification_id = case when v_result->>'status' in ('created','observed') then (v_result->>'id')::bigint end
-  where allocation_id = p_allocation_id;
+  if v_result->>'status' in ('created','observed') then
+    update notification_private.reserve_work_occurrences set notification_id = (v_result->>'id')::bigint
+    where allocation_id = p_allocation_id;
+  elsif v_result->>'status' = 'disabled' then
+    -- Policy OFF: final.
+    update notification_private.reserve_work_occurrences set state = 'disabled', policy_revision = null
+    where allocation_id = p_allocation_id;
+  else
+    -- Any other answer is not a decision: no record, the next sweep retries.
+    delete from notification_private.reserve_work_occurrences where allocation_id = p_allocation_id;
+    return v_result || jsonb_build_object('retry',true);
+  end if;
   return v_result;
 exception when lock_not_available then
   return jsonb_build_object('status','busy');
@@ -176,22 +177,37 @@ language sql stable security definer set search_path = pg_catalog, public as $$
     from (select id from due union select id from stale) x),'[]'::jsonb))
 $$;
 
+-- Work already due at install is never sent, whenever the type is turned ON later. Future-month
+-- allocations are not stamped: they notify normally when their business month begins.
+insert into notification_private.reserve_work_occurrences(allocation_id,occurred_at,state)
+select s.id,now(),'disabled' from public.ledger_reserve_scheduled_allocations s
+join public.ledger_reserve_plans p on p.id = s.reserve_plan_id
+where s.status = 'pending' and p.is_active
+  and s.scheduled_month <= notification_private.reserve_business_month(now());
+
+-- Pre-send check (claim -> send window), with the same upper-switch protection as sales:
+-- ALL and LEDGER ON with the generations the row was enqueued under, no upper change since the work
+-- occurred, still recent, plus type, recipient, device and open-work checks.
 create function public.notification_reserve_push_ready_v1(p_delivery_id bigint,p_claim_token uuid) returns jsonb
 language sql stable security definer set search_path = pg_catalog, public as $$
   select jsonb_build_object('send',exists (
     select 1 from notification_private.push_deliveries d
-    join notification_private.notifications n on n.id = d.notification_id
+    join notification_private.notifications n on n.id = d.notification_id and n.status = 'open'
     join notification_private.types t on t.code = n.type_code
     join notification_private.policies p on p.type_code = n.type_code
     join notification_private.push_subscriptions s on s.id = d.subscription_id
+      and s.status = 'active' and s.user_id = d.user_id and s.expires_at > now()
+    join notification_private.push_scopes ga on ga.code = 'ALL' and ga.push_enabled and ga.off_generation = d.scope_all_generation
+    join notification_private.push_scopes sa on sa.code = 'LEDGER' and sa.push_enabled and sa.off_generation = d.scope_area_generation
     left join notification_private.push_devices dv on dv.device_hash = s.device_hash
     cross join lateral notification_private.actor(d.user_id) a
     where d.id = p_delivery_id and d.claim_token = p_claim_token and d.status = 'sending'
-      and d.expires_at > now() + interval '5 seconds' and n.status = 'open'
-      and n.type_code = 'ledger.reserve_allocation_pending' and s.status = 'active'
-      and s.user_id = d.user_id and s.expires_at > now() and dv.retired_at is null
-      and not coalesce(dv.generation > s.device_generation and dv.user_id is distinct from s.user_id,false)
+      and d.scope_area_code = 'LEDGER' and d.expires_at > now() + interval '5 seconds'
+      and n.type_code = 'ledger.reserve_allocation_pending'
+      and dv.retired_at is null and not coalesce(dv.generation > s.device_generation and dv.user_id is distinct from s.user_id,false)
       and notification_private.can_push(t.access_roles,p.enabled,p.push_enabled,p.rules,a.id,a.role,a.part)
+      and n.occurred_at > now() - interval '1 hour'
+      and notification_private.push_scopes_steady_since('LEDGER',n.occurred_at)
       and notification_private.reserve_push_current(n.type_code,n.dedupe_key,n.subject_id,n.occurred_at)
   ))
 $$;
@@ -261,7 +277,6 @@ $patch$;
 
 revoke all on function notification_private.reserve_business_month(timestamptz),
   notification_private.reserve_month_due_at(date),notification_private.reserve_work_due(bigint),
-  notification_private.reserve_policy_steady(timestamptz,boolean),
   notification_private.reserve_push_current(text,text,text,timestamptz),
   notification_private.resolve_reserve_work()
 from public,anon,authenticated,service_role;

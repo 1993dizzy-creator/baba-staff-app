@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { authorizeCron } from "@/lib/pos/cukcuk/sales-sync-cron-shared";
-import { sweepReserveWork } from "@/lib/notifications/reserve-work";
+import { syncReserveWorkForCron } from "@/lib/notifications/reserve-work";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -43,8 +43,9 @@ export async function GET(req: Request) {
     if (error) throw error;
     const result = data as { status?: string };
     // 08-C: notify reserve allocations that are due (incl. a future month that just began) and
-    // close notifications whose allocation is no longer pending. Never changes the cron outcome.
-    const notifications = await sweepReserveWork({ deadlineMs: 8000 })
+    // close notifications whose allocation is no longer pending. Sync only (bounded 8 s); push is
+    // sent after the response by the common dispatch. Never changes the cron outcome.
+    const notifications = await syncReserveWorkForCron()
       .catch(() => ({ status: "unavailable" as const }));
     if (result.status !== "ok") {
       // month_closed / forbidden / invalid_month: nothing to do, not a hard failure.
