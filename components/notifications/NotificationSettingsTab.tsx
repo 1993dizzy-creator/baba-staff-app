@@ -360,7 +360,9 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   });
   const allActive = areas.reduce((count, area) => count + area.active, 0);
   const allTotal = areas.reduce((count, area) => count + area.pushTotal, 0);
-  const statusUnknown = saveBlocked || scopeReadFailed || !allScope;
+  const scopeUncertain = saveBlocked || scopeReadFailed;
+  const statusUnknown = scopeUncertain || !allScope;
+  const hasPausedArea = areas.some(({ area, configured }) => configured > 0 && scopeOf(area)?.pushEnabled === false);
   const activeSummary = (active: number, total: number) =>
     t.areaActive.replace("{active}", String(active)).replace("{total}", String(total));
 
@@ -381,6 +383,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   );
   const effectivePush = (type: NotificationTypePolicy, blockers: NotificationPushScope[]) => {
     if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
+    if (scopeUncertain) return t.pushUnknown;
     if (typeof type.pushEnabled !== "boolean") return t.pushPending;
     if (!type.enabled || !type.pushEnabled) return t.pushOff;
     if (statusUnknown || !pushScopes.available) return t.pushUnknown;
@@ -464,15 +467,11 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 </Section> : null}
                 <Section title={t.channels}>
                   <div style={styles.row}>
-                    <label style={styles.checkRow}>
-                      <input
-                        type="checkbox"
-                        style={styles.checkbox}
-                        checked={draft.inAppEnabled}
-                        onChange={(event) => update(type.code, (d) => ({ ...d, inAppEnabled: event.target.checked }))}
-                      />
-                      {t.inApp}
-                    </label>
+                    <div style={styles.checkRow}>
+                      <NotificationSwitch on={draft.inAppEnabled} aria-label={t.inApp} style={styles.channelSwitch}
+                        onClick={() => update(type.code, (d) => ({ ...d, inAppEnabled: !d.inAppEnabled }))} />
+                      <span>{t.inApp}</span>
+                    </div>
                     {typeof draft.pushEnabled === "boolean" ? (
                       <div style={styles.checkRow}>
                         <NotificationSwitch on={draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
@@ -692,10 +691,18 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
 
   const toggleScope = (scope: NotificationPushScope) =>
     void persist({ kind: "scope", code: scope.code, scope, enabled: !scope.pushEnabled });
+  const scopeDisplay = (scope: NotificationPushScope | undefined) =>
+    statusUnknown || !scope ? "unknown" : String(configuredScopes.has(scope.code) && scope.pushEnabled);
   const scopeSwitch = (code: string, label: string) => {
     const scope = scopeOf(code);
+    if (scopeUncertain) {
+      return (
+        <span role="img" aria-label={`${label} · ${t.pushUnknown}`}
+          data-testid={`push-scope-switch-${code}`} style={styles.scopeUnknown}>—</span>
+      );
+    }
     return (
-      <NotificationSwitch on={scope?.pushEnabled === true} aria-label={label} aria-busy={scopeSaving === code}
+      <NotificationSwitch on={scopeDisplay(scope) === "true"} aria-label={label} aria-busy={scopeSaving === code}
         id={`notification-push-switch-${code}`}
         disabled={!scope || busy || statusUnknown || !configuredScopes.has(scope.code)} data-testid={`push-scope-switch-${code}`}
         onClick={() => { if (scope) toggleScope(scope); }} />
@@ -725,7 +732,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
           <button type="button" style={styles.secondary} disabled={busy} onClick={() => void load()}>{t.retryRead}</button>
         </div>
       ) : null}
-      <div style={styles.card} data-testid="notification-push-all" data-push={allScope ? String(allScope.pushEnabled) : "unknown"}>
+      <div style={styles.card} data-testid="notification-push-all" data-push={scopeDisplay(allScope)}>
         <div style={styles.cardHeader}>
           <div style={styles.headerStatic}>
             <span style={{ ...styles.typeIcon, ...(!allActive ? styles.typeIconOff : null) }} aria-hidden="true"><PushWorkIcon /></span>
@@ -733,7 +740,9 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
               <span style={styles.cardTitle}>{t.allPushTitle}</span>
               <span style={styles.summary}>
                 {statusUnknown ? t.pushUnknown : !configuredScopes.has("ALL") ? t.scopeNoConfigured
-                  : !allScope?.pushEnabled ? t.pushPausedByAll : activeSummary(allActive, allTotal)}
+                  : !allScope?.pushEnabled ? t.pushPausedByAll
+                    : hasPausedArea ? `${activeSummary(allActive, allTotal)} · ${t.pushPausedByArea}`
+                      : activeSummary(allActive, allTotal)}
               </span>
             </span>
           </div>
@@ -756,7 +765,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const label = `${t.areaNames[area] ?? area} ${t.areaPush}`;
         const blockers = configured > 0 && scope ? pausedScopes(scope) : [];
         return (
-          <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scope ? String(scope.pushEnabled) : "unknown"}>
+          <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scopeDisplay(scope)}>
             <div style={styles.cardHeader}>
               <button
                 type="button"
@@ -871,6 +880,7 @@ const styles = {
     padding: "10px 12px", marginBottom: 10, minWidth: 0,
   },
   scopeDetails: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 12px", marginTop: 8 },
+  scopeUnknown: { flexShrink: 0, width: 40, marginLeft: 9, textAlign: "center", fontWeight: 700, color: "#6b7280" },
   cardHeader: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
   headerButton: {
     flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr) 14px", alignItems: "center", gap: 10,

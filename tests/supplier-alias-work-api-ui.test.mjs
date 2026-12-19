@@ -121,7 +121,7 @@ test("B2 settings card is in-app only in Korean and Vietnamese at 320px",{
       await body.getByText(text.inAppOnly,{exact:true}).waitFor();
       assert.equal(await area.getByTestId("push-scope-switch-PARTNER").count(),0);
       assert.equal(await body.getByRole("switch",{name:text.push,exact:true}).count(),0);
-      assert.equal(await body.getByRole("checkbox",{name:text.inApp,exact:true}).count(),1);
+      assert.equal(await body.getByRole("switch",{name:text.inApp,exact:true}).isChecked(),true);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
       if(process.env.SUPPLIER_WORK_QA_ROOT) await page.screenshot({path:`${process.env.SUPPLIER_WORK_QA_ROOT}/settings-${lang}-320.png`});
     }

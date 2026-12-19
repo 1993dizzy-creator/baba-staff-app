@@ -132,8 +132,9 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
         await page.getByText(copy.allPushTitle, { exact: true }).waitFor();
         for (const code of NOTIFICATION_PUSH_AREAS) {
           await area(page, code).getByText(copy.areaNames[code], { exact: true }).waitFor();
-          assert.equal(await scopeSwitch(page, code).isChecked(), true, `${code} saved policy`);
-          assert.equal(await scopeSwitch(page, code).isDisabled(), !['ALL', 'INV'].includes(code));
+          const configured = ['ALL', 'INV'].includes(code);
+          assert.equal(await scopeSwitch(page, code).isChecked(), configured, `${code} displays OFF without configured types`);
+          assert.equal(await scopeSwitch(page, code).isDisabled(), !configured);
         }
         assert.equal(await page.getByTestId(`notification-type-${POS}`).count(), 0, 'area details folded by default');
         assert.match(await area(page, 'INV').getByTestId('notification-area-summary').textContent(), new RegExp(copy.areaActive.replace('{active}', '1').replace('{total}', '1')));
@@ -217,7 +218,10 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
           await page.screenshot({ path: path.join(shots, `no04a-${lang}-390.png`), fullPage: true });
           if (lang === 'ko') {
             await card.getByTestId('notification-details-toggle').click();
-            await card.getByRole('checkbox', { name: copy.inApp }).uncheck();
+            const inAppSwitch = card.getByRole('switch', { name: copy.inApp, exact: true });
+            assert.equal(await inAppSwitch.isChecked(), true);
+            await inAppSwitch.click();
+            assert.equal(await inAppSwitch.isChecked(), false);
             await card.getByRole('button', { name: copy.save, exact: true }).click();
             await card.getByText(copy.saved).waitFor();
             assert.equal((await policyDb()).in_app_enabled, false);
