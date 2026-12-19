@@ -83,7 +83,7 @@ const sameSettings = (a: Draft | undefined, b: Draft | undefined) =>
 
 type SaveTarget = { kind: "type"; code: string; draft: Draft }
   | { kind: "scope"; code: string; scope: NotificationPushScope; enabled: boolean };
-type MessageKey = Exclude<keyof typeof notificationSettingsText.ko, "typeNames" | "typeTriggers" | "areaNames">;
+type MessageKey = Exclude<keyof typeof notificationSettingsText.ko, "typeNames" | "typeTriggers" | "areaNames" | "groupHelp">;
 type SaveMessage = { ok: boolean; key: MessageKey };
 type PendingSave = { target: SaveTarget; outcome: "accepted" | "conflict" | "unknown" };
 const toggle = (list: string[], value: string) => (list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
@@ -414,6 +414,19 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const inAppDelivery = readIssue || awaitingRevision ? t.deliveryUnknown
           : !type.enabled || !type.inAppEnabled ? t.inAppOff
             : type.matchedUserIds.length ? t.inAppOn : t.inAppNoRecipients;
+        // Upper pause as seen from the switch the admin is looking at (the draft): only the SAVED upper
+        // policy counts (pausedScopes), never the switch shown OFF because no type is configured yet, so a
+        // new type-level Push setting is never blocked. The stored type value is left untouched.
+        const draftBlockers = draft.enabled && draft.pushEnabled === true && area && !isInAppOnlyNotification(type.code)
+          ? pausedScopes(scopeOf(area)) : [];
+        const pushPaused = draftBlockers.length > 0;
+        const pushExceptions: string[] = [t.pushUnknown, t.unmappedNote, t.pushNoRecipients];
+        const channelNotes = readIssue || awaitingRevision ? [t.deliveryUnknown]
+          : !draft.enabled ? []
+            : [
+              ...(draft.inAppEnabled && inAppDelivery === t.inAppNoRecipients ? [t.inAppNoRecipients] : []),
+              ...(draft.pushEnabled === true && !pushPaused && pushExceptions.includes(delivery) ? [delivery] : []),
+            ];
         const conditions = [
           ...draft.groups.map(groupSummary),
           ...(draft.userIds.length ? [t.peopleCount.replace("{n}", String(draft.userIds.length))] : []),
@@ -466,31 +479,41 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                   <p style={styles.help}>{t.typeTriggers[type.code]}</p>
                 </Section> : null}
                 <Section title={t.channels}>
+                  {/* The switches show what this type would actually do: a type that is OFF greys both
+                      channels out (display only — the stored channel values are kept and come back when the
+                      type is turned ON again). */}
                   <div style={styles.row}>
                     <div style={styles.checkRow}>
-                      <NotificationSwitch on={draft.inAppEnabled} aria-label={t.inApp} style={styles.channelSwitch}
+                      <NotificationSwitch on={draft.enabled && draft.inAppEnabled} aria-label={t.inApp} style={styles.channelSwitch}
+                        disabled={!draft.enabled} data-stored={draft.inAppEnabled}
                         onClick={() => update(type.code, (d) => ({ ...d, inAppEnabled: !d.inAppEnabled }))} />
-                      <span>{t.inApp}</span>
+                      <span style={draft.enabled ? undefined : styles.channelOff}>{t.inApp}</span>
                     </div>
                     {typeof draft.pushEnabled === "boolean" ? (
                       <div style={styles.checkRow}>
-                        <NotificationSwitch on={draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
+                        <NotificationSwitch on={draft.enabled && draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
+                          disabled={!draft.enabled} paused={pushPaused} data-stored={draft.pushEnabled}
                           onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
-                        <span>{t.push}</span>
+                        <span style={draft.enabled ? undefined : styles.channelOff}>{t.push}</span>
                       </div>
-                    ) : null}
+                    ) : isInAppOnlyNotification(type.code) ? (
+                      <span style={styles.help}>{t.inAppOnly}</span>
+                    ) : (
+                      <span style={styles.help}>{t.pushPending}</span>
+                    )}
                   </div>
-                  <p style={styles.help}>{t.inAppNote}</p>
-                  {!isInAppOnlyNotification(type.code) ? <p style={styles.help}>{t.pushNote}</p> : null}
-                  <div style={styles.preview}>
-                    <div style={styles.previewTitle}>{t.deliveryStatus}</div>
-                    <p style={styles.help}>{inAppDelivery}</p>
-                    <p style={styles.help} data-testid="notification-push-effective">{delivery}</p>
-                    {blockers.length ? <>
-                      <p style={styles.help}>{t.pushResumeNote}</p>
-                      {resumeLinks(blockers)}
-                    </> : null}
-                  </div>
+                  {/* Only states the switches cannot show: upper pause (with its recovery links), unknown
+                      results and no recipients. The normal ON/OFF is not repeated. */}
+                  {channelNotes.length || pushPaused ? (
+                    <div style={styles.channelNotes} data-testid="notification-push-effective">
+                      {channelNotes.map((note) => <p key={note} style={styles.help}>{note}</p>)}
+                      {pushPaused ? <>
+                        <p style={styles.pausedNote}>{pauseText(draftBlockers)}</p>
+                        <p style={styles.help}>{t.pushResumeNote}</p>
+                        {resumeLinks(draftBlockers)}
+                      </> : null}
+                    </div>
+                  ) : null}
                 </Section>
 
                 <Section
@@ -512,8 +535,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                   </p>
                   {helpOpen ? (
                     <div style={styles.helpBox}>
-                      <p style={styles.helpLine}>{t.groupHelp}</p>
-                      <p style={styles.helpLine}>{t.nullPartNote}</p>
+                      {t.groupHelp.map((line) => <p key={line} style={styles.helpLine}>{line}</p>)}
                     </div>
                   ) : null}
                   {draft.groups.map((group, index) => (
@@ -919,6 +941,9 @@ const styles = {
   sectionTitle: { fontSize: 12.5, fontWeight: 800, color: "#111827" },
   row: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 12px" },
   channelSwitch: { border: 0, padding: 0 },
+  channelOff: { color: "#9ca3af" },
+  channelNotes: { display: "grid", gap: 4 },
+  pausedNote: { fontSize: 11.5, color: "#b45309", fontWeight: 700, lineHeight: 1.45, margin: 0 },
   checkRow: { display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "#111827" },
   checkbox: { width: 16, height: 16, margin: 0, flexShrink: 0, accentColor: "#111827" },
   helpButton: { display: "inline-flex", alignItems: "center", gap: 3, border: 0, background: "transparent", padding: "2px 0", color: "#6b7280", fontSize: 11.5, fontWeight: 700, cursor: "pointer" },

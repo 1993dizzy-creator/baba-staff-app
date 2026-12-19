@@ -325,16 +325,22 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
         const push = pos.getByRole('switch', { name: copy.push, exact: true });
         await push.waitFor();
         assert.equal(await push.isChecked(), lang === 'vi', 'OFF by default (VI run sees the KO save)');
-        await pos.getByText(copy.deliveryStatus, { exact: true }).waitFor();
+        // 08-A-UX-FINAL-3: the switch itself is the status; no repeated "current delivery status" block.
+        assert.equal(await pos.getByTestId('notification-body').getByTestId('notification-push-effective').count(), 0);
         await fits(page, `settings ${lang}`);
         await page.screenshot({ path: path.join(shots, `settings-push-${lang}-390.png`), fullPage: true });
         if (lang === 'ko') {
+          // 08-A-UX-FINAL-3: while the type itself is OFF its channels are greyed out (display only).
+          if (await pos.getAttribute('data-enabled') === 'false') {
+            assert.equal(await push.isDisabled(), true, 'channel locked while the type is OFF');
+            await pos.getByRole('switch', { name: copy.enabled }).click();
+          }
           await push.click();
           await pos.getByText(copy.unsaved, { exact: true }).waitFor();
           await pos.getByRole('button', { name: copy.save, exact: true }).click();
           await pos.getByText(copy.saved).waitFor();
-          const [p] = (await db.query("select push_enabled, revision from notification_private.policies where type_code='inventory.pos_deduction_pending'")).rows;
-          assert.deepEqual([p.push_enabled, p.revision], [true, 2]);
+          const [p] = (await db.query("select enabled, push_enabled, revision from notification_private.policies where type_code='inventory.pos_deduction_pending'")).rows;
+          assert.deepEqual([p.enabled, p.push_enabled, p.revision], [true, true, 2]);
         }
         await context.close();
       }

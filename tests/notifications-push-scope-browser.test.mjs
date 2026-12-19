@@ -167,7 +167,9 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       assert.equal((await scopeDb('ALL')).push_enabled, false);
       await card.getByTestId('notification-details-toggle').click();
       assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isChecked(), true, 'the type keeps its own push ON');
+      assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isDisabled(), false, 'still editable while paused');
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: false }).waitFor();
+      assert.equal(await card.getByRole('link', { name: copy.resumeAll }).getAttribute('href'), '#notification-push-switch-ALL', 'recovery link kept');
       await page.screenshot({ path: path.join(shots, 'paused-all-ko-390.png'), fullPage: true });
       await scopeSwitch(page, 'INV').click();
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByBoth, { exact: false }).waitFor();
@@ -177,9 +179,116 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       await scopeSwitch(page, 'ALL').click();
       await card.getByTestId('notification-push-effective').getByText(copy.pushPausedByArea, { exact: false }).waitFor();
       await scopeSwitch(page, 'INV').click();
+      // 08-A-UX-FINAL-3: once nothing blocks it, the open card shows no status block (the switch says it);
+      // the folded card summary still states the effective result.
+      await page.waitForFunction(() => !document.querySelector('[data-testid="notification-body"] [data-testid="notification-push-effective"]'));
+      assert.equal(await card.getByRole('link', { name: copy.resumeAll }).count(), 0);
+      assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isChecked(), true);
+      await card.getByTestId('notification-details-toggle').click();
       await card.getByTestId('notification-push-effective').getByText(copy.pushEligible, { exact: false }).waitFor();
       assert.deepEqual(await policyDb(), before, 'per-type policy untouched by every upper change');
       assert.deepEqual([(await scopeDb('ALL')).revision, (await scopeDb('INV')).revision], [3, 3]);
+      await context.close();
+    });
+
+    await t.test('08-A-UX-FINAL-3: channel switches show the effective state; stored values kept; KO/VI x 320/400', async () => {
+      const policyRequests = [];
+      // KO/VI layout: new labels, no repeated status block, short condition help.
+      for (const lang of ['ko', 'vi']) for (const width of [320, 400]) {
+        const copy = notificationSettingsText[lang];
+        const { page, context } = await open(lang === 'ko' ? U.owner : U.master, { lang, width });
+        await area(page, 'INV').getByTestId('notification-area-toggle').click();
+        const card = page.getByTestId(`notification-type-${POS}`);
+        await card.getByTestId('notification-details-toggle').click();
+        const body = card.getByTestId('notification-body');
+        await body.getByRole('switch', { name: copy.inApp, exact: true }).waitFor();
+        await body.getByText(copy.inApp, { exact: true }).waitFor();
+        await body.getByText(copy.push, { exact: true }).waitFor();
+        assert.equal(await body.getByTestId('notification-push-effective').count(), 0, 'normal state: no status block');
+        for (const gone of lang === 'ko'
+          ? ['현재 발송 상태', '알림센터 표시 켜짐', '휴대폰 알림', '앱의 알림센터에서 확인합니다.', '직원이 알림을 허용한 기기에서 앱을 닫아도 받을 수 있습니다.', '조건 그룹', '업무 접근 가능 권한', '직급(권한)']
+          : ['Trạng thái gửi hiện tại', 'Trung tâm thông báo', 'Thông báo điện thoại', 'Nhóm điều kiện', 'Chức vụ (quyền)']) {
+          assert.equal(await body.getByText(gone).count(), 0, `${lang}: "${gone}" removed`);
+        }
+        assert.equal(await body.getByText(/\((AND|OR)\)/).count(), 0, `${lang}: no AND/OR wording`);
+        await body.getByText(copy.groups, { exact: true }).waitFor();
+        await body.getByText(`${copy.accessCeiling}:`, { exact: false }).waitFor();
+        await body.getByTestId('rule-group-0').getByText(copy.roles, { exact: true }).waitFor();
+        await body.getByRole('button', { name: copy.conditionHelp }).click();
+        for (const line of copy.groupHelp) await body.getByText(line, { exact: true }).waitFor();
+        await fits(page, `channels-${lang}-${width}`);
+        await page.screenshot({ path: path.join(shots, `ux-final-3-${lang}-${width}.png`), fullPage: true });
+        // Type OFF: both channels grey OFF + disabled, display only; ON restores the stored values.
+        page.on('request', r => { if (r.url().includes('/api/admin/notification-settings')) policyRequests.push(`${r.method()} ${lang}${width}`); });
+        const seen = policyRequests.length;
+        await card.getByRole('switch', { name: copy.enabled }).click();
+        for (const name of [copy.inApp, copy.push]) {
+          const sw = body.getByRole('switch', { name, exact: true });
+          assert.equal(await sw.isChecked(), false, `${name} shown OFF while the type is OFF`);
+          assert.equal(await sw.isDisabled(), true, `${name} disabled while the type is OFF`);
+          assert.equal(await sw.getAttribute('data-stored'), 'true', `${name} stored value kept`);
+        }
+        await fits(page, `type-off-${lang}-${width}`);
+        await page.waitForTimeout(300); // let the switch colour transition finish for the capture
+        await page.screenshot({ path: path.join(shots, `ux-final-3-type-off-${lang}-${width}.png`), fullPage: true });
+        await card.getByRole('switch', { name: copy.enabled }).click();
+        for (const name of [copy.inApp, copy.push]) assert.equal(await body.getByRole('switch', { name, exact: true }).isChecked(), true, `${name} restored`);
+        assert.equal(await card.getByText(copy.unsaved, { exact: true }).count(), 0, 'OFF -> ON without save = no change');
+        assert.equal(policyRequests.length, seen, 'toggling the display sends no request');
+        await context.close();
+      }
+
+      const copy = notificationSettingsText.ko;
+      const { page, context } = await open(U.owner, { width: 400 });
+      page.on('request', r => { if (r.url().includes('/api/admin/notification-settings')) policyRequests.push(r.method()); });
+      await area(page, 'INV').getByTestId('notification-area-toggle').click();
+      const card = page.getByTestId(`notification-type-${POS}`);
+      await card.getByTestId('notification-details-toggle').click();
+      const body = card.getByTestId('notification-body');
+      const inApp = body.getByRole('switch', { name: copy.inApp, exact: true });
+      const push = body.getByRole('switch', { name: copy.push, exact: true });
+      const save = async () => { await card.getByRole('button', { name: copy.save, exact: true }).click(); await card.getByText(copy.saved).waitFor(); };
+      const start = (await policyDb()).revision;
+      // Saving the type OFF keeps the stored channels; ON again restores them.
+      await card.getByRole('switch', { name: copy.enabled }).click(); await save();
+      assert.deepEqual(Object.values(await policyDb()).slice(0, 3), [false, true, true], 'type OFF saved, channels kept');
+      assert.equal(await inApp.isChecked(), false); assert.equal(await push.isDisabled(), true);
+      await card.getByRole('switch', { name: copy.enabled }).click(); await save();
+      assert.deepEqual(Object.values(await policyDb()).slice(0, 3), [true, true, true], 'channels restored');
+      assert.equal(await inApp.isChecked(), true); assert.equal(await push.isChecked(), true);
+      // Each channel separately.
+      await inApp.click(); await save();
+      assert.equal((await policyDb()).in_app_enabled, false);
+      await inApp.click(); await save();
+      assert.equal((await policyDb()).in_app_enabled, true);
+      await push.click(); await save();
+      assert.equal((await policyDb()).push_enabled, false);
+      // No configured Push type left: INV/ALL are only shown OFF (saved ON) and must not block a new Push setting.
+      assert.equal(await scopeSwitch(page, 'INV').isChecked(), false);
+      assert.equal((await scopeDb('INV')).push_enabled, true);
+      assert.equal(await push.isDisabled(), false, 'new Push setting allowed');
+      await push.click();
+      assert.equal(await body.getByTestId('notification-push-effective').count(), 0, 'display-only OFF is not shown as a pause');
+      await page.screenshot({ path: path.join(shots, 'ux-final-3-no-configured-ko-400.png'), fullPage: true });
+      await save();
+      assert.equal((await policyDb()).push_enabled, true);
+      assert.equal(await scopeSwitch(page, 'INV').isChecked(), true);
+      assert.equal((await policyDb()).revision, start + 6);
+      // Paused + type OFF: grey OFF, no pause notice; ON again shows the pause and its recovery link.
+      await scopeSwitch(page, 'ALL').click();
+      await body.getByTestId('notification-push-effective').getByText(copy.pushPausedByAll, { exact: true }).waitFor();
+      await page.waitForTimeout(300); // let the switch colour transition finish for the capture
+      await page.screenshot({ path: path.join(shots, 'ux-final-3-paused-ko-400.png'), fullPage: true });
+      await card.getByRole('switch', { name: copy.enabled }).click();
+      assert.equal(await body.getByTestId('notification-push-effective').count(), 0);
+      assert.equal(await push.isChecked(), false);
+      await card.getByRole('switch', { name: copy.enabled }).click();
+      await body.getByRole('link', { name: copy.resumeAll }).waitFor();
+      await scopeSwitch(page, 'ALL').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="notification-body"] [data-testid="notification-push-effective"]'));
+      assert.deepEqual([(await scopeDb('ALL')).push_enabled, (await scopeDb('INV')).push_enabled], [true, true]);
+      // Requests only on save / upper switch (counted after the first load): 6 type + 2 scope PUTs, each followed by one reload.
+      assert.deepEqual([policyRequests.filter(m => m === 'PUT').length, policyRequests.filter(m => m === 'GET').length], [8, 8]);
       await context.close();
     });
 
@@ -220,6 +329,9 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
             await card.getByTestId('notification-details-toggle').click();
             const inAppSwitch = card.getByRole('switch', { name: copy.inApp, exact: true });
             assert.equal(await inAppSwitch.isChecked(), true);
+            // Unknown upper state: the stored switches are shown as they are (not a normal OFF) + the unknown notice.
+            assert.equal(await card.getByRole('switch', { name: copy.push, exact: true }).isChecked(), true);
+            await card.getByTestId('notification-body').getByTestId('notification-push-effective').getByText(copy.pushUnknown, { exact: true }).waitFor();
             await inAppSwitch.click();
             assert.equal(await inAppSwitch.isChecked(), false);
             await card.getByRole('button', { name: copy.save, exact: true }).click();
