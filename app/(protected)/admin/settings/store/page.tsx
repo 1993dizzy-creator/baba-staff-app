@@ -970,7 +970,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
   const [busyHolidayId, setBusyHolidayId] = useState<number | string | null>(null);
   const [writeError, setWriteError] = useState<{ year: number; kind: "rejected" | "unknown" } | null>(null);
   const [prepareOpen, setPrepareOpen] = useState<{ year: number; draft?: HolidaysApiData } | null>(null);
-  const [reviewOpen, setReviewOpen] = useState(false);
   const [focusYear, setFocusYear] = useState<number | null>(null);
   const yearCard = useRef<HTMLElement>(null);
   const mounted = useRef(false);
@@ -1048,7 +1047,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
     selection.current = { year: target };
     setFocusYear(null);
     setPrepareOpen(null);
-    setReviewOpen(false);
     setWriteError(null);
     if (previous !== nextYear) {
       requests.current.get(previous)?.abort();
@@ -1295,28 +1293,6 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
         </button> : null}
       </section>
 
-      {data?.calendar && explicitSelection && canMutate && data.review?.available ? (
-        <button type="button" style={styles.smallPrimary} onClick={() => setReviewOpen(true)}>
-          {props.lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức"}
-        </button>
-      ) : null}
-      {reviewOpen && data?.calendar && canMutate && data.review?.available ? (
-        <HolidayReviewMaintenance lang={props.lang} calendar={data.calendar}
-          onClose={() => setReviewOpen(false)}
-          onSave={async (body) => {
-            const startedIn = selection.current;
-            setWriteError(null);
-            try {
-              await writeHoliday(year, "/api/admin/store-settings/holidays/review", body);
-            } catch (reason) {
-              if (currentScope() && selection.current === startedIn) setWriteError({ year, kind: "unknown" });
-              throw reason;
-            } finally {
-              if (currentScope() && selection.current === startedIn) setReviewOpen(false);
-            }
-          }}
-        />
-      ) : null}
       {prepareOpen !== null ? (
         <PrepareHolidayYearModal
           key={prepareOpen.year}
@@ -1399,59 +1375,6 @@ function HolidayOfficialReview({ lang, calendar, holidays, review }: {
           ) : null}
         </div> : null} />
     </section>
-  );
-}
-
-function HolidayReviewMaintenance({ lang, calendar, onClose, onSave }: {
-  lang: "ko" | "vi";
-  calendar: StoreHolidayCalendar;
-  onClose: () => void;
-  onSave: (body: object) => Promise<void>;
-}) {
-  const [sourceUrl, setSourceUrl] = useState("");
-  const [publishedAt, setPublishedAt] = useState("");
-  const [officialDates, setOfficialDates] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const dialog = useRef<HTMLDialogElement>(null);
-  const ko = lang === "ko";
-  const title = ko ? "공식 일정 유지관리" : "Quản lý lịch chính thức";
-  useEffect(() => { dialog.current?.showModal(); }, []);
-
-  return (
-    <dialog ref={dialog} aria-label={title} style={styles.modalBox}
-      onCancel={event => { event.preventDefault(); if (!saving) onClose(); }}>
-      <h2 style={styles.modalTitle}>{title}</h2>
-      <form onSubmit={async (event) => {
-        event.preventDefault();
-        if (saving) return;
-        setSaving(true);
-        setFailed(false);
-        try {
-          await onSave({ year: calendar.year, revision: calendar.revision, sourceUrl: sourceUrl.trim(),
-            publishedAt, dates: officialDates.trim().split(/[\s,]+/) });
-        } catch {
-          setFailed(true);
-        } finally {
-          setSaving(false);
-        }
-      }} style={styles.editBody}>
-        <label style={styles.holidayReviewField}>{ko ? "공식 출처 URL" : "URL nguồn chính thức"}
-          <input style={styles.input} type="url" required maxLength={2048} value={sourceUrl} onChange={e => setSourceUrl(e.target.value)} />
-        </label>
-        <label style={styles.holidayReviewField}>{ko ? "발표일" : "Ngày công bố"}
-          <input style={styles.input} type="date" required value={publishedAt} onChange={e => setPublishedAt(e.target.value)} />
-        </label>
-        <label style={styles.holidayReviewField}>{ko ? "공식 법정공휴일 날짜 전체 (YYYY-MM-DD, 줄바꿈 또는 쉼표)" :
-          "Tất cả ngày nghỉ lễ theo luật trong công bố (YYYY-MM-DD, xuống dòng hoặc dấu phẩy)"}
-          <textarea style={{ ...styles.input, height: "auto", resize: "vertical" }} required rows={4} maxLength={500} value={officialDates} onChange={e => setOfficialDates(e.target.value)} />
-        </label>
-        <button type="submit" style={ui.button} disabled={saving}>{ko ? "비교 후 확인 기록" : "So sánh và ghi nhận"}</button>
-        <button type="button" style={ui.subButton} disabled={saving} onClick={onClose}>{ko ? "닫기" : "Đóng"}</button>
-        {failed ? <p role="alert">{ko ? "확인 결과를 저장하지 못했습니다. 날짜와 현재 상태를 다시 확인해 주세요."
-          : "Không thể lưu xác minh. Vui lòng kiểm tra lại ngày và trạng thái hiện tại."}</p> : null}
-      </form>
-    </dialog>
   );
 }
 
@@ -2567,7 +2490,6 @@ const styles: Record<string, CSSProperties> = {
   holidayLoading: { margin: 0, padding: "16px 0", textAlign: "center", color: "#6b7280", fontSize: 12.5 },
   holidayBanners: { display: "grid", gap: 8, marginBottom: 12 },
   holidayReviewDetails: { display: "grid", gap: 8, overflowWrap: "anywhere" },
-  holidayReviewField: { display: "grid", gap: 4, minWidth: 0 },
   holidayPayTarget: {
     display: "grid", placeItems: "center", boxSizing: "border-box",
     width: 48, minHeight: 44, padding: 0, border: 0, background: "transparent", font: "inherit",

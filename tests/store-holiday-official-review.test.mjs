@@ -691,7 +691,7 @@ test("BABA selection survives official review, reload and the attendance and pay
           return { url, method: init?.method ?? "GET", body: init?.body };
         }, index);
         const req = new Request(new URL(wire.url, "https://example.test"), { method: wire.method, body: wire.body });
-        const post = wire.url.endsWith("/prepare-year") ? prepare : wire.url.endsWith("/review") ? review : toggle;
+        const post = wire.url.endsWith("/prepare-year") ? prepare : toggle;
         const resp = wire.method === "POST" ? await post(req) : await read(req);
         assert.equal(resp.status, 200);
         const body = await resp.json();
@@ -748,25 +748,30 @@ test("BABA selection survives official review, reload and the attendance and pay
         return computed;
       }
       const beforeReview = JSON.stringify(await assertPremiumDuringReview());
-      const submitReview = async dates => {
-        assert.equal(await page.locator("#holiday-official-review form").count(), 0);
-        await page.getByRole("button", { name: "공식 일정 유지관리" }).click();
-        const form = page.getByRole("dialog").locator("form");
-        await form.locator('input[type="url"]').fill("https://example.test/notice");
-        await form.locator('input[type="date"]').fill("2026-12-01");
-        await form.locator("textarea").fill(dates.join("\n"));
-        await form.getByRole("button", { name: "비교 후 확인 기록" }).click();
+      const submitReview = async (dates, revision) => {
+        const response = await review(new Request("https://example.test/api/admin/store-settings/holidays/review", {
+          method: "POST",
+          body: JSON.stringify({ year: 2027, revision, dates, sourceUrl: "https://example.test/notice", publishedAt: "2026-12-01" }),
+        }));
+        assert.equal(response.status, 200);
+        return response.json();
       };
-      await submitReview([...officialDates.slice(0, -1), "2027-12-01"]);
-      assert.deepEqual(await respond(5), { ok: true, outcome: "difference" });
-      const difference = await respond(6);
+      assert.deepEqual(await submitReview([...officialDates.slice(0, -1), "2027-12-01"], saved.calendar.revision),
+        { ok: true, outcome: "difference" });
+      const difference = await (await read(new Request("https://example.test/api/admin/store-settings/holidays?year=2027"))).json();
       assert.equal(difference.review.reviews[0].outcome, "difference");
       assert.deepEqual(difference.holidays, []);
       assert.deepEqual(difference.calendar.babaSelection, saved.calendar.babaSelection);
       assert.equal(JSON.stringify(await assertPremiumDuringReview()), beforeReview);
-      await submitReview(officialDates);
-      assert.deepEqual(await respond(7), { ok: true, outcome: "confirmed" });
-      const confirmed = await respond(8);
+      assert.deepEqual(await submitReview(officialDates, difference.calendar.revision), { ok: true, outcome: "confirmed" });
+      await page.getByRole("button", { name: "운영시간", exact: true }).click();
+      await page.getByRole("button", { name: "공휴일", exact: true }).click();
+      await respond(5);
+      const confirmed = await respond(6);
+      await page.getByRole("button", { name: "다음 연도" }).click();
+      const banner = page.locator("#holiday-official-review");
+      await banner.getByRole("button", { name: /확인 완료/ }).click();
+      assert.equal(await banner.getByTestId("official-holiday-review-dates").getByRole("listitem").count(), officialDates.length);
       assert.deepEqual(confirmed.calendar.babaSelection.premiumDates, ["2027-01-01", "2027-09-03"]);
       assert.deepEqual(confirmed.review.reviews.map(row => row.outcome), ["confirmed", "difference"]);
       assert.deepEqual((await query("select holiday_date::text as date from public.store_holidays where calendar_year=2027 order by holiday_date"))
@@ -778,8 +783,8 @@ test("BABA selection survives official review, reload and the attendance and pay
       const switcher = page.getByTestId("baba-holiday-list").getByRole("button", { name: /^09\/03/ });
       assert.equal(await switcher.getAttribute("aria-pressed"), "true");
       await switcher.click();
-      assert.equal((await respond(9)).selected, false);
-      const off = await respond(10);
+      assert.equal((await respond(7)).selected, false);
+      const off = await respond(8);
       assert.equal(off.calendar.revision, confirmed.calendar.revision);
       assert.equal(off.calendar.needsReview, false);
       assert.deepEqual(off.calendar.babaSelection.premiumDates, ["2027-01-01"]);
@@ -788,8 +793,8 @@ test("BABA selection survives official review, reload and the attendance and pay
         .items.some(row => row.category === "holiday_work_premium"), false);
       assert.equal(JSON.stringify(computed), savedSnapshot);
       await switcher.click();
-      assert.equal((await respond(11)).selected, true);
-      assert.equal((await respond(12)).calendar.revision, confirmed.calendar.revision);
+      assert.equal((await respond(9)).selected, true);
+      assert.equal((await respond(10)).calendar.revision, confirmed.calendar.revision);
       assert.equal((await (await attendance(monthRequest)).json()).holidays[0].holidayDate, "2027-09-03");
     } finally {
       await fixture?.close();

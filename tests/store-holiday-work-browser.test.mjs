@@ -73,17 +73,17 @@ async function checkHolidayRows(list, width, expected) {
   assert.deepEqual(new Set(rows.map(row => row.label)), new Set(expected));
 }
 
-async function run(fn, { lang = "ko", date = "2026-10-31T17:00:00Z", width = 320 } = {}) {
+async function run(fn, { lang = "ko", date = "2026-10-31T17:00:00Z", width = 320, role = "owner" } = {}) {
   const { page, close } = await maintenanceFixture("app/(protected)/admin/settings/store/page.tsx", stubs, { css });
   try {
     await page.setViewportSize({ width, height: 850 });
     await page.clock.setFixedTime(new Date(date));
-    await page.evaluate(lang => {
+    await page.evaluate(({ lang, role }) => {
       window.qa.lang = lang;
-      localStorage.setItem("baba_user", JSON.stringify({ id: 1, role: "owner" }));
+      localStorage.setItem("baba_user", JSON.stringify({ id: 1, role }));
       window.fetch = window.qa.fetch;
       window.mount();
-    }, lang);
+    }, { lang, role });
     async function request(index, url, method = "GET") {
       await page.waitForFunction(index => !!window.qa.requests[index], index);
       const actual = await page.evaluate(index => {
@@ -340,12 +340,8 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       await checkMobileLayout();
       if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-schedule.png`) });
       const maintenance = page.getByRole("button", { name: lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức" });
-      await maintenance.click();
-      const reviewDialog = page.getByRole("dialog");
-      assert.equal(await reviewDialog.locator("input, textarea").count(), 3);
-      assert.equal(await reviewDialog.locator("input").first().evaluate(node => getComputedStyle(node).borderRadius), "10px");
-      await page.keyboard.press("Escape");
-      await reviewDialog.waitFor({ state: "detached" });
+      assert.equal(await maintenance.count(), 0);
+      assert.equal(await page.locator("dialog").count(), 0);
       await registeredSingle.click();
       assert.deepEqual(await request(5, storeUrl + "/holidays", "POST"), { year: 2027, date: "2027-01-01", selected: false });
       await reply(5, { ok: true });
@@ -366,6 +362,8 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
       await checkMobileLayout();
       assert.equal(await review.getByRole("link").getAttribute("href"), "https://example.test/official");
       assert.equal(await review.locator("form").count(), 0);
+      assert.equal(await maintenance.count(), 0);
+      assert.equal(await page.locator("dialog").count(), 0);
       await checkHolidayRows(official, width, [undefined]);
       await checkHolidayRows(registered, width, ["200%", "X"]);
       if (capture) {
@@ -472,42 +470,33 @@ const toggleYear = (year, selected = false) => ({
   })),
 });
 
-for (const lang of ["ko", "vi"]) {
-  test(`${lang}: a draft exposes single-date selection without a payroll badge and records official differences`, options, async () => {
+for (const [lang, role] of [["ko", "owner"], ["vi", "owner"], ["ko", "master"], ["vi", "master"]]) {
+  test(`${lang} ${role}: the pending banner shows official evidence without maintenance`, options, async () => {
     await run(async ({ page, request, reply, count }) => {
       const year = 2028;
-      const revision = "2028-01-01T01:00:00+00:00";
+      const source = "https://example.test/official";
       const draft = {
         ...prepared(year, "QA draft"),
-        calendar: { year, countryCode: "VN", confirmed: false, needsReview: true, revision },
-        review: { available: true, reviews: [] },
+        calendar: { year, countryCode: "VN", confirmed: false, needsReview: true },
+        review: { available: true, reviews: [{
+          id: 1, source_url: source, source_published_at: "2027-12-01",
+          verified_at: "2028-01-01T02:00:00Z", verified_by: 1, outcome: "difference",
+          calculated_dates: ["2028-01-01"], official_dates: ["2028-01-02"],
+        }] },
       };
       draft.holidays[0].internalPayMultiplier = 2;
       await request(1, yearUrl(year));
       await reply(1, draft);
-      const reviewTitle = lang === "ko" ? "2028년 공식 공휴일" : "Ngày lễ chính thức năm 2028";
-      await page.getByRole("button", { name: lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức" }).click();
-      assert.equal(await page.locator("[data-premium]").count(), 0);
+      const banner = page.locator("#holiday-official-review");
+      const status = lang === "ko" ? /확인 대기/ : /Chờ xác minh/;
+      await banner.getByRole("button", { name: status }).click();
       assert.equal(await pressed(page.getByTestId("holiday-list").getByRole("button", { name: /01\/01.*QA draft/ })), true);
-      await page.locator('input[type="url"]').fill("https://example.test/official");
-      await page.locator('input[type="date"]').fill("2027-12-01");
-      await page.locator("textarea").fill("2028-01-02");
-      await page.getByRole("button", { name: lang === "ko" ? "비교 후 확인 기록" : "So sánh và ghi nhận" }).click();
-      assert.deepEqual(await request(2, storeUrl + "/holidays/review", "POST"), {
-        year, revision, sourceUrl: "https://example.test/official", publishedAt: "2027-12-01", dates: ["2028-01-02"],
-      });
-      await reply(2, { ok: true, outcome: "difference" });
-      await request(3, yearUrl(year));
-      await reply(3, { ...draft, review: { available: true, reviews: [{
-        id: 1, source_url: "https://example.test/official", source_published_at: "2027-12-01",
-        verified_at: "2028-01-01T02:00:00Z", verified_by: 1, outcome: "difference",
-        calculated_dates: ["2028-01-01"], official_dates: ["2028-01-02"],
-      }] } });
-      await page.locator("#holiday-official-review").getByRole("button", { name: new RegExp(reviewTitle) }).click();
-      await page.getByText(lang === "ko" ? /공식 발표에만 포함.*2028-01-02/ : /Chỉ có trong công bố.*2028-01-02/).waitFor();
-      assert.equal(await page.locator("[data-premium]").count(), 0);
-      assert.equal(await count(), 4);
-    }, { lang, date: "2028-01-01T00:00:00Z" });
+      await banner.getByText(lang === "ko" ? /공식 발표에만 포함.*2028-01-02/ : /Chỉ có trong công bố.*2028-01-02/).waitFor();
+      assert.equal(await banner.getByRole("link").getAttribute("href"), source);
+      assert.equal(await page.getByRole("button", { name: /공식 일정 유지관리|Quản lý lịch chính thức/ }).count(), 0);
+      assert.equal(await page.locator('dialog, input[type="url"], textarea').count(), 0);
+      assert.equal(await count(), 2);
+    }, { lang, role, date: "2028-01-01T00:00:00Z" });
   });
 }
 
