@@ -11,8 +11,17 @@ const pending = {
   ] } },
 };
 
-test("work summary checks server authority and distinguishes missing or partial DB results from zero", async () => {
+test("work summary preserves the response contract and records safe diagnostics only on read failure", async t => {
   let code = 403, data = pending, error = null, calls = 0, recovery = 0;
+  let timeout, expire = false, throwRpc = false, throwAfterRead = false;
+  const logs = [];
+  const privateText = "synthetic token, request or SQL must stay private";
+  t.mock.method(console, "error", (...parts) => logs.push(parts));
+  t.mock.method(AbortSignal, "timeout", ms => {
+    assert.equal(ms, 2500);
+    timeout = new AbortController();
+    return timeout.signal;
+  });
   const route = loadTs("app/api/admin/ledger/inventory-work/route.ts", {
     "@/lib/ledger/server": {
       ledgerJson: (body,status) => nextMock.NextResponse.json(body,{status}),
@@ -22,27 +31,71 @@ test("work summary checks server authority and distinguishes missing or partial 
       calls++;
       assert.equal(name,"ledger_inventory_work_summary_v1");
       assert.deepEqual(args,{p_month:"2026-10-01"});
-      return { abortSignal: async () => ({ data, error }) };
+      return { abortSignal: async signal => {
+        assert.equal(signal, timeout.signal);
+        if (expire) timeout.abort(new DOMException(privateText, "TimeoutError"));
+        if (throwRpc) throw new Error(privateText);
+        return { data, error };
+      } };
     } } },
-    "@/lib/notifications/inventory-projection": { scheduleInventoryProjectionNotifications() { recovery++; } },
+    "@/lib/notifications/inventory-projection": { scheduleInventoryProjectionNotifications() {
+      recovery++;
+      if (throwAfterRead) {
+        timeout.abort(new DOMException(privateText, "TimeoutError"));
+        throw new Error(privateText);
+      }
+    } },
   });
   const request = new Request("https://offline.invalid/api/admin/ledger/inventory-work?month=2026-10&actorId=2");
+  const failure = async (reason, expectedRpcCode) => {
+    const response = await route.GET(request);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { ok: false, code: "INVENTORY_WORK_UNAVAILABLE" });
+    assert.equal(logs.length, 1);
+    const [tag, line, ...extra] = logs.pop();
+    assert.equal(tag, "[LEDGER_INVENTORY_WORK_READ_FAILED]");
+    assert.deepEqual(extra, []);
+    const { rpcMs, ...fields } = JSON.parse(line);
+    assert.ok(Number.isSafeInteger(rpcMs) && rpcMs >= 0);
+    assert.deepEqual(fields, expectedRpcCode ? { reason, rpcCode: expectedRpcCode } : { reason });
+  };
   assert.equal((await route.GET(request)).status,403);
   code = 401;
   assert.equal((await route.GET(request)).status,401);
-  assert.equal(calls,0);
   code = 200;
-  error = { code: "PGRST202" };
-  assert.equal((await route.GET(request)).status,503);
+  const invalid = await route.GET(new Request("https://offline.invalid/api/admin/ledger/inventory-work?month=invalid"));
+  assert.equal(invalid.status, 400);
+  assert.equal(calls, 0);
+  assert.equal(logs.length, 0);
+
+  error = { code: "PGRST202", message: privateText };
+  await failure("rpc_error", "PGRST202");
+  error = { code: "PGRST003", message: privateText };
+  await failure("rpc_error", "PGRST003");
+  error = { code: privateText, details: privateText };
+  await failure("rpc_error");
+  expire = true;
+  await failure("timeout");
+  throwRpc = true;
+  await failure("timeout");
+  expire = false;
+  await failure("exception");
+  throwRpc = false;
   error = null;
   data = { ...pending, complete: false };
-  assert.equal((await route.GET(request)).status,503);
+  await failure("incomplete_response");
+  data = { ...pending, total: "2" };
+  await failure("incomplete_response");
   assert.equal(recovery,0);
+
   data = pending;
   assert.deepEqual((await (await route.GET(request)).json()).summary,pending);
   data = { complete:true, total:0, selected:0, groups:{} };
   assert.equal((await (await route.GET(request)).json()).summary.total,0);
   assert.equal(recovery,2);
+  assert.equal(logs.length,0);
+  throwAfterRead = true;
+  await failure("exception");
 });
 
 test("projection transport failure adds no incident and post-commit recovery leaves the business reply intact", async context => {
