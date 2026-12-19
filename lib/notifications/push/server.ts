@@ -202,9 +202,11 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const isLeave = item.typeCode === "attendance.leave_request_pending";
   const isInventoryProjection = item.typeCode === "ledger.inventory_projection_failed";
   const isSalesWork = isSalesWorkNotification(item.typeCode);
+  const isReserveWork = item.typeCode === "ledger.reserve_allocation_pending";
   const readiness = isLeave ? { rpc: "notification_leave_push_ready_v1", error: "leave_send_unverified" }
     : isInventoryProjection ? { rpc: "notification_inventory_projection_push_ready_v1", error: "inventory_projection_send_unverified" }
-    : isSalesWork ? { rpc: "notification_sales_push_ready_v1", error: "sales_send_unverified" } : null;
+    : isSalesWork ? { rpc: "notification_sales_push_ready_v1", error: "sales_send_unverified" }
+    : isReserveWork ? { rpc: "notification_reserve_push_ready_v1", error: "reserve_send_unverified" } : null;
   if (readiness && !item.checkDevicePreference) {
     const check = await callPushRpc(readiness.rpc, {
       p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,

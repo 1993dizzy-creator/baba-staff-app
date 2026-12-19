@@ -1,4 +1,5 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
+import { scheduleReserveWorkSweep } from "@/lib/notifications/reserve-work";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,8 @@ export async function POST(request: Request) {
       p_actor_user_id: auth.actor.id,
     });
     if (error) throw error;
-    const result = data as { status?: string };
+    const result = data as { status?: string; createdCount?: number };
+    if (result.status === "ok" && Number(result.createdCount) > 0) scheduleReserveWorkSweep();
     return result.status === "ok"
       ? ledgerJson({ ok: true, result })
       : ledgerJson({ ok: false, code: String(result.status).toUpperCase() }, result.status === "forbidden" ? 403 : 400);

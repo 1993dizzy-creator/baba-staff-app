@@ -366,6 +366,40 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       } finally { mode = 'db'; }
     });
 
+    await t.test('08-C: reserve type registered OFF in LEDGER; existing type untouched; KO/VI x 320/400', async () => {
+      const RESERVE = 'ledger.reserve_allocation_pending';
+      // The exact registration statements of the 08-C migration (types / policies / type_push_areas).
+      const migration = readFileSync('supabase/migrations/20261219094044_ledger_reserve_work_notifications.sql', 'utf8');
+      const registration = migration.match(/insert into notification_private\.types[\s\S]*?'LEDGER',true\);/)[0];
+      const before = await policyDb();
+      await inQueue(() => db.exec(registration));
+      for (const lang of ['ko', 'vi']) for (const width of [320, 400]) {
+        const copy = notificationSettingsText[lang];
+        const { page, context } = await open(lang === 'ko' ? U.owner : U.master, { lang, width });
+        // Only an OFF type in LEDGER: the area reads as having no push-configured type (existing rule).
+        assert.match(await area(page, 'LEDGER').getByTestId('notification-area-summary').textContent(), new RegExp(copy.scopeNoConfigured));
+        assert.equal(await scopeSwitch(page, 'LEDGER').isDisabled(), true);
+        await area(page, 'LEDGER').getByTestId('notification-area-toggle').click();
+        const card = page.getByTestId(`notification-type-${RESERVE}`);
+        await card.getByText(copy.typeNames[RESERVE], { exact: true }).waitFor();
+        await card.getByTestId('notification-details-toggle').click();
+        await card.getByText(copy.typeTriggers[RESERVE], { exact: true }).waitFor();
+        assert.equal(await card.getByRole('switch', { name: copy.enabled }).isChecked(), false, 'registered OFF');
+        for (const name of [copy.inApp, copy.push]) {
+          const sw = card.getByRole('switch', { name, exact: true });
+          assert.equal(await sw.isChecked(), false, `${name} shows the effective OFF`);
+          assert.equal(await sw.isDisabled(), true);
+        }
+        assert.equal(await card.getByText(copy.inAppOnlyChannel, { exact: true }).count(), 0, 'push-capable type');
+        await fits(page, `reserve-${lang}-${width}`);
+        await page.screenshot({ path: path.join(shots, `08c-reserve-${lang}-${width}.png`), fullPage: true });
+        await context.close();
+      }
+      assert.deepEqual(await policyDb(), before, 'existing type policy unchanged');
+      const reserve = (await inQueue(() => db.query('select enabled,in_app_enabled,push_enabled,rules from notification_private.policies where type_code=$1', [RESERVE]))).rows[0];
+      assert.deepEqual(reserve, { enabled: false, in_app_enabled: true, push_enabled: false, rules: { groups: [{ roles: ['owner', 'master'], parts: [] }], userIds: [] } });
+    });
+
     await t.test('leader never sees the notification settings tab', async () => {
       const context = await browser.newContext({ viewport: { width: 390, height: 860 } });
       await context.addCookies([{ name: 'baba_session', value: createServerSessionToken(U.leaderBar), url: origin }]);

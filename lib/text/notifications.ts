@@ -113,6 +113,7 @@ export const notificationSettingsText = {
       "attendance.leave_request_pending": "휴무 신청 대기",
       "inventory.pos_deduction_pending": "POS 재고 미차감",
       "ledger.inventory_projection_failed": "입고 장부 반영 실패",
+      "ledger.reserve_allocation_pending": "준비금 확정대기",
     } as Record<string, string>,
     trigger: "발생 조건",
     typeTriggers: {
@@ -122,6 +123,7 @@ export const notificationSettingsText = {
       "attendance.leave_request_pending": "직원이 휴무를 신청하거나 휴무 승인이 취소되어 다시 승인 대기가 될 때 발생합니다.",
       "inventory.pos_deduction_pending": "POS 판매분을 재고에서 차감할 때 실제 재고가 부족해 해당 영수증의 차감이 보류되면 발생합니다.",
       "ledger.inventory_projection_failed": "유효한 매입 입고의 자동 장부 반영이 실패하고, 현재 입고 내용에 해당하는 실패가 확인될 때 발생합니다.",
+      "ledger.reserve_allocation_pending": "활성 준비금 계획의 예정 배정이 해당 영업월(03:00 기준)이 되었는데 아직 확정되지 않았을 때 발생합니다. 확정하거나 건너뛰면 해결됩니다.",
     } as Record<string, string>,
     enabled: "알림 사용",
     inApp: "APP 내부",
@@ -221,6 +223,7 @@ export const notificationSettingsText = {
       "attendance.leave_request_pending": "Đơn nghỉ chờ duyệt",
       "inventory.pos_deduction_pending": "POS chưa trừ kho",
       "ledger.inventory_projection_failed": "Lỗi ghi sổ nhập kho",
+      "ledger.reserve_allocation_pending": "Khoản dự phòng chờ xác nhận",
     } as Record<string, string>,
     trigger: "Khi nào phát sinh",
     typeTriggers: {
@@ -230,6 +233,7 @@ export const notificationSettingsText = {
       "attendance.leave_request_pending": "Phát sinh khi nhân viên gửi đơn xin nghỉ hoặc khi duyệt nghỉ bị hủy và đơn quay lại trạng thái chờ duyệt.",
       "inventory.pos_deduction_pending": "Phát sinh khi hàng tồn thực tế không đủ để trừ cho hóa đơn bán hàng POS và việc trừ kho bị tạm dừng.",
       "ledger.inventory_projection_failed": "Phát sinh khi tự động ghi sổ phiếu nhập mua hợp lệ thất bại và lỗi được xác nhận cho dữ liệu nhập hàng hiện tại.",
+      "ledger.reserve_allocation_pending": "Phát sinh khi khoản phân bổ dự kiến của kế hoạch dự phòng đang hoạt động đã đến tháng kinh doanh (mốc 03:00) nhưng chưa được xác nhận. Được xử lý khi xác nhận hoặc bỏ qua.",
     } as Record<string, string>,
     enabled: "Bật thông báo",
     inApp: "Trong APP",

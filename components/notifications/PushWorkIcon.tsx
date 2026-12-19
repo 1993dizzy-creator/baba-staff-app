@@ -9,6 +9,7 @@ const icons = new Map<string, ReactNode>([
   ["inventory.pos_deduction_pending", <path d="M4 8l8-4 8 4v8l-8 4-8-4V8Zm0 0 8 4 8-4m-8 4v8m-4-14 8 4" />],
   ["ledger.inventory_projection_failed", <path d="M8 4h11v16H8a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm0 0v16m3-11h5m-5 4h5" />],
   ["sales.payment_mismatch", workIcons.reserves],
+  ["ledger.reserve_allocation_pending", workIcons.reserves],
   ["sales.business_day_close_blocked", <path d={`${workSheetOutline}M8 4v4m8-4v4M5 10h14m-7 3v3m0 2h.01`} />],
 ]);
 
