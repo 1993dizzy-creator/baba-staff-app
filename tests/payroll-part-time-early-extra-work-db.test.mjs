@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setup, decide, source, candidate, payload } from './helpers/payroll-extra-work-db.mjs';
-const migration = 'supabase/migrations/20261017072217_part_time_early_extra_work_october.sql';
+const migration = 'supabase/migrations/20261017082432_part_time_early_extra_work_october.sql.sql';
 test('local PostgreSQL migration preserves history/payments/ledger and strict invoker permissions',async()=>{
   const db=await setup();
   try {

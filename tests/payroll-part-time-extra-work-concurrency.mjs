@@ -37,7 +37,7 @@ test('real PostgreSQL approval/cancellation contention and duplicate approval', 
     assert.deepEqual((await db.query('select count(*)::int as total,count(*) filter(where cancelled_at is null)::int as active from payroll_part_time_extra_work_decisions')).rows[0],{total,active});
   };
   try {
-    await db.exec(readFileSync('supabase/migrations/20261017072217_part_time_early_extra_work_october.sql','utf8'));
+    await db.exec(readFileSync('supabase/migrations/20261017082432_part_time_early_extra_work_october.sql.sql','utf8'));
     for(const client of [a,b]) await client.query("set statement_timeout='8s'; set deadlock_timeout='100ms'; set role service_role");
     await t.test('negative control reproduces row -> employee versus employee -> row deadlock', async()=>{
       await decide(db);

@@ -1,6 +1,8 @@
-﻿import { readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 export const previousPaymentMigration = readFileSync('supabase/migrations/202609030001_reconcile_sales_receipt_payments.sql', 'utf8');
-export const paymentMigration = readFileSync('supabase/migrations/20261016170140_fix_pos_payment_snapshot_replacement.sql', 'utf8');
+export const paymentMigrationVersion = '20261016180852';
+export const paymentMigrationName = 'fix_pos_payment_snapshot_replacement';
+export const paymentMigration = readFileSync(`supabase/migrations/${paymentMigrationVersion}_${paymentMigrationName}.sql`, 'utf8');
 export const productionDefinitionMd5 = 'e6f024dfeda8366453100e60bb023670';
 // The historical local SQL is not byte-identical to the reviewed live definition.
 // Only this test fixture substitutes its captured baseline hash. The shipped

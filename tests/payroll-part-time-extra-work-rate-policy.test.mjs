@@ -1,13 +1,28 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { setup, decide, candidate, payload } from './helpers/payroll-extra-work-db.mjs';
+import { setup as baseSetup, decide, candidate, payload } from './helpers/payroll-extra-work-db.mjs';
 import { calculateCompensatedPayrollRates } from '../lib/payroll/compensation.ts';
 import { calculateEmployeeLevel } from '../lib/employee-level/calculate.ts';
-import { selectEmployeeLevelProgramVersionsForDates } from '../lib/employee-level/version-selection.ts';
+import { levelUserFieldsFromVersion, selectEmployeeLevelProgramVersionsForDates } from '../lib/employee-level/version-selection.ts';
 import { normalizeAttendanceDayFacts } from '../lib/payroll/attendance-facts.ts';
 import { mapContract, mapSchedule } from '../lib/payroll/db-mappers.ts';
-const migration=readFileSync('supabase/migrations/20261017072217_part_time_early_extra_work_october.sql','utf8');
+const octoberMigration=readFileSync('supabase/migrations/20261017082432_part_time_early_extra_work_october.sql.sql','utf8');
+const currentRateMigration=readFileSync('supabase/migrations/20261110134802_hourly_level_extra_work_rate.sql','utf8');
+
+async function setup() {
+  const db=await baseSetup();
+  try {
+    await db.exec(`alter table users add column level_base_mode text;
+      alter table employee_level_program_versions add column salary_raise_enabled boolean default true`);
+    await db.exec(octoberMigration);
+    await db.exec(currentRateMigration);
+    return db;
+  } catch (error) {
+    await db.close();
+    throw error;
+  }
+}
 
 // Use the actual JS policy modules as the oracle, not a second test rate formula.
 async function actualCandidate(db) {
@@ -17,14 +32,18 @@ async function actualCandidate(db) {
   const contract=mapContract((await db.query('select to_jsonb(c) r from payroll_contract_versions c where user_id=7 and effective_from<=$1 and (effective_to is null or effective_to>$1)',[date])).rows[0].r);
   const schedule=mapSchedule((await db.query('select to_jsonb(s) r from employee_work_schedule_versions s where user_id=7 and effective_from<=$1 and (effective_to is null or effective_to>$1)',[date])).rows[0].r);
   const programs=(await db.query('select to_jsonb(v) r from employee_level_program_versions v where user_id=7 order by revision desc')).rows.map(row=>row.r);
-  const versions=selectEmployeeLevelProgramVersionsForDates(programs,[date,date.slice(0,7)+'-01']);
-  const program=versions.get(date)?.get(7) ?? versions.get(date.slice(0,7)+'-01')?.get(7);
-  const enabled=program ? program.enabled : user.level_program_enabled;
-  const override=program ? (program.baseDateMode==='override'?program.baseDate:null) : user.level_base_date_override;
-  const info=calculateEmployeeLevel({role:user.role,levelProgramEnabled:enabled,hireDate:user.hire_date,
-    levelBaseDateOverride:override,terminationDate:user.termination_date,isSystemAccount:user.is_system_account,asOfDate:date});
+  const monthStart=date.slice(0,7)+'-01';
+  const versions=selectEmployeeLevelProgramVersionsForDates(programs,[monthStart,date]);
+  const program=versions.get(date)?.get(7) ?? versions.get(monthStart)?.get(7);
+  const datedUser=program ? {...user,...levelUserFieldsFromVersion(program)} : user;
+  const info=calculateEmployeeLevel({
+    role:datedUser.role,levelProgramEnabled:datedUser.level_program_enabled,hireDate:datedUser.hire_date,
+    levelBaseDateOverride:datedUser.level_base_date_override,levelBaseMode:datedUser.level_base_mode,
+    levelHireDateBase:datedUser.level_hire_date_base,salaryRaiseEnabled:datedUser.level_salary_raise_enabled,
+    terminationDate:datedUser.termination_date,isSystemAccount:datedUser.is_system_account,asOfDate:date,
+  });
   const facts=normalizeAttendanceDayFacts({userId:7,businessDate:date,schedule,attendanceRecord:null});
-  const compensation=calculateCompensatedPayrollRates({...contract,standardMinutesPerDay:facts.scheduledMinutes},info);
+  const compensation=calculateCompensatedPayrollRates({...contract,standardMinutesPerDay:facts.scheduledMinutes},info,contract);
   if(!compensation.rates) return {row:null,info,compensation};
   const minuteRateAmount=compensation.rates.minuteRate;
   const row=candidate({payType:contract.payType,businessDate:date,contractId:contract.id,contractRevision:contract.revision,
@@ -59,13 +78,14 @@ async function rejectForged(db,row,changes={}) {
 test('hourly and daily reject jointly forged rates, amounts, snapshots and hashes against actual dated contracts',async()=>{
   const db=await setup();
   try {
-    await db.exec(migration);
     for(const payType of ['hourly','daily']) {
       await prepare(db,payType);
       const {row,compensation}=await acceptActual(db);
       assert.equal(compensation.fixedRaiseAmount,0);
-      assert.equal(compensation.levelRaiseAmount,0);
-      assert.equal(row.minuteRateAmount,payType==='hourly'?35000/60:360000/270);
+      // Convert six earned raises using the original 600-minute, 26-day contract.
+      assert.equal(compensation.levelRaiseAmount,payType==='hourly'?11538:0);
+      assert.equal(row.minuteRateAmount,payType==='hourly'?46538/60:360000/270);
+      if(payType==='hourly') assert.equal(compensation.hourlyStandardMonthlyHours,260);
       await rejectForged(db,row);
       if(payType==='daily') await rejectForged(db,row,{minuteRateAmount:360000/600,hourlyRateAmount:36000});
     }
@@ -75,7 +95,6 @@ test('hourly and daily reject jointly forged rates, amounts, snapshots and hashe
 test('monthly authoritative rate matches JS dated raises, role eligibility, termination, caps and calendar anniversaries',async()=>{
   const db=await setup();
   try {
-    await db.exec(migration);
     for(const mutation of [
       "select 1",
       "update users set level_program_enabled=false where id=7",
@@ -106,7 +125,6 @@ test('monthly authoritative rate matches JS dated raises, role eligibility, term
 test('missing monthly level base fails closed, and ignored or ineligible raises cannot be forged',async()=>{
   const db=await setup();
   try {
-    await db.exec(migration);
     await prepare(db,'monthly'); const {row}=await acceptActual(db);
     await db.exec('update users set hire_date=null where id=7');
     assert.equal((await actualCandidate(db)).compensation.rates,null);
@@ -120,7 +138,7 @@ test('missing monthly level base fails closed, and ignored or ineligible raises 
 test('new pre-October requests cannot forge salary rates and historical approved rows remain unchanged',async()=>{
   const db=await setup();
   try {
-    await db.exec(migration); await prepare(db,'hourly');
+    await prepare(db,'hourly');
     await db.exec("update payroll_employee_payments set payment_status='pending' where id=2; update attendance_records set work_date='2026-09-04' where id=101");
     const {row}=await acceptActual(db);
     assert.equal(row.candidateMinutes,45);
@@ -135,7 +153,6 @@ test('new pre-October requests cannot forge salary rates and historical approved
 test('cancellation returns the exact Production contract while preserving audit rows',async()=>{
   const db=await setup();
   try {
-    await db.exec(migration);
     const cancel=(id=101,reason='manager reason')=>db.query('select payroll_admin_cancel_part_time_extra_work_decision_v1($1,$2,1) r',[id,reason]);
     assert.deepEqual((await cancel()).rows[0].r,{status:'not_active'});
     assert.deepEqual((await cancel(999)).rows[0].r,{status:'not_active'});

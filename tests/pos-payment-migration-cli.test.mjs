@@ -1,10 +1,11 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn} from 'node:child_process';
 import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {nativeInventoryPostgres as nativePostgres} from './helpers/inventory-native-postgres.mjs';
 import {paymentFixture,paymentMigration,previousPaymentMigration,productionDefinitionMd5,
+  paymentMigrationVersion as version,paymentMigrationName as name,
   addReceipt,payment,seed,reconcile,snapshot,payments,protectedState} from './helpers/pos-payment-reconciliation-fixture.mjs';
 
 // These tests invoke the real production runner, but only against an owned
@@ -12,7 +13,6 @@ import {paymentFixture,paymentMigration,previousPaymentMigration,productionDefin
 assert.ok(process.env.QA_POSTGRES_BIN,'QA_POSTGRES_BIN is required');
 assert.ok(process.env.QA_SUPABASE_CLI_BIN,'QA_SUPABASE_CLI_BIN is required');
 const cli=path.resolve(process.env.QA_SUPABASE_CLI_BIN);
-const version='20261016170140',name='fix_pos_payment_snapshot_replacement';
 const filename=version+'_'+name+'.sql';
 const run=(args,cwd,runtime)=>new Promise((resolve,reject)=>{
   const env={};for(const key of ['SystemRoot','SYSTEMROOT','PATH','TEMP','TMP','LOCALAPPDATA','APPDATA'])if(process.env[key])env[key]=process.env[key];
@@ -74,12 +74,12 @@ test('Supabase CLI 2.81.3 db push atomically applies payment DDL and migration h
     });
     await scenario('failure of the runner history INSERT rolls back successful function and ACL changes',db=>db.fixturePaymentMigration,async({db,apply})=>{
       await db.exec(`grant execute on function public.reconcile_sales_receipt_payments_v1(jsonb) to authenticated;
-        create function reject_payment_history() returns trigger language plpgsql as $$begin if new.version='20261016170140' then raise exception 'isolated_history_insert_failure';end if;return new;end$$;
+        create function reject_payment_history() returns trigger language plpgsql as $$begin if new.version='${version}' then raise exception 'isolated_history_insert_failure';end if;return new;end$$;
         create trigger reject_payment_history before insert on supabase_migrations.schema_migrations for each row execute function reject_payment_history();`);
       const before=await state(db);const result=await apply();assert.notEqual(result.code,0,result.output);assert.match(result.output,/isolated_history_insert_failure/);assert.deepEqual(await state(db),before);
     });
     await scenario('legacy explicit COMMIT reproduces a definition/history split under the same runner',db=>'begin;\n'+db.fixturePaymentMigration+'\ncommit;\n',async({db,apply})=>{
-      await db.exec(`create function reject_legacy_history() returns trigger language plpgsql as $$begin if new.version='20261016170140' then raise exception 'isolated_history_insert_failure';end if;return new;end$$;
+      await db.exec(`create function reject_legacy_history() returns trigger language plpgsql as $$begin if new.version='${version}' then raise exception 'isolated_history_insert_failure';end if;return new;end$$;
         create trigger reject_legacy_history before insert on supabase_migrations.schema_migrations for each row execute function reject_legacy_history();`);
       const before=await state(db);const result=await apply();assert.notEqual(result.code,0,result.output);assert.match(result.output,/isolated_history_insert_failure/);
       const after=await state(db);assert.notDeepEqual(after.function,before.function);assert.deepEqual(after.history,before.history);assert.deepEqual(after.payments,before.payments);
