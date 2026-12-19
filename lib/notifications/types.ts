@@ -73,6 +73,7 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "sales.payment_mismatch": "SALES",
   "sales.business_day_close_blocked": "SALES",
   "ledger.inventory_projection_failed": "LEDGER",
+  "ledger.reserve_allocation_pending": "LEDGER",
   [SUPPLIER_ALIAS_NOTIFICATION_TYPE]: "PARTNER",
 };
 
