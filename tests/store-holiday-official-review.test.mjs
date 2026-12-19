@@ -606,6 +606,7 @@ test("BABA selection survives official review, reload and the attendance and pay
   { skip: !process.env.PLAYWRIGHT_MODULE_PATH }, async () => {
     const db = new PGlite();
     let fixture;
+    let reviewReadFails = false;
     const query = async (sql, args) => (await db.query(sql, args)).rows;
     try {
       await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
@@ -656,6 +657,7 @@ test("BABA selection survives official review, reload and the attendance and pay
               },
               limit() {
                 assert.equal(table, "store_holiday_official_reviews");
+                if (reviewReadFails) return Promise.resolve({ error: { message: "Fixture unavailable" } });
                 return query("select * from public.store_holiday_official_reviews where calendar_year=$1 order by id desc limit 20", [year])
                   .then(data => ({ data }));
               },
@@ -729,6 +731,13 @@ test("BABA selection survives official review, reload and the attendance and pay
       assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "TET").map(row => row.date), tet);
       assert.deepEqual(saved.calendar.babaSelection.rows.filter(row => row.code === "NATIONAL_DAY").map(row => row.date), ["2027-09-02", "2027-09-03"]);
       assert.deepEqual(saved.calendar.babaSelection.premiumDates, ["2027-01-01", "2027-09-03"]);
+      reviewReadFails = true;
+      const partial = await read(new Request("https://example.test/api/admin/store-settings/holidays?year=2027"));
+      assert.equal(partial.status, 200);
+      const partialData = await partial.json();
+      assert.deepEqual(partialData.calendar.babaSelection, saved.calendar.babaSelection);
+      assert.deepEqual(partialData.review, { available: false, reviews: [] });
+      reviewReadFails = false;
       assert.deepEqual(await query("select to_jsonb(h) as day from public.store_holidays h where calendar_year=2026 order by id"), legacy);
       assert.deepEqual(await query("select id from public.store_holidays where calendar_year=2027"), []);
       assert.equal((await query(`select public.store_save_baba_holiday_selection_v1(

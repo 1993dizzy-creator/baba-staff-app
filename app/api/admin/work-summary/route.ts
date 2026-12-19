@@ -6,8 +6,7 @@ import { KEEPING_MAX_EXPIRY_DATE } from "@/lib/bar/keeping";
 import { canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { activePendingReserveSchedules } from "@/lib/ledger/reserve-schedules-server";
 import { supabaseServer } from "@/lib/supabase/server";
-import { FIRST_EXPLICIT_HOLIDAY_YEAR } from "@/lib/store-settings/holidays-data";
-import { holidayCalendarNeedsReview } from "@/lib/store-settings/holidays-policy";
+import { holidayPreparationStatus } from "@/lib/store-settings/holidays-data";
 
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
@@ -51,14 +50,11 @@ async function holidayWork(currentYear: number, nextYear: number | null, signal:
     if (year === null) return { status: "out-of-season" };
     if (error || !data) return { status: "failed" };
     const calendar = data.find(row => row.year === year);
-    if (!calendar) return checked(1);
-    if (calendar.country_code !== "VN" || (calendar.holidays?.length !== 1 && !calendar.baba_selection)) return { status: "incomplete" };
-    if (year < FIRST_EXPLICIT_HOLIDAY_YEAR || !holidayCalendarNeedsReview(calendar)) return checked(0);
-    const difference = calendar.status === "draft"
-      ? calendar.source_url && calendar.source_published_at
-      : calendar.updated_at && calendar.confirmed_at && Date.parse(calendar.updated_at) > Date.parse(calendar.confirmed_at);
-    return { status: "ready", count: 1, checkedAt: new Date().toISOString(), holidayReview: true,
-      ...(difference ? { holidayDifference: true as const } : {}) };
+    const preparation = holidayPreparationStatus(calendar ? {
+      countryCode: calendar.country_code, babaSelection: calendar.baba_selection,
+    } : null, calendar?.holidays?.length ?? 0);
+    if (preparation === "incomplete") return { status: "incomplete" };
+    return checked(preparation === "missing" ? 1 : 0);
   }
   return { current: status(currentYear), next: status(nextYear) };
 }

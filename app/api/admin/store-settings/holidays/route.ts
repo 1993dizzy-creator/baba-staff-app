@@ -28,7 +28,10 @@ export async function GET(request: Request) {
     }
     const { calendar, holidays } = await loadHolidayCalendar(year);
     const review = calendar && year >= FIRST_EXPLICIT_HOLIDAY_YEAR
-      ? await loadHolidayReviews(year) : { available: false, reviews: [] };
+      ? await loadHolidayReviews(year).catch(error => {
+        console.error("[STORE_HOLIDAY_REVIEWS_LOAD_FAILED]", error);
+        return { available: false, reviews: [] };
+      }) : { available: false, reviews: [] };
     return NextResponse.json(
       {
         ok: true,

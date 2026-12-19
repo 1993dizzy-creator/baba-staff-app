@@ -83,8 +83,7 @@ const summaryCopy = {
     refresh: "업무현황 새로고침",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
-    holidayReview: "공휴일 공식 발표 확인 필요",
-    holidayDifference: "공휴일 공식 발표와 날짜 불일치",
+    holidayStatus: "공휴일 준비 상태",
     readOnly: "조회 전용",
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
@@ -105,8 +104,7 @@ const summaryCopy = {
     refresh: "Tải lại tình trạng công việc",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
-    holidayReview: "Cần xác minh công bố ngày lễ",
-    holidayDifference: "Ngày lễ khác với công bố chính thức",
+    holidayStatus: "Tình trạng chuẩn bị ngày lễ",
     readOnly: "Chỉ xem",
     units: { supplier: " tên nhà cung cấp", reserves: " khoản phân bổ dự kiến", bar: " hồ sơ lưu giữ", holidays: " năm" },
   },
@@ -290,7 +288,8 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     const holiday = current || key === "holidays";
     const item = current ? currentHolidayFrom(read.result ?? undefined) : read.result?.work[key];
     const prior = current ? currentHolidayFrom(read.previous ?? undefined) : read.previous?.work[key];
-    const title = holiday ? status.holiday : key === "bar" ? status.bar : t[key];
+    const holidayYear = current ? currentYear : dates.holidayYear;
+    const title = holiday ? `${status.holidayStatus} · ${holidayYear}` : key === "bar" ? status.bar : t[key];
     const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
       (item?.status === "failed" || read.status === "failed")
       ? <div data-work-detail="meta">{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
@@ -310,16 +309,13 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
       return { key, unconfirmed: true, work: { kind: "follow-up", title,
         description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
     }
-    const holidayReview = holiday && item.holidayReview === true;
-    const holidayYear = current ? currentYear : dates.holidayYear;
-    const holidayMissing = holiday && item.count > 0 && !holidayReview;
+    const holidayMissing = holiday && item.count > 0;
     const href = holiday ? `/admin/settings/store?tab=holidays&year=${holidayYear}` : links[key];
     const showDetails = hub && !holiday && item.count > 0 && href;
     return { key, href, work: {
       kind: item.count === 0 || holidayMissing && holidayReadOnly ? "info" : "pending",
       title: holidayMissing
-        ? `${title} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}`
-        : holidayReview ? `${item.holidayDifference ? status.holidayDifference : status.holidayReview} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
+        ? `${status.holiday} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
       count: item.count, countSuffix: status.units[holiday ? "holidays" : key],
       details: showDetails ? <>
         {item.items ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
@@ -334,7 +330,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
   const showCount = confirmedTypes > 0 || !hasUnconfirmedWork;
   if (!hub) {
-    const currentHoliday = rows.find(row => row?.key === "currentHoliday" && row.work.count === 1);
+    const missingHolidays = rows.filter(row => row && (row.key === "currentHoliday" || row.key === "holidays") && row.work.count === 1);
     const workCounts = rows.flatMap<{ key: keyof typeof workIcons; title: string; count: number; countSuffix?: string }>(row =>
       row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work.kind === "pending" && row.work.count != null
         ? [{ key: row.key, title: row.work.title, count: row.work.count, countSuffix: row.work.countSuffix }]
@@ -342,7 +338,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     if (leave?.kind === "pending" && leave.count != null) {
       workCounts.unshift({ key: "leave", title: leave.title, count: leave.count, countSuffix: leave.countSuffix });
     }
-    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork && !currentHoliday;
+    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork && missingHolidays.length === 0;
     const leaveLoading = leave?.readStatus === "loading";
     const partial = read.status === "unchecked" || rows.some(row => row?.unconfirmed) ||
       (leave !== null && leave.count == null && !leaveLoading);
@@ -368,7 +364,7 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
             <span className={styles.srOnly}>{countSuffix}</span>
           </li>)}
         </ul>}
-        {currentHoliday && <p className={styles.mainStatus}>{currentHoliday.work.title}</p>}
+        {missingHolidays.map(row => row && <p key={row.key} className={styles.mainStatus}>{row.work.title}</p>)}
         {readNotice && <p className={styles.mainStatus} role="status">{readNotice}</p>}
       </div>}
       <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}

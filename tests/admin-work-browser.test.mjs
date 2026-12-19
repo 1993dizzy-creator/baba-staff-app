@@ -105,7 +105,7 @@ test("admin home reuses leave at 320px in KO and VI, with no duplicate read or p
       }
       await page.evaluate(() => { window.qa.pathname = "/admin"; window.mount(); });
       await settle(page, 1, 0);
-      await settleSummary(page, 1, actor, [0, 0, 0, 1]);
+      await settleSummary(page, 1, actor, [0, 0, 0, 0]);
       await region.getByText(zero, { exact: true }).waitFor();
       assert.equal(await counts.count(), 0);
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
@@ -333,7 +333,7 @@ test("invalid HTTP 200 envelopes and malformed work items fail independently of 
     assert.equal(await failed.getByRole("link").count(), 0);
     assert.equal(await pending.count(), 1);
     await pending.getByText(/2 khoản phân bổ dự kiến/).waitFor();
-    await failed.filter({ hasText: "Chưa chuẩn bị ngày lễ" }).locator("button[aria-expanded=false]").click();
+    await failed.filter({ hasText: "Tình trạng chuẩn bị ngày lễ" }).locator("button[aria-expanded=false]").click();
     await failed.getByText("Dữ liệu gốc về ngày lễ chưa đầy đủ.").waitFor();
     await enter();
     await settleSummary(page, 2, owner, [null, -3, 1.5, 3], {
@@ -389,36 +389,40 @@ test("holiday preparation remains accessible by role and outside the work-type c
   } finally { await close(); }
 });
 
-test("current holiday notices and the seasonal next-year link reuse one summary request", options, async () => {
+test("only missing years appear on the main and hub with one summary request per surface", options, async () => {
   const { page, close } = await dashboardFixture();
   const actor = { id: 1, role: "owner", part: "kitchen" };
   try {
-    for (const [date, lang, flag, text, next] of [
-      ["2027-01-15", "ko", {}, "공휴일 미준비 · 2027", "out-of-season"],
-      ["2027-06-15", "vi", { holidayReview: true }, "Cần xác minh công bố ngày lễ · 2027", "out-of-season"],
-      ["2027-11-15", "ko", { holidayReview: true, holidayDifference: true }, "공휴일 공식 발표와 날짜 불일치 · 2027", 1],
-    ]) {
+    for (const [date, lang, current, next, text] of [
+      ["2027-01-15", "ko", { count: 1 }, "out-of-season", "공휴일 미준비 · 2027"],
+      ["2027-06-15", "vi", { count: 0 }, "out-of-season", null],
+      ["2027-11-15", "ko", { count: 1, holidayReview: true, holidayDifference: true }, 1, "공휴일 미준비 · 2028"],
+    ]) for (const hub of [false, true]) {
       await page.reload();
+      await page.setViewportSize({ width: lang === "vi" ? 1280 : 400, height: 780 });
       await page.clock.setFixedTime(new Date(`${date}T12:00:00+07:00`));
-      await open(page, actor, lang, true);
+      await open(page, actor, lang, hub);
       await settleSummary(page, 0, actor, [0, 0, 0, next], {
-        currentHoliday: { status: "ready", count: 1, checkedAt: "2027-01-01T00:00:00.000Z", ...flag },
+        currentHoliday: { status: "ready", checkedAt: "2027-01-01T00:00:00.000Z", ...current },
       });
       await settle(page, 0, 0);
-      await page.getByText(text, { exact: false }).first().waitFor();
-      const href = '/admin/settings/store?tab=holidays&year=2027';
-      assert.equal(await page.locator(`a[href="${href}"]`).count(), 1);
-      assert.equal(await page.locator('a[href="/admin/settings/store?tab=holidays&year=2028"]').count(), next === 1 ? 1 : 0);
+      if (text) await page.getByText(text, { exact: false }).first().waitFor();
+      if (hub) await page.getByText(lang === "ko" ? "처리 필요 확인 · 0개 유형" : "Đã xác nhận cần xử lý · 0 loại").waitFor();
+      else if (!text) await page.getByText("Không cần kiểm tra", { exact: true }).waitFor();
+      assert.equal(await page.locator('a[href="/admin/settings/store?tab=holidays&year=2027"]').count(), hub && text?.endsWith("2027") ? 1 : 0);
+      assert.equal(await page.locator('a[href="/admin/settings/store?tab=holidays&year=2028"]').count(), hub && next === 1 ? 1 : 0);
+      assert.equal(await page.getByText(/공식 발표와 날짜 불일치|Cần xác minh công bố/).count(), 0);
       assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
     }
     await page.reload();
     await page.clock.setFixedTime(new Date("2027-07-01T12:00:00+07:00"));
-    await open(page, actor);
+    await open(page, actor, "ko", true);
     await settleSummary(page, 0, actor, [0, 0, 0, "out-of-season"], {
-      currentHoliday: { status: "ready", count: 1, checkedAt: "2027-01-01T00:00:00.000Z", holidayReview: true },
+      currentHoliday: { status: "failed" },
     });
     await settle(page, 0, 0);
-    await page.getByText("공휴일 공식 발표 확인 필요 · 2027", { exact: true }).waitFor();
+    await page.getByText("공휴일 준비 상태 · 2027", { exact: true }).waitFor();
+    assert.equal(await page.getByText(/공휴일 미준비/).count(), 0);
     assert.equal(await page.evaluate(url => window.qa.requests.filter(row => row.url.split("?")[0] === url).length, summaryUrl), 1);
   } finally { await close(); }
 });

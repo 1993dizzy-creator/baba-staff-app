@@ -79,6 +79,19 @@ export function buildHolidayManifest(year: number, tetOption?: TetOption, nation
 export type HolidayManifestRow = ReturnType<typeof buildHolidayManifest>[number];
 export type BabaHolidaySelection = { rows: HolidayManifestRow[]; premiumDates: string[] };
 
+export function holidayPreparationStatus(
+  calendar: { countryCode: string; babaSelection?: BabaHolidaySelection | null } | null,
+  holidayCount: number
+) {
+  if (!calendar) return holidayCount === 0 ? "missing" : "incomplete";
+  if (calendar.countryCode !== "VN") return "incomplete";
+  const selection = calendar.babaSelection;
+  if (selection != null) {
+    return Array.isArray(selection.rows) && Array.isArray(selection.premiumDates) ? "prepared" : "incomplete";
+  }
+  return holidayCount > 0 ? "prepared" : "incomplete";
+}
+
 export function buildBabaHolidaySelection(year: number, tetDates: readonly string[], nationalDates: readonly string[]) {
   const choices = getVietnamHolidayChoices(year);
   const fixed = buildHolidayManifest(year).filter(row => row.code !== "NATIONAL_DAY");

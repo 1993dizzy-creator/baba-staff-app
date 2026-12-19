@@ -237,7 +237,7 @@ async function openPrepare(page, banner) {
   await submit.click();
 }
 
-for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
+for (const lang of ["ko", "vi"]) for (const width of [320, 400, 1280]) {
   test(`${lang} ${width}px: square date toggles and initial daily premiums survive the saved calendar read`, options, async () => {
     await run(async ({ page, request, reply, next }) => {
       await request(1, yearUrl(2026));
@@ -335,10 +335,22 @@ for (const lang of ["ko", "vi"]) for (const width of [320, 400]) {
         assert.equal(Math.round((await card.boundingBox()).y - bannerBox.y - bannerBox.height), 12);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       }
-      assert.equal(await reviewToggle.count(), 0);
+      assert.equal(await reviewToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await review.locator('[data-work-banner="info"]').count(), 1);
+      assert.ok(await review.locator("strong").evaluate(title =>
+        title.getBoundingClientRect().height <= parseFloat(getComputedStyle(title).lineHeight) + 1));
+      assert.equal(await page.locator('[data-work-banner="pending"]').count(), 0);
+      const guidance = review.getByText(lang === "ko" ? /확인 담당 · GPT/ : /Phụ trách xác minh · GPT/);
+      assert.equal(await guidance.isVisible(), false);
       assert.equal(await page.locator('input[type="url"]').count(), 0);
       await checkMobileLayout();
       if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-schedule.png`) });
+      await reviewToggle.click();
+      await guidance.waitFor();
+      await review.getByText(lang === "ko" ? /사용자 추가 조치 · 없음/ : /Người dùng không cần thao tác thêm/).waitFor();
+      await checkMobileLayout();
+      if (capture) await page.screenshot({ path: join(capture, `${lang}-${width}-pending-details.png`) });
+      await reviewToggle.click();
       const maintenance = page.getByRole("button", { name: lang === "ko" ? "공식 일정 유지관리" : "Quản lý lịch chính thức" });
       assert.equal(await maintenance.count(), 0);
       assert.equal(await page.locator("dialog").count(), 0);
@@ -470,8 +482,39 @@ const toggleYear = (year, selected = false) => ({
   })),
 });
 
+test("empty and all-X saved schedules clear the reminder even when official review is unavailable or stale", options, async () => {
+  const rows = buildHolidayManifest(2027, "before1", "before");
+  for (const [selectedRows, reviewAvailable, status] of [
+    [[], false, /확인 이력 조회 불가/],
+    [rows, true, /GPT 확인 대기/],
+  ]) {
+    await run(async ({ page, request, reply, next, banner, count }) => {
+      await request(1, yearUrl(2026));
+      await request(2, yearUrl(2027));
+      await reply(1, prepared(2026));
+      await reply(2, {
+        ...missing(2027),
+        calendar: { year: 2027, countryCode: "VN", confirmed: true, needsReview: true,
+          sourceUrl: "https://example.test/older-source", sourcePublishedAt: "2026-11-01",
+          confirmedAt: "2026-11-02T01:00:00Z", confirmedBy: 1,
+          babaSelection: { rows: selectedRows, premiumDates: [] } },
+        review: { available: reviewAvailable, reviews: [] },
+      });
+      await next.click();
+      await page.locator("#holiday-official-review").getByRole("button", { name: status }).waitFor();
+      assert.equal(await banner.count(), 0);
+      assert.equal(await page.getByRole("button", { name: /2027년 공휴일 준비/ }).count(), 0);
+      assert.equal(await page.getByText(/일정 불일치/).count(), 0);
+      const selections = page.getByRole("region", { name: "BABA 선택 일정" });
+      await selections.waitFor();
+      assert.equal(await selections.getByText("X", { exact: true }).count(), selectedRows.length);
+      assert.equal(await count(), 3);
+    }, { date: "2026-12-01T05:00:00Z" });
+  }
+});
+
 for (const [lang, role] of [["ko", "owner"], ["vi", "owner"], ["ko", "master"], ["vi", "master"]]) {
-  test(`${lang} ${role}: the pending banner shows official evidence without maintenance`, options, async () => {
+  test(`${lang} ${role}: a recorded official difference shows evidence without becoming a task`, options, async () => {
     await run(async ({ page, request, reply, count }) => {
       const year = 2028;
       const source = "https://example.test/official";
@@ -488,11 +531,12 @@ for (const [lang, role] of [["ko", "owner"], ["vi", "owner"], ["ko", "master"], 
       await request(1, yearUrl(year));
       await reply(1, draft);
       const banner = page.locator("#holiday-official-review");
-      const status = lang === "ko" ? /확인 대기/ : /Chờ xác minh/;
+      const status = lang === "ko" ? /일정 불일치/ : /Lệch lịch công bố/;
       await banner.getByRole("button", { name: status }).click();
       assert.equal(await pressed(page.getByTestId("holiday-list").getByRole("button", { name: /01\/01.*QA draft/ })), true);
       await banner.getByText(lang === "ko" ? /공식 발표에만 포함.*2028-01-02/ : /Chỉ có trong công bố.*2028-01-02/).waitFor();
       assert.equal(await banner.getByRole("link").getAttribute("href"), source);
+      assert.equal(await page.locator('[data-work-banner="pending"]').count(), 0);
       assert.equal(await page.getByRole("button", { name: /공식 일정 유지관리|Quản lý lịch chính thức/ }).count(), 0);
       assert.equal(await page.locator('dialog, input[type="url"], textarea').count(), 0);
       assert.equal(await count(), 2);
@@ -500,7 +544,7 @@ for (const [lang, role] of [["ko", "owner"], ["vi", "owner"], ["ko", "master"], 
   });
 }
 
-test("read-only accounts can expand official evidence without accessing maintenance", options, async () => {
+test("read-only accounts can expand official evidence at desktop width without accessing maintenance", options, async () => {
   await run(async ({ page, request, reply }) => {
     await request(1, yearUrl(2027));
     await reply(1, { ...prepared(2027, "QA official", false),
@@ -512,9 +556,10 @@ test("read-only accounts can expand official evidence without accessing maintena
     const banner = page.locator("#holiday-official-review");
     await banner.getByRole("button").click();
     assert.equal(await banner.getByRole("link").getAttribute("href"), "https://example.test/official");
+    assert.equal(await page.getByTestId("holiday-list").getByRole("button").isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "공식 일정 유지관리" }).count(), 0);
     assert.equal(await page.locator('input[type="url"]').count(), 0);
-  }, { date: "2027-01-01T00:00:00Z" });
+  }, { date: "2027-01-01T00:00:00Z", role: "manager", width: 1280 });
 });
 
 test("future draft reopens with saved dates and each premium date keeps its own toggle", options, async () => {
@@ -595,7 +640,7 @@ test("future draft reopens with saved dates and each premium date keeps its own 
     await list.waitFor();
     assert.equal(await pressed(single), true);
     assert.equal(await revise.count(), 0);
-    assert.equal(await banner.locator('[data-work-banner="success"]').count(), 1);
+    assert.equal(await banner.locator('[data-work-banner="info"]').count(), 1);
     assert.equal(await count(), 11);
   });
 });

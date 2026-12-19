@@ -33,6 +33,7 @@ import {
   buildHolidayManifest,
   buildBabaHolidaySelection,
   FIRST_EXPLICIT_HOLIDAY_YEAR,
+  holidayPreparationStatus,
 } from "@/lib/store-settings/holidays-data";
 import type { HolidayReview, StoreHoliday, StoreHolidayCalendar } from "@/lib/store-settings/holidays-server";
 import { countHolidayGroupSizes, isBabaPremiumHoliday } from "@/lib/store-settings/holidays-policy";
@@ -932,14 +933,12 @@ function notifyHolidayWrites() {
   holidayWriteListeners.forEach(listener => listener());
 }
 function holidayYearNotPrepared(data: HolidaysApiData) {
-  return data.calendar === null && data.holidays.length === 0;
+  return holidayPreparationStatus(data.calendar, data.holidays.length) === "missing";
 }
 function validHolidayRead(data: HolidaysApiData & { ok?: boolean }, year: number) {
   if (data?.ok !== true || data.year !== year || typeof data.capabilities?.mutate !== "boolean" || !Array.isArray(data.holidays)) return false;
   if (data.calendar === null) return data.holidays.length === 0;
-  const baba = data.calendar.babaSelection;
-  return data.calendar?.year === year && data.calendar.countryCode === "VN" &&
-    (data.holidays.length > 0 || Array.isArray(baba?.rows) && Array.isArray(baba.premiumDates)) &&
+  return data.calendar?.year === year && holidayPreparationStatus(data.calendar, data.holidays.length) === "prepared" &&
     data.holidays.every(row => Number.isSafeInteger(row?.id) && row.id > 0 &&
       isStoreDateKey(row.holidayDate) && row.holidayDate.startsWith(`${year}-`) &&
       typeof row.nameKo === "string" && typeof row.nameVi === "string" && typeof row.holidayGroup === "string" &&
@@ -1327,12 +1326,20 @@ function HolidayOfficialReview({ lang, calendar, holidays, review }: {
   review: HolidaysApiData["review"];
 }) {
   const ko = lang === "ko";
-  const pending = calendar.needsReview;
-  const title = ko ? `${calendar.year}년 공식 공휴일\n${pending ? "확인 대기" : "확인 완료"}`
-    : `Ngày lễ chính thức năm ${calendar.year}\n${pending ? "Chờ xác minh" : "Đã xác minh"}`;
   const { sourceUrl, confirmedAt } = calendar;
   const confirmed = calendar.confirmed && sourceUrl && confirmedAt;
   const reviews = review?.reviews ?? [];
+  const latest = reviews[0];
+  const difference = latest?.outcome === "difference" &&
+    (latest.official_dates.some(date => !latest.calculated_dates.includes(date)) ||
+      latest.calculated_dates.some(date => !latest.official_dates.includes(date)));
+  const verified = confirmed && !calendar.needsReview && !difference;
+  const status = difference ? (ko ? "일정 불일치" : "Lệch lịch công bố")
+    : verified ? (ko ? "확인 완료" : "Đã xác minh")
+    : review?.available === false ? (ko ? "확인 이력 조회 불가" : "Không tải được xác minh")
+    : ko ? "GPT 확인 대기" : "Chờ GPT";
+  const title = ko ? `${calendar.year}년 공식 공휴일 · ${status}`
+    : `Lễ chính thức ${calendar.year} · ${status}`;
   const dateTime = (value: string) => new Intl.DateTimeFormat(lang, {
     timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
   }).format(new Date(value));
@@ -1341,9 +1348,17 @@ function HolidayOfficialReview({ lang, calendar, holidays, review }: {
 
   return (
     <section id="holiday-official-review" style={{ minWidth: 0 }}>
-      <style>{"#holiday-official-review strong { white-space: pre-line; }"}</style>
-      <WorkBanner lang={lang} kind={pending ? "pending" : "success"} title={title}
-        details={confirmed || reviews.length > 0 ? <div style={styles.holidayReviewDetails}>
+      <style>{"#holiday-official-review strong { font-size: .75rem; overflow-wrap: normal; }"}</style>
+      <WorkBanner lang={lang} kind="info" title={title}
+        details={<div style={styles.holidayReviewDetails}>
+          <p style={styles.help}>
+            {ko ? "확인 담당 · GPT" : "Phụ trách xác minh · GPT"}<br />
+            {ko ? "확인 기준 · 정부 공식 발표와 법정공휴일 일정 대조"
+              : "Đối chiếu công bố chính thức của chính phủ với lịch nghỉ lễ theo luật"}<br />
+            {ko ? "사용자 추가 조치 · 없음" : "Người dùng không cần thao tác thêm"}<br />
+            {ko ? "BABA 지급 설정은 공식 확인 상태와 별도로 적용됩니다."
+              : "Thiết lập phụ cấp BABA áp dụng độc lập với trạng thái xác minh."}
+          </p>
           {confirmed ? <>
             <p style={styles.help}>{ko ? "공식 출처" : "Nguồn chính thức"} · {sourceLink(sourceUrl)}<br />
               {ko ? "발표일" : "Ngày công bố"} {calendar.sourcePublishedAt}<br />
@@ -1355,7 +1370,7 @@ function HolidayOfficialReview({ lang, calendar, holidays, review }: {
             </ul> : null}
           </> : null}
           {reviews.length > 0 ? (
-            <details open={pending}>
+            <details open={!verified}>
               <summary>{ko ? "공식 확인 이력" : "Lịch sử xác minh chính thức"}</summary>
               <ul data-work-detail="list">
                 {reviews.map(item => {
@@ -1373,7 +1388,7 @@ function HolidayOfficialReview({ lang, calendar, holidays, review }: {
               </ul>
             </details>
           ) : null}
-        </div> : null} />
+        </div>} />
     </section>
   );
 }

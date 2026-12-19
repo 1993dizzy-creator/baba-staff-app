@@ -85,7 +85,7 @@ test("year navigation uses the scoped year read", () => {
 
 test("top section shows a 'not prepared' notice + prepare button (mutate-gated) when calendar is null, instead of just an empty-state message", () => {
   const fn = holidaysTabFn();
-  assert.match(page, /data\.calendar === null && data\.holidays\.length === 0/);
+  assert.match(page, /holidayPreparationStatus\(data\.calendar, data\.holidays\.length\) === "missing"/);
   assert.match(fn, /holidayYearNotPrepared\(data\)/);
   assert.match(fn, /canMutate \? \(\s*<button type="button" style=\{ui\.button\} onClick=\{\(\) => setPrepareOpen\(\{ year \}\)\}/);
 });
