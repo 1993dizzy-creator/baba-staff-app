@@ -249,6 +249,29 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
       const push = body.getByRole('switch', { name: copy.push, exact: true });
       const save = async () => { await card.getByRole('button', { name: copy.save, exact: true }).click(); await card.getByText(copy.saved).waitFor(); };
       const start = (await policyDb()).revision;
+      // FINAL-3 follow-up: expanded notes follow the draft (recipient preview), not the saved type.
+      // Saved rules have recipients; the unsaved draft has none -> both notes, nothing saved.
+      const notes = body.getByTestId('notification-push-effective');
+      assert.equal(await notes.count(), 0, 'saved rules have recipients: no note');
+      await body.getByRole('button', { name: copy.removeGroup }).first().click();
+      await card.getByText(copy.unsaved, { exact: true }).waitFor();
+      await body.getByTestId('recipient-preview').getByText(copy.previewNone, { exact: true }).waitFor();
+      await notes.getByText(copy.inAppNoRecipients, { exact: true }).waitFor();
+      await notes.getByText(copy.pushNoRecipients, { exact: true }).waitFor();
+      await page.screenshot({ path: path.join(shots, 'ux-final-3-draft-no-recipients-ko-400.png'), fullPage: true });
+      // Unsaved type OFF: greyed channels and no note; ON again: the draft notes return.
+      await card.getByRole('switch', { name: copy.enabled }).click();
+      assert.equal(await notes.count(), 0, 'draft type OFF: no note');
+      await card.getByRole('switch', { name: copy.enabled }).click();
+      await notes.getByText(copy.pushNoRecipients, { exact: true }).waitFor();
+      // Unsaved push OFF: only the in-app note remains.
+      await push.click();
+      assert.equal(await notes.getByText(copy.pushNoRecipients, { exact: true }).count(), 0);
+      await notes.getByText(copy.inAppNoRecipients, { exact: true }).waitFor();
+      await push.click();
+      await card.getByRole('button', { name: copy.discard, exact: true }).click();
+      assert.equal(await notes.count(), 0, 'discard returns to the saved state');
+      assert.equal((await policyDb()).revision, start, 'nothing saved by draft edits');
       // Saving the type OFF keeps the stored channels; ON again restores them.
       await card.getByRole('switch', { name: copy.enabled }).click(); await save();
       assert.deepEqual(Object.values(await policyDb()).slice(0, 3), [false, true, true], 'type OFF saved, channels kept');

@@ -414,18 +414,24 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const inAppDelivery = readIssue || awaitingRevision ? t.deliveryUnknown
           : !type.enabled || !type.inAppEnabled ? t.inAppOff
             : type.matchedUserIds.length ? t.inAppOn : t.inAppNoRecipients;
-        // Upper pause as seen from the switch the admin is looking at (the draft): only the SAVED upper
-        // policy counts (pausedScopes), never the switch shown OFF because no type is configured yet, so a
-        // new type-level Push setting is never blocked. The stored type value is left untouched.
-        const draftBlockers = draft.enabled && draft.pushEnabled === true && area && !isInAppOnlyNotification(type.code)
-          ? pausedScopes(scopeOf(area)) : [];
+        // Expanded details follow ONE state: the draft the switches show, its recipient preview and the
+        // confirmed (saved) upper policies. Only the SAVED upper policy pauses (pausedScopes), never an area
+        // shown OFF because no type is configured yet, so a new type-level Push setting is never blocked.
+        // Normal states show no note, so an unsaved draft is never presented as applied.
+        const inAppOnly = isInAppOnlyNotification(type.code);
+        const draftPush = draft.enabled && draft.pushEnabled === true && !inAppOnly;
+        const draftBlockers = draftPush && area ? pausedScopes(scopeOf(area)) : [];
         const pushPaused = draftBlockers.length > 0;
-        const pushExceptions: string[] = [t.pushUnknown, t.unmappedNote, t.pushNoRecipients];
+        const draftPushNote = !draftPush || pushPaused ? null
+          : scopeUncertain || statusUnknown || !pushScopes.available ? t.pushUnknown
+            : !area ? t.unmappedNote
+              : !scopeOf(area) ? t.pushUnknown
+                : recipientCount ? null : t.pushNoRecipients;
         const channelNotes = readIssue || awaitingRevision ? [t.deliveryUnknown]
           : !draft.enabled ? []
             : [
-              ...(draft.inAppEnabled && inAppDelivery === t.inAppNoRecipients ? [t.inAppNoRecipients] : []),
-              ...(draft.pushEnabled === true && !pushPaused && pushExceptions.includes(delivery) ? [delivery] : []),
+              ...(draft.inAppEnabled && !recipientCount ? [t.inAppNoRecipients] : []),
+              ...(draftPushNote ? [draftPushNote] : []),
             ];
         const conditions = [
           ...draft.groups.map(groupSummary),
@@ -496,8 +502,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                           onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
                         <span style={draft.enabled ? undefined : styles.channelOff}>{t.push}</span>
                       </div>
-                    ) : isInAppOnlyNotification(type.code) ? (
-                      <span style={styles.help}>{t.inAppOnly}</span>
+                    ) : inAppOnly ? (
+                      <span style={styles.help}>{t.inAppOnlyChannel}</span>
                     ) : (
                       <span style={styles.help}>{t.pushPending}</span>
                     )}

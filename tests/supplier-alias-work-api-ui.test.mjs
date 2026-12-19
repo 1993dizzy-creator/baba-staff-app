@@ -118,7 +118,9 @@ test("B2 settings card is in-app only in Korean and Vietnamese at 320px",{
       await area.getByTestId("notification-area-toggle").click();
       await area.getByRole("button",{name:new RegExp(text.typeNames[typeCode])}).click();
       const body=area.getByTestId("notification-body");
-      await body.getByText(text.inAppOnly,{exact:true}).waitFor();
+      await body.getByText(text.inAppOnlyChannel,{exact:true}).waitFor();
+      assert.equal(await body.getByText(text.inAppOnly,{exact:true}).count(),0);
+      assert.equal(await area.getByTestId("notification-area-summary").textContent(),text.inAppOnly,"area summary unchanged");
       assert.equal(await area.getByTestId("push-scope-switch-PARTNER").count(),0);
       assert.equal(await body.getByRole("switch",{name:text.push,exact:true}).count(),0);
       assert.equal(await body.getByRole("switch",{name:text.inApp,exact:true}).isChecked(),true);
