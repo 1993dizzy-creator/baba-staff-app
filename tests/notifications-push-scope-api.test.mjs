@@ -2,7 +2,7 @@
 // real migrations: the settings GET carries the upper push switches (or reports them not installed
 // on a DB without 04A, while the type settings keep working), the push-scope PUT is owner/master
 // only with strict validation, revision conflicts, DB-pending and failure answers, and never touches
-// a per-type policy. Request count per settings load / save is fixed.
+// a per-type policy. Upper writes require a saved, Push-enabled child type.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -101,11 +101,35 @@ test('settings GET: type settings + upper switches in two parallel RPCs; scope P
     assert.ok(got.body.pushScopes.typeAreas.some(x => x.typeCode === 'system.test_all' && x.areaCode === null), 'unmapped test type reported as such');
     assert.equal(got.headers.get('Cache-Control'), 'private, no-store, max-age=0');
 
+    a.calls.length = 0;
+    for (const scope of ['ALL', 'INV', 'PARTNER']) {
+      const blocked = await a.send('scope', 'PUT', { scope, expectedRevision: 1, pushEnabled: false });
+      assert.deepEqual([blocked.status, blocked.body.code], [409, 'PUSH_SCOPE_NO_CONFIGURED_TYPES']);
+    }
+    assert.ok(!a.calls.includes('notification_push_scope_update_v1'));
+    assert.deepEqual((await a.send('settings', 'GET')).body.pushScopes.audit, []);
+
+    const settings = {
+      typeCode: 'inventory.pos_deduction_pending', expectedRevision: 1, enabled: true, inAppEnabled: true,
+      pushEnabled: true, rules: { groups: [{roles: ['owner', 'master']}] },
+    };
+    const initialAudit = got.body.audit;
+    assert.equal((await a.send('settings', 'PUT', settings)).body.revision, 2);
     const before = await policies(db);
+    a.calls.length = 0;
+    const noChange = await a.send('settings', 'PUT', {
+      ...settings, expectedRevision: 2, rules: { groups: [{roles: ['master', 'owner', 'owner']}] },
+    });
+    assert.deepEqual([noChange.status, noChange.body.revision, noChange.body.changed], [200, 2, false]);
+    assert.deepEqual(a.calls, ['notification_policy_list_v1']);
+    assert.equal((await a.send('settings', 'PUT', settings)).body.code, 'VERSION_CONFLICT');
+    const policyAudit = (await a.send('settings', 'GET')).body.audit;
+    assert.equal(policyAudit.length, initialAudit.length + 1);
+    assert.deepEqual(policyAudit.slice(1), initialAudit);
     a.calls.length = 0;
     const off = await a.send('scope', 'PUT', { scope: 'INV', expectedRevision: 1, pushEnabled: false });
     assert.deepEqual([off.status, off.body.ok, off.body.revision, off.body.changed, off.body.pushEnabled], [200, true, 2, true, false]);
-    assert.deepEqual(a.calls, ['notification_push_scope_update_v1'], 'one RPC per switch save');
+    assert.deepEqual(a.calls, ['notification_policy_list_v1', 'notification_push_scope_list_v1', 'notification_push_scope_update_v1']);
     assert.deepEqual(await policies(db), before, 'per-type policies untouched');
     const stale = await a.send('scope', 'PUT', { scope: 'INV', expectedRevision: 1, pushEnabled: true });
     assert.deepEqual([stale.status, stale.body.code, stale.body.latestRevision], [409, 'VERSION_CONFLICT', 2]);
@@ -119,6 +143,13 @@ test('settings GET: type settings + upper switches in two parallel RPCs; scope P
     const listed = (await a.send('settings', 'GET')).body.pushScopes;
     assert.deepEqual(listed.scopes.find(s => s.code === 'INV'), { ...listed.scopes.find(s => s.code === 'INV'), pushEnabled: false, revision: 2, updatedByName: 'Master B' });
     assert.deepEqual(listed.audit.map(x => [x.scopeCode, x.pushEnabled, x.revision, x.actorName]), [['INV', false, 2, 'Master B']]);
+    const unchanged = await a.send('scope', 'PUT', { scope: 'INV', expectedRevision: 2, pushEnabled: false });
+    assert.deepEqual([unchanged.status, unchanged.body.revision, unchanged.body.changed], [200, 2, false]);
+    assert.deepEqual((await a.send('settings', 'GET')).body.pushScopes.audit, listed.audit);
+    assert.equal((await a.send('scope', 'PUT', { scope: 'ALL', expectedRevision: 1, pushEnabled: false })).body.revision, 2);
+    assert.equal((await a.send('scope', 'PUT', { scope: 'ALL', expectedRevision: 2, pushEnabled: true })).body.revision, 3);
+    assert.equal((await a.send('scope', 'PUT', { scope: 'INV', expectedRevision: 2, pushEnabled: true })).body.revision, 3);
+    assert.deepEqual(await policies(db), before);
   } finally { await db.close(); }
 }));
 
@@ -166,7 +197,8 @@ test('DB without 04A: type settings keep working, upper switches reported not in
     assert.equal(got.status, 200, 'a scope read failure never hides the type settings');
     assert.deepEqual(got.body.pushScopes, { available: false, reason: 'failed' });
     const put = await a.send('scope', 'PUT', { scope: 'ALL', expectedRevision: 1, pushEnabled: false });
-    assert.deepEqual([put.status, put.body.ok], [503, false], 'a failed save is never reported as saved');
+    assert.deepEqual([put.status, put.body.code], [503, 'NOTIFICATION_SETTINGS_PRECHECK_FAILED']);
+    assert.ok(!a.calls.includes('notification_push_scope_update_v1'), 'a failed precheck cannot write');
     a.setMode('error');
     assert.equal((await a.send('settings', 'GET')).status, 503);
   } finally { await db2.close(); }

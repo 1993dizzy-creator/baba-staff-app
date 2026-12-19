@@ -1,6 +1,7 @@
 import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse } from "@/lib/notifications/server";
-import { isValidRules } from "@/lib/notifications/rules";
+import { isValidRules, recipientRulesKey } from "@/lib/notifications/rules";
 import { isInAppOnlyNotification, isNotificationTypeCode } from "@/lib/notifications/types";
+import type { NotificationTypePolicy } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
 
@@ -46,6 +47,22 @@ export async function PUT(request: Request) {
     if (auth.response) return auth.response;
     if (isInAppOnlyNotification(body.typeCode) && body.pushEnabled === true) {
       return notificationJson({ ok: false, code: "INVALID_INPUT" }, 400);
+    }
+    const policies = await notificationRpc.policyList(auth.actor.id);
+    if (policies.kind === "missing") return notificationJson({ ok: false, code: "NOTIFICATIONS_DB_PENDING" }, 503);
+    if (policies.kind === "ok" && policies.data.status === "forbidden") return rpcResponse(policies, () => ({}));
+    if (policies.kind !== "ok" || policies.data.status !== "ok" || !Array.isArray(policies.data.types)) {
+      return notificationJson({ ok: false, code: "NOTIFICATION_SETTINGS_PRECHECK_FAILED" }, 503);
+    }
+    const current = (policies.data.types as NotificationTypePolicy[]).find((type) => type.code === body.typeCode);
+    if (!current) return notificationJson({ ok: false, code: "NOT_FOUND" }, 404);
+    if (body.expectedRevision !== current.revision) {
+      return notificationJson({ ok: false, code: "VERSION_CONFLICT", latestRevision: current.revision }, 409);
+    }
+    if (current.enabled === body.enabled && current.inAppEnabled === body.inAppEnabled
+      && (body.pushEnabled === undefined || body.pushEnabled === current.pushEnabled)
+      && recipientRulesKey(current.rules) === recipientRulesKey(body.rules)) {
+      return notificationJson({ ok: true, available: true, revision: current.revision, rules: current.rules, changed: false });
     }
     const outcome = await notificationRpc.policyUpdate(auth.actor.id, body.typeCode, body.expectedRevision as number,
       { enabled: body.enabled, inAppEnabled: body.inAppEnabled, rules: body.rules,

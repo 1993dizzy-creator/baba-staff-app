@@ -96,6 +96,21 @@ export type NotificationPushScopes =
   | { available: true; scopes: NotificationPushScope[]; typeAreas: Array<{ typeCode: string; areaCode: NotificationPushArea | null }>; audit: NotificationPushScopeAudit[] }
   | { available: false; reason: "not_installed" | "failed" };
 
+/** Count saved type settings independently of the upper switches so either switch can be restored first. */
+export function configuredPushCounts(
+  types: NotificationTypePolicy[], typeAreas: Extract<NotificationPushScopes, { available: true }>["typeAreas"],
+) {
+  const counts = new Map<NotificationPushScopeCode, number>();
+  const areas = new Map(typeAreas.map(({ typeCode, areaCode }) => [typeCode, areaCode]));
+  for (const type of types) {
+    const area = areas.get(type.code);
+    if (!area || !type.enabled || type.pushEnabled !== true || isInAppOnlyNotification(type.code)) continue;
+    counts.set(area, (counts.get(area) ?? 0) + 1);
+    counts.set("ALL", (counts.get("ALL") ?? 0) + 1);
+  }
+  return counts;
+}
+
 export type NotificationStaff = {
   id: number;
   name: string;

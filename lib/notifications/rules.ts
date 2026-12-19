@@ -30,6 +30,15 @@ export type RuleSubject = {
   part: string | null;
 };
 
+export function recipientRulesKey(rules: NotificationRules) {
+  return JSON.stringify([
+    [...new Set((rules.groups ?? []).map((group) => JSON.stringify([
+      [...new Set(group.roles)].sort(), [...new Set(group.parts)].sort(),
+    ])))].sort(),
+    [...new Set(rules.userIds)].sort((a, b) => a - b),
+  ]);
+}
+
 const norm = (value: string | null | undefined) => {
   const text = typeof value === "string" ? value.trim().toLowerCase() : "";
   return text || null;
@@ -60,8 +69,7 @@ export function isValidRules(value: unknown): value is NotificationRules {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const rules = value as Record<string, unknown>;
   if (Object.keys(rules).some((key) => key !== "groups" && key !== "userIds")) return false;
-  const groups = rules.groups ?? [];
-  const userIds = rules.userIds ?? [];
+  const { groups = [], userIds = [] } = rules;
   if (!Array.isArray(groups) || groups.length > MAX_RULE_GROUPS) return false;
   if (!Array.isArray(userIds) || userIds.length > MAX_RULE_USER_IDS) return false;
   if (!userIds.every((id) => Number.isSafeInteger(id) && (id as number) > 0)) return false;

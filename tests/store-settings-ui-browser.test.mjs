@@ -382,10 +382,10 @@ test('store settings UI in a real browser: 4 tabs, KO/VI 320–1280 px, collapsi
       for (const r of rows) assert.ok(r.centerGap <= 8, 'icon and switch on one row');
       // OFF state is told apart from the condition text.
       assert.equal(await pos.getAttribute('data-enabled'), 'false');
-      await pos.getByText(copy.offNote, { exact: true }).waitFor();
+      await pos.getByTestId('notification-push-effective').getByText(copy.inAppOff, { exact: false }).waitFor();
       await pos.getByRole('switch', { name: copy.enabled }).click();
       await pos.getByText(copy.unsaved, { exact: true }).waitFor();
-      assert.equal(await pos.getByText(copy.offNote, { exact: true }).count(), 0);
+      await pos.getByTestId('notification-push-effective').getByText(copy.inAppOff, { exact: false }).waitFor();
 
       await pos.getByTestId('notification-details-toggle').click();
       await pos.getByText(copy.pushPending).waitFor();

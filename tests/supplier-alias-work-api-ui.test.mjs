@@ -16,7 +16,12 @@ test("settings rejects a forged B2 push request and keeps every other channel ed
     "@/lib/notifications/server":{
       notificationJson:(body,status)=>Response.json(body,{status}),
       requireNotificationActor:async()=>({actor:{id:2}}),
-      notificationRpc:{policyUpdate:async(...args)=>{calls.push(args);return {kind:"ok",data:{revision:2}};}},
+      notificationRpc:{
+        policyList:async()=>({kind:"ok",data:{status:"ok",types:[typeCode,"ledger.inventory_projection_failed"].map(code=>({
+          code,revision:1,enabled:false,inAppEnabled:true,pushEnabled:false,rules:{groups:[],userIds:[]},
+        }))}}),
+        policyUpdate:async(...args)=>{calls.push(args);return {kind:"ok",data:{revision:2}};},
+      },
       rpcResponse:(out,map)=>Response.json(map(out.data)),
     },
   });
@@ -98,6 +103,7 @@ test("B2 settings card is in-app only in Korean and Vietnamese at 320px",{
       const text=notificationSettingsText[lang];
       await page.reload();
       await page.evaluate(({lang,typeCode,areas})=>{
+        localStorage.setItem("baba_user",JSON.stringify({id:2,role:"owner"}));
         window.fetch=window.qa.fetch;
         window.mount({lang});
         window.qa.settings={types:[{
@@ -113,8 +119,9 @@ test("B2 settings card is in-app only in Korean and Vietnamese at 320px",{
       await area.getByRole("button",{name:new RegExp(text.typeNames[typeCode])}).click();
       const body=area.getByTestId("notification-body");
       await body.getByText(text.inAppOnly,{exact:true}).waitFor();
-      assert.equal(await body.getByRole("checkbox",{name:text.push,exact:true}).count(),0);
-      assert.equal(await body.getByRole("checkbox",{name:text.inApp,exact:true}).count(),1);
+      assert.equal(await area.getByTestId("push-scope-switch-PARTNER").count(),0);
+      assert.equal(await body.getByRole("switch",{name:text.push,exact:true}).count(),0);
+      assert.equal(await body.getByRole("switch",{name:text.inApp,exact:true}).isChecked(),true);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),320);
       if(process.env.SUPPLIER_WORK_QA_ROOT) await page.screenshot({path:`${process.env.SUPPLIER_WORK_QA_ROOT}/settings-${lang}-320.png`});
     }

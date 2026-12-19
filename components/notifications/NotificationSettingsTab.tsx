@@ -13,8 +13,9 @@ import {
   NOTIFICATION_RULE_PARTS,
   NOTIFICATION_RULE_ROLES,
   previewRecipients,
+  recipientRulesKey,
 } from "@/lib/notifications/rules";
-import { isInAppOnlyNotification, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
+import { configuredPushCounts, isInAppOnlyNotification, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
   NotificationPushScope,
@@ -75,17 +76,14 @@ const toDraft = (type: NotificationTypePolicy): Draft => ({
 });
 const ruleKey = (draft: Draft) => JSON.stringify([
   draft.enabled, draft.inAppEnabled, draft.pushEnabled ?? null,
-  [...new Set(draft.groups.map((group) => JSON.stringify([
-    [...new Set(group.roles)].sort(), [...new Set(group.parts)].sort(),
-  ])))].sort(),
-  [...new Set(draft.userIds)].sort((a, b) => a - b),
+  recipientRulesKey(draft),
 ]);
 const sameSettings = (a: Draft | undefined, b: Draft | undefined) =>
   !!a && !!b && ruleKey(a) === ruleKey(b);
 
 type SaveTarget = { kind: "type"; code: string; draft: Draft }
   | { kind: "scope"; code: string; scope: NotificationPushScope; enabled: boolean };
-type MessageKey = Exclude<keyof typeof notificationSettingsText.ko, "typeNames" | "areaNames">;
+type MessageKey = Exclude<keyof typeof notificationSettingsText.ko, "typeNames" | "typeTriggers" | "areaNames">;
 type SaveMessage = { ok: boolean; key: MessageKey };
 type PendingSave = { target: SaveTarget; outcome: "accepted" | "conflict" | "unknown" };
 const toggle = (list: string[], value: string) => (list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
@@ -139,6 +137,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const saveBlocked = readIssue || awaitingRevision;
   const [refreshing, setRefreshing] = useState(false);
   const busy = saving !== null || scopeSaving !== null || refreshing;
+  const configuredScopes = configuredPushCounts(types, pushScopes.available ? pushScopes.typeAreas : []);
 
   const load = useCallback(async () => {
     const signal = lifecycle.current?.signal;
@@ -207,7 +206,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
           ? check.target.kind === "type" ? "conflict" : "scopeConflict"
           : matches ? check.outcome === "accepted" ? "saved" : "saveMatched"
             : check.outcome === "accepted" ? "saveChangedAgain" : "saveUnresolved" };
-        if (check.target.kind === "scope") setScopeMessage({ code: check.target.code, ...message });
+        if (check.target.kind === "scope") setScopeMessage(ok ? null : { code: check.target.code, ...message });
         else setMessages((current) => ({ ...current, [check.target.code]: message }));
       }
     } catch {
@@ -243,7 +242,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     const draft = target.kind === "type" ? target.draft : undefined;
     const confirmed = savedRef.current[target.code];
     if (draft && (!confirmed || sameSettings(draft, confirmed) || draft.baseRevision !== confirmed.baseRevision)) return;
-    if (target.kind === "scope" && (scopeReadFailed || target.scope.pushEnabled === target.enabled)) return;
+    if (target.kind === "scope" && (scopeReadFailed || !configuredScopes.has(target.scope.code)
+      || target.scope.pushEnabled === target.enabled)) return;
 
     const settingType = target.kind === "type";
     const revision = target.kind === "type" ? target.draft.baseRevision : target.scope.revision;
@@ -274,11 +274,23 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
           } : { scope: target.code, expectedRevision: revision, pushEnabled: target.enabled }),
         });
         if (!active()) return;
-        if (response.ok && json?.ok === true && Number.isInteger(json.revision) && json.revision > revision
+        if (response.ok && json?.ok === true && json.changed === false && json.revision === revision
+          && (target.kind === "type" || json.pushEnabled === target.enabled)) {
+          await load();
+          return;
+        } else if (response.ok && json?.ok === true && Number.isInteger(json.revision) && json.revision > revision
           && (target.kind === "type" || json.pushEnabled === target.enabled)) {
           outcome = "accepted";
         } else if (response.status === 409 && json?.code === "VERSION_CONFLICT") {
           outcome = "conflict";
+        } else if (target.kind === "scope" && response.status === 409 && json?.code === "PUSH_SCOPE_NO_CONFIGURED_TYPES") {
+          report({ ok: false, key: "scopeNoConfigured" });
+          await load();
+          return;
+        } else if (json?.code === "NOTIFICATION_SETTINGS_PRECHECK_FAILED" || json?.code === "NOT_FOUND") {
+          report({ ok: false, key: "failed" });
+          await load();
+          return;
         } else if (response.status === 401 || response.status === 403 || json?.code === "NOTIFICATIONS_DB_PENDING"
           || (response.status === 400 && json?.code === "INVALID_INPUT")) {
           report({ ok: false, key: response.status === 401 || response.status === 403 ? "forbidden"
@@ -291,8 +303,6 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       }
       if (!active()) return;
       pending.current = { target, outcome };
-      report({ ok: false, key: outcome === "accepted" ? "saveAcceptedReadPending"
-        : outcome === "conflict" ? settingType ? "conflict" : "scopeConflict" : "saveUnknown" });
       await load();
     } finally {
       if (active()) {
@@ -333,41 +343,55 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const listSummary = (values: string[], display: (value: string) => string) =>
     values.length ? values.map(display).join(", ") : t.any;
 
-  // 04A: what stops this type's business push above its own setting (null = nothing).
   const scopeList = pushScopes.available ? pushScopes.scopes : [];
   const scopeOf = (code: string) => scopeList.find((scope) => scope.code === code);
   const allScope = scopeOf("ALL");
   const areaOfType = (code: string): string | null => {
-    if (isInAppOnlyNotification(code)) return null;
+    if (isInAppOnlyNotification(code)) return NOTIFICATION_TYPE_AREAS[code] ?? null;
     return pushScopes.available ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
       : NOTIFICATION_TYPE_AREAS[code] ?? null;
   };
   const areas = NOTIFICATION_PUSH_AREAS.map((area) => {
     const areaTypes = types.filter((type) => areaOfType(type.code) === area);
-    const configured = areaTypes.filter((type) => type.enabled && type.pushEnabled === true).length;
+    const pushTotal = areaTypes.filter((type) => !isInAppOnlyNotification(type.code)).length;
+    const configured = configuredScopes.get(area) ?? 0;
     const active = allScope?.pushEnabled && scopeOf(area)?.pushEnabled ? configured : 0;
-    return { area, areaTypes, configured, active };
+    return { area, areaTypes, pushTotal, configured, active };
   });
   const allActive = areas.reduce((count, area) => count + area.active, 0);
-  const allTotal = areas.reduce((count, area) => count + area.areaTypes.length, 0);
-  const allCanChange = areas.some(({ area, configured }) => configured > 0 && scopeOf(area)?.pushEnabled);
-  const allOpen = openAreas.has("ALL");
-  const statusUnknown = busy || saveBlocked || scopeReadFailed || !allScope;
+  const allTotal = areas.reduce((count, area) => count + area.pushTotal, 0);
+  const scopeUncertain = saveBlocked || scopeReadFailed;
+  const statusUnknown = scopeUncertain || !allScope;
+  const hasPausedArea = areas.some(({ area, configured }) => configured > 0 && scopeOf(area)?.pushEnabled === false);
   const activeSummary = (active: number, total: number) =>
     t.areaActive.replace("{active}", String(active)).replace("{total}", String(total));
 
-  const effectivePush = (type: NotificationTypePolicy) => {
+  const pausedScopes = (areaScope?: NotificationPushScope) => {
+    if (statusUnknown || !allScope) return [];
+    return [allScope, areaScope].filter((scope): scope is NotificationPushScope => !!scope && !scope.pushEnabled);
+  };
+  const pauseText = (scopes: NotificationPushScope[]) =>
+    scopes.length === 2 ? t.pushPausedByBoth : scopes[0]?.code === "ALL" ? t.pushPausedByAll : t.pushPausedByArea;
+  const resumeLinks = (scopes: NotificationPushScope[]) => (
+    <div style={styles.scopeDetails}>
+      {scopes.map(({ code }) => (
+        <a key={code} style={styles.linkButton} href={`#notification-push-switch-${code}`}>
+          {code === "ALL" ? t.resumeAll : t.resumeArea}
+        </a>
+      ))}
+    </div>
+  );
+  const effectivePush = (type: NotificationTypePolicy, blockers: NotificationPushScope[]) => {
     if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
+    if (scopeUncertain) return t.pushUnknown;
     if (typeof type.pushEnabled !== "boolean") return t.pushPending;
-    if (readIssue || awaitingRevision || scopeReadFailed || !pushScopes.available) return t.pushUnknown;
+    if (!type.enabled || !type.pushEnabled) return t.pushOff;
+    if (statusUnknown || !pushScopes.available) return t.pushUnknown;
     const area = areaOfType(type.code);
     if (!area) return t.unmappedNote;
-    const areaScope = scopeOf(area);
-    if (!type.enabled || !type.pushEnabled) return t.pushOff;
-    if (!allScope || !areaScope) return t.pushUnknown;
-    if (!allScope.pushEnabled) return t.pushPausedByAll;
-    if (!areaScope.pushEnabled) return t.pushPausedByArea;
-    return type.matchedUserIds.length ? t.pushEligible : t.previewNone;
+    if (!scopeOf(area)) return t.pushUnknown;
+    if (blockers.length) return pauseText(blockers);
+    return type.matchedUserIds.length ? t.pushEligible : t.pushNoRecipients;
   };
 
   const renderType = (type: NotificationTypePolicy) => {
@@ -375,7 +399,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         if (!draft) return null;
         const rules = { groups: draft.groups, userIds: draft.userIds };
         const recipients = previewRecipients(rules, type.accessRoles, staff);
-        const recipientCount = draft.enabled ? recipients.length : 0;
+        const recipientCount = recipients.length;
         const message = messages[type.code];
         const dirty = !sameSettings(draft, saved[type.code]);
         const locked = saving === type.code;
@@ -383,7 +407,13 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const peopleOpen = openPeople.has(type.code);
         const helpOpen = openHelp.has(type.code);
         const staleDraft = dirty && draft.baseRevision !== saved[type.code]?.baseRevision;
-        const delivery = effectivePush(type);
+        const area = areaOfType(type.code);
+        const blockers = type.enabled && type.pushEnabled && area && !isInAppOnlyNotification(type.code)
+          ? pausedScopes(scopeOf(area)) : [];
+        const delivery = effectivePush(type, blockers);
+        const inAppDelivery = readIssue || awaitingRevision ? t.deliveryUnknown
+          : !type.enabled || !type.inAppEnabled ? t.inAppOff
+            : type.matchedUserIds.length ? t.inAppOn : t.inAppNoRecipients;
         const conditions = [
           ...draft.groups.map(groupSummary),
           ...(draft.userIds.length ? [t.peopleCount.replace("{n}", String(draft.userIds.length))] : []),
@@ -415,21 +445,12 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                     <span style={{ ...styles.cardTitle, ...(draft.enabled ? null : styles.cardTitleOff) }}>
                       {t.typeNames[type.code] ?? type.code}
                     </span>
-                    {dirty ? <span style={styles.unsavedBadge}>{t.unsaved}</span> : null}
+                    {dirty && !locked ? <span style={styles.unsavedBadge}>{t.unsaved}</span> : null}
                   </span>
                   <span style={styles.summary} data-testid="notification-summary">
-                    {draft.enabled ? (
-                      <>
-                        {conditionText}
-                        <span style={styles.summaryCount}> · {t.recipientsCount.replace("{n}", String(recipientCount))}</span>
-                      </>
-                    ) : (
-                      <>
-                        <span style={styles.offTag}>{t.offNote}</span>
-                        <span style={styles.summaryOff}>{conditionText}</span>
-                      </>
-                    )}
-                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective"> · {delivery}</span> : null}
+                    {conditionText}
+                    <span style={styles.summaryCount}> · {t.recipientsCount.replace("{n}", String(recipientCount))}</span>
+                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective">{inAppDelivery} · {delivery}</span> : null}
                   </span>
                 </span>
                 <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
@@ -441,17 +462,16 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
             {open ? (
               // A disabled fieldset freezes every control of this card while its save is in flight.
               <fieldset disabled={locked} style={styles.body} data-testid="notification-body">
+                {t.typeTriggers[type.code] ? <Section title={t.trigger}>
+                  <p style={styles.help}>{t.typeTriggers[type.code]}</p>
+                </Section> : null}
                 <Section title={t.channels}>
                   <div style={styles.row}>
-                    <label style={styles.checkRow}>
-                      <input
-                        type="checkbox"
-                        style={styles.checkbox}
-                        checked={draft.inAppEnabled}
-                        onChange={(event) => update(type.code, (d) => ({ ...d, inAppEnabled: event.target.checked }))}
-                      />
-                      {t.inApp}
-                    </label>
+                    <div style={styles.checkRow}>
+                      <NotificationSwitch on={draft.inAppEnabled} aria-label={t.inApp} style={styles.channelSwitch}
+                        onClick={() => update(type.code, (d) => ({ ...d, inAppEnabled: !d.inAppEnabled }))} />
+                      <span>{t.inApp}</span>
+                    </div>
                     {typeof draft.pushEnabled === "boolean" ? (
                       <div style={styles.checkRow}>
                         <NotificationSwitch on={draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
@@ -460,11 +480,17 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                       </div>
                     ) : null}
                   </div>
-                  <p style={styles.help} data-testid="notification-push-effective">
-                    {typeof type.pushEnabled === "boolean" && !isInAppOnlyNotification(type.code)
-                      ? `${t.savedPush} ${type.pushEnabled ? t.on : t.off} · ` : ""}
-                    {delivery}
-                  </p>
+                  <p style={styles.help}>{t.inAppNote}</p>
+                  {!isInAppOnlyNotification(type.code) ? <p style={styles.help}>{t.pushNote}</p> : null}
+                  <div style={styles.preview}>
+                    <div style={styles.previewTitle}>{t.deliveryStatus}</div>
+                    <p style={styles.help}>{inAppDelivery}</p>
+                    <p style={styles.help} data-testid="notification-push-effective">{delivery}</p>
+                    {blockers.length ? <>
+                      <p style={styles.help}>{t.pushResumeNote}</p>
+                      {resumeLinks(blockers)}
+                    </> : null}
+                  </div>
                 </Section>
 
                 <Section
@@ -627,7 +653,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                     {t.preview} <span style={styles.previewCount}>{recipientCount}</span>
                   </div>
                   <div style={styles.previewNames} data-testid="recipient-preview">
-                    {draft.enabled && recipients.length > 0
+                    {recipients.length > 0
                       ? recipients.map((member) => member.name).join(", ")
                       : t.previewNone}
                   </div>
@@ -665,27 +691,21 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
 
   const toggleScope = (scope: NotificationPushScope) =>
     void persist({ kind: "scope", code: scope.code, scope, enabled: !scope.pushEnabled });
-  const scopeSwitch = (code: string, label: string, active: boolean, canChange: boolean) => {
+  const scopeDisplay = (scope: NotificationPushScope | undefined) =>
+    statusUnknown || !scope ? "unknown" : String(configuredScopes.has(scope.code) && scope.pushEnabled);
+  const scopeSwitch = (code: string, label: string) => {
     const scope = scopeOf(code);
+    if (scopeUncertain) {
+      return (
+        <span role="img" aria-label={`${label} · ${t.pushUnknown}`}
+          data-testid={`push-scope-switch-${code}`} style={styles.scopeUnknown}>—</span>
+      );
+    }
     return (
-      <NotificationSwitch on={active} aria-label={label} aria-busy={scopeSaving === code}
-        disabled={!scope || statusUnknown || !canChange} data-testid={`push-scope-switch-${code}`}
+      <NotificationSwitch on={scopeDisplay(scope) === "true"} aria-label={label} aria-busy={scopeSaving === code}
+        id={`notification-push-switch-${code}`}
+        disabled={!scope || busy || statusUnknown || !configuredScopes.has(scope.code)} data-testid={`push-scope-switch-${code}`}
         onClick={() => { if (scope) toggleScope(scope); }} />
-    );
-  };
-  const scopeDetails = (code: string, label: string, canChange: boolean) => {
-    const scope = scopeOf(code);
-    if (!scope) return null;
-    const action = scope.pushEnabled ? t.scopeTurnOff : t.scopeTurnOn;
-    return (
-      <div style={styles.scopeDetails}>
-        <span style={styles.help}>{t.savedPush} {scope.pushEnabled ? t.on : t.off}</span>
-        {!canChange ? (
-          <button type="button" style={styles.secondary} disabled={statusUnknown}
-            aria-label={`${label} · ${action}`} data-testid={`push-scope-policy-${code}`}
-            onClick={() => toggleScope(scope)}>{action}</button>
-        ) : null}
-      </div>
     );
   };
   const scopeNote = (code: string) => (scopeMessage?.code === code ? (
@@ -694,7 +714,6 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     </p>
   ) : null);
   const unmapped = types.filter((type) => !areaOfType(type.code) && !isInAppOnlyNotification(type.code));
-  const appOnly = types.filter((type) => isInAppOnlyNotification(type.code));
   const scopeAudit = pushScopes.available ? pushScopes.audit : [];
   const history = [
     ...audit.map((entry) => ({ key: `t${entry.id}`, at: entry.changedAt, icon: typeIcon(entry.typeCode),
@@ -713,43 +732,46 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
           <button type="button" style={styles.secondary} disabled={busy} onClick={() => void load()}>{t.retryRead}</button>
         </div>
       ) : null}
-      <div style={styles.card} data-testid="notification-push-all" data-push={allScope ? String(allScope.pushEnabled) : "unknown"}>
+      <div style={styles.card} data-testid="notification-push-all" data-push={scopeDisplay(allScope)}>
         <div style={styles.cardHeader}>
-          <button type="button" style={styles.headerButton} aria-expanded={allOpen}
-            data-testid="notification-all-toggle" onClick={() => setOpenAreas((current) => toggleKey(current, "ALL"))}>
+          <div style={styles.headerStatic}>
             <span style={{ ...styles.typeIcon, ...(!allActive ? styles.typeIconOff : null) }} aria-hidden="true"><PushWorkIcon /></span>
             <span style={styles.headerText}>
               <span style={styles.cardTitle}>{t.allPushTitle}</span>
-              <span style={styles.summary}>{statusUnknown ? t.pushUnknown : activeSummary(allActive, allTotal)}</span>
+              <span style={styles.summary}>
+                {statusUnknown ? t.pushUnknown : !configuredScopes.has("ALL") ? t.scopeNoConfigured
+                  : !allScope?.pushEnabled ? t.pushPausedByAll
+                    : hasPausedArea ? `${activeSummary(allActive, allTotal)} · ${t.pushPausedByArea}`
+                      : activeSummary(allActive, allTotal)}
+              </span>
             </span>
-            <span style={styles.headerChevron}><ChevronIcon open={allOpen} /></span>
-          </button>
-          {scopeSwitch("ALL", t.allPushTitle, allActive > 0, allCanChange)}
+          </div>
+          {scopeSwitch("ALL", t.allPushTitle)}
         </div>
         {!pushScopes.available && !scopeReadFailed ? (
           <p style={styles.scopeNotice} data-testid="push-scope-unavailable">
             {pushScopes.reason === "failed" ? t.scopeFailed : t.scopePending}
           </p>
         ) : null}
-        {allOpen ? scopeDetails("ALL", t.allPushTitle, allCanChange) : null}
         {scopeNote("ALL")}
       </div>
 
       {types.length === 0 ? <p style={styles.status}>{t.noTypes}</p> : null}
-      {areas.map(({ area, areaTypes, configured, active }) => {
+      {areas.map(({ area, areaTypes, pushTotal, configured, active }) => {
         const empty = areaTypes.length === 0;
+        const appOnly = !empty && pushTotal === 0;
         const scope = scopeOf(area);
         const open = openAreas.has(area);
         const label = `${t.areaNames[area] ?? area} ${t.areaPush}`;
-        const canChange = configured > 0 && allScope?.pushEnabled === true;
+        const blockers = configured > 0 && scope ? pausedScopes(scope) : [];
         return (
-          <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scope ? String(scope.pushEnabled) : "unknown"}>
+          <div key={area} style={styles.card} data-testid={`notification-area-${area}`} data-push={scopeDisplay(scope)}>
             <div style={styles.cardHeader}>
               <button
                 type="button"
                 style={styles.headerButton}
                 aria-expanded={open}
-                disabled={empty && !scope}
+                disabled={empty}
                 data-testid="notification-area-toggle"
                 onClick={() => setOpenAreas((current) => toggleKey(current, area))}
               >
@@ -757,15 +779,17 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 <span style={styles.headerText}>
                   <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
                   <span style={styles.summary} data-testid="notification-area-summary">
-                    {statusUnknown || !scope ? t.pushUnknown : empty ? t.areaEmpty : activeSummary(active, areaTypes.length)}
+                    {empty ? t.areaEmpty : appOnly ? t.inAppOnly : statusUnknown || !scope ? t.pushUnknown
+                      : !configured ? t.scopeNoConfigured : blockers.length ? pauseText(blockers) : activeSummary(active, pushTotal)}
                   </span>
                 </span>
-                {!empty || scope ? <span style={styles.headerChevron}><ChevronIcon open={open} /></span> : null}
+                {!empty ? <span style={styles.headerChevron}><ChevronIcon open={open} /></span> : null}
               </button>
-              {scopeSwitch(area, label, active > 0, canChange)}
+              {!appOnly ? scopeSwitch(area, label) : null}
             </div>
             {scopeNote(area)}
-            {open ? scopeDetails(area, label, canChange) : null}
+            {open && blockers.some(({ code }) => code === "ALL")
+              ? resumeLinks(blockers.filter(({ code }) => code === "ALL")) : null}
             {open && !empty ? (
               <div style={styles.areaBody} data-testid="notification-area-body">
                 {areaTypes.map(renderType)}
@@ -784,16 +808,6 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
             </span>
           </div>
           <div style={styles.areaBody}>{unmapped.map(renderType)}</div>
-        </div>
-      ) : null}
-
-      {appOnly.length > 0 ? (
-        <div style={styles.card} data-testid="notification-area-app-only">
-          <div style={styles.headerStatic}>
-            <span style={styles.typeIcon} aria-hidden="true"><PushWorkIcon /></span>
-            <span style={styles.cardTitle}>{t.inAppOnly}</span>
-          </div>
-          <div style={styles.areaBody}>{appOnly.map(renderType)}</div>
         </div>
       ) : null}
 
@@ -865,7 +879,8 @@ const styles = {
     background: "#fff", border: "1px solid #e5e7eb", borderRadius: 12, boxShadow: "0 1px 2px rgba(15,23,42,0.04)",
     padding: "10px 12px", marginBottom: 10, minWidth: 0,
   },
-  scopeDetails: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 },
+  scopeDetails: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 12px", marginTop: 8 },
+  scopeUnknown: { flexShrink: 0, width: 40, marginLeft: 9, textAlign: "center", fontWeight: 700, color: "#6b7280" },
   cardHeader: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
   headerButton: {
     flex: 1, minWidth: 0, display: "grid", gridTemplateColumns: "32px minmax(0, 1fr) 14px", alignItems: "center", gap: 10,
@@ -883,12 +898,7 @@ const styles = {
   cardTitleOff: { color: "#6b7280" },
   summary: { fontSize: 12, color: "#4b5563", lineHeight: 1.4, wordBreak: "break-word" },
   summaryCount: { color: "#9ca3af", whiteSpace: "nowrap" },
-  delivery: { color: "#4b5563" },
-  summaryOff: { color: "#9ca3af" },
-  offTag: {
-    display: "inline-block", marginRight: 6, padding: "0 6px", borderRadius: 999, background: "#f3f4f6", color: "#6b7280",
-    fontSize: 11, fontWeight: 800, lineHeight: "17px",
-  },
+  delivery: { display: "block", color: "#4b5563" },
   unsavedBadge: {
     padding: "1px 7px", borderRadius: 999, background: "#fffbeb", color: "#b45309",
     borderWidth: 1, borderStyle: "solid", borderColor: "#fde68a", fontSize: 11, fontWeight: 800, whiteSpace: "nowrap",

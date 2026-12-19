@@ -325,7 +325,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
         const push = pos.getByRole('switch', { name: copy.push, exact: true });
         await push.waitFor();
         assert.equal(await push.isChecked(), lang === 'vi', 'OFF by default (VI run sees the KO save)');
-        await pos.getByTestId('notification-push-effective').getByText(copy.savedPush, { exact: false }).waitFor();
+        await pos.getByText(copy.deliveryStatus, { exact: true }).waitFor();
         await fits(page, `settings ${lang}`);
         await page.screenshot({ path: path.join(shots, `settings-push-${lang}-390.png`), fullPage: true });
         if (lang === 'ko') {
