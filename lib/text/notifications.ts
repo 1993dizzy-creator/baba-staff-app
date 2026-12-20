@@ -8,7 +8,8 @@ export const notificationText = {
     bellLabel: "알림",
     bellUnavailable: "알림을 불러오지 못했습니다",
     title: "알림센터",
-    filters: { all: "전체", unread: "미읽음", open: "미해결", resolved: "해결" },
+    // 09-B-2: "전체" = all unresolved (server filter "open"); the separate 미해결 tab was removed.
+    tabs: { open: "전체", unread: "미읽음", resolved: "해결" },
     severity: { urgent: "긴급", warning: "주의", normal: "일반" },
     status: { open: "미해결", resolved: "해결됨" },
     domains: {
@@ -56,7 +57,7 @@ export const notificationText = {
     bellLabel: "Thông báo",
     bellUnavailable: "Không tải được thông báo",
     title: "Trung tâm thông báo",
-    filters: { all: "Tất cả", unread: "Chưa đọc", open: "Chưa xử lý", resolved: "Đã xử lý" },
+    tabs: { open: "Tất cả", unread: "Chưa đọc", resolved: "Đã xử lý" },
     severity: { urgent: "Khẩn cấp", warning: "Chú ý", normal: "Thường" },
     status: { open: "Chưa xử lý", resolved: "Đã xử lý" },
     domains: {

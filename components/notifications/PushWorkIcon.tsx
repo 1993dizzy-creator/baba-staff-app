@@ -13,11 +13,11 @@ const icons = new Map<string, ReactNode>([
   ["sales.business_day_close_blocked", <path d={`${workSheetOutline}M8 4v4m8-4v4M5 10h14m-7 3v3m0 2h.01`} />],
 ]);
 
-export default function PushWorkIcon({ code }: { code?: string }) {
+export default function PushWorkIcon({ code, color = "#64748b" }: { code?: string; color?: string }) {
   const icon = code ? icons.get(code) : undefined;
   return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"
-    data-push-icon={icon ? code : "bell"} style={{ flex: "none", verticalAlign: "middle", color: "#64748b" }}>
+    data-push-icon={icon ? code : "bell"} style={{ flex: "none", verticalAlign: "middle", color }}>
     {icon ?? bell}
   </svg>;
 }

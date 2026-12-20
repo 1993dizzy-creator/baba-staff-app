@@ -289,15 +289,32 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     });
 
     await t.test('center: filters, severity/domain/time, read one, mark all, load more, safe navigation (mobile + PC)', async () => {
-      for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 1280], ['vi', 1280]]) {
+      for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 400], ['vi', 400], ['ko', 1280], ['vi', 1280]]) {
         const { page, context } = await open(U.owner, { lang, width, path: '/notifications' });
         const copy = notificationText[lang];
         await page.getByRole('heading', { name: copy.title, exact: true }).waitFor();
         await page.locator('li').first().waitFor();
         assert.equal(await page.locator('li').count(), 30, 'first page = 30');
+        // 09-B-2: three tabs; the default "All" tab is the server's unresolved (open) list.
+        assert.deepEqual(await page.getByRole('navigation', { name: copy.title }).getByRole('button').allInnerTexts(),
+          [copy.tabs.open, copy.tabs.unread, copy.tabs.resolved]);
+        assert.equal(await page.getByRole('button', { name: copy.tabs.open, exact: true }).getAttribute('aria-pressed'), 'true');
         const card = page.locator('li').filter({ has: page.getByText(lang === 'ko' ? '테스트 알림 34' : 'Thông báo thử 34', { exact: true }) });
-        await card.getByText(copy.severity.urgent, { exact: true }).waitFor();
-        await card.getByText(copy.unread, { exact: true }).waitFor();
+        // 09-B-1: severity = icon tile label/colour, unread = small dot + bold title, open = arrow button.
+        await card.getByRole('img', { name: copy.severity.urgent, exact: true }).waitFor();
+        await card.getByRole('img', { name: copy.unread, exact: true }).waitFor();
+        assert.equal(await card.getByText(copy.severity.urgent, { exact: true }).count(), 0, 'no separate severity row');
+        await card.getByRole('button', { name: `${copy.open}: ${lang === 'ko' ? '테스트 알림 34' : 'Thông báo thử 34'}`, exact: true }).waitFor();
+        // A typical card (short body) stays about 3 lines; a long body is shown whole: never clipped or overflowing.
+        const typical = page.locator('li').filter({ has: page.getByText(lang === 'ko' ? '테스트 알림 33' : 'Thông báo thử 33', { exact: true }) });
+        const typicalHeight = (await typical.boundingBox()).height;
+        await page.screenshot({ path: path.join(shots, `center-${lang}-${width}.png`), fullPage: false });
+        t.diagnostic(`09-B card height ${lang}-${width}: ${typicalHeight}px`);
+        // KO ~3 lines; a long Vietnamese title may wrap once at 320 px (4 lines).
+        assert.ok(typicalHeight <= (lang === 'vi' ? 120 : 100), `${lang}-${width} slim card height ${typicalHeight}`);
+        const clipped = await card.evaluate(li => [li, ...li.querySelectorAll('div, span, time')]
+          .filter(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1).map(el => `${el.tagName}:${el.scrollWidth}>${el.clientWidth}:${[...el.children].map(c => `${c.tagName}@${Math.round(c.getBoundingClientRect().left - el.getBoundingClientRect().left)}+${Math.round(c.getBoundingClientRect().width)}`).join(',')}`));
+        assert.deepEqual(clipped, [], `${lang}-${width} long text not clipped horizontally`);
         await card.getByText(`${copy.domains.system} · ${copy.status.open}`, { exact: true }).waitFor();
         assert.ok(await card.locator('time[datetime]').textContent());
         const refresh = page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true });
@@ -306,12 +323,14 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         await fits(page, `center-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `center-${lang}-${width}.png`), fullPage: false });
         await page.getByRole('button', { name: copy.loadMore, exact: true }).click();
-        await page.waitForFunction(() => document.querySelectorAll('li').length === 35);
-        await page.getByRole('button', { name: copy.filters.resolved, exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll('li').length === 34);
+        assert.equal(await page.locator('li[data-status="resolved"]').count(), 0, 'All tab = unresolved only');
+        await page.getByRole('button', { name: copy.tabs.resolved, exact: true }).click();
         await page.waitForFunction(() => document.querySelectorAll('li').length === 1);
         await page.getByText(copy.status.resolved).first().waitFor();
         await page.screenshot({ path: path.join(shots, `center-${lang}-${width}-resolved.png`) });
-        await page.getByRole('button', { name: copy.filters.open, exact: true }).click();
+        await fits(page, `center-${lang}-${width}-resolved`);
+        await page.getByRole('button', { name: copy.tabs.open, exact: true }).click();
         await card.waitFor();
         assert.equal(await page.locator('li').getByText(copy.status.resolved, { exact: false }).count(), 0);
         await context.close();
@@ -319,7 +338,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       const { page, context } = await open(U.owner, { path: '/notifications' });
       const copy = notificationText.ko;
       await page.locator('li').first().waitFor();
-      await page.getByRole('button', { name: copy.filters.unread, exact: true }).click();
+      await page.getByRole('button', { name: copy.tabs.unread, exact: true }).click();
       await page.waitForFunction(() => document.querySelectorAll('li').length === 30);
       await page.locator('li').first().getByRole('button', { name: copy.markRead, exact: true }).click();
       await page.waitForFunction(() => document.querySelector('[data-testid="notification-badge"]')?.textContent === '34');
@@ -330,9 +349,9 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await page.waitForFunction(() => document.querySelector('[data-testid="notification-badge"]')?.textContent === '1');
       const resolvedState = (await db.query("select count(*)::int n from notification_private.notifications where status='resolved'")).rows[0].n;
       assert.equal(resolvedState, 1, 'reading never resolves');
-      await page.getByRole('button', { name: copy.filters.all, exact: true }).click();
+      await page.getByRole('button', { name: copy.tabs.open, exact: true }).click();
       await page.getByText('테스트 알림 34', { exact: true }).waitFor();
-      await page.locator('li', { hasText: '테스트 알림 34' }).getByRole('button', { name: copy.open, exact: true }).click();
+      await page.locator('li', { hasText: '테스트 알림 34' }).getByRole('button', { name: `${copy.open}: 테스트 알림 34`, exact: true }).click();
       await page.waitForURL(origin + '/admin/settings/store');
       await context.close();
     });
@@ -342,7 +361,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       const { page, context } = await open(U.master, { path: '/notifications', clock: true });
       const refresh = page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true });
       await page.locator('li').first().waitFor();
-      const titles = () => page.locator('li').evaluateAll(items => items.map(li => li.querySelector('div:nth-child(2)')?.textContent));
+      const titles = () => page.locator('li').evaluateAll(items => items.map(li => li.querySelector('[data-notification-title]')?.textContent));
       const before = await page.locator('li').count();
       // New event arrives while the center is open: shown after the next poll without navigation.
       await inQueue(() => seed('sales.test_manager', 'live:1', { titleKo: '실시간 신규 알림', titleVi: 'Thông báo mới', href: '/work' }));

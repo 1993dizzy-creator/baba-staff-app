@@ -23,6 +23,7 @@ const TEST_ID = /^[A-Za-z0-9_-]{22}$/;
 // opaque icon renders as a white square). Same assets for test and business pushes.
 const NOTIFICATION_ICON = "/icons/icon-192.png";
 const NOTIFICATION_BADGE = "/icons/badge-96.png?v=4"; // bump v when the badge image changes (cache)
+const VIBRATE_PATTERN = [120, 80, 120]; // ms: two short pulses
 const FALLBACK = {
   title: "BABA",
   body: "새 업무 알림이 있습니다. / Có thông báo công việc mới.",
@@ -68,14 +69,23 @@ self.addEventListener("push", (event) => {
     // origin are told the test id so the panel can confirm real receipt on this device.
     const testId = data && typeof data.test === "string" && TEST_ID.test(data.test) ? data.test : null;
     if (data && Number.isInteger(data.badge)) await updateBadge(data.badge);
-    await self.registration.showNotification(title, {
+    const options = {
       body,
       tag: testId ? TEST_TAG : tag,
       renotify: false,
       icon: NOTIFICATION_ICON,
       badge: NOTIFICATION_BADGE,
       data: { url },
-    });
+    };
+    // 09-A-1: a short vibration where the browser/OS supports it. Sound stays the OS default and the
+    // device's mute / do-not-disturb / per-app settings decide (nothing here plays audio or overrides
+    // them). With renotify false a duplicate of the same tag replaces silently, without vibrating.
+    // A browser that rejects the option still shows the notification without it.
+    try {
+      await self.registration.showNotification(title, { ...options, vibrate: VIBRATE_PATTERN });
+    } catch {
+      await self.registration.showNotification(title, options);
+    }
     if (testId) {
       try {
         const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });

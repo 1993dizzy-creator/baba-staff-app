@@ -131,5 +131,8 @@ test('static UI contracts: header kept, bell isolated, center safe, leave work a
   assert.match(center, /json\.available === true \? json : null/, 'read success requires the RPC to have run');
   assert.match(center, /refreshNotificationSummary\("manual"\)/);
   assert.ok(!/dangerouslySetInnerHTML|window\.open|location\.href\s*=/.test(center));
-  for (const filter of ['all', 'unread', 'open', 'resolved']) assert.match(readFileSync('lib/text/notifications.ts', 'utf8'), new RegExp(`${filter}: "`));
+  // 09-B-2: three tabs; "전체" is the server "open" filter (API keeps all/unread/open/resolved).
+  for (const filter of ['unread', 'open', 'resolved']) assert.match(readFileSync('lib/text/notifications.ts', 'utf8'), new RegExp(`${filter}: "`));
+  assert.match(center, /const HISTORY_TABS = \["open", "unread", "resolved"\] as const/);
+  assert.match(center, /useState<NotificationFilter>\("open"\)/);
 });

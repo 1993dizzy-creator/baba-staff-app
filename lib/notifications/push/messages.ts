@@ -5,13 +5,33 @@
 
 export const PUSH_PAYLOAD_VERSION = 1 as const;
 
-const TYPE_NAMES: Record<string, { ko: string; vi: string }> = {
-  "attendance.leave_request_pending": { ko: "휴무 신청 대기", vi: "Đơn nghỉ chờ duyệt" },
-  "ledger.inventory_projection_failed": { ko: "입고 장부 반영 실패", vi: "Không thể ghi sổ phiếu nhập" },
-  "ledger.reserve_allocation_pending": { ko: "준비금 확정대기", vi: "Khoản dự phòng chờ xác nhận" },
-  "inventory.pos_deduction_pending": { ko: "POS 재고 미차감", vi: "POS chưa trừ kho" },
-  "sales.payment_mismatch": { ko: "POS 결제 확인", vi: "Kiểm tra thanh toán POS" },
-  "sales.business_day_close_blocked": { ko: "영업 마감 확인", vi: "Kiểm tra chốt ngày" },
+// 09-A-3: the business type is in the title ("BABA · <type>") so it reads at a glance on a banner;
+// the body is one fixed, generic action sentence per type (still no names, amounts or receipt data).
+const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name: string; body: string } }> = {
+  "attendance.leave_request_pending": {
+    ko: { name: "휴무 신청 대기", body: "새로운 휴무 신청을 확인해 주세요." },
+    vi: { name: "Đơn nghỉ chờ duyệt", body: "Vui lòng kiểm tra đơn xin nghỉ mới." },
+  },
+  "ledger.inventory_projection_failed": {
+    ko: { name: "입고 장부 반영 실패", body: "장부에 반영되지 않은 입고 내역을 확인해 주세요." },
+    vi: { name: "Không thể ghi sổ phiếu nhập", body: "Vui lòng kiểm tra phiếu nhập chưa được ghi sổ." },
+  },
+  "ledger.reserve_allocation_pending": {
+    ko: { name: "준비금 확정대기", body: "확정이 필요한 준비금 배정을 확인해 주세요." },
+    vi: { name: "Khoản dự phòng chờ xác nhận", body: "Vui lòng kiểm tra khoản dự phòng cần xác nhận." },
+  },
+  "inventory.pos_deduction_pending": {
+    ko: { name: "POS 재고 미차감", body: "재고 차감이 보류된 POS 판매를 확인해 주세요." },
+    vi: { name: "POS chưa trừ kho", body: "Vui lòng kiểm tra đơn bán POS đang tạm dừng trừ kho." },
+  },
+  "sales.payment_mismatch": {
+    ko: { name: "POS 결제 확인", body: "결제 금액이 맞지 않는 POS 영수증을 확인해 주세요." },
+    vi: { name: "Kiểm tra thanh toán POS", body: "Vui lòng kiểm tra hóa đơn POS có số tiền thanh toán chưa khớp." },
+  },
+  "sales.business_day_close_blocked": {
+    ko: { name: "영업 마감 확인", body: "영업 마감 상태를 확인해 주세요." },
+    vi: { name: "Kiểm tra chốt ngày", body: "Vui lòng kiểm tra tình trạng chốt ngày." },
+  },
 };
 
 export type PushPayload = {
@@ -27,11 +47,11 @@ export function buildPushPayload(input: {
   notificationId: number; typeCode: string; lang: "ko" | "vi" | string; unreadCount?: number | null;
 }): PushPayload {
   const lang = input.lang === "vi" ? "vi" : "ko";
-  const name = TYPE_NAMES[input.typeCode]?.[lang];
-  const title = lang === "vi" ? "Thông báo BABA" : "BABA 알림";
-  const body = lang === "vi"
-    ? (name ? `Có thông báo công việc mới: ${name}` : "Có thông báo công việc mới. Mở ứng dụng để xem.")
-    : (name ? `새 업무 알림이 있습니다: ${name}` : "새 업무 알림이 있습니다. 앱에서 확인해주세요.");
+  const text = TYPE_TEXT[input.typeCode]?.[lang];
+  // Unknown type: the previous generic wording (no type name).
+  const title = text ? `BABA · ${text.name}` : lang === "vi" ? "Thông báo BABA" : "BABA 알림";
+  const body = text ? text.body
+    : lang === "vi" ? "Có thông báo công việc mới. Mở ứng dụng để xem." : "새 업무 알림이 있습니다. 앱에서 확인해주세요.";
   const badge = typeof input.unreadCount === "number" && Number.isSafeInteger(input.unreadCount) && input.unreadCount >= 0
     ? Math.min(input.unreadCount, 100) : null;
   return {

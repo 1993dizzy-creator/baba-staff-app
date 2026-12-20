@@ -5,12 +5,12 @@ import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
+import PushWorkIcon from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { notificationHubText, notificationText } from "@/lib/text/notifications";
 import {
-  NOTIFICATION_FILTERS,
   isSafeInternalHref,
   type NotificationFilter,
   type NotificationItem,
@@ -45,18 +45,28 @@ async function fetchPage(filter: NotificationFilter, before: number | null, sign
   return { kind: "ok", items: json.items as NotificationItem[], nextBeforeId: (json.nextBeforeId as number | null) ?? null };
 }
 
-const severityColor = {
-  urgent: "#b91c1c",
-  warning: "#92400e",
-  normal: "#475569",
-};
+// 09-B-2 tabs. "All" is every UNRESOLVED notification: it reuses the server "open" filter, so paging
+// and the list are exactly the server's (no client-side post-filtering). The API/RPC keep all four
+// filters (all, unread, open, resolved); only the tab list changed.
+const HISTORY_TABS = ["open", "unread", "resolved"] as const satisfies readonly NotificationFilter[];
+
+// 09-B-1: importance is the icon tile's colour (no separate severity row); resolved items are muted.
+const severityTone = {
+  urgent: { color: "#b91c1c", background: "#fef2f2" },
+  warning: { color: "#b45309", background: "#fffbeb" },
+  normal: { color: "#475569", background: "#f1f5f9" },
+} as const;
+const resolvedTone = { color: "#94a3b8", background: "#f1f5f9" } as const;
 
 function formatTime(value: string, lang: "ko" | "vi") {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "";
-  return new Intl.DateTimeFormat(lang === "vi" ? "vi-VN" : "ko-KR", {
-    timeZone: "Asia/Ho_Chi_Minh", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
-  }).format(date);
+  // Compact, same Asia/Ho_Chi_Minh time as before: KO "12.20 22:54", VI "20/12 22:54" (fits the card's top row).
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Ho_Chi_Minh", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(date).map((part) => [part.type, part.value]));
+  const time = `${parts.hour}:${parts.minute}`;
+  return lang === "vi" ? `${parts.day}/${parts.month} ${time}` : `${parts.month}.${parts.day} ${time}`;
 }
 
 export default function NotificationsPage() {
@@ -135,7 +145,7 @@ function NotificationHistory() {
   const { lang } = useLanguage();
   const t = notificationText[lang];
   const router = useRouter();
-  const [filter, setFilter] = useState<NotificationFilter>("all");
+  const [filter, setFilter] = useState<NotificationFilter>("open");
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [state, setState] = useState<LoadState>("loading");
   const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
@@ -351,7 +361,7 @@ function NotificationHistory() {
       <PushDeviceSettings />
 
       <nav style={styles.filters} aria-label={t.title}>
-        {NOTIFICATION_FILTERS.map((value) => (
+        {HISTORY_TABS.map((value) => (
           <button
             key={value}
             type="button"
@@ -359,7 +369,7 @@ function NotificationHistory() {
             onClick={() => setFilter(value)}
             style={{ ...styles.filter, ...(filter === value ? styles.filterActive : null) }}
           >
-            {t.filters[value]}
+            {t.tabs[value]}
           </button>
         ))}
       </nav>
@@ -384,33 +394,44 @@ function NotificationHistory() {
             const title = lang === "vi" ? item.titleVi : item.titleKo;
             const body = lang === "vi" ? item.bodyVi : item.bodyKo;
             const canOpen = isSafeInternalHref(item.href);
+            const resolved = item.status === "resolved";
+            const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
+            const severity = t.severity[item.severity] ?? item.severity;
             return (
-              <li key={item.id} style={styles.card}>
-                <div style={styles.labels}>
-                  <span style={{ color: severityColor[item.severity] ?? severityColor.normal }}>
-                    {t.severity[item.severity] ?? item.severity}
-                  </span>
-                  {unread ? <span>{t.unread}</span> : null}
+              <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={unread ? "unread" : "read"}
+                style={{ ...styles.card, ...(resolved ? styles.cardResolved : null) }}>
+                <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
+                  <PushWorkIcon code={item.typeCode} color={tone.color} />
+                </span>
+                <div style={styles.content}>
+                  <div style={styles.topRow}>
+                    <div data-notification-title style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 600, color: resolved ? "#475569" : "#111827" }}>
+                      {unread ? <span style={styles.unreadDot} role="img" aria-label={t.unread} title={t.unread} /> : null}
+                      {title}
+                    </div>
+                    <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
+                  </div>
+                  {body ? <div style={styles.body}>{body}</div> : null}
+                  <div style={styles.metaRow}>
+                    <span style={styles.metadata}>
+                      {t.domains[item.domain] ?? item.domain}
+                      <span aria-hidden="true"> · </span>
+                      <span style={resolved ? styles.resolvedStatus : undefined}>{resolved ? "✓ " : null}{t.status[item.status]}</span>
+                    </span>
+                    {unread ? (
+                      <button type="button" style={styles.readButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
+                        {t.markRead}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-                <div style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 600 }}>{title}</div>
-                {body ? <div style={styles.body}>{body}</div> : null}
-                <div style={styles.metadata}>
-                  <span>{t.domains[item.domain] ?? item.domain} · {t.status[item.status]}</span>
-                  <span>{t.occurredAt} <time dateTime={item.firstObservedAt}>{formatTime(item.firstObservedAt, lang)}</time></span>
-                </div>
-                <div style={styles.actions}>
-                  {unread ? (
-                    <button type="button" style={styles.itemButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
-                      {t.markRead}
-                    </button>
-                  ) : null}
-                  {canOpen ? (
-                    <button type="button" style={{ ...styles.itemButton, textDecoration: "underline", textUnderlineOffset: 3 }}
-                      disabled={busyId !== null} onClick={() => void openItem(item)}>
-                      {t.open}
-                    </button>
-                  ) : null}
-                </div>
+                {canOpen ? (
+                  <button type="button" style={styles.openButton} aria-label={`${t.open}: ${title}`} title={t.open}
+                    disabled={busyId !== null} onClick={() => void openItem(item)}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
+                  </button>
+                ) : null}
               </li>
             );
           })}
@@ -448,19 +469,36 @@ const styles = {
     display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: 14, borderRadius: 14,
     background: "#fef2f2", color: "#b91c1c", fontSize: 14, fontWeight: 700, border: "1px solid #fecaca",
   },
-  list: { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 10 },
+  list: { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 8 },
   card: {
-    background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, padding: "12px 14px", minWidth: 0,
-    overflowWrap: "anywhere",
+    display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, padding: "10px 2px 10px 12px",
+    background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, overflowWrap: "anywhere",
   },
-  labels: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "2px 10px", marginBottom: 4, fontSize: 12, fontWeight: 700, color: "#475569" },
-  itemTitle: { fontSize: 15, lineHeight: 1.4, color: "#111827" },
-  body: { marginTop: 4, fontSize: 13, color: "#374151", lineHeight: 1.5 },
-  metadata: { display: "flex", flexWrap: "wrap", gap: "2px 12px", marginTop: 8, fontSize: 12, color: "#475569" },
-  actions: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 4 },
-  itemButton: {
-    border: 0, borderRadius: 8, padding: "4px 8px", minHeight: 36,
-    background: "transparent", color: "#1e293b", fontSize: 13, fontWeight: 700, cursor: "pointer",
+  cardResolved: { background: "#f8fafc" },
+  icon: {
+    flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center",
+    width: 32, height: 32, borderRadius: 10, marginTop: 1,
+  },
+  content: { flex: 1, minWidth: 0 },
+  topRow: { display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 },
+  // keep-all: Korean breaks between words; overflowWrap still breaks any over-long token (no clipping).
+  itemTitle: { flex: 1, minWidth: 0, fontSize: 15, lineHeight: 1.35, wordBreak: "keep-all", overflowWrap: "anywhere" },
+  unreadDot: {
+    display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#ef4444",
+    marginRight: 6, verticalAlign: "middle", position: "relative", top: -1,
+  },
+  time: { flex: "none", fontSize: 12, color: "#64748b", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
+  body: { marginTop: 2, fontSize: 13, color: "#374151", lineHeight: 1.45, wordBreak: "keep-all", overflowWrap: "anywhere" },
+  metaRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0 8px", marginTop: 2, minHeight: 28 },
+  metadata: { minWidth: 0, fontSize: 12, color: "#64748b", overflowWrap: "anywhere" },
+  resolvedStatus: { color: "#15803d", fontWeight: 700 },
+  readButton: {
+    border: 0, borderRadius: 8, padding: "4px 6px", minHeight: 28,
+    background: "transparent", color: "#1e293b", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap",
+  },
+  openButton: {
+    flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",
+    width: 28, height: 44, border: 0, borderRadius: 8, padding: 0, background: "transparent", color: "#94a3b8", cursor: "pointer",
   },
   secondaryButton: {
     border: "1px solid #d1d5db", borderRadius: 10, padding: "8px 12px", background: "#fff", color: "#111827",
