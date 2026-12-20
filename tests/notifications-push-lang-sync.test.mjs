@@ -23,7 +23,7 @@ function setup(t, { user = '8', optIn = '8' } = {}) {
   globalThis.Notification = { permission: 'granted', requestPermission: async () => 'granted' };
   const pushManager = { getSubscription: async () => (state.subscribed ? subscription : null), subscribe: async () => { state.subscribed = true; return subscription; } };
   Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/140', maxTouchPoints: 5,
-    serviceWorker: { getRegistration: async () => ({ pushManager }), register: async () => ({ pushManager }), ready: Promise.resolve({}) } }, configurable: true });
+    serviceWorker: { getRegistration: () => (state.holdRegistration ? new Promise(r => { state.releaseRegistration = () => r({ pushManager }); }) : Promise.resolve({ pushManager })), register: async () => ({ pushManager }), ready: Promise.resolve({}) } }, configurable: true });
   // Test-controlled server. Every request is held until the test settles it; "applied" = server order.
   const server = { lang: null, row: 'active', inFlight: 0, maxInFlight: 0, posts: [], sessions: [], applied: [] };
   globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
@@ -180,23 +180,59 @@ test('09-FINAL: sync open for 300 s -> turn off is immediate, stays off after th
   assert.deepEqual([state.subscribed, store.get('baba_push_opt_in'), server.row, server.lang], [true, '8', 'active', 'vi']);
 });
 
-test('09-FINAL: re-enable while the server unsubscribe is still queued: applied in order, ends active', async t => {
+test('09-FINAL: re-enable while the server unsubscribe is still queued: the old OFF is skipped, ON stays active', async t => {
   const { client, server, store } = setup(t);
   const old = client.syncPushDevice('ko');
   await until(() => server.posts.length === 1);
   const off = await client.disablePushOnThisDeviceDetailed();
+  assert.equal(off.result, 'off');
   const on = client.enablePushOnThisDevice({ publicKey: 'AQID', lang: 'ko' });
   await settle();
   assert.equal(server.posts.length, 1);
   server.posts[0].apply(); await old;
   await until(() => server.posts.length === 2);
   server.posts[1].apply();
-  await until(() => server.posts.length === 3);
-  server.posts[2].apply();
   assert.equal(await on, 'on');
-  assert.equal(await off.server, 'revoked');
-  assert.deepEqual(server.applied.map(x => x[0]), ['sync', 'unsubscribe', 'subscribe'], 'server order = user order');
+  assert.equal(await off.server, 'skipped', 'newer turn-on owns the device: the old unsubscribe is not sent');
+  await settle();
+  assert.deepEqual(server.applied.map(x => x[0]), ['sync', 'subscribe']);
   assert.deepEqual([server.row, store.get('baba_push_opt_in')], ['active', '8']);
+});
+
+test('09-FINAL op stamp: a newer ON (other tab, same endpoint) completes, then the delayed old OFF resumes -> it changes nothing', async t => {
+  const { client, server, state, store, mark } = setup(t);
+  const old = client.syncPushDevice('ko');
+  await until(() => server.posts.length === 1);
+  state.unsubscribeFails = true; // endpoint stays the same, as a later ON in another tab would reuse it
+  let offDone = null; const off = client.disablePushOnThisDeviceDetailed().then(o => (offDone = o));
+  await settle();
+  assert.equal(store.get('baba_push_opt_in'), undefined);
+  // Another tab of the same account turns the device ON and finishes (shared op stamp, opt-in, cache).
+  store.set('baba_push_op', 'other-tab-on'); store.set('baba_push_opt_in', '8');
+  store.set('baba_push_synced', JSON.stringify({ key: `8:ko:${ENDPOINT}`, state: 'on', at: Date.now() }));
+  server.row = 'active';
+  // The delayed old OFF resumes when the earlier sync settles.
+  server.posts[0].apply(); await old;
+  await until(() => offDone !== null);
+  await settle();
+  assert.equal(server.posts.length, 1, 'old server unsubscribe not sent');
+  assert.deepEqual([offDone.result, offDone.local, await offDone.server], ['error', 'failed', 'skipped'], 'not reported as off');
+  assert.deepEqual([server.row, store.get('baba_push_opt_in'), mark()], ['active', '8', `8:ko:${ENDPOINT}`], 'newer ON, opt-in and cache kept');
+  await off;
+});
+
+test('09-FINAL op stamp: a newer ON completes while the old OFF is still reading the subscription -> opt-in, cache and subscription kept', async t => {
+  const { client, server, state, store, mark } = setup(t);
+  state.holdRegistration = true;
+  const off = client.disablePushOnThisDeviceDetailed();
+  await until(() => typeof state.releaseRegistration === 'function');
+  store.set('baba_push_op', 'other-tab-on'); store.set('baba_push_opt_in', '8');
+  store.set('baba_push_synced', JSON.stringify({ key: `8:ko:${ENDPOINT}`, state: 'on', at: Date.now() }));
+  state.holdRegistration = false; state.releaseRegistration();
+  const outcome = await off;
+  await settle();
+  assert.deepEqual([outcome.result, outcome.local, outcome.server], ['error', 'not_current', null]);
+  assert.deepEqual([store.get('baba_push_opt_in'), mark(), state.unsubscribed, server.posts.length], ['8', `8:ko:${ENDPOINT}`, 0, 0]);
 });
 
 test('09-FINAL: repeated turn-off sends one server unsubscribe; local failure is "off" only after server confirmation', async t => {
@@ -222,6 +258,7 @@ test('09-FINAL: repeated turn-off sends one server unsubscribe; local failure is
   server.posts[2].apply({ ok: false, code: 'X' });
   const o3 = await fail;
   assert.deepEqual([o3.result, o3.local, await o3.server], ['error', 'failed', 'failed']);
+  // The repeated click (newer OFF) owned the pending request, so it was still sent once (checked above).
 });
 
 test('turn on while a sync waits: queued sync dropped, subscribe sent after the open request, opt-in kept', async t => {

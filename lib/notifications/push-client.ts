@@ -260,45 +260,51 @@ export async function enablePushOnThisDevice(options: { publicKey: string; lang:
 export type DisableOutcome = {
   result: "off" | "error";
   local: "unsubscribed" | "no_subscription" | "failed" | "not_current";
-  server: Promise<"revoked" | "failed"> | null;
+  /** skipped = a newer turn-on/off (any tab), another account or a logout took over: nothing sent. */
+  server: Promise<"revoked" | "failed" | "skipped"> | null;
 };
 
-const pendingServerUnsubscribe = new Map<string, Promise<"revoked" | "failed">>();
-function unsubscribeOnServer(endpoint: string, userKey: string): Promise<"revoked" | "failed"> {
+type ServerUnsubscribe = { op: string; run: Promise<"revoked" | "failed" | "skipped"> };
+const pendingServerUnsubscribe = new Map<string, ServerUnsubscribe>();
+function unsubscribeOnServer(endpoint: string, userKey: string, op: string): Promise<"revoked" | "failed" | "skipped"> {
   const key = `${userKey}|${endpoint}`;
   const pending = pendingServerUnsubscribe.get(key);
-  if (pending) return pending;
-  // Only for the account that turned it off; the logout fence in postDevice also applies. A newer
-  // turn-on does not cancel it: it is queued after this request, so the server applies them in order.
-  const stillMine = () => readCachedUserKey() === userKey;
-  const run = inDeviceQueue(async (): Promise<"revoked" | "failed"> => {
+  // A repeated turn-off joins the pending request (no duplicate) and becomes its owner.
+  if (pending) { pending.op = op; return pending.run; }
+  const entry: ServerUnsubscribe = { op, run: Promise.resolve("skipped" as const) };
+  // Same contract as before 09: only while the same account's latest operation is this turn-off.
+  // A newer turn-on (this or another tab, possibly reusing the endpoint) is never undone by it.
+  const stillMine = () => readCachedUserKey() === userKey && currentOpStamp() === entry.op;
+  entry.run = inDeviceQueue(async (): Promise<"revoked" | "failed" | "skipped"> => {
     try {
       const { status, json, skipped } = await postDevice({ action: "unsubscribe", endpoint, expectUserId: Number(userKey) }, stillMine);
-      return !skipped && status === 200 && json?.ok === true ? "revoked" : "failed";
+      if (skipped) return "skipped";
+      return status === 200 && json?.ok === true ? "revoked" : "failed";
     } catch {
       return "failed";
     }
   });
-  pendingServerUnsubscribe.set(key, run);
-  void run.finally(() => { if (pendingServerUnsubscribe.get(key) === run) pendingServerUnsubscribe.delete(key); });
-  return run;
+  pendingServerUnsubscribe.set(key, entry);
+  void entry.run.finally(() => { if (pendingServerUnsubscribe.get(key) === entry) pendingServerUnsubscribe.delete(key); });
+  return entry.run;
 }
 
 export async function disablePushOnThisDeviceDetailed(): Promise<DisableOutcome> {
   const userKey = readCachedUserKey();
   const op = bumpOpStamp();
   const subscription = await existingSubscription();
+  const current = () => readCachedUserKey() === userKey && currentOpStamp() === op;
+  // A newer turn-on finished while this read was pending: keep its opt-in, cache and subscription.
+  if (!current()) return { result: "error", local: "not_current", server: null };
   writeOptIn(null);
   writeSyncMark(null);
   if (!subscription) return { result: "off", local: "no_subscription", server: null };
-  const server = userKey ? unsubscribeOnServer(subscription.endpoint, userKey) : Promise.resolve("failed" as const);
-  const byServer = async (local: DisableOutcome["local"]): Promise<DisableOutcome> =>
-    ({ result: (await server) === "revoked" ? "off" : "error", local, server });
-  // Another account or a newer turn-on/off (any tab) owns the browser now: leave its subscription alone.
-  if (!userKey || readCachedUserKey() !== userKey || currentOpStamp() !== op) return byServer("not_current");
+  // No cached account: nothing can be sent (as before), the local unsubscribe still runs.
+  const server = userKey ? unsubscribeOnServer(subscription.endpoint, userKey, op) : Promise.resolve("skipped" as const);
   const unsubscribed = await subscription.unsubscribe().catch(() => false);
   if (unsubscribed) return { result: "off", local: "unsubscribed", server };
-  return byServer("failed");
+  // Local step failed: off only if the server confirms (and a newer operation did not take over).
+  return { result: (await server) === "revoked" ? "off" : "error", local: "failed", server };
 }
 
 export async function disablePushOnThisDevice(): Promise<"off" | "error"> {
