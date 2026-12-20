@@ -207,6 +207,53 @@ test('contract 6 stores item observations in the existing manifest without chang
   t.diagnostic(`PGlite JSONB manifest pg_column_size: ${without.bytes} -> ${withLog.bytes} bytes`);
 });
 
+test('contract 6 preserves listing uncertainty in each run manifest while the next baseline exposes detail only', async () => {
+  const db = await database();
+  try {
+    const orderDate = new Date(Math.max(Date.parse(input.windowFrom), Date.now() - 30_000)).toISOString();
+    const prior = { ...t5, orderDate };
+    await commit(db, [prior]);
+    const runIds = [];
+    for (const reason of ['listing_start_mismatch', 'listing_absent']) {
+      const mock = transport({ listed: [prior] });
+      const send = mock.send;
+      mock.send = async request => {
+        const response = await send(request);
+        if (request.kind === 'page') {
+          if (reason === 'listing_absent') Object.assign(response.json, { Total: 0, Data: [] });
+          else response.json.Data[0].Date = new Date(Date.parse(orderDate) + 1000).toISOString();
+        }
+        return response;
+      };
+      const calls = [];
+      const result = await committed(db, mock, {
+        rpc: (name, args) => { calls.push(name); return rpc(db, name, args); },
+        loadReceiptEvidence: async () => assert.fail('unexpected receipt lookup'),
+        loadMergeReceiptEvidence: async () => assert.fail('unexpected merge receipt lookup'),
+      });
+      runIds.push(result.runId);
+      const observation = (await lastManifest(db))[ITEM_OBSERVATIONS_KEY];
+      assert.equal(observation.baselineListing, 'unavailable');
+      assert.deepEqual(observation.events, [{ kind: 'uncertain', orderId: prior.orderId, reason }]);
+      assert.deepEqual(calls, [core.OPEN_ORDERS_RPC.claim, core.OPEN_ORDERS_RPC.read, core.OPEN_ORDERS_RPC.commit]);
+      assert.deepEqual(mock.calls, ['page', `detail:${prior.orderId}`]);
+    }
+    const baseline = await read(db);
+    assert.deepEqual(Object.keys(baseline).sort(), ['orders', 'recoveryContractVersion', 'sync']);
+    const persisted = byId(baseline, prior.orderId);
+    assert.equal(persisted.lines[0].quantity, prior.lines[0].quantity);
+    assert.ok(persisted.providerObservedAt);
+    assert.ok(!Object.hasOwn(persisted, 'unverifiedListings'));
+
+    await committed(db, transport({ listed: [prior] }));
+    const next = (await lastManifest(db))[ITEM_OBSERVATIONS_KEY];
+    assert.equal(next.baselineListing, 'unavailable');
+    assert.deepEqual(next.events, []);
+    const { rows } = await db.query("select manifest from pos_open_orders_private.runs where id in ($1, $2) order by finished_at", runIds);
+    assert.deepEqual(rows.map(row => row.manifest[ITEM_OBSERVATIONS_KEY].events[0].reason), ['listing_start_mismatch', 'listing_absent']);
+  } finally { await db.close(); }
+});
+
 /** 20:52 snapshot, then the 22:12 merge run. */
 async function mergedAt2212(migrations = UPGRADED, previous = [bar9, t2, t5], listed = [bar9Merged, t5]) {
   const db = await database(migrations);

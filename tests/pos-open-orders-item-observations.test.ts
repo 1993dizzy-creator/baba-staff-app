@@ -27,7 +27,7 @@ const order = (orderId: string, lines: OrderLine[] | null, extra: Partial<Collec
 });
 const compare = (previous: CollectedOrder[], orders: CollectedOrder[],
   overrides: Partial<Parameters<typeof buildItemObservations>[0]> = {}) => buildItemObservations({
-  businessDate, windowFrom, baseline: { orders: previous, sync }, orders, unverifiedOrderIds: new Set(),
+  businessDate, windowFrom, baseline: { orders: previous, sync }, orders, unverifiedListings: new Map(),
   detectedAt, staleAfterMs: 600_000, ...overrides,
 });
 
@@ -107,6 +107,22 @@ test("movement, merges and re-splits suppress target growth and transferred line
   isUncertain(compare([source, target], [{ ...source, mergeTargetOrderId: "merged" }, mergedNew]), "merged", "merge_related");
 });
 
+test("reused line identity with uncomparable quantities makes cross-order addition and growth uncertain", () => {
+  const source = order("source", [line("reused", 2, { itemId: "transferred" })], { tableName: "2" });
+  const target = order("target", [line("existing", 1, { itemId: "transferred" })]);
+  const grown = order("target", [line("existing", 2, { itemId: "transferred" }), line("added", 1, { itemId: "transferred" })]);
+  for (const quantity of [2, 3]) {
+    const replaced = order("source", [line("reused", quantity, { itemId: "replacement" })], { tableName: "2" });
+    const expected = [
+      { kind: "uncertain", orderId: "source", detailId: "reused", reason: "line_identity" },
+      { kind: "uncertain", orderId: "target", detailId: "added", reason: "possible_transfer" },
+      { kind: "uncertain", orderId: "target", detailId: "existing", reason: "possible_transfer" },
+    ];
+    assert.deepEqual(compare([source, target], [replaced, grown]).events, expected);
+    assert.deepEqual(compare([target, source], [grown, replaced]).events, expected);
+  }
+});
+
 test("payment detail loss, explicit Status 5, line loss, Status 6 and zero quantity stay distinct", () => {
   const before = order("a", [line("base"), line("plate")]);
   const paid = order("a", null, { status: 4, statusClass: "paid_candidate" });
@@ -149,8 +165,14 @@ test("failed, stale, absent, wrong-day and degraded snapshots cannot certify cha
   ] as const) {
     assert.deepEqual(compare([prior], [current]).events, [{ kind: "uncertain", orderId: "a", reason }]);
   }
-  assert.deepEqual(compare([before], [after], { unverifiedOrderIds: new Set(["a"]) }).events,
-    [{ kind: "uncertain", orderId: "a", reason: "order_identity" }]);
+  assert.deepEqual(compare([before], [after], { unverifiedListings: new Map([["a", "listing_start_mismatch"]]) }).events,
+    [{ kind: "uncertain", orderId: "a", reason: "listing_start_mismatch" }]);
+  const withoutBaseline = compare([], [after], {
+    baseline: { orders: [], sync: null }, unverifiedListings: new Map([["a", "listing_absent"]]),
+  });
+  assert.equal(withoutBaseline.status, "baseline_missing");
+  assert.equal(withoutBaseline.baselineListing, "unavailable");
+  assert.deepEqual(withoutBaseline.events, [{ kind: "uncertain", orderId: "a", reason: "listing_absent" }]);
 });
 
 test("deterministic count and serialized byte limits, input ceiling, and safe time and error markers", () => {
@@ -163,11 +185,14 @@ test("deterministic count and serialized byte limits, input ceiling, and safe ti
   const longId = "x".repeat(60);
   const first = order(longId, many("y".repeat(60), 1));
   const second = order(longId, many("y".repeat(60), 2));
-  const large = compare([first], [second]);
+  const listing = order("z", [line("other")]);
+  const coverage = { unverifiedListings: new Map([["z", "listing_start_mismatch"]] as const) };
+  const large = compare([first, listing], [second, listing], coverage);
   assert.equal(large.limits?.bytes, true);
-  assert.equal(large.droppedCount, count - large.events!.length);
+  assert.deepEqual(large.events?.[0], { kind: "uncertain", orderId: "z", reason: "listing_start_mismatch" });
+  assert.equal(large.droppedCount, count + 1 - large.events!.length);
   assert.ok(Buffer.byteLength(JSON.stringify(large)) <= MAX_ITEM_OBSERVATION_BYTES);
-  assert.deepEqual(large, compare([first], [{ ...second, lines: [...second.lines!].reverse() }]));
+  assert.deepEqual(large, compare([listing, first], [listing, { ...second, lines: [...second.lines!].reverse() }], coverage));
   assert.equal(compare([], [order("overflow", Array.from({ length: 12001 }, () => line("x")))]).status, "input_limit");
   const manifest = { orderChanges: { version: 1, events: [] } };
   for (const [expected, remaining, build] of [
@@ -178,7 +203,7 @@ test("deterministic count and serialized byte limits, input ceiling, and safe ti
     let tick = 0;
     const result = withItemObservations(manifest, () => remaining, build, () => tick++ * 30);
     assert.equal(result.orderChanges, manifest.orderChanges);
-    assert.deepEqual(result[ITEM_OBSERVATIONS_KEY], { version: 1, status: expected });
+    assert.deepEqual(result[ITEM_OBSERVATIONS_KEY], { version: 1, baselineListing: "unavailable", status: expected });
   }
 });
 

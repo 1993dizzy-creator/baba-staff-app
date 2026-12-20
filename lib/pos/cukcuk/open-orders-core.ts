@@ -16,7 +16,7 @@
 //   then the run fails. The exact meaning of 7 is not documented in this repo.
 import { addStoreDays, calculateStoreBusinessDate } from "../../store-settings/business-time-core.ts";
 import { buildOrderChangeLog, withOrderChangeLog } from "./open-orders-change-log.ts";
-import { buildItemObservations, withItemObservations } from "./open-orders-item-observations.ts";
+import { buildItemObservations, withItemObservations, type ListingUncertainty } from "./open-orders-item-observations.ts";
 
 export const ORDER_PAGE_LIMIT = 100;
 export const ORDER_STATUS_OPEN = 1;
@@ -917,7 +917,7 @@ export async function collectOpenOrderSnapshot(
   const listed = await fetchAllOrderPages(transport, { branchId: input.branchId, lastSyncDate, limit: input.limit, retryDelayMs: input.retryDelayMs }, state);
   const selected = listed.orders.filter((order) => calculateStoreBusinessDate(order.orderDate, input.cutoff) === input.businessDate);
   const orders: CollectedOrder[] = [];
-  const unverifiedOrderIds = new Set<string>();
+  const unverifiedListings = new Map<string, ListingUncertainty>();
   let detailCount = 0;
   // Serial detail reads: CUKCUK rejects concurrent requests (102). Unverified statuses
   // (e.g. 7/8) are also read, so their menu lines exist once the mapping is confirmed;
@@ -931,7 +931,7 @@ export async function collectOpenOrderSnapshot(
       const detail = await callProvider(transport, { kind: "detail", orderId: summary.orderId }, state, input.retryDelayMs);
       detailCount++;
       const collected = mergeOrderDetail(summary, detail, input.cutoff);
-      if (collected.orderDate !== summary.orderDate) unverifiedOrderIds.add(summary.orderId);
+      if (collected.orderDate !== summary.orderDate) unverifiedListings.set(summary.orderId, "listing_start_mismatch");
       orders.push(collected);
     } catch (error) { throw withDiagnostic(error, { stage: "detail" }); }
   }
@@ -1039,7 +1039,7 @@ export async function collectOpenOrderSnapshot(
     }
     orders.push(confirmed);
     // An unfinished order found by ID alone has ambiguous listing/placement evidence.
-    if (confirmed.statusClass === "open" || confirmed.statusClass === "unknown") unverifiedOrderIds.add(orderId);
+    if (confirmed.statusClass === "open" || confirmed.statusClass === "unknown") unverifiedListings.set(orderId, "listing_absent");
     confirmedCount++;
   }
   const quarantined: OpenOrderDiagnosticContext[] = [];
@@ -1132,7 +1132,7 @@ export async function collectOpenOrderSnapshot(
   return {
     orders,
     quarantined,
-    unverifiedOrderIds,
+    unverifiedListings,
     manifest: {
       businessDate: input.businessDate,
       mode: "full",
@@ -1212,7 +1212,7 @@ export async function runOpenOrderSync(
     assertWithinDeadline({ relogins: 0, maxRelogins: 0, deadlineAt, now }, OPEN_ORDERS_REQUEST_TIMEOUT_MS, "login");
     await deps.transport.login();
     const mergeEvidence = typeof contract === "number" && contract >= 3 && deps.loadReceiptEvidence && deps.loadMergeReceiptEvidence;
-    const { orders, manifest, quarantined, unverifiedOrderIds } = await collectOpenOrderSnapshot(deps.transport, {
+    const { orders, manifest, quarantined, unverifiedListings } = await collectOpenOrderSnapshot(deps.transport, {
       ...input, previousOrders, previousUnfinishedIds: unfinishedOrderIds(previousOrders), deadlineAt, now,
       // Old commit RPCs ignore unknown JSON fields: never send receipt fallback to
       // an unupgraded DB that cannot preserve/validate its independent evidence.
@@ -1246,7 +1246,7 @@ export async function runOpenOrderSync(
       ? withItemObservations(manifestWithChanges, () => deadlineAt - now(), (checkpoint) => buildItemObservations({
         businessDate: input.businessDate, windowFrom: input.windowFrom,
         baseline: { orders: Array.isArray(previous.orders) ? previousOrders : null, sync: previous.sync },
-        orders, unverifiedOrderIds, detectedAt: now(), staleAfterMs: DEFAULT_STALE_AFTER_MS,
+        orders, unverifiedListings, detectedAt: now(), staleAfterMs: DEFAULT_STALE_AFTER_MS,
       }, checkpoint))
       : manifestWithChanges;
     const committed = await deps.rpc(OPEN_ORDERS_RPC.commit, {

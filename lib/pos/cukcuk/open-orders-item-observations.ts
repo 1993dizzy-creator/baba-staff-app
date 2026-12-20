@@ -4,13 +4,15 @@ export const ITEM_OBSERVATIONS_KEY = "orderItemObservations";
 const VERSION = 1;
 export const MAX_ITEM_OBSERVATIONS = 80;
 export const MAX_ITEM_OBSERVATION_BYTES = 8192;
+// Cooperative checkpoint budget. Synchronous work is checked at the next checkpoint.
 export const ITEM_OBSERVATION_BUDGET_MS = 25;
 const MAX_ORDERS = 4000;
 const MAX_LINES = 12000;
 // The existing collection schedule samples every five minutes during service.
 const SAMPLE_INTERVAL_MS = 5 * 60_000;
 
-type Reason = "order_missing" | "order_identity" | "observation_time" | "merge_related" | "quarantined"
+export type ListingUncertainty = "listing_start_mismatch" | "listing_absent";
+type Reason = ListingUncertainty | "order_missing" | "order_identity" | "observation_time" | "merge_related" | "quarantined"
   | "payment_or_status" | "table_context" | "incomplete_detail" | "line_identity"
   | "line_missing" | "line_replacement" | "monetary_detail" | "possible_transfer";
 type Values = { quantity: number; price: number; amount: number };
@@ -21,14 +23,14 @@ type Event = { orderId: string } & (
   | { kind: "item_changed" | "option_changed"; detailId: string; parentDetailId?: string;
       quantity?: [number, number]; price?: [number, number]; amount?: [number, number]; moneyIncomplete?: true }
 );
-type Candidate = { event: Event; flow?: "in" | "out" };
+type Candidate = { event: Event; flow?: "in" | "out" | "unknown" };
 type Window = { from: string; to: string; elapsedMs: number };
 type Gap = "sampled" | "over_sample_interval";
-type Observation = { version: number; window?: Window; gap?: Gap } & (
-  | { status: "compared"; excluded: Partial<Record<Reason, number>>; omittedOrderCount: number; eventCount: number;
-      droppedCount: number; limits: { eventCount: boolean; bytes: boolean }; events: Event[] }
-  | { status: "baseline_missing" | "business_date_boundary" | "previous_failure" | "baseline_stale" | "input_limit";
-      events?: never; eventCount?: never; droppedCount?: never; limits?: never }
+const observationVersion = { version: VERSION, baselineListing: "unavailable" } as const;
+type Observation = typeof observationVersion & { window?: Window; gap?: Gap; eventCount?: number;
+  droppedCount?: number; limits?: { eventCount: boolean; bytes: boolean }; events?: Event[] } & (
+  | { status: "compared"; excluded: Partial<Record<Reason, number>>; omittedOrderCount: number }
+  | { status: "baseline_missing" | "business_date_boundary" | "previous_failure" | "baseline_stale" | "input_limit" }
 );
 type Input = {
   // Contract 6 reads orders by the same scope/date used to claim this branch's collection.
@@ -36,7 +38,7 @@ type Input = {
   windowFrom: string;
   baseline: { orders: readonly CollectedOrder[] | null; sync: unknown };
   orders: readonly CollectedOrder[];
-  unverifiedOrderIds: ReadonlySet<string>;
+  unverifiedListings: ReadonlyMap<string, ListingUncertainty>;
   detectedAt: number;
   staleAfterMs: number;
 };
@@ -138,6 +140,7 @@ function lineObservations(orderId: string, before: Map<string, OrderLine>, after
   const decreasing = new Set<string>();
   for (const [id, line] of after) {
     const previous = before.get(id);
+    if (previous && !sameIdentity(previous, line)) continue;
     if (line.quantity > (previous?.quantity ?? 0)) increasing.add(lineIdentity(line));
     if (previous && line.quantity < previous.quantity) decreasing.add(lineIdentity(previous));
   }
@@ -150,11 +153,14 @@ function lineObservations(orderId: string, before: Map<string, OrderLine>, after
       continue;
     }
     if (old && sameFacts(old, current)) continue;
+    const identityChanged = old && !sameIdentity(old, current);
     const previousQuantity = old?.quantity ?? 0;
-    const flow = current.quantity < previousQuantity ? "out" : current.quantity > previousQuantity ? "in" : undefined;
+    // Quantities on different items cannot establish a direction of movement.
+    const flow = identityChanged && (previousQuantity > 0 || current.quantity > 0) ? "unknown"
+      : current.quantity < previousQuantity ? "out" : current.quantity > previousQuantity ? "in" : undefined;
     const parentDetailId = identifier(current.parentDetailId);
     const identityUncertain = sharedDetailIds.has(detailId) || (parentDetailId && sharedDetailIds.has(parentDetailId))
-      || (old && (!sameIdentity(old, current) || !verifiedLine(old, before, after)))
+      || identityChanged || (old && !verifiedLine(old, before, after))
       || !verifiedLine(current, before, after);
     const mayBeReplacement = replacement || (flow === "in" && decreasing.has(lineIdentity(current)))
       || (flow === "out" && old && increasing.has(lineIdentity(old)));
@@ -258,7 +264,14 @@ function collectCandidates(input: Input, previousAt: number, checkpoint: () => v
     const start = timestamp(current.orderDate);
     const changed = () => !old || (old.orderDate !== current.orderDate && timestamp(old.orderDate) !== start)
       || detailChanged(old, current);
-    if (input.unverifiedOrderIds.has(id) || !Number.isFinite(start) || start > input.detectedAt
+    const listingUncertainty = input.unverifiedListings.get(id);
+    if (listingUncertainty) {
+      // Recorded separately even when there is no detail change or usable baseline.
+      topologyUncertain ||= changed();
+      addExcluded(id, listingUncertainty, false);
+      continue;
+    }
+    if (!Number.isFinite(start) || start > input.detectedAt
       || !(start >= windowStart && start < windowStart + 24 * 60 * 60_000)
       || (old && timestamp(old.orderDate) !== start)) {
       addExcluded(id, "order_identity", changed());
@@ -293,8 +306,8 @@ function collectCandidates(input: Input, previousAt: number, checkpoint: () => v
   const incoming = new Set<string>();
   const outgoing = new Set<string>();
   for (const { event, flow } of candidates) {
-    if (flow === "in") incoming.add(event.orderId);
-    if (flow === "out") outgoing.add(event.orderId);
+    if (flow === "in" || flow === "unknown") incoming.add(event.orderId);
+    if (flow === "out" || flow === "unknown") outgoing.add(event.orderId);
   }
   const events = candidates.map(({ event, flow }): Event => {
     const opposite = flow === "in" ? outgoing : incoming;
@@ -307,24 +320,9 @@ function collectCandidates(input: Input, previousAt: number, checkpoint: () => v
   return { events, omittedOrderCount, excluded: Object.fromEntries([...excluded].sort(([a], [b]) => a < b ? -1 : 1)) };
 }
 
-/** Compares normalized snapshots and returns diagnostic data only. */
-export function buildItemObservations(input: Input, checkpoint: () => void = () => {}): Observation {
-  const comparison = previousWindow(input);
-  if ("status" in comparison) return { version: VERSION, ...comparison };
-  const { window, gap, previousAt } = comparison;
-  const before = input.baseline.orders!;
-  if (before.length + input.orders.length > MAX_ORDERS) return { version: VERSION, status: "input_limit", window, gap };
-  let lineCount = 0;
-  for (const orders of [before, input.orders]) {
-    for (const order of orders) {
-      checkpoint();
-      lineCount += order.lines?.length ?? 0;
-      if (lineCount > MAX_LINES) return { version: VERSION, status: "input_limit", window, gap };
-    }
-  }
-  const { events, excluded, omittedOrderCount } = collectCandidates(input, previousAt, checkpoint);
-  const result: Observation = { version: VERSION, status: "compared", window, gap, excluded, omittedOrderCount, eventCount: events.length,
-    droppedCount: events.length, limits: { eventCount: events.length > MAX_ITEM_OBSERVATIONS, bytes: false }, events: [] as Event[] };
+function withBoundedEvents(observation: Observation, events: Event[], checkpoint: () => void): Observation {
+  const result = { ...observation, eventCount: events.length, droppedCount: events.length,
+    limits: { eventCount: events.length > MAX_ITEM_OBSERVATIONS, bytes: false }, events: [] as Event[] };
   // The empty envelope uses the widest dropped count and boolean representation.
   const encoder = new TextEncoder();
   let bytes = encoder.encode(JSON.stringify(result)).byteLength;
@@ -339,6 +337,38 @@ export function buildItemObservations(input: Input, checkpoint: () => void = () 
     result.droppedCount--;
   }
   return result;
+}
+
+/** Compares normalized snapshots and returns diagnostic data only. */
+export function buildItemObservations(input: Input, checkpoint: () => void = () => {}): Observation {
+  // Contract 6 returns committed details and timestamps. Listing verification is
+  // available only for this run and is retained in its existing manifest for review.
+  const listingEvents: Event[] = [];
+  for (const [id, reason] of input.unverifiedListings) {
+    checkpoint();
+    const orderId = identifier(id);
+    if (orderId) listingEvents.push({ kind: "uncertain", orderId, reason });
+  }
+  listingEvents.sort((a, b) => a.orderId < b.orderId ? -1 : a.orderId > b.orderId ? 1 : 0);
+  const noComparison = (observation: Observation) =>
+    listingEvents.length ? withBoundedEvents(observation, listingEvents, checkpoint) : observation;
+  const comparison = previousWindow(input);
+  if ("status" in comparison) return noComparison({ ...observationVersion, ...comparison });
+  const { window, gap, previousAt } = comparison;
+  const inputLimit: Observation = { ...observationVersion, status: "input_limit", window, gap };
+  const before = input.baseline.orders!;
+  if (before.length + input.orders.length > MAX_ORDERS) return noComparison(inputLimit);
+  let lineCount = 0;
+  for (const orders of [before, input.orders]) {
+    for (const order of orders) {
+      checkpoint();
+      lineCount += order.lines?.length ?? 0;
+      if (lineCount > MAX_LINES) return noComparison(inputLimit);
+    }
+  }
+  const { events, excluded, omittedOrderCount } = collectCandidates(input, previousAt, checkpoint);
+  return withBoundedEvents({ ...observationVersion, status: "compared", window, gap, excluded, omittedOrderCount },
+    [...listingEvents, ...events], checkpoint);
 }
 
 const BUDGET_EXHAUSTED = Symbol("budget_exhausted");
@@ -356,7 +386,7 @@ export function withItemObservations(manifest: Record<string, unknown>, remainin
     observation = build(checkpoint);
     checkpoint();
   } catch (error) {
-    observation = { version: VERSION, status: error === BUDGET_EXHAUSTED ? "budget_exhausted" : "build_failed" };
+    observation = { ...observationVersion, status: error === BUDGET_EXHAUSTED ? "budget_exhausted" : "build_failed" };
   }
   return { ...manifest, [ITEM_OBSERVATIONS_KEY]: observation };
 }
