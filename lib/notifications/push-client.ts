@@ -167,6 +167,23 @@ function sameKey(subscription: PushSubscription, expected: Uint8Array) {
   return bytes.length === expected.length && bytes.every((value, index) => value === expected[index]);
 }
 
+// 09-A-2-FIX: one device request at a time in this tab. Every POST that can change this device's row
+// (sync incl. its PUSH_DEVICE_INIT retry and re-subscribe, enable's subscribe, disable's unsubscribe)
+// runs only after the previous one has really settled (answer or network failure). There is no
+// timeout: a slow earlier request delays the next one instead of racing it, because the server
+// applies the last request it processes (no ordering token in the current API) and cancelling a
+// request does not stop the server from applying it.
+let deviceQueue: Promise<void> = Promise.resolve();
+function inDeviceQueue<T>(task: () => Promise<T>): Promise<T> {
+  const prior = deviceQueue;
+  let release!: () => void;
+  deviceQueue = new Promise<void>((resolve) => { release = resolve; });
+  return (async () => {
+    await prior;
+    try { return await task(); } finally { release(); }
+  })();
+}
+
 export type EnableResult = "on" | "denied" | "unsupported" | "needs_install" | "unavailable" | "user_changed" | "error";
 
 // Cross-tab operation stamp: enable/disable change it. A passive sync that started before may not
@@ -215,12 +232,14 @@ export async function enablePushOnThisDevice(options: { publicKey: string; lang:
     }
     subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
     if (!stillMine()) return "user_changed";
-    const { status, json } = await postDevice({ action: "subscribe", subscription: subscription.toJSON(), lang: options.lang, expectUserId }, stillMine);
-    if (readCachedUserKey() !== userKey || (status === 409 && json?.code === "PUSH_USER_CHANGED")) return "user_changed";
+    const { status, json, skipped } = await inDeviceQueue(() => postDevice({ action: "subscribe", subscription: subscription!.toJSON(), lang: options.lang, expectUserId }, stillMine));
+    if (skipped || readCachedUserKey() !== userKey || (status === 409 && json?.code === "PUSH_USER_CHANGED")) return "user_changed";
     if (status === 200 && json?.ok === true && json.available === false) return "unavailable";
     if (status !== 200 || json?.ok !== true || json.available !== true) return "error";
-    writeOptIn(userKey);
     writeSyncMark(null);
+    // A newer turn-off (any tab) keeps its opt-out: this late answer never re-enables the device.
+    if (currentOpStamp() !== op) return "user_changed";
+    writeOptIn(userKey);
     return "on";
   } catch {
     return "error";
@@ -237,7 +256,7 @@ export async function disablePushOnThisDevice(): Promise<"off" | "error"> {
   let ok = true;
   try {
     const stillMine = () => !!userKey && readCachedUserKey() === userKey && currentOpStamp() === op;
-    const { status, json } = await postDevice({ action: "unsubscribe", endpoint: subscription.endpoint, expectUserId: Number(userKey) }, stillMine);
+    const { status, json } = await inDeviceQueue(() => postDevice({ action: "unsubscribe", endpoint: subscription.endpoint, expectUserId: Number(userKey) }, stillMine));
     ok = status === 200 && json?.ok === true;
   } catch {
     ok = false;
@@ -280,73 +299,76 @@ function writeSyncMark(key: string | null, state?: DeviceState) {
  * Reconciles this browser's subscription with the signed-in user (no prompt, no new worker) and
  * keeps the device language in step with the app language. No subscription = no request.
  * force skips the reuse window (e.g. the user just changed something).
+ *
+ * 09-A-2-FIX ordering and safety (current API, client side):
+ * - The account and the enable/disable operation stamp are taken BEFORE waiting in the device queue.
+ *   After the wait, before every POST (also the PUSH_DEVICE_INIT retry and the re-subscribe) and
+ *   before any local unsubscribe or cache write, the sync must still be the newest one for the same
+ *   account and stamp, with no logout in progress; otherwise it sends / changes nothing.
+ * - The reuse mark is cleared right before a sync POST and written only for a confirmed
+ *   "registered" answer while still current, so an unclear outcome (lost answer, error) is never
+ *   reused as a success: the next natural sync (language change, app start, user change) sends again.
+ * Limits: other tabs have their own queue, and a request whose answer was lost may still be applied
+ * by the server later; strict server-side ordering would need an ordering value in the sync RPC.
  */
 export function syncPushDevice(lang: "ko" | "vi", force = false): Promise<DeviceState> {
   const userKey = typeof window === "undefined" ? null : readCachedUserKey();
   if (!userKey) return Promise.resolve("off");
+  const op = currentOpStamp();
   const runKey = `${userKey}:${lang}`;
-  if (syncing && syncingKey === runKey) return syncing;
-  syncingKey = runKey;
-  // 09-A-2: syncs run one at a time (a language change waits for the request still in flight, so the
-  // server always receives device languages in app order) and a queued sync superseded by a newer
-  // one sends nothing. A stuck earlier request delays the queue by at most SYNC_QUEUE_WAIT_MS.
+  const queueKey = `${runKey}|${op}`;
+  if (syncing && syncingKey === queueKey) return syncing;
+  syncingKey = queueKey;
   const seq = ++syncSeq;
-  const prior = syncQueue;
-  let release!: () => void;
-  syncQueue = new Promise<void>((resolve) => { release = resolve; });
-  const work = (async (): Promise<DeviceState | null> => {
-    try {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([prior, new Promise<void>((resolve) => { timer = setTimeout(resolve, SYNC_QUEUE_WAIT_MS); })]);
-      clearTimeout(timer);
-      if (seq !== syncSeq) return null;
-      return await syncOnce(userKey, lang, runKey, force);
-    } finally {
-      release();
-    }
-  })();
-  // A superseded caller gets the newest sync's answer (it no longer waits on this run).
-  const run = work.then((state) => state ?? syncing ?? "off");
+  const isCurrent = () => seq === syncSeq && readCachedUserKey() === userKey && currentOpStamp() === op && !isSessionLogoutInProgress();
+  const work = inDeviceQueue(async () => (isCurrent() ? await syncOnce(userKey, lang, runKey, force, isCurrent) : null));
+  // Skipped / superseded: the caller gets the newest sync's answer only when it is for the same
+  // account (never another account's result); otherwise "off".
+  const run: Promise<DeviceState> = work.then((state) => {
+    if (state) return state;
+    const newest = syncing;
+    return newest && newest !== run && syncingKey?.startsWith(`${userKey}:`) && readCachedUserKey() === userKey ? newest : "off";
+  });
   syncing = run;
   void run.finally(() => { if (syncing === run) { syncing = null; syncingKey = null; } });
   return run;
 }
 
-const SYNC_QUEUE_WAIT_MS = 15000;
 let syncSeq = 0;
-let syncQueue: Promise<void> = Promise.resolve();
 
-async function syncOnce(userKey: string, lang: "ko" | "vi", runKey: string, force: boolean): Promise<DeviceState> {
-  const op = currentOpStamp();
+/** null = stopped because it is no longer current (nothing more was sent or changed). */
+async function syncOnce(userKey: string, lang: "ko" | "vi", runKey: string, force: boolean,
+  isCurrent: () => boolean): Promise<DeviceState | null> {
   const subscription = await existingSubscription();
   if (!subscription) return "off";
+  if (!isCurrent()) return null;
   const markKey = `${runKey}:${subscription.endpoint}`;
   const reused = force ? null : readSyncMark(markKey);
   if (reused) return reused;
   try {
-    const stillMine = () => readCachedUserKey() === userKey && currentOpStamp() === op;
-    const { status, json } = await postDevice({ action: "sync", endpoint: subscription.endpoint, lang, expectUserId: Number(userKey) }, stillMine);
-    if (readCachedUserKey() !== userKey) return "off";
+    // The previous success may describe a different language: never reuse it once this one is sent.
+    writeSyncMark(null);
+    const { status, json, skipped } = await postDevice({ action: "sync", endpoint: subscription.endpoint, lang, expectUserId: Number(userKey) }, isCurrent);
+    if (skipped || !isCurrent()) return null;
     if (status !== 200 || json?.ok !== true || json.available !== true) return "off";
     if (json.device === "registered") { writeSyncMark(markKey, "on"); return "on"; }
     // This request is older than the browser's latest login/logout: change nothing.
     if (json.device === "superseded") return "off";
-    // Destructive local steps only if nothing newer happened (account, enable/disable in any tab).
-    if (readCachedUserKey() !== userKey || currentOpStamp() !== op) return "off";
     if (json.device === "foreign" || readOptIn() !== userKey || currentPermission() !== "granted") {
       // Previous account's (or an abandoned) subscription: drop it locally.
       await subscription.unsubscribe().catch(() => false);
       if (json.device === "foreign") writeOptIn(null);
-      writeSyncMark(null);
       return "off";
     }
     // Same user opted in on this device but the row is gone (renewed endpoint / expiry): re-register.
-    const again = await postDevice({ action: "subscribe", subscription: subscription.toJSON(), lang, expectUserId: Number(userKey) }, stillMine);
+    const again = await postDevice({ action: "subscribe", subscription: subscription.toJSON(), lang, expectUserId: Number(userKey) }, isCurrent);
+    if (again.skipped || !isCurrent()) return null;
     const state: DeviceState = again.status === 200 && again.json?.ok === true && again.json.available === true ? "on" : "off";
     if (state === "on") writeSyncMark(markKey, "on");
     return state;
   } catch {
-    return "off";
+    // Unclear outcome (network failure / lost answer): the mark stays cleared.
+    return isCurrent() ? "off" : null;
   }
 }
 
