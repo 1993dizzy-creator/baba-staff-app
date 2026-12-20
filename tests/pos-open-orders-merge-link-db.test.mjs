@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import * as core from '../lib/pos/cukcuk/open-orders-core.ts';
+import { ITEM_OBSERVATIONS_KEY } from '../lib/pos/cukcuk/open-orders-item-observations.ts';
 import { calculateStoreBusinessDate, addStoreDays } from '../lib/store-settings/business-time-core.ts';
 import { buildTableOverview } from '../lib/sales/table-overview.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
@@ -156,6 +157,102 @@ const overviewOf = async (db, { paid = true } = {}) => {
 const tile = (overview, name) => overview.tables.find(t => t.name === name);
 const classify = async db => core.classifyOrdersForBusinessDate(numeric(await read(db)), await links(db), date);
 const linkOf = row => [row.mergeTargetOrderId, row.mergeTargetTable, row.closureReceiptId, row.closureMergedIntoOrderId, row.quarantineReason];
+
+test('contract 6 stores item observations in the existing manifest without changing snapshots, sales or tables', async t => {
+  const orderDate = new Date(Math.max(Date.parse(input.windowFrom), Date.now() - 30_000)).toISOString();
+  const prior = { ...t5, orderDate };
+  const next = { ...prior, lines: [{ ...prior.lines[0], quantity: 3, amount: 297000 }], totalAmount: 297000 };
+  async function runFixture(keepObservation) {
+    const db = await database();
+    try {
+      await addReceipt(db, { orderId: 'already-paid' });
+      await commit(db, [prior]);
+      const mock = transport({ listed: [next] });
+      const calls = [];
+      await committed(db, mock, {
+        rpc: (name, args) => {
+          calls.push(name);
+          if (name === core.OPEN_ORDERS_RPC.commit && !keepObservation) {
+            const { [ITEM_OBSERVATIONS_KEY]: _observation, ...legacy } = args.p_manifest;
+            args = { ...args, p_manifest: legacy };
+          }
+          return rpc(db, name, args);
+        },
+        loadReceiptEvidence: async () => assert.fail('unexpected receipt lookup'),
+        loadMergeReceiptEvidence: async () => assert.fail('unexpected merge receipt lookup'),
+      });
+      const snapshot = await read(db);
+      const classified = await classify(db);
+      const overview = await overviewOf(db);
+      const kpi = core.buildOpenOrderKpi({ enabled: true, businessDate: date, isLiveBusinessDay: true, isClosed: false,
+        paid: { amount: receipt9081.reduce((sum, line) => sum + line.Amount, 0), receiptCount: 1 },
+        sync: snapshot.sync, classified, now: new Date() });
+      const manifest = await lastManifest(db);
+      const bytes = (await db.query("select pg_column_size(manifest) as bytes from pos_open_orders_private.runs where status='committed' order by finished_at desc limit 1")).rows[0].bytes;
+      return { manifest, bytes, orders: snapshot.orders.map(({ providerObservedAt, ...rest }) => rest),
+        sales: [kpi.status, kpi.paid, kpi.open, kpi.complete, kpi.provisional],
+        tables: [overview.summary, overview.tables.map(({ id, state }) => [id, state])],
+        calls, mockCalls: mock.calls };
+    } finally { await db.close(); }
+  }
+  const without = await runFixture(false);
+  const withLog = await runFixture(true);
+  const { [ITEM_OBSERVATIONS_KEY]: observation, ...manifest } = withLog.manifest;
+  assert.deepEqual(observation.events, [
+    { kind: 'item_changed', orderId: 'order-t5', detailId: 't5-l1', quantity: [2, 3], amount: [198000, 297000] },
+  ]);
+  assert.deepEqual({ ...withLog, manifest, bytes: without.bytes }, without);
+  assert.deepEqual(withLog.calls, [core.OPEN_ORDERS_RPC.claim, core.OPEN_ORDERS_RPC.read, core.OPEN_ORDERS_RPC.commit]);
+  assert.deepEqual(withLog.mockCalls, ['page', 'detail:order-t5']);
+  t.diagnostic(`PGlite JSONB manifest pg_column_size: ${without.bytes} -> ${withLog.bytes} bytes`);
+});
+
+test('contract 6 preserves listing uncertainty in each run manifest while the next baseline exposes detail only', async () => {
+  const db = await database();
+  try {
+    const orderDate = new Date(Math.max(Date.parse(input.windowFrom), Date.now() - 30_000)).toISOString();
+    const prior = { ...t5, orderDate };
+    await commit(db, [prior]);
+    const runIds = [];
+    for (const reason of ['listing_start_mismatch', 'listing_absent']) {
+      const mock = transport({ listed: [prior] });
+      const send = mock.send;
+      mock.send = async request => {
+        const response = await send(request);
+        if (request.kind === 'page') {
+          if (reason === 'listing_absent') Object.assign(response.json, { Total: 0, Data: [] });
+          else response.json.Data[0].Date = new Date(Date.parse(orderDate) + 1000).toISOString();
+        }
+        return response;
+      };
+      const calls = [];
+      const result = await committed(db, mock, {
+        rpc: (name, args) => { calls.push(name); return rpc(db, name, args); },
+        loadReceiptEvidence: async () => assert.fail('unexpected receipt lookup'),
+        loadMergeReceiptEvidence: async () => assert.fail('unexpected merge receipt lookup'),
+      });
+      runIds.push(result.runId);
+      const observation = (await lastManifest(db))[ITEM_OBSERVATIONS_KEY];
+      assert.equal(observation.baselineListing, 'unavailable');
+      assert.deepEqual(observation.events, [{ kind: 'uncertain', orderId: prior.orderId, reason }]);
+      assert.deepEqual(calls, [core.OPEN_ORDERS_RPC.claim, core.OPEN_ORDERS_RPC.read, core.OPEN_ORDERS_RPC.commit]);
+      assert.deepEqual(mock.calls, ['page', `detail:${prior.orderId}`]);
+    }
+    const baseline = await read(db);
+    assert.deepEqual(Object.keys(baseline).sort(), ['orders', 'recoveryContractVersion', 'sync']);
+    const persisted = byId(baseline, prior.orderId);
+    assert.equal(persisted.lines[0].quantity, prior.lines[0].quantity);
+    assert.ok(persisted.providerObservedAt);
+    assert.ok(!Object.hasOwn(persisted, 'unverifiedListings'));
+
+    await committed(db, transport({ listed: [prior] }));
+    const next = (await lastManifest(db))[ITEM_OBSERVATIONS_KEY];
+    assert.equal(next.baselineListing, 'unavailable');
+    assert.deepEqual(next.events, []);
+    const { rows } = await db.query("select manifest from pos_open_orders_private.runs where id in ($1, $2) order by finished_at", runIds);
+    assert.deepEqual(rows.map(row => row.manifest[ITEM_OBSERVATIONS_KEY].events[0].reason), ['listing_start_mismatch', 'listing_absent']);
+  } finally { await db.close(); }
+});
 
 /** 20:52 snapshot, then the 22:12 merge run. */
 async function mergedAt2212(migrations = UPGRADED, previous = [bar9, t2, t5], listed = [bar9Merged, t5]) {
