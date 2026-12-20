@@ -246,26 +246,63 @@ export async function enablePushOnThisDevice(options: { publicKey: string; lang:
   }
 }
 
-export async function disablePushOnThisDevice(): Promise<"off" | "error"> {
+/**
+ * 09-FINAL: what a turn-off did, kept apart.
+ * - local: this browser's subscription. "unsubscribed" means the device can no longer receive pushes
+ *   (the push service rejects later sends with 404/410, which revokes the server row). It runs at once
+ *   and never waits for an earlier device request.
+ * - server: the single server unsubscribe for this endpoint. It keeps its place in the device queue
+ *   (after an earlier sync/subscribe, so it is never overtaken), may finish later, and is not sent
+ *   twice while one is pending.
+ * result is "off" only when the device is really off: local unsubscribe succeeded, or (no local
+ * success) the server confirmed the unsubscribe. Otherwise "error".
+ */
+export type DisableOutcome = {
+  result: "off" | "error";
+  local: "unsubscribed" | "no_subscription" | "failed" | "not_current";
+  server: Promise<"revoked" | "failed"> | null;
+};
+
+const pendingServerUnsubscribe = new Map<string, Promise<"revoked" | "failed">>();
+function unsubscribeOnServer(endpoint: string, userKey: string): Promise<"revoked" | "failed"> {
+  const key = `${userKey}|${endpoint}`;
+  const pending = pendingServerUnsubscribe.get(key);
+  if (pending) return pending;
+  // Only for the account that turned it off; the logout fence in postDevice also applies. A newer
+  // turn-on does not cancel it: it is queued after this request, so the server applies them in order.
+  const stillMine = () => readCachedUserKey() === userKey;
+  const run = inDeviceQueue(async (): Promise<"revoked" | "failed"> => {
+    try {
+      const { status, json, skipped } = await postDevice({ action: "unsubscribe", endpoint, expectUserId: Number(userKey) }, stillMine);
+      return !skipped && status === 200 && json?.ok === true ? "revoked" : "failed";
+    } catch {
+      return "failed";
+    }
+  });
+  pendingServerUnsubscribe.set(key, run);
+  void run.finally(() => { if (pendingServerUnsubscribe.get(key) === run) pendingServerUnsubscribe.delete(key); });
+  return run;
+}
+
+export async function disablePushOnThisDeviceDetailed(): Promise<DisableOutcome> {
   const userKey = readCachedUserKey();
   const op = bumpOpStamp();
   const subscription = await existingSubscription();
   writeOptIn(null);
   writeSyncMark(null);
-  if (!subscription) return "off";
-  let ok = true;
-  try {
-    const stillMine = () => !!userKey && readCachedUserKey() === userKey && currentOpStamp() === op;
-    const { status, json } = await inDeviceQueue(() => postDevice({ action: "unsubscribe", endpoint: subscription.endpoint, expectUserId: Number(userKey) }, stillMine));
-    ok = status === 200 && json?.ok === true;
-  } catch {
-    ok = false;
-  }
-  // Same account and no newer operation: the local unsubscribe also makes the push service reject
-  // any later send (404/410 -> revoked).
-  if (readCachedUserKey() !== userKey || currentOpStamp() !== op) return ok ? "off" : "error";
+  if (!subscription) return { result: "off", local: "no_subscription", server: null };
+  const server = userKey ? unsubscribeOnServer(subscription.endpoint, userKey) : Promise.resolve("failed" as const);
+  const byServer = async (local: DisableOutcome["local"]): Promise<DisableOutcome> =>
+    ({ result: (await server) === "revoked" ? "off" : "error", local, server });
+  // Another account or a newer turn-on/off (any tab) owns the browser now: leave its subscription alone.
+  if (!userKey || readCachedUserKey() !== userKey || currentOpStamp() !== op) return byServer("not_current");
   const unsubscribed = await subscription.unsubscribe().catch(() => false);
-  return ok || unsubscribed ? "off" : "error";
+  if (unsubscribed) return { result: "off", local: "unsubscribed", server };
+  return byServer("failed");
+}
+
+export async function disablePushOnThisDevice(): Promise<"off" | "error"> {
+  return (await disablePushOnThisDeviceDetailed()).result;
 }
 
 export type DeviceState = "on" | "off";
@@ -321,7 +358,11 @@ export function syncPushDevice(lang: "ko" | "vi", force = false): Promise<Device
   syncingKey = queueKey;
   const seq = ++syncSeq;
   const isCurrent = () => seq === syncSeq && readCachedUserKey() === userKey && currentOpStamp() === op && !isSessionLogoutInProgress();
-  const work = inDeviceQueue(async () => (isCurrent() ? await syncOnce(userKey, lang, runKey, force, isCurrent) : null));
+  // No subscription in this browser (e.g. just turned off): nothing to send, so answer "off" at once
+  // instead of waiting behind an earlier device request.
+  const work = existingSubscription().then((subscription) => subscription
+    ? inDeviceQueue(async () => (isCurrent() ? await syncOnce(userKey, lang, runKey, force, isCurrent) : null))
+    : "off" as const);
   // Skipped / superseded: the caller gets the newest sync's answer only when it is for the same
   // account (never another account's result); otherwise "off".
   const run: Promise<DeviceState> = work.then((state) => {

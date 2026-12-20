@@ -13,8 +13,8 @@ const settle = async () => { for (let i = 0; i < 30; i++) await tick(); };
 
 function setup(t, { user = '8', optIn = '8' } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const state = { user, logout: false, subscribed: true, unsubscribed: 0 };
-  const subscription = { endpoint: ENDPOINT, unsubscribe: async () => { state.unsubscribed++; state.subscribed = false; return true; }, toJSON: () => ({ endpoint: ENDPOINT, keys: { p256dh: 'p', auth: 'a' } }) };
+  const state = { user, logout: false, subscribed: true, unsubscribed: 0, unsubscribeFails: false };
+  const subscription = { endpoint: ENDPOINT, unsubscribe: async () => { if (state.unsubscribeFails) return false; state.unsubscribed++; state.subscribed = false; return true; }, toJSON: () => ({ endpoint: ENDPOINT, keys: { p256dh: 'p', auth: 'a' } }) };
   const store = new Map(optIn ? [['baba_push_opt_in', optIn]] : []);
   const localStorage = { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
   const saved = { window: globalThis.window, fetch: globalThis.fetch, navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'), Notification: globalThis.Notification };
@@ -128,24 +128,100 @@ test('answer lost after the server applied the change: no success is cached, the
   assert.equal(server.lang, 'vi');
 });
 
-test('turn off while a sync waits: the queued sync sends nothing; unsubscribe waits for the open request; old answer changes nothing', async t => {
+test('turn off while a sync waits: local unsubscribe at once; queued sync dropped; server unsubscribe keeps its order', async t => {
   const { client, server, state, mark, store } = setup(t);
   const a = client.syncPushDevice('ko');
   await until(() => server.posts.length === 1);
   const b = client.syncPushDevice('vi'); // queued
-  const off = client.disablePushOnThisDevice();
-  await settle();
-  assert.equal(server.posts.length, 1, 'unsubscribe does not overtake the open sync');
+  const off = await client.disablePushOnThisDeviceDetailed();
+  assert.deepEqual([off.result, off.local], ['off', 'unsubscribed'], 'device off without waiting for the open sync');
+  assert.equal(state.unsubscribed, 1);
   assert.equal(store.get('baba_push_opt_in'), undefined, 'opt-out recorded immediately');
+  await settle();
+  assert.equal(server.posts.length, 1, 'server unsubscribe does not overtake the open sync');
   server.posts[0].apply();
   await until(() => server.posts.length === 2);
   assert.equal(server.posts[1].body.action, 'unsubscribe', 'queued vi sync was dropped (operation changed)');
   server.posts[1].apply();
-  assert.equal(await off, 'off');
+  assert.equal(await off.server, 'revoked');
   await Promise.all([a, b]);
   assert.equal(mark(), null, 'the old sync answer did not cache a success');
   assert.deepEqual(server.applied, [['sync', 'ko'], ['unsubscribe', null]]);
   assert.equal(state.unsubscribed, 1, 'only the turn-off unsubscribed locally');
+});
+
+test('09-FINAL: sync open for 300 s -> turn off is immediate, stays off after the late answer, re-enable works', async t => {
+  const { client, server, state, mark, store } = setup(t);
+  const old = client.syncPushDevice('ko');
+  await until(() => server.posts.length === 1);
+  t.mock.timers.tick(300000); await settle();
+  const off = await client.disablePushOnThisDeviceDetailed();
+  assert.deepEqual([off.result, off.local], ['off', 'unsubscribed'], 'OFF does not depend on the 300 s request');
+  assert.equal(state.subscribed, false, 'browser subscription really removed');
+  // Panel check (same path as PushDeviceSettings): no subscription -> "off" at once, no request.
+  assert.equal(await client.syncPushDevice('ko', true), 'off');
+  assert.equal(server.posts.length, 1, 'only the old sync is open; the server unsubscribe still waits its turn');
+  // The old request finally answers "registered": nothing is re-enabled or cached.
+  server.posts[0].apply();
+  await old;
+  await until(() => server.posts.length === 2);
+  assert.equal(server.posts[1].body.action, 'unsubscribe');
+  server.posts[1].apply();
+  assert.equal(await off.server, 'revoked');
+  assert.deepEqual([state.subscribed, store.get('baba_push_opt_in'), mark(), server.row], [false, undefined, null, 'revoked'], 'still off');
+  assert.equal(await client.syncPushDevice('ko'), 'off');
+  assert.equal(server.posts.length, 2, 'no subscribe / re-register after the late answer');
+  // Re-enable afterwards works normally.
+  const on = client.enablePushOnThisDevice({ publicKey: 'AQID', lang: 'vi' });
+  await until(() => server.posts.length === 3);
+  assert.deepEqual([server.posts[2].body.action, server.posts[2].body.lang], ['subscribe', 'vi']);
+  server.posts[2].apply();
+  assert.equal(await on, 'on');
+  assert.deepEqual([state.subscribed, store.get('baba_push_opt_in'), server.row, server.lang], [true, '8', 'active', 'vi']);
+});
+
+test('09-FINAL: re-enable while the server unsubscribe is still queued: applied in order, ends active', async t => {
+  const { client, server, store } = setup(t);
+  const old = client.syncPushDevice('ko');
+  await until(() => server.posts.length === 1);
+  const off = await client.disablePushOnThisDeviceDetailed();
+  const on = client.enablePushOnThisDevice({ publicKey: 'AQID', lang: 'ko' });
+  await settle();
+  assert.equal(server.posts.length, 1);
+  server.posts[0].apply(); await old;
+  await until(() => server.posts.length === 2);
+  server.posts[1].apply();
+  await until(() => server.posts.length === 3);
+  server.posts[2].apply();
+  assert.equal(await on, 'on');
+  assert.equal(await off.server, 'revoked');
+  assert.deepEqual(server.applied.map(x => x[0]), ['sync', 'unsubscribe', 'subscribe'], 'server order = user order');
+  assert.deepEqual([server.row, store.get('baba_push_opt_in')], ['active', '8']);
+});
+
+test('09-FINAL: repeated turn-off sends one server unsubscribe; local failure is "off" only after server confirmation', async t => {
+  const { client, server, state } = setup(t);
+  const old = client.syncPushDevice('ko');
+  await until(() => server.posts.length === 1);
+  state.unsubscribeFails = true;
+  let first = null; const p1 = client.disablePushOnThisDeviceDetailed().then(o => (first = o));
+  await settle(); // first turn-off reached its (failed) local step and waits for the server
+  const p2 = client.disablePushOnThisDeviceDetailed(); // repeated click while the server unsubscribe is pending
+  await settle();
+  assert.equal(first, null, 'local unsubscribe failed: not reported as off while the server has not confirmed');
+  server.posts[0].apply(); await old;
+  await until(() => server.posts.length === 2);
+  server.posts[1].apply();
+  const [o1, o2] = await Promise.all([p1, p2]);
+  assert.deepEqual([o1.result, o1.local, o2.result], ['off', 'failed', 'off']);
+  await settle();
+  assert.equal(server.posts.filter(p => p.body.action === 'unsubscribe').length, 1, 'no duplicate server unsubscribe');
+  // Both fail -> error, never shown as off.
+  const fail = client.disablePushOnThisDeviceDetailed();
+  await until(() => server.posts.length === 3);
+  server.posts[2].apply({ ok: false, code: 'X' });
+  const o3 = await fail;
+  assert.deepEqual([o3.result, o3.local, await o3.server], ['error', 'failed', 'failed']);
 });
 
 test('turn on while a sync waits: queued sync dropped, subscribe sent after the open request, opt-in kept', async t => {

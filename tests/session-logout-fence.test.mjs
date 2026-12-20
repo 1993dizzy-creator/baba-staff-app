@@ -55,25 +55,27 @@ test('push PUSH_DEVICE_INIT recovery: cancelled by logout and never retried; not
   try {
     const fence = loadTs('lib/auth/session-logout-fence.ts');
     const client = loadTs('lib/notifications/push-client.ts', { './client.ts': { readCachedUserKey: () => '8' }, '../auth/session-logout-fence.ts': fence });
+    // 09-FINAL: turn-off answers after the local unsubscribe; the server phase (checked here) may finish later.
+    const disable = async () => { const outcome = await client.disablePushOnThisDeviceDetailed(); await outcome.server; return outcome.result; };
     // 1) Logout while the recovery check is in flight: cancelled, and the push POST is NOT retried.
-    const pending = client.disablePushOnThisDevice();
+    const pending = disable();
     await until(() => sessions.length === 1);
     fence.beginSessionLogout();
     assert.equal(sessions[0].aborted, true, 'logout cancelled the recovery check');
     await pending;
     assert.deepEqual(posts, ['unsubscribe'], 'no retry after the cancelled check');
     // 2) During logout nothing is posted and no check is started.
-    await client.disablePushOnThisDevice();
+    await disable();
     await client.syncPushDevice('ko', true);
     assert.deepEqual([posts.length, sessions.length], [1, 1], 'no push POST or session check while logging out');
     // 3) After the next login: a failed check (500) is not an initialisation, so no retry either.
     fence.endSessionLogout();
     sessionMode = 500;
-    await client.disablePushOnThisDevice();
+    await disable();
     assert.deepEqual([posts.length, sessions.length], [2, 2], 'failed check: no retry');
     // 4) A check that answered 200 initialises the device: exactly one retry, which succeeds.
     sessionMode = 200;
-    assert.equal(await client.disablePushOnThisDevice(), 'off');
+    assert.equal(await disable(), 'off');
     assert.deepEqual(posts.slice(2), ['unsubscribe', 'unsubscribe'], 'one retry after a real initialisation');
     assert.equal(sessions.length, 3);
   } finally {
