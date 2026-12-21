@@ -30,38 +30,40 @@ test('summary store: one request in flight, failure keeps unknown, user switch a
   login(8);
   const a = client.refreshNotificationSummary(), b = client.refreshNotificationSummary();
   assert.equal(calls, 1, 'concurrent refreshes share one request');
-  pending.resolve(reply(200, { ok: true, available: true, unreadCount: 3 }));
+  pending.resolve(reply(200, { ok: true, available: true, unreadCount: 3, openCount: 5 }));
   await Promise.all([a, b]);
-  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: 3, failed: false, tick: 0 },
+  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: 3, openCount: 5, failed: false, tick: 0 },
     'a change-triggered refresh does not advance the center tick');
 
   const failing = client.refreshNotificationSummary('poll');
   pending.resolve(reply(503, { ok: false, code: 'NOTIFICATIONS_UNAVAILABLE' }));
   await failing;
-  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: 3, failed: true, tick: 1 },
+  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: 3, openCount: 5, failed: true, tick: 1 },
     'a transient failure keeps the last known count and flags it; never 0; poll still advances the tick');
 
   // A poll joining an in-flight change refresh shares the request but still advances the tick.
   const change = client.refreshNotificationSummary('change');
   const joined = client.refreshNotificationSummary('resume');
   assert.equal(calls, 3);
+  // 09-STATUS: a server without openCount (migration not applied) gives an unknown open count, never unreadCount.
   pending.resolve(reply(200, { ok: true, available: true, unreadCount: 4 }));
   await Promise.all([change, joined]);
-  assert.deepEqual([client.getNotificationSummary().unreadCount, client.getNotificationSummary().tick], [4, 2]);
+  assert.deepEqual([client.getNotificationSummary().unreadCount, client.getNotificationSummary().openCount, client.getNotificationSummary().tick], [4, null, 2]);
 
   // Denied (session revoked / permission changed): the cached count is dropped, not kept.
   const denied = client.refreshNotificationSummary('manual');
   pending.resolve(reply(401, { ok: false, code: 'RELOGIN_REQUIRED' }));
   await denied;
-  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: null, failed: true, tick: 3 });
+  assert.deepEqual(client.getNotificationSummary(), { userKey: '8', available: true, unreadCount: null, openCount: null, failed: true, tick: 3 });
 
   // Another user logs in on the device: the previous count disappears before any response.
   login(9);
   const switching = client.refreshNotificationSummary();
-  assert.deepEqual(client.getNotificationSummary(), { userKey: '9', available: null, unreadCount: null, failed: false, tick: 0 });
+  assert.deepEqual(client.getNotificationSummary(), { userKey: '9', available: null, unreadCount: null, openCount: null, failed: false, tick: 0 });
   pending.resolve(reply(500, null));
   await switching;
   assert.equal(client.getNotificationSummary().unreadCount, null, 'first-ever failure stays unknown, not 0');
+  assert.equal(client.getNotificationSummary().openCount, null, 'open count unknown, not 0');
 
   // Late answer for the previous user is dropped.
   login(8);
@@ -69,9 +71,10 @@ test('summary store: one request in flight, failure keeps unknown, user switch a
   const stalePending = pending;
   login(9);
   client.syncNotificationUser();
-  stalePending.resolve(reply(200, { ok: true, available: true, unreadCount: 42 }));
+  stalePending.resolve(reply(200, { ok: true, available: true, unreadCount: 42, openCount: 42 }));
   await stale;
   assert.notEqual(client.getNotificationSummary().unreadCount, 42);
+  assert.notEqual(client.getNotificationSummary().openCount, 42);
 
   // Logout clears and stops requests.
   store.delete('baba_user');
@@ -123,7 +126,7 @@ test('static UI contracts: header kept, bell isolated, center safe, leave work a
   assert.match(bell, /if \(summary\.available !== true\) return null;/);
   assert.ok(!/Audio|vibrate|Notification\.requestPermission|serviceWorker|PushManager/.test(bell + center + client), 'no sound, vibration or push in 01-A');
   // Center: validated internal navigation only.
-  assert.match(center, /if \(!isSafeInternalHref\(item\.href\)\) return;/);
+  assert.match(center, /if \(!isSafeInternalHref\(item\.href\) \|\| busyId !== null\) return;/);
   // Center follows the bell's poll/resume/manual tick, drops late answers, and clears on denial.
   assert.match(center, /if \(summary\.tick === lastTickRef\.current\) return;/);
   assert.match(center, /generation === generationRef\.current && !controller\.signal\.aborted && readCachedUserKey\(\) === userKey/);
@@ -131,8 +134,12 @@ test('static UI contracts: header kept, bell isolated, center safe, leave work a
   assert.match(center, /json\.available === true \? json : null/, 'read success requires the RPC to have run');
   assert.match(center, /refreshNotificationSummary\("manual"\)/);
   assert.ok(!/dangerouslySetInnerHTML|window\.open|location\.href\s*=/.test(center));
-  // 09-B-2: three tabs; "전체" is the server "open" filter (API keeps all/unread/open/resolved).
-  for (const filter of ['unread', 'open', 'resolved']) assert.match(readFileSync('lib/text/notifications.ts', 'utf8'), new RegExp(`${filter}: "`));
-  assert.match(center, /const HISTORY_TABS = \["open", "unread", "resolved"\] as const/);
+  // 09-STATUS: All / Unresolved (default) / Resolved, each one server filter (API keeps all/unread/open/resolved).
+  for (const filter of ['all', 'open', 'resolved']) assert.match(readFileSync('lib/text/notifications.ts', 'utf8'), new RegExp(`${filter}: "`));
+  assert.match(center, /const HISTORY_TABS = \["all", "open", "resolved"\] as const/);
   assert.match(center, /useState<NotificationFilter>\("open"\)/);
+  // No read UI; the badge (bell and home-screen icon) is the open count, never the unread count.
+  assert.ok(!/markAll|unreadDot|readButton|t\.markRead/.test(center), 'read buttons and unread dot removed');
+  assert.match(bell, /formatUnreadBadge\(summary\.openCount\)/);
+  assert.ok(!/summary\.unreadCount/.test(bell + readFileSync('components/notifications/PushDeviceSync.tsx', 'utf8')), 'unreadCount never shown');
 });

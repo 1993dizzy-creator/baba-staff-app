@@ -52,7 +52,8 @@ function Bell() {
 
   // Not installed (or not known yet): render nothing so the header stays exactly as before.
   if (summary.available !== true) return null;
-  const badge = formatUnreadBadge(summary.unreadCount);
+  // 09-STATUS: unresolved (open) notifications only; reading never changes it. Unknown = no number.
+  const badge = formatUnreadBadge(summary.openCount);
   const label = summary.failed
     ? `${t.bellLabel} · ${t.bellUnavailable}`
     : badge ? `${t.bellLabel} ${badge}` : t.bellLabel;

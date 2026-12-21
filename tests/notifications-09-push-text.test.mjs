@@ -35,7 +35,7 @@ test('09-A-3/UI-FINAL payload: all 6 push types show only the short business typ
   assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 6 push-capable types (supplier alias stays in-app only)');
   for (const [typeCode, langs] of Object.entries(EXPECTED)) {
     for (const lang of ['ko', 'vi']) {
-      const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, unreadCount: 3 });
+      const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, openCount: 3 });
       assert.deepEqual([p.title, p.body], langs[lang], `${typeCode} ${lang}`);
       assert.deepEqual(Object.keys(p).sort(), ['badge', 'body', 'tag', 'title', 'url', 'v']);
       assert.deepEqual([p.v, p.tag, p.url, p.badge], [1, 'baba-n-42', '/notifications/open?id=42', 3]);
@@ -44,6 +44,10 @@ test('09-A-3/UI-FINAL payload: all 6 push types show only the short business typ
       assert.ok(!p.title.includes('BABA') && p.title.length <= 22, 'short title: the OS shows the app name and icon');
     }
   }
+  // 09-STATUS: the icon badge is the open count; without it (DB not migrated) the badge is left as is (null), never the unread count.
+  assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'ko', unreadCount: 5 }).badge, null);
+  assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'ko', openCount: 0 }).badge, 0, '0 clears the icon badge');
+  assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'ko', openCount: 250 }).badge, 100);
   // Unknown language falls back to KO; unknown type keeps the previous generic wording.
   assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'en' }).title, 'POS 결제 불일치');
   assert.deepEqual(['ko', 'vi'].map(lang => { const p = messages.buildPushPayload({ notificationId: 1, typeCode: 'system.unknown', lang }); return [p.title, p.body]; }), [

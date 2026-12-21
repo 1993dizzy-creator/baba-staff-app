@@ -10,6 +10,10 @@ export const SCOPE_MIGRATION_FILE = 'supabase/migrations/20261202114632_notifica
 export const UPSERT_CLEANUP_MIGRATION_FILE = 'supabase/migrations/20261202132109_notification_drop_legacy_upsert.sql';
 export const currentNotificationMigration = [MIGRATION_FILE, PUSH_MIGRATION_FILE, SCOPE_MIGRATION_FILE, UPSERT_CLEANUP_MIGRATION_FILE]
   .map(file => readFileSync(file, 'utf8')).join('\n');
+// 09-STATUS: additive openCount (badge = visible unresolved notifications). Applied on top of the chain above by
+// the suites that show the badge; the chain above alone stands for a DB where it is not applied yet.
+export const OPEN_COUNT_MIGRATION_FILE = 'supabase/migrations/20261221111135_notification_open_count_badge.sql';
+export const openCountMigration = readFileSync(OPEN_COUNT_MIGRATION_FILE, 'utf8');
 // Stand-in for the POS receipt table the 02-A-FINAL migration adds its marker column to.
 export const posReceiptsSql = `create table if not exists public.pos_sales_receipts(id bigint primary key, updated_at timestamptz);`;
 export const pushMigration = readFileSync(PUSH_MIGRATION_FILE, 'utf8');

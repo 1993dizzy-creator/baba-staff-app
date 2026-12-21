@@ -150,6 +150,8 @@ export function schedulePushSessionTouch(session: { uid: string; iat: number; ex
 type ClaimedDelivery = {
   deliveryId: number; claimToken: string; notificationId: number; typeCode: string; severity: string;
   lang: string; attempt: number; ttlSeconds: number; unreadCount: number;
+  /** 09-STATUS: visible unresolved count for the icon badge; absent until that migration is applied. */
+  openCount?: number;
   endpoint: string; p256dh: string; auth: string; checkDevicePreference?: boolean;
 };
 /** Local clock taken just before the claim request: claim age and remaining TTL are measured from it. */
@@ -239,7 +241,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   if (remainingMs < PUSH_LIMITS.minTtlMs) {
     return { outcome: "expired", httpStatus: null, retryAfterSeconds: null, errorCode: "ttl_expired" };
   }
-  const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, unreadCount: item.unreadCount });
+  const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, openCount: item.openCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
     deadlineMs: PUSH_LIMITS.sendDeadlineMs - (readiness || item.checkDevicePreference ? 650 : 0),

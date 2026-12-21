@@ -14,7 +14,8 @@ import { setAppBadgeCount, syncPushDevice } from "@/lib/notifications/push-clien
 // Invisible 01-B helper in the protected layout:
 // - reconciles an existing browser push subscription with the signed-in user on start and on every
 //   user change (another account's subscription is revoked + unsubscribed);
-// - mirrors the existing unread count onto the home-screen icon badge (supported browsers only);
+// - mirrors the unresolved (open) count onto the home-screen icon badge (supported browsers only);
+//   an unknown count (failure, DB without openCount) leaves the icon badge as it is, never 0;
 // - follows a push click delivered to an already open window.
 // It never asks for permission, never registers a worker and renders nothing.
 export default function PushDeviceSync() {
@@ -45,12 +46,12 @@ export default function PushDeviceSync() {
   }, [lang]);
 
   useEffect(() => {
-    if (summary.available !== true || typeof summary.unreadCount !== "number") {
+    if (summary.available !== true || typeof summary.openCount !== "number") {
       if (summary.userKey === null) setAppBadgeCount(null);
       return;
     }
-    setAppBadgeCount(summary.unreadCount);
-  }, [summary.available, summary.unreadCount, summary.userKey]);
+    setAppBadgeCount(summary.openCount);
+  }, [summary.available, summary.openCount, summary.userKey]);
 
   useEffect(() => {
     if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;

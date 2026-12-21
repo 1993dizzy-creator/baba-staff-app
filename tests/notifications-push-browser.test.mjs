@@ -18,7 +18,7 @@ import { createRequire } from 'node:module';
 import { PGlite } from '@electric-sql/pglite';
 import { createServerSessionToken } from '../lib/auth/session-token.ts';
 import { notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
-import { baseSql, testTypesSql, U, payload, currentNotificationMigration } from './helpers/notification-fixture.mjs';
+import { baseSql, testTypesSql, U, payload, currentNotificationMigration, openCountMigration } from './helpers/notification-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const CAST = { p_payload: '::jsonb', p_policy: '::jsonb', p_evidence: '::jsonb', p_session_expires_at: '::timestamptz', p_claim_token: '::uuid' };
@@ -52,7 +52,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
   if (!existsSync(path.join(preview, 'node_modules'))) symlinkSync(path.join(root, 'node_modules'), path.join(preview, 'node_modules'), 'junction');
 
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(testTypesSql);
+  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(openCountMigration); await db.exec(testTypesSql);
   await db.exec(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE')`);
   const exec = async (fn, args) => {
     const entries = Object.entries(args);
@@ -225,7 +225,7 @@ test('push UI in a real browser: device panel states KO/VI, enable/disable, sett
       await s.context.close();
     });
 
-    await t.test('enable -> registered for the session user, badge mirrors unread, disable, re-enable, logout cleans up', async () => {
+    await t.test('enable -> registered for the session user, badge mirrors the open count, disable, re-enable, logout cleans up', async () => {
       const s = await open(U.owner, { width: 320, stub: 'granted' });
       await waitState(s.page, 'off');
       await collapsedState(s.page, 'ko', 'off');

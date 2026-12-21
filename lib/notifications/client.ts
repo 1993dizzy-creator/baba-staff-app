@@ -1,7 +1,9 @@
 // Browser-side notification summary store shared by the header bell and the notification center.
 // - One request at a time (in-flight requests are shared, never duplicated).
 // - State is keyed by the cached user id; a different user or a logout clears it.
-// - A failed request keeps "unknown" (null), never 0, so a failure is not shown as "no unread".
+// - A failed request keeps "unknown" (null), never 0, so a failure is not shown as "nothing to do".
+// - 09-STATUS: the badge number is openCount (visible unresolved notifications). unreadCount is kept
+//   for compatibility only; it is never shown in place of a missing openCount.
 // - The bell polls only while the page is visible (see NotificationBell). Poll, resume and manual
 //   refreshes advance `tick`, which the notification center follows to re-read its list.
 // - 401/403 drop the cached count: a denied user never keeps seeing earlier data.
@@ -11,6 +13,8 @@ export type NotificationSummaryState = {
   /** null = not known yet; false = notification DB not installed (feature hidden). */
   available: boolean | null;
   unreadCount: number | null;
+  /** Visible unresolved notifications (badge); null = unknown or not provided by the DB yet. */
+  openCount: number | null;
   failed: boolean;
   /** Advances on every poll / resume / manual refresh (success or not). */
   tick: number;
@@ -21,7 +25,8 @@ export type NotificationRefreshReason = "poll" | "resume" | "manual" | "change";
 export const NOTIFICATION_POLL_MS = 120_000;
 export const NOTIFICATIONS_CHANGED_EVENT = "baba_notifications_changed";
 
-const EMPTY: NotificationSummaryState = { userKey: null, available: null, unreadCount: null, failed: false, tick: 0 };
+const EMPTY: NotificationSummaryState = { userKey: null, available: null, unreadCount: null, openCount: null, failed: false, tick: 0 };
+const count = (value: unknown) => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null);
 let state: NotificationSummaryState = EMPTY;
 let inFlight: { userKey: string; promise: Promise<void>; controller: AbortController } | null = null;
 const listeners = new Set<() => void>();
@@ -87,19 +92,19 @@ export function refreshNotificationSummary(reason: NotificationRefreshReason = "
     try {
       const response = await fetch("/api/notifications/summary", { cache: "no-store", signal: controller.signal });
       const json = (await response.json().catch(() => null)) as
-        | { ok?: boolean; available?: boolean; unreadCount?: unknown }
+        | { ok?: boolean; available?: boolean; unreadCount?: unknown; openCount?: unknown }
         | null;
       if (controller.signal.aborted || state.userKey !== userKey) return;
       if (response.ok && json?.ok === true && json.available === false) {
-        emit({ userKey, available: false, unreadCount: null, failed: false, tick: tickOf() });
+        emit({ userKey, available: false, unreadCount: null, openCount: null, failed: false, tick: tickOf() });
         return;
       }
       if (response.ok && json?.ok === true && typeof json.unreadCount === "number") {
-        emit({ userKey, available: true, unreadCount: json.unreadCount, failed: false, tick: tickOf() });
+        emit({ userKey, available: true, unreadCount: json.unreadCount, openCount: count(json.openCount), failed: false, tick: tickOf() });
         return;
       }
       if (response.status === 401 || response.status === 403) {
-        emit({ ...state, unreadCount: null, failed: true, tick: tickOf() });
+        emit({ ...state, unreadCount: null, openCount: null, failed: true, tick: tickOf() });
         return;
       }
       // Transient failure: keep the last known count, but mark it as failed.
@@ -114,7 +119,7 @@ export function refreshNotificationSummary(reason: NotificationRefreshReason = "
   return promise;
 }
 
-/** Called after the center changes read state so the bell refreshes immediately. */
+/** Asks the bell to refresh now (e.g. on entering the notification center). */
 export function announceNotificationsChanged() {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(NOTIFICATIONS_CHANGED_EVENT));

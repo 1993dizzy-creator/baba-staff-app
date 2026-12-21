@@ -8,8 +8,8 @@ export const notificationText = {
     bellLabel: "알림",
     bellUnavailable: "알림을 불러오지 못했습니다",
     title: "알림센터",
-    // 09-B-2: "전체" = all unresolved (server filter "open"); the separate 미해결 tab was removed.
-    tabs: { open: "전체", unread: "미읽음", resolved: "해결" },
+    // 09-STATUS: 전체 = open + resolved history (server "all"), 미해결 = server "open" (default), 해결 = "resolved".
+    tabs: { all: "전체", open: "미해결", resolved: "해결" },
     severity: { urgent: "긴급", warning: "주의", normal: "일반" },
     status: { open: "미해결", resolved: "해결됨" },
     // 09-UI-FINAL: short state under the card icon.
@@ -18,8 +18,6 @@ export const notificationText = {
       attendance: "근태", inventory: "재고", sales: "매출", pos: "POS", tables: "테이블",
       reservations: "예약", payroll: "급여", ledger: "장부", system: "시스템", partner: "거래처",
     } as Record<string, string>,
-    markRead: "읽음",
-    markAllRead: "모두 읽음",
     open: "업무 화면으로",
     loading: "불러오는 중…",
     loadMore: "더 보기",
@@ -31,7 +29,6 @@ export const notificationText = {
     denied: "알림을 볼 수 없습니다. 다시 로그인하거나 권한을 확인해주세요.",
     notInstalled: "알림 기능이 아직 준비되지 않았습니다.",
     actionFailed: "처리하지 못했습니다. 다시 시도해주세요.",
-    unread: "미읽음",
     occurredAt: "발생",
     push: {
       title: "이 휴대폰의 알림",
@@ -59,7 +56,7 @@ export const notificationText = {
     bellLabel: "Thông báo",
     bellUnavailable: "Không tải được thông báo",
     title: "Trung tâm thông báo",
-    tabs: { open: "Tất cả", unread: "Chưa đọc", resolved: "Đã xử lý" },
+    tabs: { all: "Tất cả", open: "Chưa xử lý", resolved: "Đã xử lý" },
     severity: { urgent: "Khẩn cấp", warning: "Chú ý", normal: "Thường" },
     status: { open: "Chưa xử lý", resolved: "Đã xử lý" },
     cardStatus: { open: "Chưa xử lý", resolved: "Đã xử lý" },
@@ -67,8 +64,6 @@ export const notificationText = {
       attendance: "Chấm công", inventory: "Tồn kho", sales: "Doanh thu", pos: "POS", tables: "Bàn",
       reservations: "Đặt bàn", payroll: "Lương", ledger: "Sổ sách", system: "Hệ thống", partner: "Nhà cung cấp",
     } as Record<string, string>,
-    markRead: "Đã đọc",
-    markAllRead: "Đọc tất cả",
     open: "Mở màn hình",
     loading: "Đang tải…",
     loadMore: "Xem thêm",
@@ -80,7 +75,6 @@ export const notificationText = {
     denied: "Không thể xem thông báo. Vui lòng đăng nhập lại hoặc kiểm tra quyền.",
     notInstalled: "Chức năng thông báo chưa sẵn sàng.",
     actionFailed: "Không xử lý được. Vui lòng thử lại.",
-    unread: "Chưa đọc",
     occurredAt: "Phát sinh",
     push: {
       title: "Thông báo trên điện thoại này",

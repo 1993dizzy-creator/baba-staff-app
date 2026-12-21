@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { PGlite } from '@electric-sql/pglite';
 import { createServerSessionToken } from '../lib/auth/session-token.ts';
 import { notificationHubText, notificationText, notificationSettingsText } from '../lib/text/notifications.ts';
-import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
+import { baseSql, currentNotificationMigration, openCountMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
 
@@ -42,7 +42,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
   if (!existsSync(path.join(preview, 'node_modules'))) symlinkSync(path.join(root, 'node_modules'), path.join(preview, 'node_modules'), 'junction');
 
   const db = new PGlite();
-  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(testTypesSql);
+  await db.exec(baseSql); await db.exec(currentNotificationMigration); await db.exec(openCountMigration); await db.exec(testTypesSql);
   const exec = async (fn, args) => {
     const entries = Object.entries(args);
     await db.exec('set role service_role');
@@ -203,7 +203,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           assert.equal(workReads, 2);
           assert.equal(leaveReads, leaveAtMain + 1);
           assert.equal(await page.locator(`a[href="${leaveDetail}"]`).count(), 1);
-          assert.equal(await page.getByTestId('notification-badge').textContent(), '35');
+          assert.equal(await page.getByTestId('notification-badge').textContent(), '34');
           assert.equal(await region.getByRole('button', { name: /업무 화면에서 확인|Xem tại màn hình nghiệp vụ/ }).count(), 0);
           assert.equal(await region.locator('a[href="/admin/sales"], a[href="/admin/ledger/entries"], a[href="/admin/users"]').count(), 0);
           await fits(page, `work-hub-${lang}`);
@@ -264,11 +264,12 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       } finally { await staff.context.close(); }
     });
 
-    await t.test('header bell: badge per user (35 / 99+ / hidden), KO/VI, 320–1280 px, header height unchanged', async () => {
+    // 09-STATUS: the badge counts visible UNRESOLVED notifications (owner: 35 events, 1 resolved -> 34).
+    await t.test('header bell: open-count badge per user (34 / 99+ / hidden), KO/VI, 320–1280 px, header height unchanged', async () => {
       for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
         const { page, context } = await open(U.owner, { lang, width });
         await page.getByTestId('notification-badge').waitFor();
-        assert.equal(await page.getByTestId('notification-badge').textContent(), '35');
+        assert.equal(await page.getByTestId('notification-badge').textContent(), '34');
         assert.equal(await headerHeight(page), 54);
         await fits(page, `${lang}-${width}`);
         const flag = await page.getByText(lang === 'ko' ? '🇰🇷' : '🇻🇳').boundingBox();
@@ -284,25 +285,35 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await leader.context.close();
       const staff = await open(U.staffNullPart);
       await bell(staff.page).waitFor();
-      assert.equal(await staff.page.getByTestId('notification-badge').count(), 0, 'no badge at 0 unread');
+      assert.equal(await staff.page.getByTestId('notification-badge').count(), 0, 'no badge at 0 open');
       await staff.context.close();
+      // A server without the 09-STATUS migration answers without openCount: no number, never unreadCount.
+      const old = await open(U.owner, { path: '/login' });
+      await old.page.route('**/api/notifications/summary', route => route.fulfill({ json: { ok: true, available: true, unreadCount: 7, capped: false } }));
+      await old.page.goto(origin + '/work');
+      await bell(old.page).waitFor();
+      await new Promise(r => setTimeout(r, 300));
+      assert.equal(await old.page.getByTestId('notification-badge').count(), 0, 'missing openCount shows no number');
+      await old.context.close();
     });
 
-    await t.test('center: filters, severity/domain/time, read one, mark all, load more, safe navigation (mobile + PC)', async () => {
+    await t.test('center: all/open/resolved tabs, severity/time, no read UI, load more, open-count badge, safe navigation (mobile + PC)', async () => {
       for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 400], ['vi', 400], ['ko', 1280], ['vi', 1280]]) {
         const { page, context } = await open(U.owner, { lang, width, path: '/notifications' });
         const copy = notificationText[lang];
         await page.getByRole('heading', { name: copy.title, exact: true }).waitFor();
         await page.locator('li').first().waitFor();
         assert.equal(await page.locator('li').count(), 30, 'first page = 30');
-        // 09-B-2: three tabs; the default "All" tab is the server's unresolved (open) list.
+        // 09-STATUS: All / Unresolved / Resolved; the default is the server's unresolved (open) list.
         assert.deepEqual(await page.getByRole('navigation', { name: copy.title }).getByRole('button').allInnerTexts(),
-          [copy.tabs.open, copy.tabs.unread, copy.tabs.resolved]);
+          [copy.tabs.all, copy.tabs.open, copy.tabs.resolved]);
         assert.equal(await page.getByRole('button', { name: copy.tabs.open, exact: true }).getAttribute('aria-pressed'), 'true');
         const card = page.locator('li').filter({ has: page.getByText(lang === 'ko' ? '테스트 알림 34' : 'Thông báo thử 34', { exact: true }) });
-        // 09-B-1: severity = icon tile label/colour, unread = small dot + bold title, open = arrow button.
+        // 09-B-1: severity = icon tile label/colour, open = arrow button. 09-STATUS: no read dot or read button.
         await card.getByRole('img', { name: copy.severity.urgent, exact: true }).waitFor();
-        await card.getByRole('img', { name: copy.unread, exact: true }).waitFor();
+        assert.equal(await card.getByRole('img').count(), 1, 'only the severity icon (no unread dot)');
+        assert.equal(await card.getByRole('button').count(), 1, 'only the work-screen arrow (no read button)');
+        assert.equal(await page.getByRole('button', { name: /^(모두 읽음|Đọc tất cả|읽음|Đã đọc)$/ }).count(), 0, 'no mark-all / read buttons');
         assert.equal(await card.getByText(copy.severity.urgent, { exact: true }).count(), 0, 'no separate severity row');
         await card.getByRole('button', { name: `${copy.open}: ${lang === 'ko' ? '테스트 알림 34' : 'Thông báo thử 34'}`, exact: true }).waitFor();
         // A typical card (short body) stays about 3 lines; a long body is shown whole: never clipped or overflowing.
@@ -333,6 +344,13 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         assert.deepEqual(await page.locator('li [data-notification-status]').allInnerTexts(), [copy.cardStatus.resolved]);
         await page.screenshot({ path: path.join(shots, `center-${lang}-${width}-resolved.png`) });
         await fits(page, `center-${lang}-${width}-resolved`);
+        // All = open + resolved history from the server "all" filter (paged the same way).
+        await page.getByRole('button', { name: copy.tabs.all, exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll('li').length === 30);
+        await page.getByRole('button', { name: copy.loadMore, exact: true }).click();
+        await page.waitForFunction(() => document.querySelectorAll('li').length === 35);
+        assert.equal(await page.locator('li[data-status="resolved"]').count(), 1);
+        await fits(page, `center-${lang}-${width}-all`);
         await page.getByRole('button', { name: copy.tabs.open, exact: true }).click();
         await card.waitFor();
         assert.ok((await page.locator('li [data-notification-status]').allInnerTexts()).every(text => text === copy.cardStatus.open));
@@ -340,26 +358,32 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       }
       const { page, context } = await open(U.owner, { path: '/notifications' });
       const copy = notificationText.ko;
+      const badgeText = () => page.getByTestId('notification-badge').textContent();
       await page.locator('li').first().waitFor();
-      await page.getByRole('button', { name: copy.tabs.unread, exact: true }).click();
-      await page.waitForFunction(() => document.querySelectorAll('li').length === 30);
-      await page.locator('li').first().getByRole('button', { name: copy.markRead, exact: true }).click();
       await page.waitForFunction(() => document.querySelector('[data-testid="notification-badge"]')?.textContent === '34');
-      // A notification arriving after the list was loaded is newer than anything shown.
-      await seed('sales.test_manager', 'sales:late', { titleKo: '늦게 도착한 알림', titleVi: 'Thông báo đến sau', href: '/work' });
-      await page.getByRole('button', { name: copy.markAllRead, exact: true }).click();
-      // Everything up to the newest shown id is read (older pages included); the late one stays unread.
-      await page.waitForFunction(() => document.querySelector('[data-testid="notification-badge"]')?.textContent === '1');
-      const resolvedState = (await db.query("select count(*)::int n from notification_private.notifications where status='resolved'")).rows[0].n;
-      assert.equal(resolvedState, 1, 'reading never resolves');
-      await page.getByRole('button', { name: copy.tabs.open, exact: true }).click();
-      await page.getByText('테스트 알림 34', { exact: true }).waitFor();
+      // Opening the work screen still records the read (history), but the open count does not change.
+      const target = (await db.query("select id::int id from notification_private.notifications where dedupe_key='own:33'")).rows[0].id;
       await page.locator('li', { hasText: '테스트 알림 34' }).getByRole('button', { name: `${copy.open}: 테스트 알림 34`, exact: true }).click();
       await page.waitForURL(origin + '/admin/settings/store');
+      const readAt = (await inQueue(() => db.query('select read_at from notification_private.recipients where notification_id=$1 and user_id=$2', [target, U.owner]))).rows[0].read_at;
+      assert.ok(readAt, 'read history recorded on open');
+      await page.goto(origin + '/notifications');
+      await page.locator('li').first().waitFor();
+      await page.getByTestId('notification-badge').waitFor();
+      assert.equal(await badgeText(), '34', 'a read but unresolved notification still counts');
+      const resolvedState = (await db.query("select count(*)::int n from notification_private.notifications where status='resolved'")).rows[0].n;
+      assert.equal(resolvedState, 1, 'reading never resolves');
+      // A real resolution lowers it on the existing refresh path (no extra request type).
+      await inQueue(() => exec('notification_resolve_v1', { p_notification_id: target, p_type_code: 'system.test_all', p_dedupe_key: 'own:33', p_reason: 'business_resolved', p_evidence: null }));
+      await page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true }).click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="notification-badge"]')?.textContent === '33');
+      await page.getByRole('button', { name: copy.tabs.resolved, exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll('li').length === 2);
+      assert.equal(await badgeText(), '33', 'tabs do not change the badge');
       await context.close();
     });
 
-    await t.test('center follows the 120 s poll, manual refresh, role change and denial; read on missing DB is not success', async () => {
+    await t.test('center follows the 120 s poll, manual refresh, role change and denial', async () => {
       const copy = notificationText.ko;
       const { page, context } = await open(U.master, { path: '/notifications', clock: true });
       const refresh = page.getByRole('main').getByRole('button', { name: copy.refresh, exact: true });
@@ -392,13 +416,6 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await inQueue(() => db.query("update public.users set role='master' where id=$1", [U.master]));
       await refresh.click();
       await page.getByText('수동 새로고침 알림', { exact: true }).waitFor();
-      // Not-installed answer to "read" is not a success: item stays unread, error shown.
-      mode = 'missing';
-      const first = page.locator('li').first();
-      await first.getByRole('button', { name: copy.markRead, exact: true }).click();
-      await page.getByText(copy.actionFailed).waitFor();
-      assert.equal(await first.getByRole('button', { name: copy.markRead, exact: true }).count(), 1, 'still unread');
-      mode = 'db';
       // Account deactivated: the next refresh is denied and the list is cleared, not kept.
       await inQueue(() => db.query('update public.users set is_active=false where id=$1', [U.master]));
       await page.clock.runFor(121_000);
@@ -547,7 +564,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await page.evaluate(() => localStorage.setItem('baba_user', JSON.stringify({ id: 12, name: 'Staff NoPart', role: 'staff', language: 'ko' })));
       await page.goto(origin + '/work');
       await bell(page).waitFor();
-      assert.equal(await page.getByTestId('notification-badge').count(), 0, 'new user (0 unread) sees no stale badge');
+      assert.equal(await page.getByTestId('notification-badge').count(), 0, 'new user (0 open) sees no stale badge');
       await context.close();
     });
 

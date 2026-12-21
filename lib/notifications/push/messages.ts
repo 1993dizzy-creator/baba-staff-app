@@ -45,7 +45,9 @@ export type PushPayload = {
 };
 
 export function buildPushPayload(input: {
-  notificationId: number; typeCode: string; lang: "ko" | "vi" | string; unreadCount?: number | null;
+  notificationId: number; typeCode: string; lang: "ko" | "vi" | string;
+  /** 09-STATUS: visible unresolved count. Missing (DB without openCount) -> badge null: the icon badge is left as is. */
+  openCount?: number | null;
 }): PushPayload {
   const lang = input.lang === "vi" ? "vi" : "ko";
   const text = TYPE_TEXT[input.typeCode]?.[lang];
@@ -53,8 +55,8 @@ export function buildPushPayload(input: {
   const title = text ? text.name : lang === "vi" ? "Thông báo BABA" : "BABA 알림";
   const body = text ? text.body
     : lang === "vi" ? "Có thông báo công việc mới. Mở ứng dụng để xem." : "새 업무 알림이 있습니다. 앱에서 확인해주세요.";
-  const badge = typeof input.unreadCount === "number" && Number.isSafeInteger(input.unreadCount) && input.unreadCount >= 0
-    ? Math.min(input.unreadCount, 100) : null;
+  const badge = typeof input.openCount === "number" && Number.isSafeInteger(input.openCount) && input.openCount >= 0
+    ? Math.min(input.openCount, 100) : null;
   return {
     v: PUSH_PAYLOAD_VERSION,
     tag: `baba-n-${input.notificationId}`,

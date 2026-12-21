@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { PGlite } from '@electric-sql/pglite';
 import { loadTs, authHarness } from './helpers/sales-auth-harness.mjs';
-import { baseSql, testTypesSql, U, MIGRATION_FILE, currentNotificationMigration } from './helpers/notification-fixture.mjs';
+import { baseSql, testTypesSql, U, MIGRATION_FILE, currentNotificationMigration, openCountMigration } from './helpers/notification-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
 import * as rules from '../lib/notifications/rules.ts';
 
@@ -19,9 +19,10 @@ const realWebpush = require('web-push');
 const ece = require('http_ece');
 const CAST = { p_payload: '::jsonb', p_policy: '::jsonb', p_evidence: '::jsonb', p_session_expires_at: '::timestamptz', p_claim_token: '::uuid' };
 
-async function database({ push = true } = {}) {
+async function database({ push = true, openCount = true } = {}) {
   const db = new PGlite();
   await db.exec(baseSql); await db.exec(push ? currentNotificationMigration : readFileSync(MIGRATION_FILE, 'utf8')); await db.exec(testTypesSql);
+  if (push && openCount) await db.exec(openCountMigration);
   if (push) await db.exec(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES')`);
   return db;
 }
@@ -442,6 +443,28 @@ test('01B-TEST: push off / not configured -> no test send', async () => {
   } finally { await db.close(); }
 });
 
+// 09-STATUS: the payload badge is the open count; read events still count; without the migration the
+// claim has no openCount and the badge is null (the device icon badge is left as is, never the unread count).
+test('sender badge: open count (read open events included); null without the 09-STATUS migration', () => withEnv(PUSH_ON, async () => {
+  for (const openCount of [true, false]) {
+    const db = await database({ openCount });
+    try {
+      const a = harness(db);
+      await enablePushPolicy(db);
+      const ko = device();
+      a.login(U.staffBar, 'staff'); assert.equal((await a.register(ko, 'ko')).status, 200);
+      a.respond(() => ({ statusCode: 201 }));
+      const first = await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'b:1', titleKo: 'x', titleVi: 'x' });
+      await a.flushAfter();
+      await execRpc(db, 'notification_mark_read_v1', { p_actor_user_id: U.staffBar, p_notification_id: first.id });
+      await a.server.upsertNotification({ typeCode: 'system.test_all', dedupeKey: 'b:2', titleKo: 'x', titleVi: 'x' });
+      await a.flushAfter();
+      assert.equal(a.sent.length, 2);
+      assert.deepEqual(a.sent.map(s => s.plain.badge), openCount ? [1, 2] : [null, null], `openCount migration ${openCount}`);
+    } finally { await db.close(); }
+  }
+}));
+
 test('sender: event -> after() -> encrypted generic payload; TTL/Topic/Urgency; business result independent of push', () => withEnv(PUSH_ON, async () => {
   const db = await database();
   try {
@@ -472,7 +495,7 @@ test('sender: event -> after() -> encrypted generic payload; TTL/Topic/Urgency; 
     }
     const bodies = a.sent.map(s => s.plain.body);
     assert.ok(bodies.some(b => b.startsWith('새 업무 알림')) && bodies.some(b => b.startsWith('Có thông báo')), 'KO and VI per device');
-    assert.equal(a.sent[0].plain.badge, 1, 'badge = existing unread count');
+    assert.equal(a.sent[0].plain.badge, 1, 'badge = visible unresolved (open) count (09-STATUS)');
     const statuses = await rows(db, 'select status, attempt_count a, last_http_status h from notification_private.push_deliveries order by id');
     assert.ok(statuses.every(s => s.status === 'accepted' && s.a === 1 && s.h === 201));
     const leaked = logs.join('\n');

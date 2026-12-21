@@ -46,10 +46,10 @@ async function fetchPage(filter: NotificationFilter, before: number | null, sign
   return { kind: "ok", items: json.items as NotificationItem[], nextBeforeId: (json.nextBeforeId as number | null) ?? null };
 }
 
-// 09-B-2 tabs. "All" is every UNRESOLVED notification: it reuses the server "open" filter, so paging
-// and the list are exactly the server's (no client-side post-filtering). The API/RPC keep all four
-// filters (all, unread, open, resolved); only the tab list changed.
-const HISTORY_TABS = ["open", "unread", "resolved"] as const satisfies readonly NotificationFilter[];
+// 09-STATUS tabs: All (every visible notification, open and resolved), Unresolved (default) and Resolved,
+// each one server filter, so paging and the list are exactly the server's (no client-side post-filtering).
+// The API/RPC keep all four filters (all, unread, open, resolved); the unread tab is no longer shown.
+const HISTORY_TABS = ["all", "open", "resolved"] as const satisfies readonly NotificationFilter[];
 
 // 09-B-1: importance is the icon tile's colour (no separate severity row); resolved items are muted.
 const severityTone = {
@@ -151,7 +151,7 @@ function NotificationHistory() {
   const [state, setState] = useState<LoadState>("loading");
   const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [busyId, setBusyId] = useState<number | "all" | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
   const [actionError, setActionError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
@@ -290,52 +290,31 @@ function NotificationHistory() {
     return response.ok && json?.ok === true && json.available === true ? json : null;
   }
 
-  async function markRead(item: NotificationItem) {
-    if (item.readAt || busyId) return true;
-    setBusyId(item.id);
-    setActionError("");
+  /**
+   * 09-STATUS: opening a work screen still records the existing per-account read (compatibility and
+   * history), but read state is no longer shown and never changes the badge (which counts unresolved
+   * notifications), so a failed read neither blocks the move nor shows an error.
+   */
+  async function recordOpened(item: NotificationItem) {
+    if (item.readAt) return;
     try {
       const json = await postRead({ id: item.id });
-      if (!json) { setActionError(t.actionFailed); return false; }
-      const readAt = (json.item as NotificationItem | undefined)?.readAt ?? new Date().toISOString();
-      setItems((current) => filter === "unread"
-        ? current.filter((entry) => entry.id !== item.id)
-        : current.map((entry) => (entry.id === item.id ? { ...entry, readAt } : entry)));
-      announceNotificationsChanged();
-      return true;
-    } catch {
-      setActionError(t.actionFailed);
-      return false;
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function markAll() {
-    const upToId = items.reduce((max, item) => Math.max(max, item.id), 0);
-    if (!upToId || busyId) return;
-    setBusyId("all");
-    setActionError("");
-    try {
-      const json = await postRead({ all: true, upToId });
-      if (!json) { setActionError(t.actionFailed); return; }
-      announceNotificationsChanged();
-      if (mounted.current) await reloadLoaded(filter);
-    } catch {
-      setActionError(t.actionFailed);
-    } finally {
-      setBusyId(null);
-    }
+      const readAt = (json?.item as NotificationItem | undefined)?.readAt;
+      if (readAt) setItems((current) => current.map((entry) => (entry.id === item.id ? { ...entry, readAt } : entry)));
+    } catch { /* history only */ }
   }
 
   async function openItem(item: NotificationItem) {
-    if (!isSafeInternalHref(item.href)) return;
+    if (!isSafeInternalHref(item.href) || busyId !== null) return;
     const userKey = readCachedUserKey();
-    await markRead(item);
+    setBusyId(item.id);
+    try {
+      await recordOpened(item);
+    } finally {
+      if (mounted.current) setBusyId(null);
+    }
     if (mounted.current && readCachedUserKey() === userKey) router.push(item.href);
   }
-
-  const hasUnread = items.some((item) => !item.readAt);
 
   return (
     <>
@@ -350,11 +329,6 @@ function NotificationHistory() {
               disabled={refreshing || busyId !== null}
               onClick={() => void refreshNotificationSummary("manual")}
             />
-          ) : null}
-          {state === "ready" && hasUnread ? (
-            <button type="button" style={styles.secondaryButton} disabled={busyId !== null} onClick={markAll}>
-              {t.markAllRead}
-            </button>
           ) : null}
         </div>
       </div>
@@ -391,7 +365,6 @@ function NotificationHistory() {
       {state === "ready" && items.length > 0 ? (
         <ul style={styles.list}>
           {items.map((item) => {
-            const unread = !item.readAt;
             const title = lang === "vi" ? item.titleVi : item.titleKo;
             const card = notificationCardText(item, lang);
             const canOpen = isSafeInternalHref(item.href);
@@ -399,7 +372,7 @@ function NotificationHistory() {
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
-              <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={unread ? "unread" : "read"}
+              <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
                 data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null) }}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
@@ -409,20 +382,12 @@ function NotificationHistory() {
                 </div>
                 <div style={styles.content}>
                   <div style={styles.topRow}>
-                    <div data-notification-title style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 650, color: resolved ? "#475569" : "#111827" }}>
-                      {unread ? <span style={styles.unreadDot} role="img" aria-label={t.unread} title={t.unread} /> : null}
+                    <div data-notification-title style={{ ...styles.itemTitle, color: resolved ? "#475569" : "#111827" }}>
                       {card.label}
                     </div>
                     <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
                   </div>
-                  {card.detail || unread ? <div style={styles.bottomRow}>
-                    <div data-notification-detail style={styles.detail}>{card.detail}</div>
-                    {unread ? (
-                      <button type="button" style={styles.readButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
-                        {t.markRead}
-                      </button>
-                    ) : null}
-                  </div> : null}
+                  {card.detail ? <div data-notification-detail style={styles.detail}>{card.detail}</div> : null}
                 </div>
                 {canOpen ? (
                   <button type="button" style={styles.openButton} aria-label={`${t.open}: ${title}`} title={t.open}
@@ -485,20 +450,12 @@ const styles = {
   content: { flex: 1, minWidth: 0, paddingTop: 2 },
   topRow: { display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 },
   // keep-all: Korean breaks between words; overflowWrap still breaks any over-long token (no clipping).
-  itemTitle: { flex: 1, minWidth: 0, fontSize: 14.5, lineHeight: 1.3, wordBreak: "keep-all", overflowWrap: "anywhere" },
-  unreadDot: {
-    display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#ef4444",
-    marginRight: 6, verticalAlign: "middle", position: "relative", top: -1,
-  },
+  // 09-STATUS: one weight for every card (read state is not shown).
+  itemTitle: { flex: 1, minWidth: 0, fontSize: 14.5, fontWeight: 750, lineHeight: 1.3, wordBreak: "keep-all", overflowWrap: "anywhere" },
   time: { flex: "none", fontSize: 12, color: "#64748b", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
-  bottomRow: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, marginTop: 2 },
   detail: {
-    flex: 1, minWidth: 0, fontSize: 13, color: "#374151", lineHeight: 1.4,
+    minWidth: 0, marginTop: 2, fontSize: 13, color: "#374151", lineHeight: 1.4,
     whiteSpace: "pre-line", wordBreak: "keep-all", overflowWrap: "anywhere",
-  },
-  readButton: {
-    flex: "none", border: 0, borderRadius: 8, padding: "2px 6px", minHeight: 26,
-    background: "transparent", color: "#1e293b", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap",
   },
   openButton: {
     flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",

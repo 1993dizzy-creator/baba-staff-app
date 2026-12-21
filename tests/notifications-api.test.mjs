@@ -8,7 +8,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { loadTs, authHarness, nextMock } from './helpers/sales-auth-harness.mjs';
-import { baseSql, currentNotificationMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
+import { baseSql, currentNotificationMigration, openCountMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
 import * as rules from '../lib/notifications/rules.ts';
 
@@ -236,4 +236,40 @@ test('server-internal writer validates before the DB; no browser route can creat
     const offenders = files.filter(f => /\.(ts|tsx)$/.test(f) && /notification_upsert_v[12]|notification_resolve_v1|upsertNotification|resolveNotification/.test(readFileSync(f, 'utf8')));
     assert.deepEqual(offenders, []);
   } finally { await db.close(); }
+}));
+
+// 09-STATUS: one summary request = one RPC. openCount is added only when the DB returns it; the old
+// keys keep their meaning; reading does not change openCount, resolving does.
+test('summary: openCount (unresolved) next to the unchanged unreadCount, one RPC, before/after the migration', () => withSecret(async () => {
+  const before = await database();
+  const after = await database();
+  await after.exec(openCountMigration);
+  try {
+    for (const db of [before, after]) {
+      await execRpc(db, 'notification_policy_update_v1', { p_actor_user_id: U.owner, p_type_code: 'system.test_all', p_expected_revision: 1,
+        p_policy: { enabled: true, inAppEnabled: true, rules: { groups: [{ roles: ['staff'] }] } } });
+    }
+    const a = harness(before);
+    a.login(U.staffBar, 'staff');
+    await seed(before, 'x:1');
+    assert.deepEqual((await a.send('summary', 'GET')).body, { ok: true, available: true, unreadCount: 1, capped: false }, 'not applied: no openCount key');
+
+    const b = harness(after);
+    b.login(U.staffBar, 'staff');
+    const one = await seed(after, 'x:1'); await seed(after, 'x:2'); const three = await seed(after, 'x:3');
+    const summary = await b.send('summary', 'GET');
+    assert.deepEqual(summary.body, { ok: true, available: true, unreadCount: 3, capped: false, openCount: 3, openCapped: false });
+    assert.deepEqual(b.calls, ['notification_unread_count_v1'], 'one RPC per summary request');
+    assert.equal((await b.send('read', 'POST', { body: { id: one.id } })).status, 200);
+    assert.deepEqual((await b.send('summary', 'GET')).body, { ok: true, available: true, unreadCount: 2, capped: false, openCount: 3, openCapped: false },
+      'reading changes unreadCount only');
+    await execRpc(after, 'notification_resolve_v1', { p_notification_id: three.id, p_type_code: 'system.test_all', p_dedupe_key: 'x:3', p_reason: 'business_resolved' });
+    assert.deepEqual((await b.send('summary', 'GET')).body, { ok: true, available: true, unreadCount: 2, capped: false, openCount: 2, openCapped: false },
+      'a resolved (still unread) event leaves the open count');
+    // Other account: own read history, same visibility rules.
+    b.login(U.staffHall, 'staff');
+    assert.deepEqual((await b.send('summary', 'GET')).body, { ok: true, available: true, unreadCount: 3, capped: false, openCount: 2, openCapped: false });
+    b.setMode('error');
+    assert.equal((await b.send('summary', 'GET')).status, 503, 'a failure is never a 0 count');
+  } finally { await before.close(); await after.close(); }
 }));
