@@ -34,7 +34,7 @@ function load(states, updates = []) {
   new Function('require', 'module', 'exports', code)(name => ({
     react, 'react/jsx-runtime': jsxRuntime,
     'react-dom': { createPortal: node => node },
-    '@/lib/common/business-time': { getBusinessDate: () => '2026-09-25' },
+    '@/lib/common/business-time': { ...createRequire(import.meta.url)('../lib/common/business-time.ts'), getBusinessDate: () => '2026-09-25' },
     '@/components/bar/keeping/KeepingUi': { BarField: Field, BarSheet: Sheet, keepingInputStyle: {}, primaryButtonStyle: {}, secondaryButtonStyle: {} },
     './entries.module.css': { __esModule: true, default: classNames },
     '@/lib/ledger/payable-display-groups': displayGroups,

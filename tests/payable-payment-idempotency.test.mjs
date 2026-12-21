@@ -4,10 +4,21 @@ import test from 'node:test';
 import {readFileSync,existsSync} from 'node:fs';
 import ts from 'typescript';
 import {sendPayablePayment,pendingPayablePayment} from '../lib/ledger/payable-payment-client.ts';
+import {getBusinessDate,payablePaymentOccurredAt} from '../lib/common/business-time.ts';
 const memory=()=>{const data=new Map();return{getItem:k=>data.get(k)??null,setItem:(k,v)=>data.set(k,v),removeItem:k=>data.delete(k)}};
 function reset(){globalThis.localStorage=memory();localStorage.setItem('baba_user',JSON.stringify({id:2}));globalThis.sessionStorage=memory();globalThis.window=new EventTarget();}
 const body={partyId:10,fundAccountId:1,occurredAt:'2026-10-05T12:00:00+07:00',amount:1000,allocations:[{payableId:7,allocatedAmount:1000}],memo:null};
 const success=()=>Response.json({ok:true,result:{status:'paid',paymentTransactionId:1}},{status:201});
+test('fixed payment occurrence preserves seconds, noon fallback, valid calendar dates and the 03:00 ICT boundary',()=>{
+ assert.equal(payablePaymentOccurredAt('2026-12-18','18:22:49'),'2026-12-18T18:22:49+07:00');
+ assert.equal(payablePaymentOccurredAt('2026-12-18','18:22'),'2026-12-18T18:22:00+07:00');
+ assert.equal(payablePaymentOccurredAt('2026-12-18',''),'2026-12-18T12:00:00+07:00');
+ for(const [date,time] of [['2026-02-29',''],['2028-02-30',''],['2026-13-01',''],['',''],['2026-12-18','24:00'],
+  ['2026-12-18','18:22:60'],['2026-12-18','18:22:49:00'],['2026-12-18',' ']]) assert.equal(payablePaymentOccurredAt(date,time),null);
+ assert.equal(payablePaymentOccurredAt('2028-02-29',''),'2028-02-29T12:00:00+07:00');
+ assert.equal(getBusinessDate(new Date(payablePaymentOccurredAt('2026-12-18','02:59:59'))),'2026-12-17');
+ assert.equal(getBusinessDate(new Date(payablePaymentOccurredAt('2026-12-18','03:00:00'))),'2026-12-18');
+});
 test('client: double click shares attempt, network loss reuses key, altered payload blocked, distinct normal attempt gets a new key',async()=>{
  reset();const posts=[];let resolve;globalThis.fetch=async(_url,init)=>{posts.push(JSON.parse(init.body));return new Promise(r=>resolve=r)};
  const a=sendPayablePayment(body,async()=>{}),b=sendPayablePayment(body,async()=>{});assert.equal(a,b);assert.equal(posts.length,1);resolve(success());await a;assert.equal(pendingPayablePayment(10),null);
@@ -64,11 +75,49 @@ test('fixed requests fail closed on invalid input, pending mismatch, and stale r
  assert.deepEqual(pendingPayablePayment(10), pending);
  assert.equal(posts.length, 1);
 
- const equivalentBody = { ...body, occurredAt: '2026-10-05T05:00:00Z', memo: '  ' };
- await sendPayablePayment(equivalentBody, confirmed, { requestId: key });
- assert.deepEqual(posts, [{ ...body, requestId: key }, { ...equivalentBody, requestId: key }]);
- await assert.rejects(sendPayablePayment(body, confirmed, { requestId: key, recover: true }), /PAYMENT_REQUEST_PENDING/);
- assert.equal(posts.length, 2);
+ const client=await import('../lib/ledger/payable-payment-client.ts?fixed-reload=1');
+ await assert.rejects(client.sendPayablePayment(body, confirmed, { requestId: key, recover: true, reconciled: true }), /PAYMENT_REQUEST_PENDING/);
+ await assert.rejects(client.sendPayablePayment(body, confirmed, { requestId: key }), /PAYMENT_REQUEST_PENDING/);
+ assert.deepEqual(posts, [{ ...body, requestId: key }]);
+ localStorage.setItem('baba_user',JSON.stringify({id:3}));
+ assert.equal(client.pendingPayablePayment(10),null);
+ localStorage.setItem('baba_user',JSON.stringify({id:2}));
+ assert.deepEqual(client.pendingPayablePayment(10),pending);
+ await sendPayablePayment({ ...body, partyId: 11 }, confirmed);
+ assert.equal(posts[1].partyId,11);
+ assert.notEqual(posts[1].requestId,key);
+ const independentKey=crypto.randomUUID();
+ await sendPayablePayment({ ...body, partyId: 11 }, confirmed, { requestId: independentKey });
+ assert.equal(posts[2].requestId,independentKey);
+ assert.equal(pendingPayablePayment(11),null);
+ assert.deepEqual(pendingPayablePayment(10),pending);
+});
+test('legacy guarded records and network, HTTP and incomplete results hold fixed UUID without resubmission',async()=>{
+ for(const response of [
+  () => { throw Error('unknown network result'); },
+  () => Response.json({code:'FORBIDDEN'},{status:403}),
+  () => Response.json({code:'NOT_FOUND'},{status:404}),
+  () => Response.json({code:'PAYABLE_PAYMENT_FAILED'},{status:500}),
+  () => Response.json({code:'IDEMPOTENCY_STATE_INVALID'},{status:409}),
+  () => Response.json({code:'IDEMPOTENCY_CONFLICT'},{status:409}),
+  () => Response.json({ok:true,result:{}},{status:200}),
+ ]){
+  reset();
+  let requests=0;
+  globalThis.fetch=async()=>{requests++;return response();};
+  await assert.rejects(sendPayablePayment(body,async()=>{}, {requestId:key}));
+  const pending=pendingPayablePayment(10);
+  assert.deepEqual(pending,{requestId:key,body,fixedRequestId:true});
+  await assert.rejects(sendPayablePayment(body,async()=>{}, {requestId:key,recover:true}), /PAYMENT_REQUEST_PENDING/);
+  assert.equal(requests,1);
+  assert.deepEqual(pendingPayablePayment(10),pending);
+ }
+ reset();
+ const pending={requestId:key,body,requireReconciliation:true};
+ sessionStorage.setItem('ledger-payable-payment:2:10',JSON.stringify(pending));
+ globalThis.fetch=async()=>assert.fail('Legacy guarded request must stay held');
+ await assert.rejects(sendPayablePayment(body, async()=>{}, { requestId: key, recover: true }), /PAYMENT_REQUEST_PENDING/);
+ assert.deepEqual(pendingPayablePayment(10),pending);
 });
 const req=(b,headers={})=>new Request('http://localhost/api/admin/ledger/payables/pay',{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(b)});
 test('API: keyless legacy request fails closed without RPC; invalid or mismatched keys rejected',async()=>{

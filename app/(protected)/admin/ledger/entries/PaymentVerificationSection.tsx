@@ -3,11 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BarField, BarSheet, keepingInputStyle, primaryButtonStyle, secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
-import { getBusinessDate } from "@/lib/common/business-time";
+import { getBusinessDate, payablePaymentOccurredAt } from "@/lib/common/business-time";
 import { groupVerificationItemsByParty, planVerificationDatePayment } from "@/lib/ledger/payable-display-groups";
 import styles from "./entries.module.css";
 import {
-  normalizePayableRequestId, payableReconciliationParties, pendingPayablePayment, sendPayablePayment,
+  normalizePayableRequestId, payableReconciliationParties, pendingPayablePayment, requiresPayablePaymentReconciliation, sendPayablePayment,
   subscribePayablePayment, type PayablePaymentBody,
 } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
@@ -66,7 +66,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   // Unused prepayments by party, read when the sheet is opened (a click, never an effect); one idempotency key per started target.
   const [prepayments, setPrepayments] = useState<UnusedPrepayment[]>([]);
   const [prepayRequestId, setPrepayRequestId] = useState(() => crypto.randomUUID());
-  const [time, setTime] = useState("12:00");
+  const [time, setTime] = useState("");
   const [fixedRequestEnabled, setFixedRequestEnabled] = useState(false);
   const [requestIdInput, setRequestIdInput] = useState("");
   const [review, setReview] = useState<{ requestId: string; body: PayablePaymentBody } | null>(null);
@@ -105,9 +105,9 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   const fixedMode = fixedRequestEnabled && !usePrepayment;
   const requestId = normalizePayableRequestId(requestIdInput);
   const account = accounts.find(row => String(row.id) === accountId);
-  const paymentTime = fixedMode ? time : "12:00";
-  const body: PayablePaymentBody | null = payment && account && date && paymentTime ? {
-    partyId: payment.partyId, fundAccountId: account.id, occurredAt: `${date}T${paymentTime}:00+07:00`,
+  const occurredAt = payablePaymentOccurredAt(date, fixedMode ? time : "");
+  const body: PayablePaymentBody | null = payment && account && occurredAt ? {
+    partyId: payment.partyId, fundAccountId: account.id, occurredAt,
     amount: payment.amount, allocations: payment.allocations, memo: memo || null,
   } : null;
   const reviewed = fixedMode && review?.requestId === requestId && JSON.stringify(review.body) === JSON.stringify(body)
@@ -128,7 +128,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
 
   function start(target: PaymentTarget) {
     setSelected(target); setAmount(target.bulk ? "" : String(target.items[0].remainingAmount)); setAccountId(""); setDate(getBusinessDate()); setMemo(""); setError("");
-    setTime("12:00"); setFixedRequestEnabled(false); setRequestIdInput(""); setReview(null);
+    setTime(""); setFixedRequestEnabled(false); setRequestIdInput(""); setReview(null);
     setPrepayRequestId(crypto.randomUUID());
   }
 
@@ -137,7 +137,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
     setBusy(true); setError("");
     try {
       if (usePrepayment) {
-        if (pendingPayablePayment(payment.partyId)?.requireReconciliation) throw new Error("PAYMENT_REQUEST_PENDING");
+        if (requiresPayablePaymentReconciliation(pendingPayablePayment(payment.partyId))) throw new Error("PAYMENT_REQUEST_PENDING");
         const plan = planPrepaymentApplication(partyPrepayments, payment.allocations);
         if ("error" in plan) throw new Error("PREPAYMENT_INSUFFICIENT");
         const response = await fetch("/api/admin/ledger/prepayments/apply", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -149,7 +149,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
       }
       if (!body) return;
       await sendPayablePayment(reviewed?.body ?? body, onPaid,
-        reviewed ? { requestId: reviewed.requestId, requireReconciliation: true } : undefined);
+        reviewed ? { requestId: reviewed.requestId } : undefined);
       setSelected(null);
     } catch (cause) {
       setError((cause as Error).message || "PAYMENT_FAILED");
@@ -206,8 +206,11 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
               }} /> {vi ? "Dùng UUID đã xác định" : "사전에 확정한 UUID 사용"}
             </label>
             {fixedMode ? <div className={styles.paymentInfoFields}>
-              <BarField label={vi ? "Thời gian thanh toán" : "지급시각"} required compact>
-                {({ id }) => <input id={id} type="time" value={time} disabled={busy}
+              <BarField label={vi ? "Thời gian thanh toán" : "지급시각"} compact
+                help={vi ? "HH:mm hoặc HH:mm:ss. Bỏ trống nếu không rõ để ghi sổ lúc 12:00:00."
+                  : "HH:mm 또는 HH:mm:ss. 시각을 모르면 비워 두세요. 장부에는 12:00:00으로 기록됩니다."}>
+                {({ id, describedBy }) => <input id={id} type="text" value={time} disabled={busy}
+                  placeholder="HH:mm:ss" aria-describedby={describedBy} aria-invalid={!!time && !occurredAt}
                   onChange={event => { setTime(event.target.value); setReview(null); }} style={keepingInputStyle} />}
               </BarField>
               <BarField label="UUID" required compact help={!requestId ? payablePaymentErrorMessage("INVALID_REQUEST_ID", vi) : undefined}>

@@ -6,6 +6,9 @@ export type PayablePaymentBody = {
 export type PendingPayablePayment = {
   requestId: string; body: PayablePaymentBody; fixedRequestId?: true; requireReconciliation?: true;
 };
+export function requiresPayablePaymentReconciliation(pending: PendingPayablePayment | null): boolean {
+  return pending?.fixedRequestId === true || pending?.requireReconciliation === true;
+}
 const changedEvent = "ledger-payable-payment-changed";
 const running = new Map<string, Promise<void>>();
 // Only V2 business validation results prove this key has no successful payment.
@@ -37,24 +40,35 @@ export function payableReconciliationParties(): number[] {
   const prefix = storagePrefix();
   return Object.keys(sessionStorage).filter(key => key.startsWith(prefix))
     .map(key => Number(key.slice(prefix.length)))
-    .filter(partyId => Number.isSafeInteger(partyId) && partyId > 0 && pendingPayablePayment(partyId)?.requireReconciliation);
+    .filter(partyId => Number.isSafeInteger(partyId) && partyId > 0 && requiresPayablePaymentReconciliation(pendingPayablePayment(partyId)));
 }
 function changed() { window.dispatchEvent(new Event(changedEvent)); }
 export function subscribePayablePayment(listener: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === "baba_user" || event.key === null) listener();
+  };
   window.addEventListener(changedEvent, listener);
-  return () => window.removeEventListener(changedEvent, listener);
+  window.addEventListener("baba_user_updated", listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(changedEvent, listener);
+    window.removeEventListener("baba_user_updated", listener);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 export function sendPayablePayment(
   body: PayablePaymentBody,
   onConfirmed: () => Promise<void>,
-  options?: { requestId: string; recover?: true; requireReconciliation?: true; reconciled?: true },
+  options?: { requestId: string; recover?: true },
 ): Promise<void> {
   const requestId = options && normalizePayableRequestId(options.requestId);
   if (options && !requestId) return Promise.reject(new Error("INVALID_REQUEST_ID"));
   const key = storageKey(body.partyId);
   const pending = pendingPayablePayment(body.partyId);
   if (options?.recover && !pending) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
-  if (pending?.requireReconciliation && !(options?.recover && options.reconciled)) {
+  // The API cannot currently read back the exact fixed request under the app role.
+  // Legacy and new fixed requests stay held after an uncertain response.
+  if (requiresPayablePaymentReconciliation(pending)) {
     return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
   }
   if (pending && (
@@ -65,7 +79,7 @@ export function sendPayablePayment(
   if (active) return active;
   const attempt: PendingPayablePayment = pending ?? {
     requestId: requestId || crypto.randomUUID(), body,
-    ...(requestId && { fixedRequestId: true, requireReconciliation: options?.requireReconciliation }),
+    ...(requestId && { fixedRequestId: true }),
   };
   // Storage failure prevents sending: losing the key would make retry unsafe.
   if (!pending) sessionStorage.setItem(key, JSON.stringify(attempt));
@@ -83,7 +97,9 @@ export function sendPayablePayment(
       throw new Error(result.code || "PAYMENT_FAILED");
     }
     if (!result.ok || result.result?.status !== "paid") throw new Error("PAYMENT_RESULT_UNCERTAIN");
+    if (storageKey(body.partyId) !== key) throw new Error("PAYMENT_SESSION_REQUIRED");
     await onConfirmed(); // Retain the key if refreshing displayed balances fails.
+    if (storageKey(body.partyId) !== key) throw new Error("PAYMENT_SESSION_REQUIRED");
     sessionStorage.removeItem(key);
   })().finally(() => { running.delete(key); changed(); });
   running.set(key, work);

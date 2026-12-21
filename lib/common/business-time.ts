@@ -3,6 +3,16 @@ export const BUSINESS_TIMEZONE_OFFSET = "+07:00";
 export const BUSINESS_DAY_START_HOUR = 16;
 export const BUSINESS_DAY_END_HOUR = 3;
 
+export function payablePaymentOccurredAt(date: string, time: string): string | null {
+  if (!/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const calendarDate = new Date(`${date}T00:00:00Z`);
+  if (!Number.isFinite(calendarDate.getTime()) || calendarDate.toISOString().slice(0, 10) !== date) return null;
+
+  const localTime = time || "12:00:00";
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(localTime)) return null;
+  return `${date}T${localTime.length === 5 ? localTime + ":00" : localTime}${BUSINESS_TIMEZONE_OFFSET}`;
+}
+
 type VietnamDateParts = {
   year: number;
   month: number;

@@ -35,9 +35,13 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
   await page.clock.setFixedTime(new Date('2026-10-18T06:00:00Z'));
   await context.addCookies([{url:base,name:'baba_session',value:createServerSessionToken(2),httpOnly:true}]);
   const user={id:2,name:'QA',role:'owner',language:lang};await page.addInitScript(user=>localStorage.setItem('baba_user',JSON.stringify(user)),user);
-  const posts=[],errors=[];let loseResponse=true,legacyRequest=!fixed;page.on('pageerror',e=>errors.push(e.message));
+  const posts=[],errors=[];let loseResponse=true,legacyRequest=!fixed,statusReads=0;page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/**',async route=>{
    const r=route.request(),path=new URL(r.url()).pathname;
+   if(r.method()==='GET'&&path==='/api/admin/ledger/payables/pay'){
+    statusReads++;
+    await route.fulfill({status:405,json:{ok:false}});return;
+   }
    if(r.method()!=='GET'){
     if(path!=='/api/admin/ledger/payables/pay'){await route.fulfill({status:403,json:{ok:false}});return;}
     const b=r.postDataJSON();
@@ -104,7 +108,7 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    assert.equal(await details.getAttribute('open'),null);
    await details.locator('summary').click();
    await details.getByRole('checkbox').check();
-   await info.locator('input[type="time"]').fill('04:10');
+   const time=info.getByPlaceholder('HH:mm:ss');
    const reviewButton=details.getByRole('button',{name:lang==='ko'?'지급 내용 확인':'Kiểm tra nội dung thanh toán',exact:true});
    assert.equal(await submit.isDisabled(),true);
    assert.equal(await reviewButton.isDisabled(),true);
@@ -117,6 +121,22 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    await reviewButton.click();
    const preview=info.locator(verification?'#verification-payment-review':'#payable-review-heading').locator('..');
    await preview.waitFor();
+   assert.ok((await preview.innerText()).includes('2026-10-18T12:00:00+07:00'));
+   await time.fill('25:61');
+   await preview.waitFor({state:'hidden'});
+   assert.equal(await reviewButton.isDisabled(),true);
+   assert.equal(await submit.isDisabled(),true);
+   await time.fill('18:22');
+   await reviewButton.click();
+   await preview.waitFor();
+   assert.ok((await preview.innerText()).includes('2026-10-18T18:22:00+07:00'));
+   const finalTime=lang==='vi'&&mobile?'':'18:22:49';
+   const occurredAt=`2026-10-18T${finalTime||'12:00:00'}+07:00`;
+   await time.fill(finalTime);
+   await preview.waitFor({state:'hidden'});
+   assert.equal(await submit.isDisabled(),true);
+   await reviewButton.click();
+   await preview.waitFor();
    await memo.fill('QA revised payment');
    await preview.waitFor({state:'hidden'});
    assert.equal(await submit.isDisabled(),true);
@@ -124,7 +144,7 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    await preview.waitFor();
    assert.equal(posts.length,0);
    const previewText=await preview.innerText();
-   for(const label of ['QA Supplier (#10)','(#1)','2026-10-18T04:10:00+07:00','QA revised payment',fixedId,'#'+payableId,'40.000,125']){
+   for(const label of ['QA Supplier (#10)','(#1)',occurredAt,'QA revised payment',fixedId,'#'+payableId,'40.000,125']){
     assert.ok(previewText.includes(label),`Missing ${label} in ${previewText}`);
    }
    if(bulk)assert.ok(previewText.includes('#'+secondPayableId));
@@ -138,19 +158,19 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
            (select count(*) from ledger_audit_logs)::int as audits`)).rows[0];
    const before=await totals();
    await submit.click();
-   const retryName=verification?(lang==='ko'?'같은 요청 다시 보내기':'Gửi lại cùng yêu cầu'):(lang==='ko'?'기존 요청 결과 확인':'Kiểm tra yêu cầu cũ');
    await dialog.getByRole('alert').waitFor();
    const allocations=[{payableId,allocatedAmount:originalAmount},...(bulk?[{payableId:secondPayableId,allocatedAmount:2000}]:[])];
-   assert.deepEqual(posts,[{partyId:10,fundAccountId:1,occurredAt:'2026-10-18T04:10:00+07:00',
+   assert.deepEqual(posts,[{partyId:10,fundAccountId:1,occurredAt,
     amount:originalAmount+(bulk?2000:0),allocations,memo:'QA revised payment',requestId:fixedId}]);
    const paid=await totals();
    for(const field of Object.keys(before))assert.equal(paid[field]-before[field],field==='allocations'?allocations.length:1,field);
    assert.equal(await remaining(),0);
-   if(verification){
-    await submit.click();
-    await dialog.getByRole('alert').waitFor();
-    assert.equal(posts.length,1);
-   }
+   const pending=await page.evaluate(()=>JSON.parse(sessionStorage.getItem('ledger-payable-payment:2:10')));
+   const { requestId,...sentBody }=posts[0];
+   assert.deepEqual(pending,{requestId,body:sentBody,fixedRequestId:true});
+   await submit.click();
+   await dialog.getByRole('alert').waitFor();
+   assert.equal(posts.length,1);
    await open();
    dialog=page.getByRole('dialog');
    if(!verification){
@@ -159,26 +179,22 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
     assert.equal(await dialog.locator('footer button').first().isDisabled(),true);
    }
    assert.equal(posts.length,1);
-   const retry=dialog.getByRole('button',{name:retryName,exact:true});
-   if(verification){
-    await retry.waitFor();
-    assert.equal(await retry.isDisabled(),true);
-    await dialog.locator('aside').getByRole('checkbox').check();
-   }
-   await retry.click();
-   await dialog.locator('aside [role="alert"]').waitFor();
-   assert.deepEqual(await totals(),paid);
-   if(verification){
-    assert.equal(await retry.isDisabled(),true);
-    await dialog.locator('aside').getByRole('checkbox').check();
-   }
-   await retry.click();
-   await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('ledger-payable-payment:')));
-   assert.deepEqual(posts,[posts[0],posts[0],posts[0]]);
+   const held=dialog.locator('aside').filter({hasText:fixedId});
+   await held.waitFor();
+   assert.ok((await held.innerText()).includes(occurredAt));
+   assert.equal(await held.getByRole('button').count(),0);
+   assert.equal(await held.getByRole('checkbox').count(),0);
+   await page.evaluate(()=>{localStorage.setItem('baba_user',JSON.stringify({id:31}));window.dispatchEvent(new Event('baba_user_updated'));});
+   await held.waitFor({state:'hidden'});
+   await page.evaluate(user=>{localStorage.setItem('baba_user',JSON.stringify(user));window.dispatchEvent(new Event('baba_user_updated'));},user);
+   await held.waitFor();
+   assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('ledger-payable-payment:2:10'))),pending);
+   assert.equal(posts.length,1);
+   assert.equal(statusReads,0);
    assert.deepEqual(await totals(),paid);
    assert.deepEqual(errors,[]);
    await context.close();
-   console.log('PASS',filename,'exact approval/UUID/zero invalid submissions/reload/permission/replay');
+   console.log('PASS',filename,'exact seconds/noon/invalid-input guard/UUID hold after lost response/no replay');
    continue;
   }
   let dialog=await fill();
