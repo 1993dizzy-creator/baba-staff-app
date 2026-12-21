@@ -50,7 +50,7 @@ const shortDate = (date: string) => date.slice(5).replace("-", "/");
 // /api/admin/ledger/payables/pay with explicit allocations only (never the party-wide
 // oldest-first mode, since this group mixes parties): one item, or one party's date group.
 export default function PaymentVerificationSection({ group: suppliedGroup, accounts, vi, canPay, onPaid }: {
-  group: VerificationGroup | null; accounts: Account[]; vi: boolean; canPay: boolean; onPaid: () => Promise<void>;
+  group: VerificationGroup | null; accounts: Account[]; vi: boolean; canPay: boolean; onPaid: (requirePayables?: boolean) => Promise<void>;
 }) {
   const group = suppliedGroup ?? emptyGroup;
   const [open, setOpen] = useState(false);
@@ -173,7 +173,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
           : (vi ? "Chỉ xem. Không thể ghi thanh toán cho tháng trước." : "조회만 가능합니다. 과거월은 결제를 기록할 수 없습니다.")}</p>
         {error ? <p className={styles.error} role="alert">{prepaymentMessage(error, vi) ?? payablePaymentErrorMessage(error,vi)}</p> : null}
         {error === "IDEMPOTENCY_KEY_REQUIRED" ? <PayablePaymentRefreshButton vi={vi}/> : null}
-        {canPay ? recoveryParties.map(partyId => <PayablePaymentRecovery key={partyId} partyId={partyId} vi={vi} accounts={accounts} onConfirmed={async () => { await onPaid(); setSelected(null); }} />) : null}
+        {canPay ? recoveryParties.map(partyId => <PayablePaymentRecovery key={partyId} partyId={partyId} vi={vi} accounts={accounts} onConfirmed={async requirePayables => { await onPaid(requirePayables); setSelected(null); }} />) : null}
         {selected ? <div className={styles.verificationForm}>
           {single ? <div className={styles.detailSummary}>
             <div className={styles.detailTop}><strong>{itemName(single)}</strong><span className={styles.detailStatus}>{vi ? "Thanh toán riêng" : "개별 결제"}</span></div>

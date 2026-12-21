@@ -12,13 +12,27 @@ const screenshots=process.env.QA_PAYMENT_SCREENSHOTS||'.local/payable-payment-id
 test('browser → real API handler → isolated DB → lost-response recovery; KO/VI desktop/mobile',{skip:!enabled},async()=>{
  const {chromium}=require(process.env.PLAYWRIGHT_MODULE_PATH),browser=await chromium.launch({headless:true,executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe'});
  const db=await database();await db.exec(readFileSync('supabase/migrations/202608210004_add_ledger_payable_payments.sql','utf8'));await db.exec(readFileSync('supabase/migrations/20261018105936_add_payable_payment_idempotency_v2.sql','utf8'));
- let denyActor=false,rpcCalls=0;
- const output=ts.transpileModule(readFileSync('app/api/admin/ledger/payables/pay/route.ts','utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,mod={exports:{}};
- new Function('require','module','exports',output)(name=>({
-  '@/lib/ledger/payable-payment-messages':{PAYMENT_REFRESH_MESSAGES},
-  '@/lib/ledger/server':{requireLedgerActor:async()=>denyActor?{actor:null,response:Response.json({ok:false,code:'FORBIDDEN'},{status:403})}:{actor:{id:2}},ledgerJson:(json,status=200)=>Response.json(json,{status})},
-  '@/lib/supabase/server':{supabaseServer:{rpc:async(name,p)=>{rpcCalls++;assert.equal(name,'ledger_pay_payables_v2');try{return{data:(await db.query('select ledger_pay_payables_v2($1,$2,$3,$4,$5,$6::jsonb,$7,$8) as result',[p.p_request_id,p.p_party_id,p.p_fund_account_id,p.p_occurred_at,p.p_amount,JSON.stringify(p.p_allocations),p.p_memo,p.p_actor_user_id])).rows[0].result,error:null}}catch(e){return{data:null,error:{code:e.code}}}}}}
- })[name],mod,mod.exports);
+ await db.exec(readFileSync('supabase/migrations/20261221160344_read_payable_payment_request_status.sql','utf8'));
+ let denyActor=false,rpcCalls=0,statusFault='';
+ function handler(path,expectedRpc){
+  const output=ts.transpileModule(readFileSync(path,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,mod={exports:{}};
+  new Function('require','module','exports',output)(name=>({
+   '@/lib/ledger/payable-payment-messages':{PAYMENT_REFRESH_MESSAGES},
+   '@/lib/ledger/server':{requireLedgerActor:async()=>denyActor?{actor:null,response:Response.json({ok:false,code:'FORBIDDEN'},{status:403,headers:{'Cache-Control':'no-store'}})}:{actor:{id:2}},ledgerJson:(json,status=200)=>Response.json(json,{status,headers:{'Cache-Control':'no-store'}})},
+   '@/lib/supabase/server':{supabaseServer:{rpc:async(name,p)=>{
+    assert.equal(name,expectedRpc);
+    if(name==='ledger_pay_payables_v2')rpcCalls++;
+    else if(statusFault==='missing')return{data:null,error:{code:'PGRST202'}};
+    try{return{data:(await db.query(`select ${expectedRpc}($1,$2,$3,$4,$5,$6::jsonb,$7,$8) as result`,
+     [p.p_request_id,p.p_party_id,p.p_fund_account_id,p.p_occurred_at,p.p_amount,JSON.stringify(p.p_allocations),
+      statusFault==='mismatch'&&name!== 'ledger_pay_payables_v2'?'mismatched memo':p.p_memo,p.p_actor_user_id])).rows[0].result,error:null}}
+    catch(e){return{data:null,error:{code:e.code}}}
+   }}}
+  })[name],mod,mod.exports);
+  return mod.exports.POST;
+ }
+ const postPayment=handler('app/api/admin/ledger/payables/pay/route.ts','ledger_pay_payables_v2');
+ const readStatus=handler('app/api/admin/ledger/payables/pay/status/route.ts','ledger_payable_payment_request_status_v1');
  mkdirSync(screenshots,{recursive:true});
  try{for(const lang of ['ko','vi'])for(const mobile of [false,true])for(const mode of ['partial','verification','fixed','verification-fixed-single','verification-fixed-bulk']){
   const verification=mode.startsWith('verification'),fixed=mode.includes('fixed'),bulk=mode.endsWith('bulk');
@@ -35,23 +49,28 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
   await page.clock.setFixedTime(new Date('2026-10-18T06:00:00Z'));
   await context.addCookies([{url:base,name:'baba_session',value:createServerSessionToken(2),httpOnly:true}]);
   const user={id:2,name:'QA',role:'owner',language:lang};await page.addInitScript(user=>localStorage.setItem('baba_user',JSON.stringify(user)),user);
-  const posts=[],errors=[];let loseResponse=true,legacyRequest=!fixed,statusReads=0;page.on('pageerror',e=>errors.push(e.message));
+  const posts=[],statusReads=[],errors=[];let loseResponse=true,legacyRequest=!fixed,failPayablesRefresh=false;page.on('pageerror',e=>errors.push(e.message));
   await page.route('**/api/**',async route=>{
    const r=route.request(),path=new URL(r.url()).pathname;
-   if(r.method()==='GET'&&path==='/api/admin/ledger/payables/pay'){
-    statusReads++;
-    await route.fulfill({status:405,json:{ok:false}});return;
+   if(path==='/api/admin/ledger/payables/pay/status'){
+    assert.equal(r.method(),'POST');
+    assert.equal(new URL(r.url()).search,'');
+    const b=r.postDataJSON();statusReads.push(b);
+    denyActor=statusFault==='forbidden';
+    const response=await readStatus(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}));denyActor=false;
+    assert.equal(response.headers.get('Cache-Control'),'no-store');
+    await route.fulfill({status:response.status,json:await response.json()});return;
    }
    if(r.method()!=='GET'){
     if(path!=='/api/admin/ledger/payables/pay'){await route.fulfill({status:403,json:{ok:false}});return;}
     const b=r.postDataJSON();
     if(legacyRequest){legacyRequest=false;const legacy={...b};delete legacy.requestId;
-     const countBefore=rpcCalls,response=await mod.exports.POST(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(legacy)})),json=await response.json();
+     const countBefore=rpcCalls,response=await postPayment(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(legacy)})),json=await response.json();
      assert.equal(response.status,428);assert.equal(json.action,'refresh');assert.equal(json.message[lang],PAYMENT_REFRESH_MESSAGES[lang]);assert.equal(rpcCalls,countBefore);
      await route.fulfill({status:428,json});return;
     }
     posts.push(b);denyActor=posts.length===2;
-    const response=await mod.exports.POST(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}));denyActor=false;
+    const response=await postPayment(new Request('http://localhost'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}));denyActor=false;
     if(loseResponse&&response.ok){loseResponse=false;await route.fulfill({status:504,json:{ok:false,code:'SIMULATED_LOST_RESPONSE_AFTER_COMMIT'}})}else await route.fulfill({status:response.status,json:await response.json()});return;
    }
    const left=await remaining(),summary={openingOutstanding:0,periodPurchases:originalAmount,periodPayments:originalAmount-left,closingOutstanding:left};
@@ -63,7 +82,10 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    let json={ok:true,data:[]};
    if(path==='/api/session')json={authenticated:true,user};
    else if(path==='/api/admin/ledger')json={ok:true,month:'2026-10',fundsView:{month:'2026-10',mode:'live',asOf:'2026-10-18'},summary:{income:0,salesIncome:0,otherIncome:0,receivedIncome:0,expense:40000,operatingProfit:-40000,paidExpense:40000-left,displayedExpense:40000,actualCashOutflow:40000-left,cardSettlementDifference:0,cardGrossSales:0,monthlySettledGross:0,actualCardDeposits:0,unsettledCardGross:0},accounts:[{id:1,code:'store_cash',type:'cash',display_name:'현금 / Tiền mặt',is_active:true,is_business_fund:true,balance:1000000,openingBalance:1000000,reserveTotal:0,availableBalance:1000000,reserves:[]}],categories:[],partners:[],entries:[]};
-   else if(path==='/api/admin/ledger/payables')json={ok:true,month:'2026-10',summary,parties:verification?[]:[party],payables:verification?[]:[row],totalOutstanding:verification?0:left,verification:{items:verificationItems,pendingCount:verificationItems.length,totalPending:verificationItems.reduce((sum,row)=>sum+row.remainingAmount,0)}};
+   else if(path==='/api/admin/ledger/payables'){
+    if(failPayablesRefresh){failPayablesRefresh=false;await route.fulfill({status:503,json:{ok:false}});return;}
+    json={ok:true,month:'2026-10',summary,parties:verification?[]:[party],payables:verification?[]:[row],totalOutstanding:verification?0:left,verification:{items:verificationItems,pendingCount:verificationItems.length,totalPending:verificationItems.reduce((sum,row)=>sum+row.remainingAmount,0)}};
+   }
    else if(path==='/api/admin/ledger/payables/10')json={ok:true,party:{id:10,name:'QA Supplier'},payables:[row],payments:[],totalOutstanding:left};
    else if(path==='/api/admin/ledger/month-close')json={ok:true,month:'2026-10',state:'open'};
    else if(path==='/api/admin/ledger/investments')json={ok:true,month:'2026-10',configured:false,periodNetChange:0};
@@ -182,7 +204,6 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    const held=dialog.locator('aside').filter({hasText:fixedId});
    await held.waitFor();
    assert.ok((await held.innerText()).includes(occurredAt));
-   assert.equal(await held.getByRole('button').count(),0);
    assert.equal(await held.getByRole('checkbox').count(),0);
    await page.evaluate(()=>{localStorage.setItem('baba_user',JSON.stringify({id:31}));window.dispatchEvent(new Event('baba_user_updated'));});
    await held.waitFor({state:'hidden'});
@@ -190,11 +211,34 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
    await held.waitFor();
    assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('ledger-payable-payment:2:10'))),pending);
    assert.equal(posts.length,1);
-   assert.equal(statusReads,0);
+   assert.equal(statusReads.length,0);
+   const statusName=lang==='ko'?'지급 상태 조회':'Tra cứu trạng thái thanh toán';
+   if(lang==='ko'&&!mobile&&mode==='fixed'){
+    for(const fault of ['missing','forbidden','mismatch']){
+     statusFault=fault;
+     await held.getByRole('button',{name:statusName}).click();
+     const message=fault==='mismatch'?'반영 여부가 확인되지 않아':'지급 상태를 조회하지 못했습니다.';
+     await held.getByText(message,{exact:false}).waitFor();
+     assert.equal(posts.length,1);
+     assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('ledger-payable-payment:2:10'))),pending);
+    }
+    statusFault='';
+    failPayablesRefresh=true;
+    const failedRefresh=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/admin/ledger/payables'&&response.status()===503);
+    await held.getByRole('button',{name:statusName}).click();
+    await failedRefresh;
+    await held.waitFor({state:'hidden'});
+    assert.deepEqual(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('ledger-payable-payment:2:10'))),pending);
+    await open();
+   }
+   await held.getByRole('button',{name:statusName}).click();
+   await page.waitForFunction(()=>!sessionStorage.getItem('ledger-payable-payment:2:10'));
+   assert.equal(posts.length,1);
+   assert.deepEqual(statusReads,Array(statusReads.length).fill(posts[0]));
    assert.deepEqual(await totals(),paid);
    assert.deepEqual(errors,[]);
    await context.close();
-   console.log('PASS',filename,'exact seconds/noon/invalid-input guard/UUID hold after lost response/no replay');
+   console.log('PASS',filename,'exact seconds/noon/UUID reconciliation through verified read/zero payment retries');
    continue;
   }
   let dialog=await fill();
@@ -222,6 +266,7 @@ test('browser → real API handler → isolated DB → lost-response recovery; K
   await page.waitForFunction(()=>!Object.keys(sessionStorage).some(k=>k.startsWith('ledger-payable-payment:')));
   assert.equal(posts.length,4);assert.notEqual(posts[3].requestId,key);assert.equal(await remaining(),38000);
   assert.equal(Number((await db.query('select count(*) from ledger_payable_allocations where payable_id=$1',[payableId])).rows[0].count),2);
+  assert.equal(statusReads.length,0);
   assert.deepEqual(errors,[]);await context.close();console.log('PASS',filename,'lost response/auth refusal/reload/same key/independent new payment/double click');
  }}finally{await browser.close();await db.close();}
 });

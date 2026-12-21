@@ -372,7 +372,7 @@ function LedgerEntriesContent() {
   }, [month, selected?.id, workScope]);
   useEffect(() => () => { editRefreshControllerRef.current?.abort(); }, []);
   const load = useCallback(
-    async (signal?: AbortSignal, { silent = false }: { silent?: boolean } = {}) => {
+    async (signal?: AbortSignal, { silent = false, requirePayables = false }: { silent?: boolean; requirePayables?: boolean } = {}) => {
       const requestedMonth = month;
       const requestedScope = readWorkBannerScope();
       if (!signal) refreshInventoryWork();
@@ -387,17 +387,19 @@ function LedgerEntriesContent() {
         setPayables(null);
         setInvestmentSummary(null);
         setAuxiliaryStatus({ month: requestedMonth, payables: "loading", investments: "loading" });
-        void (async () => {
+        const payablesRefresh = (async () => {
           try {
             const response = await fetch(`/api/admin/ledger/payables?month=${requestedMonth}`, { cache: "no-store", signal });
             const body = await response.json();
             if (!response.ok || body?.month !== requestedMonth) throw new Error("PAYABLES_LOAD_FAILED");
-            if (!current() || (requestedScope !== null && readWorkBannerScope() !== requestedScope)) return;
+            if (!current() || (requestedScope !== null && readWorkBannerScope() !== requestedScope)) return false;
             setPayables(body);
             setPayablesScope(requestedScope);
             setAuxiliaryStatus({ payables: "ready" });
+            return true;
           } catch {
             if (current() && (requestedScope === null || readWorkBannerScope() === requestedScope)) setAuxiliaryStatus({ payables: "error" });
+            return false;
           }
         })();
         void (async () => {
@@ -437,6 +439,7 @@ function LedgerEntriesContent() {
         });
         // Any applied reload (incl. after a save) makes cached investments stale.
         bumpInvestmentsVersion();
+        if (requirePayables && (!await payablesRefresh || !current() || readWorkBannerScope() !== requestedScope)) return null;
         return ledgerBody as LedgerData;
       } catch (cause) {
         if ((cause as Error).name !== "AbortError" && requestSequence === loadRequestSequenceRef.current)
@@ -1162,7 +1165,7 @@ function LedgerEntriesContent() {
                   accounts={businessAccounts}
                   vi={vi}
                   canPay={month === currentMonth()}
-                  onPaid={async () => { if (!await load()) throw new Error("PAYMENT_REFRESH_FAILED"); setNotice(vi ? "Đã ghi nhận thanh toán." : "결제를 기록했습니다."); }}
+                  onPaid={async (requirePayables) => { if (!await load(undefined, { requirePayables })) throw new Error("PAYMENT_REFRESH_FAILED"); setNotice(vi ? "Đã ghi nhận thanh toán." : "결제를 기록했습니다."); }}
                 /></div>
               {!payableDisplay.parties.length && !payableDisplay.other ? <p className={styles.payableEmpty}>{vi ? "Không có công nợ chưa thanh toán." : "미납금이 없습니다."}</p> : null}
               </>} </div> : null}
@@ -1598,7 +1601,7 @@ function LedgerEntriesContent() {
         {payableParty && data && payables?.month === month && payableParty.viewMonth === month &&
           (!payableParty.workScope || (payableParty.workScope === workScope && isAdmin())) ? (
           month === currentMonth()
-            ? <PayablePartySheet key={`${month}:${payableParty.partyId}`} lang={lang} party={payableParty} partyEmoji={ledgerPartyEmoji(partnerByLedgerParty.get(payableParty.partyId)?.emoji,payableParty.partnerType)} accounts={businessAccounts} onClose={() => setPayableParty(null)} onPaid={async () => { if (!await load()) throw new Error("PAYMENT_REFRESH_FAILED"); setPayableParty(null); setNotice(vi ? "Đã thanh toán các ngày đã chọn." : "선택 일자의 미납금을 결제했습니다."); }} />
+            ? <PayablePartySheet key={`${month}:${payableParty.partyId}`} lang={lang} party={payableParty} partyEmoji={ledgerPartyEmoji(partnerByLedgerParty.get(payableParty.partyId)?.emoji,payableParty.partnerType)} accounts={businessAccounts} onClose={() => setPayableParty(null)} onPaid={async (requirePayables) => { if (!await load(undefined, { requirePayables })) throw new Error("PAYMENT_REFRESH_FAILED"); setPayableParty(null); setNotice(vi ? "Đã thanh toán các ngày đã chọn." : "선택 일자의 미납금을 결제했습니다."); }} />
             : <HistoricalPayablePartySheet key={`${month}:${payableParty.partyId}`} lang={lang} month={month} party={payableParty} onClose={() => setPayableParty(null)} />
         ) : null}
       </main>
@@ -2255,7 +2258,7 @@ function HistoricalPayablePartySheet({lang,month,party,onClose}:{lang:"ko"|"vi";
 }
 
 function PayablePartySheet({ lang, party, partyEmoji, accounts, onClose, onPaid }: {
-  lang:"ko"|"vi"; party:PayableParty & {focusPeriodKey?:string}; partyEmoji:string; accounts:Account[]; onClose:()=>void; onPaid:()=>Promise<void>;
+  lang:"ko"|"vi"; party:PayableParty & {focusPeriodKey?:string}; partyEmoji:string; accounts:Account[]; onClose:()=>void; onPaid:(requirePayables?:boolean)=>Promise<void>;
 }) {
   const vi=lang==="vi", initial=localTime();
   const [detail,setDetail]=useState<PayableDetail|null>(null),[selectedDates,setSelectedDates]=useState<Set<string>>(()=>new Set()),[accountId,setAccountId]=useState(""),[date,setDate]=useState(initial.slice(0,10)),[time,setTime]=useState(initial.slice(11,16)),[memo,setMemo]=useState(""),[saving,setSaving]=useState(false),[error,setError]=useState("");

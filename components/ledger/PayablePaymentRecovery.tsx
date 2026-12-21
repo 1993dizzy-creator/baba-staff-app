@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
 import {
-  pendingPayablePayment, requiresPayablePaymentReconciliation, sendPayablePayment, subscribePayablePayment,
+  pendingPayablePayment, reconcileFixedPayablePayment, requiresPayablePaymentReconciliation, sendPayablePayment, subscribePayablePayment,
   type PendingPayablePayment,
 } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
@@ -12,11 +12,12 @@ export function PayablePaymentRefreshButton({ vi }: { vi: boolean }) {
 }
 
 export default function PayablePaymentRecovery({ partyId, vi, accounts, onConfirmed }: {
-  partyId: number; vi: boolean; accounts: { id: number; display_name: string }[]; onConfirmed: () => Promise<void>;
+  partyId: number; vi: boolean; accounts: { id: number; display_name: string }[]; onConfirmed: (requirePayables?: boolean) => Promise<void>;
 }) {
   const [pending, setPending] = useState<PendingPayablePayment | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [status, setStatus] = useState<{ pending: PendingPayablePayment; result: "unconfirmed" | "rejected" } | null>(null);
   useEffect(() => {
     const refresh = () => {
       try { setPending(pendingPayablePayment(partyId)); } catch { setPending(null); setError("PAYMENT_STORAGE_FAILED"); }
@@ -26,6 +27,17 @@ export default function PayablePaymentRecovery({ partyId, vi, accounts, onConfir
   }, [partyId]);
   if (!pending) return null;
   const needsReconciliation = requiresPayablePaymentReconciliation(pending);
+  const statusForPending = status?.pending === pending ? status.result : null;
+
+  async function checkStatus() {
+    if (!pending || busy || !needsReconciliation) return;
+    setBusy(true); setError(""); setStatus(null);
+    try {
+      const result = await reconcileFixedPayablePayment(pending, () => onConfirmed(true));
+      if (result !== "completed") setStatus({ pending, result });
+    } catch (cause) { setError((cause as Error).message || "PAYMENT_STATUS_UNAVAILABLE"); } finally { setBusy(false); }
+  }
+
   async function retry() {
     if (!pending || busy || needsReconciliation) return;
     setBusy(true); setError("");
@@ -42,8 +54,12 @@ export default function PayablePaymentRecovery({ partyId, vi, accounts, onConfir
       <ul>{pending.body.allocations.map(({ payableId, allocatedAmount }) =>
         <li key={payableId}>#{payableId} · {new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(allocatedAmount)}₫</li>
       )}</ul>
-      <p>{vi ? "Chưa thể xác minh kết quả theo UUID. Đã giữ nguyên yêu cầu và tạm dừng gửi lại."
-        : "UUID로 반영 결과를 확인할 수 없어 기존 요청을 보존하고 재전송을 보류했습니다."}</p>
+      {statusForPending ? <p>{statusForPending === "rejected"
+        ? (vi ? "Yêu cầu này đã bị từ chối. Yêu cầu gốc được giữ nguyên để đối soát." : "거절 결과가 저장된 요청입니다. 대조를 위해 원래 요청을 보존했습니다.")
+        : (vi ? "Chưa xác minh được kết quả. Yêu cầu gốc vẫn được giữ nguyên." : "반영 여부가 확인되지 않아 원래 요청을 보존했습니다.")}</p> : null}
+      <button type="button" disabled={busy} onClick={() => void checkStatus()} style={secondaryButtonStyle}>{busy
+        ? (vi ? "Đang tra cứu…" : "조회 중…")
+        : (vi ? "Tra cứu trạng thái thanh toán" : "지급 상태 조회")}</button>
     </> : <button type="button" disabled={busy} onClick={() => void retry()} style={secondaryButtonStyle}>{busy
       ? (vi ? "Đang kiểm tra…" : "확인 중…")
       : (vi ? "Kiểm tra yêu cầu cũ" : "기존 요청 결과 확인")}</button>}

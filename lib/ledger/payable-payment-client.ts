@@ -11,6 +11,7 @@ export function requiresPayablePaymentReconciliation(pending: PendingPayablePaym
 }
 const changedEvent = "ledger-payable-payment-changed";
 const running = new Map<string, Promise<void>>();
+const reconciling = new Set<string>();
 // Only V2 business validation results prove this key has no successful payment.
 // Authentication/API refusals can occur AFTER an earlier committed response was lost.
 const refusedPaymentCodes = new Set(["INVALID_AMOUNT", "INVALID_PARTY", "INVALID_ACCOUNT", "INVALID_ALLOCATIONS", "DUPLICATE_PAYABLE", "PAYABLE_PARTY_MISMATCH", "INVALID_ALLOCATION", "ALLOCATION_SUM_MISMATCH", "AMOUNT_EXCEEDS_OUTSTANDING", "ALREADY_PAID"]);
@@ -56,6 +57,45 @@ export function subscribePayablePayment(listener: () => void) {
     window.removeEventListener("storage", onStorage);
   };
 }
+export async function reconcileFixedPayablePayment(
+  displayed: PendingPayablePayment,
+  onConfirmed: () => Promise<void>,
+): Promise<"completed" | "unconfirmed" | "rejected"> {
+  const { partyId } = displayed.body;
+  const key = storageKey(partyId);
+  const stored = sessionStorage.getItem(key);
+  const pending = stored ? JSON.parse(stored) as PendingPayablePayment : null;
+  if (!pending || !requiresPayablePaymentReconciliation(pending)
+    || JSON.stringify(pending) !== JSON.stringify(displayed) || running.has(key) || reconciling.has(key)) {
+    throw new Error("PAYMENT_REQUEST_PENDING");
+  }
+  const assertCurrent = () => {
+    if (storageKey(partyId) !== key || sessionStorage.getItem(key) !== stored) throw new Error("PAYMENT_REQUEST_PENDING");
+  };
+
+  reconciling.add(key);
+  try {
+    const response = await fetch("/api/admin/ledger/payables/pay/status", {
+      method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...pending.body, requestId: pending.requestId }),
+    }).catch(() => { throw new Error("PAYMENT_STATUS_UNAVAILABLE"); });
+    const result = await response.json().catch(() => null);
+    assertCurrent();
+    if (!response.ok || !result?.ok) throw new Error("PAYMENT_STATUS_UNAVAILABLE");
+    if (result.status === "rejected") return "rejected";
+    if (result.status !== "completed" || typeof result.paymentTransactionId !== "string"
+      || !/^[1-9]\d*$/.test(result.paymentTransactionId)) return "unconfirmed";
+
+    try { await onConfirmed(); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); }
+    assertCurrent();
+    sessionStorage.removeItem(key);
+    changed();
+    return "completed";
+  } finally {
+    reconciling.delete(key);
+  }
+}
+
 export function sendPayablePayment(
   body: PayablePaymentBody,
   onConfirmed: () => Promise<void>,
@@ -66,8 +106,8 @@ export function sendPayablePayment(
   const key = storageKey(body.partyId);
   const pending = pendingPayablePayment(body.partyId);
   if (options?.recover && !pending) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
-  // The API cannot currently read back the exact fixed request under the app role.
-  // Legacy and new fixed requests stay held after an uncertain response.
+  // Hold fixed requests at the send boundary. Recovery validates a confirmed
+  // payment using only the status endpoint and never enters this payment path.
   if (requiresPayablePaymentReconciliation(pending)) {
     return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
   }
