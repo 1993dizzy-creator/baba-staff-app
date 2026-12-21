@@ -67,7 +67,9 @@ test('run: one absolute deadline from the request start covers the route, every 
   assert.deepEqual([run.pushed, run.pushDeferred], [2, 5]);
   assert.ok(clock.now <= deadlineAt, `${clock.now - deadlineAt}`);
   assert.equal(calls[0].args.p_types, null, 'crons ask for every type');
-  // The route took 24.5 s of a 25 s write budget: no pass starts at all (nothing is consumed or lost).
+  assert.equal(module.WORK_SYNC_LIMITS.writeTotalMs - 2_000 - module.WORK_SYNC_LIMITS.writeSyncMs >= PUSH_LIMITS.roundWorstMs, true,
+    'a write taking 2 s plus one full pass still leaves one worst-case push round');
+  // The route took nearly all of its budget: no pass starts at all (nothing is consumed or lost).
   clock.now = 2_000_000;
   const late = workModule({ clock, candidates: () => assert.fail('no pass'), sync: () => assert.fail('no sync') });
   const lateRun = await late.module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], deadlineAt: clock.now + 500, now: () => clock.now });

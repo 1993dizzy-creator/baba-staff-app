@@ -16,9 +16,14 @@ import { isWorkNotification } from "./types.ts";
 // undecided work, transitions and unsent deliveries stay for the next run or the common push recovery.
 
 export const WORK_SYNC_LIMITS = {
-  /** Whole invocation from the request start: route work + sync passes + push. */
+  /**
+   * Whole invocation from the request start: route work + sync passes + push. Writes: the same 30 s as
+   * the common push dispatch already runs after a response, so route work (~1-2 s) and one 3 s pass
+   * still leave one worst-case push round (PUSH_LIMITS.roundWorstMs, 22 s); otherwise deliveries wait
+   * for the common recovery (run from the notification summary refresh of an open app).
+   */
   cronTotalMs: 50_000,
-  writeTotalMs: 25_000,
+  writeTotalMs: 30_000,
   /** One synchronization pass. */
   cronSyncMs: 6_000,
   writeSyncMs: 3_000,
