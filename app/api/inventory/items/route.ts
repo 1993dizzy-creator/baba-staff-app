@@ -389,8 +389,9 @@ export async function GET(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful item or purchase save (never on a refused or failed
 // write), for the inventory work types only.
 export async function POST(req: Request) {
+  const startedAt = Date.now();
   const response = await handlePost(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory", startedAt });
   return response;
 }
 
@@ -506,8 +507,9 @@ async function handlePost(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful item or purchase save (never on a refused or failed
 // write), for the inventory work types only.
 export async function PATCH(req: Request) {
+  const startedAt = Date.now();
   const response = await handlePatch(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory", startedAt });
   return response;
 }
 
@@ -1068,8 +1070,9 @@ async function handlePatch(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful item delete (never on a refused or failed
 // write), for the inventory work types only.
 export async function DELETE(req: Request) {
+  const startedAt = Date.now();
   const response = await handleDelete(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory", startedAt });
   return response;
 }
 

@@ -242,6 +242,7 @@ function repairRouteForDb(db,actor=2){
   '@/lib/ledger/server':{requireLedgerActor:async()=>({actor:{id:actor,role:'owner'},response:null}),ledgerJson:(body,status=200)=>Response.json(body,{status})},
   '@/lib/supabase/server':{supabaseServer:{rpc:async(name,args)=>{calls.push({name,args});return {data:await rpc(db,name,args.p_inventory_log_id,args.p_purchase_log_id,args.p_actor_user_id,...(name.endsWith('_v2')?[args.p_supplier_confirmation]:[])),error:null};}}},
   '@/lib/ledger/inventory-repair':{loadInventoryRepairPreview:(id,actorId)=>rpc(db,'ledger_inventory_purchase_repair_preview_v1',id,actorId)},
+  '@/lib/notifications/work':{scheduleWorkNotificationSweep(){}},
  };
  new Function('require','module','exports',code)(name=>deps[name],m,m.exports);const context={params:Promise.resolve({inventoryLogId:'12008'})};
  return {calls,get:()=>m.exports.GET(new Request('http://test'),context),post:body=>m.exports.POST(new Request('http://test',{method:'POST',body:JSON.stringify(body)}),context)};

@@ -223,8 +223,9 @@ export async function GET(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful attendance correction (never on a refused or failed
 // write), for the attendance work types only.
 export async function POST(req: Request) {
+  const startedAt = Date.now();
   const response = await handlePost(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "attendance" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "attendance", startedAt });
   return response;
 }
 

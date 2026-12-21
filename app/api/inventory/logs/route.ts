@@ -386,8 +386,9 @@ export async function GET(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful log correction (never on a refused or failed
 // write), for the inventory work types only.
 export async function PATCH(req: Request) {
+  const startedAt = Date.now();
   const response = await handlePatch(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory", startedAt });
   return response;
 }
 
@@ -695,8 +696,9 @@ async function handlePatch(req: Request) {
 // 09-EXPANSION-FIX: work notifications only after a successful log delete (never on a refused or failed
 // write), for the inventory work types only.
 export async function DELETE(req: Request) {
+  const startedAt = Date.now();
   const response = await handleDelete(req);
-  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory", startedAt });
   return response;
 }
 

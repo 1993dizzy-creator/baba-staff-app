@@ -27,6 +27,7 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const startedAt = Date.now();
   const auth = await requireRole(["owner", "master", "manager"]);
   if (!auth.ok) return NextResponse.json({ ok: false, code: auth.code }, { status: auth.status });
 
@@ -54,7 +55,7 @@ export async function POST(
     console.error("[ADMIN_SALES_PENDING_RESOLUTION_ERROR]", error.code ?? "unknown");
     return NextResponse.json({ ok: false, code: "resolution_failed" }, { status: 500 });
   }
-  // 09-EXPANSION: POS unpaid work after a committed resolution only.
-  scheduleWorkNotificationSweep({ group: "pos" });
+  // 09-EXPANSION: POS unpaid work after a committed resolution only; this receipt is decided at once.
+  scheduleWorkNotificationSweep({ group: "pos", targets: { kind: "pos_receipt", ids: [receiptId] }, startedAt });
   return NextResponse.json({ ok: true, result: data });
 }

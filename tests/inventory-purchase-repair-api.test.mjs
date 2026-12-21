@@ -13,7 +13,7 @@ function load(path,deps){
  return testModule.exports;
 }
 function api(role='owner',result={status:'synced',code:'REBOOKED'}){
- const calls=[];
+ const calls=[],work=[];
  const json=(body,options)=>Response.json(body,options);
  const server=load('lib/ledger/server.ts',{
   'server-only':{},'next/server':{NextResponse:{json}},
@@ -24,13 +24,16 @@ function api(role='owner',result={status:'synced',code:'REBOOKED'}){
   '@/lib/ledger/server':server,
   '@/lib/supabase/server':{supabaseServer:{rpc:async(name,args)=>{calls.push({name,args});return {data:result,error:null};}}},
   '@/lib/ledger/inventory-repair':{loadInventoryRepairPreview:async(id,actor)=>{calls.push({id,actor});return {status:'ok',candidates:[],recommended:false};}},
+  '@/lib/notifications/work':{scheduleWorkNotificationSweep:options=>{work.push({...options,startedAt:typeof options.startedAt});}},
  });
  const context={params:Promise.resolve({inventoryLogId:'12655'})};
- return {calls,post:body=>route.POST(new Request('http://test',{method:'POST',body:JSON.stringify(body)}),context),get:()=>route.GET(new Request('http://test'),context)};
+ return {calls,work,post:body=>route.POST(new Request('http://test',{method:'POST',body:JSON.stringify(body)}),context),get:()=>route.GET(new Request('http://test'),context)};
 }
 test('resolve uses session actor and a single atomic RPC; concrete rejection code is preserved',async()=>{
  const state=api();assert.equal((await state.post({purchaseLogId:12581,actorUserId:123})).status,200);
  assert.deepEqual(state.calls,[{name:'ledger_resolve_inventory_purchase_correction_v1',args:{p_inventory_log_id:12655,p_purchase_log_id:12581,p_actor_user_id:7}}]);
+ // 09-EXPANSION-FINAL: a completed review decides its purchase notifications (after the response).
+ assert.deepEqual(state.work,[{group:'purchase',startedAt:'number',targets:{kind:'purchase_log',ids:[12655,12581]}}]);
  const blocked=api('owner',{status:'blocked',code:'PAYABLE_ALREADY_PAID'});const response=await blocked.post({purchaseLogId:12581});
  assert.equal(response.status,409);assert.equal((await response.json()).code,'PAYABLE_ALREADY_PAID');
 });
@@ -223,7 +226,7 @@ test('invalid supplier approvals cannot execute any RPC',async()=>{
 test('V2 block reasons remain concrete and no fallback RPC bypasses a rejection',async()=>{
  for(const code of ['SUPPLIER_CHANGE_CONFIRMATION_STALE','PAYABLE_ALREADY_PAID','MONTH_CLOSED','MANUAL_LEDGER_OVERRIDE','SUPPLIER_MISMATCH','SUPPLIER_CORRECTION_ORDER_REQUIRED']){
   const state=api('owner',{status:'blocked',code});const response=await state.post({purchaseLogId:12581,supplierConfirmation:{confirmed:true,fingerprint:'a'.repeat(64)}});
-  assert.equal(response.status,409);assert.equal((await response.json()).code,code);assert.equal(state.calls.length,1);assert.equal(state.calls[0].name,'ledger_resolve_inventory_purchase_correction_v2');
+  assert.equal(response.status,409);assert.equal((await response.json()).code,code);assert.equal(state.calls.length,1);assert.equal(state.calls[0].name,'ledger_resolve_inventory_purchase_correction_v2');assert.deepEqual(state.work,[]);
  }
 });
 for(const vi of [false,true])test('zero amount difference supplier repair requires explicit approval in '+(vi?'VI':'KO'),async()=>{

@@ -71,9 +71,9 @@ const WORK: Record<string, WorkCard> = {
   "partner.supplier_payment_unconfirmed": { label: "supplierPayment", title: { ko: "결제 미확인", vi: "Chưa xác nhận thanh toán" },
     last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." }, dated: true },
 };
-// Low stock: line 1 the item, line 2 the stock at the occurrence against the threshold (both kept: no
-// fixed instruction). The stock is a snapshot, labelled so: never shown as the current stock.
-const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^발생 시 .+ · 기준 .+$/, vi: /^Khi phát sinh .+ · Mức tối thiểu .+$/ } };
+// Low stock: line 1 the item, line 2 the stock when the notification was first decided, against the
+// threshold (both kept: no fixed instruction). A snapshot, labelled so: never shown as the current stock.
+const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
 const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
 
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;

@@ -4,28 +4,36 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
 import { isWorkNotification } from "./types.ts";
 
-// BABA-NOTIFICATION-09-EXPANSION(-FIX): bounded synchronization of the seven DB-decided work types
-// (notification_work_candidates_v1 / notification_work_sync_v1, 20261221150929). Only existing paths
-// run it, after their own response: the existing POS / reserve crons (all types) and the business write
-// routes after a successful write (their own types only). No new cron, polling or business call; a DB
-// without the migration answers "unavailable" and is not asked again for a while.
+// BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL): bounded synchronization of the seven DB-decided work types
+// (20261221150929). Only existing paths run it, after their own response: the existing POS / reserve
+// crons (all types) and business write routes after a successful write (their own type group, plus the
+// subjects the write just resolved). No new cron, polling or business call; a DB without the migration
+// answers "unavailable" and is not asked again for a while.
+//
+// Time: one absolute deadline per run, counted from the request start (when the route schedules it), so
+// the route's own work, the first pass, a further pass and push sending all fit in it together. A run
+// that is cut short (deadline or platform limit) loses nothing: every decision is a DB transaction, and
+// undecided work, transitions and unsent deliveries stay for the next run or the common push recovery.
 
 export const WORK_SYNC_LIMITS = {
-  /** Synchronization part of the budget. */
-  cronDeadlineMs: 6_000,
-  writeDeadlineMs: 3_000,
-  /** Whole run after the response: synchronization + push sending. */
-  cronTotalMs: 30_000,
+  /** Whole invocation from the request start: route work + sync passes + push. */
+  cronTotalMs: 50_000,
   writeTotalMs: 25_000,
+  /** One synchronization pass. */
+  cronSyncMs: 6_000,
+  writeSyncMs: 3_000,
+  /** A pass (or the targets call) starts only with at least this much left. */
+  minPassMs: 1_000,
   batch: 20,
   maxRounds: 3,
   candidatesTimeoutMs: 1_500,
   syncTimeoutMs: 1_000,
-  /** Push events started per run, each only while a full worst-case round still fits the total budget. */
+  targetsTimeoutMs: 2_000,
+  /** Push events started per run, each only while a full worst-case round still fits the deadline. */
   pushEvents: 5,
-  /** A write arriving while its group runs asks for one more pass (coalesced), never a parallel run. */
-  writeRerunMax: 1,
-  /** A run whose after() never finished does not hold its group longer than this. */
+  /** Further passes when writes of the group arrived during the run (this or another instance). */
+  maxExtraPasses: 1,
+  /** A run whose after() never finished does not hold its group on this instance longer than this. */
   staleRunMs: 60_000,
   /** After a "function missing" answer (migration not applied). */
   missingBackoffMs: 10 * 60_000,
@@ -39,6 +47,8 @@ export const WORK_GROUPS = {
   pos: ["sales.pos_unpaid_long"],
 } as const;
 export type WorkGroup = keyof typeof WORK_GROUPS;
+/** Subjects a successful write resolved, by the identifiers it already has (see notification_work_sync_targets_v1). */
+export type WorkTargets = { kind: "purchase_log" | "ledger_candidate" | "payable_party" | "pos_receipt"; ids: number[] };
 
 export type WorkSweep =
   | { status: "unavailable" | "throttled"; elapsedMs: number }
@@ -48,7 +58,8 @@ export type WorkSweep =
 const isId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const MISSING = new Set(["PGRST202", "42883", "3F000", "42P01"]);
 let missingUntil = 0;
-const running = new Map<string, { startedAt: number; again: boolean }>();
+type RunState = { startedAt: number; again: boolean; targets: WorkTargets[] };
+const running = new Map<string, RunState>();
 
 type Candidate = { type: string; subject: number };
 function readCandidates(value: unknown): Candidate[] {
@@ -60,10 +71,24 @@ function readCandidates(value: unknown): Candidate[] {
   });
 }
 
+type Tally = { checked: number; created: number; resolved: number; busy: number; retry: number; createdIds: number[] };
+function count(tally: Tally, result: unknown, seen?: Set<string>, subject?: number) {
+  const body = result as { status?: unknown; results?: unknown } | null;
+  if (body?.status === "busy") { tally.busy += 1; return; }
+  for (const entry of Array.isArray(body?.results) ? body.results as Array<Record<string, unknown>> : []) {
+    // A purchase root answers for both purchase types: mark both as seen.
+    if (seen && typeof entry.type === "string") seen.add(`${entry.type}:${subject}`);
+    // An occurrence ended and a new one started between two runs: both are counted.
+    if ((entry.previous as { status?: unknown } | undefined)?.status === "resolved") tally.resolved += 1;
+    if (entry.status === "created" && isId(entry.id)) { tally.created += 1; tally.createdIds.push(entry.id); }
+    else if (entry.status === "resolved") tally.resolved += 1;
+    else if (entry.status === "retry" || entry.status === "unknown") tally.retry += 1;
+  }
+}
+
 /**
- * Up to 3 rounds of at most 20 candidates (the DB caps the list); every RPC is aborted at the remaining
- * budget. Anything left, busy or retryable is found again by a later run: a decision and its evidence
- * are only consumed once it is recorded.
+ * Up to 3 rounds of at most 20 candidates (the DB caps the list); every RPC is aborted at the deadline.
+ * Typed, unforced calls take the group lease; later rounds of the same run pass force (lease held).
  */
 export async function sweepWorkNotifications({ deadlineMs, force, types = null, now = Date.now }: {
   deadlineMs: number; force: boolean; types?: readonly string[] | null; now?: () => number;
@@ -99,16 +124,7 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
         }).abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.syncTimeoutMs))));
         summary.checked += 1;
         if (syncError) { summary.retry += 1; console.warn("[WORK_NOTIFICATION_SYNC]", { code: syncError.code }); continue; }
-        if (result?.status === "busy") { summary.busy += 1; continue; }
-        for (const entry of Array.isArray(result?.results) ? result.results as Array<Record<string, unknown>> : []) {
-          // A purchase root answers for both purchase types: mark both as seen.
-          if (typeof entry.type === "string") seen.add(`${entry.type}:${subject}`);
-          // An occurrence ended and a new one started between two runs: both are counted.
-          if ((entry.previous as { status?: unknown } | undefined)?.status === "resolved") summary.resolved += 1;
-          if (entry.status === "created" && isId(entry.id)) { summary.created += 1; summary.createdIds.push(entry.id); }
-          else if (entry.status === "resolved") summary.resolved += 1;
-          else if (entry.status === "retry") summary.retry += 1;
-        }
+        count(summary, result, seen, subject);
       } catch (caught) {
         summary.retry += 1;
         console.warn("[WORK_NOTIFICATION_SYNC]", { name: (caught as Error)?.name });
@@ -119,60 +135,110 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
   return summary;
 }
 
-export type WorkRun = WorkSweep & { pushed: number; pushDeferred: number; totalMs: number };
+async function syncTargets(targets: WorkTargets[], tally: Tally, remaining: () => number) {
+  for (const { kind, ids } of targets) {
+    const valid = [...new Set(ids)].filter(isId).slice(0, 20);
+    if (!valid.length || remaining() < WORK_SYNC_LIMITS.minPassMs) continue;
+    try {
+      const { data, error } = await supabaseServer.rpc("notification_work_sync_targets_v1", { p_kind: kind, p_ids: valid })
+        .abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.targetsTimeoutMs))));
+      if (error) {
+        if (MISSING.has(error.code ?? "")) missingUntil = Date.now() + WORK_SYNC_LIMITS.missingBackoffMs;
+        else console.warn("[WORK_NOTIFICATION_TARGETS]", { code: error.code });
+        continue;
+      }
+      for (const item of Array.isArray(data?.results) ? data.results as Array<{ sync?: unknown }> : []) {
+        tally.checked += 1;
+        count(tally, item.sync);
+      }
+    } catch (caught) {
+      console.warn("[WORK_NOTIFICATION_TARGETS]", { name: (caught as Error)?.name });
+    }
+  }
+}
+
+async function releaseGroup(types: readonly string[], remaining: () => number): Promise<boolean> {
+  try {
+    const { data, error } = await supabaseServer.rpc("notification_work_release_v1", { p_types: [...types] })
+      .abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.syncTimeoutMs))));
+    return !error && data?.again === true;
+  } catch {
+    return false; // the lease expires by itself after 30 seconds
+  }
+}
+
+export type WorkRun = Tally & { passes: number; throttled: boolean; pushed: number; pushDeferred: number; totalMs: number };
 
 /**
- * Synchronization, then push for the new occurrences, inside one total budget: a push event is started
- * only while a worst-case round (PUSH_LIMITS.roundWorstMs) still fits. Deliveries not started here
- * stay queued for the common recovery path (and expire with the push window, never sent late).
+ * One run against an absolute deadline: the targets of the write, then candidate passes (a further pass
+ * when writes of the group arrived meanwhile, on any instance), then push for the new occurrences while
+ * a worst-case round still fits. Deliveries not started stay queued for the common recovery path (and
+ * expire with the push window, never sent late).
  */
-export async function runWorkNotifications({ force, types = null, now = Date.now }: {
-  force: boolean; types?: readonly string[] | null; now?: () => number;
+export async function runWorkNotifications({ force, types = null, deadlineAt, targets = [], state, now = Date.now }: {
+  force: boolean; types?: readonly string[] | null; deadlineAt: number; targets?: WorkTargets[];
+  state?: { again: boolean; targets: WorkTargets[] }; now?: () => number;
 }): Promise<WorkRun> {
   const started = now();
-  const totalMs = force ? WORK_SYNC_LIMITS.cronTotalMs : WORK_SYNC_LIMITS.writeTotalMs;
-  const summary = await sweepWorkNotifications({
-    deadlineMs: force ? WORK_SYNC_LIMITS.cronDeadlineMs : WORK_SYNC_LIMITS.writeDeadlineMs, force, types, now,
-  });
-  let pushed = 0;
-  const ids = summary.status === "ok" ? summary.createdIds.slice(0, WORK_SYNC_LIMITS.pushEvents) : [];
-  for (const notificationId of ids) {
-    if (totalMs - (now() - started) < PUSH_LIMITS.roundWorstMs) break;
-    await dispatchPushDeliveries({ notificationId, singleRound: true, now });
-    pushed += 1;
+  const remaining = () => deadlineAt - now();
+  const tally: WorkRun = { checked: 0, created: 0, resolved: 0, busy: 0, retry: 0, createdIds: [], passes: 0,
+    throttled: false, pushed: 0, pushDeferred: 0, totalMs: 0 };
+  const syncMs = force ? WORK_SYNC_LIMITS.cronSyncMs : WORK_SYNC_LIMITS.writeSyncMs;
+  let pending = [...targets];
+  for (let pass = 0; pass <= WORK_SYNC_LIMITS.maxExtraPasses && remaining() >= WORK_SYNC_LIMITS.minPassMs; pass += 1) {
+    if (state) { pending.push(...state.targets.splice(0)); state.again = false; }
+    if (pending.length) { await syncTargets(pending, tally, remaining); pending = []; }
+    if (remaining() < WORK_SYNC_LIMITS.minPassMs) break;
+    const sweep = await sweepWorkNotifications({ deadlineMs: Math.min(syncMs, remaining()), force, types, now });
+    tally.passes += 1;
+    if (sweep.status === "ok") {
+      for (const key of ["checked", "created", "resolved", "busy", "retry"] as const) tally[key] += sweep[key];
+      tally.createdIds.push(...sweep.createdIds);
+    } else if (sweep.status === "throttled") {
+      // Another instance runs this group now and was asked for one more pass: nothing is dropped.
+      tally.throttled = true;
+    }
+    let again = Boolean(state?.again) || Boolean(state?.targets.length);
+    if (!force && types && sweep.status === "ok") again = (await releaseGroup(types, remaining)) || again;
+    if (!again || sweep.status !== "ok") break;
   }
-  const created = summary.status === "ok" ? summary.createdIds.length : 0;
-  return { ...summary, pushed, pushDeferred: created - pushed, totalMs: now() - started };
+  const ids = tally.createdIds.slice(0, WORK_SYNC_LIMITS.pushEvents);
+  for (const notificationId of ids) {
+    if (remaining() < PUSH_LIMITS.roundWorstMs) break;
+    await dispatchPushDeliveries({ notificationId, singleRound: true, now });
+    tally.pushed += 1;
+  }
+  tally.pushDeferred = tally.createdIds.length - tally.pushed;
+  tally.totalMs = now() - started;
+  return tally;
 }
 
 /**
- * After the response of an existing path; never delays or fails it. Crons pass force (all types, their
- * own schedule is the rate). Write routes call it only after a successful write and pass their group:
- * only those types are asked for, and writes arriving while that group runs on this instance are
- * coalesced into one more pass instead of parallel runs.
+ * Call at the start of an existing path (crons) or right after its successful write; the run happens in
+ * after() and never delays or fails the response. Crons pass force (all types, their own schedule is the
+ * rate). Write routes pass their group and, when the write resolved known subjects, their targets.
  */
-export function scheduleWorkNotificationSweep({ force = false, group }: { force?: boolean; group?: WorkGroup } = {}) {
-  const startedAt = Date.now();
-  if (startedAt < missingUntil) return;
+export function scheduleWorkNotificationSweep({ force = false, group, targets, startedAt }: {
+  force?: boolean; group?: WorkGroup; targets?: WorkTargets; /** Request start (Date.now()), if earlier. */ startedAt?: number;
+} = {}) {
+  const requestStartedAt = Math.min(Date.now(), Number.isFinite(startedAt) ? startedAt! : Infinity);
+  if (requestStartedAt < missingUntil) return;
   const types = force || !group ? null : WORK_GROUPS[group] ?? null;
   if (!force && !types) return;
   const key = force ? "cron" : group!;
   const current = running.get(key);
-  if (current && startedAt - current.startedAt < WORK_SYNC_LIMITS.staleRunMs) {
+  if (current && requestStartedAt - current.startedAt < WORK_SYNC_LIMITS.staleRunMs) {
     current.again = true;
+    if (targets) current.targets.push(targets);
     return;
   }
-  const state = { startedAt, again: false };
+  const state: RunState = { startedAt: requestStartedAt, again: false, targets: targets ? [targets] : [] };
   running.set(key, state);
+  const deadlineAt = requestStartedAt + (force ? WORK_SYNC_LIMITS.cronTotalMs : WORK_SYNC_LIMITS.writeTotalMs);
   try {
     after(async () => {
       try {
-        let passes = 0;
-        do {
-          state.again = false;
-          await runWorkNotifications({ force, types });
-          passes += 1;
-        } while (!force && state.again && passes <= WORK_SYNC_LIMITS.writeRerunMax);
+        await runWorkNotifications({ force, types, deadlineAt, state });
       } catch (caught) {
         console.warn("[WORK_NOTIFICATION_AFTER]", { name: (caught as Error)?.name });
       } finally {

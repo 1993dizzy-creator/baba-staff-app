@@ -1,6 +1,7 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { loadInventoryRepairPreview } from "@/lib/ledger/inventory-repair";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 type Context = { params: Promise<{ inventoryLogId: string }> };
 const validId = (value: unknown) => (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value))) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
@@ -19,6 +20,7 @@ export async function GET(_request: Request, context: Context) {
 }
 
 export async function POST(request: Request, context: Context) {
+  const startedAt = Date.now();
   const auth = await requireLedgerActor();
   if (!auth.actor) return auth.response;
   const { inventoryLogId } = await context.params;
@@ -41,6 +43,11 @@ export async function POST(request: Request, context: Context) {
       ...(confirmation === undefined ? {} : { p_supplier_confirmation: { confirmed: true, fingerprint: confirmation.fingerprint } }),
     });
     if (error) throw error;
+    // 09-EXPANSION-FINAL: a completed purchase review decides its purchase notifications at once.
+    if (data?.status === "synced") {
+      scheduleWorkNotificationSweep({ group: "purchase", startedAt,
+        targets: { kind: "purchase_log", ids: [Number(inventoryLogId), Number(body.purchaseLogId)] } });
+    }
     return ledgerJson({ ...data, ok: data?.status === "synced" }, data?.status === "synced" ? 200 : 409);
   } catch {
     return ledgerJson({ ok: false, code: "REPAIR_UNAVAILABLE" }, 503);

@@ -22,7 +22,7 @@ const rows = async (db, sql, args = []) => (await db.query(sql, args)).rows;
 async function call(db, fn, ...args) {
   await db.exec('set role service_role');
   try {
-    const params = args.map((v, i) => `$${i + 1}${Array.isArray(v) ? '::text[]' : v && typeof v === 'object' ? '::jsonb' : ''}`).join(',');
+    const params = args.map((v, i) => `$${i + 1}${Array.isArray(v) ? (v.length === 0 || typeof v[0] === 'number' ? '::bigint[]' : '::text[]') : v && typeof v === 'object' ? '::jsonb' : ''}`).join(',');
     return (await db.query(`select public.${fn}(${params}) r`, args.map(v => v && typeof v === 'object' && !Array.isArray(v) ? JSON.stringify(v) : v))).rows[0].r;
   } finally { await db.exec('reset role'); }
 }
@@ -131,8 +131,8 @@ test('09-EXPANSION occurrence, recurrence, resolution, access and no retroactive
     assert.equal((await one(db, 'inventory.low_stock', 1)).status, 'created');
     const [event] = (await events(db, 'inventory.low_stock')).filter(e => e.subject_id === '1');
     assert.equal(event.dedupe_key, 'work:1:1');
-    assert.equal(event.body_ko, 'Lime\n발생 시 2 kg · 기준 2 kg', 'the stock at the occurrence, labelled so');
-    assert.equal(event.body_vi, 'Chanh\nKhi phát sinh 2 kg · Mức tối thiểu 2 kg');
+    assert.equal(event.body_ko, 'Lime\n알림 시 2 kg · 기준 2 kg', 'the stock when first notified, labelled so');
+    assert.equal(event.body_vi, 'Chanh\nLúc thông báo 2 kg · Mức tối thiểu 2 kg');
     assert.equal(event.href, '/inventory?itemId=1');
     assert.deepEqual(event.users, [U.owner, U.master, U.masterNull, U.managerHall, U.leaderBar]);
     assert.equal((await list(db, U.leaderKitchen)).filter(i => i.subjectId === '1').length, 0);
@@ -286,7 +286,7 @@ test('09-EXPANSION occurrence, recurrence, resolution, access and no retroactive
     assert.equal((await events(db, 'sales.pos_unpaid_long')).find(e => e.subject_id === '104').status, 'open');
   });
 
-  await t.test('supplier payment unconfirmed: APP only; amount labelled as at the occurrence', async () => {
+  await t.test('supplier payment unconfirmed: APP only; amount labelled as when first notified', async () => {
     assert.equal((await policy(db, 'partner.supplier_payment_unconfirmed', { pushEnabled: true })).status, 'invalid_input');
     await on(db, 'partner.supplier_payment_unconfirmed');
     await db.exec(`insert into public.ledger_transactions values (901,'confirmed','inventory_purchase_candidate','{"paymentVerification":"pending"}','${day}');
@@ -298,8 +298,8 @@ test('09-EXPANSION occurrence, recurrence, resolution, access and no retroactive
     assert.ok((await candidates(db)).items.some(i => i.type === 'partner.supplier_payment_unconfirmed' && Number(i.subject) === 71));
     assert.equal((await one(db, 'partner.supplier_payment_unconfirmed', 71)).status, 'created');
     const [event] = await events(db, 'partner.supplier_payment_unconfirmed');
-    assert.equal(event.body_ko, `Supplier A · ${day} · 발생 시 잔액 200,000\n미납금 현황의 기타에서 결제를 확인해 주세요.`);
-    assert.equal(event.body_vi, `Supplier A · ${day} · Còn nợ khi phát sinh 200,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.`);
+    assert.equal(event.body_ko, `Supplier A · ${day} · 알림 시 잔액 200,000\n미납금 현황의 기타에서 결제를 확인해 주세요.`);
+    assert.equal(event.body_vi, `Supplier A · ${day} · Còn nợ lúc thông báo 200,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.`);
     assert.deepEqual(await rows(db, 'select id from notification_private.push_deliveries where notification_id=$1', [event.id]), []);
     await db.exec(`insert into public.ledger_transactions values (902,'confirmed','payment',null,'${day}');
       insert into public.ledger_payable_allocations(payable_id,payment_transaction_id,allocated_amount) values (71,902,150000)`);
@@ -388,12 +388,17 @@ test('09-EXPANSION-FIX candidates: hard cap, interleaved sources, unchanged non-
   await db.exec("update public.ledger_inventory_projection_status set updated_at = clock_timestamp() where inventory_log_id = 1007");
   assert.deepEqual((await candidates(db, { limit: 20 })).items, [{ type: 'ledger.inventory_purchase_pending', subject: 1007 }]);
   await sync(db, 'ledger.inventory_purchase_pending', 1007);
-  // Typed calls (write paths): only those types, no shared gate; invalid types refused.
+  // Typed calls (write paths): only those types, under their group lease; invalid types refused.
   await db.exec('update public.inventory set quantity = 9 where id = 1');
   assert.deepEqual((await candidates(db, { force: false, types: ['inventory.low_stock'] })).items, [{ type: 'inventory.low_stock', subject: 1 }]);
+  assert.equal((await candidates(db, { force: false, types: ['inventory.low_stock'] })).status, 'throttled', 'held by the first run');
+  assert.equal((await candidates(db, { force: false, types: ['sales.pos_unpaid_long'] })).status, 'ok', 'other groups are independent');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', ['inventory.low_stock']), { status: 'ok', again: true }, 'the throttled write asks for one more pass');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', ['sales.pos_unpaid_long']), { status: 'ok', again: false });
+  assert.equal((await candidates(db, { force: false, types: ['inventory.low_stock'] })).status, 'ok', 'free again after release');
+  await call(db, 'notification_work_release_v1', ['inventory.low_stock']);
   assert.equal((await candidates(db, { force: false })).status, 'ok');
   assert.equal((await candidates(db, { force: false })).status, 'throttled');
-  assert.equal((await candidates(db, { force: false, types: ['inventory.low_stock'] })).status, 'ok');
   assert.equal((await candidates(db, { types: ['attendance.leave_request_pending'] })).status, 'invalid_input');
   // Current work comes back for its periodic re-check, least recently checked first.
   await db.exec("update notification_private.work_checks set checked_at = now() - interval '1 hour' where type_code='sales.pos_unpaid_long' and subject_id=2003");
@@ -483,4 +488,117 @@ test('09-EXPANSION-FIX business, payroll, ledger and partner source rows are nev
   const writes = [...MIGRATION.matchAll(/\b(insert\s+into|update|delete\s+from)\s+([a-z_]+\.[a-z_]+)/gi)].map(m => m[2]);
   assert.ok(writes.length > 10);
   assert.deepEqual([...new Set(writes.filter(t => !t.startsWith('notification_private.')))], []);
+});
+
+test('09-EXPANSION-FINAL undecided work is found again through candidates after a growing delay, bounded (1)', async () => {
+  const db = await setup();
+  const day = await today(db);
+  await on(db, 'inventory.low_stock');
+  await on(db, 'ledger.inventory_purchase_pending');
+  await on(db, 'ledger.inventory_purchase_review');
+  const has = async (type, subject) => (await candidates(db)).items.some(i => i.type === type && Number(i.subject) === subject);
+  const ageCheck = (key, subject, minutes) => db.exec(`update notification_private.work_checks set checked_at = now() - interval '${minutes} minutes'
+    where type_code = '${key}' and subject_id = ${subject}`);
+  const check = async (key, subject) => (await rows(db, 'select failures from notification_private.work_checks where type_code=$1 and subject_id=$2', [key, subject]))[0];
+
+  // Low stock: creation fails once.
+  await db.exec("insert into public.inventory values (31,'Tea','Trà','bar','box',10,5,true,true,null)");
+  await db.exec('update public.inventory set quantity = 1 where id = 31');
+  assert.ok(await has('inventory.low_stock', 31));
+  let restore = await stub(db, 'notification_upsert_v2', `select '{"status":"busy"}'::jsonb`);
+  assert.equal((await one(db, 'inventory.low_stock', 31)).status, 'retry');
+  await restore();
+  assert.equal((await check('inventory.low_stock', 31)).failures, 1);
+  assert.ok(!(await has('inventory.low_stock', 31)), 'not again at once (no tight loop)');
+  await ageCheck('inventory.low_stock', 31, 1);
+  assert.ok(await has('inventory.low_stock', 31), 'found again after 1 minute without any source change');
+  assert.equal((await one(db, 'inventory.low_stock', 31)).status, 'created');
+  assert.equal((await check('inventory.low_stock', 31)).failures, 0);
+
+  // Purchase root: pending resolves, the review half fails; the root comes back for the review.
+  await db.exec(`insert into public.inventory_logs(id,item_name,business_date,reason) values (800,'Milk','${day}','purchase');
+    insert into public.ledger_inventory_projection_status values (800,'pending','X',now());
+    insert into public.test_projection values (800,'pending','${day}');`);
+  assert.ok(await has('ledger.inventory_purchase_pending', 800));
+  assert.equal((await sync(db, 'ledger.inventory_purchase_pending', 800)).results[0].status, 'created');
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 800)), 'decided and unchanged: not re-evaluated');
+  await db.exec(`insert into public.inventory_logs(id,item_name,business_date,reason,correction_of_inventory_log_id) values (801,'Milk','${day}','purchase',800);
+    update public.test_projection set state = 'review' where root = 800;`);
+  restore = await stub(db, 'notification_upsert_v2', `select case when $1 = 'ledger.inventory_purchase_review' then '{"status":"busy"}'::jsonb
+    else public.notification_upsert_v2_real($1,$2,$3,$4) end`);
+  assert.deepEqual((await sync(db, 'ledger.inventory_purchase_pending', 800)).results.map(r => r.status), ['resolved', 'retry']);
+  await restore();
+  assert.equal((await check('ledger.inventory_purchase_pending', 800)).failures, 1, 'one group check, undecided');
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 800)));
+  await ageCheck('ledger.inventory_purchase_pending', 800, 1);
+  assert.ok(await has('ledger.inventory_purchase_pending', 800), 'found again with no source change');
+  assert.deepEqual((await sync(db, 'ledger.inventory_purchase_pending', 800)).results.map(r => r.status), ['obsolete', 'created']);
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 800)) && !(await has('ledger.inventory_purchase_review', 800)));
+
+  // Unknown (projection undecidable) is undecided too; the delay doubles, and stops after 8 failures.
+  // Sources last changed an hour ago (the retry clock alone decides below).
+  await db.exec(`insert into public.inventory_logs(id,item_name,business_date,reason,created_at) values (900,'Salt','${day}','purchase',now()-interval '1 hour');
+    insert into public.ledger_inventory_projection_status values (900,'failed','X',now()-interval '1 hour');
+    insert into public.test_projection values (900,'unknown','${day}');`);
+  assert.deepEqual((await sync(db, 'ledger.inventory_purchase_pending', 900)).results.map(r => r.status), ['unknown', 'unknown']);
+  await db.exec("update notification_private.work_checks set failures = 3 where subject_id = 900");
+  await ageCheck('ledger.inventory_purchase_pending', 900, 3);
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 900)), 'third failure waits 4 minutes');
+  await ageCheck('ledger.inventory_purchase_pending', 900, 4);
+  assert.ok(await has('ledger.inventory_purchase_pending', 900));
+  await db.exec("update notification_private.work_checks set failures = 9 where subject_id = 900");
+  await ageCheck('ledger.inventory_purchase_pending', 900, 50);
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 900)), 'no endless retry');
+  await db.exec('update public.ledger_inventory_projection_status set updated_at = clock_timestamp() where inventory_log_id = 900');
+  assert.ok(await has('ledger.inventory_purchase_pending', 900), 'a source change brings it back');
+});
+
+test('09-EXPANSION-FINAL successful resolving writes decide their subjects at once; open count drops (2)', async () => {
+  const db = await setup();
+  const day = await today(db);
+  for (const type of ['sales.pos_unpaid_long', 'partner.supplier_payment_unconfirmed', 'ledger.inventory_purchase_pending', 'ledger.inventory_purchase_review']) await on(db, type);
+  await db.exec(`insert into public.pos_sales_receipts values (120,'cukcuk',1,false,now()-interval '40 minutes',null,'${day}','R120',5000,now());
+    insert into public.ledger_parties values (5,'Chợ B'),(6,'Other');
+    insert into public.ledger_transactions values (950,'confirmed','inventory_purchase_log','{"paymentVerification":"pending"}','${day}'),
+      (951,'confirmed','inventory_purchase_log','{"paymentVerification":"pending"}','${day}');
+    insert into public.ledger_payables(id,expense_transaction_id,party_id,original_amount,status) values (90,950,5,700,'unpaid'),(91,951,6,800,'unpaid');
+    insert into public.inventory_logs(id,item_name,business_date,reason) values (960,'Fish','${day}','purchase'),(970,'Ice','${day}','purchase');
+    insert into public.ledger_candidates(source_type,source_key,status) values ('inventory_purchase_log','inventory-log:960','pending');
+    insert into public.test_projection values (960,'pending','${day}'),(970,'review','${day}');
+    insert into public.ledger_inventory_projection_status values (970,'review_required','X',now());`);
+  for (const item of (await candidates(db)).items) await sync(db, item.type, Number(item.subject));
+  const open = async () => (await call(db, 'notification_unread_count_v1', U.owner)).openCount;
+  assert.equal(await open(), 5);
+  // All four were just checked: the periodic re-check would skip them for 2 minutes.
+  const all = (await candidates(db)).items;
+  assert.deepEqual(all, []);
+
+  // POS payment completed.
+  await db.exec('update public.pos_sales_receipts set payment_status = 3 where id = 120');
+  assert.deepEqual((await candidates(db)).items, [], 'the 2-minute rule alone would wait');
+  let result = await call(db, 'notification_work_sync_targets_v1', 'pos_receipt', [120]);
+  assert.deepEqual(result.results.map(r => [r.type, r.subject, r.sync.results[0].status]), [['sales.pos_unpaid_long', 120, 'resolved']]);
+  assert.equal(await open(), 4);
+  // Supplier payment confirmed for party 5 only.
+  await db.exec(`insert into public.ledger_transactions values (952,'confirmed','payment',null,'${day}');
+    insert into public.ledger_payable_allocations(payable_id,payment_transaction_id,allocated_amount) values (90,952,700);`);
+  result = await call(db, 'notification_work_sync_targets_v1', 'payable_party', [5]);
+  assert.deepEqual(result.results.map(r => [r.subject, r.sync.results[0].status]), [[90, 'resolved']]);
+  assert.equal(await open(), 3);
+  // Purchase confirmed through its ledger candidate.
+  const [{ id: candidateId }] = await rows(db, "select id::int from public.ledger_candidates where source_key = 'inventory-log:960'");
+  await db.exec("update public.test_projection set state = 'clear' where root = 960; update public.ledger_candidates set status = 'confirmed'");
+  result = await call(db, 'notification_work_sync_targets_v1', 'ledger_candidate', [candidateId]);
+  assert.deepEqual(result.results[0].sync.results.map(r => r.status), ['resolved', 'obsolete']);
+  assert.equal(await open(), 2);
+  // Purchase review completed through the correction log of the review screen.
+  await db.exec(`insert into public.inventory_logs(id,item_name,business_date,reason,correction_of_inventory_log_id) values (971,'Ice','${day}','purchase',970);
+    update public.test_projection set state = 'clear' where root = 970;`);
+  result = await call(db, 'notification_work_sync_targets_v1', 'purchase_log', [971, 970]);
+  assert.deepEqual(result.results.map(r => [r.subject, r.sync.results.map(x => x.status)]), [[970, ['obsolete', 'resolved']]], 'one root, decided once');
+  assert.equal(await open(), 1);
+  assert.equal((await events(db, 'partner.supplier_payment_unconfirmed')).find(e => e.subject_id === '91').status, 'open', 'other party untouched');
+  for (const bad of [['other', [1]], ['pos_receipt', []], ['pos_receipt', [0]], ['pos_receipt', Array.from({ length: 21 }, (_, i) => i + 1)]]) {
+    assert.equal((await call(db, 'notification_work_sync_targets_v1', ...bad)).status, 'invalid_input');
+  }
 });

@@ -30,78 +30,131 @@ function workModule({ candidates, sync, clock, dispatchMs = 1_000 }) {
   return { module, calls, dispatched, after };
 }
 
-test('run: total budget covers sync and push; deliveries not started stay for the common recovery', async t => {
+function rpcModule({ clock, handlers, dispatchMs = 1_000 }) {
+  const calls = [], dispatched = [], after = [];
+  const module = loadTs('lib/notifications/work.ts', {
+    'server-only': {},
+    'next/server': { after: callback => after.push(callback) },
+    './types.ts': loadTs('lib/notifications/types.ts'),
+    '@/lib/supabase/server': { supabaseServer: { rpc(name, args) {
+      calls.push({ name, args });
+      return { abortSignal: async () => { clock.now += 50; return handlers[name](args, calls.filter(c => c.name === name).length); } };
+    } } },
+    './push/server.ts': {
+      PUSH_LIMITS,
+      dispatchPushDeliveries: async options => { dispatched.push(options.notificationId); clock.now += dispatchMs; },
+    },
+  });
+  return { module, calls, dispatched, after };
+}
+const low = subject => ({ type: 'inventory.low_stock', subject });
+
+test('run: one absolute deadline from the request start covers the route, every pass and push', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: 1_000_000 };
   const ids = [11, 12, 13, 14, 15, 16, 17];
   const { module, dispatched, calls } = workModule({
     clock, dispatchMs: 6_000,
-    candidates: round => ({ data: round === 1 ? { status: 'ok', items: ids.map(subject => ({ type: 'inventory.low_stock', subject })) } : { status: 'ok', items: [] } }),
+    candidates: round => ({ data: round === 1 ? { status: 'ok', items: ids.map(low) } : { status: 'ok', items: [] } }),
     sync: args => ({ data: { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'created', id: args.p_subject + 100 }] } }),
   });
-  const run = await module.runWorkNotifications({ force: true, now: () => clock.now });
+  // Cron: the route itself already used 20 s of its 50 s.
+  const deadlineAt = clock.now + 50_000 - 20_000;
+  const run = await module.runWorkNotifications({ force: true, deadlineAt, now: () => clock.now });
   assert.equal(run.created, 7);
-  // 30 s total: 0.4 s sync, then one 6 s event at a time while 22 s (worst round) still fits: 2 events.
+  // 30 s left: 0.4 s sync, then one 6 s event at a time while 22 s (worst round) still fits: 2 events.
   assert.deepEqual(dispatched, [111, 112]);
   assert.deepEqual([run.pushed, run.pushDeferred], [2, 5]);
-  assert.ok(run.totalMs <= module.WORK_SYNC_LIMITS.cronTotalMs, `${run.totalMs}`);
+  assert.ok(clock.now <= deadlineAt, `${clock.now - deadlineAt}`);
   assert.equal(calls[0].args.p_types, null, 'crons ask for every type');
-  // Slow DB: the sync part stops at its own deadline, push never starts past the total budget.
+  // The route took 24.5 s of a 25 s write budget: no pass starts at all (nothing is consumed or lost).
   clock.now = 2_000_000;
-  const slow = workModule({
-    clock, dispatchMs: 30_000,
-    candidates: () => ({ data: { status: 'ok', items: ids.map(subject => ({ type: 'inventory.low_stock', subject })) } }),
-    sync: args => { clock.now += 2_000; return { data: { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'created', id: args.p_subject }] } }; },
-  });
-  const slowRun = await slow.module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], now: () => clock.now });
-  assert.ok(slowRun.elapsedMs <= 3_000 + 2_100, `sync ${slowRun.elapsedMs}`);
-  assert.equal(slow.dispatched.length, 0, 'a 30 s dispatch never fits the 25 s write budget after sync');
-  assert.ok(slowRun.totalMs <= module.WORK_SYNC_LIMITS.writeTotalMs);
+  const late = workModule({ clock, candidates: () => assert.fail('no pass'), sync: () => assert.fail('no sync') });
+  const lateRun = await late.module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], deadlineAt: clock.now + 500, now: () => clock.now });
+  assert.deepEqual([lateRun.passes, late.calls.length], [0, 0]);
 });
 
-test('run: a resolution reported with the new occurrence is counted; retry and busy wait', async t => {
+test('run: the first pass, a further pass and push share the same deadline', async t => {
+  t.mock.method(console, 'warn');
+  const clock = { now: 0 };
+  let releases = 0;
+  const { module, calls, dispatched } = rpcModule({ clock, dispatchMs: 6_000, handlers: {
+    notification_work_candidates_v1: (args, n) => { clock.now += 1_000; return { data: { status: 'ok', items: n % 2 ? [low(n)] : [] } }; },
+    notification_work_sync_v1: args => { clock.now += 500; return { data: { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'created', id: args.p_subject }] } }; },
+    notification_work_release_v1: () => ({ data: { status: 'ok', again: ++releases === 1 } }),
+  } });
+  const deadlineAt = 25_000;
+  const run = await module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], deadlineAt, now: () => clock.now });
+  assert.equal(run.passes, 2, 'a write of the group arrived on another instance: one more pass');
+  assert.equal(releases, 2);
+  assert.deepEqual(calls.filter(c => c.name === 'notification_work_candidates_v1').map(c => c.args.p_force), [false, true, false, true],
+    'each pass takes the lease; its later rounds hold it');
+  assert.equal(run.created, 2);
+  assert.deepEqual(dispatched, [], 'after two passes less than a worst-case push round is left');
+  assert.equal(run.pushDeferred, 2);
+  assert.ok(clock.now <= deadlineAt);
+});
+
+test('run: targets of the write are decided first, also when the group is throttled elsewhere', async t => {
+  t.mock.method(console, 'warn');
+  const clock = { now: 0 };
+  const { module, calls } = rpcModule({ clock, handlers: {
+    notification_work_sync_targets_v1: () => ({ data: { status: 'ok', results: [
+      { type: 'sales.pos_unpaid_long', subject: 120, sync: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', status: 'resolved' }] } }] } }),
+    notification_work_candidates_v1: () => ({ data: { status: 'throttled', items: [] } }),
+    notification_work_release_v1: () => assert.fail('a throttled pass holds no lease'),
+  } });
+  const run = await module.runWorkNotifications({ force: false, types: ['sales.pos_unpaid_long'], deadlineAt: 25_000,
+    targets: [{ kind: 'pos_receipt', ids: [120, 120, -1] }], now: () => clock.now });
+  assert.deepEqual(calls.map(c => c.name), ['notification_work_sync_targets_v1', 'notification_work_candidates_v1']);
+  assert.deepEqual(calls[0].args, { p_kind: 'pos_receipt', p_ids: [120] });
+  assert.deepEqual([run.resolved, run.throttled], [1, true]);
+});
+
+test('run: a resolution reported with the new occurrence is counted; retry, unknown and busy wait', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: 0 };
   const { module } = workModule({
     clock,
-    candidates: round => ({ data: { status: 'ok', items: round === 1 ? [1, 2, 3].map(subject => ({ type: 'inventory.low_stock', subject })) : [] } }),
+    candidates: round => ({ data: { status: 'ok', items: round === 1 ? [1, 2, 3, 4].map(low) : [] } }),
     sync: ({ p_subject }) => ({ data: p_subject === 1
       ? { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'created', id: 9, previous: { status: 'resolved' } }] }
-      : p_subject === 2 ? { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'retry', reason: 'BW901' }] } : { status: 'busy' } }),
+      : p_subject === 2 ? { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'retry', reason: 'BW901' }] }
+      : p_subject === 3 ? { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'unknown' }] } : { status: 'busy' } }),
   });
   const run = await module.sweepWorkNotifications({ deadlineMs: 6_000, force: true, now: () => clock.now });
-  assert.deepEqual([run.created, run.resolved, run.retry, run.busy, run.complete], [1, 1, 1, 1, true]);
+  assert.deepEqual([run.created, run.resolved, run.retry, run.busy, run.complete], [1, 1, 2, 1, true]);
 });
 
-test('schedule: write groups ask only for their types, coalesce on one instance, crons stay forced', async t => {
+test('schedule: write groups ask only for their types, coalesce on one instance (targets kept), crons stay forced', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: Date.now() };
   let duringRun = null;
-  const { module, calls, after } = workModule({
-    clock, candidates: () => { duringRun?.(); duringRun = null; return { data: { status: 'ok', items: [] } }; },
-    sync: () => ({ data: { status: 'ok', results: [] } }),
-  });
+  const { module, calls, after } = rpcModule({ clock, handlers: {
+    notification_work_candidates_v1: () => { duringRun?.(); duringRun = null; return { data: { status: 'ok', items: [] } }; },
+    notification_work_sync_targets_v1: () => ({ data: { status: 'ok', results: [] } }),
+    notification_work_release_v1: () => ({ data: { status: 'ok', again: false } }),
+  } });
   assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable', 'pos']);
-  const all = new Set(Object.values(module.WORK_GROUPS).flat());
-  assert.equal(all.size, 7);
+  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 7);
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
-  module.scheduleWorkNotificationSweep({ group: 'inventory' });
-  module.scheduleWorkNotificationSweep({ group: 'pos' });
+  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [5] } });
   module.scheduleWorkNotificationSweep();
   assert.equal(after.length, 2, 'inventory coalesced; a call without group or force does nothing');
-  // Writes before the run starts are covered by its first pass; a write during the run asks for one more.
+  // A write during the run asks for one more pass on this instance (no parallel run).
   duringRun = () => module.scheduleWorkNotificationSweep({ group: 'inventory' });
   await after[0]();
   const inventoryCalls = calls.filter(c => c.name === 'notification_work_candidates_v1');
-  assert.equal(inventoryCalls.length, 2, 'one more pass for the write that arrived during the run');
-  assert.equal(after.length, 2, 'no parallel run');
+  assert.equal(inventoryCalls.length, 2);
+  assert.equal(after.length, 2);
   for (const call of inventoryCalls) {
     assert.deepEqual(call.args.p_types, ['inventory.low_stock', 'ledger.inventory_purchase_pending', 'ledger.inventory_purchase_review']);
-    assert.equal(call.args.p_force, false);
   }
+  // pos: a second write during its run brings its own targets into the next pass.
+  duringRun = () => module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [6] } });
   await after[1]();
-  assert.deepEqual(calls.at(-1).args.p_types, ['sales.pos_unpaid_long']);
+  assert.deepEqual(calls.filter(c => c.name === 'notification_work_sync_targets_v1').map(c => c.args.p_ids), [[5], [6]]);
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   assert.equal(after.length, 3, 'the group is free again after its run');
   module.scheduleWorkNotificationSweep({ force: true });
@@ -122,19 +175,24 @@ test('routes: sweep only after a successful write, with their group; the summary
     assert.equal((source.match(/scheduleWorkNotificationSweep\(/g) ?? []).length, handlers.length, path);
     for (const [method, group] of handlers) {
       const name = { POST: 'handlePost', PATCH: 'handlePatch', DELETE: 'handleDelete' }[method];
-      assert.ok(source.includes(`export async function ${method}(req: Request) {\n  const response = await ${name}(req);\n  if (response?.ok) scheduleWorkNotificationSweep({ group: "${group}" });\n  return response;\n}`), `${path} ${method}`);
+      assert.ok(source.includes(`export async function ${method}(req: Request) {\n  const startedAt = Date.now();\n  const response = await ${name}(req);\n  if (response?.ok) scheduleWorkNotificationSweep({ group: "${group}", startedAt });\n  return response;\n}`), `${path} ${method}`);
     }
   }
+  // Tail calls: right before the success response, with the subjects the write resolved.
   const tailCall = {
-    'app/api/admin/ledger/candidates/[id]/route.ts': ['purchase', 'return ledgerJson({ ok: true, result });'],
-    'app/api/admin/ledger/payables/pay/route.ts': ['payable', 'return ledgerJson({ ok: true, result }, 201);'],
-    'app/api/admin/sales/receipts/[id]/payment-status/route.ts': ['pos', 'return NextResponse.json({ ok: true, result: data });'],
+    'app/api/admin/ledger/candidates/[id]/route.ts': ['scheduleWorkNotificationSweep({ group: "purchase", targets: { kind: "ledger_candidate", ids: [candidateId] }, startedAt });', 'return ledgerJson({ ok: true, result });'],
+    'app/api/admin/ledger/payables/pay/route.ts': ['scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [Number(body.partyId)] }, startedAt });', 'return ledgerJson({ ok: true, result }, 201);'],
+    'app/api/admin/sales/receipts/[id]/payment-status/route.ts': ['scheduleWorkNotificationSweep({ group: "pos", targets: { kind: "pos_receipt", ids: [receiptId] }, startedAt });', 'return NextResponse.json({ ok: true, result: data });'],
+    'app/api/admin/ledger/inventory-projection/[inventoryLogId]/resolve/route.ts': ['if (data?.status === "synced") {\n      scheduleWorkNotificationSweep({ group: "purchase", startedAt,', 'return ledgerJson({ ...data, ok: data?.status === "synced" }'],
   };
-  for (const [path, [group, success]] of Object.entries(tailCall)) {
+  for (const [path, [call, success]] of Object.entries(tailCall)) {
     const source = read(path);
-    const index = source.indexOf(`scheduleWorkNotificationSweep({ group: "${group}" });`);
+    const index = source.indexOf(call);
     assert.ok(index > 0 && source.indexOf(success) > index && source.lastIndexOf('return', source.indexOf(success) - 1) < index, path);
     assert.equal((source.match(/scheduleWorkNotificationSweep\(/g) ?? []).length, 1, path);
+    const fnStart = source.lastIndexOf('export async function', index);
+    const captured = source.indexOf('const startedAt = Date.now();', fnStart);
+    assert.ok(captured > fnStart && captured < index && !source.slice(fnStart, captured).includes('await'), `${path}: request start captured first`);
   }
   assert.doesNotMatch(read('app/api/admin/ledger/inventory-work/route.ts'), /scheduleWorkNotificationSweep|notifications\/work/);
 });

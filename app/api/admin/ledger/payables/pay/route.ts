@@ -4,6 +4,7 @@ import { PAYMENT_REFRESH_MESSAGES } from "@/lib/ledger/payable-payment-messages"
 import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   const auth = await requireLedgerActor();
   if (auth.response || !auth.actor) return auth.response;
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
@@ -29,7 +30,8 @@ export async function POST(request: Request) {
     const status = result?.status ?? "PAYABLE_PAYMENT_FAILED";
     return ledgerJson({ ok: false, code: status.toUpperCase() }, status === "forbidden" ? 403 : ["idempotency_conflict", "idempotency_state_invalid", "amount_exceeds_outstanding", "already_paid", "invalid_allocation"].includes(status) ? 409 : 400);
   }
-  // 09-EXPANSION: supplier payment work after a committed payment only.
-  scheduleWorkNotificationSweep({ group: "payable" });
+  // 09-EXPANSION: supplier payment work after a committed payment only; that party's current
+  // supplier-payment notifications are decided at once.
+  scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [Number(body.partyId)] }, startedAt });
   return ledgerJson({ ok: true, result }, 201);
 }
