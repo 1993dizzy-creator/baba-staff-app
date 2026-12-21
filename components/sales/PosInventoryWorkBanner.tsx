@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import type { InventoryWorkEntry, InventoryWorkStatus } from "@/lib/sales/inventory-work-status";
@@ -86,6 +86,7 @@ export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }:
 }) {
   const generation = useWorkBannerScope();
   const [revision, setRevision] = useState(0);
+  const activeRequest = useRef<AbortController | null>(null);
   const [result, setResult] = useState<{
     generation: string;
     mode: InventoryWorkStatus["scope"];
@@ -94,7 +95,10 @@ export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }:
   }>();
   const t = labels[lang];
   useEffect(() => {
-    const refresh = () => setRevision((value) => value + 1);
+    const refresh = () => {
+      // A pending read already covers focus. Manual and close refreshes can still replace it.
+      if (!activeRequest.current) setRevision((value) => value + 1);
+    };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
@@ -102,6 +106,10 @@ export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }:
   useEffect(() => {
     if (generation === null || readWorkBannerScope() !== generation) return;
     const controller = new AbortController();
+    activeRequest.current = controller;
+    const clearActiveRequest = () => {
+      if (activeRequest.current === controller) activeRequest.current = null;
+    };
     const current = () => !controller.signal.aborted && readWorkBannerScope() === generation;
     void (async () => {
       try {
@@ -124,9 +132,14 @@ export function PosInventoryWorkBanner({ lang, mode, businessDate, refreshKey }:
           generation, mode, failed: true,
           last: previous?.generation === generation && previous.mode === mode ? previous.last : undefined,
         }));
+      } finally {
+        clearActiveRequest();
       }
     })();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      clearActiveRequest();
+    };
   }, [generation, mode, revision, refreshKey]);
 
   const scoped = result?.generation === generation && result.mode === mode ? result : undefined;

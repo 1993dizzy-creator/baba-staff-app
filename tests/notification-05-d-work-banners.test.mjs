@@ -184,6 +184,90 @@ test("POS inventory renders receipt groups and verified shortages without extra 
   }
 });
 
+test("POS inventory reuses the pending read on focus and refreshes across close and scope changes", options, async () => {
+  const fixture = await maintenanceFixture("tests/pos-work-refresh-fixture", {
+    "../tests/pos-work-refresh-fixture": `const {createElement}=require("react");
+      const {PosInventoryWorkBanner}=require("@/components/sales/PosInventoryWorkBanner");
+      window.logout=require("@/lib/auth/session-logout-fence").beginSessionLogout;
+      exports.default=props=>createElement(PosInventoryWorkBanner,props);`,
+  }, { css });
+  const endpoint = "/api/admin/sales/inventory-deductions/work-status";
+  const waiting = { ok: true, status: { scope: "part", count: 0, waitingCount: 1, entries: [
+    { businessDate: "2026-12-20", execution: "unconfirmed", reasons: ["waiting"], items: [] },
+  ] } };
+  try {
+    const { page } = fixture;
+    const banner = page.locator('[data-work-banner="pending"]');
+    const failure = page.locator('[data-work-banner="failure"]');
+    const mount = refreshKey => page.evaluate(key => window.mount({ mode: "part", lang: "ko", refreshKey: key }), refreshKey);
+    const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const focus = async () => {
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await frame();
+    };
+    const aborted = () => page.evaluate(() => window.qa.requests.map(request => request.init.signal.aborted));
+    const waitForReads = count => page.waitForFunction(count => window.qa.requests.length === count, count);
+
+    await page.evaluate(() => {
+      localStorage.setItem("baba_user", JSON.stringify({ id: 9, role: "leader", part: "bar" }));
+      window.fetch = window.qa.fetch;
+    });
+    await mount(0);
+    await waitForReads(1);
+    await focus();
+    await focus();
+    assert.deepEqual(await aborted(), [false]);
+    await answer(page, endpoint, waiting);
+    await banner.waitFor();
+
+    await focus();
+    await waitForReads(2);
+    await banner.locator(".toggle").click();
+    await banner.getByRole("button", { name: "다시 조회", exact: true }).click();
+    await waitForReads(3);
+    await mount(1);
+    await waitForReads(4);
+    assert.deepEqual((await aborted()).slice(1), [true, true, false]);
+    // The fixture can deliver canceled responses to exercise the component's own scope fence.
+    await answer(page, endpoint, {}, 503);
+    await answer(page, endpoint, {}, 503);
+    await focus();
+    assert.equal(await failure.count(), 0);
+    assert.deepEqual((await aborted()).slice(1), [true, true, false]);
+    await answer(page, endpoint, {}, 503);
+    await failure.waitFor();
+    assert.equal(await banner.isVisible(), true);
+
+    await focus();
+    await waitForReads(5);
+    await page.evaluate(() => {
+      localStorage.setItem("baba_user", JSON.stringify({ id: 9, role: "leader", part: "kitchen" }));
+      window.dispatchEvent(new Event("baba_user_updated"));
+    });
+    await waitForReads(6);
+    assert.deepEqual((await aborted()).slice(4), [true, false]);
+    await banner.waitFor({ state: "hidden" });
+    await answer(page, endpoint, waiting);
+    await focus();
+    assert.equal(await banner.count(), 0);
+    assert.equal((await aborted()).length, 6);
+    await answer(page, endpoint, {}, 503);
+    await failure.locator(".toggle").click();
+    await failure.getByText("현재 건수 확인 불가").waitFor();
+    await focus();
+    await waitForReads(7);
+    await page.evaluate(() => window.logout());
+    await frame();
+    assert.equal((await aborted())[6], true);
+    await answer(page, endpoint, waiting);
+    await focus();
+    assert.equal(await page.locator("[data-work-banner]").count(), 0);
+    assert.equal((await aborted()).length, 7);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("pending suppliers keep their exact registration links and long names at 320px", options, async () => {
   const stylesheet = "@/app/(protected)/admin/partners/partners.module.css";
   const fixture = await maintenanceFixture("components/partners/PartnerSettingsPanel.tsx", {

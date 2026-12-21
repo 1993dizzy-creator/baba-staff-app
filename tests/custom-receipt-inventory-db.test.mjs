@@ -409,6 +409,7 @@ test('existing modification audit records CUSTOM addition, name/quantity/price/V
 });
 
 const workMigration = read('supabase/migrations/20261204153851_pos_inventory_work_status.sql');
+const workOptimization = read('supabase/migrations/20261221104744_optimize_pos_inventory_work_canceled_candidates.sql');
 const posShortage = 'inventory.pos_deduction_pending';
 const adminScope = { scope: 'admin' };
 const barScope = { scope: 'part', part: 'bar' };
@@ -440,6 +441,7 @@ test('02B: snapshot uses unified history, attributes composite work by target, a
   const db = await workDatabase();
   try {
     await db.exec(workMigration);
+    await db.exec(workOptimization);
     const client = pgliteClient(db);
     let oldRequests = 0, oldRows = 0, oldBytes = 0;
     const load = loader({ ...client, from(table) {
@@ -549,6 +551,7 @@ test('02B: more than 1000 rows per collection, explicit overflow and service-onl
   const db = await workDatabase();
   try {
     await db.exec(workMigration);
+    await db.exec(workOptimization);
     await db.exec(`update pos_sales_receipts set inventory_deduction_pending_status='old' where id=1;
       insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,inventory_deduction_auto_eligible_at)
         select i,'queued-'||i,'cukcuk','2026-05-02',3,now() from generate_series(2,1002) i;
@@ -575,6 +578,7 @@ test('02B-FINAL: paid queue, durable reprocess holds and active cancel can be ca
   const db = await workDatabase();
   try {
     await db.exec(workMigration);
+    await db.exec(workOptimization);
     await db.exec(`
       create index pos_sales_receipts_auto_deduction_eligible_idx on pos_sales_receipts
         (inventory_deduction_auto_eligible_at,inventory_deduction_last_checked_at,id)
@@ -605,7 +609,7 @@ test('02B-FINAL: paid queue, durable reprocess holds and active cancel can be ca
     `);
     const load = loader(pgliteClient(db));
     const evaluate = load('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
-    const functionBody = workMigration.match(/as \$\$\r?\n(\s*with reprocess_holds[\s\S]+?)\r?\n\$\$;/)[1];
+    const functionBody = workOptimization.match(/as \$\$\r?\n(\s*with reprocess_holds[\s\S]+?)\r?\n\$\$;/)[1];
     const plan = (await q(db,'explain (analyze,buffers,format json) '+functionBody))[0]['QUERY PLAN'][0];
     const started = performance.now();
     const snapshot = await notificationCall(db,'pos_inventory_work_snapshot_v1');
@@ -636,10 +640,57 @@ test('02B-FINAL: paid queue, durable reprocess holds and active cancel can be ca
   } finally { await db.close(); }
 });
 
+test('05-D: modern and legacy cancellation matches preserve the snapshot, work scopes and function ACL', async () => {
+  const db = await workDatabase();
+  try {
+    await db.exec(workMigration);
+    await db.exec(`
+      insert into pos_sales_receipts(id,ref_id,source,business_date,payment_status,is_canceled) values
+        (2,'modern','cukcuk','2026-12-20',3,true), (3,'legacy','cukcuk','2026-12-20',3,true),
+        (4,'restored','cukcuk','2026-12-20',3,true), (5,'failed-reversal','cukcuk','2026-12-20',3,true),
+        (6,'belongs-to-modern','cukcuk','2026-12-20',3,true), (7,null,'cukcuk','2026-12-20',3,true),
+        (8,'','cukcuk','2026-12-20',3,true), (9,'not-canceled','cukcuk','2026-12-20',3,false),
+        (10,'failed-deduction','cukcuk','2026-12-20',3,true);
+      insert into pos_inventory_deductions(id,receipt_id,invoice_ref_id,inventory_item_id,status,operation_type,reversal_of_deduction_id,deduct_quantity) values
+        (2,2,'belongs-to-modern',1,'applied','deduct',null,2),
+        (3,null,'legacy',1,'success','deduct',null,3),
+        (4,null,'restored',1,'applied','deduct',null,4),
+        (5,null,'failed-reversal',1,'applied','deduct',null,5),
+        (7,null,null,1,'applied','deduct',null,7),
+        (8,null,'',1,'applied','deduct',null,8),
+        (9,null,'not-canceled',1,'applied','deduct',null,9),
+        (10,null,'failed-deduction',1,'failed','deduct',null,10),
+        (11,null,'modern',1,'applied','deduct',null,1),
+        (12,4,'restored',1,'success','revert',4,4),
+        (13,5,'failed-reversal',1,'failed','revert',5,5);`);
+    const metadata = () => q(db, `select oid,proowner,proacl::text,provolatile,prosecdef,proconfig
+      from pg_proc where oid = 'public.pos_inventory_work_snapshot_v1()'::regprocedure`);
+    const contract = await metadata();
+    const before = await notificationCall(db, 'pos_inventory_work_snapshot_v1');
+    assert.deepEqual(before.receipts.map(r => r.id), [2,3,5,8]);
+    assert.deepEqual(before.deductions.map(d => [d.id,d.receipt_id]), [[2,2],[3,3],[5,5],[8,8],[11,2]]);
+
+    await db.exec(workOptimization);
+    const after = await notificationCall(db, 'pos_inventory_work_snapshot_v1');
+    assert.deepEqual(await metadata(), contract);
+    assert.deepEqual(after, before);
+    const evaluate = loader(pgliteClient(db))('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
+    const admin = evaluate(after, adminScope, true);
+    assert.deepEqual(admin, evaluate(before, adminScope, true));
+    assert.equal(admin.entries.find(r => r.receiptId === 3).items[0].restore, 3);
+    const part = evaluate(after, barScope, true);
+    assert.deepEqual(part, evaluate(before, barScope, true));
+    assert.equal(part.count, 4);
+    assert.ok(part.entries.every(entry => !('receiptId' in entry) && !('refNo' in entry)));
+    assert.equal(evaluate(after, { scope: 'part', part: 'kitchen' }, true).count, 0);
+  } finally { await db.close(); }
+});
+
 test('02B-FINAL: reprocess retains the old target across parts and distinguishes gate, zero and unknown stock', async () => {
   const db = await workDatabase();
   try {
     await db.exec(workMigration);
+    await db.exec(workOptimization);
     const load = loader(pgliteClient(db));
     const evaluate = load('lib/sales/inventory-work-status-server.ts').evaluateInventoryWork;
     await seedApplied(db,load);
