@@ -58,7 +58,8 @@ test("payment verification offers the unused prepayment as a no-outflow settleme
   // date/memo (a new outflow's fields) are not shown when settling from a prepayment
   assert.match(section, /\{usePrepayment \? <p className=\{styles\.verificationNotice\}/);
   // ordinary payments still go through the existing idempotent pay client
-  assert.match(section, /await sendPayablePayment\(\{ partyId: payment\.partyId, fundAccountId: Number\(accountId\)/);
+  assert.match(section, /partyId: payment\.partyId, fundAccountId: account\.id/);
+  assert.match(section, /await sendPayablePayment\(reviewed\?\.body \?\? body, onPaid,/);
 });
 
 test("prepayment API routes call only the new RPCs with the actor id and validated ids", () => {

@@ -1151,20 +1151,19 @@ function LedgerEntriesContent() {
               {payableExpanded ? <div className={styles.statusBody} id="payable-summary-body">
               {!payablesReady ? (payablesFailed ? <p role="alert" className={styles.error}>{vi ? "Không thể tải công nợ. Vui lòng tải lại trang." : "미납금을 불러오지 못했습니다. 새로고침해주세요."}</p> : <InventoryLoadingCard lang={lang} inline minHeight={56} label={vi ? "Đang tải công nợ…" : "미납금을 불러오는 중입니다…"} />) : <>
               <PayableMonthTotals summary={payables.summary} vi={vi} />
-              {payableDisplay.parties.length || payableDisplay.other ? (
                 <div className={styles.payableParties} id="payable-parties-list">{payableDisplay.parties.map((party) => <button type="button" key={party.partyId} onClick={() => setPayableParty({...party,viewMonth:month})}>
                   <span className={styles.payablePartyMain}><span className={styles.payablePartyEmoji} role="img" aria-label={partnerTypeLabel(party.partnerType,lang)}>{ledgerPartyEmoji(partnerByLedgerParty.get(party.partyId)?.emoji,party.partnerType)}</span><span className={styles.payablePartyName}>{party.partyName}</span>
                     <small className={styles.payablePartyPeriod}>{vi ? `Phát sinh T${Number(month.slice(5,7))}` : `${Number(month.slice(5,7))}월 외상`}: {payableNumber(party.periodPurchases)} · {vi ? `Thanh toán T${Number(month.slice(5,7))}` : `${Number(month.slice(5,7))}월 지급`}: {payableNumber(party.periodPayments)}{party.periodPrepaymentApplied ? <> · {vi ? "Bù trả trước" : "선결제 충당"}: {payableNumber(party.periodPrepaymentApplied)}</> : null}</small>
                   </span><strong aria-label={vi ? "Công nợ cuối tháng" : "월말 미납"}>{money(party.closingOutstanding)}</strong><small>{party.openCount}{vi ? " khoản" : "건"}</small><i aria-hidden>›</i>
                 </button>)}
-                {payableDisplay.other ? <PaymentVerificationSection
+                <PaymentVerificationSection
                   group={payableDisplay.other}
                   accounts={businessAccounts}
                   vi={vi}
                   canPay={month === currentMonth()}
                   onPaid={async () => { if (!await load()) throw new Error("PAYMENT_REFRESH_FAILED"); setNotice(vi ? "Đã ghi nhận thanh toán." : "결제를 기록했습니다."); }}
-                /> : null}</div>
-              ) : <p className={styles.payableEmpty}>{vi ? "Không có công nợ chưa thanh toán." : "미납금이 없습니다."}</p>}
+                /></div>
+              {!payableDisplay.parties.length && !payableDisplay.other ? <p className={styles.payableEmpty}>{vi ? "Không có công nợ chưa thanh toán." : "미납금이 없습니다."}</p> : null}
               </>} </div> : null}
             </section>
             <section className={styles.statusCard} aria-labelledby="card-settlement-title">

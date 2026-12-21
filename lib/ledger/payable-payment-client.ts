@@ -3,16 +3,21 @@ export type PayablePaymentBody = {
   partyId: number; fundAccountId: number; occurredAt: string; amount: number;
   allocations: { payableId: number; allocatedAmount: number }[]; memo: string | null;
 };
-export type PendingPayablePayment = { requestId: string; body: PayablePaymentBody; fixedRequestId?: true };
+export type PendingPayablePayment = {
+  requestId: string; body: PayablePaymentBody; fixedRequestId?: true; requireReconciliation?: true;
+};
 const changedEvent = "ledger-payable-payment-changed";
 const running = new Map<string, Promise<void>>();
 // Only V2 business validation results prove this key has no successful payment.
 // Authentication/API refusals can occur AFTER an earlier committed response was lost.
 const refusedPaymentCodes = new Set(["INVALID_AMOUNT", "INVALID_PARTY", "INVALID_ACCOUNT", "INVALID_ALLOCATIONS", "DUPLICATE_PAYABLE", "PAYABLE_PARTY_MISMATCH", "INVALID_ALLOCATION", "ALLOCATION_SUM_MISMATCH", "AMOUNT_EXCEEDS_OUTSTANDING", "ALREADY_PAID"]);
-function storageKey(partyId: number) {
+function storagePrefix() {
   const user = JSON.parse(localStorage.getItem("baba_user") || "null");
   if (!user?.id) throw new Error("PAYMENT_SESSION_REQUIRED");
-  return `ledger-payable-payment:${user.id}:${partyId}`;
+  return `ledger-payable-payment:${user.id}:`;
+}
+function storageKey(partyId: number) {
+  return storagePrefix() + partyId;
 }
 function canonical(body: PayablePaymentBody) {
   return JSON.stringify({ partyId: body.partyId, fundAccountId: body.fundAccountId, amount: body.amount, occurredAt: new Date(body.occurredAt).toISOString(),
@@ -28,6 +33,12 @@ export function pendingPayablePayment(partyId: number): PendingPayablePayment | 
   const raw = sessionStorage.getItem(storageKey(partyId));
   return raw ? JSON.parse(raw) as PendingPayablePayment : null;
 }
+export function payableReconciliationParties(): number[] {
+  const prefix = storagePrefix();
+  return Object.keys(sessionStorage).filter(key => key.startsWith(prefix))
+    .map(key => Number(key.slice(prefix.length)))
+    .filter(partyId => Number.isSafeInteger(partyId) && partyId > 0 && pendingPayablePayment(partyId)?.requireReconciliation);
+}
 function changed() { window.dispatchEvent(new Event(changedEvent)); }
 export function subscribePayablePayment(listener: () => void) {
   window.addEventListener(changedEvent, listener);
@@ -36,20 +47,26 @@ export function subscribePayablePayment(listener: () => void) {
 export function sendPayablePayment(
   body: PayablePaymentBody,
   onConfirmed: () => Promise<void>,
-  options?: { requestId: string; recover?: true },
+  options?: { requestId: string; recover?: true; requireReconciliation?: true; reconciled?: true },
 ): Promise<void> {
   const requestId = options && normalizePayableRequestId(options.requestId);
   if (options && !requestId) return Promise.reject(new Error("INVALID_REQUEST_ID"));
   const key = storageKey(body.partyId);
   const pending = pendingPayablePayment(body.partyId);
   if (options?.recover && !pending) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
+  if (pending?.requireReconciliation && !(options?.recover && options.reconciled)) {
+    return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
+  }
   if (pending && (
     (requestId ? pending.requestId.toLowerCase() !== requestId : pending.fixedRequestId)
     || canonical(pending.body) !== canonical(body)
   )) return Promise.reject(new Error("PAYMENT_REQUEST_PENDING"));
   const active = running.get(key);
   if (active) return active;
-  const attempt = pending ?? (requestId ? { requestId, body, fixedRequestId: true as const } : { requestId: crypto.randomUUID(), body });
+  const attempt: PendingPayablePayment = pending ?? {
+    requestId: requestId || crypto.randomUUID(), body,
+    ...(requestId && { fixedRequestId: true, requireReconciliation: options?.requireReconciliation }),
+  };
   // Storage failure prevents sending: losing the key would make retry unsafe.
   if (!pending) sessionStorage.setItem(key, JSON.stringify(attempt));
   // An explicit submission shows its exact body. Recovery always uses the stored body.
