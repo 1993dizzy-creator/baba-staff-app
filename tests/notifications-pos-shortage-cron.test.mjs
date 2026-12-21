@@ -586,7 +586,7 @@ test('writer text and link: bounded KO/VI body, no unconditional retry promise, 
   // lock-screen push text stays generic (built from the type code only; 09-A-3 wording)
   const messages = load('lib/notifications/push/messages.ts', {});
   const lock = messages.buildPushPayload({ notificationId: 5, typeCode: n.typeCode, lang: 'ko' });
-  assert.deepEqual([lock.title, lock.body], ['BABA · POS 재고 미차감', '재고 차감이 보류된 POS 판매를 확인해 주세요.']);
+  assert.deepEqual([lock.title, lock.body], ['POS 재고 미차감', '재고 차감이 보류된 POS 판매를 확인해 주세요.']);
 });
 
 // ---------------------------------------------------------------------------------------------

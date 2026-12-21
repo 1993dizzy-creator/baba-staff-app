@@ -1,0 +1,98 @@
+// BABA-NOTIFICATION-09-UI-FINAL: two-line card text ("area - type" / key fact) for the 7 approved types,
+// built only from the stored title/body. Inputs mirror the writers' exact KO/VI wording; anything else
+// must fall back to the original title and body unchanged.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { notificationCardText } from '../lib/notifications/card.ts';
+import { loadTs } from './helpers/sales-auth-harness.mjs';
+
+// The real POS shortage writer (its DB/server imports are inert stubs; only the pure builder is used).
+const { buildShortageNotification } = loadTs('lib/notifications/pos-deduction-shortage.ts');
+
+const item = (typeCode, titleKo, titleVi, bodyKo, bodyVi) => ({ typeCode, titleKo, titleVi, bodyKo, bodyVi });
+const both = (source) => ['ko', 'vi'].map(lang => { const c = notificationCardText(source, lang); return [c.label, c.detail, c.summarized]; });
+
+test('leave request: name · date (KO YY-MM-DD, VI DD/MM/YYYY); reopened is a separate label', () => {
+  const body = (name, date) => [`${name} · ${date}\n휴무 신청이 승인 대기 중입니다.`, `${name} · ${date}\nĐơn nghỉ đang chờ duyệt.`];
+  assert.deepEqual(both(item('attendance.leave_request_pending', '새로운 휴무 신청', 'Có đơn xin nghỉ mới', ...body('tú', '2026-12-22'))), [
+    ['근태 - 휴무신청', 'tú · 26-12-22', true], ['Chấm công - Đơn xin nghỉ', 'tú · 22/12/2026', true]]);
+  assert.deepEqual(both(item('attendance.leave_request_pending', '휴무 승인 취소 · 재확인 필요', 'Đơn nghỉ cần duyệt lại', ...body('Nguyễn Thị Thanh', '2027-01-05'))), [
+    ['근태 - 휴무 재확인', 'Nguyễn Thị Thanh · 27-01-05', true], ['Chấm công - Duyệt lại đơn nghỉ', 'Nguyễn Thị Thanh · 05/01/2027', true]]);
+  // A name containing the separator keeps every character (only the trailing date is re-ordered).
+  const long = 'Trần · Văn Một Hai Ba Bốn Năm Sáu Bảy Tám Chín Mười Mười Một';
+  assert.equal(notificationCardText(item('attendance.leave_request_pending', '새로운 휴무 신청', 'Có đơn xin nghỉ mới', ...body(long, '2026-12-31')), 'ko').detail, `${long} · 26-12-31`);
+});
+
+test('supplier, sales, projection, POS leader view and reserve: label + key fact from the writer text', () => {
+  assert.deepEqual(both(item('partner.supplier_registration_pending', '거래처 등록대기', 'Nhà cung cấp chờ đăng ký',
+    'Chợ Bến Thành · A · 거래처 등록을 확인해 주세요.', 'Chợ Bến Thành · A · Vui lòng kiểm tra đăng ký.')), [
+    ['거래처 - 등록대기', 'Chợ Bến Thành · A', true], ['Nhà cung cấp - Chờ đăng ký', 'Chợ Bến Thành · A', true]]);
+  assert.deepEqual(both(item('sales.payment_mismatch', 'POS 결제 불일치', 'Thanh toán POS không khớp',
+    '영수증의 결제 내역을 확인해 주세요.', 'Vui lòng kiểm tra thanh toán trên hóa đơn.')), [
+    ['매출 - POS 결제 불일치', '영수증의 결제 내역을 확인해 주세요.', true], ['Doanh thu - Thanh toán POS không khớp', 'Vui lòng kiểm tra thanh toán trên hóa đơn.', true]]);
+  assert.deepEqual(both(item('sales.business_day_close_blocked', '영업 마감 확인 필요', 'Cần kiểm tra chốt ngày',
+    '해당 영업일의 마감 상태를 확인해 주세요.', 'Vui lòng kiểm tra trạng thái chốt ngày.')), [
+    ['매출 - 영업 마감', '해당 영업일의 마감 상태를 확인해 주세요.', true], ['Doanh thu - Chốt ngày', 'Vui lòng kiểm tra trạng thái chốt ngày.', true]]);
+  assert.deepEqual(both(item('ledger.inventory_projection_failed', '입고 장부 반영 실패', 'Không thể ghi sổ phiếu nhập',
+    '장부내역에서 해당 입고를 확인해 주세요.', 'Vui lòng kiểm tra phiếu nhập trong sổ.')), [
+    ['장부 - 입고 반영 실패', '장부내역에서 해당 입고를 확인해 주세요.', true], ['Sổ sách - Ghi sổ phiếu nhập thất bại', 'Vui lòng kiểm tra phiếu nhập trong sổ.', true]]);
+  assert.deepEqual(both(item('inventory.pos_deduction_pending', '담당 파트 POS 재고 미차감', 'POS chưa trừ kho của bộ phận',
+    '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.', 'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.')), [
+    ['재고 - POS 미차감', '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.', true], ['Tồn kho - POS chưa trừ kho', 'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.', true]]);
+  assert.deepEqual(both(item('ledger.reserve_allocation_pending', '준비금 확정대기', 'Khoản dự phòng chờ xác nhận',
+    '임대료 준비금 · 2027-01 · 60,000,000\n예정 배정을 확정하거나 건너뛰어 주세요.',
+    '임대료 준비금 · 2027-01 · 60,000,000\nVui lòng xác nhận hoặc bỏ qua khoản phân bổ dự kiến.')), [
+    ['장부 - 준비금 확정대기', '임대료 준비금 · 2027-01 · 60,000,000', true], ['Sổ sách - Dự phòng chờ xác nhận', '임대료 준비금 · 01/2027 · 60,000,000', true]]);
+});
+
+test('POS shortage (real TS writer): receipt + item lines kept, only the fixed closing instruction dropped', () => {
+  const written = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: [
+    { inventoryItemId: 1, inventoryItemName: 'Bia Tiger', inventoryUnit: 'lon', requiredQuantity: 3, currentQuantity: 1, shortageQuantity: 2, posItemNames: ['Tiger'] },
+  ] });
+  const ko = notificationCardText(written, 'ko'); const vi = notificationCardText(written, 'vi');
+  assert.deepEqual([ko.label, ko.detail], ['재고 - POS 미차감', '영업일 2026-12-20 · 영수증 R-0077\nBia Tiger: 필요 3 lon / 현재 1 lon (부족 2 lon) · 상품 Tiger']);
+  assert.deepEqual([vi.label, vi.detail], ['Tồn kho - POS chưa trừ kho', 'Ngày kinh doanh 2026-12-20 · Hóa đơn R-0077\nBia Tiger: cần 3 lon / tồn 1 lon (thiếu 2 lon) · Món Tiger']);
+  // A body clipped at 500 chars loses the closing line: shown unchanged, nothing dropped.
+  const clipped = { ...written, bodyKo: written.bodyKo.split('\n').slice(0, 2).join('\n') + '…' };
+  assert.deepEqual(notificationCardText(clipped, 'ko'), { label: written.titleKo, detail: clipped.bodyKo, summarized: false });
+});
+
+test('unknown wording, old formats, test/unknown types and missing bodies fall back to title/body unchanged', () => {
+  const cases = [
+    item('attendance.leave_request_pending', '휴무 신청', 'Đơn nghỉ', 'tú · 2026-12-22\n휴무 신청이 승인 대기 중입니다.', 'x'), // other title
+    item('attendance.leave_request_pending', '새로운 휴무 신청', 'Có đơn xin nghỉ mới', 'tú · 22/12/2026\n휴무 신청이 승인 대기 중입니다.', 'tú'), // other date form
+    item('attendance.leave_request_pending', '새로운 휴무 신청', 'Có đơn xin nghỉ mới', 'tú · 2026-12-22', 'tú'), // no 2nd line
+    item('partner.supplier_registration_pending', '거래처 등록대기', 'Nhà cung cấp chờ đăng ký', ' · 거래처 등록을 확인해 주세요.', ''), // empty name
+    item('sales.payment_mismatch', 'POS 결제 불일치', 'Thanh toán POS không khớp', '결제 확인 필요', null), // other body
+    item('ledger.reserve_allocation_pending', '준비금 확정대기', 'Khoản dự phòng chờ xác nhận', '준비금 · 2027-01\n예정 배정을 확정하거나 건너뛰어 주세요.', null), // no amount
+    item('system.qa_alert', 'QA 알림', 'QA thông báo', '본문', 'Nội dung'),
+    item('inventory.pos_deduction_pending', '재고 부족', 'Thiếu', null, null),
+  ];
+  for (const source of cases) for (const lang of ['ko', 'vi']) {
+    const title = lang === 'vi' ? source.titleVi : source.titleKo; const body = lang === 'vi' ? source.bodyVi : source.bodyKo;
+    assert.deepEqual(notificationCardText(source, lang), { label: title, detail: body || null, summarized: false }, `${source.typeCode} ${lang}`);
+  }
+});
+
+test('the summarized wording is the wording the SQL writers actually store (KO and VI)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const sql = f => readFileSync(`supabase/migrations/${f}`, 'utf8');
+  const expect = {
+    '20261204180000_attendance_leave_work_notifications.sql': ["'새로운 휴무 신청'", "'Có đơn xin nghỉ mới'", "'휴무 승인 취소 · 재확인 필요'",
+      "'Đơn nghỉ cần duyệt lại'", "v_name || ' · ' || r.work_date || E'\\n휴무 신청이 승인 대기 중입니다.'", "E'\\nĐơn nghỉ đang chờ duyệt.'"],
+    '20261206120638_supplier_alias_work_notifications.sql': ["'titleKo','거래처 등록대기','titleVi','Nhà cung cấp chờ đăng ký'",
+      "||' · 거래처 등록을 확인해 주세요.'", "||' · Vui lòng kiểm tra đăng ký.'"],
+    '20261210074916_sales_work_notifications.sql': ["'titleKo','POS 결제 불일치','titleVi','Thanh toán POS không khớp'",
+      "'bodyKo','영수증의 결제 내역을 확인해 주세요.','bodyVi','Vui lòng kiểm tra thanh toán trên hóa đơn.'",
+      "'titleKo','영업 마감 확인 필요','titleVi','Cần kiểm tra chốt ngày'",
+      "'bodyKo','해당 영업일의 마감 상태를 확인해 주세요.','bodyVi','Vui lòng kiểm tra trạng thái chốt ngày.'"],
+    '20261206102535_ledger_inventory_projection_work_notifications.sql': ["'titleKo','입고 장부 반영 실패','titleVi','Không thể ghi sổ phiếu nhập'",
+      "'bodyKo','장부내역에서 해당 입고를 확인해 주세요.','bodyVi','Vui lòng kiểm tra phiếu nhập trong sổ.'"],
+    '20261204153851_pos_inventory_work_status.sql': ["'담당 파트 POS 재고 미차감'", "'POS chưa trừ kho của bộ phận'",
+      "'월간매출에서 담당 파트의 재고차감 현황을 확인하세요.'", "'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.'"],
+    '20261219094044_ledger_reserve_work_notifications.sql': ["'titleKo','준비금 확정대기','titleVi','Khoản dự phòng chờ xác nhận'",
+      "v_name || ' · ' || to_char(a.scheduled_month,'YYYY-MM') || ' · ' || v_amount", "E'\\n예정 배정을 확정하거나 건너뛰어 주세요.'",
+      "E'\\nVui lòng xác nhận hoặc bỏ qua khoản phân bổ dự kiến.'", "to_char(round(a.planned_amount),'FM999,999,999,999,990')"],
+  };
+  for (const [file, needles] of Object.entries(expect)) for (const needle of needles) assert.ok(sql(file).includes(needle), `${file}: ${needle}`);
+});

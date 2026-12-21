@@ -5,28 +5,29 @@
 
 export const PUSH_PAYLOAD_VERSION = 1 as const;
 
-// 09-A-3: the business type is in the title ("BABA · <type>") so it reads at a glance on a banner;
-// the body is one fixed, generic action sentence per type (still no names, amounts or receipt data).
+// 09-A-3 / 09-UI-FINAL: the title is only the short business type, so it is not cut off on a banner;
+// the app itself is identified by the OS (app name and icon), so no "BABA ·" prefix. The body is one
+// fixed, generic action sentence per type (still no names, amounts or receipt data).
 const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name: string; body: string } }> = {
   "attendance.leave_request_pending": {
-    ko: { name: "휴무 신청 대기", body: "새로운 휴무 신청을 확인해 주세요." },
-    vi: { name: "Đơn nghỉ chờ duyệt", body: "Vui lòng kiểm tra đơn xin nghỉ mới." },
+    ko: { name: "휴무 신청", body: "새로운 휴무 신청을 확인해 주세요." },
+    vi: { name: "Đơn xin nghỉ", body: "Vui lòng kiểm tra đơn xin nghỉ mới." },
   },
   "ledger.inventory_projection_failed": {
-    ko: { name: "입고 장부 반영 실패", body: "장부에 반영되지 않은 입고 내역을 확인해 주세요." },
-    vi: { name: "Không thể ghi sổ phiếu nhập", body: "Vui lòng kiểm tra phiếu nhập chưa được ghi sổ." },
+    ko: { name: "입고 반영 실패", body: "장부에 반영되지 않은 입고 내역을 확인해 주세요." },
+    vi: { name: "Lỗi ghi sổ phiếu nhập", body: "Vui lòng kiểm tra phiếu nhập chưa được ghi sổ." },
   },
   "ledger.reserve_allocation_pending": {
     ko: { name: "준비금 확정대기", body: "확정이 필요한 준비금 배정을 확인해 주세요." },
-    vi: { name: "Khoản dự phòng chờ xác nhận", body: "Vui lòng kiểm tra khoản dự phòng cần xác nhận." },
+    vi: { name: "Dự phòng chờ xác nhận", body: "Vui lòng kiểm tra khoản dự phòng cần xác nhận." },
   },
   "inventory.pos_deduction_pending": {
     ko: { name: "POS 재고 미차감", body: "재고 차감이 보류된 POS 판매를 확인해 주세요." },
     vi: { name: "POS chưa trừ kho", body: "Vui lòng kiểm tra đơn bán POS đang tạm dừng trừ kho." },
   },
   "sales.payment_mismatch": {
-    ko: { name: "POS 결제 확인", body: "결제 금액이 맞지 않는 POS 영수증을 확인해 주세요." },
-    vi: { name: "Kiểm tra thanh toán POS", body: "Vui lòng kiểm tra hóa đơn POS có số tiền thanh toán chưa khớp." },
+    ko: { name: "POS 결제 불일치", body: "결제 금액이 맞지 않는 POS 영수증을 확인해 주세요." },
+    vi: { name: "Thanh toán POS lệch", body: "Vui lòng kiểm tra hóa đơn POS có số tiền thanh toán chưa khớp." },
   },
   "sales.business_day_close_blocked": {
     ko: { name: "영업 마감 확인", body: "영업 마감 상태를 확인해 주세요." },
@@ -49,7 +50,7 @@ export function buildPushPayload(input: {
   const lang = input.lang === "vi" ? "vi" : "ko";
   const text = TYPE_TEXT[input.typeCode]?.[lang];
   // Unknown type: the previous generic wording (no type name).
-  const title = text ? `BABA · ${text.name}` : lang === "vi" ? "Thông báo BABA" : "BABA 알림";
+  const title = text ? text.name : lang === "vi" ? "Thông báo BABA" : "BABA 알림";
   const body = text ? text.body
     : lang === "vi" ? "Có thông báo công việc mới. Mở ứng dụng để xem." : "새 업무 알림이 있습니다. 앱에서 확인해주세요.";
   const badge = typeof input.unreadCount === "number" && Number.isSafeInteger(input.unreadCount) && input.unreadCount >= 0

@@ -1,0 +1,102 @@
+// BABA-NOTIFICATION-09-UI-FINAL: two-line card text for the notification center.
+// Line 1 is "<area> - <type>", line 2 the event's key fact, both taken ONLY from the title/body the
+// existing writers store (SQL notification_upsert_v2 callers and lib/notifications/pos-deduction-shortage.ts).
+// A type is summarized only when its stored title AND body match the writer's exact format; any other
+// text (older wording, unknown or test types, a clipped body) falls back to the original title and body,
+// so nothing is guessed, fetched or dropped. The leave date is re-ordered for display only (no time zone math).
+
+export type CardLang = "ko" | "vi";
+export type NotificationCardText = { label: string; detail: string | null; summarized: boolean };
+type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null };
+
+const LABELS = {
+  leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
+  leaveReopened: { ko: "근태 - 휴무 재확인", vi: "Chấm công - Duyệt lại đơn nghỉ" },
+  supplier: { ko: "거래처 - 등록대기", vi: "Nhà cung cấp - Chờ đăng ký" },
+  payment: { ko: "매출 - POS 결제 불일치", vi: "Doanh thu - Thanh toán POS không khớp" },
+  close: { ko: "매출 - 영업 마감", vi: "Doanh thu - Chốt ngày" },
+  pos: { ko: "재고 - POS 미차감", vi: "Tồn kho - POS chưa trừ kho" },
+  projection: { ko: "장부 - 입고 반영 실패", vi: "Sổ sách - Ghi sổ phiếu nhập thất bại" },
+  reserve: { ko: "장부 - 준비금 확정대기", vi: "Sổ sách - Dự phòng chờ xác nhận" },
+} as const;
+
+// Writer wording (KO / VI), kept byte-for-byte with the producers.
+const LEAVE = {
+  title: { ko: "새로운 휴무 신청", vi: "Có đơn xin nghỉ mới" },
+  titleReopened: { ko: "휴무 승인 취소 · 재확인 필요", vi: "Đơn nghỉ cần duyệt lại" },
+  line2: { ko: "휴무 신청이 승인 대기 중입니다.", vi: "Đơn nghỉ đang chờ duyệt." },
+};
+const SUPPLIER = { title: { ko: "거래처 등록대기", vi: "Nhà cung cấp chờ đăng ký" },
+  suffix: { ko: " · 거래처 등록을 확인해 주세요.", vi: " · Vui lòng kiểm tra đăng ký." } };
+const FIXED: Record<string, { label: keyof typeof LABELS; title: Record<CardLang, string>; body: Record<CardLang, string> }[]> = {
+  "sales.payment_mismatch": [{ label: "payment", title: { ko: "POS 결제 불일치", vi: "Thanh toán POS không khớp" },
+    body: { ko: "영수증의 결제 내역을 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán trên hóa đơn." } }],
+  "sales.business_day_close_blocked": [{ label: "close", title: { ko: "영업 마감 확인 필요", vi: "Cần kiểm tra chốt ngày" },
+    body: { ko: "해당 영업일의 마감 상태를 확인해 주세요.", vi: "Vui lòng kiểm tra trạng thái chốt ngày." } }],
+  "ledger.inventory_projection_failed": [{ label: "projection", title: { ko: "입고 장부 반영 실패", vi: "Không thể ghi sổ phiếu nhập" },
+    body: { ko: "장부내역에서 해당 입고를 확인해 주세요.", vi: "Vui lòng kiểm tra phiếu nhập trong sổ." } }],
+  // Leader read-time projection of a POS deduction event (20261204153851).
+  "inventory.pos_deduction_pending": [{ label: "pos", title: { ko: "담당 파트 POS 재고 미차감", vi: "POS chưa trừ kho của bộ phận" },
+    body: { ko: "월간매출에서 담당 파트의 재고차감 현황을 확인하세요.", vi: "Xem tình trạng trừ kho của bộ phận trong doanh thu tháng." } }],
+};
+const POS_SHORTAGE = {
+  title: { ko: "재고 부족으로 POS 영수증 미차감", vi: "Hóa đơn POS chưa trừ kho do thiếu hàng" },
+  first: { ko: /^영업일 (?:\d{4}-\d{2}-\d{2}|-) · 영수증 \S/, vi: /^Ngày kinh doanh (?:\d{4}-\d{2}-\d{2}|-) · Hóa đơn \S/ },
+  last: { ko: "재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.",
+    vi: "Vui lòng kiểm tra tồn kho và xử lý bằng cách nhập hàng hoặc tại màn hình kiểm tra trừ kho." },
+};
+const RESERVE = { title: { ko: "준비금 확정대기", vi: "Khoản dự phòng chờ xác nhận" },
+  line2: { ko: "예정 배정을 확정하거나 건너뛰어 주세요.", vi: "Vui lòng xác nhận hoặc bỏ qua khoản phân bổ dự kiến." } };
+
+const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
+const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
+
+function summarize(item: CardSource, lang: CardLang): { label: string; detail: string } | null {
+  const title = lang === "vi" ? item.titleVi : item.titleKo;
+  const body = lang === "vi" ? item.bodyVi : item.bodyKo;
+  if (typeof body !== "string") return null;
+  const lines = body.split("\n");
+  switch (item.typeCode) {
+    case "attendance.leave_request_pending": {
+      const reopened = title === LEAVE.titleReopened[lang];
+      if (!reopened && title !== LEAVE.title[lang]) return null;
+      const match = lines.length === 2 && lines[1] === LEAVE.line2[lang] ? LEAVE_LINE.exec(lines[0]) : null;
+      if (!match) return null;
+      const [, name, y, m, d] = match;
+      // Display order only: KO YY-MM-DD, VI DD/MM/YYYY (the stored work_date is a plain date).
+      const date = lang === "vi" ? `${d}/${m}/${y}` : `${y.slice(2)}-${m}-${d}`;
+      return { label: LABELS[reopened ? "leaveReopened" : "leave"][lang], detail: `${name} · ${date}` };
+    }
+    case "partner.supplier_registration_pending": {
+      const suffix = SUPPLIER.suffix[lang];
+      if (title !== SUPPLIER.title[lang] || lines.length !== 1 || !body.endsWith(suffix)) return null;
+      const name = body.slice(0, -suffix.length);
+      return name.trim() ? { label: LABELS.supplier[lang], detail: name } : null;
+    }
+    case "ledger.reserve_allocation_pending": {
+      if (title !== RESERVE.title[lang] || lines.length !== 2 || lines[1] !== RESERVE.line2[lang]) return null;
+      const match = RESERVE_LINE.exec(lines[0]);
+      if (!match) return null;
+      const [, name, y, m, amount] = match;
+      return { label: LABELS.reserve[lang], detail: `${name} · ${lang === "vi" ? `${m}/${y}` : `${y}-${m}`} · ${amount}` };
+    }
+    case "inventory.pos_deduction_pending": {
+      if (title === POS_SHORTAGE.title[lang]) {
+        // Receipt line + shortage item lines; only the fixed closing instruction is left out.
+        if (lines.length < 3 || !POS_SHORTAGE.first[lang].test(lines[0]) || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
+        return { label: LABELS.pos[lang], detail: lines.slice(0, -1).join("\n") };
+      }
+      break;
+    }
+  }
+  const fixed = FIXED[item.typeCode]?.find((entry) => entry.title[lang] === title && entry.body[lang] === body);
+  return fixed ? { label: LABELS[fixed.label][lang], detail: body } : null;
+}
+
+export function notificationCardText(item: CardSource, lang: CardLang): NotificationCardText {
+  const summary = summarize(item, lang);
+  if (summary) return { ...summary, summarized: true };
+  const title = lang === "vi" ? item.titleVi : item.titleKo;
+  const body = lang === "vi" ? item.bodyVi : item.bodyKo;
+  return { label: title, detail: body || null, summarized: false };
+}

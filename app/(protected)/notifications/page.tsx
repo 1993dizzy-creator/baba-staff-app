@@ -10,6 +10,7 @@ import { NotificationRefreshButton } from "@/components/notifications/Notificati
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { notificationHubText, notificationText } from "@/lib/text/notifications";
+import { notificationCardText } from "@/lib/notifications/card";
 import {
   isSafeInternalHref,
   type NotificationFilter,
@@ -392,38 +393,36 @@ function NotificationHistory() {
           {items.map((item) => {
             const unread = !item.readAt;
             const title = lang === "vi" ? item.titleVi : item.titleKo;
-            const body = lang === "vi" ? item.bodyVi : item.bodyKo;
+            const card = notificationCardText(item, lang);
             const canOpen = isSafeInternalHref(item.href);
             const resolved = item.status === "resolved";
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
               <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={unread ? "unread" : "read"}
-                style={{ ...styles.card, ...(resolved ? styles.cardResolved : null) }}>
-                <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
-                  <PushWorkIcon code={item.typeCode} color={tone.color} />
-                </span>
+                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null) }}>
+                <div style={styles.side}>
+                  <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
+                    <PushWorkIcon code={item.typeCode} color={tone.color} />
+                  </span>
+                  <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{t.cardStatus[item.status]}</span>
+                </div>
                 <div style={styles.content}>
                   <div style={styles.topRow}>
-                    <div data-notification-title style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 600, color: resolved ? "#475569" : "#111827" }}>
+                    <div data-notification-title style={{ ...styles.itemTitle, fontWeight: unread ? 800 : 650, color: resolved ? "#475569" : "#111827" }}>
                       {unread ? <span style={styles.unreadDot} role="img" aria-label={t.unread} title={t.unread} /> : null}
-                      {title}
+                      {card.label}
                     </div>
                     <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
                   </div>
-                  {body ? <div style={styles.body}>{body}</div> : null}
-                  <div style={styles.metaRow}>
-                    <span style={styles.metadata}>
-                      {t.domains[item.domain] ?? item.domain}
-                      <span aria-hidden="true"> · </span>
-                      <span style={resolved ? styles.resolvedStatus : undefined}>{resolved ? "✓ " : null}{t.status[item.status]}</span>
-                    </span>
+                  {card.detail || unread ? <div style={styles.bottomRow}>
+                    <div data-notification-detail style={styles.detail}>{card.detail}</div>
                     {unread ? (
                       <button type="button" style={styles.readButton} disabled={busyId !== null} onClick={() => void markRead(item)}>
                         {t.markRead}
                       </button>
                     ) : null}
-                  </div>
+                  </div> : null}
                 </div>
                 {canOpen ? (
                   <button type="button" style={styles.openButton} aria-label={`${t.open}: ${title}`} title={t.open}
@@ -469,31 +468,36 @@ const styles = {
     display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: 14, borderRadius: 14,
     background: "#fef2f2", color: "#b91c1c", fontSize: 14, fontWeight: 700, border: "1px solid #fecaca",
   },
-  list: { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 8 },
+  list: { listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 6 },
+  // 09-UI-FINAL: two rows (area - type / key fact) with the icon over the status; ~64px for a plain card.
+  // Text wraps instead of being clipped, so long names and Vietnamese only make the card taller.
   card: {
-    display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, padding: "10px 2px 10px 12px",
+    display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0, padding: "7px 2px 7px 8px",
     background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, overflowWrap: "anywhere",
   },
   cardResolved: { background: "#f8fafc" },
+  side: { flex: "none", width: 44, display: "flex", flexDirection: "column", alignItems: "center", gap: 2 },
   icon: {
     flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center",
-    width: 32, height: 32, borderRadius: 10, marginTop: 1,
+    width: 30, height: 30, borderRadius: 9,
   },
-  content: { flex: 1, minWidth: 0 },
+  cardStatus: { maxWidth: "100%", fontSize: 10.5, fontWeight: 800, lineHeight: 1.2, textAlign: "center", wordBreak: "keep-all", overflowWrap: "anywhere" },
+  content: { flex: 1, minWidth: 0, paddingTop: 2 },
   topRow: { display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 },
   // keep-all: Korean breaks between words; overflowWrap still breaks any over-long token (no clipping).
-  itemTitle: { flex: 1, minWidth: 0, fontSize: 15, lineHeight: 1.35, wordBreak: "keep-all", overflowWrap: "anywhere" },
+  itemTitle: { flex: 1, minWidth: 0, fontSize: 14.5, lineHeight: 1.3, wordBreak: "keep-all", overflowWrap: "anywhere" },
   unreadDot: {
     display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: "#ef4444",
     marginRight: 6, verticalAlign: "middle", position: "relative", top: -1,
   },
   time: { flex: "none", fontSize: 12, color: "#64748b", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" },
-  body: { marginTop: 2, fontSize: 13, color: "#374151", lineHeight: 1.45, wordBreak: "keep-all", overflowWrap: "anywhere" },
-  metaRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "0 8px", marginTop: 2, minHeight: 28 },
-  metadata: { minWidth: 0, fontSize: 12, color: "#64748b", overflowWrap: "anywhere" },
-  resolvedStatus: { color: "#15803d", fontWeight: 700 },
+  bottomRow: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, marginTop: 2 },
+  detail: {
+    flex: 1, minWidth: 0, fontSize: 13, color: "#374151", lineHeight: 1.4,
+    whiteSpace: "pre-line", wordBreak: "keep-all", overflowWrap: "anywhere",
+  },
   readButton: {
-    border: 0, borderRadius: 8, padding: "4px 6px", minHeight: 28,
+    flex: "none", border: 0, borderRadius: 8, padding: "2px 6px", minHeight: 26,
     background: "transparent", color: "#1e293b", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap",
   },
   openButton: {

@@ -1,4 +1,4 @@
-// BABA-NOTIFICATION-09-A-1/A-3: banner wording for the 6 push types (KO/VI) and service worker
+// BABA-NOTIFICATION-09-A-1/A-3/UI-FINAL: banner wording for the 6 push types (KO/VI) and service worker
 // display options (vibration request, tag dedupe, unsupported-option fallback, click target).
 // Real sound/vibration on a device is NOT proven here.
 import assert from 'node:assert/strict';
@@ -11,26 +11,26 @@ import { NOTIFICATION_TYPE_AREAS, isInAppOnlyNotification } from '../lib/notific
 const messages = loadTs('lib/notifications/push/messages.ts', {});
 const EXPECTED = {
   'attendance.leave_request_pending': {
-    ko: ['BABA · 휴무 신청 대기', '새로운 휴무 신청을 확인해 주세요.'],
-    vi: ['BABA · Đơn nghỉ chờ duyệt', 'Vui lòng kiểm tra đơn xin nghỉ mới.'] },
+    ko: ['휴무 신청', '새로운 휴무 신청을 확인해 주세요.'],
+    vi: ['Đơn xin nghỉ', 'Vui lòng kiểm tra đơn xin nghỉ mới.'] },
   'ledger.inventory_projection_failed': {
-    ko: ['BABA · 입고 장부 반영 실패', '장부에 반영되지 않은 입고 내역을 확인해 주세요.'],
-    vi: ['BABA · Không thể ghi sổ phiếu nhập', 'Vui lòng kiểm tra phiếu nhập chưa được ghi sổ.'] },
+    ko: ['입고 반영 실패', '장부에 반영되지 않은 입고 내역을 확인해 주세요.'],
+    vi: ['Lỗi ghi sổ phiếu nhập', 'Vui lòng kiểm tra phiếu nhập chưa được ghi sổ.'] },
   'ledger.reserve_allocation_pending': {
-    ko: ['BABA · 준비금 확정대기', '확정이 필요한 준비금 배정을 확인해 주세요.'],
-    vi: ['BABA · Khoản dự phòng chờ xác nhận', 'Vui lòng kiểm tra khoản dự phòng cần xác nhận.'] },
+    ko: ['준비금 확정대기', '확정이 필요한 준비금 배정을 확인해 주세요.'],
+    vi: ['Dự phòng chờ xác nhận', 'Vui lòng kiểm tra khoản dự phòng cần xác nhận.'] },
   'inventory.pos_deduction_pending': {
-    ko: ['BABA · POS 재고 미차감', '재고 차감이 보류된 POS 판매를 확인해 주세요.'],
-    vi: ['BABA · POS chưa trừ kho', 'Vui lòng kiểm tra đơn bán POS đang tạm dừng trừ kho.'] },
+    ko: ['POS 재고 미차감', '재고 차감이 보류된 POS 판매를 확인해 주세요.'],
+    vi: ['POS chưa trừ kho', 'Vui lòng kiểm tra đơn bán POS đang tạm dừng trừ kho.'] },
   'sales.payment_mismatch': {
-    ko: ['BABA · POS 결제 확인', '결제 금액이 맞지 않는 POS 영수증을 확인해 주세요.'],
-    vi: ['BABA · Kiểm tra thanh toán POS', 'Vui lòng kiểm tra hóa đơn POS có số tiền thanh toán chưa khớp.'] },
+    ko: ['POS 결제 불일치', '결제 금액이 맞지 않는 POS 영수증을 확인해 주세요.'],
+    vi: ['Thanh toán POS lệch', 'Vui lòng kiểm tra hóa đơn POS có số tiền thanh toán chưa khớp.'] },
   'sales.business_day_close_blocked': {
-    ko: ['BABA · 영업 마감 확인', '영업 마감 상태를 확인해 주세요.'],
-    vi: ['BABA · Kiểm tra chốt ngày', 'Vui lòng kiểm tra tình trạng chốt ngày.'] },
+    ko: ['영업 마감 확인', '영업 마감 상태를 확인해 주세요.'],
+    vi: ['Kiểm tra chốt ngày', 'Vui lòng kiểm tra tình trạng chốt ngày.'] },
 };
 
-test('09-A-3 payload: all 6 push types show the business type in the title, KO/VI, same safe contract', () => {
+test('09-A-3/UI-FINAL payload: all 6 push types show only the short business type as the title, KO/VI, same safe contract', () => {
   const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).filter(code => !isInAppOnlyNotification(code)).sort();
   assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 6 push-capable types (supplier alias stays in-app only)');
   for (const [typeCode, langs] of Object.entries(EXPECTED)) {
@@ -41,10 +41,11 @@ test('09-A-3 payload: all 6 push types show the business type in the title, KO/V
       assert.deepEqual([p.v, p.tag, p.url, p.badge], [1, 'baba-n-42', '/notifications/open?id=42', 3]);
       assert.ok(p.title.length <= 80 && p.body.length <= 160, 'fits the service worker limits');
       assert.doesNotMatch(p.title + p.body, /\d/, 'no numbers (amounts, receipt ids) on the lock screen');
+      assert.ok(!p.title.includes('BABA') && p.title.length <= 22, 'short title: the OS shows the app name and icon');
     }
   }
   // Unknown language falls back to KO; unknown type keeps the previous generic wording.
-  assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'en' }).title, 'BABA · POS 결제 확인');
+  assert.equal(messages.buildPushPayload({ notificationId: 1, typeCode: 'sales.payment_mismatch', lang: 'en' }).title, 'POS 결제 불일치');
   assert.deepEqual(['ko', 'vi'].map(lang => { const p = messages.buildPushPayload({ notificationId: 1, typeCode: 'system.unknown', lang }); return [p.title, p.body]; }), [
     ['BABA 알림', '새 업무 알림이 있습니다. 앱에서 확인해주세요.'],
     ['Thông báo BABA', 'Có thông báo công việc mới. Mở ứng dụng để xem.']]);
@@ -75,7 +76,7 @@ test('09-A-1 service worker: short vibration requested, sound left to the OS, ta
   await w.run('push', { data: { json: () => payload } }); // duplicate delivery of the same event
   assert.equal(w.shown.length, 2);
   for (const { title, options } of w.shown) {
-    assert.equal(title, 'BABA · Đơn nghỉ chờ duyệt');
+    assert.equal(title, 'Đơn xin nghỉ');
     assert.deepEqual([options.tag, options.renotify, options.icon, options.badge, options.data.url],
       ['baba-n-7', false, '/icons/icon-192.png', '/icons/badge-96.png?v=4', '/notifications/open?id=7']);
     assert.ok(Array.isArray(options.vibrate) && options.vibrate.length <= 4 && options.vibrate.reduce((a, b) => a + b, 0) <= 500, 'short pattern');
@@ -90,6 +91,6 @@ test('09-A-1 service worker: a browser that rejects vibrate still shows the same
   await w.run('push', { data: { json: () => { throw new Error('bad'); } } });
   assert.equal(w.attempts.length, 4);
   assert.deepEqual(w.shown.map(s => [s.title, s.options.tag, s.options.renotify, 'vibrate' in s.options]), [
-    ['BABA · POS 결제 확인', 'baba-n-9', false, false],
+    ['POS 결제 불일치', 'baba-n-9', false, false],
     ['BABA', 'baba-notification', false, false]]);
 });

@@ -12,6 +12,8 @@ export const notificationText = {
     tabs: { open: "전체", unread: "미읽음", resolved: "해결" },
     severity: { urgent: "긴급", warning: "주의", normal: "일반" },
     status: { open: "미해결", resolved: "해결됨" },
+    // 09-UI-FINAL: short state under the card icon.
+    cardStatus: { open: "미해결", resolved: "해결" },
     domains: {
       attendance: "근태", inventory: "재고", sales: "매출", pos: "POS", tables: "테이블",
       reservations: "예약", payroll: "급여", ledger: "장부", system: "시스템", partner: "거래처",
@@ -60,6 +62,7 @@ export const notificationText = {
     tabs: { open: "Tất cả", unread: "Chưa đọc", resolved: "Đã xử lý" },
     severity: { urgent: "Khẩn cấp", warning: "Chú ý", normal: "Thường" },
     status: { open: "Chưa xử lý", resolved: "Đã xử lý" },
+    cardStatus: { open: "Chưa xử lý", resolved: "Đã xử lý" },
     domains: {
       attendance: "Chấm công", inventory: "Tồn kho", sales: "Doanh thu", pos: "POS", tables: "Bàn",
       reservations: "Đặt bàn", payroll: "Lương", ledger: "Sổ sách", system: "Hệ thống", partner: "Nhà cung cấp",
