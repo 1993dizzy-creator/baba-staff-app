@@ -96,3 +96,36 @@ test('the summarized wording is the wording the SQL writers actually store (KO a
   };
   for (const [file, needles] of Object.entries(expect)) for (const needle of needles) assert.ok(sql(file).includes(needle), `${file}: ${needle}`);
 });
+
+// 09-EXPANSION: the wording of notification_private.work_eval (20261221150929), KO/VI.
+test('09-EXPANSION work types: area label + key fact; fixed instruction line dropped; other wording falls back', () => {
+  assert.deepEqual(both(item('attendance.early_leave_review', '조퇴 검토', 'Xem xét về sớm',
+    'Khoi · 2026-12-20 · 45분\n조퇴 기록을 검토해 주세요.', 'Khoi · 2026-12-20 · 45 phút\nVui lòng xem xét lượt về sớm.')), [
+    ['근태 - 조퇴 검토', 'Khoi · 26-12-20 · 45분', true], ['Chấm công - Xem xét về sớm', 'Khoi · 20/12/2026 · 45 phút', true]]);
+  assert.deepEqual(both(item('attendance.missing_checkout', '미퇴근', 'Chưa chấm công ra',
+    'Khoi · 2026-12-20\n퇴근 기록을 확인해 주세요.', 'Khoi · 2026-12-20\nVui lòng kiểm tra giờ ra.')), [
+    ['근태 - 미퇴근', 'Khoi · 26-12-20', true], ['Chấm công - Chưa chấm công ra', 'Khoi · 20/12/2026', true]]);
+  assert.deepEqual(both(item('ledger.inventory_purchase_pending', '입고 확정대기', 'Phiếu nhập chờ xác nhận',
+    '맥주 · 2026-12-19\n장부내역에서 입고를 확정해 주세요.', 'Bia · 2026-12-19\nVui lòng xác nhận phiếu nhập trong sổ.')), [
+    ['장부 - 입고 확정대기', '맥주 · 26-12-19', true], ['Sổ sách - Phiếu nhập chờ xác nhận', 'Bia · 19/12/2026', true]]);
+  assert.deepEqual(both(item('ledger.inventory_purchase_review', '입고 검토 필요', 'Phiếu nhập cần kiểm tra',
+    '맥주 · -\n장부내역에서 입고 내용을 검토해 주세요.', 'Bia · -\nVui lòng kiểm tra nội dung phiếu nhập trong sổ.')), [
+    ['장부 - 입고 검토 필요', '맥주 · -', true], ['Sổ sách - Phiếu nhập cần kiểm tra', 'Bia · -', true]]);
+  assert.deepEqual(both(item('inventory.low_stock', '재고 부족', 'Tồn kho thấp',
+    '맥주\n현재 2 병 · 기준 5 병', 'Bia\nHiện có 2 chai · Mức tối thiểu 5 chai')), [
+    ['재고 - 재고 부족', '맥주 · 현재 2 병 · 기준 5 병', true], ['Tồn kho - Tồn kho thấp', 'Bia · Hiện có 2 chai · Mức tối thiểu 5 chai', true]]);
+  assert.deepEqual(both(item('sales.pos_unpaid_long', 'POS 장기 미결제', 'POS chưa thanh toán lâu',
+    '영업일 2026-12-20 · 영수증 R-1 · 350,000\n30분 이상 결제되지 않은 영수증을 확인해 주세요.',
+    'Ngày kinh doanh 2026-12-20 · Hóa đơn R-1 · 350,000\nVui lòng kiểm tra hóa đơn chưa thanh toán quá 30 phút.')), [
+    ['매출 - POS 장기 미결제', '영업일 2026-12-20 · 영수증 R-1 · 350,000', true],
+    ['Doanh thu - POS chưa thanh toán lâu', 'Ngày kinh doanh 2026-12-20 · Hóa đơn R-1 · 350,000', true]]);
+  assert.deepEqual(both(item('partner.supplier_payment_unconfirmed', '결제 미확인', 'Chưa xác nhận thanh toán',
+    'Chợ A · 2026-12-18 · 120,000\n미납금 현황의 기타에서 결제를 확인해 주세요.',
+    'Chợ A · 2026-12-18 · 120,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.')), [
+    ['거래처 - 결제 미확인', 'Chợ A · 26-12-18 · 120,000', true], ['Nhà cung cấp - Chưa xác nhận thanh toán', 'Chợ A · 18/12/2026 · 120,000', true]]);
+  // Unexpected wording (other title, extra line) is shown unchanged.
+  for (const source of [
+    item('inventory.low_stock', '다른 제목', 'Khác', '맥주\n현재 2 병 · 기준 5 병', 'Bia\nHiện có 2 chai · Mức tối thiểu 5 chai'),
+    item('attendance.missing_checkout', '미퇴근', 'Chưa chấm công ra', 'Khoi · 2026-12-20\n다른 안내', 'Khoi · 2026-12-20\nKhác'),
+  ]) for (const [, , summarized] of both(source)) assert.equal(summarized, false);
+});

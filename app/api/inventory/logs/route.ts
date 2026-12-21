@@ -21,6 +21,7 @@ import {
 import { projectInventoryPurchaseLogs } from "@/lib/ledger/inventory-projection";
 import { resolveInventorySupplier } from "@/lib/inventory/supplier-partners-server";
 import { insertInventoryPriceLog } from "@/lib/inventory/price-logs";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 const getErrorMessage = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
@@ -391,6 +392,8 @@ export async function PATCH(req: Request) {
         { status: auth.status }
       );
     }
+    // 09-EXPANSION: work notifications after the response (low stock / purchases).
+    scheduleWorkNotificationSweep();
 
     if (process.env.INVENTORY_WRITER_MODE === "journal") {
       return NextResponse.json({ ok: false, code: "INVENTORY_SOURCE_AUDIT_IMMUTABLE", error: "Use an inventory correction to preserve the original audit." }, { status: 409 });
@@ -692,6 +695,8 @@ export async function DELETE(req: Request) {
         { status: auth.status }
       );
     }
+    // 09-EXPANSION: work notifications after the response (low stock / purchases).
+    scheduleWorkNotificationSweep();
 
     if (process.env.INVENTORY_WRITER_MODE === "journal") {
       return NextResponse.json({ ok: false, code: "INVENTORY_SOURCE_AUDIT_IMMUTABLE", error: "Inventory audit history must be preserved." }, { status: 409 });

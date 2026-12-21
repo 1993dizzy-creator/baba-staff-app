@@ -12,7 +12,7 @@ const pending = {
 };
 
 test("work summary preserves the response contract and records safe diagnostics only on read failure", async t => {
-  let code = 403, data = pending, error = null, calls = 0, recovery = 0;
+  let code = 403, data = pending, error = null, calls = 0, recovery = 0, workSweeps = 0;
   let timeout, expire = false, throwRpc = false, throwAfterRead = false;
   const logs = [];
   const privateText = "synthetic token, request or SQL must stay private";
@@ -38,6 +38,7 @@ test("work summary preserves the response contract and records safe diagnostics 
         return { data, error };
       } };
     } } },
+    "@/lib/notifications/work": { scheduleWorkNotificationSweep() { workSweeps++; } },
     "@/lib/notifications/inventory-projection": { scheduleInventoryProjectionNotifications() {
       recovery++;
       if (throwAfterRead) {
@@ -87,12 +88,14 @@ test("work summary preserves the response contract and records safe diagnostics 
   data = { ...pending, total: "2" };
   await failure("incomplete_response");
   assert.equal(recovery,0);
+  assert.equal(workSweeps,0, "09-EXPANSION: no work sweep without a complete read");
 
   data = pending;
   assert.deepEqual((await (await route.GET(request)).json()).summary,pending);
   data = { complete:true, total:0, selected:0, groups:{} };
   assert.equal((await (await route.GET(request)).json()).summary.total,0);
   assert.equal(recovery,2);
+  assert.equal(workSweeps,2, "09-EXPANSION: work sweep scheduled with the projection recovery");
   assert.equal(logs.length,0);
   throwAfterRead = true;
   await failure("exception");

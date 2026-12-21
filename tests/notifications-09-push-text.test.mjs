@@ -28,11 +28,30 @@ const EXPECTED = {
   'sales.business_day_close_blocked': {
     ko: ['영업 마감 확인', '영업 마감 상태를 확인해 주세요.'],
     vi: ['Kiểm tra chốt ngày', 'Vui lòng kiểm tra tình trạng chốt ngày.'] },
+  // 09-EXPANSION: 6 push-capable work types (partner.supplier_payment_unconfirmed is APP only).
+  'attendance.early_leave_review': {
+    ko: ['조퇴 검토', '검토가 필요한 조퇴 기록을 확인해 주세요.'],
+    vi: ['Xem xét về sớm', 'Vui lòng kiểm tra lượt về sớm cần xem xét.'] },
+  'attendance.missing_checkout': {
+    ko: ['미퇴근', '퇴근 기록이 없는 근무를 확인해 주세요.'],
+    vi: ['Chưa chấm công ra', 'Vui lòng kiểm tra ca làm chưa có giờ ra.'] },
+  'ledger.inventory_purchase_pending': {
+    ko: ['입고 확정대기', '장부 확정이 필요한 입고를 확인해 주세요.'],
+    vi: ['Phiếu nhập chờ duyệt', 'Vui lòng kiểm tra phiếu nhập cần xác nhận trong sổ.'] },
+  'ledger.inventory_purchase_review': {
+    ko: ['입고 검토 필요', '검토가 필요한 입고 내역을 확인해 주세요.'],
+    vi: ['Phiếu nhập cần xem lại', 'Vui lòng kiểm tra phiếu nhập cần xem lại.'] },
+  'inventory.low_stock': {
+    ko: ['재고 부족', '기준 수량 이하로 떨어진 재고를 확인해 주세요.'],
+    vi: ['Tồn kho thấp', 'Vui lòng kiểm tra mặt hàng dưới mức tối thiểu.'] },
+  'sales.pos_unpaid_long': {
+    ko: ['POS 장기 미결제', '오래 결제되지 않은 POS 영수증을 확인해 주세요.'],
+    vi: ['POS chờ thanh toán lâu', 'Vui lòng kiểm tra hóa đơn POS chưa thanh toán lâu.'] },
 };
 
-test('09-A-3/UI-FINAL payload: all 6 push types show only the short business type as the title, KO/VI, same safe contract', () => {
+test('09-A-3/UI-FINAL/09-EXPANSION payload: all 12 push types show only the short business type as the title, KO/VI, same safe contract', () => {
   const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).filter(code => !isInAppOnlyNotification(code)).sort();
-  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 6 push-capable types (supplier alias stays in-app only)');
+  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 12 push-capable types (both supplier types stay in-app only)');
   for (const [typeCode, langs] of Object.entries(EXPECTED)) {
     for (const lang of ['ko', 'vi']) {
       const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, openCount: 3 });
@@ -53,6 +72,8 @@ test('09-A-3/UI-FINAL payload: all 6 push types show only the short business typ
   assert.deepEqual(['ko', 'vi'].map(lang => { const p = messages.buildPushPayload({ notificationId: 1, typeCode: 'system.unknown', lang }); return [p.title, p.body]; }), [
     ['BABA 알림', '새 업무 알림이 있습니다. 앱에서 확인해주세요.'],
     ['Thông báo BABA', 'Có thông báo công việc mới. Mở ứng dụng để xem.']]);
+  assert.equal(isInAppOnlyNotification('partner.supplier_payment_unconfirmed'), true);
+  assert.equal(NOTIFICATION_TYPE_AREAS['partner.supplier_payment_unconfirmed'], 'PARTNER');
 });
 
 function loadWorker({ rejectVibrate = false } = {}) {

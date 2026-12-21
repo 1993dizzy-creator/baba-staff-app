@@ -2,6 +2,7 @@ import { requireRole } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { parsePendingResolutionBody } from "@/lib/sales/pos-pending-payment-policy";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -28,6 +29,8 @@ export async function POST(
 ) {
   const auth = await requireRole(["owner", "master", "manager"]);
   if (!auth.ok) return NextResponse.json({ ok: false, code: auth.code }, { status: auth.status });
+  // 09-EXPANSION: work notifications after the response (POS unpaid resolution).
+  scheduleWorkNotificationSweep();
 
   const { id } = await context.params;
   const receiptId = Number(id);

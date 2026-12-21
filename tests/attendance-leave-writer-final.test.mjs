@@ -53,6 +53,7 @@ test("admin writers only invalidate the observed pending generation after a succ
     "@/lib/attendance/tracking-policy": { isAttendanceTrackingUser: () => true },
     "@/lib/attendance/audit-log": { recordAttendanceAuditLog: async audit => audits.push(audit) },
     "@/lib/notifications/leave-pending": { scheduleLeaveNotification: (...args) => syncs.push(args) },
+    "@/lib/notifications/work": { scheduleWorkNotificationSweep() {} },
   });
   const send = action => route.POST({ json: async () =>
     ({ action, user_id: 8, work_date: source.work_date, time: "09:00",

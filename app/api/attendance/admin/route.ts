@@ -35,6 +35,7 @@ import {
   getAttendanceTrackingDisabledMessage,
   isAttendanceTrackingUser,
 } from "@/lib/attendance/tracking-policy";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 type Action =
   | "force_check_in"
@@ -223,6 +224,8 @@ export async function POST(req: Request) {
   try {
     const auth = await requireAttendanceActor();
     if (!auth.ok) return attendanceAuthFailure(auth);
+    // 09-EXPANSION: work notifications after the response (attendance corrections).
+    scheduleWorkNotificationSweep();
     const body = await req.json();
 
     const {

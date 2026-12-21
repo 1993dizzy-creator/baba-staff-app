@@ -18,6 +18,13 @@ const LABELS = {
   pos: { ko: "재고 - POS 미차감", vi: "Tồn kho - POS chưa trừ kho" },
   projection: { ko: "장부 - 입고 반영 실패", vi: "Sổ sách - Ghi sổ phiếu nhập thất bại" },
   reserve: { ko: "장부 - 준비금 확정대기", vi: "Sổ sách - Dự phòng chờ xác nhận" },
+  earlyLeave: { ko: "근태 - 조퇴 검토", vi: "Chấm công - Xem xét về sớm" },
+  missingCheckout: { ko: "근태 - 미퇴근", vi: "Chấm công - Chưa chấm công ra" },
+  purchasePending: { ko: "장부 - 입고 확정대기", vi: "Sổ sách - Phiếu nhập chờ xác nhận" },
+  purchaseReview: { ko: "장부 - 입고 검토 필요", vi: "Sổ sách - Phiếu nhập cần kiểm tra" },
+  lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
+  posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
+  supplierPayment: { ko: "거래처 - 결제 미확인", vi: "Nhà cung cấp - Chưa xác nhận thanh toán" },
 } as const;
 
 // Writer wording (KO / VI), kept byte-for-byte with the producers.
@@ -48,6 +55,26 @@ const POS_SHORTAGE = {
 const RESERVE = { title: { ko: "준비금 확정대기", vi: "Khoản dự phòng chờ xác nhận" },
   line2: { ko: "예정 배정을 확정하거나 건너뛰어 주세요.", vi: "Vui lòng xác nhận hoặc bỏ qua khoản phân bổ dự kiến." } };
 
+// 09-EXPANSION work types (20261221150929 notification_private.work_eval): fixed title + fixed last line.
+type WorkCard = { label: keyof typeof LABELS; title: Record<CardLang, string>; last: Record<CardLang, string>; dated?: boolean };
+const WORK: Record<string, WorkCard> = {
+  "attendance.early_leave_review": { label: "earlyLeave", title: { ko: "조퇴 검토", vi: "Xem xét về sớm" },
+    last: { ko: "조퇴 기록을 검토해 주세요.", vi: "Vui lòng xem xét lượt về sớm." }, dated: true },
+  "attendance.missing_checkout": { label: "missingCheckout", title: { ko: "미퇴근", vi: "Chưa chấm công ra" },
+    last: { ko: "퇴근 기록을 확인해 주세요.", vi: "Vui lòng kiểm tra giờ ra." }, dated: true },
+  "ledger.inventory_purchase_pending": { label: "purchasePending", title: { ko: "입고 확정대기", vi: "Phiếu nhập chờ xác nhận" },
+    last: { ko: "장부내역에서 입고를 확정해 주세요.", vi: "Vui lòng xác nhận phiếu nhập trong sổ." }, dated: true },
+  "ledger.inventory_purchase_review": { label: "purchaseReview", title: { ko: "입고 검토 필요", vi: "Phiếu nhập cần kiểm tra" },
+    last: { ko: "장부내역에서 입고 내용을 검토해 주세요.", vi: "Vui lòng kiểm tra nội dung phiếu nhập trong sổ." }, dated: true },
+  "sales.pos_unpaid_long": { label: "posUnpaid", title: { ko: "POS 장기 미결제", vi: "POS chưa thanh toán lâu" },
+    last: { ko: "30분 이상 결제되지 않은 영수증을 확인해 주세요.", vi: "Vui lòng kiểm tra hóa đơn chưa thanh toán quá 30 phút." } },
+  "partner.supplier_payment_unconfirmed": { label: "supplierPayment", title: { ko: "결제 미확인", vi: "Chưa xác nhận thanh toán" },
+    last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." }, dated: true },
+};
+// Low stock: line 1 the item, line 2 the stock against the threshold (both kept: no fixed instruction).
+const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^현재 .+ · 기준 .+$/, vi: /^Hiện có .+ · Mức tối thiểu .+$/ } };
+const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
+
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
 const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
 
@@ -56,7 +83,20 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   const body = lang === "vi" ? item.bodyVi : item.bodyKo;
   if (typeof body !== "string") return null;
   const lines = body.split("\n");
+  const work = WORK[item.typeCode];
+  if (work) {
+    if (title !== work.title[lang] || lines.length !== 2 || lines[1] !== work.last[lang] || !lines[0].trim()) return null;
+    // Display order only, like the leave card: KO YY-MM-DD, VI DD/MM/YYYY.
+    // A missing date ("-") keeps the line as written.
+    const match = work.dated ? WORK_DATE.exec(lines[0]) : null;
+    const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${match[5]}` : lines[0];
+    return { label: LABELS[work.label][lang], detail };
+  }
   switch (item.typeCode) {
+    case "inventory.low_stock": {
+      if (title !== LOW_STOCK.title[lang] || lines.length !== 2 || !lines[0].trim() || !LOW_STOCK.second[lang].test(lines[1])) return null;
+      return { label: LABELS.lowStock[lang], detail: `${lines[0]} · ${lines[1]}` };
+    }
     case "attendance.leave_request_pending": {
       const reopened = title === LEAVE.titleReopened[lang];
       if (!reopened && title !== LEAVE.title[lang]) return null;

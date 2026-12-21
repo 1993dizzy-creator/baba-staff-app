@@ -5,6 +5,7 @@ import {
   callSalesSyncRoute,
   buildSalesSyncCronResponse,
 } from "@/lib/pos/cukcuk/sales-sync-cron-shared";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -12,6 +13,8 @@ export const runtime = "nodejs";
 export async function GET(req: Request) {
   const guardResponse = authorizeCron(req);
   if (guardResponse) return guardResponse;
+  // 09-EXPANSION: work notification sweep after this response (own budget, never changes the outcome).
+  scheduleWorkNotificationSweep({ force: true });
 
   const posAdminSecret = process.env.POS_ADMIN_SECRET?.trim();
 

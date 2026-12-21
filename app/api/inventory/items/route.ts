@@ -38,6 +38,7 @@ import {
   INVENTORY_PART_VALUES,
   validateInventoryPartPayload,
 } from "@/lib/inventory/parts";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -389,6 +390,8 @@ export async function POST(req: Request) {
   try {
     const { actor, response } = await authenticatedActorResponse();
     if (response) return response;
+    // 09-EXPANSION: work notifications after the response (low stock / purchases).
+    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     const { payload, registrationType, reason } = body;
@@ -500,6 +503,8 @@ export async function PATCH(req: Request) {
   try {
     const { actor, response } = await authenticatedActorResponse();
     if (response) return response;
+    // 09-EXPANSION: work notifications after the response (low stock / purchases).
+    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     const {
@@ -1051,6 +1056,8 @@ export async function PATCH(req: Request) {
 export async function DELETE(req: Request) {
   const { actor, response } = await authenticatedActorResponse();
   if (response) return response;
+  // 09-EXPANSION: work notifications after the response (low stock / purchases).
+  scheduleWorkNotificationSweep();
   const body = await req.json().catch(() => null);
   if (!body?.id) return jsonError("missing_item_id", "Missing id", 400);
   const itemId = Number(body.id);

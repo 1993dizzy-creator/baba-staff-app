@@ -33,6 +33,31 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "영업 마감 확인", body: "영업 마감 상태를 확인해 주세요." },
     vi: { name: "Kiểm tra chốt ngày", body: "Vui lòng kiểm tra tình trạng chốt ngày." },
   },
+  // 09-EXPANSION (the APP-only supplier payment type is never pushed).
+  "attendance.early_leave_review": {
+    ko: { name: "조퇴 검토", body: "검토가 필요한 조퇴 기록을 확인해 주세요." },
+    vi: { name: "Xem xét về sớm", body: "Vui lòng kiểm tra lượt về sớm cần xem xét." },
+  },
+  "attendance.missing_checkout": {
+    ko: { name: "미퇴근", body: "퇴근 기록이 없는 근무를 확인해 주세요." },
+    vi: { name: "Chưa chấm công ra", body: "Vui lòng kiểm tra ca làm chưa có giờ ra." },
+  },
+  "ledger.inventory_purchase_pending": {
+    ko: { name: "입고 확정대기", body: "장부 확정이 필요한 입고를 확인해 주세요." },
+    vi: { name: "Phiếu nhập chờ duyệt", body: "Vui lòng kiểm tra phiếu nhập cần xác nhận trong sổ." },
+  },
+  "ledger.inventory_purchase_review": {
+    ko: { name: "입고 검토 필요", body: "검토가 필요한 입고 내역을 확인해 주세요." },
+    vi: { name: "Phiếu nhập cần xem lại", body: "Vui lòng kiểm tra phiếu nhập cần xem lại." },
+  },
+  "inventory.low_stock": {
+    ko: { name: "재고 부족", body: "기준 수량 이하로 떨어진 재고를 확인해 주세요." },
+    vi: { name: "Tồn kho thấp", body: "Vui lòng kiểm tra mặt hàng dưới mức tối thiểu." },
+  },
+  "sales.pos_unpaid_long": {
+    ko: { name: "POS 장기 미결제", body: "오래 결제되지 않은 POS 영수증을 확인해 주세요." },
+    vi: { name: "POS chờ thanh toán lâu", body: "Vui lòng kiểm tra hóa đơn POS chưa thanh toán lâu." },
+  },
 };
 
 export type PushPayload = {

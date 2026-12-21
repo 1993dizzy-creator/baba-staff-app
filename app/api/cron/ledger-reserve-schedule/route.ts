@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { authorizeCron } from "@/lib/pos/cukcuk/sales-sync-cron-shared";
 import { syncReserveWorkForCron } from "@/lib/notifications/reserve-work";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -13,6 +14,8 @@ export const runtime = "nodejs";
 export async function GET(req: Request) {
   const guardResponse = authorizeCron(req);
   if (guardResponse) return guardResponse;
+  // 09-EXPANSION: 03:17 covers the after-close window (missing check-out) outside the POS crons.
+  scheduleWorkNotificationSweep({ force: true });
 
   const month = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Ho_Chi_Minh",

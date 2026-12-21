@@ -119,17 +119,18 @@ test('manual generation helper: sync then push run in after(), each with its own
 });
 
 function cronRoute(syncReserveWorkForCron) {
-  const rpcs = [];
+  const rpcs = []; const sweeps = [];
   const route = loadTs('app/api/cron/ledger-reserve-schedule/route.ts', {
     'next/server': nextMock,
     '@/lib/pos/cukcuk/sales-sync-cron-shared': { authorizeCron: () => null },
     '@/lib/notifications/reserve-work': { syncReserveWorkForCron },
+    '@/lib/notifications/work': { scheduleWorkNotificationSweep: (options) => { sweeps.push(options); } },
     '@/lib/supabase/server': { supabaseServer: {
       from() { const q = { select: () => q, in: () => q, eq: () => q, order: async () => ({ data: [{ id: 1, role: 'owner' }], error: null }) }; return q; },
       async rpc(name, args) { rpcs.push({ name, args }); return { data: { status: 'ok', createdCount: 1 }, error: null }; },
     } },
   });
-  return { route, rpcs };
+  return { route, rpcs, sweeps };
 }
 
 test('cron route: generation contract unchanged; sync result attached; failure never fails the cron', async () => {
@@ -141,6 +142,8 @@ test('cron route: generation contract unchanged; sync result attached; failure n
   assert.equal(body.notifications.created, 1);
   assert.deepEqual(ok.rpcs.map(r => r.name), ['ledger_generate_reserve_schedule_v2']);
   assert.equal(ok.rpcs[0].args.p_require_auto_generate, true);
+  // 09-EXPANSION: the 03:17 run also schedules the forced work sweep (after the response, never awaited).
+  assert.deepEqual(ok.sweeps, [{ force: true }]);
   for (const sync of [async () => ({ status: 'unavailable' }), async () => { throw new Error('boom'); }]) {
     const failed = cronRoute(sync);
     const res = await failed.route.GET(new Request('http://x/api/cron/ledger-reserve-schedule'));

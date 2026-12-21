@@ -12,7 +12,19 @@ export const NOTIFICATION_DOMAINS = [
 ] as const;
 export type NotificationDomain = (typeof NOTIFICATION_DOMAINS)[number];
 export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_pending";
-export const isInAppOnlyNotification = (typeCode: string) => typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE;
+/** 09-EXPANSION: APP-only like the supplier registration type (no push area; the DB refuses push). */
+export const SUPPLIER_PAYMENT_NOTIFICATION_TYPE = "partner.supplier_payment_unconfirmed";
+export const isInAppOnlyNotification = (typeCode: string) =>
+  typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE || typeCode === SUPPLIER_PAYMENT_NOTIFICATION_TYPE;
+/**
+ * 09-EXPANSION work types synchronized by notification_work_sync_v1 (20261221150929). The DB decides
+ * occurrence and resolution from the existing business rules; the app only triggers bounded sweeps.
+ */
+export const WORK_NOTIFICATION_TYPES = [
+  "attendance.early_leave_review", "attendance.missing_checkout", "ledger.inventory_purchase_pending",
+  "ledger.inventory_purchase_review", "inventory.low_stock", "sales.pos_unpaid_long", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
+] as const;
+export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
 export const isSalesWorkNotification = (typeCode: string) =>
   typeCode === "sales.payment_mismatch" || typeCode === "sales.business_day_close_blocked";
 
@@ -75,6 +87,14 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "ledger.inventory_projection_failed": "LEDGER",
   "ledger.reserve_allocation_pending": "LEDGER",
   [SUPPLIER_ALIAS_NOTIFICATION_TYPE]: "PARTNER",
+  // 09-EXPANSION (20261221150929).
+  "attendance.early_leave_review": "ATT",
+  "attendance.missing_checkout": "ATT",
+  "ledger.inventory_purchase_pending": "LEDGER",
+  "ledger.inventory_purchase_review": "LEDGER",
+  "inventory.low_stock": "INV",
+  "sales.pos_unpaid_long": "SALES",
+  [SUPPLIER_PAYMENT_NOTIFICATION_TYPE]: "PARTNER",
 };
 
 export type NotificationPushScope = {

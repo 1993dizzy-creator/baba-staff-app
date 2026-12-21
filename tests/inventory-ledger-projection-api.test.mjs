@@ -71,6 +71,7 @@ function setup({ ledgerFailure = false, logId = 100, latestLogId = logId, reason
     '@/lib/supabase/server': { supabaseServer: supabase },
     '@/lib/inventory/log-sync-server': logSyncServer,
     '@/lib/ledger/inventory-projection': projection,
+    '@/lib/notifications/work': { scheduleWorkNotificationSweep() {} },
     '@/lib/inventory/supplier-partners-server': { resolveInventorySupplier: async ({ payload }) => ({ supplier: payload.supplier, supplier_partner_id: 11 }) },
     '@/lib/inventory/price-logs': { insertInventoryPriceLog: async () => { calls.push('price-history'); } },
   });
@@ -230,6 +231,7 @@ function itemSetup({createFailure=null,correctionFailure=false,role='staff',dupl
     '@/lib/inventory/billed-amount': load('lib/inventory/billed-amount.ts'),
     '@/lib/inventory/price-logs': { insertInventoryPriceLog: async () => { calls.push('price-history'); } },
     '@/lib/ledger/inventory-projection': projection,
+    '@/lib/notifications/work': { scheduleWorkNotificationSweep() {} },
     '@/lib/notifications/inventory-projection': notificationFollowUp,
     '@/lib/inventory/supplier-partners-server': { resolveInventorySupplier: async ({payload}) => ({ supplier: payload.supplier ?? 'Won Mart', supplier_partner_id: payload.supplierPartnerId ?? 10 }), applyResolvedInventorySupplier: (payload, supplier) => ({ ...payload, ...supplier }) },
     '@/lib/partners/select-options': partnerSelectOptionsModule,

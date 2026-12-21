@@ -1,8 +1,11 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const auth = await requireLedgerActor(); if (auth.response || !auth.actor) return auth.response;
+  // 09-EXPANSION: work notifications after the response (purchase confirmation).
+  scheduleWorkNotificationSweep();
   const { id } = await context.params; const candidateId = Number(id);
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const allowed = new Set(["resolution", "categoryId", "partyId", "fundAccountId", "dueDate", "memo", "reason"]);

@@ -34,6 +34,7 @@ test('memo-only admin mutation preserves normalized/confirmed decisions, times, 
     '@/lib/attendance/early-leave-review': { EARLY_LEAVE_REVIEW_START_DATE: '2026-10-01' },
     '@/lib/attendance/audit-log': { recordAttendanceAuditLog: async audit => audits.push(audit) },
     '@/lib/attendance/policy-resolution-adapter': { resolveAttendanceRecordPolicy: () => { throw new Error('memo re-evaluated policy'); } },
+    '@/lib/notifications/work': { scheduleWorkNotificationSweep() {} },
   };
   vm.runInNewContext(code, { exports, console, require: name => dependencies[name] ?? {} });
   const save = () => exports.POST({ json: async () => ({ action: 'update_record', attendance_id: 12,

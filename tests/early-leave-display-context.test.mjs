@@ -167,6 +167,7 @@ test("admin GET adds evidence while retaining every existing review field and PO
     ["next/server", { NextResponse: { json: (value, init) => Response.json(value, init) } }],
     ["@/lib/attendance/server-api", { requireAttendanceActor: async () => ({ ok: true, actor: { id: 1, role: "owner" } }) }],
     ["@/lib/attendance/early-leave-review-server", { loadEarlyLeaveReviewContexts: async () => new Map([[1,review]]) }],
+    ["@/lib/notifications/work", { scheduleWorkNotificationSweep() {} }],
   ]);
   // users is an existing lookup, separate from the two new evidence reads.
   const from = db.supabaseServer.from;

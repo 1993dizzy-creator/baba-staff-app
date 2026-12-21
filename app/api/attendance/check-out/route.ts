@@ -9,6 +9,7 @@ import {
   requireAttendanceActor,
 } from "@/lib/attendance/server-api";
 import { resolveAttendanceRecordPolicy } from "@/lib/attendance/policy-resolution-adapter";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 const MUTATION_RECORD_FIELDS =
   "id,user_id,work_date,status,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,approval_status";
@@ -58,6 +59,8 @@ export async function POST(req: Request) {
   try {
     const auth = await requireAttendanceActor();
     if (!auth.ok) return attendanceAuthFailure(auth);
+    // 09-EXPANSION: work notifications after the response (missing check-out / early leave).
+    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     lang = getLang(body.language);

@@ -36,7 +36,8 @@ function api({actor={id:2},rpc=async()=>({data:{status:'paid'},error:null})}={})
  new Function('require','module','exports',output)(name=>({
   '@/lib/ledger/payable-payment-messages':{PAYMENT_REFRESH_MESSAGES},
   '@/lib/ledger/server':{requireLedgerActor:async()=>({actor,response:actor?null:Response.json({code:'FORBIDDEN'},{status:403})}),ledgerJson:(json,status=200)=>Response.json(json,{status})},
-  '@/lib/supabase/server':{supabaseServer:{rpc}}
+  '@/lib/supabase/server':{supabaseServer:{rpc}},
+  '@/lib/notifications/work':{scheduleWorkNotificationSweep(){}}
  })[name],mod,mod.exports);return mod.exports.POST;
 }
 const key='f418a078-c318-4a55-aea4-f0775c8f9d13';
