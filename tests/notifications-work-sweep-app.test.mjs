@@ -76,41 +76,40 @@ test('run: one absolute deadline from the request start covers the route, every 
   assert.deepEqual([lateRun.passes, late.calls.length], [0, 0]);
 });
 
-test('run: the first pass, a further pass and push share the same deadline', async t => {
+test('run: the first pass, a further pass and push share the same deadline; the lease token is carried', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: 0 };
-  let releases = 0;
+  let releases = 0, leases = 0;
   const { module, calls, dispatched } = rpcModule({ clock, dispatchMs: 6_000, handlers: {
-    notification_work_candidates_v1: (args, n) => { clock.now += 1_000; return { data: { status: 'ok', items: n % 2 ? [low(n)] : [] } }; },
+    notification_work_candidates_v1: (args, n) => { clock.now += 1_000;
+      return { data: { status: 'ok', items: n % 2 ? [low(n)] : [], ...(args.p_lease ? {} : { lease: `L${++leases}` }) } }; },
     notification_work_sync_v1: args => { clock.now += 500; return { data: { status: 'ok', results: [{ type: 'inventory.low_stock', status: 'created', id: args.p_subject }] } }; },
     notification_work_release_v1: () => ({ data: { status: 'ok', again: ++releases === 1 } }),
   } });
   const deadlineAt = 25_000;
   const run = await module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], deadlineAt, now: () => clock.now });
   assert.equal(run.passes, 2, 'a write of the group arrived on another instance: one more pass');
-  assert.equal(releases, 2);
-  assert.deepEqual(calls.filter(c => c.name === 'notification_work_candidates_v1').map(c => c.args.p_force), [false, true, false, true],
-    'each pass takes the lease; its later rounds hold it');
+  const rounds = calls.filter(c => c.name === 'notification_work_candidates_v1').map(c => [c.args.p_force, c.args.p_lease]);
+  assert.deepEqual(rounds, [[false, null], [false, 'L1'], [false, null], [false, 'L2']], 'each pass takes a lease; its later rounds present it');
+  assert.deepEqual(calls.filter(c => c.name === 'notification_work_release_v1').map(c => c.args.p_lease), ['L1', 'L2'], 'each release names its own lease');
   assert.equal(run.created, 2);
   assert.deepEqual(dispatched, [], 'after two passes less than a worst-case push round is left');
   assert.equal(run.pushDeferred, 2);
   assert.ok(clock.now <= deadlineAt);
 });
 
-test('run: targets of the write are decided first, also when the group is throttled elsewhere', async t => {
+test('run: a later round refused because the lease is no longer this run\'s ends the pass without a release', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: 0 };
   const { module, calls } = rpcModule({ clock, handlers: {
-    notification_work_sync_targets_v1: () => ({ data: { status: 'ok', results: [
-      { type: 'sales.pos_unpaid_long', subject: 120, sync: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', status: 'resolved' }] } }] } }),
-    notification_work_candidates_v1: () => ({ data: { status: 'throttled', items: [] } }),
-    notification_work_release_v1: () => assert.fail('a throttled pass holds no lease'),
+    notification_work_candidates_v1: args => ({ data: args.p_lease ? { status: 'lease_lost', items: [] } : { status: 'ok', items: [low(1)], lease: 'L1' } }),
+    notification_work_sync_v1: () => ({ data: { status: 'ok', results: [] } }),
+    notification_work_release_v1: () => ({ data: { status: 'not_owner', again: false } }),
   } });
-  const run = await module.runWorkNotifications({ force: false, types: ['sales.pos_unpaid_long'], deadlineAt: 25_000,
-    targets: [{ kind: 'pos_receipt', ids: [120, 120, -1] }], now: () => clock.now });
-  assert.deepEqual(calls.map(c => c.name), ['notification_work_sync_targets_v1', 'notification_work_candidates_v1']);
-  assert.deepEqual(calls[0].args, { p_kind: 'pos_receipt', p_ids: [120] });
-  assert.deepEqual([run.resolved, run.throttled], [1, true]);
+  const run = await module.runWorkNotifications({ force: false, types: ['inventory.low_stock'], deadlineAt: 25_000, now: () => clock.now });
+  assert.equal(run.passes, 1);
+  assert.deepEqual(calls.map(c => c.name), ['notification_work_candidates_v1', 'notification_work_sync_v1', 'notification_work_candidates_v1', 'notification_work_release_v1']);
+  assert.equal(calls.at(-1).args.p_lease, 'L1', 'the DB refuses it if a newer run owns the group');
 });
 
 test('run: a resolution reported with the new occurrence is counted; retry, unknown and busy wait', async t => {
@@ -128,40 +127,39 @@ test('run: a resolution reported with the new occurrence is counted; retry, unkn
   assert.deepEqual([run.created, run.resolved, run.retry, run.busy, run.complete], [1, 1, 2, 1, true]);
 });
 
-test('schedule: write groups ask only for their types, coalesce on one instance (targets kept), crons stay forced', async t => {
+test('schedule: targets run on their own (never queued behind or dropped with a group run); groups coalesce; crons forced', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: Date.now() };
   let duringRun = null;
   const { module, calls, after } = rpcModule({ clock, handlers: {
-    notification_work_candidates_v1: () => { duringRun?.(); duringRun = null; return { data: { status: 'ok', items: [] } }; },
-    notification_work_sync_targets_v1: () => ({ data: { status: 'ok', results: [] } }),
+    notification_work_candidates_v1: () => { duringRun?.(); duringRun = null; return { data: { status: 'ok', items: [], lease: 'L' } }; },
+    notification_work_sync_targets_v1: args => ({ data: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', subject: args.p_ids[0],
+      sync: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', status: 'resolved' }] } }] } }),
     notification_work_release_v1: () => ({ data: { status: 'ok', again: false } }),
   } });
   assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable', 'pos']);
   assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 7);
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
-  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [5] } });
   module.scheduleWorkNotificationSweep();
-  assert.equal(after.length, 2, 'inventory coalesced; a call without group or force does nothing');
+  assert.equal(after.length, 1, 'inventory coalesced; a call without group or force does nothing');
   // A write during the run asks for one more pass on this instance (no parallel run).
   duringRun = () => module.scheduleWorkNotificationSweep({ group: 'inventory' });
   await after[0]();
-  const inventoryCalls = calls.filter(c => c.name === 'notification_work_candidates_v1');
-  assert.equal(inventoryCalls.length, 2);
-  assert.equal(after.length, 2);
-  for (const call of inventoryCalls) {
-    assert.deepEqual(call.args.p_types, ['inventory.low_stock', 'ledger.inventory_purchase_pending', 'ledger.inventory_purchase_review']);
-  }
-  // pos: a second write during its run brings its own targets into the next pass.
-  duringRun = () => module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [6] } });
-  await after[1]();
+  assert.equal(calls.filter(c => c.name === 'notification_work_candidates_v1').length, 2);
+  assert.equal(after.length, 1);
+  // pos: the group run is busy (e.g. in its last pass or sending push) when two paying writes arrive.
+  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [5] } });
+  assert.equal(after.length, 3, 'targets run + group run');
+  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [6] } });
+  assert.equal(after.length, 4, 'the second write gets its own targets run although its group run is coalesced');
+  for (const run of after.slice(1)) await run();
   assert.deepEqual(calls.filter(c => c.name === 'notification_work_sync_targets_v1').map(c => c.args.p_ids), [[5], [6]]);
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
-  assert.equal(after.length, 3, 'the group is free again after its run');
+  assert.equal(after.length, 5, 'the group is free again after its run');
   module.scheduleWorkNotificationSweep({ force: true });
-  await after[3]();
-  assert.deepEqual([calls.at(-1).args.p_types, calls.at(-1).args.p_force], [null, true]);
+  await after[5]();
+  assert.deepEqual([calls.at(-1).args.p_types, calls.at(-1).args.p_force, calls.at(-1).args.p_lease], [null, true, null]);
 });
 
 test('routes: sweep only after a successful write, with their group; the summary read has none', () => {

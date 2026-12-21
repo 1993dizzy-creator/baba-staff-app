@@ -58,12 +58,12 @@ export type WorkTargets = { kind: "purchase_log" | "ledger_candidate" | "payable
 export type WorkSweep =
   | { status: "unavailable" | "throttled"; elapsedMs: number }
   | { status: "ok"; rounds: number; checked: number; created: number; resolved: number; busy: number; retry: number;
-      complete: boolean; elapsedMs: number; createdIds: number[] };
+      complete: boolean; elapsedMs: number; createdIds: number[]; lease: string | null };
 
 const isId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const MISSING = new Set(["PGRST202", "42883", "3F000", "42P01"]);
 let missingUntil = 0;
-type RunState = { startedAt: number; again: boolean; targets: WorkTargets[] };
+type RunState = { startedAt: number; again: boolean };
 const running = new Map<string, RunState>();
 
 type Candidate = { type: string; subject: number };
@@ -93,7 +93,8 @@ function count(tally: Tally, result: unknown, seen?: Set<string>, subject?: numb
 
 /**
  * Up to 3 rounds of at most 20 candidates (the DB caps the list); every RPC is aborted at the deadline.
- * Typed, unforced calls take the group lease; later rounds of the same run pass force (lease held).
+ * Typed, unforced calls take the group lease; later rounds of the same run present its owner token
+ * (refused once that lease is no longer theirs). Crons pass force.
  */
 export async function sweepWorkNotifications({ deadlineMs, force, types = null, now = Date.now }: {
   deadlineMs: number; force: boolean; types?: readonly string[] | null; now?: () => number;
@@ -103,12 +104,15 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
   const deadline = started + deadlineMs;
   const remaining = () => deadline - now();
   const summary = { status: "ok" as const, rounds: 0, checked: 0, created: 0, resolved: 0, busy: 0, retry: 0,
-    complete: false, elapsedMs: 0, createdIds: [] as number[] };
+    complete: false, elapsedMs: 0, createdIds: [] as number[], lease: null as string | null };
   const seen = new Set<string>();
   while (summary.rounds < WORK_SYNC_LIMITS.maxRounds && remaining() >= 250) {
     summary.rounds += 1;
     const { data, error } = await supabaseServer.rpc("notification_work_candidates_v1", {
-      p_limit: WORK_SYNC_LIMITS.batch, p_force: force || summary.rounds > 1, p_types: types ? [...types] : null,
+      p_limit: WORK_SYNC_LIMITS.batch, p_types: types ? [...types] : null,
+      ...(types && !force
+        ? { p_force: false, p_lease: summary.lease }
+        : { p_force: force || summary.rounds > 1, p_lease: null }),
     }).abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.candidatesTimeoutMs))));
     if (error || data?.status !== "ok") {
       if (error && MISSING.has(error.code ?? "")) missingUntil = now() + WORK_SYNC_LIMITS.missingBackoffMs;
@@ -118,6 +122,7 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
       }
       break;
     }
+    if (summary.rounds === 1 && typeof data.lease === "string") summary.lease = data.lease;
     const items = readCandidates(data.items).filter(({ type, subject }) => !seen.has(`${type}:${subject}`));
     if (items.length === 0) { summary.complete = true; break; }
     for (const { type, subject } of items) {
@@ -140,7 +145,8 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
   return summary;
 }
 
-async function syncTargets(targets: WorkTargets[], tally: Tally, remaining: () => number) {
+/** The subjects one write resolved, decided on their own (not queued behind a group run). */
+export async function syncTargets(targets: WorkTargets[], tally: Tally, remaining: () => number) {
   for (const { kind, ids } of targets) {
     const valid = [...new Set(ids)].filter(isId).slice(0, 20);
     if (!valid.length || remaining() < WORK_SYNC_LIMITS.minPassMs) continue;
@@ -162,9 +168,10 @@ async function syncTargets(targets: WorkTargets[], tally: Tally, remaining: () =
   }
 }
 
-async function releaseGroup(types: readonly string[], remaining: () => number): Promise<boolean> {
+async function releaseGroup(types: readonly string[], lease: string, remaining: () => number): Promise<boolean> {
   try {
-    const { data, error } = await supabaseServer.rpc("notification_work_release_v1", { p_types: [...types] })
+    // Only this run's lease: after expiry another run may hold the group, and its lease stays.
+    const { data, error } = await supabaseServer.rpc("notification_work_release_v1", { p_types: [...types], p_lease: lease })
       .abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.syncTimeoutMs))));
     return !error && data?.again === true;
   } catch {
@@ -175,25 +182,22 @@ async function releaseGroup(types: readonly string[], remaining: () => number): 
 export type WorkRun = Tally & { passes: number; throttled: boolean; pushed: number; pushDeferred: number; totalMs: number };
 
 /**
- * One run against an absolute deadline: the targets of the write, then candidate passes (a further pass
+ * One run against an absolute deadline: candidate passes (a further pass
  * when writes of the group arrived meanwhile, on any instance), then push for the new occurrences while
  * a worst-case round still fits. Deliveries not started stay queued for the common recovery path (and
  * expire with the push window, never sent late).
  */
-export async function runWorkNotifications({ force, types = null, deadlineAt, targets = [], state, now = Date.now }: {
-  force: boolean; types?: readonly string[] | null; deadlineAt: number; targets?: WorkTargets[];
-  state?: { again: boolean; targets: WorkTargets[] }; now?: () => number;
+export async function runWorkNotifications({ force, types = null, deadlineAt, state, now = Date.now }: {
+  force: boolean; types?: readonly string[] | null; deadlineAt: number;
+  state?: { again: boolean }; now?: () => number;
 }): Promise<WorkRun> {
   const started = now();
   const remaining = () => deadlineAt - now();
   const tally: WorkRun = { checked: 0, created: 0, resolved: 0, busy: 0, retry: 0, createdIds: [], passes: 0,
     throttled: false, pushed: 0, pushDeferred: 0, totalMs: 0 };
   const syncMs = force ? WORK_SYNC_LIMITS.cronSyncMs : WORK_SYNC_LIMITS.writeSyncMs;
-  let pending = [...targets];
   for (let pass = 0; pass <= WORK_SYNC_LIMITS.maxExtraPasses && remaining() >= WORK_SYNC_LIMITS.minPassMs; pass += 1) {
-    if (state) { pending.push(...state.targets.splice(0)); state.again = false; }
-    if (pending.length) { await syncTargets(pending, tally, remaining); pending = []; }
-    if (remaining() < WORK_SYNC_LIMITS.minPassMs) break;
+    if (state) state.again = false;
     const sweep = await sweepWorkNotifications({ deadlineMs: Math.min(syncMs, remaining()), force, types, now });
     tally.passes += 1;
     if (sweep.status === "ok") {
@@ -203,8 +207,8 @@ export async function runWorkNotifications({ force, types = null, deadlineAt, ta
       // Another instance runs this group now and was asked for one more pass: nothing is dropped.
       tally.throttled = true;
     }
-    let again = Boolean(state?.again) || Boolean(state?.targets.length);
-    if (!force && types && sweep.status === "ok") again = (await releaseGroup(types, remaining)) || again;
+    let again = Boolean(state?.again);
+    if (!force && types && sweep.status === "ok" && sweep.lease) again = (await releaseGroup(types, sweep.lease, remaining)) || again;
     if (!again || sweep.status !== "ok") break;
   }
   const ids = tally.createdIds.slice(0, WORK_SYNC_LIMITS.pushEvents);
@@ -221,7 +225,10 @@ export async function runWorkNotifications({ force, types = null, deadlineAt, ta
 /**
  * Call at the start of an existing path (crons) or right after its successful write; the run happens in
  * after() and never delays or fails the response. Crons pass force (all types, their own schedule is the
- * rate). Write routes pass their group and, when the write resolved known subjects, their targets.
+ * rate). Write routes pass their group and, when the write resolved known subjects, their targets: those
+ * are decided in their own after() run, never queued behind (or dropped with) a group run, so a write
+ * arriving during another run's last pass or push still has its subjects decided. If that fails too, the
+ * DB keeps a transition for any later sweep (notification_work_sync_targets_v1).
  */
 export function scheduleWorkNotificationSweep({ force = false, group, targets, startedAt }: {
   force?: boolean; group?: WorkGroup; targets?: WorkTargets; /** Request start (Date.now()), if earlier. */ startedAt?: number;
@@ -230,16 +237,32 @@ export function scheduleWorkNotificationSweep({ force = false, group, targets, s
   if (requestStartedAt < missingUntil) return;
   const types = force || !group ? null : WORK_GROUPS[group] ?? null;
   if (!force && !types) return;
+  const deadlineAt = requestStartedAt + (force ? WORK_SYNC_LIMITS.cronTotalMs : WORK_SYNC_LIMITS.writeTotalMs);
+  if (targets && !force) {
+    try {
+      after(async () => {
+        try {
+          const remaining = () => deadlineAt - Date.now();
+          const tally: Tally = { checked: 0, created: 0, resolved: 0, busy: 0, retry: 0, createdIds: [] };
+          await syncTargets([targets], tally, remaining);
+          for (const notificationId of tally.createdIds.slice(0, WORK_SYNC_LIMITS.pushEvents)) {
+            if (remaining() < PUSH_LIMITS.roundWorstMs) break;
+            await dispatchPushDeliveries({ notificationId, singleRound: true });
+          }
+        } catch (caught) {
+          console.warn("[WORK_NOTIFICATION_TARGETS_AFTER]", { name: (caught as Error)?.name });
+        }
+      });
+    } catch { /* outside a request scope: current work is re-checked by the next sweep */ }
+  }
   const key = force ? "cron" : group!;
   const current = running.get(key);
   if (current && requestStartedAt - current.startedAt < WORK_SYNC_LIMITS.staleRunMs) {
     current.again = true;
-    if (targets) current.targets.push(targets);
     return;
   }
-  const state: RunState = { startedAt: requestStartedAt, again: false, targets: targets ? [targets] : [] };
+  const state: RunState = { startedAt: requestStartedAt, again: false };
   running.set(key, state);
-  const deadlineAt = requestStartedAt + (force ? WORK_SYNC_LIMITS.cronTotalMs : WORK_SYNC_LIMITS.writeTotalMs);
   try {
     after(async () => {
       try {

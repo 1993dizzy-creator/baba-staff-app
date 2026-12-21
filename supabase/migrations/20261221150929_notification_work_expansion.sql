@@ -28,8 +28,9 @@
 --   whether that evaluation decided (failures = 0) or not (retry / unknown: failures counts them). Sweeps
 --   skip decided subjects whose sources did not change, and find undecided ones again after a growing
 --   delay (1, 2, 4 ... 60 minutes; at most 8 times without a source change), never in a tight loop.
--- * work_gates: one lease per write-path type group across server instances; a write arriving while its
---   group runs elsewhere asks that run for one more pass (nothing is dropped).
+-- * work_gates: one lease per write-path type group across server instances, owned by a random token
+--   (later rounds and the release must present it, so a late release of an expired lease never ends a
+--   newer one); a write arriving while its group runs elsewhere asks that run for one more pass.
 -- Creation and resolution run in notification_work_sync_v1, called by bounded sweeps on existing cron and
 -- successful write paths. Within one sweep interval, open -> clear -> open is seen from the marks: the
 -- current occurrence is resolved at the clear and a new one starts at the following open.
@@ -132,7 +133,8 @@ insert into notification_private.work_runtime values (1,'-infinity',now());
 create table notification_private.work_gates (
   group_key text primary key,
   started_at timestamptz not null,
-  again boolean not null default false
+  again boolean not null default false,
+  owner uuid
 );
 
 alter table notification_private.work_subjects enable row level security;
@@ -551,9 +553,11 @@ end $$;
 -- newer transition / source change); a decided one follows the source's own rule.
 -- p_types limits the sources to those types (write paths). Not forced, it takes the lease of that type
 -- group (30 seconds, released by notification_work_release_v1): while another instance holds it the call
--- answers throttled and asks that run for one more pass. Untyped calls share a 15-second gate unless
--- p_force (crons; also the later rounds of a run that holds its lease).
-create function public.notification_work_candidates_v1(p_limit integer,p_force boolean default false,p_types text[] default null)
+-- answers throttled and asks that run for one more pass; the answer of a taken lease carries its owner
+-- token. The later rounds of that run pass the token (p_lease): accepted only while that same lease is
+-- still current. Untyped calls share a 15-second gate unless p_force (crons).
+create function public.notification_work_candidates_v1(p_limit integer,p_force boolean default false,p_types text[] default null,
+  p_lease uuid default null)
 returns jsonb
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare
@@ -561,6 +565,7 @@ declare
   v_today date := notification_private.work_business_date(now());
   v_types text[];
   v_key text;
+  v_owner uuid;
   v_items jsonb;
 begin
   if p_types is not null and (cardinality(p_types) = 0 or cardinality(p_types) > 7
@@ -576,12 +581,22 @@ begin
     if not found then return jsonb_build_object('status','throttled','items','[]'::jsonb); end if;
   elsif p_types is not null and not coalesce(p_force,false) then
     v_key := (select string_agg(distinct t,',' order by t) from unnest(p_types) t);
-    insert into notification_private.work_gates as g(group_key,started_at,again) values (v_key,now(),false)
-    on conflict (group_key) do update set started_at = now(), again = false
-      where g.started_at <= now() - interval '30 seconds';
-    if not found then
-      update notification_private.work_gates set again = true where group_key = v_key;
-      return jsonb_build_object('status','throttled','items','[]'::jsonb);
+    if p_lease is not null then
+      -- A later round of the run that holds this lease: only while that very lease is current.
+      perform 1 from notification_private.work_gates
+        where group_key = v_key and owner = p_lease and started_at > now() - interval '30 seconds';
+      if not found then return jsonb_build_object('status','lease_lost','items','[]'::jsonb); end if;
+      v_owner := p_lease;
+    else
+      insert into notification_private.work_gates as g(group_key,started_at,again,owner)
+      values (v_key,now(),false,gen_random_uuid())
+      on conflict (group_key) do update set started_at = now(), again = false, owner = excluded.owner
+        where g.started_at <= now() - interval '30 seconds'
+      returning owner into v_owner;
+      if v_owner is null then
+        update notification_private.work_gates set again = true where group_key = v_key;
+        return jsonb_build_object('status','throttled','items','[]'::jsonb);
+      end if;
     end if;
   end if;
   -- Old checks of subjects that are no longer work (bounded).
@@ -678,8 +693,9 @@ begin
     left join notification_private.work_checks c
       on c.type_code = notification_private.work_check_key(s.type_code) and c.subject_id = s.subject_id
     where s.active and s.type_code = any(v_types)
+      -- Current work is never left out for good: undecided ones also come back at least hourly.
       and (c.checked_at is null or case when c.failures = 0 then c.checked_at < now() - interval '2 minutes'
-        else notification_private.work_retry_due(c.failures,c.checked_at) end)
+        else notification_private.work_retry_due(c.failures,c.checked_at) or c.checked_at < now() - interval '60 minutes' end)
     order by c.checked_at nulls first,s.type_code,s.subject_id limit v_limit
   ), unique_items as (
     select distinct on (notification_private.work_check_key(type_code),subject_id) type_code,subject_id,rn,src
@@ -688,38 +704,55 @@ begin
       all_items(type_code,subject_id,rn,src)
     order by notification_private.work_check_key(type_code),subject_id,rn,src
   )
+  , picked as (select * from unique_items order by rn,src limit v_limit)
+  , renewed as (
+    -- Picked for a new transition, a source change or the hourly check of current work (not for its
+    -- retry time): earlier failures no longer count, so a new failure is retried from the first delay.
+    update notification_private.work_checks c set failures = 0
+    from picked x
+    where c.type_code = notification_private.work_check_key(x.type_code) and c.subject_id = x.subject_id
+      and c.failures > 0 and not notification_private.work_retry_due(c.failures,c.checked_at)
+    returning 1
+  )
   select coalesce(jsonb_agg(jsonb_build_object('type',type_code,'subject',subject_id) order by rn,src),'[]'::jsonb)
     into v_items
-  from (select * from unique_items order by rn,src limit v_limit) picked;
-  return jsonb_build_object('status','ok','items',v_items);
+  from picked;
+  return jsonb_build_object('status','ok','items',v_items)
+    || case when v_owner is not null then jsonb_build_object('lease',v_owner) else '{}'::jsonb end;
 end $$;
 
--- Ends the lease of a write-path type group taken by notification_work_candidates_v1 and tells the run
+-- Ends the lease of a write-path type group taken by notification_work_candidates_v1 (only the lease of
+-- that owner token: a late release after expiry never ends a newer run's lease) and tells the run
 -- whether a write of that group arrived meanwhile on any instance (one more pass then).
-create function public.notification_work_release_v1(p_types text[]) returns jsonb
+create function public.notification_work_release_v1(p_types text[],p_lease uuid) returns jsonb
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare v_key text; v_again boolean;
 begin
-  if p_types is null or cardinality(p_types) = 0 or cardinality(p_types) > 7
+  if p_types is null or cardinality(p_types) = 0 or cardinality(p_types) > 7 or p_lease is null
       or exists (select 1 from unnest(p_types) t where not notification_private.is_work_type(t)) then
     return jsonb_build_object('status','invalid_input');
   end if;
   v_key := (select string_agg(distinct t,',' order by t) from unnest(p_types) t);
-  select again into v_again from notification_private.work_gates where group_key = v_key for update;
-  update notification_private.work_gates set started_at = '-infinity', again = false where group_key = v_key;
+  select again into v_again from notification_private.work_gates where group_key = v_key and owner = p_lease for update;
+  if not found then return jsonb_build_object('status','not_owner','again',false); end if;
+  update notification_private.work_gates set started_at = '-infinity', again = false, owner = null
+    where group_key = v_key and owner = p_lease;
   return jsonb_build_object('status','ok','again',coalesce(v_again,false));
 end $$;
 
 -- After a successful business write that can end work: decides the named subjects now (also when they
 -- were re-checked within the last 2 minutes), from identifiers the write already has. At most 20
--- subjects; each through notification_work_sync_v1 (same locks, same evidence rules). Kinds:
+-- subjects; each through notification_work_sync_v1 (same locks, same evidence rules), after waiting up to
+-- 1 second for a synchronization of the same subject that may have read the state before this write.
+-- A subject that still cannot be decided now gets a durable 'change' transition: the marks source of
+-- any later sweep finds it (nothing depends on the calling run surviving). Kinds:
 --   purchase_log      inventory log ids (purchase or correction) -> their purchase root
 --   ledger_candidate  ledger candidate ids of purchase logs -> their purchase root
 --   payable_party     party ids -> that party's current supplier-payment occurrences
 --   pos_receipt       POS receipt ids -> their unpaid occurrence
 create function public.notification_work_sync_targets_v1(p_kind text,p_ids bigint[]) returns jsonb
-language plpgsql security definer set search_path = pg_catalog, public as $$
-declare v_type text; v_subject bigint; v_results jsonb := '[]'::jsonb;
+language plpgsql security definer set search_path = pg_catalog, public set lock_timeout = '1s' as $$
+declare v_type text; v_subject bigint; v_results jsonb := '[]'::jsonb; v_sync jsonb;
 begin
   if p_kind not in ('purchase_log','ledger_candidate','payable_party','pos_receipt') or p_ids is null
       or cardinality(p_ids) = 0 or cardinality(p_ids) > 20 or exists (select 1 from unnest(p_ids) i where i is null or i < 1) then
@@ -745,8 +778,20 @@ begin
     ) t
     order by 1,2 limit 20
   loop
-    v_results := v_results || jsonb_build_array(jsonb_build_object('type',v_type,'subject',v_subject)
-      || jsonb_build_object('sync',public.notification_work_sync_v1(v_type,v_subject)));
+    begin
+      -- The same key notification_work_sync_v1 tries (re-entrant within this transaction).
+      perform pg_advisory_xact_lock(hashtextextended('notification_work:'
+        || case when v_type like 'ledger.inventory_purchase_%' then 'ledger.inventory_purchase' else v_type end
+        || ':' || v_subject,20261221));
+      v_sync := public.notification_work_sync_v1(v_type,v_subject);
+    exception when lock_not_available then
+      v_sync := jsonb_build_object('status','busy');
+    end;
+    if v_sync->>'status' = 'busy' then
+      insert into notification_private.work_marks(type_code,subject_id,edge) values (v_type,v_subject,'change');
+      v_sync := v_sync || jsonb_build_object('marked',true);
+    end if;
+    v_results := v_results || jsonb_build_array(jsonb_build_object('type',v_type,'subject',v_subject,'sync',v_sync));
   end loop;
   return jsonb_build_object('status','ok','results',v_results);
 end $$;
@@ -926,12 +971,12 @@ revoke all on function notification_private.is_work_type(text),notification_priv
   notification_private.work_retry_due(smallint,timestamptz),notification_private.work_check_set(text,bigint,boolean),
   notification_private.work_push_current(text,text,text,timestamptz),notification_private.work_mark()
 from public,anon,authenticated,service_role;
-revoke all on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[]),
-  public.notification_work_push_ready_v1(bigint,uuid),public.notification_work_release_v1(text[]),
+revoke all on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[],uuid),
+  public.notification_work_push_ready_v1(bigint,uuid),public.notification_work_release_v1(text[],uuid),
   public.notification_work_sync_targets_v1(text,bigint[])
 from public,anon,authenticated;
-grant execute on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[]),
-  public.notification_work_push_ready_v1(bigint,uuid),public.notification_work_release_v1(text[]),
+grant execute on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[],uuid),
+  public.notification_work_push_ready_v1(bigint,uuid),public.notification_work_release_v1(text[],uuid),
   public.notification_work_sync_targets_v1(text,bigint[])
 to service_role;
 

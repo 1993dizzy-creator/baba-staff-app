@@ -43,8 +43,8 @@ const one = async (db, type, subject) => {
   assert.equal(result.status, 'ok', JSON.stringify(result));
   return result.results.find(r => r.type === type);
 };
-const candidates = async (db, { force = true, limit = 50, types = null } = {}) =>
-  (await call(db, 'notification_work_candidates_v1', limit, force, types));
+const candidates = async (db, { force = true, limit = 50, types = null, lease = null } = {}) =>
+  (await call(db, 'notification_work_candidates_v1', limit, force, types, ...(lease ? [lease] : [])));
 const events = (db, type) => rows(db, `select n.id::int,n.subject_id,n.status,n.dedupe_key,n.title_ko,n.body_ko,n.body_vi,n.href,n.occurred_at,
   n.resolution_reason,(select array_agg(r.user_id::int order by r.user_id) from notification_private.recipients r where r.notification_id=n.id) users
   from notification_private.notifications n where n.type_code=$1 order by n.id`, [type]);
@@ -390,13 +390,17 @@ test('09-EXPANSION-FIX candidates: hard cap, interleaved sources, unchanged non-
   await sync(db, 'ledger.inventory_purchase_pending', 1007);
   // Typed calls (write paths): only those types, under their group lease; invalid types refused.
   await db.exec('update public.inventory set quantity = 9 where id = 1');
-  assert.deepEqual((await candidates(db, { force: false, types: ['inventory.low_stock'] })).items, [{ type: 'inventory.low_stock', subject: 1 }]);
+  const taken = await candidates(db, { force: false, types: ['inventory.low_stock'] });
+  assert.deepEqual(taken.items, [{ type: 'inventory.low_stock', subject: 1 }]);
+  assert.match(taken.lease, /^[0-9a-f-]{36}$/);
   assert.equal((await candidates(db, { force: false, types: ['inventory.low_stock'] })).status, 'throttled', 'held by the first run');
-  assert.equal((await candidates(db, { force: false, types: ['sales.pos_unpaid_long'] })).status, 'ok', 'other groups are independent');
-  assert.deepEqual(await call(db, 'notification_work_release_v1', ['inventory.low_stock']), { status: 'ok', again: true }, 'the throttled write asks for one more pass');
-  assert.deepEqual(await call(db, 'notification_work_release_v1', ['sales.pos_unpaid_long']), { status: 'ok', again: false });
-  assert.equal((await candidates(db, { force: false, types: ['inventory.low_stock'] })).status, 'ok', 'free again after release');
-  await call(db, 'notification_work_release_v1', ['inventory.low_stock']);
+  const pos = await candidates(db, { force: false, types: ['sales.pos_unpaid_long'] });
+  assert.equal(pos.status, 'ok', 'other groups are independent');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', ['inventory.low_stock'], taken.lease), { status: 'ok', again: true }, 'the throttled write asks for one more pass');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', ['sales.pos_unpaid_long'], pos.lease), { status: 'ok', again: false });
+  const retaken = await candidates(db, { force: false, types: ['inventory.low_stock'] });
+  assert.equal(retaken.status, 'ok', 'free again after release');
+  await call(db, 'notification_work_release_v1', ['inventory.low_stock'], retaken.lease);
   assert.equal((await candidates(db, { force: false })).status, 'ok');
   assert.equal((await candidates(db, { force: false })).status, 'throttled');
   assert.equal((await candidates(db, { types: ['attendance.leave_request_pending'] })).status, 'invalid_input');
@@ -601,4 +605,80 @@ test('09-EXPANSION-FINAL successful resolving writes decide their subjects at on
   for (const bad of [['other', [1]], ['pos_receipt', []], ['pos_receipt', [0]], ['pos_receipt', Array.from({ length: 21 }, (_, i) => i + 1)]]) {
     assert.equal((await call(db, 'notification_work_sync_targets_v1', ...bad)).status, 'invalid_input');
   }
+});
+
+test('09-EXPANSION-FINAL-2 lease ownership: a late release or round of an expired lease never touches a newer one (3)', async () => {
+  const db = await setup();
+  const types = ['inventory.low_stock'];
+  const first = await candidates(db, { force: false, types });
+  assert.equal(first.status, 'ok');
+  // The first run is delayed past its 30-second lease; a new run takes the group.
+  await db.exec("update notification_private.work_gates set started_at = now() - interval '31 seconds'");
+  const second = await candidates(db, { force: false, types });
+  assert.equal(second.status, 'ok');
+  assert.notEqual(second.lease, first.lease);
+  // The delayed first run: its next round and its release are refused, the new lease stays.
+  assert.equal((await candidates(db, { force: false, types, lease: first.lease })).status, 'lease_lost');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', types, first.lease), { status: 'not_owner', again: false });
+  assert.equal((await candidates(db, { force: false, types })).status, 'throttled', 'still held by the second run');
+  assert.equal((await candidates(db, { force: false, types, lease: second.lease })).status, 'ok', 'its own later round');
+  assert.deepEqual(await call(db, 'notification_work_release_v1', types, second.lease), { status: 'ok', again: true }, 'the throttled write reaches the owner');
+  assert.equal((await candidates(db, { force: false, types, lease: second.lease })).status, 'lease_lost', 'released');
+  assert.equal((await call(db, 'notification_work_release_v1', types, null)).status, 'invalid_input');
+});
+
+test('09-EXPANSION-FINAL-2 used-up failures never block for good: a change restarts the count, current work stays re-checked (2)', async () => {
+  const db = await setup();
+  const day = await today(db);
+  for (const type of ['ledger.inventory_purchase_pending', 'ledger.inventory_purchase_review', 'inventory.low_stock']) await on(db, type);
+  const has = async (type, subject) => (await candidates(db)).items.some(i => i.type === type && Number(i.subject) === subject);
+  const failures = async (key, subject) => (await rows(db, 'select failures from notification_private.work_checks where type_code=$1 and subject_id=$2', [key, subject]))[0].failures;
+  // A purchase root that used up its retries (unknown 9 times), sources last changed an hour ago.
+  await db.exec(`insert into public.inventory_logs(id,item_name,business_date,reason,created_at) values (900,'Salt','${day}','purchase',now()-interval '1 hour');
+    insert into public.ledger_inventory_projection_status values (900,'failed','X',now()-interval '1 hour');
+    insert into public.test_projection values (900,'unknown','${day}');`);
+  await sync(db, 'ledger.inventory_purchase_pending', 900);
+  await db.exec("update notification_private.work_checks set failures = 9, checked_at = now() - interval '50 minutes' where subject_id = 900");
+  assert.ok(!(await has('ledger.inventory_purchase_pending', 900)), 'used up, unchanged');
+  // A new source change: picked, the count restarts; a new failure is retried from the first delay.
+  await db.exec('update public.ledger_inventory_projection_status set updated_at = clock_timestamp() where inventory_log_id = 900');
+  assert.ok(await has('ledger.inventory_purchase_pending', 900));
+  assert.equal(await failures('ledger.inventory_purchase_pending', 900), 0, 'picked for a change: earlier failures no longer count');
+  await sync(db, 'ledger.inventory_purchase_pending', 900);
+  assert.equal(await failures('ledger.inventory_purchase_pending', 900), 1);
+  await db.exec("update notification_private.work_checks set checked_at = now() - interval '1 minute' where subject_id = 900");
+  await db.exec("update public.ledger_inventory_projection_status set updated_at = now() - interval '2 hours' where inventory_log_id = 900");
+  assert.ok(await has('ledger.inventory_purchase_pending', 900), 'retried after 1 minute, not blocked by the old count');
+
+  // An active (open) notification whose re-checks kept failing is still re-checked, at least hourly.
+  await db.exec("insert into public.inventory values (41,'Oil','Dầu','bar','l',10,5,true,true,null)");
+  await db.exec('update public.inventory set quantity = 1 where id = 41');
+  assert.equal((await one(db, 'inventory.low_stock', 41)).status, 'created');
+  await db.exec("update notification_private.work_checks set failures = 9, checked_at = now() - interval '30 minutes' where subject_id = 41");
+  assert.ok(!(await has('inventory.low_stock', 41)), 'not more often than hourly');
+  await db.exec("update notification_private.work_checks set checked_at = now() - interval '61 minutes' where subject_id = 41");
+  assert.ok(await has('inventory.low_stock', 41), 'hourly re-check of current work');
+  assert.equal(await failures('inventory.low_stock', 41), 0);
+  await db.exec('update public.inventory set quantity = 9 where id = 41');
+  assert.equal((await one(db, 'inventory.low_stock', 41)).status, 'resolved');
+});
+
+test('09-EXPANSION-FINAL-2 a resolved subject the targets call cannot decide now keeps a transition for later sweeps (1)', async () => {
+  const db = await setup();
+  const day = await today(db);
+  await on(db, 'sales.pos_unpaid_long', { interval: '2 hours' });
+  await db.exec(`insert into public.pos_sales_receipts values (130,'cukcuk',1,false,now()-interval '40 minutes',null,'${day}','R130',5000,now())`);
+  assert.equal((await one(db, 'sales.pos_unpaid_long', 130)).status, 'created');
+  await db.exec('update public.pos_sales_receipts set payment_status = 3 where id = 130');
+  // The subject is busy (another synchronization holds it) when the paying write's targets run.
+  const restore = await stub(db, 'notification_work_sync_v1', `select '{"status":"busy"}'::jsonb`);
+  const result = await call(db, 'notification_work_sync_targets_v1', 'pos_receipt', [130]);
+  await restore();
+  assert.deepEqual(result.results[0].sync, { status: 'busy', marked: true });
+  assert.equal((await events(db, 'sales.pos_unpaid_long'))[0].status, 'open');
+  // Within the 2-minute re-check window, a later sweep finds it through the transition and resolves it.
+  const found = (await candidates(db)).items;
+  assert.deepEqual(found, [{ type: 'sales.pos_unpaid_long', subject: 130 }]);
+  assert.equal((await one(db, 'sales.pos_unpaid_long', 130)).status, 'resolved');
+  assert.equal(await markCount(db, 'sales.pos_unpaid_long', 130), 0);
 });

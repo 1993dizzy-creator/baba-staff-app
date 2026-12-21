@@ -146,6 +146,58 @@ test('09-EXPANSION-FIX real PostgreSQL contention', { timeout: 300000 }, async t
       t.diagnostic(`generations recorded: ${JSON.stringify(gens)}`);
     });
 
+    await t.test('targets of a paying write wait briefly for a running synchronization, else leave a transition', async () => {
+      await admin.query(`update notification_private.policies set enabled = true where type_code = 'sales.pos_unpaid_long'`);
+      await admin.query(agePolicySql('sales.pos_unpaid_long', '5 days'));
+      await admin.query(`insert into public.pos_sales_receipts values (900001,'cukcuk',1,false,now()-interval '40 minutes',null,current_date,'RX1',1,now()),
+        (900002,'cukcuk',1,false,now()-interval '40 minutes',null,current_date,'RX2',1,now())`);
+      for (const id of [900001, 900002]) assert.equal((await sync(admin, 'sales.pos_unpaid_long', id)).results[0].status, 'created');
+      const targets = (c, id) => c.query("select public.notification_work_sync_targets_v1('pos_receipt', $1::bigint[]) r", [[id]]).then(x => x.rows[0].r);
+      const status = async id => (await r(admin, "select status from notification_private.notifications where type_code='sales.pos_unpaid_long' and subject_id=$1", [String(id)]))[0].status;
+      // A sweep's synchronization of the receipt is running (it read the state before the payment).
+      await a.query('begin');
+      try {
+        await sync(a, 'sales.pos_unpaid_long', 900001);
+        await b.query('update public.pos_sales_receipts set payment_status = 3 where id = 900001');
+        const pending = timed(targets(c, 900001));
+        await new Promise(resolve => setTimeout(resolve, 300));
+        await a.query('commit');
+        const [result, ms] = await pending;
+        t.diagnostic(`targets waited ${ms.toFixed(0)} ms for the running sync`);
+        assert.equal(result.results[0].sync.results[0].status, 'resolved', JSON.stringify(result));
+      } finally { await a.query('rollback').catch(() => {}); }
+      assert.equal(await status(900001), 'resolved');
+      // Held longer than the 1-second wait: busy, with a transition kept for the next sweep.
+      await a.query('begin');
+      try {
+        await sync(a, 'sales.pos_unpaid_long', 900002);
+        await b.query('update public.pos_sales_receipts set payment_status = 3 where id = 900002');
+        const [result, ms] = await timed(targets(c, 900002));
+        t.diagnostic(`targets gave up after ${ms.toFixed(0)} ms`);
+        assert.deepEqual(result.results[0].sync, { status: 'busy', marked: true });
+        assert.ok(ms < 2000);
+        await a.query('commit');
+      } finally { await a.query('rollback').catch(() => {}); }
+      const found = (await c.query('select public.notification_work_candidates_v1(20, true) r')).rows[0].r.items;
+      assert.ok(found.some(i => i.type === 'sales.pos_unpaid_long' && Number(i.subject) === 900002), JSON.stringify(found));
+      assert.equal((await sync(c, 'sales.pos_unpaid_long', 900002)).results[0].status, 'resolved');
+      assert.equal(await status(900002), 'resolved');
+    });
+
+    await t.test('two instances: a delayed release of an expired lease never ends the newer lease', async () => {
+      const types = ['attendance.early_leave_review', 'attendance.missing_checkout'];
+      const take = (c, lease) => c.query('select public.notification_work_candidates_v1(20, false, $1::text[], $2::uuid) r', [types, lease ?? null]).then(x => x.rows[0].r);
+      const release = (c, lease) => c.query('select public.notification_work_release_v1($1::text[], $2::uuid) r', [types, lease]).then(x => x.rows[0].r);
+      const one = await take(a);
+      await admin.query("update notification_private.work_gates set started_at = now() - interval '31 seconds'");
+      const [two, three] = await Promise.all([take(c), take(a)]);
+      assert.deepEqual([two.status, three.status].sort(), ['ok', 'throttled'], 'exactly one instance takes the expired lease');
+      const owner = two.status === 'ok' ? two.lease : three.lease;
+      assert.deepEqual(await release(c, one.lease), { status: 'not_owner', again: false });
+      assert.equal((await take(a)).status, 'throttled');
+      assert.deepEqual(await release(a, owner), { status: 'ok', again: true });
+    });
+
     await t.test('candidate query cost on the synthetic volume', async () => {
       const [, ms] = await timed(a.query('select public.notification_work_candidates_v1(20, true) r'));
       t.diagnostic(`candidates (force, 20) ${ms.toFixed(1)} ms`);
