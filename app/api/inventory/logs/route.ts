@@ -383,7 +383,15 @@ export async function GET(req: Request) {
   }
 }
 
+// 09-EXPANSION-FIX: work notifications only after a successful log correction (never on a refused or failed
+// write), for the inventory work types only.
 export async function PATCH(req: Request) {
+  const response = await handlePatch(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  return response;
+}
+
+async function handlePatch(req: Request) {
   try {
     const auth = await getAuthenticatedActor();
     if (!auth.ok) {
@@ -392,8 +400,6 @@ export async function PATCH(req: Request) {
         { status: auth.status }
       );
     }
-    // 09-EXPANSION: work notifications after the response (low stock / purchases).
-    scheduleWorkNotificationSweep();
 
     if (process.env.INVENTORY_WRITER_MODE === "journal") {
       return NextResponse.json({ ok: false, code: "INVENTORY_SOURCE_AUDIT_IMMUTABLE", error: "Use an inventory correction to preserve the original audit." }, { status: 409 });
@@ -686,7 +692,15 @@ export async function PATCH(req: Request) {
   }
 }
 
+// 09-EXPANSION-FIX: work notifications only after a successful log delete (never on a refused or failed
+// write), for the inventory work types only.
 export async function DELETE(req: Request) {
+  const response = await handleDelete(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  return response;
+}
+
+async function handleDelete(req: Request) {
   try {
     const auth = await requireRole(["master"]);
     if (!auth.ok) {
@@ -695,8 +709,6 @@ export async function DELETE(req: Request) {
         { status: auth.status }
       );
     }
-    // 09-EXPANSION: work notifications after the response (low stock / purchases).
-    scheduleWorkNotificationSweep();
 
     if (process.env.INVENTORY_WRITER_MODE === "journal") {
       return NextResponse.json({ ok: false, code: "INVENTORY_SOURCE_AUDIT_IMMUTABLE", error: "Inventory audit history must be preserved." }, { status: 409 });

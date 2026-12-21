@@ -1,7 +1,6 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { scheduleInventoryProjectionNotifications } from "@/lib/notifications/inventory-projection";
 import { supabaseServer } from "@/lib/supabase/server";
-import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const dynamic = "force-dynamic";
 
@@ -35,8 +34,6 @@ export async function GET(request: Request) {
     if (error) return unavailable(timeout.aborted ? "timeout" : "rpc_error", error.code);
     if (data?.complete !== true || !Number.isSafeInteger(data.total)) return unavailable("incomplete_response");
     scheduleInventoryProjectionNotifications();
-    // 09-EXPANSION: same view-time recovery for the purchase / payment work notifications.
-    scheduleWorkNotificationSweep();
     return ledgerJson({ ok: true, month, summary: data });
   } catch {
     return unavailable(rpcMs === undefined && timeout?.aborted ? "timeout" : "exception");

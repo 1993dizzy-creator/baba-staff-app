@@ -112,20 +112,23 @@ test('09-EXPANSION work types: area label + key fact; fixed instruction line dro
     '맥주 · -\n장부내역에서 입고 내용을 검토해 주세요.', 'Bia · -\nVui lòng kiểm tra nội dung phiếu nhập trong sổ.')), [
     ['장부 - 입고 검토 필요', '맥주 · -', true], ['Sổ sách - Phiếu nhập cần kiểm tra', 'Bia · -', true]]);
   assert.deepEqual(both(item('inventory.low_stock', '재고 부족', 'Tồn kho thấp',
-    '맥주\n현재 2 병 · 기준 5 병', 'Bia\nHiện có 2 chai · Mức tối thiểu 5 chai')), [
-    ['재고 - 재고 부족', '맥주 · 현재 2 병 · 기준 5 병', true], ['Tồn kho - Tồn kho thấp', 'Bia · Hiện có 2 chai · Mức tối thiểu 5 chai', true]]);
+    '맥주\n발생 시 2 병 · 기준 5 병', 'Bia\nKhi phát sinh 2 chai · Mức tối thiểu 5 chai')), [
+    ['재고 - 재고 부족', '맥주 · 발생 시 2 병 · 기준 5 병', true], ['Tồn kho - Tồn kho thấp', 'Bia · Khi phát sinh 2 chai · Mức tối thiểu 5 chai', true]]);
+  // The stock as it is now (old wording) is not this card's wording: shown unchanged.
+  for (const [, , summarized] of both(item('inventory.low_stock', '재고 부족', 'Tồn kho thấp',
+    '맥주\n현재 2 병 · 기준 5 병', 'Bia\nHiện có 2 chai · Mức tối thiểu 5 chai'))) assert.equal(summarized, false);
   assert.deepEqual(both(item('sales.pos_unpaid_long', 'POS 장기 미결제', 'POS chưa thanh toán lâu',
     '영업일 2026-12-20 · 영수증 R-1 · 350,000\n30분 이상 결제되지 않은 영수증을 확인해 주세요.',
     'Ngày kinh doanh 2026-12-20 · Hóa đơn R-1 · 350,000\nVui lòng kiểm tra hóa đơn chưa thanh toán quá 30 phút.')), [
     ['매출 - POS 장기 미결제', '영업일 2026-12-20 · 영수증 R-1 · 350,000', true],
     ['Doanh thu - POS chưa thanh toán lâu', 'Ngày kinh doanh 2026-12-20 · Hóa đơn R-1 · 350,000', true]]);
   assert.deepEqual(both(item('partner.supplier_payment_unconfirmed', '결제 미확인', 'Chưa xác nhận thanh toán',
-    'Chợ A · 2026-12-18 · 120,000\n미납금 현황의 기타에서 결제를 확인해 주세요.',
-    'Chợ A · 2026-12-18 · 120,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.')), [
-    ['거래처 - 결제 미확인', 'Chợ A · 26-12-18 · 120,000', true], ['Nhà cung cấp - Chưa xác nhận thanh toán', 'Chợ A · 18/12/2026 · 120,000', true]]);
+    'Chợ A · 2026-12-18 · 발생 시 잔액 120,000\n미납금 현황의 기타에서 결제를 확인해 주세요.',
+    'Chợ A · 2026-12-18 · Còn nợ khi phát sinh 120,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.')), [
+    ['거래처 - 결제 미확인', 'Chợ A · 26-12-18 · 발생 시 잔액 120,000', true], ['Nhà cung cấp - Chưa xác nhận thanh toán', 'Chợ A · 18/12/2026 · Còn nợ khi phát sinh 120,000', true]]);
   // Unexpected wording (other title, extra line) is shown unchanged.
   for (const source of [
-    item('inventory.low_stock', '다른 제목', 'Khác', '맥주\n현재 2 병 · 기준 5 병', 'Bia\nHiện có 2 chai · Mức tối thiểu 5 chai'),
+    item('inventory.low_stock', '다른 제목', 'Khác', '맥주\n발생 시 2 병 · 기준 5 병', 'Bia\nKhi phát sinh 2 chai · Mức tối thiểu 5 chai'),
     item('attendance.missing_checkout', '미퇴근', 'Chưa chấm công ra', 'Khoi · 2026-12-20\n다른 안내', 'Khoi · 2026-12-20\nKhác'),
   ]) for (const [, , summarized] of both(source)) assert.equal(summarized, false);
 });

@@ -95,7 +95,7 @@ test("work summary preserves the response contract and records safe diagnostics 
   data = { complete:true, total:0, selected:0, groups:{} };
   assert.equal((await (await route.GET(request)).json()).summary.total,0);
   assert.equal(recovery,2);
-  assert.equal(workSweeps,2, "09-EXPANSION: work sweep scheduled with the projection recovery");
+  assert.equal(workSweeps,0, "09-EXPANSION-FIX: the summary read never runs the work sweep (write paths and crons do)");
   assert.equal(logs.length,0);
   throwAfterRead = true;
   await failure("exception");

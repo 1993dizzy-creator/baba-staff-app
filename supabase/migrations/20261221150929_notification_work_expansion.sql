@@ -11,18 +11,29 @@
 --   inventory.low_stock                 the inventory page rule: active, low_stock_enabled, threshold set,
 --                                       quantity <= threshold
 --   sales.pos_unpaid_long               CUKCUK payment_status = 1, not cancelled, pending >= 30 min
---                                       (lib/sales/pos-pending-payment-policy), not already covered by a
---                                       pending-payment close hold of its business date
+--                                       (lib/sales/pos-pending-payment-policy); one notification per receipt
 --   partner.supplier_payment_unconfirmed  confirmed inventory purchase booked as payment verification
 --                                       pending with an outstanding amount (APP only, never pushed)
 -- Payroll extra work and payroll review are NOT registered: their decision exists only in the payroll
 -- calculation (TypeScript), without a DB rule or a persisted fact time.
 --
--- Shared structure: work_subjects keeps, per (type, subject), the current occurrence generation and its
--- one-time decision ('created' under a policy revision, or 'disabled' = never sent). work_marks are
--- written by small AFTER triggers on the business transitions that need a fact time or a fast
--- resolution; they never fail the business write. Creation and resolution run in
--- notification_work_sync_v1, called by bounded sweeps on existing cron and write paths.
+-- Shared structure
+-- * work_subjects: per (type, subject) the current occurrence generation, its fact time and its one-time
+--   decision ('created' under a policy revision, or 'disabled' = recorded, never sent).
+-- * work_marks: append-only business transitions written by small AFTER triggers (inventory low stock,
+--   attendance, early-leave decisions) with their edge ('open' / 'clear' / 'change') and time. Inserting
+--   never conflicts with another row, so a trigger never waits on a sweep. Marks are deleted only by the
+--   decision that consumed them, in the same subtransaction (a failed decision keeps them).
+-- * work_checks: when a subject was last evaluated, so sweeps re-check in a fair order and skip sources
+--   that did not change.
+-- Creation and resolution run in notification_work_sync_v1, called by bounded sweeps on existing cron and
+-- successful write paths. Within one sweep interval, open -> clear -> open is seen from the marks: the
+-- current occurrence is resolved at the clear and a new one starts at the following open.
+-- Fact times are business times only (check-out, store close + 30 min, POS status change, inventory log /
+-- correction creation, payable creation, the mark of a low-stock transition); never a discovery time and
+-- never a metadata update. Work whose fact time is missing or not after the previous resolution is recorded
+-- as disabled (never sent). Work that existed before this migration is never sent: every fact time before
+-- the install is disabled, so no install-time scan or baseline is needed.
 -- No business row, amount, status or posting is changed. Registered OFF, in-app ON / push OFF.
 begin;
 set local lock_timeout = '5s';
@@ -72,13 +83,15 @@ $$;
 create table notification_private.work_subjects (
   type_code text not null references notification_private.types(code),
   subject_id bigint not null check (subject_id > 0),
-  generation integer not null check (generation >= 0),
+  generation integer not null check (generation >= 1),
   active boolean not null,
   -- Fact time of the current generation (never the discovery time).
   occurred_at timestamptz not null,
   state text not null check (state in ('disabled','created')),
   policy_revision integer,
   notification_id bigint references notification_private.notifications(id),
+  -- When the last generation ended: the clear transition when one was recorded, otherwise the sweep
+  -- that saw it cleared (a later fact time must be after it to count as a new occurrence).
   cleared_at timestamptz,
   recorded_at timestamptz not null default now(),
   primary key (type_code,subject_id),
@@ -87,26 +100,36 @@ create table notification_private.work_subjects (
 create index work_subjects_active_idx on notification_private.work_subjects(type_code,subject_id) where active;
 
 create table notification_private.work_marks (
+  id bigint generated always as identity primary key,
   type_code text not null references notification_private.types(code),
   subject_id bigint not null check (subject_id > 0),
-  -- Earliest unprocessed business transition (kept on conflict).
-  marked_at timestamptz not null default now(),
+  edge text not null check (edge in ('open','clear','change')),
+  marked_at timestamptz not null default clock_timestamp()
+);
+create index work_marks_subject_idx on notification_private.work_marks(type_code,subject_id,id);
+
+create table notification_private.work_checks (
+  type_code text not null references notification_private.types(code),
+  subject_id bigint not null check (subject_id > 0),
+  checked_at timestamptz not null,
   primary key (type_code,subject_id)
 );
-create index work_marks_marked_idx on notification_private.work_marks(marked_at);
+create index work_checks_checked_idx on notification_private.work_checks(checked_at);
 
--- One global sweep gate (write paths share it; crons force it).
+-- One global gate for untyped write-path sweeps (crons force it); the install time bounds every fact time.
 create table notification_private.work_runtime (
   id integer primary key check (id = 1),
-  sweep_started_at timestamptz not null
+  sweep_started_at timestamptz not null,
+  installed_at timestamptz not null
 );
-insert into notification_private.work_runtime values (1,'-infinity');
+insert into notification_private.work_runtime values (1,'-infinity',now());
 
 alter table notification_private.work_subjects enable row level security;
 alter table notification_private.work_marks enable row level security;
+alter table notification_private.work_checks enable row level security;
 alter table notification_private.work_runtime enable row level security;
-revoke all on notification_private.work_subjects,notification_private.work_marks,notification_private.work_runtime
-  from public,anon,authenticated,service_role;
+revoke all on notification_private.work_subjects,notification_private.work_marks,notification_private.work_checks,
+  notification_private.work_runtime from public,anon,authenticated,service_role;
 
 -- Missing check-out scan only reads the few open attendance rows.
 create index if not exists attendance_records_open_checkin_idx on public.attendance_records(work_date)
@@ -153,10 +176,10 @@ language sql immutable set search_path = pg_catalog as $$
     then to_char(p_value,'FM999,999,999,999,990') else trim_scale(round(p_value,3))::text end
 $$;
 
--- Current business state of one subject. state: 'open' | 'clear' | 'unknown' (not decidable now:
--- never creates nor resolves) | 'suppressed' (still work, but already covered by another
--- notification of the same cause: an open notification is kept, a new one is not created).
--- occurred_at: persisted fact time when the source has one (otherwise the business mark is used).
+-- Current business state of one subject. state: 'open' | 'clear' | 'unknown' (not decidable now: never
+-- creates nor resolves). occurred_at: the business fact time when the source has one (low stock: none,
+-- the transition mark is used). Values shown in the card (stock, outstanding amount) are those at the
+-- occurrence and are labelled so; the work screen shows the current value.
 create function notification_private.work_eval(p_type text,p_subject bigint)
 returns table(state text,occurred_at timestamptz,payload jsonb)
 language plpgsql stable security definer set search_path = pg_catalog, public as $$
@@ -165,7 +188,6 @@ declare
   ctx jsonb;
   w record;
   lg record;
-  c record;
   inv record;
   rc record;
   pay record;
@@ -226,18 +248,10 @@ begin
       state := 'clear'; return next; return;
     end if;
     select l.id,l.created_at,l.item_name,l.item_name_vi,l.business_date into lg from public.inventory_logs l where l.id = p_subject;
-    select x.created_at,x.updated_at into c from public.ledger_candidates x
-      where x.source_type = 'inventory_purchase_log' and x.source_key = 'inventory-log:' || p_subject
-      order by x.id desc limit 1;
-    if p_type = 'ledger.inventory_purchase_pending' then
-      occurred_at := coalesce(c.created_at,lg.created_at);
-    else
-      occurred_at := greatest(lg.created_at,c.created_at,c.updated_at,
-        (select max(f.created_at) from public.inventory_logs f where f.correction_of_inventory_log_id = p_subject),
-        (select max(s.updated_at) from public.ledger_inventory_projection_status s
-          where s.inventory_log_id = p_subject or s.inventory_log_id in (
-            select f.id from public.inventory_logs f where f.correction_of_inventory_log_id = p_subject)));
-    end if;
+    -- The purchase or its latest correction was saved (business events only). Candidate and projection
+    -- timestamps move on re-projection or retries and are never a fact time.
+    occurred_at := greatest(lg.created_at,
+      (select max(f.created_at) from public.inventory_logs f where f.correction_of_inventory_log_id = p_subject));
     if occurred_at is null then return next; return; end if;
     state := 'open';
     v_href := '/admin/ledger/entries?month=' || to_char(w.focus_date,'YYYY-MM') || '&inventoryLogId=' || w.focus_id
@@ -266,11 +280,11 @@ begin
     end if;
     state := 'open';
     payload := jsonb_build_object('titleKo','재고 부족','titleVi','Tồn kho thấp',
-      'bodyKo',notification_private.work_text(inv.item_name,'#' || inv.id) || E'\n현재 '
+      'bodyKo',notification_private.work_text(inv.item_name,'#' || inv.id) || E'\n발생 시 '
         || notification_private.work_number(coalesce(inv.quantity,0)) || ' ' || coalesce(inv.unit,'')
         || ' · 기준 ' || notification_private.work_number(inv.low_stock_threshold) || ' ' || coalesce(inv.unit,''),
       'bodyVi',notification_private.work_text(coalesce(nullif(btrim(inv.item_name_vi),''),inv.item_name),'#' || inv.id)
-        || E'\nHiện có ' || notification_private.work_number(coalesce(inv.quantity,0)) || ' ' || coalesce(inv.unit,'')
+        || E'\nKhi phát sinh ' || notification_private.work_number(coalesce(inv.quantity,0)) || ' ' || coalesce(inv.unit,'')
         || ' · Mức tối thiểu ' || notification_private.work_number(inv.low_stock_threshold) || ' ' || coalesce(inv.unit,''),
       'subjectType','inventory_item','subjectId',inv.id::text,'href','/inventory?itemId=' || inv.id);
     return next; return;
@@ -286,9 +300,9 @@ begin
     v_at := coalesce(rc.status_changed_at,rc.ref_date);
     if v_at is null or rc.business_date is null then return next; return; end if;
     if v_at + interval '30 minutes' > now() then state := 'clear'; return next; return; end if;
-    state := case when exists (select 1 from public.pos_sales_business_day_close_checks k
-        where k.business_date = rc.business_date and k.closure_id is null
-          and k.detail_snapshot->>'failureCode' = 'pending_payment') then 'suppressed' else 'open' end;
+    -- One notification per receipt. The business-day close notification is a different event (one per
+    -- day, its own policy and recipients) and never hides this one.
+    state := 'open';
     occurred_at := v_at + interval '30 minutes';
     payload := jsonb_build_object('titleKo','POS 장기 미결제','titleVi','POS chưa thanh toán lâu',
       'bodyKo','영업일 ' || rc.business_date || ' · 영수증 ' || notification_private.work_text(rc.ref_no,'#' || rc.id)
@@ -323,12 +337,29 @@ begin
   occurred_at := pay.created_at;
   payload := jsonb_build_object('titleKo','결제 미확인','titleVi','Chưa xác nhận thanh toán',
     'bodyKo',notification_private.work_text(pay.party_name,'-') || ' · ' || coalesce(pay.business_date::text,'-')
-      || ' · ' || notification_private.work_number(v_remaining) || E'\n미납금 현황의 기타에서 결제를 확인해 주세요.',
+      || ' · 발생 시 잔액 ' || notification_private.work_number(v_remaining) || E'\n미납금 현황의 기타에서 결제를 확인해 주세요.',
     'bodyVi',notification_private.work_text(pay.party_name,'-') || ' · ' || coalesce(pay.business_date::text,'-')
-      || ' · ' || notification_private.work_number(v_remaining) || E'\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.',
+      || ' · Còn nợ khi phát sinh ' || notification_private.work_number(v_remaining) || E'\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.',
     'subjectType','ledger_payable','subjectId',pay.id::text,
     'href','/admin/ledger/payables?month=' || coalesce(to_char(pay.business_date,'YYYY-MM'),to_char(now(),'YYYY-MM')));
   return next;
+end $$;
+
+-- Ends the current generation of a locked subject. A resolution that is not confirmed raises BW901: the
+-- caller's subtransaction (subject update, mark deletion) is undone and retried later.
+create function notification_private.work_close(p_type text,p_subject bigint,p_cleared_at timestamptz) returns jsonb
+language plpgsql security definer set search_path = pg_catalog, public as $$
+declare s notification_private.work_subjects; v_result jsonb;
+begin
+  update notification_private.work_subjects set active = false, cleared_at = p_cleared_at
+    where type_code = p_type and subject_id = p_subject and active returning * into s;
+  if s.notification_id is null then return jsonb_build_object('status','cleared'); end if;
+  v_result := public.notification_resolve_v1(s.notification_id,p_type,notification_private.work_key(p_subject,s.generation),
+    'work_no_longer_pending',null);
+  if coalesce(v_result->>'status','') not in ('resolved','already_resolved') then
+    raise exception using errcode = 'BW901', message = 'resolve:' || coalesce(v_result->>'status','unknown');
+  end if;
+  return v_result;
 end $$;
 
 -- One (type, subject) decision. The caller holds the subject's advisory lock.
@@ -337,98 +368,118 @@ language plpgsql security definer set search_path = pg_catalog, public as $$
 declare
   s notification_private.work_subjects;
   w record;
-  v_mark timestamptz;
+  v_ids bigint[];
+  v_clear_id bigint;
+  v_clear_at timestamptz;
+  v_open_at timestamptz;
+  v_installed timestamptz;
   v_at timestamptz;
   v_policy record;
   v_area text;
   v_generation integer;
   v_key text;
+  v_previous jsonb;
   v_result jsonb;
+  v_reason text;
 begin
   select * into s from notification_private.work_subjects
     where type_code = p_type and subject_id = p_subject for update nowait;
-  select marked_at into v_mark from notification_private.work_marks
-    where type_code = p_type and subject_id = p_subject for update nowait;
+  -- Transitions recorded since the last decision, in their recorded order (id). Only these ids are
+  -- consumed (later inserts stay).
+  select array_agg(m.id order by m.id), max(m.id) filter (where m.edge = 'clear')
+    into v_ids, v_clear_id
+    from notification_private.work_marks m where m.type_code = p_type and m.subject_id = p_subject;
+  select m.marked_at into v_clear_at from notification_private.work_marks m where m.id = v_clear_id;
+  select max(m.marked_at) into v_open_at from notification_private.work_marks m
+    where m.id = any(coalesce(v_ids,'{}')) and m.edge = 'open' and m.id > coalesce(v_clear_id,0);
   select * into w from notification_private.work_eval(p_type,p_subject);
 
   if w.state = 'unknown' then
-    -- Kept for a retry; a mark that stays undecidable for a day is dropped (never blocks newer marks).
-    delete from notification_private.work_marks where type_code = p_type and subject_id = p_subject
-      and marked_at < now() - interval '1 day';
+    -- Nothing is decided; the transitions stay for the retry (a day at most: they never block newer ones).
+    delete from notification_private.work_marks where id = any(coalesce(v_ids,'{}')) and marked_at < now() - interval '1 day';
+    insert into notification_private.work_checks values (p_type,p_subject,now())
+      on conflict (type_code,subject_id) do update set checked_at = excluded.checked_at;
     return jsonb_build_object('status','unknown','type',p_type);
-  end if;
-  delete from notification_private.work_marks where type_code = p_type and subject_id = p_subject;
-
-  if w.state = 'clear' then
-    if not coalesce(s.active,false) then return jsonb_build_object('status','obsolete','type',p_type); end if;
-    update notification_private.work_subjects set active = false, cleared_at = now()
-      where type_code = p_type and subject_id = p_subject;
-    if s.notification_id is null then return jsonb_build_object('status','cleared','type',p_type); end if;
-    return public.notification_resolve_v1(s.notification_id,p_type,notification_private.work_key(p_subject,s.generation),
-      'work_no_longer_pending',null) || jsonb_build_object('type',p_type);
-  end if;
-
-  -- open / suppressed
-  if coalesce(s.active,false) then
-    if s.state = 'created' then return jsonb_build_object('status','observed','id',s.notification_id,'type',p_type); end if;
-    return jsonb_build_object('status','disabled','type',p_type);
-  end if;
-  if w.state = 'suppressed' then return jsonb_build_object('status','suppressed','type',p_type); end if;
-
-  v_generation := coalesce(s.generation,0) + 1;
-  v_at := coalesce(w.occurred_at,v_mark);
-  if v_at is null then
-    -- No evidence of when this began (e.g. a missed mark): recorded, never notified.
-    insert into notification_private.work_subjects as x(type_code,subject_id,generation,active,occurred_at,state)
-    values (p_type,p_subject,v_generation,true,now(),'disabled')
-    on conflict (type_code,subject_id) do update set generation = excluded.generation, active = true,
-      occurred_at = excluded.occurred_at, state = 'disabled', policy_revision = null, notification_id = null,
-      cleared_at = null, recorded_at = now();
-    return jsonb_build_object('status','disabled','type',p_type,'reason','no_fact_time');
-  end if;
-  -- A recurrence cannot start before the previous occurrence was cleared.
-  v_at := least(greatest(v_at,s.cleared_at),now());
-
-  -- Eligible only if the type was already ON, with no later policy change, when the work occurred
-  -- (same rule as sales / reserve). The policy row is shared until this decision commits.
-  select enabled,revision,updated_at into v_policy from notification_private.policies
-    where type_code = p_type for share nowait;
-  if not coalesce(v_policy.enabled and v_policy.updated_at <= v_at,false) then
-    insert into notification_private.work_subjects as x(type_code,subject_id,generation,active,occurred_at,state)
-    values (p_type,p_subject,v_generation,true,v_at,'disabled')
-    on conflict (type_code,subject_id) do update set generation = excluded.generation, active = true,
-      occurred_at = excluded.occurred_at, state = 'disabled', policy_revision = null, notification_id = null,
-      cleared_at = null, recorded_at = now();
-    return jsonb_build_object('status','disabled','type',p_type);
-  end if;
-  select area_code into v_area from notification_private.type_push_areas where type_code = p_type;
-  if v_area is not null then
-    perform 1 from notification_private.push_scopes where code in ('ALL',v_area) order by code for share nowait;
   end if;
 
   begin
-    -- Recorded before the upsert: the push enqueue trigger (same statement) checks this row.
-    insert into notification_private.work_subjects as x(type_code,subject_id,generation,active,occurred_at,state,policy_revision)
-    values (p_type,p_subject,v_generation,true,v_at,'created',v_policy.revision)
-    on conflict (type_code,subject_id) do update set generation = excluded.generation, active = true,
-      occurred_at = excluded.occurred_at, state = 'created', policy_revision = excluded.policy_revision,
-      notification_id = null, cleared_at = null, recorded_at = now();
-    v_key := notification_private.work_key(p_subject,v_generation);
-    v_result := public.notification_upsert_v2(p_type,v_key,w.payload,v_at);
-    if v_result->>'status' in ('created','observed') then
-      update notification_private.work_subjects set notification_id = (v_result->>'id')::bigint
-        where type_code = p_type and subject_id = p_subject;
-    elsif v_result->>'status' = 'disabled' then
-      update notification_private.work_subjects set state = 'disabled', policy_revision = null
-        where type_code = p_type and subject_id = p_subject;
-    else
-      -- Not a decision: undo this generation, the next sweep retries.
-      raise exception using errcode = 'BW901', message = coalesce(v_result->>'status','unknown');
+    -- The current occurrence ended between two sweeps (a clear transition after its fact time).
+    if coalesce(s.active,false) and v_clear_at is not null and v_clear_at >= s.occurred_at then
+      v_previous := notification_private.work_close(p_type,p_subject,v_clear_at);
+      s.active := false; s.cleared_at := v_clear_at;
     end if;
-  exception when sqlstate 'BW901' then
+
+    if w.state = 'clear' then
+      if coalesce(s.active,false) then
+        v_result := notification_private.work_close(p_type,p_subject,now());
+      else
+        v_result := coalesce(v_previous,jsonb_build_object('status','obsolete'));
+        v_previous := null;
+      end if;
+    elsif coalesce(s.active,false) then
+      v_result := case when s.state = 'created' then jsonb_build_object('status','observed','id',s.notification_id)
+        else jsonb_build_object('status','disabled') end;
+    else
+      -- A new occurrence: its business fact time (the latest open transition when one was recorded).
+      v_generation := coalesce(s.generation,0) + 1;
+      v_at := greatest(v_open_at,w.occurred_at);
+      select installed_at into v_installed from notification_private.work_runtime where id = 1;
+      v_reason := case
+        when v_at is null then 'no_fact_time'
+        -- An open transition recorded after the clear orders it; otherwise the fact must be later.
+        when s.cleared_at is not null and v_open_at is null and v_at <= s.cleared_at then 'fact_time_not_after_resolution'
+        when v_at < v_installed then 'before_install' end;
+      v_at := least(coalesce(v_at,now()),now());
+      if v_reason is null then
+        -- Eligible only if the type was already ON, with no later policy change, when the work occurred.
+        -- The policy row is shared until this decision commits.
+        select enabled,revision,updated_at into v_policy from notification_private.policies
+          where type_code = p_type for share nowait;
+        if not coalesce(v_policy.enabled and v_policy.updated_at <= v_at,false) then v_reason := 'policy'; end if;
+      end if;
+      if v_reason is not null then
+        insert into notification_private.work_subjects as x(type_code,subject_id,generation,active,occurred_at,state)
+        values (p_type,p_subject,v_generation,true,v_at,'disabled')
+        on conflict (type_code,subject_id) do update set generation = excluded.generation, active = true,
+          occurred_at = excluded.occurred_at, state = 'disabled', policy_revision = null, notification_id = null,
+          recorded_at = now();
+        v_result := jsonb_build_object('status','disabled','reason',v_reason);
+      else
+        select area_code into v_area from notification_private.type_push_areas where type_code = p_type;
+        if v_area is not null then
+          perform 1 from notification_private.push_scopes where code in ('ALL',v_area) order by code for share nowait;
+        end if;
+        -- Recorded before the upsert: the push enqueue trigger (same statement) checks this row.
+        insert into notification_private.work_subjects as x(type_code,subject_id,generation,active,occurred_at,state,policy_revision)
+        values (p_type,p_subject,v_generation,true,v_at,'created',v_policy.revision)
+        on conflict (type_code,subject_id) do update set generation = excluded.generation, active = true,
+          occurred_at = excluded.occurred_at, state = 'created', policy_revision = excluded.policy_revision,
+          notification_id = null, recorded_at = now();
+        v_key := notification_private.work_key(p_subject,v_generation);
+        v_result := public.notification_upsert_v2(p_type,v_key,w.payload,v_at);
+        if v_result->>'status' in ('created','observed') then
+          update notification_private.work_subjects set notification_id = (v_result->>'id')::bigint
+            where type_code = p_type and subject_id = p_subject;
+        elsif v_result->>'status' = 'disabled' then
+          update notification_private.work_subjects set state = 'disabled', policy_revision = null
+            where type_code = p_type and subject_id = p_subject;
+        else
+          -- Not a decision: undo this generation (and keep the marks); the next sweep retries.
+          raise exception using errcode = 'BW901', message = coalesce(v_result->>'status','unknown');
+        end if;
+      end if;
+    end if;
+    -- The decision is complete: only now are its transitions consumed.
+    delete from notification_private.work_marks where id = any(coalesce(v_ids,'{}'));
+  exception when sqlstate 'BW901' or lock_not_available then
+    insert into notification_private.work_checks values (p_type,p_subject,now())
+      on conflict (type_code,subject_id) do update set checked_at = excluded.checked_at;
     return jsonb_build_object('status','retry','type',p_type,'reason',sqlerrm);
   end;
-  return v_result || jsonb_build_object('type',p_type);
+  insert into notification_private.work_checks values (p_type,p_subject,now())
+    on conflict (type_code,subject_id) do update set checked_at = excluded.checked_at;
+  return v_result || jsonb_build_object('type',p_type)
+    || case when v_previous is not null then jsonb_build_object('previous',v_previous) else '{}'::jsonb end;
 end $$;
 
 -- Creates, keeps or resolves the notification(s) of one subject from its current business state.
@@ -454,77 +505,133 @@ exception when lock_not_available then
   return jsonb_build_object('status','busy');
 end $$;
 
--- Bounded discovery for the sweeps: business marks, newly due work of enabled types, and a sample of
--- current occurrences to re-check. p_force (crons) bypasses the 15-second shared gate of write paths.
-create function public.notification_work_candidates_v1(p_limit integer,p_force boolean default false) returns jsonb
+-- Bounded discovery for the sweeps, at most p_limit items in all. Sources are interleaved (rank within
+-- each source first), so neither the marks, the new-work scans nor the re-check of current work can
+-- starve the others:
+--   1 marks         recorded business transitions, oldest first
+--   2 missing       due missing check-outs of the last 3 business days (enabled type)
+--   3 unpaid        CUKCUK receipts pending >= 30 min, business date >= yesterday (enabled type)
+--   4 purchases     the existing ledger banner source set (enabled types), only roots changed since their
+--                   last check
+--   5 payables      outstanding verification-pending payables (enabled type), only changed since checked
+--   6 current work  active occurrences, least recently checked first (not within 2 minutes)
+-- p_types limits the sources to those types (write paths: no shared gate). Untyped calls share a 15-second
+-- gate unless p_force (crons).
+create function public.notification_work_candidates_v1(p_limit integer,p_force boolean default false,p_types text[] default null)
+returns jsonb
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare
   v_limit integer := least(greatest(coalesce(p_limit,20),1),50);
   v_today date := notification_private.work_business_date(now());
+  v_types text[];
   v_items jsonb;
 begin
-  update notification_private.work_runtime set sweep_started_at = now()
-    where id = 1 and (coalesce(p_force,false) or sweep_started_at <= now() - interval '15 seconds');
-  if not found then return jsonb_build_object('status','throttled','items','[]'::jsonb); end if;
+  if p_types is not null and (cardinality(p_types) = 0 or cardinality(p_types) > 7
+      or exists (select 1 from unnest(p_types) t where not notification_private.is_work_type(t))) then
+    return jsonb_build_object('status','invalid_input');
+  end if;
+  v_types := coalesce(p_types,array['attendance.early_leave_review','attendance.missing_checkout',
+    'ledger.inventory_purchase_pending','ledger.inventory_purchase_review','inventory.low_stock',
+    'sales.pos_unpaid_long','partner.supplier_payment_unconfirmed']);
+  if p_types is null and not coalesce(p_force,false) then
+    update notification_private.work_runtime set sweep_started_at = now()
+      where id = 1 and sweep_started_at <= now() - interval '15 seconds';
+    if not found then return jsonb_build_object('status','throttled','items','[]'::jsonb); end if;
+  end if;
+  -- Old checks of subjects that are no longer work (bounded).
+  delete from notification_private.work_checks c where (c.type_code,c.subject_id) in (
+    select k.type_code,k.subject_id from notification_private.work_checks k
+    where k.checked_at < now() - interval '14 days' and not exists (select 1 from notification_private.work_subjects s
+      where s.type_code = k.type_code and s.subject_id = k.subject_id and s.active)
+    order by k.checked_at limit 200);
+
   with enabled as (
-    select type_code from notification_private.policies
-    where enabled and notification_private.is_work_type(type_code)
+    select type_code from notification_private.policies where enabled and type_code = any(v_types)
   ), marks as (
-    select m.type_code,m.subject_id from notification_private.work_marks m
-    order by m.marked_at,m.type_code,m.subject_id limit v_limit
+    select m.type_code,m.subject_id,row_number() over (order by min(m.id)) rn,1 src
+    from (select id,type_code,subject_id from notification_private.work_marks where type_code = any(v_types)
+      order by id limit v_limit * 4) m
+    group by m.type_code,m.subject_id order by min(m.id) limit v_limit
   ), missing as (
-    select 'attendance.missing_checkout'::text type_code,r.id subject_id from public.attendance_records r
+    select 'attendance.missing_checkout'::text type_code,r.id subject_id,row_number() over (order by r.id) rn,2 src
+    from public.attendance_records r
     where exists (select 1 from enabled e where e.type_code = 'attendance.missing_checkout')
       and r.check_in_at is not null and r.check_out_at is null and r.work_date between v_today - 2 and v_today
       and coalesce(r.status,'') not in ('leave','unauthorized_absence')
       and not exists (select 1 from notification_private.work_subjects s
         where s.type_code = 'attendance.missing_checkout' and s.subject_id = r.id and s.active)
+      and not exists (select 1 from notification_private.work_checks c where c.type_code = 'attendance.missing_checkout'
+        and c.subject_id = r.id and c.checked_at > now() - interval '10 minutes')
       and notification_private.work_store_close_at(r.work_date) + interval '30 minutes' <= now()
     order by r.id limit v_limit
   ), unpaid as (
-    select 'sales.pos_unpaid_long'::text,r.id from public.pos_sales_receipts r
+    select 'sales.pos_unpaid_long'::text,r.id,row_number() over (order by r.id),3
+    from public.pos_sales_receipts r
     where exists (select 1 from enabled e where e.type_code = 'sales.pos_unpaid_long')
       and r.payment_status = 1 and r.source = 'cukcuk' and r.is_canceled is not true
       and r.business_date >= v_today - 1 and coalesce(r.status_changed_at,r.ref_date) <= now() - interval '30 minutes'
       and not exists (select 1 from notification_private.work_subjects s
         where s.type_code = 'sales.pos_unpaid_long' and s.subject_id = r.id and s.active)
+      and not exists (select 1 from notification_private.work_checks c where c.type_code = 'sales.pos_unpaid_long'
+        and c.subject_id = r.id and c.checked_at > now() - interval '10 minutes')
     order by r.id limit v_limit
   ), purchases as (
-    -- The same bounded source set as ledger_inventory_work_summary_v1 (the existing banner).
-    select 'ledger.inventory_purchase_pending'::text,k.root from (
-      select distinct root from (
-        select coalesce(l.correction_of_inventory_log_id,l.id) root
+    -- The same bounded source set as ledger_inventory_work_summary_v1 (the existing banner). A root is
+    -- re-checked only when one of its source rows changed after its last check. A write that committed
+    -- around a check may carry an earlier time: such a root is checked once more a minute later, then
+    -- it rests until its sources change again (at most two evaluations per change).
+    select 'ledger.inventory_purchase_pending'::text,k.root,row_number() over (order by k.root desc),4
+    from (
+      select x.root,max(x.changed_at) changed_at from (
+        select coalesce(l.correction_of_inventory_log_id,l.id) root,greatest(p.updated_at,l.created_at) changed_at
         from public.ledger_inventory_projection_status p
         join public.inventory_logs l on l.id = p.inventory_log_id
         where p.status in ('pending','failed','review_required')
           or (p.status = 'synced' and p.code = 'NOT_A_PURCHASE' and l.reason = 'purchase'
             and l.source = 'quick_save' and l.change_quantity < 0 and l.correction_of_inventory_log_id is null)
-        union
-        select substring(c.source_key from 15)::bigint from public.ledger_candidates c
+        union all
+        select substring(c.source_key from 15)::bigint,c.updated_at from public.ledger_candidates c
         where c.source_type = 'inventory_purchase_log' and c.status = 'pending'
           and c.source_key ~ '^inventory-log:[1-9][0-9]{0,15}$'
-      ) x
+      ) x group by x.root
     ) k
     where exists (select 1 from enabled e where e.type_code like 'ledger.inventory_purchase_%')
       and not exists (select 1 from notification_private.work_subjects s
         where s.type_code like 'ledger.inventory_purchase_%' and s.subject_id = k.root and s.active)
+      and not exists (select 1 from notification_private.work_checks c where c.type_code = 'ledger.inventory_purchase_pending'
+        and c.subject_id = k.root and c.checked_at >= coalesce(k.changed_at,'-infinity')
+        and (c.checked_at >= coalesce(k.changed_at,'-infinity') + interval '1 minute' or c.checked_at > now() - interval '1 minute'))
     order by k.root desc limit v_limit
   ), payables as (
-    select 'partner.supplier_payment_unconfirmed'::text,p.id from public.ledger_payables p
+    select 'partner.supplier_payment_unconfirmed'::text,p.id,row_number() over (order by p.id desc),5
+    from public.ledger_payables p
     join public.ledger_transactions e on e.id = p.expense_transaction_id
     where exists (select 1 from enabled x where x.type_code = 'partner.supplier_payment_unconfirmed')
       and p.status in ('unpaid','partially_paid') and e.status = 'confirmed'
       and e.source_snapshot->>'paymentVerification' = 'pending'
       and not exists (select 1 from notification_private.work_subjects s
         where s.type_code = 'partner.supplier_payment_unconfirmed' and s.subject_id = p.id and s.active)
+      and not exists (select 1 from notification_private.work_checks c where c.type_code = 'partner.supplier_payment_unconfirmed'
+        and c.subject_id = p.id and c.checked_at >= coalesce(p.updated_at,p.created_at)
+        and (c.checked_at >= coalesce(p.updated_at,p.created_at) + interval '1 minute' or c.checked_at > now() - interval '1 minute'))
     order by p.id desc limit v_limit
   ), current_work as (
-    select s.type_code,s.subject_id from notification_private.work_subjects s
-    where s.active order by random() limit v_limit
+    select s.type_code,s.subject_id,row_number() over (order by c.checked_at nulls first,s.type_code,s.subject_id),6
+    from notification_private.work_subjects s
+    left join notification_private.work_checks c on c.type_code = s.type_code and c.subject_id = s.subject_id
+    where s.active and s.type_code = any(v_types)
+      and (c.checked_at is null or c.checked_at < now() - interval '2 minutes')
+    order by c.checked_at nulls first,s.type_code,s.subject_id limit v_limit
+  ), unique_items as (
+    select distinct on (type_code,subject_id) type_code,subject_id,rn,src
+    from (select * from marks union all select * from missing union all select * from unpaid
+      union all select * from purchases union all select * from payables union all select * from current_work)
+      all_items(type_code,subject_id,rn,src)
+    order by type_code,subject_id,rn,src
   )
-  select coalesce(jsonb_agg(distinct jsonb_build_object('type',type_code,'subject',subject_id)),'[]'::jsonb) into v_items
-  from (select * from marks union select * from missing union select * from unpaid union select * from purchases
-    union select * from payables union select * from current_work) all_items(type_code,subject_id);
+  select coalesce(jsonb_agg(jsonb_build_object('type',type_code,'subject',subject_id) order by rn,src),'[]'::jsonb)
+    into v_items
+  from (select * from unique_items order by rn,src limit v_limit) picked;
   return jsonb_build_object('status','ok','items',v_items);
 end $$;
 
@@ -544,7 +651,12 @@ begin
         and s.occurred_at = p_at and p_key = notification_private.work_key(s.subject_id,s.generation)) then
     return false;
   end if;
-  return coalesce((select e.state in ('open','suppressed') from notification_private.work_eval(p_type,p_subject::bigint) e),false);
+  -- A recorded clear transition not yet consumed also stops it.
+  if exists (select 1 from notification_private.work_marks m where m.type_code = p_type
+      and m.subject_id = p_subject::bigint and m.edge = 'clear' and m.marked_at > p_at) then
+    return false;
+  end if;
+  return coalesce((select e.state = 'open' from notification_private.work_eval(p_type,p_subject::bigint) e),false);
 end $$;
 
 -- Pre-send check (claim -> send window) with the common upper-switch protection: ALL and the type's area
@@ -575,26 +687,35 @@ language sql stable security definer set search_path = pg_catalog, public as $$
   ))
 $$;
 
--- Business marks. Each trigger fires only on the transition it watches (WHEN), so the exception
--- block (one subtransaction) is rare; any failure is a warning, never an error of the business write.
+-- Business transition marks. Each trigger fires only on the transition it watches (WHEN). The insert is
+-- append-only (no conflict, no wait on a sweep); a 100 ms lock bound and the exception block keep any
+-- failure a warning, never an error or a wait of the business write.
 create function notification_private.work_mark() returns trigger
-language plpgsql security definer set search_path = pg_catalog, public as $$
+language plpgsql security definer set search_path = pg_catalog, public set lock_timeout = '100ms' as $$
 begin
   if tg_table_name = 'inventory' then
-    insert into notification_private.work_marks(type_code,subject_id) values ('inventory.low_stock',new.id)
-    on conflict do nothing;
+    insert into notification_private.work_marks(type_code,subject_id,edge) values ('inventory.low_stock',new.id,
+      case when coalesce(new.is_active,true) and new.low_stock_enabled is true and new.low_stock_threshold is not null
+        and coalesce(new.quantity,0) <= new.low_stock_threshold then 'open' else 'clear' end);
   elsif tg_table_name = 'attendance_record_manual_overrides' then
-    insert into notification_private.work_marks(type_code,subject_id)
-    values ('attendance.early_leave_review',new.attendance_record_id) on conflict do nothing;
+    -- A decision ends the review; revoking it reopens the review.
+    insert into notification_private.work_marks(type_code,subject_id,edge) values ('attendance.early_leave_review',
+      new.attendance_record_id,
+      case when tg_op = 'INSERT' and new.revoked_at is null then 'clear'
+        when tg_op = 'UPDATE' and old.revoked_at is null and new.revoked_at is not null then 'open' else 'change' end);
   else
     if new.check_out_at is not null or (tg_op = 'UPDATE' and old.check_out_at is not null) then
-      insert into notification_private.work_marks(type_code,subject_id)
-      values ('attendance.early_leave_review',new.id) on conflict do nothing;
+      insert into notification_private.work_marks(type_code,subject_id,edge) values ('attendance.early_leave_review',new.id,'change');
     end if;
-    if tg_op = 'UPDATE' and exists (select 1 from notification_private.work_subjects s
-        where s.type_code = 'attendance.missing_checkout' and s.subject_id = new.id and s.active) then
-      insert into notification_private.work_marks(type_code,subject_id)
-      values ('attendance.missing_checkout',new.id) on conflict do nothing;
+    if tg_op = 'UPDATE' then
+      insert into notification_private.work_marks(type_code,subject_id,edge) values ('attendance.missing_checkout',new.id,
+        case when (old.check_out_at is null and new.check_out_at is not null)
+            or (coalesce(new.status,'') in ('leave','unauthorized_absence') and coalesce(old.status,'') not in ('leave','unauthorized_absence'))
+          then 'clear'
+          -- A removed check-out (or a leave turned back into work) reopens it from now.
+          when (old.check_out_at is not null and new.check_out_at is null)
+            or (coalesce(old.status,'') in ('leave','unauthorized_absence') and coalesce(new.status,'') not in ('leave','unauthorized_absence'))
+          then 'open' else 'change' end);
     end if;
   end if;
   return null;
@@ -681,46 +802,17 @@ begin
 end
 $patch$;
 
--- Work that exists at install is never sent, whenever a type is turned ON later: it is recorded as the
--- disabled generation 0. Only a later occurrence (after it is cleared) can notify.
-insert into notification_private.work_subjects(type_code,subject_id,generation,active,occurred_at,state)
-select x.type_code,x.subject_id,0,true,now(),'disabled'
-from (
-  select 'attendance.early_leave_review'::text type_code,r.id subject_id from public.attendance_records r
-  where r.work_date >= date '2026-09-01' and r.check_in_at is not null and r.check_out_at is not null
-  union all
-  select 'attendance.missing_checkout',r.id from public.attendance_records r
-  where r.check_in_at is not null and r.check_out_at is null
-  union all
-  select t.type_code,k.root from (
-    select distinct coalesce(l.correction_of_inventory_log_id,l.id) root
-    from public.ledger_inventory_projection_status p join public.inventory_logs l on l.id = p.inventory_log_id
-    union
-    select substring(c.source_key from 15)::bigint from public.ledger_candidates c
-    where c.source_type = 'inventory_purchase_log' and c.status = 'pending'
-      and c.source_key ~ '^inventory-log:[1-9][0-9]{0,15}$'
-  ) k cross join (values ('ledger.inventory_purchase_pending'),('ledger.inventory_purchase_review')) t(type_code)
-  union all
-  select 'inventory.low_stock',i.id from public.inventory i
-  union all
-  select 'sales.pos_unpaid_long',r.id from public.pos_sales_receipts r
-  where r.payment_status = 1 and r.is_canceled is not true
-  union all
-  select 'partner.supplier_payment_unconfirmed',p.id from public.ledger_payables p
-  where p.status in ('unpaid','partially_paid')
-) x
-where (select e.state in ('open','suppressed') from notification_private.work_eval(x.type_code,x.subject_id) e);
-
 revoke all on function notification_private.is_work_type(text),notification_private.work_key(bigint,integer),
   notification_private.work_business_date(timestamptz),notification_private.work_store_close_at(date),
   notification_private.work_text(text,text),notification_private.work_number(numeric),
-  notification_private.work_eval(text,bigint),notification_private.work_sync_one(text,bigint),
+  notification_private.work_eval(text,bigint),notification_private.work_close(text,bigint,timestamptz),
+  notification_private.work_sync_one(text,bigint),
   notification_private.work_push_current(text,text,text,timestamptz),notification_private.work_mark()
 from public,anon,authenticated,service_role;
-revoke all on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean),
+revoke all on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[]),
   public.notification_work_push_ready_v1(bigint,uuid)
 from public,anon,authenticated;
-grant execute on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean),
+grant execute on function public.notification_work_sync_v1(text,bigint),public.notification_work_candidates_v1(integer,boolean,text[]),
   public.notification_work_push_ready_v1(bigint,uuid)
 to service_role;
 

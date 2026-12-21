@@ -6,8 +6,6 @@ import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 export async function POST(request: Request) {
   const auth = await requireLedgerActor();
   if (auth.response || !auth.actor) return auth.response;
-  // 09-EXPANSION: work notifications after the response (payment verification).
-  scheduleWorkNotificationSweep();
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const allowed = new Set(["partyId", "fundAccountId", "occurredAt", "amount", "allocations", "memo", "requestId"]);
   if (!body || Object.keys(body).some(k => !allowed.has(k)) || !Number.isInteger(Number(body.partyId)) || !Number.isInteger(Number(body.fundAccountId))) return ledgerJson({ ok: false, code: "INVALID_BODY" }, 400);
@@ -31,5 +29,7 @@ export async function POST(request: Request) {
     const status = result?.status ?? "PAYABLE_PAYMENT_FAILED";
     return ledgerJson({ ok: false, code: status.toUpperCase() }, status === "forbidden" ? 403 : ["idempotency_conflict", "idempotency_state_invalid", "amount_exceeds_outstanding", "already_paid", "invalid_allocation"].includes(status) ? 409 : 400);
   }
+  // 09-EXPANSION: supplier payment work after a committed payment only.
+  scheduleWorkNotificationSweep({ group: "payable" });
   return ledgerJson({ ok: true, result }, 201);
 }

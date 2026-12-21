@@ -53,14 +53,20 @@ function getLang(value: unknown): Lang {
 }
 
 
+// 09-EXPANSION-FIX: work notifications only after a successful check-out (never on a refused or failed
+// write), for the attendance work types only.
 export async function POST(req: Request) {
+  const response = await handlePost(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "attendance" });
+  return response;
+}
+
+async function handlePost(req: Request) {
   let lang: Lang = "ko";
 
   try {
     const auth = await requireAttendanceActor();
     if (!auth.ok) return attendanceAuthFailure(auth);
-    // 09-EXPANSION: work notifications after the response (missing check-out / early leave).
-    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     lang = getLang(body.language);

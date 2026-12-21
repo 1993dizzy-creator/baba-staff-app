@@ -386,12 +386,18 @@ export async function GET(req: Request) {
   }
 }
 
+// 09-EXPANSION-FIX: work notifications only after a successful item or purchase save (never on a refused or failed
+// write), for the inventory work types only.
 export async function POST(req: Request) {
+  const response = await handlePost(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  return response;
+}
+
+async function handlePost(req: Request) {
   try {
     const { actor, response } = await authenticatedActorResponse();
     if (response) return response;
-    // 09-EXPANSION: work notifications after the response (low stock / purchases).
-    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     const { payload, registrationType, reason } = body;
@@ -497,14 +503,20 @@ export async function POST(req: Request) {
   }
 }
 
+// 09-EXPANSION-FIX: work notifications only after a successful item or purchase save (never on a refused or failed
+// write), for the inventory work types only.
 export async function PATCH(req: Request) {
+  const response = await handlePatch(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  return response;
+}
+
+async function handlePatch(req: Request) {
   const requestStarted = performance.now();
   let writeStarted = false;
   try {
     const { actor, response } = await authenticatedActorResponse();
     if (response) return response;
-    // 09-EXPANSION: work notifications after the response (low stock / purchases).
-    scheduleWorkNotificationSweep();
 
     const body = await req.json();
     const {
@@ -1053,11 +1065,17 @@ export async function PATCH(req: Request) {
   }
 }
 
+// 09-EXPANSION-FIX: work notifications only after a successful item delete (never on a refused or failed
+// write), for the inventory work types only.
 export async function DELETE(req: Request) {
+  const response = await handleDelete(req);
+  if (response?.ok) scheduleWorkNotificationSweep({ group: "inventory" });
+  return response;
+}
+
+async function handleDelete(req: Request) {
   const { actor, response } = await authenticatedActorResponse();
   if (response) return response;
-  // 09-EXPANSION: work notifications after the response (low stock / purchases).
-  scheduleWorkNotificationSweep();
   const body = await req.json().catch(() => null);
   if (!body?.id) return jsonError("missing_item_id", "Missing id", 400);
   const itemId = Number(body.id);

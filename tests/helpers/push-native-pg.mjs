@@ -12,7 +12,8 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // with04A (or BABA_NOTIFICATION_WITH_04A=1): also apply the 04A push-scope migration (every upper switch
 // ON) and map the two test types to an area, so the 01-B suites re-run unchanged on top of it.
-export async function startPushCluster(name, { with04A = process.env.BABA_NOTIFICATION_WITH_04A === '1' } = {}) {
+// bare: only the empty cluster (the caller applies its own migration chain, e.g. 09-EXPANSION).
+export async function startPushCluster(name, { with04A = process.env.BABA_NOTIFICATION_WITH_04A === '1', bare = false } = {}) {
   const platform = process.platform === 'win32' ? 'windows' : process.platform;
   const bin = path.resolve(process.env.BABA_RESERVATION_PG_BIN || `.local/pg-tools/node_modules/@embedded-postgres/${platform}-${process.arch}/native/bin`);
   const exe = file => path.join(bin, file + (process.platform === 'win32' ? '.exe' : ''));
@@ -34,9 +35,11 @@ export async function startPushCluster(name, { with04A = process.env.BABA_NOTIFI
   }
   if (!admin) throw new Error(logs.join('\n'));
   clients.push(admin);
-  await admin.query(baseSql); await admin.query(readFileSync(MIGRATION_FILE, 'utf8')); await admin.query(testTypesSql);
-  await admin.query(readFileSync(PUSH_MIGRATION_FILE, 'utf8'));
-  if (with04A) {
+  if (!bare) {
+    await admin.query(baseSql); await admin.query(readFileSync(MIGRATION_FILE, 'utf8')); await admin.query(testTypesSql);
+    await admin.query(readFileSync(PUSH_MIGRATION_FILE, 'utf8'));
+  }
+  if (with04A && !bare) {
     await admin.query(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
     await admin.query(`insert into notification_private.type_push_areas (type_code, area_code) values ('system.test_all', 'STORE'), ('sales.test_manager', 'SALES')`);
   }
