@@ -62,14 +62,12 @@ test("only current-month ordinary payables use live payment sheets; historical m
   assert.match(entriesCompact, /:<HistoricalPayablePartySheet/);
   const historical = entriesCompact.slice(entriesCompact.indexOf("functionHistoricalPayablePartySheet("), entriesCompact.indexOf("functionPayablePartySheet("));
   assert.doesNotMatch(historical, /payables\/pay|partial|planPartialPayablePayment/);
-  assert.match(entriesCompact, /<PaymentVerificationSectiongroup=\{payableDisplay\.other\}accounts=\{businessAccounts\}vi=\{vi\}canPay=\{month===currentMonth\(\)\}onPaid=\{async\(\)=>\{if\(!awaitload\(\)\)thrownewError\("PAYMENT_REFRESH_FAILED"\);/);
+  assert.match(entriesCompact, /<PaymentVerificationSectiongroup=\{payableDisplay\.other\}accounts=\{businessAccounts\}vi=\{vi\}canPay=\{month===currentMonth\(\)\}onPaid=\{async\(requirePayables\)=>\{if\(!awaitload\(undefined,\{requirePayables\}\)\)thrownewError\("PAYMENT_REFRESH_FAILED"\);/);
 });
 
-test("기타 · 결제 미확인 is the last row inside the party list, hidden when empty, and refreshes via the month load", () => {
+test("기타 · 결제 미확인 stays last in the party list and keeps held requests visible after the group empties", () => {
   const summary = entriesCompact.slice(entriesCompact.indexOf('aria-labelledby="payable-summary-title"'), entriesCompact.indexOf('aria-labelledby="card-settlement-title"'));
-  // Rendered inside #payable-parties-list, after every party row, only when there is an unresolved group.
-  assert.match(summary, /<divclassName=\{styles\.payableParties\}id="payable-parties-list">\{payableDisplay\.parties\.map\(\(party\)=>[^]*?<\/button>\)\}\{payableDisplay\.other\?<PaymentVerificationSectiongroup=\{payableDisplay\.other\}[^]*?\/>:null\}<\/div>/);
-  assert.match(summary, /\{payableDisplay\.parties\.length\|\|payableDisplay\.other\?\(/);
+  assert.match(summary, /<divclassName=\{styles\.payableParties\}id="payable-parties-list">\{payableDisplay\.parties\.map\(\(party\)=>[^]*?<\/button>\)\}<PaymentVerificationSectiongroup=\{payableDisplay\.other\}[^]*?\/><\/div>/);
   assert.doesNotMatch(summary, /결제 미확인 없음|verificationNone|verificationToggle/);
   assert.match(entriesCompact, /constpayableDisplay=useMemo\(\(\)=>groupPayablesForDisplay\(payables\?\.parties\?\?\[\],payables\?\.payables\?\?\[\],payables\?\.month===month\?payables\.verification\?\.items\?\?\[\]:\[\],\),\[payables,month\]\);/);
   assert.match(entriesCompact, /fetch\(`\/api\/admin\/ledger\/payables\?month=\$\{requestedMonth\}`/);

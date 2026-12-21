@@ -25,7 +25,7 @@ const Field = ({ children, label }) => React.createElement('label', null, label,
 // Setter calls are recorded.
 function load(states, updates = []) {
   let index = 0;
-  const react = { ...React, useState(initial) {
+  const react = { ...React, useEffect() {}, useRef: () => ({ current: null }), useState(initial) {
     const slot = index++;
     const value = Object.hasOwn(states, slot) ? states[slot] : typeof initial === 'function' ? initial() : initial;
     return [value, (next) => updates.push([slot, typeof next === 'function' ? next(value) : next])];
@@ -34,12 +34,16 @@ function load(states, updates = []) {
   new Function('require', 'module', 'exports', code)(name => ({
     react, 'react/jsx-runtime': jsxRuntime,
     'react-dom': { createPortal: node => node },
-    '@/lib/common/business-time': { getBusinessDate: () => '2026-09-25' },
+    '@/lib/common/business-time': { ...createRequire(import.meta.url)('../lib/common/business-time.ts'), getBusinessDate: () => '2026-09-25' },
     '@/components/bar/keeping/KeepingUi': { BarField: Field, BarSheet: Sheet, keepingInputStyle: {}, primaryButtonStyle: {}, secondaryButtonStyle: {} },
     './entries.module.css': { __esModule: true, default: classNames },
     '@/lib/ledger/payable-display-groups': displayGroups,
     '@/lib/ledger/payable-payment-messages': createRequire(import.meta.url)('../lib/ledger/payable-payment-messages.ts'),
-    '@/lib/ledger/payable-payment-client': { sendPayablePayment: async (body, onPaid) => { const response = await fetch('/api/admin/ledger/payables/pay', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); if(!response.ok) throw Error('PAYMENT_FAILED'); await onPaid(); } },
+    '@/lib/ledger/payable-payment-client': {
+      normalizePayableRequestId: input => input.trim().toLowerCase(),
+      pendingPayablePayment: () => null,
+      sendPayablePayment: async (body, onPaid) => { const response = await fetch('/api/admin/ledger/payables/pay', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); if(!response.ok) throw Error('PAYMENT_FAILED'); await onPaid(); },
+    },
     '@/components/ledger/PayablePaymentRecovery': { __esModule:true, default:()=>null },
     '@/lib/ledger/supplier-prepayments': createRequire(import.meta.url)('../lib/ledger/supplier-prepayments.ts'),
   })[name], mod, mod.exports);
@@ -136,11 +140,6 @@ test('개별 결제 keeps the per-item form and single explicit allocation', asy
   const html = render({ states: { 0: true, 1: { bulk: false, partyId: 20, supplierName: 'Wow Spirit', businessDate: '2026-09-20', items: [items[1]] } } });
   for (const label of ['지급액', '지급 계정', '지급일', '메모', '결제 확정', '목록으로', 'Wow Spirit', '실제 지급을 확인한 건만 기록하세요']) assert.match(html, new RegExp(label));
   assert.doesNotMatch(html, /Jonut|지급 배분/, 'form shows only the selected item');
-  assert.match(compact, /sendPayablePayment\(/);
-  assert.match(compact, /amountValue>0&&amountValue<=single\.remainingAmount/);
-  assert.match(compact, /disabled=\{busy\|\|!canSubmit\|\|!accountId\}/);
-  assert.match(compact, /awaitsendPayablePayment\([^]*?onPaid\);setSelected\(null\);/, 'after paying, the parent reload refreshes the group');
-  assert.doesNotMatch(source, /useEffect/, 'nothing is paid automatically');
 
   // Tapping 개별 결제 selects just that item (and never touches the expanded dates).
   const list = tree({ states: { 0: true, 8: new Set(['20:2026-09-20']) } });
@@ -151,9 +150,15 @@ test('개별 결제 keeps the per-item form and single explicit allocation', asy
   // Confirm posts the unchanged single-item body (partial amount allowed up to remaining).
   const calls = [];
   globalThis.fetch = async (url, init) => { calls.push([url, JSON.parse(init.body)]); return { ok: true }; };
-  const form = tree({ states: { 0: true, 1: { bulk: false, partyId: 20, supplierName: 'Wow Spirit', businessDate: '2026-09-20', items: [items[1]] }, 2: '400000', 3: '1', 4: '2026-09-25', 5: '' } });
+  const states = { 0: true, 1: { bulk: false, partyId: 20, supplierName: 'Wow Spirit', businessDate: '2026-09-20', items: [items[1]] }, 2: '400000', 3: '1', 4: '2026-09-25', 5: '' };
+  assert.equal(tree({ states: { ...states, 3: '' } }).button('결제 확정').props.disabled, true);
+  assert.equal(tree({ states: { ...states, 2: '1000001' } }).button('결제 확정').props.disabled, true);
+  const form = tree({ states });
+  assert.equal(form.button('결제 확정').props.disabled, false);
+  assert.deepEqual(calls, []);
   await form.button('결제 확정').props.onClick(); await new Promise(setImmediate);
   assert.deepEqual(calls, [['/api/admin/ledger/payables/pay', { partyId: 20, fundAccountId: 1, occurredAt: '2026-09-25T12:00:00+07:00', amount: 400_000, allocations: [{ payableId: 9, allocatedAmount: 400_000 }], memo: null }]]);
+  assert.ok(form.updates.some(([slot, value]) => slot === 1 && value === null));
 });
 
 test('past months are read-only: items visible when opened, no 개별/일괄 결제 buttons', () => {
@@ -263,7 +268,7 @@ test('planVerificationDatePayment allocates exactly the date\'s unresolved payab
 
 test('일괄 결제 form: fixed Σ remaining, allocation preview, account/date required, one payment via the existing API', async () => {
   const target = { bulk: true, partyId: 10, supplierName: 'Chợ', businessDate: '2026-09-25', items: [mixed[0], mixed[3]] };
-  const html = render({ states: { 0: true, 1: target } });
+  const html = render({ states: { 0: true, 1: target }, group: mixedGroup });
   for (const label of ['09/25 · Chợ', '일괄 결제', '2건 · 남은 금액 전액 지급', '지급 배분', 'Jonut 코코넛 워터</em><b>22\\.000 ₫', '같은 날 두번째</em><b>5\\.000 ₫', '지급 합계</em><b>27\\.000 ₫', '지급 계정', '지급일', '메모', '결제 확정']) assert.match(html, new RegExp(label));
   assert.doesNotMatch(html, /💰 지급액/, 'bulk amount is not editable');
   assert.doesNotMatch(html, /Vinamilk|보드카/);
@@ -271,12 +276,12 @@ test('일괄 결제 form: fixed Σ remaining, allocation preview, account/date r
   // Without an account the confirm button stays disabled and nothing is sent.
   const calls = [];
   globalThis.fetch = async (url, init) => { calls.push([url, JSON.parse(init.body)]); return { ok: true }; };
-  const noAccount = tree({ states: { 0: true, 1: target, 3: '' } });
+  const noAccount = tree({ states: { 0: true, 1: target, 3: '' }, group: mixedGroup });
   assert.equal(noAccount.button('결제 확정').props.disabled, true);
   await noAccount.button('결제 확정').props.onClick();
   assert.equal(calls.length, 0);
 
-  const form = tree({ states: { 0: true, 1: target, 3: '1', 4: '2026-09-26', 5: '시장 정산' } });
+  const form = tree({ states: { 0: true, 1: target, 3: '1', 4: '2026-09-26', 5: '시장 정산' }, group: mixedGroup });
   assert.equal(form.button('결제 확정').props.disabled, false);
   await form.button('결제 확정').props.onClick(); await new Promise(setImmediate);
   assert.deepEqual(calls, [['/api/admin/ledger/payables/pay', { partyId: 10, fundAccountId: 1, occurredAt: '2026-09-26T12:00:00+07:00', amount: 27_000, allocations: [{ payableId: 31, allocatedAmount: 22_000 }, { payableId: 34, allocatedAmount: 5_000 }], memo: '시장 정산' }]]);
