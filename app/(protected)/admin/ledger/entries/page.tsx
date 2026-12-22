@@ -75,6 +75,9 @@ import styles from "./entries.module.css";
 import InventoryPurchaseCaseSummary from "@/components/ledger/InventoryPurchaseCaseSummary";
 import { normalizePayableRequestId, sendPayablePayment, type PayablePaymentBody } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentOccurredAt } from "@/lib/common/business-time";
+import { fixedManualKeyMatches, manualEntryMatches, type FixedManualEntry, type ManualEntryStatus } from "@/lib/ledger/manual-entry-verification";
+import { checkLedgerDraft, finishLedgerDraft, keepLedgerDraft, ledgerDraftSession, parkLedgerDraft,
+  resumeLedgerDraft, type LedgerPostflight } from "@/lib/ledger/verification-draft";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
 import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInventoryLedgerFocus, parseTransactionLedgerFocus } from "@/lib/ledger/inventory-entry-focus";
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
@@ -372,7 +375,9 @@ function LedgerEntriesContent() {
   }, [month, selected?.id, workScope]);
   useEffect(() => () => { editRefreshControllerRef.current?.abort(); }, []);
   const load = useCallback(
-    async (signal?: AbortSignal, { silent = false, requirePayables = false }: { silent?: boolean; requirePayables?: boolean } = {}) => {
+    async (signal?: AbortSignal, { silent = false, requirePayables = false, verifiedCurrent }: {
+      silent?: boolean; requirePayables?: boolean; verifiedCurrent?: () => boolean;
+    } = {}) => {
       const requestedMonth = month;
       const requestedScope = readWorkBannerScope();
       if (!signal) refreshInventoryWork();
@@ -383,7 +388,7 @@ function LedgerEntriesContent() {
       try {
         // The ledger and month-close status are required together. Independent
         // auxiliary reads must not block them, or apply after a newer load/month.
-        const current = () => !signal?.aborted && requestSequence === loadRequestSequenceRef.current;
+        const current = () => !signal?.aborted && requestSequence === loadRequestSequenceRef.current && (verifiedCurrent?.() ?? true);
         setPayables(null);
         setInvestmentSummary(null);
         setAuxiliaryStatus({ month: requestedMonth, payables: "loading", investments: "loading" });
@@ -425,7 +430,7 @@ function LedgerEntriesContent() {
         // wasn't aborted, (b) no newer load() call has started since (sequence ref,
         // covers both AbortController-cancelled and plain manual reloads), and
         // (c) each API body's own `month` — when present — still matches what we asked for.
-        if (signal?.aborted || requestSequence !== loadRequestSequenceRef.current) return null;
+        if (!current()) return null;
         if (
           (ledgerBody.month && ledgerBody.month !== requestedMonth) ||
           (closeBody.month && closeBody.month !== requestedMonth)
@@ -1409,9 +1414,18 @@ function LedgerEntriesContent() {
             setSaving={setSaving}
             onClose={() => setManualOpen(false)}
             returnFocusRef={addButtonRef}
-            onSaved={async (message?: string) => {
-              setManualOpen(false);
-              const fresh = await load();
+            onSaved={async (message?: string, postflight?: LedgerPostflight) => {
+              if (!postflight) setManualOpen(false);
+              postflight?.check();
+              const fresh = await load(undefined, postflight ? { silent: true, verifiedCurrent: () => {
+                try { postflight.check(); return true; } catch { return false; }
+              } } : undefined);
+              if (postflight) {
+                postflight.check();
+                if (!fresh || !postflight.accountIds.every(id => fresh.accounts.some(account => account.id === id && Number.isFinite(account.balance))))
+                  throw new Error("LEDGER_REFRESH_UNCONFIRMED");
+                setManualOpen(false);
+              }
               if (fresh && message) setNotice(message);
             }}
           />
@@ -2424,6 +2438,23 @@ const shortMonthDay=(date:string)=>{const [,month,day]=date.split("-").map(Numbe
 const weekdayShort=(date:string,lang:"ko"|"vi")=>(lang==="vi"?["CN","T2","T3","T4","T5","T6","T7"]:["일","월","화","수","목","금","토"])[new Date(`${date}T00:00:00Z`).getUTCDay()];
 function payableItemLabel(row:PayableRow,vi:boolean){const snapshot=row.expense?.display_snapshot??row.expense?.source_snapshot;return String((vi?snapshot?.item_name_vi:null)??snapshot?.item_name??snapshot?.itemName??snapshot?.name??(vi?"Mặt hàng tồn kho":"재고 품목"))}
 
+function renderFixedManualReview(entry: FixedManualEntry, data: LedgerData, vi: boolean) {
+  const account = (id: number | null) => id === null ? "—" : `${data.accounts.find(row => row.id === id)?.display_name ?? ""} #${id}`;
+  const partner = data.partners.find(row => row.ledgerPartyId === entry.partyId);
+  const category = data.categories.find(row => row.id === entry.categoryId);
+  const when = new Date(Date.parse(entry.occurredAt) + 7 * 3_600_000).toISOString().slice(0, 19);
+  return <dl>
+    <dt>sourceKey</dt><dd style={{ overflowWrap: "anywhere" }}>{entry.sourceKey}</dd>
+    <dt>{vi ? "Phát sinh / ngày kinh doanh / tháng ghi nhận" : "발생일시 / 영업일 / 귀속월"}</dt>
+    <dd>{when}+07:00 · {entry.businessDate} · {entry.recognitionMonth ?? "—"}</dd>
+    <dt>{vi ? "Loại / số tiền" : "종류 / 금액"}</dt><dd>{entry.type} · {formatLedgerAmountInput(String(entry.amount))} ₫</dd>
+    <dt>{vi ? "Tài khoản chi / thu" : "출금 / 입금 계좌"}</dt><dd>{account(entry.fromAccountId)} → {account(entry.toAccountId)}</dd>
+    <dt>{vi ? "Danh mục / đối tác" : "분류 / 거래처"}</dt>
+    <dd>{category?.name ?? entry.categoryId ?? "—"} · {partner?.name ?? entry.partyId ?? "—"}</dd>
+    <dt>{vi ? "Ghi chú / lý do" : "메모 / 사유"}</dt><dd>{entry.memo || "—"} · {entry.reason || "—"}</dd>
+  </dl>;
+}
+
 function ManualEntrySheet({
   lang,
   data,
@@ -2442,7 +2473,7 @@ function ManualEntrySheet({
   saving: boolean;
   setSaving: (value: boolean) => void;
   onClose: () => void;
-  onSaved: (message?: string) => Promise<void>;
+  onSaved: (message?: string, postflight?: LedgerPostflight) => Promise<void>;
   returnFocusRef: React.RefObject<HTMLButtonElement | null>;
 }) {
   const initial = localTime(),
@@ -2469,7 +2500,7 @@ function ManualEntrySheet({
     // error reuses it, and a new key is issued only after a successful save.
     [advanceRequestId, setAdvanceRequestId] = useState(() => crypto.randomUUID());
   // The server independently checks the date, including dates outside this view.
-  const manualBusinessDate = occurredDate && occurredTime < "03:00"
+  const manualBusinessDate = occurredDate && occurredTime && occurredTime < "03:00"
     ? new Date(Date.parse(occurredDate + "T12:00:00Z") - 86400000).toISOString().slice(0, 10)
     : occurredDate;
   const hasAutomaticMeal = data.entries.some(entry => entry.drilldown === "meal" && entry.businessDate === manualBusinessDate);
@@ -2495,8 +2526,10 @@ function ManualEntrySheet({
   const cardDeposit = type === "income" && incomeMode === "card",
     incomeChooser = type === "income" && incomeMode === null;
   const cardSources = useCardDepositSources(month, cardDeposit);
-  const cardDraft = useCardDepositDraft({ lang, sources: cardSources.sources, saving, setSaving, onCreated: count => onSaved(cardDepositText[lang].created(count)) });
+  const cardDraft = useCardDepositDraft({ lang, sources: cardSources.sources, saving, setSaving, onCreated: (count, evidence, postflight) => onSaved(cardDepositText[lang].created(count)
+    + (evidence ? ` · ${vi ? "Quyết toán" : "정산"} #${evidence.id} · ${vi ? "Bút toán" : "전표"} #${evidence.deposit_transaction_id}` : ""), postflight) });
   function changeType(next: EntryType) {
+    setReview(null);
     setType(next);
     setCategoryId("");
     if (next === "income") setIncomeMode(null);
@@ -2524,7 +2557,68 @@ function ManualEntrySheet({
     if (!memo.trim() || (previous && memo === payrollAdvanceDefaultMemo(previous.name)))
       setMemo(selected ? payrollAdvanceDefaultMemo(selected.name) : "");
   }
+  const [sourceKey, setSourceKey] = useState("");
+  const [review, setReview] = useState<FixedManualEntry | null>(null);
+  const [pending, setPending] = useState<FixedManualEntry | null>(null);
+  const [status, setStatus] = useState<ManualEntryStatus | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const fixedEligible = type === "expense" && !payrollAdvance && !supplierPrepayment
+    || type === "balance_adjustment" && adjustmentType === "general";
+  const fixed = fixedEligible && Boolean(sourceKey.trim());
   const submitInFlightRef = useRef(false);
+
+  async function readManualStatus(key: string) {
+    const response = await fetch(`/api/admin/ledger/manual-status?${new URLSearchParams({ sourceKey: key })}`, { cache: "no-store" });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.code ?? "MANUAL_STATUS_UNAVAILABLE");
+    return result as ManualEntryStatus;
+  }
+
+  async function checkManualStatus() {
+    if (submitInFlightRef.current || saving) return;
+    submitInFlightRef.current = true;
+    setSaving(true);
+    setError("");
+    setStatus(null);
+    setStatusMessage("");
+    try {
+      const session = ledgerDraftSession("manual");
+      const held = !pending ? resumeLedgerDraft(session, sourceKey.trim()) : null;
+      const original = pending ?? (held ? JSON.parse(held) as FixedManualEntry : null);
+      if (held) setPending(original);
+      const check = original ? checkLedgerDraft(session, original.sourceKey, original) : session.check;
+      const result = await readManualStatus(original?.sourceKey ?? sourceKey.trim());
+      check();
+      setStatus(result);
+      if (original && manualEntryMatches(original, result)) {
+        await completeManualEntry(session, original, result);
+      } else if (original || !result.transaction) {
+        setStatusMessage(vi ? "Chưa xác nhận được kết quả. Giữ nguyên mã và nội dung, không gửi lại."
+          : "결과 미확정입니다. 원래 키와 내용을 보존하고 다시 제출하지 마세요.");
+      }
+    } catch {
+      setStatusMessage(vi ? "Không thể tra cứu. Hãy giữ nguyên mã và nội dung." : "조회할 수 없습니다. 원래 키와 내용을 보존하세요.");
+    } finally {
+      submitInFlightRef.current = false;
+      setSaving(false);
+    }
+  }
+
+  async function completeManualEntry(session: ReturnType<typeof ledgerDraftSession>, original: FixedManualEntry, result: ManualEntryStatus) {
+    if (String(result.audit?.actor_user_id) !== session.actorId) throw new Error("MANUAL_STATUS_UNCONFIRMED");
+    const accountIds = result.transaction!.movements.map(row => row.fund_account_id);
+    await finishLedgerDraft(session, original.sourceKey, original, check =>
+      onSaved(`${vi ? "Giao dịch" : "전표"} #${result.transaction?.id} · ${original.sourceKey}`, { accountIds, check }));
+    setPending(null);
+  }
+
+  useEffect(() => {
+    try {
+      const stored = sessionStorage.getItem(ledgerDraftSession("manual").key);
+      if (stored) setPending(JSON.parse(stored));
+    } catch { /* The fixed-key send path independently requires storage. */ }
+  }, []);
+
   const manualSheetMountedRef = useRef(true);
   useEffect(() => {
     manualSheetMountedRef.current = true;
@@ -2532,7 +2626,7 @@ function ManualEntrySheet({
   }, [setSaving]);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (submitInFlightRef.current || saving || !manualSheetMountedRef.current || incomeChooser) return;
+    if (submitInFlightRef.current || saving || !manualSheetMountedRef.current || incomeChooser || pending) return;
     if (cardDeposit) { void cardDraft.submit(); return; }
     submitInFlightRef.current = true;
     setSaving(true);
@@ -2553,6 +2647,74 @@ function ManualEntrySheet({
       if (payrollAdvance && !fromAccountId) throw new Error(vi ? "Hãy chọn tài khoản chi." : "출금 계정을 선택하세요.");
       if (supplierPrepayment && !selectedPartner?.ledgerPartyId) throw new Error(vi ? "Hãy chọn đối tác đã liên kết sổ sách." : "장부에 연결된 거래처를 선택하세요.");
       if (supplierPrepayment && !fromAccountId) throw new Error(vi ? "Hãy chọn tài khoản chi." : "출금 계정을 선택하세요.");
+      const occurredAt = fixed ? payablePaymentOccurredAt(occurredDate, occurredTime) : `${occurredDate}T${occurredTime}:00+07:00`;
+      const manualBody = {
+        type,
+        amount: amountValue,
+        occurredAt: occurredAt ?? "",
+        recognitionMonth:
+          type === "income" || type === "expense" ? `${month}-01` : null,
+        categoryId:
+          type === "income" || type === "expense"
+            ? Number(selectedPartner?.manualExpenseCategoryId ?? categoryId)
+            : null,
+        partyId: type === "expense" ? (selectedPartner?.ledgerPartyId ?? null) : null,
+        businessPartnerId: type === "expense" ? (selectedPartner?.id ?? null) : null,
+        fromAccountId:
+          type === "expense" ||
+          type === "transfer" ||
+          (type === "balance_adjustment" && balanceDirection === "decrease")
+            ? Number(fromAccountId)
+            : null,
+        toAccountId:
+          type === "income" ||
+          type === "transfer" ||
+          (type === "balance_adjustment" && balanceDirection === "increase")
+            ? Number(toAccountId)
+            : null,
+        memo,
+        reason,
+      };
+      let fixedRequest: FixedManualEntry | null = null;
+      const fixedSession = fixed ? ledgerDraftSession("manual") : null;
+      let checkFixedRequest: (() => void) | undefined;
+      if (fixedSession) {
+        if (!occurredAt) throw new Error(vi ? "Ngày giờ không hợp lệ." : "올바른 날짜와 시각을 입력하세요.");
+        fixedRequest = { ...manualBody, occurredAt, sourceKey: sourceKey.trim(), businessDate: getBusinessDate(new Date(occurredAt)) };
+        if (fixedRequest.sourceKey.length > 240 || !fixedManualKeyMatches(fixedRequest))
+          throw new Error(vi ? "Mã nguồn không khớp ngày kinh doanh hoặc tài khoản." : "고정 키 형식과 영업일·계좌를 확인하세요.");
+        if ((outgoing && !manualBody.fromAccountId) || (incoming && !manualBody.toAccountId)
+          || (type === "expense" && (!manualBody.categoryId || (selectedPartner && !manualBody.partyId)))
+          || (type === "balance_adjustment" && !reason.trim()))
+          throw new Error(vi ? "Kiểm tra tài khoản, danh mục, đối tác và lý do." : "계좌·분류·거래처·사유를 확인하세요.");
+        if (fixedRequest.type === "balance_adjustment" && (fixedRequest.amount > 1000
+          || accounts.find(account => account.code === "store_cash" && account.type === "cash")?.id
+            !== (fixedRequest.fromAccountId ?? fixedRequest.toAccountId))) {
+          throw new Error(vi ? "Chỉ dùng tiền mặt cửa hàng, tối đa 1.000 ₫ mỗi ngày kinh doanh."
+            : "매장 현금 계좌만 사용할 수 있으며 영업일별 상한은 1,000₫입니다.");
+        }
+        if (JSON.stringify(review) !== JSON.stringify(fixedRequest)) {
+          setReview(fixedRequest);
+          setStatus(null);
+          setStatusMessage("");
+          return;
+        }
+        if (sessionStorage.getItem(fixedSession.key)) throw new Error("MANUAL_STATUS_PENDING");
+        const held = resumeLedgerDraft(fixedSession, fixedRequest.sourceKey);
+        if (held) {
+          setPending(JSON.parse(held));
+          return;
+        }
+        const existing = await readManualStatus(fixedRequest.sourceKey);
+        keepLedgerDraft(fixedSession, fixedRequest.sourceKey, fixedRequest);
+        setPending(fixedRequest);
+        checkFixedRequest = checkLedgerDraft(fixedSession, fixedRequest.sourceKey, fixedRequest);
+        if (existing.transaction) {
+          setStatus(existing);
+          setStatusMessage(vi ? "Mã nguồn đã có giao dịch. Hãy đối chiếu bản ghi." : "이 키의 거래가 있습니다. 기존 기록을 대조하세요.");
+          return;
+        }
+      }
       const response = await fetch(payrollAdvance ? "/api/admin/ledger/payroll-advances" : isInvestmentAdjustment ? "/api/admin/ledger/investments" : supplierPrepayment ? "/api/admin/ledger/prepayments" : "/api/admin/ledger", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2578,37 +2740,21 @@ function ManualEntrySheet({
             occurredAt: `${occurredDate}T${occurredTime}:00+07:00`,
             amount: amountValue,
             memo: memo || null,
-          } : {
-            type,
-            amount: amountValue,
-            occurredAt: `${occurredDate}T${occurredTime}:00+07:00`,
-            recognitionMonth:
-              type === "income" || type === "expense" ? `${month}-01` : null,
-            categoryId:
-              type === "income" || type === "expense"
-                ? Number(selectedPartner?.manualExpenseCategoryId ?? categoryId)
-                : null,
-            partyId: type === "expense" ? (selectedPartner?.ledgerPartyId ?? null) : null,
-            businessPartnerId: type === "expense" ? (selectedPartner?.id ?? null) : null,
-            fromAccountId:
-              type === "expense" ||
-              type === "transfer" ||
-              (type === "balance_adjustment" && balanceDirection === "decrease")
-                ? Number(fromAccountId)
-                : null,
-            toAccountId:
-              type === "income" ||
-              type === "transfer" ||
-              (type === "balance_adjustment" && balanceDirection === "increase")
-                ? Number(toAccountId)
-                : null,
-            memo,
-            reason,
-          }),
+          } : { ...manualBody, ...(fixedRequest && { sourceKey: fixedRequest.sourceKey }) }),
         }),
         body = await response.json();
+      checkFixedRequest?.();
       if (!response.ok) throw new Error(body.code === "AUTOMATIC_MEAL_REQUIRES_ADJUSTMENT"
         ? (vi ? "Hãy sửa giao dịch tiền ăn tự động của ngày này." : "해당 날짜의 자동식대 거래에서 수정하세요.") : body.code);
+      if (fixedRequest && fixedSession) {
+        const result = await readManualStatus(fixedRequest.sourceKey);
+        checkFixedRequest?.();
+        setStatus(result);
+        if (!manualEntryMatches(fixedRequest, result) || result.transaction?.id !== body.result?.transactionId)
+          throw new Error("MANUAL_STATUS_UNCONFIRMED");
+        await completeManualEntry(fixedSession, fixedRequest, result);
+        return;
+      }
       if (payrollAdvance) setAdvanceRequestId(crypto.randomUUID());
       if (supplierPrepayment) setAdvanceRequestId(crypto.randomUUID());
       if (!manualSheetMountedRef.current) return;
@@ -2631,6 +2777,7 @@ function ManualEntrySheet({
       type === "income" ||
       type === "transfer" ||
       (type === "balance_adjustment" && balanceDirection === "increase");
+  const displayedRequest = pending ?? (fixed ? review : null);
   return (
     <BarSheet
       kind="bottom"
@@ -2644,7 +2791,7 @@ function ManualEntrySheet({
       footer={
         <button
           form="manual-ledger-entry"
-          disabled={saving || incomeChooser || (cardDeposit && !cardDraft.canSubmit)}
+          disabled={saving || Boolean(pending) || incomeChooser || (cardDeposit && !cardDraft.canSubmit)}
           style={{ ...primaryButtonStyle, width: "100%" }}
         >
           {saving
@@ -2653,15 +2800,16 @@ function ManualEntrySheet({
               : "저장 중…"
             : cardDeposit
               ? `💳 ${cardDraft.submitLabel}`
-              : vi
-                ? "Lưu vào sổ"
-                : "장부에 저장"}
+              : fixed && !review
+                ? (vi ? "Kiểm tra trước khi ghi sổ" : "기표 내용 검토")
+                : (vi ? "Lưu vào sổ" : "장부에 저장")}
         </button>
       }
     >
       <form
         id="manual-ledger-entry"
         className={styles.manualForm}
+        onChange={() => { setReview(null); if (!pending) { setStatus(null); setStatusMessage(""); } }}
         onSubmit={submit}
       >
         <BarSegmentedControl
@@ -2727,7 +2875,7 @@ function ManualEntrySheet({
             ) : type === "expense" ? (
               <BarField label={`🤝 ${supplierPrepayment ? (vi ? "Đối tác" : "거래처") : (vi ? "Đối tác (không bắt buộc)" : "거래처 (선택)")}`} required={supplierPrepayment} compact>
                 {({ id }) => (
-                  <PartnerSelect id={id} manual partners={data.partners} lang={lang} value={partnerId} onChange={setPartnerId} />
+                  <PartnerSelect id={id} manual partners={data.partners} lang={lang} value={partnerId} onChange={value => { setReview(null); setPartnerId(value); }} />
                 )}
               </BarField>
             ) : type === "income" ? (
@@ -2924,7 +3072,7 @@ function ManualEntrySheet({
               {({ id }) => <input id={id} data-manual-field="date" required type="date" value={occurredDate} onChange={(event) => setOccurredDate(event.target.value)} style={keepingInputStyle}/>} 
             </BarField>
             <BarField label={`🕒 ${vi ? "Thời gian" : "시간"}`} required compact>
-              {({ id }) => <input id={id} data-manual-field="time" required type="time" value={occurredTime} onChange={(event) => setOccurredTime(event.target.value)} style={keepingInputStyle}/>} 
+              {({ id }) => <input id={id} data-manual-field="time" required={!fixed} step={fixed ? 1 : 60} type="time" value={occurredTime} onChange={(event) => setOccurredTime(event.target.value)} style={keepingInputStyle}/>}
             </BarField>
           </div>
           {type === "balance_adjustment" ? (
@@ -2962,6 +3110,55 @@ function ManualEntrySheet({
           </div>
         </div>
         )}
+        {(fixedEligible || pending) ? <section className={styles.manualFull}>
+          {!pending ? <BarField label={vi ? "Mã nguồn đối chiếu (tùy chọn)" : "검산 고정 sourceKey (선택)"} compact>
+            {({ id }) => <input id={id} data-manual-field="source-key" maxLength={240} value={sourceKey}
+              disabled={saving} style={keepingInputStyle} onChange={event => {
+                if (!sourceKey.trim() && event.target.value.trim()) setOccurredTime("");
+                if (sourceKey.trim() && !event.target.value.trim()) setOccurredTime(localTime().slice(11, 16));
+                setSourceKey(event.target.value);
+              }} />}
+          </BarField> : null}
+          {fixed && !pending ? <p className={styles.manualNotice}>{type === "expense"
+            ? "sheet-entry:<file>:<tab>:YYYY-MM-DD:<stable-id>"
+            : "pos-balance:YYYY-MM-DD:<store-cash-id>:daily-close"}
+            <br />{vi ? "Dùng mã gốc cố định. Giữ nguyên mã khi dòng di chuyển hoặc số tiền thay đổi. Nếu không rõ giờ, để trống để ghi lúc 12:00:00."
+              : "원천의 고정 식별자를 사용하세요. 행이 이동하거나 금액이 바뀌어도 같은 키를 유지하세요. 시각이 미상이면 비워 두면 12:00:00으로 기록됩니다."}
+            <br />{vi ? "Khi đổi tab hoặc phiên đối soát, hãy kiểm tra ghi chú đối soát riêng. Giao dịch chưa rõ kết quả chỉ được tra cứu."
+              : "다른 탭·회차에서는 기존 비공개 체크포인트를 확인하세요. 미확정 거래는 결과만 조회하세요."}</p> : null}
+          {displayedRequest ? <div className={styles.manualNotice} data-manual-review>
+            {renderFixedManualReview(displayedRequest, data, vi)}
+          </div> : null}
+          {pending && !statusMessage ? <p role="status" className={styles.manualNotice}>{vi
+            ? "Yêu cầu đang được giữ để đối chiếu. Hãy tra cứu trước khi tiếp tục."
+            : "원래 요청을 보존했습니다. 기표 결과를 조회하세요."}</p> : null}
+          <button type="button" disabled={saving || !(pending || sourceKey.trim())} onClick={() => void checkManualStatus()} style={ui.button}>
+            {vi ? "Tra cứu kết quả ghi sổ" : "기표 결과 조회"}
+          </button>
+          {pending ? <button type="button" disabled={saving} style={ui.button} onClick={() => {
+            try {
+              parkLedgerDraft(ledgerDraftSession("manual"), pending.sourceKey, pending);
+              setPending(null); setReview(null); setSourceKey(""); setOccurredTime(localTime().slice(11, 16));
+              setAmount(""); setMemo(""); setReason(""); setStatus(null); setStatusMessage(""); setError("");
+            } catch { setError("LEDGER_STATUS_PENDING"); }
+          }}>{vi ? "Giữ yêu cầu và nhập giao dịch khác" : "이 요청을 보류하고 다른 거래 입력"}</button> : null}
+          {statusMessage ? <p role="status" className={styles.manualNotice}>{statusMessage}</p> : null}
+          {status?.transaction ? <div className={styles.manualNotice} data-manual-status>
+            <p>#{status.transaction.id} · {status.transaction.status} · {status.transaction.source_key}</p>
+            {renderFixedManualReview({
+              ...status.transaction, sourceKey: status.transaction.source_key, occurredAt: status.transaction.occurred_at,
+              businessDate: status.transaction.business_date, recognitionMonth: status.transaction.recognition_month,
+              amount: Number(status.transaction.amount), categoryId: status.transaction.category_id, partyId: status.transaction.party_id,
+              businessPartnerId: null, fromAccountId: status.transaction.movements.find(row => Number(row.amount) < 0)?.fund_account_id ?? null,
+              toAccountId: status.transaction.movements.find(row => Number(row.amount) > 0)?.fund_account_id ?? null,
+              memo: status.transaction.memo ?? "", reason: status.audit?.reason ?? "",
+            }, data, vi)}
+            <p>{status.transaction.movements.map(row => `#${row.id} / ${row.fund_account_id} / ${row.amount}`).join(" · ")}</p>
+            <p>{vi ? "Kiểm toán" : "감사"} {status.audit ? `#${status.audit.id} · #${status.audit.actor_user_id} · ${status.audit.created_at}` : "—"}</p>
+            <p>{vi ? "Tháng đã chốt" : "마감월"} {status.closedMonths?.join(", ") || "—"}
+              {status.hasCorrection ? (vi ? " · Có bút toán điều chỉnh" : " · 연결 정정 있음") : ""}</p>
+          </div> : null}
+        </section> : null}
         {error ? (
           <p className={styles.error} role="alert">
             {error}

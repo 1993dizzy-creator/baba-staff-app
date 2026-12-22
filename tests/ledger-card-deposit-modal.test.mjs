@@ -11,27 +11,40 @@ const require = createRequire(import.meta.url);
 const h = React.createElement;
 const formPath = 'app/(protected)/admin/ledger/card-settlements/CardDepositForm.tsx';
 const entriesPath = 'app/(protected)/admin/ledger/entries/page.tsx';
+const verificationCode = ts.transpileModule(readFileSync('lib/ledger/verification-draft.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const cardStorageKey = 'ledger-verification:2:card';
 const cardPath = 'app/(protected)/admin/ledger/card-settlements/page.tsx';
 
 // Renders the real component with seeded useState slots; effects are captured, never run automatically.
-function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = null, saving = false, fetcher = () => { throw new Error('Unexpected network request'); }, onCreated = () => {} } = {}) {
+function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = null, saving = false, fetcher = () => { throw new Error('Unexpected network request'); }, onCreated = () => {}, shared = new Map(), actor = { id: 2, scope: "1" } } = {}) {
   let index = 0; const updates = [], calls = [], effects = [], elements = [];
   const react = { ...React,
     useState(initial) { const slot = index++; const value = Object.hasOwn(states, slot) ? states[slot] : typeof initial === 'function' ? initial() : initial; return [value, next => updates.push({ slot, value: next })]; },
     useEffect(callback) { effects.push(callback); }, useRef(initial) { return { current: initial }; } };
   const runtime = require('react/jsx-runtime');
   const tracked = { ...runtime, ...Object.fromEntries(['jsx', 'jsxs'].map(name => [name, (type, props, ...rest) => { elements.push({ type, props }); return runtime[name](type, props, ...rest); }])) };
+  const storage = new Map();
+  const storageApi = map => ({ getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) });
+  const session = storageApi(storage), local = storageApi(shared);
+  const draftModule = { exports: {} };
+  const cache = { ...local, getItem: key => key === "baba_user" ? JSON.stringify({ id: actor.id }) : local.getItem(key) };
+  new Function('require', 'exports', 'sessionStorage', 'localStorage', verificationCode)(
+    () => ({ readWorkBannerScope: () => actor.scope }), draftModule.exports, session, cache);
   const deps = {
     react, 'react/jsx-runtime': tracked,
     '@/components/bar/keeping/KeepingUi': { BarField: ({ children, label }) => h('label', null, label, children({ id: 'field' })), keepingInputStyle: {} },
     '@/lib/ledger/card-fee-policy': require('../lib/ledger/card-fee-policy.ts'),
     '@/lib/ledger/manual-entry-amount': require('../lib/ledger/manual-entry-amount.ts'),
-    '@/lib/ledger/manual-transaction-form': require('../lib/ledger/manual-transaction-form.ts'),
+    '@/lib/common/business-time': require('../lib/common/business-time.ts'),
+    '@/lib/ledger/card-deposit-verification': require('../lib/ledger/card-deposit-verification.ts'),
+    '@/lib/ledger/verification-draft': draftModule.exports,
     './card-settlements.module.css': { default: new Proxy({}, { get: (_, key) => String(key) }) },
   };
   const loaded = { exports: {} };
   const code = ts.transpileModule(readFileSync(formPath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  new Function('require', 'module', 'exports', 'fetch', code)(name => { assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, loaded, loaded.exports, (url, options) => { calls.push({ url: String(url), options }); return fetcher(String(url), options); });
+  new Function('require', 'module', 'exports', 'fetch', 'sessionStorage', code)(name => { assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, loaded, loaded.exports, (url, options) => { calls.push({ url: String(url), options }); return fetcher(String(url), options); }, session);
   const form = loaded.exports;
   const savingUpdates = [];
   let draft;
@@ -41,7 +54,7 @@ function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = 
     return h(form.CardDepositFields, { lang, draft, sources, sourcesError, disabled: saving });
   };
   const html = renderToStaticMarkup(h(Harness));
-  return { html, draft, form, updates, calls, effects, elements, savingUpdates };
+  return { html, draft, form, updates, calls, effects, elements, savingUpdates, storage, shared };
 }
 const sale = (id, date, outstanding, amount = outstanding) => ({ id, business_date: date, amount, allocatedGrossAmount: amount - outstanding, outstandingGrossAmount: outstanding });
 const sources = (sales, autoFeeMonths = []) => ({ month: '2026-09', sales, autoFeeMonths });
@@ -80,8 +93,8 @@ test('card deposit fields format the amount and preview FIFO allocation of exact
   input.props.onChange({ target: { value: '5,000,0001' } });
   assert.equal(state.updates.findLast(update => update.slot === 1).value, '50000001', 'the stored value stays digits only');
   const preview = state.html.slice(state.html.indexOf('💡 자동 정산 미리보기'), state.html.indexOf('📝 메모'));
-  assert.match(preview, /<li><div><time dateTime="2026-09-14">매출일 09\/14<\/time><span>이번 정산 <strong>6\.245\.400 ₫<\/strong><\/span><\/div><div class="previewBalance">6\.245\.400 ₫ → 0 ₫<\/div><\/li>/);
-  assert.match(preview, /<li><div><time dateTime="2026-09-15">매출일 09\/15<\/time><span>이번 정산 <strong>3\.754\.600 ₫<\/strong><\/span><\/div><div class="previewBalance">14\.606\.200 ₫ → 10\.851\.600 ₫<\/div><\/li>/);
+  assert.match(preview, /<li><div><time dateTime="2026-09-14">매출일 09\/14<\/time><span>이번 정산 <strong>6\.245\.400 ₫<\/strong><\/span><\/div><div class="previewBalance">6\.245\.400 ₫ → 0 ₫ · #14<\/div><\/li>/);
+  assert.match(preview, /<li><div><time dateTime="2026-09-15">매출일 09\/15<\/time><span>이번 정산 <strong>3\.754\.600 ₫<\/strong><\/span><\/div><div class="previewBalance">14\.606\.200 ₫ → 10\.851\.600 ₫ · #15<\/div><\/li>/);
   assert.match(preview, /총 정산 <strong>10\.000\.000 ₫<\/strong> = 실제 입금/);
   assert.doesNotMatch(preview, /09\/16|수수료/);
   assert.equal(state.draft.canSubmit, true);
@@ -135,26 +148,173 @@ test('deposits before 03:00 settle against the previous Vietnam business date li
   assert.equal(cardDepositBusinessDate('2026-10-01T03:00'), '2026-10-01');
 });
 
-test('submit posts only the existing card settlement API and reports allocations; blocked plans never post', async () => {
+function depositEvidence(amount, occurredAt, memo = null) {
+  return { id: 88, deposit_transaction_id: 101, deposit_date: '2026-09-14', deposit_amount: amount,
+    matched_gross_amount: amount, difference_amount: 0, status: 'auto_allocated', memo,
+    destination: { id: 3, code: 'baba_corporate_bank' }, audit: { id: 190, actor_user_id: 2 },
+    deposit: { occurred_at: occurredAt, status: 'confirmed', source_type: 'card_settlement_deposit', movements: [
+      { id: 91, fund_account: { id: 3, code: 'baba_corporate_bank' }, amount },
+      { id: 92, fund_account: { id: 7, code: 'card_clearing' }, amount: -amount },
+    ] },
+    lines: [{ id: 1, pos_card_transaction_id: 1, allocated_gross_amount: amount }] };
+}
+
+test('normal deposit preserves seconds or the explicit date-only noon and verifies the stored FIFO result', async () => {
   const data = sources([sale(1, '2026-09-10', 5_000_000)]);
-  const created = [];
-  const state = formFixture({ sources: data, states: { 0: '2026-09-14T12:30', 1: '982000', 2: 'Memo' }, onCreated: count => created.push(count),
-    fetcher: async () => Response.json({ ok: true, result: { status: 'created', allocations: [{ transactionId: 1 }] } }, { status: 201 }) });
-  await state.draft.submit();
-  assert.equal(state.calls.length, 1);
-  assert.equal(state.calls[0].url, '/api/admin/ledger/card-settlements'); assert.equal(state.calls[0].options.method, 'POST');
-  // The amount is sent as the parsed number; the deposit time keeps its local wall clock (+07:00) for the RPC's 03:00 rule.
-  assert.deepEqual(JSON.parse(state.calls[0].options.body), { depositAt: '2026-09-14T12:30:00+07:00', amount: 982000, memo: 'Memo' });
-  assert.deepEqual(created, [1]); assert.deepEqual(state.savingUpdates, [true, false]);
-  const blocked = formFixture({ sources: sources([]), states: { 0: '2026-09-14T12:30', 1: '982' }, fetcher: () => { throw new Error('must not post'); } });
-  await blocked.draft.submit(); assert.equal(blocked.calls.length, 0);
-  const failed = formFixture({ sources: data, states: { 0: '2026-09-14T12:30', 1: '982000' }, onCreated: () => { throw new Error('must not close'); },
-    fetcher: async () => Response.json({ ok: false, code: 'INSUFFICIENT_CARD_PENDING' }, { status: 409 }) });
-  await failed.draft.submit();
-  assert.equal(failed.updates.findLast(update => update.slot === 3).value, '등록 실패: 미정산 카드매출 잔액이 실제 입금액보다 부족합니다.');
-  const closed = formFixture({ sources: data, states: { 0: '2026-09-14T12:30', 1: '982000' }, fetcher: async () => Response.json({ ok: false, code: 'MONTH_CLOSED' }, { status: 409 }) });
-  await closed.draft.submit();
-  assert.equal(closed.updates.findLast(update => update.slot === 3).value, '등록 실패: MONTH_CLOSED');
+  for (const [input, timestamp] of [
+    ['2026-09-14T18:22:49', '2026-09-14T18:22:49+07:00'],
+    ['2026-09-14T12:30', '2026-09-14T12:30:00+07:00'],
+    ['2026-09-14', '2026-09-14T12:00:00+07:00'],
+  ]) {
+    let posted = false;
+    const created = [], actual = depositEvidence(982000, timestamp, 'Memo');
+    const state = formFixture({ sources: data, states: { 0: input, 1: '982000', 2: 'Memo' }, onCreated: (count, row) => created.push([count, row.id]),
+      fetcher(url, options) {
+        if (options.method === 'POST') {
+          posted = true;
+          return Response.json({ ok: true, result: { status: 'created', reconciliationId: 88, transactionId: 101 } }, { status: 201 });
+        }
+        assert.equal(new URL(url, 'http://fixture').searchParams.get('depositAt'), timestamp);
+        return Response.json(posted ? { ok: true, status: 'found', reconciliation: actual } : { ok: true, status: 'absent' });
+      } });
+    await state.draft.submit();
+    assert.equal(state.calls.length, 3);
+    assert.equal(state.calls[1].url, '/api/admin/ledger/card-settlements');
+    assert.deepEqual(JSON.parse(state.calls[1].options.body), { depositAt: timestamp, amount: 982000, memo: 'Memo' });
+    assert.deepEqual(created, [[1, 88]]);
+    assert.equal(state.storage.size, 0);
+    assert.deepEqual(state.savingUpdates, [true, false]);
+  }
+  for (const input of ['2026-02-30T12:30:00', '2026-09-14T12:30:60']) {
+    const invalid = formFixture({ sources: data, states: { 0: input, 1: '982' } });
+    await invalid.draft.submit();
+    assert.equal(invalid.calls.length, 0);
+  }
+  const blocked = formFixture({ sources: sources([]), states: { 0: '2026-09-14T12:30', 1: '982' } });
+  await blocked.draft.submit();
+  assert.equal(blocked.calls.length, 0);
+  const absent = { ok: true, status: 'absent' };
+  for (const code of ['INSUFFICIENT_CARD_PENDING', 'MONTH_CLOSED']) {
+    const failed = formFixture({ sources: data, states: { 0: '2026-09-14T12:30', 1: '982000' }, onCreated: () => assert.fail('must not close'),
+      fetcher: (_url, options) => options.method === 'POST' ? Response.json({ ok: false, code }, { status: 409 }) : Response.json(absent) });
+    await failed.draft.submit();
+    assert.equal(failed.storage.size, 1);
+    assert.match(failed.updates.findLast(update => update.slot === 3).value, /^등록 실패:/);
+  }
+});
+
+test('card collision, lost response and mismatched or absent reads hold the original deposit', async () => {
+  const data = sources([sale(1, '2026-09-10', 1000)]);
+  const time = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, time);
+  const initial = { 0: '2026-09-14T18:22:49', 1: '500' };
+  for (const result of [{ status: 'ambiguous' }, { status: 'found', reconciliation: { ...actual, status: 'cancelled' } }]) {
+    const collision = formFixture({ sources: data, states: initial, fetcher: () => Response.json({ ok: true, ...result }) });
+    await collision.draft.submit();
+    assert.equal(collision.calls.length, 1);
+    assert.equal(JSON.parse(collision.storage.get(cardStorageKey)).collision, true);
+  }
+  const initialSend = formFixture({ sources: data, states: initial, fetcher: (_url, options) => {
+    if (options.method === 'POST') throw new Error('response lost');
+    return Response.json({ ok: true, status: 'absent' });
+  } });
+  await initialSend.draft.submit();
+  const pending = JSON.parse(initialSend.storage.get(cardStorageKey));
+  assert.equal(pending.depositAt, time);
+  for (const result of [{ status: 'absent' }, { status: 'found', reconciliation: { ...actual, lines: [] } },
+    { status: 'found', reconciliation: { ...actual, audit: { id: 190, actor_user_id: 3 } } }, { status: 'found', reconciliation: actual }]) {
+    const completed = [];
+    const recovery = formFixture({ sources: data, states: { ...initial, 6: pending }, onCreated: (_count, record) => completed.push(record.id),
+      fetcher: () => Response.json({ ok: true, ...result }) });
+    recovery.storage.set(cardStorageKey, JSON.stringify(pending));
+    await recovery.draft.submit();
+    assert.equal(recovery.calls.length, 0);
+    await recovery.draft.readPending();
+    assert.equal(recovery.calls.length, 1);
+    assert.notEqual(recovery.calls[0].options.method, 'POST');
+    assert.deepEqual(completed, result.reconciliation === actual ? [88] : []);
+  }
+});
+
+test('a parked ordinary deposit is held before either replay POST and can recover in another tab', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
+  const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
+  const writer = formFixture({ sources: data, states: first, fetcher: (_url, options) => {
+    if (options.method === 'POST') throw new Error('lost response');
+    return Response.json({ ok: true, status: 'absent' });
+  } });
+  await writer.draft.submit();
+  const pending = JSON.parse(writer.storage.get(cardStorageKey));
+  const park = formFixture({ sources: data, states: { ...first, 6: pending }, shared: writer.shared });
+  park.storage.set(cardStorageKey, JSON.stringify(pending));
+  park.draft.parkPending();
+  assert.equal(park.storage.size, 0);
+  assert.equal(park.shared.size, 1);
+  const historical = { ...data, latestActiveDepositDate: '2026-09-16' };
+  const replayInput = { ...first, 4: 'Historical fixture' };
+  const reviewKey = JSON.stringify([first[0], first[1], '', replayInput[4]]);
+  for (const reviewed of [null, { key: reviewKey, preview: { previewToken: 'already-reviewed', changes: [] } }]) {
+    const replayTab = formFixture({ sources: historical, states: { ...replayInput, 5: reviewed }, shared: park.shared });
+    assert.equal(replayTab.draft.replay, true);
+    await replayTab.draft.submit();
+    assert.equal(replayTab.calls.length, 0);
+    assert.deepEqual(JSON.parse(replayTab.storage.get(cardStorageKey)), pending);
+  }
+  let refreshed = false;
+  const recovery = formFixture({ sources: historical, states: replayInput, shared: park.shared,
+    fetcher: () => Response.json({ ok: true, status: 'found', reconciliation: actual }),
+    onCreated: (_count, _record, postflight) => {
+      postflight.check(); assert.equal(park.shared.size, 1); refreshed = true;
+    } });
+  await recovery.draft.readPending();
+  assert.equal(refreshed, true);
+  assert.equal(recovery.calls.length, 1);
+  assert.notEqual(recovery.calls[0].options.method, 'POST');
+  assert.equal(park.shared.size, 0);
+});
+
+test('card checkpoint survives failed read, failed refresh, and a session change while awaiting refresh', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
+  const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
+  for (const failure of ['read', 'refresh', 'switch']) {
+    const actor = { id: 2, scope: '1' };
+    const writer = formFixture({ sources: data, states: first, actor, fetcher: (_url, options) => {
+      if (options.method === 'POST') throw new Error('lost response');
+      return Response.json({ ok: true, status: 'absent' });
+    } });
+    await writer.draft.submit();
+    const pending = JSON.parse(writer.storage.get(cardStorageKey));
+    const tab = formFixture({ sources: data, states: first, shared: writer.shared, actor,
+      fetcher: () => failure === 'read' ? Response.json({ ok: false }, { status: 503 })
+        : Response.json({ ok: true, status: 'found', reconciliation: actual }),
+      onCreated: async (_count, _record, postflight) => {
+        postflight.check();
+        assert.equal(writer.shared.size, 1);
+        if (failure === 'refresh') throw new Error('refresh failed');
+        actor.scope = '2';
+      } });
+    await tab.draft.readPending();
+    assert.equal(tab.calls.length, 1);
+    assert.deepEqual(JSON.parse(tab.storage.get(cardStorageKey)), pending);
+    assert.equal(writer.shared.size, 1);
+  }
+});
+
+test('a duplicate write response records the collision on the original checkpoint through a session change', async () => {
+  const data = sources([sale(1, '2026-09-10', 1000)]), actor = { id: 2, scope: '1' };
+  const writer = formFixture({ sources: data, states: { 0: '2026-09-14T18:22:49', 1: '500' }, actor,
+    fetcher: (_url, options) => {
+      if (options.method !== 'POST') return Response.json({ ok: true, status: 'absent' });
+      actor.id = 3;
+      actor.scope = '2';
+      return Response.json({ ok: false, code: 'DUPLICATE_CARD_DEPOSIT' }, { status: 409 });
+    } });
+  await writer.draft.submit();
+  const original = JSON.parse(writer.storage.get(cardStorageKey));
+  assert.equal(original.collision, true);
+  assert.equal(original.amount, 500);
+  assert.equal(original.depositAt, '2026-09-14T18:22:49+07:00');
+  assert.equal(writer.shared.size, 1);
+  assert.match([...writer.shared.keys()][0], /^ledger-verification:2:card:held:/);
 });
 
 test('sources load both card settlement reads for the ledger month only when enabled', async () => {
@@ -198,10 +358,10 @@ test('ledger entry sheet: income starts with a 5:5 card/general choice and card 
   const submit = sheet.slice(sheet.indexOf('async function submit('));
   assert.ok(submit.indexOf('if (cardDeposit) { void cardDraft.submit(); return; }') > -1);
   assert.ok(submit.indexOf('if (cardDeposit) { void cardDraft.submit(); return; }') < submit.indexOf('"/api/admin/ledger"'));
-  assert.match(sheet, /onCreated: count => onSaved\(cardDepositText\[lang\]\.created\(count\)\)/);
-  assert.match(sheet, /disabled=\{saving \|\| incomeChooser \|\| \(cardDeposit && !cardDraft\.canSubmit\)\}/);
+  assert.match(sheet, /onCreated: \(count, evidence, postflight\) => onSaved\(cardDepositText\[lang\]\.created\(count\)/);
+  assert.match(sheet, /disabled=\{saving \|\| Boolean\(pending\) \|\| incomeChooser \|\| \(cardDeposit && !cardDraft\.canSubmit\)\}/);
   // 저장 성공 → 모달 닫기 + load()(목록·잔액, 카드정산 요약 재조회 키 갱신) → 갱신 성공 시 자동 정산 N건 안내
-  assert.match(page, /onSaved=\{async \(message\?: string\) => \{\s*setManualOpen\(false\);\s*const fresh = await load\(\);\s*if \(fresh && message\) setNotice\(message\);/);
+  assert.match(page, /onSaved=\{async \(message\?: string, postflight\?: LedgerPostflight\) => \{[\s\S]*if \(!fresh \|\| !postflight\.accountIds\.every[\s\S]*if \(fresh && message\) setNotice\(message\);/);
   // 일반 수기 저장은 안내 메시지 없이 기존대로
   assert.match(sheet, /if \(!manualSheetMountedRef\.current\) return;\s*await onSaved\(\);/);
   assert.match(page, /bumpInvestmentsVersion\(\);/); assert.match(page, /const key = `\$\{requestedMonth\}:\$\{investmentsVersion\}`;\s*if \(cardSettlementLoadedKeyRef/);
