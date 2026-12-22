@@ -15,7 +15,7 @@ import {
   previewRecipients,
   recipientRulesKey,
 } from "@/lib/notifications/rules";
-import { configuredPushCounts, isInAppOnlyNotification, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
+import { configuredPushCounts, isPushChannelReady, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
   NotificationPushScope,
@@ -64,10 +64,10 @@ async function requestSettings(url: string, owner: AbortSignal, options?: Reques
 
 const NOT_INSTALLED: NotificationPushScopes = { available: false, reason: "not_installed" };
 
-const toDraft = (type: NotificationTypePolicy): Draft => ({
+const toDraft = (type: NotificationTypePolicy, scopes: NotificationPushScopes): Draft => ({
   enabled: type.enabled,
   inAppEnabled: type.inAppEnabled,
-  ...(typeof type.pushEnabled === "boolean" && !isInAppOnlyNotification(type.code) ? { pushEnabled: type.pushEnabled } : {}),
+  ...(typeof type.pushEnabled === "boolean" && isPushChannelReady(type.code, scopes) ? { pushEnabled: type.pushEnabled } : {}),
   groups: (type.rules.groups ?? []).map((group) => ({
     roles: [...(group.roles ?? [])], parts: [...(group.parts ?? [])],
   })),
@@ -126,6 +126,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   // Saved state as of the previous load: a draft that still differs from it is unsaved work and
   // survives the reload (e.g. after saving another type); an untouched draft follows the server.
   const savedRef = useRef<Record<string, Draft>>({});
+  const scopesRef = useRef<NotificationPushScopes>(NOT_INSTALLED);
   const mutation = useRef<SaveTarget | null>(null);
   const pending = useRef<PendingSave | null>(null);
   const reading = useRef(false);
@@ -155,13 +156,15 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       }
       if (!response.ok || json?.ok !== true || !Array.isArray(json.types)) throw new Error("Settings unavailable");
       const nextTypes = json.types as NotificationTypePolicy[];
-      const nextSaved = Object.fromEntries(nextTypes.map((type) => [type.code, toDraft(type)]));
       const previousSaved = savedRef.current;
       const scopes = json.pushScopes as NotificationPushScopes | undefined;
       const nextScopes: NotificationPushScopes = scopes && (scopes.available === false || (
         Array.isArray(scopes.scopes) && Array.isArray(scopes.typeAreas) && Array.isArray(scopes.audit)
       )) ? scopes : { available: false, reason: "failed" };
       const scopeFailed = !nextScopes.available && nextScopes.reason === "failed";
+      // A failed read keeps the last confirmed switches (and with them which push channels exist).
+      const shownScopes = scopeFailed && scopesRef.current.available ? scopesRef.current : nextScopes;
+      const nextSaved = Object.fromEntries(nextTypes.map((type) => [type.code, toDraft(type, shownScopes)]));
       const check = pending.current;
       const nextScope = check?.target.kind === "scope" && nextScopes.available
         ? nextScopes.scopes.find((scope) => scope.code === check.target.code)
@@ -182,7 +185,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       setStaff(Array.isArray(json.staff) ? json.staff : []);
       setAudit(Array.isArray(json.audit) ? json.audit : []);
       setScopeReadFailed(scopeFailed);
-      setPushScopes((previous) => scopeFailed && previous.available ? previous : nextScopes);
+      scopesRef.current = shownScopes;
+      setPushScopes(shownScopes);
       setSaved(nextSaved);
       setDrafts((current) => {
         const next = { ...current };
@@ -346,14 +350,16 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const scopeList = pushScopes.available ? pushScopes.scopes : [];
   const scopeOf = (code: string) => scopeList.find((scope) => scope.code === code);
   const allScope = scopeOf("ALL");
+  const pushReady = (code: string) => isPushChannelReady(code, pushScopes);
   const areaOfType = (code: string): string | null => {
-    if (isInAppOnlyNotification(code)) return NOTIFICATION_TYPE_AREAS[code] ?? null;
+    // Push channel not installed yet: grouped by its business area, without a push switch.
+    if (!pushReady(code)) return NOTIFICATION_TYPE_AREAS[code] ?? null;
     return pushScopes.available ? pushScopes.typeAreas.find((entry) => entry.typeCode === code)?.areaCode ?? null
       : NOTIFICATION_TYPE_AREAS[code] ?? null;
   };
   const areas = NOTIFICATION_PUSH_AREAS.map((area) => {
     const areaTypes = types.filter((type) => areaOfType(type.code) === area);
-    const pushTotal = areaTypes.filter((type) => !isInAppOnlyNotification(type.code)).length;
+    const pushTotal = areaTypes.filter((type) => pushReady(type.code)).length;
     const configured = configuredScopes.get(area) ?? 0;
     const active = allScope?.pushEnabled && scopeOf(area)?.pushEnabled ? configured : 0;
     return { area, areaTypes, pushTotal, configured, active };
@@ -382,9 +388,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
     </div>
   );
   const effectivePush = (type: NotificationTypePolicy, blockers: NotificationPushScope[]) => {
-    if (isInAppOnlyNotification(type.code)) return t.inAppOnly;
     if (scopeUncertain) return t.pushUnknown;
-    if (typeof type.pushEnabled !== "boolean") return t.pushPending;
+    if (typeof type.pushEnabled !== "boolean" || !pushReady(type.code)) return t.pushPending;
     if (!type.enabled || !type.pushEnabled) return t.pushOff;
     if (statusUnknown || !pushScopes.available) return t.pushUnknown;
     const area = areaOfType(type.code);
@@ -408,7 +413,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const helpOpen = openHelp.has(type.code);
         const staleDraft = dirty && draft.baseRevision !== saved[type.code]?.baseRevision;
         const area = areaOfType(type.code);
-        const blockers = type.enabled && type.pushEnabled && area && !isInAppOnlyNotification(type.code)
+        const blockers = type.enabled && type.pushEnabled && area && pushReady(type.code)
           ? pausedScopes(scopeOf(area)) : [];
         const delivery = effectivePush(type, blockers);
         const inAppDelivery = readIssue || awaitingRevision ? t.deliveryUnknown
@@ -418,8 +423,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         // confirmed (saved) upper policies. Only the SAVED upper policy pauses (pausedScopes), never an area
         // shown OFF because no type is configured yet, so a new type-level Push setting is never blocked.
         // Normal states show no note, so an unsaved draft is never presented as applied.
-        const inAppOnly = isInAppOnlyNotification(type.code);
-        const draftPush = draft.enabled && draft.pushEnabled === true && !inAppOnly;
+        const draftPush = draft.enabled && draft.pushEnabled === true;
         const draftBlockers = draftPush && area ? pausedScopes(scopeOf(area)) : [];
         const pushPaused = draftBlockers.length > 0;
         const draftPushNote = !draftPush || pushPaused ? null
@@ -502,10 +506,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                           onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
                         <span style={draft.enabled ? undefined : styles.channelOff}>{t.push}</span>
                       </div>
-                    ) : inAppOnly ? (
-                      <span style={styles.help}>{t.inAppOnlyChannel}</span>
                     ) : (
-                      <span style={styles.help}>{t.pushPending}</span>
+                      <span style={styles.help}>{scopeReadFailed ? t.pushUnknown : t.pushPending}</span>
                     )}
                   </div>
                   {/* Only states the switches cannot show: upper pause (with its recovery links), unknown
@@ -741,7 +743,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       {scopeMessage.ok ? "✓ " : ""}{t[scopeMessage.key]}
     </p>
   ) : null);
-  const unmapped = types.filter((type) => !areaOfType(type.code) && !isInAppOnlyNotification(type.code));
+  const unmapped = types.filter((type) => !areaOfType(type.code));
   const scopeAudit = pushScopes.available ? pushScopes.audit : [];
   const history = [
     ...audit.map((entry) => ({ key: `t${entry.id}`, at: entry.changedAt, icon: typeIcon(entry.typeCode),
@@ -787,7 +789,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
       {types.length === 0 ? <p style={styles.status}>{t.noTypes}</p> : null}
       {areas.map(({ area, areaTypes, pushTotal, configured, active }) => {
         const empty = areaTypes.length === 0;
-        const appOnly = !empty && pushTotal === 0;
+        const noPush = !empty && pushTotal === 0;
         const scope = scopeOf(area);
         const open = openAreas.has(area);
         const label = `${t.areaNames[area] ?? area} ${t.areaPush}`;
@@ -807,13 +809,13 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                 <span style={styles.headerText}>
                   <span style={{ ...styles.cardTitle, ...(areaTypes.length === 0 ? styles.cardTitleOff : null) }}>{t.areaNames[area] ?? area}</span>
                   <span style={styles.summary} data-testid="notification-area-summary">
-                    {empty ? t.areaEmpty : appOnly ? t.inAppOnly : statusUnknown || !scope ? t.pushUnknown
+                    {empty ? t.areaEmpty : noPush ? scopeReadFailed ? t.pushUnknown : t.pushPending : statusUnknown || !scope ? t.pushUnknown
                       : !configured ? t.scopeNoConfigured : blockers.length ? pauseText(blockers) : activeSummary(active, pushTotal)}
                   </span>
                 </span>
                 {!empty ? <span style={styles.headerChevron}><ChevronIcon open={open} /></span> : null}
               </button>
-              {!appOnly ? scopeSwitch(area, label) : null}
+              {!noPush ? scopeSwitch(area, label) : null}
             </div>
             {scopeNote(area)}
             {open && blockers.some(({ code }) => code === "ALL")

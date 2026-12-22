@@ -12,17 +12,21 @@ export const NOTIFICATION_DOMAINS = [
 ] as const;
 export type NotificationDomain = (typeof NOTIFICATION_DOMAINS)[number];
 export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_pending";
-/** 09-EXPANSION: APP-only like the supplier registration type (no push area; the DB refuses push). */
 export const SUPPLIER_PAYMENT_NOTIFICATION_TYPE = "partner.supplier_payment_unconfirmed";
-export const isInAppOnlyNotification = (typeCode: string) =>
-  typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE || typeCode === SUPPLIER_PAYMENT_NOTIFICATION_TYPE;
 /**
- * 09-EXPANSION work types synchronized by notification_work_sync_v1 (20261221150929). The DB decides
+ * 09-EXPANSION-REFINE: a retired type is never configured, created or pushed. Its past notifications and
+ * audit stay readable (labels are kept). The DB enforces the same (types.retired_at, 20261222083500);
+ * this list keeps it out of the screens and paths while that migration is not applied.
+ */
+export const RETIRED_NOTIFICATION_TYPES = ["sales.pos_unpaid_long"] as const;
+export const isRetiredNotification = (typeCode: string) => (RETIRED_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
+/**
+ * 09-EXPANSION work types synchronized by notification_work_sync_v1 (20261221150929, 20261222083500). The DB decides
  * occurrence and resolution from the existing business rules; the app only triggers bounded sweeps.
  */
 export const WORK_NOTIFICATION_TYPES = [
   "attendance.early_leave_review", "attendance.missing_checkout", "ledger.inventory_purchase_pending",
-  "ledger.inventory_purchase_review", "inventory.low_stock", "sales.pos_unpaid_long", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
+  "ledger.inventory_purchase_review", "inventory.low_stock", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
 ] as const;
 export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
 export const isSalesWorkNotification = (typeCode: string) =>
@@ -93,7 +97,6 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "ledger.inventory_purchase_pending": "LEDGER",
   "ledger.inventory_purchase_review": "LEDGER",
   "inventory.low_stock": "INV",
-  "sales.pos_unpaid_long": "SALES",
   [SUPPLIER_PAYMENT_NOTIFICATION_TYPE]: "PARTNER",
 };
 
@@ -117,6 +120,16 @@ export type NotificationPushScopes =
   | { available: true; scopes: NotificationPushScope[]; typeAreas: Array<{ typeCode: string; areaCode: NotificationPushArea | null }>; audit: NotificationPushScopeAudit[] }
   | { available: false; reason: "not_installed" | "failed" };
 
+/**
+ * The two supplier types got their push channel with 20261222083500, which maps them to the PARTNER area.
+ * Without that mapping (migration not applied, or the areas could not be read) their push can be neither
+ * saved nor sent, so it must not be offered.
+ */
+export function isPushChannelReady(typeCode: string, scopes: NotificationPushScopes) {
+  if (typeCode !== SUPPLIER_ALIAS_NOTIFICATION_TYPE && typeCode !== SUPPLIER_PAYMENT_NOTIFICATION_TYPE) return true;
+  return scopes.available && scopes.typeAreas.some((entry) => entry.typeCode === typeCode && entry.areaCode !== null);
+}
+
 /** Count saved type settings independently of the upper switches so either switch can be restored first. */
 export function configuredPushCounts(
   types: NotificationTypePolicy[], typeAreas: Extract<NotificationPushScopes, { available: true }>["typeAreas"],
@@ -125,7 +138,7 @@ export function configuredPushCounts(
   const areas = new Map(typeAreas.map(({ typeCode, areaCode }) => [typeCode, areaCode]));
   for (const type of types) {
     const area = areas.get(type.code);
-    if (!area || !type.enabled || type.pushEnabled !== true || isInAppOnlyNotification(type.code)) continue;
+    if (!area || !type.enabled || type.pushEnabled !== true || isRetiredNotification(type.code)) continue;
     counts.set(area, (counts.get(area) ?? 0) + 1);
     counts.set("ALL", (counts.get("ALL") ?? 0) + 1);
   }

@@ -6,7 +6,7 @@ import { getPushConfig } from "./config.ts";
 import { isAllowedPushEndpoint } from "./endpoint.ts";
 import { buildPushPayload, buildTestPushPayload, PUSH_TEST_TOPIC, pushTopic } from "./messages.ts";
 import { pushDeviceArgs, pushDeviceHash, type PushDevice } from "./device.ts";
-import { isInAppOnlyNotification, isSalesWorkNotification, isWorkNotification } from "../types.ts";
+import { isRetiredNotification, isSalesWorkNotification, isWorkNotification, SUPPLIER_ALIAS_NOTIFICATION_TYPE } from "../types.ts";
 
 // Web Push sender + device storage access (01-B).
 //
@@ -195,8 +195,8 @@ async function report(item: Claimed, result: PushReport) {
 const SEND_DEADLINE = Symbol("send_deadline");
 
 async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushConfig>, { ok: true }>, now: () => number): Promise<PushReport> {
-  if (isInAppOnlyNotification(item.typeCode)) {
-    return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "in_app_only" };
+  if (isRetiredNotification(item.typeCode)) {
+    return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "type_retired" };
   }
   if (!isAllowedPushEndpoint(item.endpoint)) {
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
@@ -205,7 +205,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const isInventoryProjection = item.typeCode === "ledger.inventory_projection_failed";
   const isSalesWork = isSalesWorkNotification(item.typeCode);
   const isReserveWork = item.typeCode === "ledger.reserve_allocation_pending";
-  const isWork = isWorkNotification(item.typeCode);
+  const isWork = isWorkNotification(item.typeCode) || item.typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE;
   const readiness = isLeave ? { rpc: "notification_leave_push_ready_v1", error: "leave_send_unverified" }
     : isInventoryProjection ? { rpc: "notification_inventory_projection_push_ready_v1", error: "inventory_projection_send_unverified" }
     : isSalesWork ? { rpc: "notification_sales_push_ready_v1", error: "sales_send_unverified" }

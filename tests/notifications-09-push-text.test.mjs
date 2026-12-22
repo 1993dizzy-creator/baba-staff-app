@@ -6,7 +6,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
-import { NOTIFICATION_TYPE_AREAS, isInAppOnlyNotification } from '../lib/notifications/types.ts';
+import { NOTIFICATION_TYPE_AREAS, RETIRED_NOTIFICATION_TYPES } from '../lib/notifications/types.ts';
 
 const messages = loadTs('lib/notifications/push/messages.ts', {});
 const EXPECTED = {
@@ -28,7 +28,7 @@ const EXPECTED = {
   'sales.business_day_close_blocked': {
     ko: ['영업 마감 확인', '영업 마감 상태를 확인해 주세요.'],
     vi: ['Kiểm tra chốt ngày', 'Vui lòng kiểm tra tình trạng chốt ngày.'] },
-  // 09-EXPANSION: 6 push-capable work types (partner.supplier_payment_unconfirmed is APP only).
+  // 09-EXPANSION / -REFINE: the POS unpaid type is retired, both supplier types are push-capable.
   'attendance.early_leave_review': {
     ko: ['조퇴 검토', '검토가 필요한 조퇴 기록을 확인해 주세요.'],
     vi: ['Xem xét về sớm', 'Vui lòng kiểm tra lượt về sớm cần xem xét.'] },
@@ -44,14 +44,17 @@ const EXPECTED = {
   'inventory.low_stock': {
     ko: ['재고 부족', '기준 수량 이하로 떨어진 재고를 확인해 주세요.'],
     vi: ['Tồn kho thấp', 'Vui lòng kiểm tra mặt hàng dưới mức tối thiểu.'] },
-  'sales.pos_unpaid_long': {
-    ko: ['POS 장기 미결제', '오래 결제되지 않은 POS 영수증을 확인해 주세요.'],
-    vi: ['POS chờ thanh toán lâu', 'Vui lòng kiểm tra hóa đơn POS chưa thanh toán lâu.'] },
+  'partner.supplier_registration_pending': {
+    ko: ['거래처 등록대기', '확인이 필요한 거래처 등록 요청이 있습니다.'],
+    vi: ['NCC chờ đăng ký', 'Có yêu cầu đăng ký nhà cung cấp cần kiểm tra.'] },
+  'partner.supplier_payment_unconfirmed': {
+    ko: ['거래처 결제 확인 필요', '결제 확인이 필요한 거래처가 있습니다.'],
+    vi: ['Xác nhận trả tiền NCC', 'Có nhà cung cấp cần xác nhận thanh toán.'] },
 };
 
-test('09-A-3/UI-FINAL/09-EXPANSION payload: all 12 push types show only the short business type as the title, KO/VI, same safe contract', () => {
-  const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).filter(code => !isInAppOnlyNotification(code)).sort();
-  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 12 push-capable types (both supplier types stay in-app only)');
+test('09-A-3/UI-FINAL/09-EXPANSION payload: all 13 active types show only the short business type as the title, KO/VI, same safe contract', () => {
+  const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).sort();
+  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 13 active types');
   for (const [typeCode, langs] of Object.entries(EXPECTED)) {
     for (const lang of ['ko', 'vi']) {
       const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, openCount: 3 });
@@ -72,7 +75,8 @@ test('09-A-3/UI-FINAL/09-EXPANSION payload: all 12 push types show only the shor
   assert.deepEqual(['ko', 'vi'].map(lang => { const p = messages.buildPushPayload({ notificationId: 1, typeCode: 'system.unknown', lang }); return [p.title, p.body]; }), [
     ['BABA 알림', '새 업무 알림이 있습니다. 앱에서 확인해주세요.'],
     ['Thông báo BABA', 'Có thông báo công việc mới. Mở ứng dụng để xem.']]);
-  assert.equal(isInAppOnlyNotification('partner.supplier_payment_unconfirmed'), true);
+  assert.equal(pushTypes.length, 13);
+  assert.deepEqual([...RETIRED_NOTIFICATION_TYPES], ['sales.pos_unpaid_long']);
   assert.equal(NOTIFICATION_TYPE_AREAS['partner.supplier_payment_unconfirmed'], 'PARTNER');
 });
 

@@ -126,6 +126,12 @@ test('09-EXPANSION work types: area label + key fact; fixed instruction line dro
     'Chợ A · 2026-12-18 · 알림 시 잔액 120,000\n미납금 현황의 기타에서 결제를 확인해 주세요.',
     'Chợ A · 2026-12-18 · Còn nợ lúc thông báo 120,000\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.')), [
     ['거래처 - 결제 미확인', 'Chợ A · 26-12-18 · 알림 시 잔액 120,000', true], ['Nhà cung cấp - Chưa xác nhận thanh toán', 'Chợ A · 18/12/2026 · Còn nợ lúc thông báo 120,000', true]]);
+  // 09-EXPANSION-REFINE: one card per supplier (the wording above stays for past events).
+  assert.deepEqual(both(item('partner.supplier_payment_unconfirmed', '거래처 결제 확인 필요', 'Cần xác nhận thanh toán NCC',
+    'Kim Dung Hàng Buồm · 알림 시 5건 · 잔액 3,270,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.',
+    'Kim Dung Hàng Buồm · Lúc báo 5 phiếu · nợ 3,270,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.')), [
+    ['거래처 - 결제 확인 필요', 'Kim Dung Hàng Buồm · 알림 시 5건 · 잔액 3,270,000₫', true],
+    ['NCC - Cần xác nhận trả tiền', 'Kim Dung Hàng Buồm · Lúc báo 5 phiếu · nợ 3,270,000₫', true]]);
   // Unexpected wording (other title, extra line) is shown unchanged.
   for (const source of [
     item('inventory.low_stock', '다른 제목', 'Khác', '맥주\n알림 시 2 병 · 기준 5 병', 'Bia\nLúc thông báo 2 chai · Mức tối thiểu 5 chai'),

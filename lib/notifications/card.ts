@@ -24,6 +24,7 @@ const LABELS = {
   purchaseReview: { ko: "장부 - 입고 검토 필요", vi: "Sổ sách - Phiếu nhập cần kiểm tra" },
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
+  supplierPaymentGroup: { ko: "거래처 - 결제 확인 필요", vi: "NCC - Cần xác nhận trả tiền" },
   supplierPayment: { ko: "거래처 - 결제 미확인", vi: "Nhà cung cấp - Chưa xác nhận thanh toán" },
 } as const;
 
@@ -76,6 +77,11 @@ const WORK: Record<string, WorkCard> = {
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
 const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
 
+// 09-EXPANSION-REFINE: one notification per supplier; count and amount as when it was notified.
+const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "Cần xác nhận thanh toán NCC" },
+  last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." },
+  first: { ko: /^\S.* · 알림 시 \d+건 · 잔액 [\d,.]+₫$/, vi: /^\S.* · Lúc báo \d+ phiếu · nợ [\d,.]+₫$/ } };
+
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
 const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
 
@@ -84,6 +90,10 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   const body = lang === "vi" ? item.bodyVi : item.bodyKo;
   if (typeof body !== "string") return null;
   const lines = body.split("\n");
+  if (item.typeCode === "partner.supplier_payment_unconfirmed" && title === SUPPLIER_PAYMENT.title[lang]) {
+    return lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] && SUPPLIER_PAYMENT.first[lang].test(lines[0])
+      ? { label: LABELS.supplierPaymentGroup[lang], detail: lines[0] } : null;
+  }
   const work = WORK[item.typeCode];
   if (work) {
     if (title !== work.title[lang] || lines.length !== 2 || lines[1] !== work.last[lang] || !lines[0].trim()) return null;

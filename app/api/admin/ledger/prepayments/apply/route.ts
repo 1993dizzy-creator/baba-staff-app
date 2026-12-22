@@ -1,10 +1,12 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Links unused prepayments to received purchases (allocations only; no new outflow).
 export async function POST(request: Request) {
+  const startedAt = Date.now();
   const auth = await requireLedgerActor(); if (auth.response || !auth.actor) return auth.response;
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const allowed = new Set(["requestId", "partyId", "allocations"]);
@@ -25,5 +27,7 @@ export async function POST(request: Request) {
     return ledgerJson({ ok: false, code: status.toUpperCase() }, status === "forbidden" ? 403
       : ["idempotency_conflict", "idempotency_state_invalid", "prepayment_insufficient", "amount_exceeds_outstanding", "duplicate_allocation"].includes(status) ? 409 : 400);
   }
+  // A prepayment settles purchases like a payment: that supplier's current notification is decided at once.
+  scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [Number(body.partyId)] }, startedAt });
   return ledgerJson({ ok: true, result }, 201);
 }

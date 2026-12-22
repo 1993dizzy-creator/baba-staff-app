@@ -2,7 +2,6 @@ import { requireRole } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { parsePendingResolutionBody } from "@/lib/sales/pos-pending-payment-policy";
-import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,7 +26,6 @@ export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
-  const startedAt = Date.now();
   const auth = await requireRole(["owner", "master", "manager"]);
   if (!auth.ok) return NextResponse.json({ ok: false, code: auth.code }, { status: auth.status });
 
@@ -55,7 +53,5 @@ export async function POST(
     console.error("[ADMIN_SALES_PENDING_RESOLUTION_ERROR]", error.code ?? "unknown");
     return NextResponse.json({ ok: false, code: "resolution_failed" }, { status: 500 });
   }
-  // 09-EXPANSION: POS unpaid work after a committed resolution only; this receipt is decided at once.
-  scheduleWorkNotificationSweep({ group: "pos", targets: { kind: "pos_receipt", ids: [receiptId] }, startedAt });
   return NextResponse.json({ ok: true, result: data });
 }

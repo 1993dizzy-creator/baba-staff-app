@@ -4,8 +4,8 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
 import { isWorkNotification } from "./types.ts";
 
-// BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL): bounded synchronization of the seven DB-decided work types
-// (20261221150929). Only existing paths run it, after their own response: the existing POS / reserve
+// BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL/-REFINE): bounded synchronization of the DB-decided work types
+// (20261221150929, 20261222083500). Only existing paths run it, after their own response: the existing POS / reserve
 // crons (all types) and business write routes after a successful write (their own type group, plus the
 // subjects the write just resolved). No new cron, polling or business call; a DB without the migration
 // answers "unavailable" and is not asked again for a while.
@@ -46,14 +46,15 @@ export const WORK_SYNC_LIMITS = {
 
 export const WORK_GROUPS = {
   attendance: ["attendance.early_leave_review", "attendance.missing_checkout"],
-  inventory: ["inventory.low_stock", "ledger.inventory_purchase_pending", "ledger.inventory_purchase_review"],
+  // Supplier payments too: receiving is when an earlier purchase of the day before reaches its 24 hours,
+  // also outside the cron hours.
+  inventory: ["inventory.low_stock", "ledger.inventory_purchase_pending", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
   purchase: ["ledger.inventory_purchase_pending", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
   payable: ["partner.supplier_payment_unconfirmed"],
-  pos: ["sales.pos_unpaid_long"],
 } as const;
 export type WorkGroup = keyof typeof WORK_GROUPS;
 /** Subjects a successful write resolved, by the identifiers it already has (see notification_work_sync_targets_v1). */
-export type WorkTargets = { kind: "purchase_log" | "ledger_candidate" | "payable_party" | "pos_receipt"; ids: number[] };
+export type WorkTargets = { kind: "purchase_log" | "ledger_candidate" | "payable_party"; ids: number[] };
 
 export type WorkSweep =
   | { status: "unavailable" | "throttled"; elapsedMs: number }

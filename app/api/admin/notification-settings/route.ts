@@ -1,16 +1,19 @@
 import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse } from "@/lib/notifications/server";
 import { isValidRules, recipientRulesKey } from "@/lib/notifications/rules";
-import { isInAppOnlyNotification, isNotificationTypeCode } from "@/lib/notifications/types";
+import { isNotificationTypeCode, isRetiredNotification } from "@/lib/notifications/types";
 import type { NotificationTypePolicy } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
+
+// A DB without the retirement migration still lists the retired type; it is never shown or saved here.
+const notRetired = <T,>(code: (entry: T) => string) => (entry: T) => !isRetiredNotification(code(entry));
 
 type ScopeOutcome = Awaited<ReturnType<typeof notificationRpc.pushScopeList>>;
 function pushScopesPayload(outcome: ScopeOutcome) {
   if (outcome.kind === "missing") return { available: false, reason: "not_installed" };
   if (outcome.kind !== "ok" || outcome.data.status !== "ok" || !Array.isArray(outcome.data.scopes)
     || !Array.isArray(outcome.data.typeAreas)) return { available: false, reason: "failed" };
-  return { available: true, scopes: outcome.data.scopes, typeAreas: outcome.data.typeAreas, audit: outcome.data.audit ?? [] };
+  return { available: true, scopes: outcome.data.scopes, typeAreas: outcome.data.typeAreas.filter(notRetired((entry: { typeCode: string }) => entry.typeCode)), audit: outcome.data.audit ?? [] };
 }
 
 // Owner/master only (checked here and again inside the RPC from users.role).
@@ -23,7 +26,8 @@ export async function GET() {
     const [policies, scopes] = await Promise.all([
       notificationRpc.policyList(auth.actor.id), notificationRpc.pushScopeList(auth.actor.id),
     ]);
-    return rpcResponse(policies, (data) => ({ types: data.types, staff: data.staff, audit: data.audit, pushScopes: pushScopesPayload(scopes) }));
+    return rpcResponse(policies, (data) => ({ types: Array.isArray(data.types)
+      ? data.types.filter(notRetired((type: NotificationTypePolicy) => type.code)) : data.types, staff: data.staff, audit: data.audit, pushScopes: pushScopesPayload(scopes) }));
   } catch (error) {
     console.error("[NOTIFICATION_SETTINGS_GET_FAILED]", (error as Error)?.name);
     return notificationJson({ ok: false, code: "NOTIFICATIONS_UNAVAILABLE" }, 503);
@@ -45,9 +49,7 @@ export async function PUT(request: Request) {
     }
     const auth = await requireNotificationActor({ policyAdmin: true });
     if (auth.response) return auth.response;
-    if (isInAppOnlyNotification(body.typeCode) && body.pushEnabled === true) {
-      return notificationJson({ ok: false, code: "INVALID_INPUT" }, 400);
-    }
+    if (isRetiredNotification(body.typeCode)) return notificationJson({ ok: false, code: "NOT_FOUND" }, 404);
     const policies = await notificationRpc.policyList(auth.actor.id);
     if (policies.kind === "missing") return notificationJson({ ok: false, code: "NOTIFICATIONS_DB_PENDING" }, 503);
     if (policies.kind === "ok" && policies.data.status === "forbidden") return rpcResponse(policies, () => ({}));

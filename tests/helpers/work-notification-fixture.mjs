@@ -8,6 +8,9 @@ import { baseSql, currentNotificationMigration, openCountMigration } from './not
 const read = file => readFileSync(new URL('../../supabase/migrations/' + file, import.meta.url), 'utf8');
 export const WORK_MIGRATION_FILE = '20261221150929_notification_work_expansion.sql';
 export const WORK_MIGRATION = read(WORK_MIGRATION_FILE);
+/** 09-EXPANSION-REFINE, on top of the applied chain. */
+export const REFINE_MIGRATION_FILE = '20261222083500_notification_partner_push_supplier_payment_groups.sql';
+export const REFINE_MIGRATION = read(REFINE_MIGRATION_FILE);
 export const WORK_TYPES = ['attendance.early_leave_review', 'attendance.missing_checkout', 'ledger.inventory_purchase_pending',
   'ledger.inventory_purchase_review', 'inventory.low_stock', 'sales.pos_unpaid_long', 'partner.supplier_payment_unconfirmed'];
 
@@ -42,7 +45,9 @@ create table public.ledger_candidates(id bigint generated always as identity, so
 create table public.ledger_inventory_projection_status(inventory_log_id bigint primary key, status text, code text,
   updated_at timestamptz default now());
 create table public.ledger_parties(id bigint primary key, name text);
-create table public.ledger_transactions(id bigint primary key, status text, source_type text, source_snapshot jsonb, business_date date);
+create table public.ledger_transactions(id bigint primary key, status text, source_type text, source_snapshot jsonb, business_date date,
+  party_id bigint, correction_of_id bigint);
+create table public.business_partner_ledger_parties(business_partner_id bigint primary key, ledger_party_id bigint unique);
 create table public.ledger_payables(id bigint primary key, expense_transaction_id bigint, party_id bigint,
   original_amount numeric, status text, created_at timestamptz default now(), updated_at timestamptz default now());
 create table public.ledger_payable_allocations(id bigint generated always as identity, payable_id bigint,

@@ -33,7 +33,7 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "영업 마감 확인", body: "영업 마감 상태를 확인해 주세요." },
     vi: { name: "Kiểm tra chốt ngày", body: "Vui lòng kiểm tra tình trạng chốt ngày." },
   },
-  // 09-EXPANSION (the APP-only supplier payment type is never pushed).
+  // 09-EXPANSION.
   "attendance.early_leave_review": {
     ko: { name: "조퇴 검토", body: "검토가 필요한 조퇴 기록을 확인해 주세요." },
     vi: { name: "Xem xét về sớm", body: "Vui lòng kiểm tra lượt về sớm cần xem xét." },
@@ -54,9 +54,14 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "재고 부족", body: "기준 수량 이하로 떨어진 재고를 확인해 주세요." },
     vi: { name: "Tồn kho thấp", body: "Vui lòng kiểm tra mặt hàng dưới mức tối thiểu." },
   },
-  "sales.pos_unpaid_long": {
-    ko: { name: "POS 장기 미결제", body: "오래 결제되지 않은 POS 영수증을 확인해 주세요." },
-    vi: { name: "POS chờ thanh toán lâu", body: "Vui lòng kiểm tra hóa đơn POS chưa thanh toán lâu." },
+  // 09-EXPANSION-REFINE: never the supplier, the items or an amount.
+  "partner.supplier_registration_pending": {
+    ko: { name: "거래처 등록대기", body: "확인이 필요한 거래처 등록 요청이 있습니다." },
+    vi: { name: "NCC chờ đăng ký", body: "Có yêu cầu đăng ký nhà cung cấp cần kiểm tra." },
+  },
+  "partner.supplier_payment_unconfirmed": {
+    ko: { name: "거래처 결제 확인 필요", body: "결제 확인이 필요한 거래처가 있습니다." },
+    vi: { name: "Xác nhận trả tiền NCC", body: "Có nhà cung cấp cần xác nhận thanh toán." },
   },
 };
 

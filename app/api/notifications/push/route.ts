@@ -1,5 +1,6 @@
 import { getAuthenticatedActor } from "@/lib/auth/server-auth";
 import { notificationJson } from "@/lib/notifications/server";
+import { isRetiredNotification } from "@/lib/notifications/types";
 import { diagnosePushConfig, getPushConfig } from "@/lib/notifications/push/config";
 import { isOwnerOrMasterRole } from "@/lib/common/roles";
 import {
@@ -71,7 +72,7 @@ function parseAction(body: unknown): Action | null {
     if (typeof expectUserId !== "number" || !Number.isSafeInteger(expectUserId) || expectUserId < 1) return null;
     if (typeCode === undefined && enabled === undefined) return { action: "preferences", expectUserId, typeCode: null, enabled: null };
     if (typeof typeCode !== "string" || typeCode.length > 100 || !/^[a-z][a-z0-9_.]+$/.test(typeCode) ||
-        typeof enabled !== "boolean") return null;
+        typeof enabled !== "boolean" || isRetiredNotification(typeCode)) return null;
     return { action: "preferences", expectUserId, typeCode, enabled };
   }
   if (record.action === "subscribe") {
@@ -191,7 +192,8 @@ export async function POST(request: Request) {
     if (status === "ok") {
       return notificationJson({
         ok: true, available: true,
-        ...(input.action === "preferences" ? { items: outcome.data.items } : {}),
+        ...(input.action === "preferences" ? { items: Array.isArray(outcome.data.items)
+          ? outcome.data.items.filter((item: { code: string }) => !isRetiredNotification(item.code)) : outcome.data.items } : {}),
         ...(input.action === "sync" ? { device: outcome.data.device } : {}),
         ...(input.action === "unsubscribe" ? { revoked: Number(outcome.data.revoked) || 0 } : {}),
       });

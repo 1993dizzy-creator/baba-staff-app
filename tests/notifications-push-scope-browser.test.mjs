@@ -390,7 +390,7 @@ test('04A push scope settings UI in a real browser', { timeout: 300000 }, async 
           assert.equal(await sw.isChecked(), false, `${name} shows the effective OFF`);
           assert.equal(await sw.isDisabled(), true);
         }
-        assert.equal(await card.getByText(copy.inAppOnlyChannel, { exact: true }).count(), 0, 'push-capable type');
+        assert.equal(await card.getByText(copy.pushPending, { exact: true }).count(), 0, 'push-capable type');
         await fits(page, `reserve-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `08c-reserve-${lang}-${width}.png`), fullPage: true });
         await context.close();

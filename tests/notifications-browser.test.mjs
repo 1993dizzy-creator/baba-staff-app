@@ -297,6 +297,40 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
       await old.context.close();
     });
 
+    // 09-EXPANSION-REFINE: the grouped supplier payment card on the real page (stored wording of 20261222083500).
+    await t.test('supplier payment card: two rows with count and amount, no extra request, opens the payables month', async () => {
+      const name = 'Kim Dung Hàng Buồm';
+      for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 400], ['vi', 400]]) {
+        const { page, context } = await open(U.owner, { lang, width, path: '/login' });
+        const requests = [];
+        page.on('request', request => { const url = new URL(request.url()); if (url.pathname.startsWith('/api/')) requests.push(url.pathname); });
+        await page.route(url => url.pathname === '/api/notifications', async route => {
+          const response = await route.fetch(); const json = await response.json();
+          if (json.items?.[0]) json.items = [{ ...json.items[0], typeCode: 'partner.supplier_payment_unconfirmed', domain: 'partner', severity: 'normal',
+            titleKo: '거래처 결제 확인 필요', titleVi: 'Cần xác nhận thanh toán NCC',
+            bodyKo: `${name} · 알림 시 5건 · 잔액 3,270,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.`,
+            bodyVi: `${name} · Lúc báo 5 phiếu · nợ 3,270,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.`,
+            href: '/admin/ledger/payables?month=2026-12' }];
+          await route.fulfill({ response, json });
+        });
+        await page.goto(origin + '/notifications');
+        const card = page.locator('li').first(); await card.waitFor();
+        const label = lang === 'ko' ? '거래처 - 결제 확인 필요' : 'NCC - Cần xác nhận trả tiền';
+        await card.getByText(label, { exact: true }).waitFor();
+        assert.equal(await card.locator('[data-notification-detail]').innerText(),
+          lang === 'ko' ? `${name} · 알림 시 5건 · 잔액 3,270,000₫` : `${name} · Lúc báo 5 phiếu · nợ 3,270,000₫`);
+        const height = (await card.boundingBox()).height;
+        t.diagnostic(`supplier payment card ${lang}-${width}: ${height}px`);
+        assert.ok(height <= (width === 320 ? 112 : 92), `${lang}-${width} ${height}`);
+        await fits(page, `supplier-payment-${lang}-${width}`);
+        await page.screenshot({ path: path.join(shots, `supplier-payment-${lang}-${width}.png`) });
+        assert.ok(requests.every(p => p.startsWith('/api/notifications') || p === '/api/session'), requests.join(','));
+        await card.getByRole('button', { name: `${notificationText[lang].open}: ${lang === 'ko' ? '거래처 결제 확인 필요' : 'Cần xác nhận thanh toán NCC'}`, exact: true }).click();
+        await page.waitForURL(url => url.pathname === '/admin/ledger/payables' && url.search === '?month=2026-12');
+        await context.close();
+      }
+    });
+
     await t.test('center: all/open/resolved tabs, severity/time, no read UI, load more, open-count badge, safe navigation (mobile + PC)', async () => {
       for (const [lang, width] of [['ko', 320], ['vi', 320], ['ko', 400], ['vi', 400], ['ko', 1280], ['vi', 1280]]) {
         const { page, context } = await open(U.owner, { lang, width, path: '/notifications' });

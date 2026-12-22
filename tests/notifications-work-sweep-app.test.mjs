@@ -133,12 +133,13 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
   let duringRun = null;
   const { module, calls, after } = rpcModule({ clock, handlers: {
     notification_work_candidates_v1: () => { duringRun?.(); duringRun = null; return { data: { status: 'ok', items: [], lease: 'L' } }; },
-    notification_work_sync_targets_v1: args => ({ data: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', subject: args.p_ids[0],
-      sync: { status: 'ok', results: [{ type: 'sales.pos_unpaid_long', status: 'resolved' }] } }] } }),
+    notification_work_sync_targets_v1: args => ({ data: { status: 'ok', results: [{ type: 'partner.supplier_payment_unconfirmed', subject: args.p_ids[0],
+      sync: { status: 'ok', results: [{ type: 'partner.supplier_payment_unconfirmed', status: 'resolved' }] } }] } }),
     notification_work_release_v1: () => ({ data: { status: 'ok', again: false } }),
   } });
-  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable', 'pos']);
-  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 7);
+  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable']);
+  assert.ok(module.WORK_GROUPS.inventory.includes('partner.supplier_payment_unconfirmed'), 'receiving also finds payments that reached 24 hours');
+  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 6);
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep();
@@ -148,10 +149,10 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
   await after[0]();
   assert.equal(calls.filter(c => c.name === 'notification_work_candidates_v1').length, 2);
   assert.equal(after.length, 1);
-  // pos: the group run is busy (e.g. in its last pass or sending push) when two paying writes arrive.
-  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [5] } });
+  // payable: the group run is busy (e.g. in its last pass or sending push) when two paying writes arrive.
+  module.scheduleWorkNotificationSweep({ group: 'payable', targets: { kind: 'payable_party', ids: [5] } });
   assert.equal(after.length, 3, 'targets run + group run');
-  module.scheduleWorkNotificationSweep({ group: 'pos', targets: { kind: 'pos_receipt', ids: [6] } });
+  module.scheduleWorkNotificationSweep({ group: 'payable', targets: { kind: 'payable_party', ids: [6] } });
   assert.equal(after.length, 4, 'the second write gets its own targets run although its group run is coalesced');
   for (const run of after.slice(1)) await run();
   assert.deepEqual(calls.filter(c => c.name === 'notification_work_sync_targets_v1').map(c => c.args.p_ids), [[5], [6]]);
@@ -182,7 +183,7 @@ test('routes: sweep only after a successful write, with their group; the summary
   const tailCall = {
     'app/api/admin/ledger/candidates/[id]/route.ts': ['scheduleWorkNotificationSweep({ group: "purchase", targets: { kind: "ledger_candidate", ids: [candidateId] }, startedAt });', 'return ledgerJson({ ok: true, result });'],
     'app/api/admin/ledger/payables/pay/route.ts': ['scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [Number(body.partyId)] }, startedAt });', 'return ledgerJson({ ok: true, result }, 201);'],
-    'app/api/admin/sales/receipts/[id]/payment-status/route.ts': ['scheduleWorkNotificationSweep({ group: "pos", targets: { kind: "pos_receipt", ids: [receiptId] }, startedAt });', 'return NextResponse.json({ ok: true, result: data });'],
+    'app/api/admin/ledger/prepayments/apply/route.ts': ['scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [Number(body.partyId)] }, startedAt });', 'return ledgerJson({ ok: true, result }, 201);'],
     'app/api/admin/ledger/inventory-projection/[inventoryLogId]/resolve/route.ts': ['if (data?.status === "synced") {\n      scheduleWorkNotificationSweep({ group: "purchase", startedAt,', 'return ledgerJson({ ...data, ok: data?.status === "synced" }'],
   };
   for (const [path, [call, success]] of Object.entries(tailCall)) {
@@ -194,6 +195,8 @@ test('routes: sweep only after a successful write, with their group; the summary
     const captured = source.indexOf('const startedAt = Date.now();', fnStart);
     assert.ok(captured > fnStart && captured < index && !source.slice(fnStart, captured).includes('await'), `${path}: request start captured first`);
   }
+  // The retired POS unpaid type: its write path no longer touches notifications.
+  assert.doesNotMatch(read('app/api/admin/sales/receipts/[id]/payment-status/route.ts'), /notifications/);
   assert.doesNotMatch(read('app/api/admin/ledger/inventory-work/route.ts'), /scheduleWorkNotificationSweep|notifications\/work/);
 });
 
