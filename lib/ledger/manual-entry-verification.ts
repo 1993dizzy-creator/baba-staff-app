@@ -21,7 +21,7 @@ export function fixedManualKeyMatches(entry: FixedManualEntry) {
     const sheet = /^sheet-entry:[\w-]+:[\w-]+:(\d{4}-\d{2}-\d{2}):[\w-]+$/.exec(key);
     return sheet?.[1] === entry.businessDate;
   }
-  const pos = /^pos-balance:(\d{4}-\d{2}-\d{2}):([1-9]\d*):[\w-]+$/.exec(key);
+  const pos = /^pos-balance:(\d{4}-\d{2}-\d{2}):([1-9]\d*):daily-close$/.exec(key);
   return entry.type === "balance_adjustment" && pos?.[1] === entry.businessDate
     && Number(pos[2]) === (entry.fromAccountId ?? entry.toAccountId);
 }

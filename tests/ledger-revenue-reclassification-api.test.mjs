@@ -141,3 +141,40 @@ test('normal manual creation cannot mint a reserved POS sheet reconciliation key
   assert.equal((await create(requestId)).status, 201);
   assert.deepEqual(calls, [['ledger_create_manual_transaction_v1', requestId]]);
 });
+
+test('fixed POS namespace uses only its atomic guard and fails closed when the migration is missing', async () => {
+  const calls = [];
+  let result = { data: { status: 'created', transactionId: 101 }, error: null };
+  const { POST } = loadTs('app/api/admin/ledger/route.ts', {
+    '@/lib/ledger/server': {
+      ledgerJson: (json, status = 200) => Response.json(json, { status }),
+      requireLedgerActor: async () => ({ response: null, actor: { id: 41 } }),
+    },
+    '@/lib/ledger/manual-entry-policy': { isPayrollAdvanceManualAction: () => false },
+    '@/lib/supabase/server': { supabaseServer: { rpc: async (name, args) => { calls.push([name, args]); return result; } } },
+  });
+  const canonical = { type: 'balance_adjustment', occurredAt: '2026-12-21T18:22:49+07:00', amount: 200,
+    sourceKey: 'pos-balance:2026-12-21:1:daily-close', fromAccountId: 1, toAccountId: null, reason: 'Verified POS delta' };
+  const create = overrides => POST(new Request('http://fixture', {
+    method: 'POST', body: JSON.stringify({ ...canonical, ...overrides }),
+  }));
+  for (const override of [
+    { sourceKey: canonical.sourceKey.replace('daily-close', 'other-scope') },
+    { sourceKey: 'sheet-recon:2026-12-21:pos-cash:800:balance-v1' },
+    { sourceKey: ' ' + canonical.sourceKey }, { type: 'income' }, { toAccountId: 2 }, { amount: 100.5 },
+  ]) assert.equal((await create(override)).status, 400);
+  assert.equal(calls.length, 0);
+  assert.equal((await create({})).status, 201);
+  assert.deepEqual(calls[0], ['ledger_create_fixed_pos_cash_adjustment_v1', {
+    p_occurred_at: canonical.occurredAt, p_amount: 200, p_from_account_id: 1, p_to_account_id: null,
+    p_memo: null, p_reason: canonical.reason, p_actor_user_id: 41, p_source_key: canonical.sourceKey,
+  }]);
+  result = { data: { status: 'pos_cash_daily_limit' }, error: null };
+  assert.equal(await (await create({ amount: 201 })).json().then(body => body.code), 'POS_CASH_DAILY_LIMIT');
+  result = { data: null, error: { code: 'PGRST202' } };
+  const unavailable = await create({});
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json()).code, 'POS_CASH_GUARD_UNAVAILABLE');
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(([name]) => name === 'ledger_create_fixed_pos_cash_adjustment_v1'));
+});

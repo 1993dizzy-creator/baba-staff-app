@@ -6,7 +6,8 @@ import { planCardDepositWithFees, type AutoCardFeeMonth } from "@/lib/ledger/car
 import { formatLedgerAmountInput, parseLedgerAmount, sanitizeLedgerAmountInput } from "@/lib/ledger/manual-entry-amount";
 import { getBusinessDate, payablePaymentOccurredAt } from "@/lib/common/business-time";
 import { cardDepositMatches, type CardDepositEvidence, type CardDepositRequest } from "@/lib/ledger/card-deposit-verification";
-import { parkLedgerDraft, resumeLedgerDraft, verificationDraftKey } from "@/lib/ledger/verification-draft";
+import { checkLedgerDraft, finishLedgerDraft, keepLedgerDraft, ledgerDraftSession, parkLedgerDraft, resumeLedgerDraft,
+  updateLedgerDraft, type LedgerPostflight } from "@/lib/ledger/verification-draft";
 import styles from "./card-settlements.module.css";
 
 // 카드 실제 입금 등록(장부 내역 추가 › 수입 › 카드입금). 일반 수입이 아니라 기존 카드정산 API
@@ -41,6 +42,7 @@ export const cardDepositText = {
     created: (count: number) => count > 0 ? `카드 입금을 등록하고 카드매출 ${count}건을 자동 정산했습니다.` : "카드 입금을 등록했습니다.",
     dateOnly: "입금 시각 미상 · 현지 12:00:00 기록", corporateBank: "법인 계좌",
     checkResult: "입금 결과 조회", park: "이 요청을 보류하고 다른 입금 입력", hold: "입금 결과가 미확정입니다. 원래 일시와 금액을 보존하고 다시 등록하지 마세요.",
+    checkpoint: "다른 탭·회차에서는 기존 비공개 체크포인트를 확인하세요. 미확정 입금은 결과만 조회하세요.",
     collision: "같은 일시·금액·법인 계좌의 입금 기록이 있습니다. 기존 기록을 확인하세요.",
     businessDate: (date: string) => `03:00 이전이라 ${date} 영업일 입금으로 정산합니다.`,
   },
@@ -62,6 +64,7 @@ export const cardDepositText = {
     created: (count: number) => count > 0 ? `Đã ghi nhận tiền thẻ và tự động quyết toán ${count} doanh thu thẻ.` : "Đã ghi nhận tiền thẻ.",
     dateOnly: "Không rõ giờ · ghi sổ lúc 12:00:00", corporateBank: "Tài khoản công ty",
     checkResult: "Tra cứu kết quả", park: "Giữ yêu cầu và nhập khoản khác", hold: "Chưa xác nhận được kết quả. Giữ nguyên thời điểm và số tiền, không ghi lại.",
+    checkpoint: "Khi đổi tab hoặc phiên đối soát, hãy kiểm tra ghi chú đối soát riêng. Khoản chưa rõ kết quả chỉ được tra cứu.",
     collision: "Đã có bản ghi cùng thời điểm, số tiền và tài khoản công ty. Hãy kiểm tra bản ghi.",
     businessDate: (date: string) => `Trước 03:00 nên quyết toán theo ngày kinh doanh ${date}.`,
   },
@@ -136,7 +139,7 @@ export function useCardDepositSources(month: string, enabled: boolean) {
 
 export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreated }: {
   lang: Lang; sources: CardDepositSources | null; saving: boolean; setSaving: (value: boolean) => void;
-  onCreated: (allocationCount: number, evidence?: CardDepositEvidence) => Promise<void> | void;
+  onCreated: (allocationCount: number, evidence?: CardDepositEvidence, postflight?: LedgerPostflight) => Promise<void> | void;
 }) {
   const t = cardDepositText[lang];
   const [depositAt, setDepositAt] = useState(localNow), [amount, setAmount] = useState(""), [memo, setMemo] = useState("");
@@ -149,7 +152,7 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
   const inFlight = useRef(false);
   useEffect(() => {
     try {
-      const stored = sessionStorage.getItem(verificationDraftKey("card"));
+      const stored = sessionStorage.getItem(ledgerDraftSession("card").key);
       if (stored) setPending(JSON.parse(stored));
     } catch { /* The normal deposit send path independently requires storage. */ }
   }, []);
@@ -168,19 +171,17 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
     if (inFlight.current || saving || (!pending && (!occurredAt || depositAmount === null))) return;
     inFlight.current = true; setSaving(true); setError(""); setEvidence(null);
     try {
-      const storageKey = verificationDraftKey("card");
+      const session = ledgerDraftSession("card");
       const lookup = { depositAt: occurredAt ?? "", amount: depositAmount ?? 0 };
-      const held = pending ? null : resumeLedgerDraft(storageKey, cardDepositIdentity(lookup));
+      const held = pending ? null : resumeLedgerDraft(session, cardDepositIdentity(lookup));
       const original = pending ?? (held ? JSON.parse(held) as CardAttempt : null);
       if (held) setPending(original);
-      if (original && sessionStorage.getItem(storageKey) !== JSON.stringify(original)) throw new Error(t.hold);
+      const check = original ? checkLedgerDraft(session, cardDepositIdentity(original), original) : session.check;
       const result = await readCardDepositStatus(original ?? lookup), actual = result.reconciliation;
-      if (storageKey !== verificationDraftKey("card")) throw new Error(t.hold);
+      check();
       setEvidence(actual ?? null);
       if (original && !original.collision && actual && cardDepositMatches(original, actual)) {
-        sessionStorage.removeItem(storageKey);
-        setPending(null);
-        await onCreated(actual.lines.length, actual);
+        await completeDeposit(session, original, actual);
         return;
       }
       if (original?.collision || result.status === "ambiguous") setError(t.collision);
@@ -192,64 +193,74 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
     }
   }
 
+  async function completeDeposit(session: ReturnType<typeof ledgerDraftSession>, original: CardAttempt, actual: CardDepositEvidence) {
+    if (String(actual.audit?.actor_user_id) !== session.actorId) throw new Error(t.hold);
+    const accountIds = actual.deposit.movements.map(move => move.fund_account!.id);
+    await finishLedgerDraft(session, cardDepositIdentity(original), original, async check => {
+      await onCreated(actual.lines.length, actual, { accountIds, check });
+    });
+    setPending(null);
+  }
+
   async function submit() {
     const depositAmount = parseLedgerAmount(amount);
     if (inFlight.current || !canSubmit || !occurredAt || depositAmount === null) return;
     inFlight.current = true; setSaving(true); setError("");
     try {
-      const endpoint = replay ? "/api/admin/ledger/card-settlements/replay" : "/api/admin/ledger/card-settlements";
+      const session = ledgerDraftSession("card");
       const request = { depositAt: occurredAt, amount: depositAmount, memo };
       const snapshot: CardDepositRequest = { ...request, businessDate,
         allocations: plan.rows.map(({ transactionId, allocatedAmount }) => ({ transactionId, allocatedAmount })) };
-      const storageKey = replay ? null : verificationDraftKey("card");
-      if (storageKey) {
-        if (sessionStorage.getItem(storageKey)) throw new Error(t.hold);
-        const held = resumeLedgerDraft(storageKey, cardDepositIdentity(snapshot));
-        if (held) {
-          setPending(JSON.parse(held));
-          return;
-        }
+      const identity = cardDepositIdentity(snapshot);
+      if (sessionStorage.getItem(session.key)) throw new Error(t.hold);
+      // A held ordinary deposit still owns this natural key even after the date
+      // is now historical. Neither the replay preview POST nor apply may run.
+      const held = resumeLedgerDraft(session, identity);
+      if (held) {
+        setReviewed(null);
+        setPending(JSON.parse(held));
+        return;
+      }
+      let check = session.check;
+      if (!replay) {
         const existing = await readCardDepositStatus(snapshot);
-        if (storageKey !== verificationDraftKey("card")) throw new Error(t.hold);
         if (existing.status !== "absent") {
           const collision = { ...snapshot, collision: true } as const;
-          sessionStorage.setItem(storageKey, JSON.stringify(collision));
+          keepLedgerDraft(session, identity, collision);
           setPending(collision);
           setEvidence(existing.reconciliation ?? null);
           throw new Error(t.collision);
         }
-        sessionStorage.setItem(storageKey, JSON.stringify(snapshot));
+        keepLedgerDraft(session, identity, snapshot);
         setPending(snapshot);
+        check = checkLedgerDraft(session, identity, snapshot);
       }
+      check();
+      const endpoint = replay ? "/api/admin/ledger/card-settlements/replay" : "/api/admin/ledger/card-settlements";
       const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
         ...request, ...(replay ? { reason: replayReason, previewToken: preview?.previewToken } : {}),
       }) });
       const body = await response.json();
-      if (replay && !response.ok) setReviewed(null);
-      if (storageKey && body.code === "DUPLICATE_CARD_DEPOSIT") {
+      if (!replay && !response.ok && body.code === "DUPLICATE_CARD_DEPOSIT") {
         const collision = { ...snapshot, collision: true } as const;
-        sessionStorage.setItem(storageKey, JSON.stringify(collision));
+        updateLedgerDraft(session, identity, snapshot, collision);
         setPending(collision);
         throw new Error(t.collision);
       }
-      if (storageKey && !response.ok && ["MONTH_CLOSED", "INVALID_INPUT", "INSUFFICIENT_UNSETTLED_CARD_SALES",
-        "INSUFFICIENT_CARD_PENDING", "CARD_FEE_REVIEW_REQUIRED", "CARD_DATA_INVALID", "CARD_FIFO_PREVIEW_REQUIRED"].includes(body.code)) {
-        sessionStorage.removeItem(storageKey);
-        setPending(null);
-      }
+      check();
+      if (replay && !response.ok) setReviewed(null);
       if (!response.ok) throw new Error(cardDepositErrorMessage(String(body.code), lang, body.result?.reason));
       if (replay && body.result?.status === "preview") {
         setReviewed({ key: reviewKey, preview: body.result });
         return;
       }
-      if (storageKey) {
+      if (!replay) {
         const result = await readCardDepositStatus(snapshot), actual = result.reconciliation;
+        check();
         setEvidence(actual ?? null);
         if (!actual || actual.id !== body.result?.reconciliationId || actual.deposit_transaction_id !== body.result?.transactionId
           || !cardDepositMatches(snapshot, actual)) throw new Error(t.hold);
-        sessionStorage.removeItem(storageKey);
-        setPending(null);
-        await onCreated(actual.lines.length, actual);
+        await completeDeposit(session, snapshot, actual);
         return;
       }
       await onCreated(Array.isArray(body.result?.allocations) ? body.result.allocations.length : 0);
@@ -262,7 +273,7 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
   function parkPending() {
     if (!pending || saving || inFlight.current) return;
     try {
-      parkLedgerDraft(verificationDraftKey("card"), cardDepositIdentity(pending), pending);
+      parkLedgerDraft(ledgerDraftSession("card"), cardDepositIdentity(pending), pending);
       setPending(null); setEvidence(null); setAmount(""); setMemo(""); setError("");
     } catch { setError(t.hold); }
   }
@@ -335,6 +346,7 @@ export function CardDepositFields({ lang, draft, sources, sourcesError, disabled
       </>}
     </section>}
     <BarField label={`📝 ${t.memo}`} compact>{({ id }) => <input id={id} data-card-deposit-field="memo" disabled={disabled} value={draft.memo} onChange={e => draft.setMemo(e.target.value)} style={keepingInputStyle} />}</BarField>
+    <p className={styles.hint}>{t.checkpoint}</p>
     <button type="button" disabled={disabled || !draft.occurredAt || parseLedgerAmount(draft.amount) === null}
       className={styles.secondary} onClick={() => void draft.readPending()}>{t.checkResult}</button>
     {draft.evidence ? <CardDepositResult lang={lang} record={draft.evidence} showAllocations /> : null}

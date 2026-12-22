@@ -11,16 +11,27 @@ const require = createRequire(import.meta.url);
 const h = React.createElement;
 const formPath = 'app/(protected)/admin/ledger/card-settlements/CardDepositForm.tsx';
 const entriesPath = 'app/(protected)/admin/ledger/entries/page.tsx';
+const verificationCode = ts.transpileModule(readFileSync('lib/ledger/verification-draft.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
+const cardStorageKey = 'ledger-verification:2:card';
 const cardPath = 'app/(protected)/admin/ledger/card-settlements/page.tsx';
 
 // Renders the real component with seeded useState slots; effects are captured, never run automatically.
-function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = null, saving = false, fetcher = () => { throw new Error('Unexpected network request'); }, onCreated = () => {} } = {}) {
+function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = null, saving = false, fetcher = () => { throw new Error('Unexpected network request'); }, onCreated = () => {}, shared = new Map(), actor = { id: 2, scope: "1" } } = {}) {
   let index = 0; const updates = [], calls = [], effects = [], elements = [];
   const react = { ...React,
     useState(initial) { const slot = index++; const value = Object.hasOwn(states, slot) ? states[slot] : typeof initial === 'function' ? initial() : initial; return [value, next => updates.push({ slot, value: next })]; },
     useEffect(callback) { effects.push(callback); }, useRef(initial) { return { current: initial }; } };
   const runtime = require('react/jsx-runtime');
   const tracked = { ...runtime, ...Object.fromEntries(['jsx', 'jsxs'].map(name => [name, (type, props, ...rest) => { elements.push({ type, props }); return runtime[name](type, props, ...rest); }])) };
+  const storage = new Map();
+  const storageApi = map => ({ getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) });
+  const session = storageApi(storage), local = storageApi(shared);
+  const draftModule = { exports: {} };
+  const cache = { ...local, getItem: key => key === "baba_user" ? JSON.stringify({ id: actor.id }) : local.getItem(key) };
+  new Function('require', 'exports', 'sessionStorage', 'localStorage', verificationCode)(
+    () => ({ readWorkBannerScope: () => actor.scope }), draftModule.exports, session, cache);
   const deps = {
     react, 'react/jsx-runtime': tracked,
     '@/components/bar/keeping/KeepingUi': { BarField: ({ children, label }) => h('label', null, label, children({ id: 'field' })), keepingInputStyle: {} },
@@ -28,13 +39,11 @@ function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = 
     '@/lib/ledger/manual-entry-amount': require('../lib/ledger/manual-entry-amount.ts'),
     '@/lib/common/business-time': require('../lib/common/business-time.ts'),
     '@/lib/ledger/card-deposit-verification': require('../lib/ledger/card-deposit-verification.ts'),
-    '@/lib/ledger/verification-draft': { verificationDraftKey: () => 'card-fixture', resumeLedgerDraft: () => null },
+    '@/lib/ledger/verification-draft': draftModule.exports,
     './card-settlements.module.css': { default: new Proxy({}, { get: (_, key) => String(key) }) },
   };
   const loaded = { exports: {} };
   const code = ts.transpileModule(readFileSync(formPath, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  const storage = new Map();
-  const session = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
   new Function('require', 'module', 'exports', 'fetch', 'sessionStorage', code)(name => { assert.ok(name in deps, `Unexpected dependency ${name}`); return deps[name]; }, loaded, loaded.exports, (url, options) => { calls.push({ url: String(url), options }); return fetcher(String(url), options); }, session);
   const form = loaded.exports;
   const savingUpdates = [];
@@ -45,7 +54,7 @@ function formFixture({ states = {}, lang = 'ko', sources = null, sourcesError = 
     return h(form.CardDepositFields, { lang, draft, sources, sourcesError, disabled: saving });
   };
   const html = renderToStaticMarkup(h(Harness));
-  return { html, draft, form, updates, calls, effects, elements, savingUpdates, storage };
+  return { html, draft, form, updates, calls, effects, elements, savingUpdates, storage, shared };
 }
 const sale = (id, date, outstanding, amount = outstanding) => ({ id, business_date: date, amount, allocatedGrossAmount: amount - outstanding, outstandingGrossAmount: outstanding });
 const sources = (sales, autoFeeMonths = []) => ({ month: '2026-09', sales, autoFeeMonths });
@@ -142,7 +151,7 @@ test('deposits before 03:00 settle against the previous Vietnam business date li
 function depositEvidence(amount, occurredAt, memo = null) {
   return { id: 88, deposit_transaction_id: 101, deposit_date: '2026-09-14', deposit_amount: amount,
     matched_gross_amount: amount, difference_amount: 0, status: 'auto_allocated', memo,
-    destination: { id: 3, code: 'baba_corporate_bank' }, audit: { id: 190 },
+    destination: { id: 3, code: 'baba_corporate_bank' }, audit: { id: 190, actor_user_id: 2 },
     deposit: { occurred_at: occurredAt, status: 'confirmed', source_type: 'card_settlement_deposit', movements: [
       { id: 91, fund_account: { id: 3, code: 'baba_corporate_bank' }, amount },
       { id: 92, fund_account: { id: 7, code: 'card_clearing' }, amount: -amount },
@@ -189,7 +198,7 @@ test('normal deposit preserves seconds or the explicit date-only noon and verifi
     const failed = formFixture({ sources: data, states: { 0: '2026-09-14T12:30', 1: '982000' }, onCreated: () => assert.fail('must not close'),
       fetcher: (_url, options) => options.method === 'POST' ? Response.json({ ok: false, code }, { status: 409 }) : Response.json(absent) });
     await failed.draft.submit();
-    assert.equal(failed.storage.size, 0);
+    assert.equal(failed.storage.size, 1);
     assert.match(failed.updates.findLast(update => update.slot === 3).value, /^등록 실패:/);
   }
 });
@@ -202,20 +211,21 @@ test('card collision, lost response and mismatched or absent reads hold the orig
     const collision = formFixture({ sources: data, states: initial, fetcher: () => Response.json({ ok: true, ...result }) });
     await collision.draft.submit();
     assert.equal(collision.calls.length, 1);
-    assert.equal(JSON.parse(collision.storage.get('card-fixture')).collision, true);
+    assert.equal(JSON.parse(collision.storage.get(cardStorageKey)).collision, true);
   }
   const initialSend = formFixture({ sources: data, states: initial, fetcher: (_url, options) => {
     if (options.method === 'POST') throw new Error('response lost');
     return Response.json({ ok: true, status: 'absent' });
   } });
   await initialSend.draft.submit();
-  const pending = JSON.parse(initialSend.storage.get('card-fixture'));
+  const pending = JSON.parse(initialSend.storage.get(cardStorageKey));
   assert.equal(pending.depositAt, time);
-  for (const result of [{ status: 'absent' }, { status: 'found', reconciliation: { ...actual, lines: [] } }, { status: 'found', reconciliation: actual }]) {
+  for (const result of [{ status: 'absent' }, { status: 'found', reconciliation: { ...actual, lines: [] } },
+    { status: 'found', reconciliation: { ...actual, audit: { id: 190, actor_user_id: 3 } } }, { status: 'found', reconciliation: actual }]) {
     const completed = [];
     const recovery = formFixture({ sources: data, states: { ...initial, 6: pending }, onCreated: (_count, record) => completed.push(record.id),
       fetcher: () => Response.json({ ok: true, ...result }) });
-    recovery.storage.set('card-fixture', JSON.stringify(pending));
+    recovery.storage.set(cardStorageKey, JSON.stringify(pending));
     await recovery.draft.submit();
     assert.equal(recovery.calls.length, 0);
     await recovery.draft.readPending();
@@ -223,6 +233,88 @@ test('card collision, lost response and mismatched or absent reads hold the orig
     assert.notEqual(recovery.calls[0].options.method, 'POST');
     assert.deepEqual(completed, result.reconciliation === actual ? [88] : []);
   }
+});
+
+test('a parked ordinary deposit is held before either replay POST and can recover in another tab', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
+  const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
+  const writer = formFixture({ sources: data, states: first, fetcher: (_url, options) => {
+    if (options.method === 'POST') throw new Error('lost response');
+    return Response.json({ ok: true, status: 'absent' });
+  } });
+  await writer.draft.submit();
+  const pending = JSON.parse(writer.storage.get(cardStorageKey));
+  const park = formFixture({ sources: data, states: { ...first, 6: pending }, shared: writer.shared });
+  park.storage.set(cardStorageKey, JSON.stringify(pending));
+  park.draft.parkPending();
+  assert.equal(park.storage.size, 0);
+  assert.equal(park.shared.size, 1);
+  const historical = { ...data, latestActiveDepositDate: '2026-09-16' };
+  const replayInput = { ...first, 4: 'Historical fixture' };
+  const reviewKey = JSON.stringify([first[0], first[1], '', replayInput[4]]);
+  for (const reviewed of [null, { key: reviewKey, preview: { previewToken: 'already-reviewed', changes: [] } }]) {
+    const replayTab = formFixture({ sources: historical, states: { ...replayInput, 5: reviewed }, shared: park.shared });
+    assert.equal(replayTab.draft.replay, true);
+    await replayTab.draft.submit();
+    assert.equal(replayTab.calls.length, 0);
+    assert.deepEqual(JSON.parse(replayTab.storage.get(cardStorageKey)), pending);
+  }
+  let refreshed = false;
+  const recovery = formFixture({ sources: historical, states: replayInput, shared: park.shared,
+    fetcher: () => Response.json({ ok: true, status: 'found', reconciliation: actual }),
+    onCreated: (_count, _record, postflight) => {
+      postflight.check(); assert.equal(park.shared.size, 1); refreshed = true;
+    } });
+  await recovery.draft.readPending();
+  assert.equal(refreshed, true);
+  assert.equal(recovery.calls.length, 1);
+  assert.notEqual(recovery.calls[0].options.method, 'POST');
+  assert.equal(park.shared.size, 0);
+});
+
+test('card checkpoint survives failed read, failed refresh, and a session change while awaiting refresh', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
+  const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
+  for (const failure of ['read', 'refresh', 'switch']) {
+    const actor = { id: 2, scope: '1' };
+    const writer = formFixture({ sources: data, states: first, actor, fetcher: (_url, options) => {
+      if (options.method === 'POST') throw new Error('lost response');
+      return Response.json({ ok: true, status: 'absent' });
+    } });
+    await writer.draft.submit();
+    const pending = JSON.parse(writer.storage.get(cardStorageKey));
+    const tab = formFixture({ sources: data, states: first, shared: writer.shared, actor,
+      fetcher: () => failure === 'read' ? Response.json({ ok: false }, { status: 503 })
+        : Response.json({ ok: true, status: 'found', reconciliation: actual }),
+      onCreated: async (_count, _record, postflight) => {
+        postflight.check();
+        assert.equal(writer.shared.size, 1);
+        if (failure === 'refresh') throw new Error('refresh failed');
+        actor.scope = '2';
+      } });
+    await tab.draft.readPending();
+    assert.equal(tab.calls.length, 1);
+    assert.deepEqual(JSON.parse(tab.storage.get(cardStorageKey)), pending);
+    assert.equal(writer.shared.size, 1);
+  }
+});
+
+test('a duplicate write response records the collision on the original checkpoint through a session change', async () => {
+  const data = sources([sale(1, '2026-09-10', 1000)]), actor = { id: 2, scope: '1' };
+  const writer = formFixture({ sources: data, states: { 0: '2026-09-14T18:22:49', 1: '500' }, actor,
+    fetcher: (_url, options) => {
+      if (options.method !== 'POST') return Response.json({ ok: true, status: 'absent' });
+      actor.id = 3;
+      actor.scope = '2';
+      return Response.json({ ok: false, code: 'DUPLICATE_CARD_DEPOSIT' }, { status: 409 });
+    } });
+  await writer.draft.submit();
+  const original = JSON.parse(writer.storage.get(cardStorageKey));
+  assert.equal(original.collision, true);
+  assert.equal(original.amount, 500);
+  assert.equal(original.depositAt, '2026-09-14T18:22:49+07:00');
+  assert.equal(writer.shared.size, 1);
+  assert.match([...writer.shared.keys()][0], /^ledger-verification:2:card:held:/);
 });
 
 test('sources load both card settlement reads for the ledger month only when enabled', async () => {
@@ -266,10 +358,10 @@ test('ledger entry sheet: income starts with a 5:5 card/general choice and card 
   const submit = sheet.slice(sheet.indexOf('async function submit('));
   assert.ok(submit.indexOf('if (cardDeposit) { void cardDraft.submit(); return; }') > -1);
   assert.ok(submit.indexOf('if (cardDeposit) { void cardDraft.submit(); return; }') < submit.indexOf('"/api/admin/ledger"'));
-  assert.match(sheet, /onCreated: \(count, evidence\) => onSaved\(cardDepositText\[lang\]\.created\(count\)/);
+  assert.match(sheet, /onCreated: \(count, evidence, postflight\) => onSaved\(cardDepositText\[lang\]\.created\(count\)/);
   assert.match(sheet, /disabled=\{saving \|\| Boolean\(pending\) \|\| incomeChooser \|\| \(cardDeposit && !cardDraft\.canSubmit\)\}/);
   // 저장 성공 → 모달 닫기 + load()(목록·잔액, 카드정산 요약 재조회 키 갱신) → 갱신 성공 시 자동 정산 N건 안내
-  assert.match(page, /onSaved=\{async \(message\?: string\) => \{\s*setManualOpen\(false\);\s*const fresh = await load\(\);\s*if \(fresh && message\) setNotice\(message\);/);
+  assert.match(page, /onSaved=\{async \(message\?: string, postflight\?: LedgerPostflight\) => \{[\s\S]*if \(!fresh \|\| !postflight\.accountIds\.every[\s\S]*if \(fresh && message\) setNotice\(message\);/);
   // 일반 수기 저장은 안내 메시지 없이 기존대로
   assert.match(sheet, /if \(!manualSheetMountedRef\.current\) return;\s*await onSaved\(\);/);
   assert.match(page, /bumpInvestmentsVersion\(\);/); assert.match(page, /const key = `\$\{requestedMonth\}:\$\{investmentsVersion\}`;\s*if \(cardSettlementLoadedKeyRef/);

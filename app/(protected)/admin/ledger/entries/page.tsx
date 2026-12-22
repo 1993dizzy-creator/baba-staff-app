@@ -76,7 +76,8 @@ import InventoryPurchaseCaseSummary from "@/components/ledger/InventoryPurchaseC
 import { normalizePayableRequestId, sendPayablePayment, type PayablePaymentBody } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentOccurredAt } from "@/lib/common/business-time";
 import { fixedManualKeyMatches, manualEntryMatches, type FixedManualEntry, type ManualEntryStatus } from "@/lib/ledger/manual-entry-verification";
-import { parkLedgerDraft, resumeLedgerDraft, verificationDraftKey } from "@/lib/ledger/verification-draft";
+import { checkLedgerDraft, finishLedgerDraft, keepLedgerDraft, ledgerDraftSession, parkLedgerDraft,
+  resumeLedgerDraft, type LedgerPostflight } from "@/lib/ledger/verification-draft";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
 import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInventoryLedgerFocus, parseTransactionLedgerFocus } from "@/lib/ledger/inventory-entry-focus";
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
@@ -374,7 +375,9 @@ function LedgerEntriesContent() {
   }, [month, selected?.id, workScope]);
   useEffect(() => () => { editRefreshControllerRef.current?.abort(); }, []);
   const load = useCallback(
-    async (signal?: AbortSignal, { silent = false, requirePayables = false }: { silent?: boolean; requirePayables?: boolean } = {}) => {
+    async (signal?: AbortSignal, { silent = false, requirePayables = false, verifiedCurrent }: {
+      silent?: boolean; requirePayables?: boolean; verifiedCurrent?: () => boolean;
+    } = {}) => {
       const requestedMonth = month;
       const requestedScope = readWorkBannerScope();
       if (!signal) refreshInventoryWork();
@@ -385,7 +388,7 @@ function LedgerEntriesContent() {
       try {
         // The ledger and month-close status are required together. Independent
         // auxiliary reads must not block them, or apply after a newer load/month.
-        const current = () => !signal?.aborted && requestSequence === loadRequestSequenceRef.current;
+        const current = () => !signal?.aborted && requestSequence === loadRequestSequenceRef.current && (verifiedCurrent?.() ?? true);
         setPayables(null);
         setInvestmentSummary(null);
         setAuxiliaryStatus({ month: requestedMonth, payables: "loading", investments: "loading" });
@@ -427,7 +430,7 @@ function LedgerEntriesContent() {
         // wasn't aborted, (b) no newer load() call has started since (sequence ref,
         // covers both AbortController-cancelled and plain manual reloads), and
         // (c) each API body's own `month` — when present — still matches what we asked for.
-        if (signal?.aborted || requestSequence !== loadRequestSequenceRef.current) return null;
+        if (!current()) return null;
         if (
           (ledgerBody.month && ledgerBody.month !== requestedMonth) ||
           (closeBody.month && closeBody.month !== requestedMonth)
@@ -1411,9 +1414,18 @@ function LedgerEntriesContent() {
             setSaving={setSaving}
             onClose={() => setManualOpen(false)}
             returnFocusRef={addButtonRef}
-            onSaved={async (message?: string) => {
-              setManualOpen(false);
-              const fresh = await load();
+            onSaved={async (message?: string, postflight?: LedgerPostflight) => {
+              if (!postflight) setManualOpen(false);
+              postflight?.check();
+              const fresh = await load(undefined, postflight ? { silent: true, verifiedCurrent: () => {
+                try { postflight.check(); return true; } catch { return false; }
+              } } : undefined);
+              if (postflight) {
+                postflight.check();
+                if (!fresh || !postflight.accountIds.every(id => fresh.accounts.some(account => account.id === id && Number.isFinite(account.balance))))
+                  throw new Error("LEDGER_REFRESH_UNCONFIRMED");
+                setManualOpen(false);
+              }
               if (fresh && message) setNotice(message);
             }}
           />
@@ -2461,7 +2473,7 @@ function ManualEntrySheet({
   saving: boolean;
   setSaving: (value: boolean) => void;
   onClose: () => void;
-  onSaved: (message?: string) => Promise<void>;
+  onSaved: (message?: string, postflight?: LedgerPostflight) => Promise<void>;
   returnFocusRef: React.RefObject<HTMLButtonElement | null>;
 }) {
   const initial = localTime(),
@@ -2514,8 +2526,8 @@ function ManualEntrySheet({
   const cardDeposit = type === "income" && incomeMode === "card",
     incomeChooser = type === "income" && incomeMode === null;
   const cardSources = useCardDepositSources(month, cardDeposit);
-  const cardDraft = useCardDepositDraft({ lang, sources: cardSources.sources, saving, setSaving, onCreated: (count, evidence) => onSaved(cardDepositText[lang].created(count)
-    + (evidence ? ` · ${vi ? "Quyết toán" : "정산"} #${evidence.id} · ${vi ? "Bút toán" : "전표"} #${evidence.deposit_transaction_id}` : "")) });
+  const cardDraft = useCardDepositDraft({ lang, sources: cardSources.sources, saving, setSaving, onCreated: (count, evidence, postflight) => onSaved(cardDepositText[lang].created(count)
+    + (evidence ? ` · ${vi ? "Quyết toán" : "정산"} #${evidence.id} · ${vi ? "Bút toán" : "전표"} #${evidence.deposit_transaction_id}` : ""), postflight) });
   function changeType(next: EntryType) {
     setReview(null);
     setType(next);
@@ -2570,20 +2582,16 @@ function ManualEntrySheet({
     setStatus(null);
     setStatusMessage("");
     try {
-      const storageKey = verificationDraftKey("manual");
-      const held = !pending ? resumeLedgerDraft(storageKey, sourceKey.trim()) : null;
+      const session = ledgerDraftSession("manual");
+      const held = !pending ? resumeLedgerDraft(session, sourceKey.trim()) : null;
       const original = pending ?? (held ? JSON.parse(held) as FixedManualEntry : null);
       if (held) setPending(original);
-      if (original && sessionStorage.getItem(storageKey) !== JSON.stringify(original)) throw new Error("MANUAL_STATUS_PENDING");
+      const check = original ? checkLedgerDraft(session, original.sourceKey, original) : session.check;
       const result = await readManualStatus(original?.sourceKey ?? sourceKey.trim());
-      if (storageKey !== verificationDraftKey("manual")) throw new Error("LEDGER_SESSION_REQUIRED");
+      check();
       setStatus(result);
       if (original && manualEntryMatches(original, result)) {
-        sessionStorage.removeItem(storageKey);
-        setPending(null);
-        setSourceKey("");
-        setReview(null);
-        await onSaved(`${vi ? "Giao dịch" : "전표"} #${result.transaction?.id} · ${original.sourceKey}`);
+        await completeManualEntry(session, original, result);
       } else if (original || !result.transaction) {
         setStatusMessage(vi ? "Chưa xác nhận được kết quả. Giữ nguyên mã và nội dung, không gửi lại."
           : "결과 미확정입니다. 원래 키와 내용을 보존하고 다시 제출하지 마세요.");
@@ -2596,9 +2604,17 @@ function ManualEntrySheet({
     }
   }
 
+  async function completeManualEntry(session: ReturnType<typeof ledgerDraftSession>, original: FixedManualEntry, result: ManualEntryStatus) {
+    if (String(result.audit?.actor_user_id) !== session.actorId) throw new Error("MANUAL_STATUS_UNCONFIRMED");
+    const accountIds = result.transaction!.movements.map(row => row.fund_account_id);
+    await finishLedgerDraft(session, original.sourceKey, original, check =>
+      onSaved(`${vi ? "Giao dịch" : "전표"} #${result.transaction?.id} · ${original.sourceKey}`, { accountIds, check }));
+    setPending(null);
+  }
+
   useEffect(() => {
     try {
-      const stored = sessionStorage.getItem(verificationDraftKey("manual"));
+      const stored = sessionStorage.getItem(ledgerDraftSession("manual").key);
       if (stored) setPending(JSON.parse(stored));
     } catch { /* The fixed-key send path independently requires storage. */ }
   }, []);
@@ -2660,7 +2676,9 @@ function ManualEntrySheet({
         reason,
       };
       let fixedRequest: FixedManualEntry | null = null;
-      if (fixed) {
+      const fixedSession = fixed ? ledgerDraftSession("manual") : null;
+      let checkFixedRequest: (() => void) | undefined;
+      if (fixedSession) {
         if (!occurredAt) throw new Error(vi ? "Ngày giờ không hợp lệ." : "올바른 날짜와 시각을 입력하세요.");
         fixedRequest = { ...manualBody, occurredAt, sourceKey: sourceKey.trim(), businessDate: getBusinessDate(new Date(occurredAt)) };
         if (fixedRequest.sourceKey.length > 240 || !fixedManualKeyMatches(fixedRequest))
@@ -2669,23 +2687,28 @@ function ManualEntrySheet({
           || (type === "expense" && (!manualBody.categoryId || (selectedPartner && !manualBody.partyId)))
           || (type === "balance_adjustment" && !reason.trim()))
           throw new Error(vi ? "Kiểm tra tài khoản, danh mục, đối tác và lý do." : "계좌·분류·거래처·사유를 확인하세요.");
+        if (fixedRequest.type === "balance_adjustment" && (fixedRequest.amount > 1000
+          || accounts.find(account => account.code === "store_cash" && account.type === "cash")?.id
+            !== (fixedRequest.fromAccountId ?? fixedRequest.toAccountId))) {
+          throw new Error(vi ? "Chỉ dùng tiền mặt cửa hàng, tối đa 1.000 ₫ mỗi ngày kinh doanh."
+            : "매장 현금 계좌만 사용할 수 있으며 영업일별 상한은 1,000₫입니다.");
+        }
         if (JSON.stringify(review) !== JSON.stringify(fixedRequest)) {
           setReview(fixedRequest);
           setStatus(null);
           setStatusMessage("");
           return;
         }
-        const storageKey = verificationDraftKey("manual");
-        if (sessionStorage.getItem(storageKey)) throw new Error("MANUAL_STATUS_PENDING");
-        const held = resumeLedgerDraft(storageKey, fixedRequest.sourceKey);
+        if (sessionStorage.getItem(fixedSession.key)) throw new Error("MANUAL_STATUS_PENDING");
+        const held = resumeLedgerDraft(fixedSession, fixedRequest.sourceKey);
         if (held) {
           setPending(JSON.parse(held));
           return;
         }
         const existing = await readManualStatus(fixedRequest.sourceKey);
-        if (storageKey !== verificationDraftKey("manual")) throw new Error("LEDGER_SESSION_REQUIRED");
-        sessionStorage.setItem(storageKey, JSON.stringify(fixedRequest));
+        keepLedgerDraft(fixedSession, fixedRequest.sourceKey, fixedRequest);
         setPending(fixedRequest);
+        checkFixedRequest = checkLedgerDraft(fixedSession, fixedRequest.sourceKey, fixedRequest);
         if (existing.transaction) {
           setStatus(existing);
           setStatusMessage(vi ? "Mã nguồn đã có giao dịch. Hãy đối chiếu bản ghi." : "이 키의 거래가 있습니다. 기존 기록을 대조하세요.");
@@ -2720,22 +2743,16 @@ function ManualEntrySheet({
           } : { ...manualBody, ...(fixedRequest && { sourceKey: fixedRequest.sourceKey }) }),
         }),
         body = await response.json();
-      if (fixedRequest && !response.ok && ["MANUAL_PARTNER_MAPPING_CHANGED", "MONTH_CLOSED", "AUTOMATIC_MEAL_REQUIRES_ADJUSTMENT",
-        "INVALID_ACCOUNTS", "INVALID_CATEGORY", "INVALID_INPUT", "REASON_REQUIRED"].includes(body.code)) {
-        sessionStorage.removeItem(verificationDraftKey("manual"));
-        setPending(null);
-        setReview(null);
-      }
+      checkFixedRequest?.();
       if (!response.ok) throw new Error(body.code === "AUTOMATIC_MEAL_REQUIRES_ADJUSTMENT"
         ? (vi ? "Hãy sửa giao dịch tiền ăn tự động của ngày này." : "해당 날짜의 자동식대 거래에서 수정하세요.") : body.code);
-      if (fixedRequest) {
+      if (fixedRequest && fixedSession) {
         const result = await readManualStatus(fixedRequest.sourceKey);
+        checkFixedRequest?.();
         setStatus(result);
         if (!manualEntryMatches(fixedRequest, result) || result.transaction?.id !== body.result?.transactionId)
           throw new Error("MANUAL_STATUS_UNCONFIRMED");
-        sessionStorage.removeItem(verificationDraftKey("manual"));
-        setPending(null);
-        await onSaved(`${vi ? "Giao dịch" : "전표"} #${result.transaction?.id} · ${fixedRequest.sourceKey}`);
+        await completeManualEntry(fixedSession, fixedRequest, result);
         return;
       }
       if (payrollAdvance) setAdvanceRequestId(crypto.randomUUID());
@@ -3104,9 +3121,11 @@ function ManualEntrySheet({
           </BarField> : null}
           {fixed && !pending ? <p className={styles.manualNotice}>{type === "expense"
             ? "sheet-entry:<file>:<tab>:YYYY-MM-DD:<stable-id>"
-            : "pos-balance:YYYY-MM-DD:<account-id>:<scope>"}
+            : "pos-balance:YYYY-MM-DD:<store-cash-id>:daily-close"}
             <br />{vi ? "Dùng mã gốc cố định. Giữ nguyên mã khi dòng di chuyển hoặc số tiền thay đổi. Nếu không rõ giờ, để trống để ghi lúc 12:00:00."
-              : "원천의 고정 식별자를 사용하세요. 행이 이동하거나 금액이 바뀌어도 같은 키를 유지하세요. 시각이 미상이면 비워 두면 12:00:00으로 기록됩니다."}</p> : null}
+              : "원천의 고정 식별자를 사용하세요. 행이 이동하거나 금액이 바뀌어도 같은 키를 유지하세요. 시각이 미상이면 비워 두면 12:00:00으로 기록됩니다."}
+            <br />{vi ? "Khi đổi tab hoặc phiên đối soát, hãy kiểm tra ghi chú đối soát riêng. Giao dịch chưa rõ kết quả chỉ được tra cứu."
+              : "다른 탭·회차에서는 기존 비공개 체크포인트를 확인하세요. 미확정 거래는 결과만 조회하세요."}</p> : null}
           {displayedRequest ? <div className={styles.manualNotice} data-manual-review>
             {renderFixedManualReview(displayedRequest, data, vi)}
           </div> : null}
@@ -3118,7 +3137,7 @@ function ManualEntrySheet({
           </button>
           {pending ? <button type="button" disabled={saving} style={ui.button} onClick={() => {
             try {
-              parkLedgerDraft(verificationDraftKey("manual"), pending.sourceKey, pending);
+              parkLedgerDraft(ledgerDraftSession("manual"), pending.sourceKey, pending);
               setPending(null); setReview(null); setSourceKey(""); setOccurredTime(localTime().slice(11, 16));
               setAmount(""); setMemo(""); setReason(""); setStatus(null); setStatusMessage(""); setError("");
             } catch { setError("LEDGER_STATUS_PENDING"); }

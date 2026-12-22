@@ -756,14 +756,36 @@ export async function POST(request: Request) {
   if (!body) return ledgerJson({ ok: false, code: "INVALID_BODY" }, 400);
   const allowed = new Set(["type","occurredAt","recognitionMonth","amount","categoryId","partyId","businessPartnerId","fromAccountId","toAccountId","memo","reason","sourceKey"]);
   if (Object.keys(body).some((key) => !allowed.has(key)) || !TYPES.has(String(body.type))) return ledgerJson({ ok: false, code: "INVALID_BODY" }, 400);
+  const sourceKey = typeof body.sourceKey === "string" ? body.sourceKey.trim() : "";
   // The audited POS sheet import uses this namespace for settlement provenance.
-  if (typeof body.sourceKey === "string" && /^sheet-recon:\d{4}-\d{2}:pos-\d{4}-(cash|cho):v1$/i.test(body.sourceKey.trim())) {
+  if (/^sheet-recon:(?:\d{4}-\d{2}:pos-\d{4}-(?:cash|cho):v1|[^:]+:pos-cash:)/i.test(sourceKey)) {
     return ledgerJson({ ok: false, code: "RESERVED_SOURCE_KEY" }, 400);
   }
   // 👥 가불 is a UI-only special action, never a ledger_categories id. It must go
   // through /api/admin/ledger/payroll-advances so it is not booked as a P&L expense.
   if (isPayrollAdvanceManualAction(body.categoryId)) return ledgerJson({ ok: false, code: "PAYROLL_ADVANCE_REQUIRES_DEDICATED_ENDPOINT" }, 400);
   try {
+    if (/^pos-balance:/i.test(sourceKey)) {
+      const accountId = body.fromAccountId ?? body.toAccountId;
+      if (body.type !== "balance_adjustment" || sourceKey !== body.sourceKey
+        || !/^pos-balance:\d{4}-\d{2}-\d{2}:[1-9]\d*:daily-close$/.test(sourceKey)
+        || typeof body.occurredAt !== "string" || !Number.isFinite(Date.parse(body.occurredAt))
+        || typeof body.amount !== "number" || !Number.isSafeInteger(body.amount) || body.amount <= 0
+        || body.recognitionMonth != null || body.categoryId != null || body.partyId != null || body.businessPartnerId != null
+        || ((body.fromAccountId == null) === (body.toAccountId == null)) || typeof accountId !== "number" || !Number.isSafeInteger(accountId) || accountId < 1)
+        return ledgerJson({ ok: false, code: "INVALID_POS_CASH_ADJUSTMENT" }, 400);
+      const { data, error } = await supabaseServer.rpc("ledger_create_fixed_pos_cash_adjustment_v1", {
+        p_occurred_at: body.occurredAt, p_amount: body.amount, p_from_account_id: body.fromAccountId ?? null,
+        p_to_account_id: body.toAccountId ?? null, p_memo: body.memo || null, p_reason: body.reason || null,
+        p_actor_user_id: auth.actor.id, p_source_key: sourceKey,
+      });
+      if (error?.code === "PGRST202") return ledgerJson({ ok: false, code: "POS_CASH_GUARD_UNAVAILABLE" }, 503);
+      if (error) throw error;
+      const result = data as { status?: string } | null;
+      if (result?.status === "created") return ledgerJson({ ok: true, result }, 201);
+      const status = result?.status ?? "pos_cash_guard_unavailable";
+      return ledgerJson({ ok: false, code: status.toUpperCase() }, status === "forbidden" ? 403 : 409);
+    }
     let categoryId = body.categoryId || null;
     let partyId = body.partyId || null;
     if (body.businessPartnerId !== null && body.businessPartnerId !== undefined && body.businessPartnerId !== "") {
