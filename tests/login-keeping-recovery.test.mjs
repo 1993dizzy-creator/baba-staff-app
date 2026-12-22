@@ -78,9 +78,9 @@ test('login recovers from network, JSON and malformed responses; preserves authe
         else assert.match(alerts.at(-1),lang==='ko'?/다시/:/thử lại/);
         // Retry the same mounted component after the failure.
         await page.evaluate(()=>{window.fetch=async()=>Response.json({ok:true,user:{id:7,role:'staff'}});});
-        await page.getByRole('button').click();await page.waitForFunction(()=>window.qa.path==='/inventory');
+        await page.getByRole('button').click();await page.waitForFunction(()=>window.qa.path==='/tables');
       } else {
-        const destination=mode==='owner'?'/admin':mode==='attendance'?'/attendance/leave?month=2026-10':'/inventory';
+        const destination=mode==='attendance'?'/attendance/leave?month=2026-10':'/tables';
         await page.waitForFunction(path=>window.qa.path===path,destination);
         assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('baba_user')).id),7);
       }

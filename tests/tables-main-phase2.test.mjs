@@ -101,19 +101,20 @@ test('compact VND never rounds across units and marks precision loss; full value
  for(const n of [-1,NaN,Infinity,0.1,Number.MAX_SAFE_INTEGER+1])assert.equal(compactOrderAmount(n),null);
 });
 
-for(const lang of ['ko','vi'])test(`${lang}: submenu emojis retain links/current page and top menu labels`,()=>{
- for(const pathname of ['/tables','/tables/reservations']){
+for(const lang of ['ko','vi'])test(`${lang}: one store navigation preserves all four links and the current page`,()=>{
+ for(const pathname of ['/tables','/tables/reservations','/tables/kitchen','/tables/bar']){
   const deps={'react/jsx-runtime':jsx,
-   'next/navigation':{usePathname:()=>pathname},'next/link':{__esModule:true,default:p=>jsx.jsx('a',p)},
+   'next/navigation':{usePathname:()=>pathname},'next/link':{__esModule:true,default:({prefetch,...p})=>jsx.jsx('a',p)},
    '@/lib/language-context':{useLanguage:()=>({lang})},'@/lib/text/tables-navigation':{tablesNavigationText},
-   '@/components/SubNav':{__esModule:true,default:({tabs})=>jsx.jsxs('div',{children:tabs.map(t=>jsx.jsx('a',{href:t.href,children:t.label},t.href))})},
+   './TablesReadProvider':{TablesReadProvider:({children})=>children},
    './navigation.module.css':{__esModule:true,default:new Proxy({},{get:(_,k)=>k})}};
   const mod={exports:{}},code=ts.transpileModule(readFileSync('app/(protected)/tables/layout.tsx','utf8'),{fileName:'layout.tsx',compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
   new Function('require','module','exports',code)(name=>{assert.ok(name in deps,name);return deps[name];},mod,mod.exports);
   const Layout=mod.exports.default;
   const html=renderToStaticMarkup(React.createElement(Layout,null,'content'));
-  assert.ok(html.includes('<span aria-hidden="true">🍽️</span>'));assert.ok(html.includes('<span aria-hidden="true">📅</span>'));
-  for(const value of [tablesNavigationText[lang].overview,tablesNavigationText[lang].kitchen,'BAR'])assert.ok(html.includes(value));
+  assert.equal((html.match(/<nav /g)??[]).length,1);
+  assert.equal((html.match(/<a /g)??[]).length,4);
+  for(const value of [tablesNavigationText[lang].tables,tablesNavigationText[lang].reservations,tablesNavigationText[lang].kitchen,'BAR'])assert.ok(html.includes(value));
   assert.match(html,new RegExp(`href="${pathname}" aria-current="page"`));
  }
 });

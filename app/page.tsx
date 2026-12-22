@@ -10,7 +10,7 @@ export default function HomePage() {
   useEffect(() => {
     const timer = setTimeout(() => {
       if (isLoggedIn()) {
-        router.replace("/inventory");
+        router.replace("/tables");
       } else {
         router.replace("/login");
       }

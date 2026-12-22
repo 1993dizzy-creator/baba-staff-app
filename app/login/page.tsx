@@ -5,7 +5,6 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import { ui } from "@/lib/styles/ui";
-import { isAdmin } from "@/lib/supabase/auth";
 import { takeAttendanceReturnPath } from "@/lib/auth/attendance-session-transition";
 import { endSessionLogout } from "@/lib/auth/session-logout-fence";
 
@@ -56,7 +55,7 @@ export default function LoginPage() {
             endSessionLogout();
 
             const returnPath = takeAttendanceReturnPath(window.sessionStorage);
-            router.replace(returnPath || (isAdmin(result.user) ? "/admin" : "/inventory"));
+            router.replace(returnPath || "/tables");
         } catch {
             alert(lang === "ko"
                 ? "로그인 요청을 처리하지 못했습니다. 연결 상태를 확인하고 다시 시도해 주세요."

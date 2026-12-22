@@ -1,16 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/language-context";
-import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { readWorkBannerScope } from "@/lib/auth/work-banner-scope";
+import { useTablesReadContext } from "./TablesReadProvider";
 import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { tablesText } from "@/lib/text/tables";
-import type { TableOrder, TableOverview, TableState, TableTile } from "@/lib/sales/table-overview";
+import { tablesHomeText } from "@/lib/text/tables-home";
+import { tableHomeReservations } from "@/lib/sales/table-home-display";
+import type { TableOrder, TableState, TableTile } from "@/lib/sales/table-overview";
 import type { DetailReceipt } from "@/lib/sales/table-detail";
-import { detailTableName, orderElapsedMinutes, paidOrderElapsedMinutes, preferLatestOverview, receiptOrderTimeRange, tablePaymentHistory, verifiedOrderStart, verifiedPaidReferenceTime, verifiedReceiptOrderUsage } from "@/lib/sales/table-detail-display";
+import { detailTableName, orderElapsedMinutes, paidOrderElapsedMinutes, receiptOrderTimeRange, tablePaymentHistory, verifiedOrderStart, verifiedPaidReferenceTime, verifiedReceiptOrderUsage } from "@/lib/sales/table-detail-display";
 import { localizedTableMenuName } from "@/lib/sales/table-menu-display";
-import { detailFailure, heldTableOverview, overviewReadFailed, selectTableDetail, tableDetailEvidenceKey, type DetailFailure, type OverviewHold, type TableDetailResult } from "@/lib/sales/table-detail-refresh";
+import { detailFailure, overviewReadFailed, selectTableDetail, tableDetailEvidenceKey, type DetailFailure, type TableDetailResult } from "@/lib/sales/table-detail-refresh";
 import { cleaningResponseFailure, type CleaningFailure } from "@/lib/sales/table-cleaning-feedback";
 import styles from "./tables.module.css";
 
@@ -29,80 +33,40 @@ const clock = (value: string | null | undefined) => value && Number.isFinite(Dat
 export default function TablesPage() {
   const { lang } = useLanguage();
   const t = tablesText[lang];
+  const home = tablesHomeText[lang];
   const router = useRouter();
-  const scope = useWorkBannerScope();
-  // Last overview built from a successful server read, with the browser time it arrived.
-  const [lastGood, setGood] = useState<(OverviewHold & { scope: string | null }) | null>(null);
-  const good = scope !== null && lastGood?.scope === scope ? lastGood : null;
-  const received = good?.overview ?? null;
-  const [loading, setLoading] = useState(true);
-  // A failed refresh (transport, non-OK or a server "read_failed" overview). The last good board is
-  // held unchanged while its snapshot is within the 10-minute collection validity, then unknown.
-  const [lastFailure, setFailure] = useState<{ at: number; incoming: TableOverview | null; scope: string | null } | null>(null);
-  const failure = scope !== null && lastFailure?.scope === scope ? lastFailure : null;
-  const [holdNow, setHoldNow] = useState(0);
-  const failed = failure !== null;
-  const hold = useMemo(() => failure ? heldTableOverview(good, Math.max(failure.at, holdNow), failure.incoming) : null, [failure, good, holdNow]);
-  const data = hold ? hold.overview : received;
-  const delayed = hold?.delayed ?? null;
+  const { scope, data, loading, failed, delayed, denied, acceptOverview, load: loadOverview,
+    readReservations, reservationRead } = useTablesReadContext();
+  const overviewSettled = !!data || failed;
+  const businessDate = data?.businessDate;
   useEffect(() => {
-    if (!delayed) return;
-    const timer = setTimeout(() => setHoldNow(Date.now()), Math.max(0, delayed.expiresInMs) + 50);
-    return () => clearTimeout(timer);
-  }, [delayed]);
-  const acceptOverview = useCallback((incoming: TableOverview, requestScope: string | null) => setGood(previous => {
-    const next = preferLatestOverview(previous?.scope === requestScope ? previous.overview : null, incoming);
-    return next === incoming ? { overview: incoming, receivedAt: Date.now(), scope: requestScope } : previous;
-  }), []);
+    if (overviewSettled && !denied) void readReservations(false, businessDate).catch(() => undefined);
+  }, [readReservations, businessDate, overviewSettled, denied]);
+  const reservations = data && reservationRead?.state === "ready"
+    ? tableHomeReservations(reservationRead.data, data.businessDate, data.serverNow) : null;
+  const reservationStatus = !reservationRead || reservationRead.state === "loading" ? home.reservationsLoading
+    : reservationRead.state === "failed" ? home.reservationsUnavailable
+    : reservationRead.data.truncated ? home.reservationsLimited
+    : !reservations ? home.reservationsUnavailable
+    : reservationRead.data.items.length === 0 ? home.noRegisteredReservations : home.reservationsChecked;
   const [storedSelection, setSelected] = useState<{ kind: "table" | "order"; id: string; scope: string | null } | null>(null);
-  const selected = scope !== null && storedSelection?.scope === scope ? storedSelection : null;
+  const selected = !denied && scope !== null && storedSelection?.scope === scope ? storedSelection : null;
   const [detailResult, setDetailResult] = useState<TableDetailResult | null>(null);
   const [saveState, setSaveState] = useState<{ id: string; busy: boolean; error: CleaningFailure | null } | null>(null);
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [stateScope, setStateScope] = useState(scope);
   if (stateScope !== scope) {
     setStateScope(scope);
-    setGood(null); setFailure(null); setHoldNow(0); setLoading(scope !== null);
     setSelected(null); setDetailResult(null); setSaveState(null); setDetailRefresh(0);
   }
   const saving = useRef(false);
   const cleaningRequests = useRef(new Map<string, string>());
   const dialog = useRef<HTMLDialogElement>(null);
   const backdropPress = useRef(false);
-  const request = useRef<AbortController | null>(null);
-  const load = useCallback(async (refreshDetail = false) => {
-    if (scope === null || readWorkBannerScope() !== scope) return;
-    request.current?.abort();
-    const controller = new AbortController();
-    request.current = controller;
-    const current = () => !controller.signal.aborted && readWorkBannerScope() === scope;
-    setLoading(true);
-    try {
-      const response = await fetch("/api/tables", { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]) });
-      if (!current()) return;
-      if (response.status === 401 || response.status === 403) {
-        setGood(null); setFailure(null); setSelected(null); router.replace("/login"); return;
-      }
-      const result = await response.json();
-      if (!response.ok || !result.ok || !result.overview || !Number.isFinite(Date.parse(result.overview.serverNow))) throw Error("unavailable");
-      if (current()) {
-        if (overviewReadFailed(result.overview)) { setFailure({ at: Date.now(), incoming: result.overview, scope }); return; }
-        acceptOverview(result.overview, scope); setFailure(null);
-        if (refreshDetail) setDetailRefresh(value => value + 1);
-      }
-    } catch {
-      if (current()) setFailure({ at: Date.now(), incoming: null, scope });
-    } finally {
-      if (current()) setLoading(false);
-    }
-  }, [router, acceptOverview, scope]);
-  useEffect(() => {
-    void load();
-    const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60_000);
-    const visible = () => { if (document.visibilityState === "visible") void load(); };
-    document.addEventListener("visibilitychange", visible);
-    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", visible); request.current?.abort(); };
-  }, [load]);
+  const load = async (refreshDetail = false) => {
+    if (refreshDetail) void readReservations(true, data?.businessDate).catch(() => undefined);
+    if (await loadOverview() && refreshDetail) setDetailRefresh(value => value + 1);
+  };
   useEffect(() => {
     const el = dialog.current;
     if (!selected || !el) return;
@@ -157,6 +121,7 @@ export default function TablesPage() {
   const detailFailed = selected?.kind === "table" && !!detailResult?.failed;
   const detailFresh = presentation.fresh;
   const tile = presentation.tile;
+  const nextReservation = tile ? reservations?.byTable.get(tile.id) : null;
   const unlinked = selected?.kind === "order" ? data?.unlinked.find(item => item.id === selected.id) : null;
   const detailOrders = tile?.orders ?? (unlinked ? [unlinked] : []);
   const currentOrders = detailOrders.filter(order => order.verifiedOpen);
@@ -236,7 +201,7 @@ export default function TablesPage() {
       }
       setDetailResult(previous => previous?.detail?.table.id === id ? { ...previous, pending: true } : previous);
       if (result.overview) {
-        if (!overviewReadFailed(result.overview)) { acceptOverview(result.overview, scope); setFailure(null); }
+        if (!overviewReadFailed(result.overview)) acceptOverview(result.overview, scope);
         setSaveState({ id, busy: false, error: null });
       } else if (result.saved === true && result.refreshRequired) {
         setSaveState({ id, busy: false, error: { kind: "saved_refresh", code: "CLEANING_SAVED_REFRESH_REQUIRED", stage: "reload" } });
@@ -353,12 +318,20 @@ export default function TablesPage() {
     {boardNotice ? <div className={styles.overviewNotice}>{boardNotice}</div> : null}
     {data && data.summary.paidCumulative == null && !normalWaiting ? <p className={styles.cumulativeReview}>{t.paidCumulativeReview}</p> : null}
     <div className={styles.statusRow}>
-      <div className={styles.legend}>{(["occupied", "paid", "reserved"] as const).map(state => <span key={state}
-        title={state === "paid" ? t.completionEvidence : t[state]}>
+      <div className={styles.legend}>{(["idle", "occupied", "paid", "unknown", "reserved"] as const).map(state => <span key={state}
+        title={state === "paid" ? t.completionEvidence : state === "idle" ? t.noOrders : t[state]}>
         <i className={cx(styles.swatch, stateClass[state])} aria-hidden="true" />
         <span aria-hidden="true">{t.legendLabels[state]}</span>
-        <span className={styles.srOnly}>{t[state]}{state === "paid" ? ` · ${t.completionEvidence}` : ""}</span>
+        <span className={styles.srOnly}>{state === "idle" ? t.noOrders : state === "paid" ? t.completionEvidence : t[state]}</span>
       </span>)}</div>
+      <details className={styles.statusNotice}><summary>{t.statusInfo}</summary>
+        <div className={styles.statusDetails}><p>{t.noOrders}</p><p>{t.completionEvidence}</p></div>
+      </details>
+    </div>
+    <div className={styles.reservationStatus}>
+      <p>{reservationStatus}{reservations && reservationRead?.state === "ready" ? ` · ${clock(new Date(reservationRead.receivedAt).toISOString())}` : ""}
+        {reservations?.review ? ` · ${home.reservationsReview(reservations.review)}` : ""}<br />{home.reservationSource}</p>
+      <Link href="/tables/reservations" prefetch={false}>{home.reservationLink}</Link>
     </div>
     {data ? <div className={styles.areas}>{areas.map(area => {
       const areaTables = data?.tables.filter(item => item.area === area) ?? [];
@@ -369,15 +342,19 @@ export default function TablesPage() {
         const paidAt = data ? verifiedPaidReferenceTime(item, data.snapshotAt, data.serverNow, data.snapshotStatus, data.businessDate) : null;
         const confirming = item.state === "unknown" && !!item.paymentPending && data?.snapshotStatus === "ok";
         const mergeLabel = mergeText(item, data?.snapshotStatus);
+        const reservation = reservations?.byTable.get(item.id);
         return <button key={item.id}
         className={cx(styles.tile, stateClass[item.state], selected?.kind === "table" && selected.id === item.id && styles.selected)}
-        aria-label={`${item.name} · ${areaName(item.area)} · ${confirming ? t.paymentPending : t[item.state]}${mergeLabel ? ` · ${mergeLabel}` : ""}${start ? ` · ${t.started} ${clock(start)}` : ""}${paidAt ? ` · ${t.receiptBasis} ${clock(paidAt)}` : ""}`} aria-haspopup="dialog"
+        aria-label={`${item.name} · ${areaName(item.area)} · ${confirming ? t.paymentPending : t[item.state]}${mergeLabel ? ` · ${mergeLabel}` : ""}${start ? ` · ${t.started} ${clock(start)}` : ""}${paidAt ? ` · ${t.receiptBasis} ${clock(paidAt)}` : ""}${reservation ? ` · ${home.nextReservation} ${clock(reservation.reservedAt)}` : ""}`} aria-haspopup="dialog"
         onClick={() => { setDetailResult(null); setSelected({ kind: "table", id: item.id, scope }); }}>
         <strong>{item.name}</strong>
         {confirming ? <span className={styles.tileStart}>{t.paymentPending}</span> : null}
         {mergeLabel ? <span className={styles.tileStart}><span aria-hidden="true">🔗</span> {mergeLabel}</span> : null}
         {start ? <time className={styles.tileStart} dateTime={start} title={t.orderStartedHint}><span aria-hidden="true">🕒</span> {clock(start)}</time> : null}
         {paidAt ? <time className={cx(styles.tileStart, styles.tilePaidTime)} dateTime={paidAt} title={t.receiptBasis}><span aria-hidden="true">🕒</span> {clock(paidAt)}</time> : null}
+        {reservation && (confirming || mergeLabel || start || paidAt
+          ? <span className={styles.reservationDot} aria-hidden="true" />
+          : <time className={styles.reservationTime} dateTime={reservation.reservedAt}>{clock(reservation.reservedAt)}</time>)}
       </button>; })}</div>
       {!areaTables.length ? <p className={styles.muted}>{t.noArea}</p> : null}
     </section>; })}</div> : null}
@@ -423,6 +400,12 @@ export default function TablesPage() {
       {cleaningFailure?.kind === "saved_refresh" ? <p role="status" className={styles.muted}>{t.cleanSavedRefresh}</p> : null}
       {tile?.paymentObservation?.expired && snapshotStatus === "ok" ? <p className={styles.paymentSafety}>{t.automaticallyRetired}</p> : null}
       {tile?.merge && snapshotStatus === "ok" ? <p className={styles.paymentSafety}>🔗 {mergeText(tile, snapshotStatus)} · {t.mergedTables}: {[tile.name, ...tile.merge.tables].join(", ")} · {t.mergeSafety}</p> : null}
+      {tile ? <section className={styles.reservationStatus} aria-label={home.nextReservation}>
+        {nextReservation ? <p><strong>{home.nextReservation}</strong> · <time dateTime={nextReservation.reservedAt}>{clock(nextReservation.reservedAt)}</time>
+          {" · "}{home.party(nextReservation.partySize)}{nextReservation.count > 1 ? ` · ${home.more(nextReservation.count - 1)}` : ""}</p>
+          : <p>{reservations ? home.noAssignedReservation : reservationStatus}</p>}
+        <Link href="/tables/reservations" prefetch={false}>{home.reservationLink}</Link>
+      </section> : null}
       {detailWaiting ? <p role="status" className={cx(styles.emptyOrder, styles.idleEmpty)}><span aria-hidden="true">🕒</span><span>{waitingMessage}</span></p>
         : tile?.state === "idle" && snapshotStatus === "ok" ? <p className={cx(styles.emptyOrder, styles.idleEmpty)} title={t.noOrders}>
         <span aria-hidden="true">🍽️</span><span>{t.noCurrentOrders}</span></p>

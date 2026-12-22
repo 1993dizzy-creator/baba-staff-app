@@ -12,37 +12,46 @@ import ReservationDetail from "@/components/reservations/ReservationDetail";
 import ReservationInbox from "@/components/reservations/ReservationInbox";
 import { reservationRequest, ReservationRequestError, errorText } from "@/components/reservations/client";
 import styles from "@/components/reservations/reservations.module.css";
+import { useTablesReadContext } from "../TablesReadProvider";
 
 type Modal = { kind: "detail"; id: number; partial?: boolean } | { kind: "form"; existing?: Reservation; sourceInboxId?: number };
 export default function ReservationsPage() {
+  const { scope } = useTablesReadContext();
+  return scope === null ? null : <ReservationsContent key={scope} />;
+}
+
+function ReservationsContent() {
   const { lang } = useLanguage(); const t = reservationText[lang]; const router = useRouter();
+  const { scope, readReservations } = useTablesReadContext();
   const [tab, setTab] = useState<"today" | "inbox" | "schedule">("today");
   const [today, setToday] = useState(() => getBusinessDate());
   const [month, setMonth] = useState(() => getBusinessDate().slice(0, 7));
   const [view, setView] = useState<"calendar" | "list">("calendar"), [day, setDay] = useState<string | null>(null);
   const [status, setStatus] = useState("");
-  const [data, setData] = useState<ReservationList | null>(null), [modal, setModal] = useState<Modal | null>(null);
+  const [data, setData] = useState<ReservationList | null>(null);
+  const [modal, setModal] = useState<Modal | null>(null);
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
   const request = useRef<AbortController | null>(null), lock = useRef(false);
   const calendarWindow = monthWindow(month);
   const unauthorized = useCallback(() => { setData(null); setModal(null); router.replace("/login"); }, [router]);
-  const load = useCallback(async () => {
+  const load = useCallback(async (force = true) => {
+    if (scope === null) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
     setLoading(true); setError("");
     try {
       const range = tab === "schedule" ? monthWindow(month) : null;
       const query = range ? `?from=${range.from}&to=${range.to}&status=${status}` : "";
-      const result = await reservationRequest<ReservationList>(query, { signal: controller.signal });
+      const result = range ? await reservationRequest<ReservationList>(query, { signal: controller.signal }) : await readReservations(force);
       if (!controller.signal.aborted) { setData(result); setToday(result.today); }
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ReservationRequestError && e.status === 401) unauthorized();
       else { setData(null); setModal(null); setError(errorText(e, t)); }
     } finally { if (!controller.signal.aborted) setLoading(false); }
-  }, [tab, month, status, t, unauthorized]);
+  }, [tab, month, status, t, unauthorized, readReservations, scope]);
   useEffect(() => {
-    void load(); const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60000);
+    void load(false); const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60000);
     return () => { request.current?.abort(); clearInterval(timer); };
   }, [load]);
   const select = (id: number) => setModal({ kind: "detail", id });

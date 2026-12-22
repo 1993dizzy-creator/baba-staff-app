@@ -7,6 +7,8 @@ import * as React from 'react';
 import * as jsx from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { tablesText } from '../lib/text/tables.ts';
+import { tablesHomeText } from '../lib/text/tables-home.ts';
+import * as tableHome from '../lib/sales/table-home-display.ts';
 import * as detailDisplay from '../lib/sales/table-detail-display.ts';
 import * as menuDisplay from '../lib/sales/table-menu-display.ts';
 import * as refreshDisplay from '../lib/sales/table-detail-refresh.ts';
@@ -22,18 +24,24 @@ function render(data, lang, { failed=false, loading=false, selected=null, detail
   // Cross-response mismatches and races are tested in tables-detail-refresh/production-fixes.
   if(detail)data={...data,tables:data.tables.map(tile=>tile.id===detail.table.id?detail.table:tile)};
   let hook=0;
-  // Page state order: last good overview (+ arrival time), loading, refresh failure, hold clock, selection, detail.
+  // The provider owns overview and refresh state; the page owns selection and detail.
   // failed=true: a failure long past the 10-minute validity (every table unknown, as before the hold).
   // held={elapsedMs}: a refresh failure that long after the last good overview arrived.
   const refreshFailure=held?{at:held.elapsedMs,incoming:held.incoming??null}:failed?{at:Number.MAX_SAFE_INTEGER,incoming:null}:null;
-  const states=[data?{overview:data,receivedAt:0,scope:sourceScope}:null,loading,refreshFailure?{...refreshFailure,scope:sourceScope}:null,0,
-    selected?{...selected,scope:sourceScope}:null,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null,
+  const fresh = data && sourceScope === bannerScope ? {overview:data,receivedAt:0} : null;
+  const hold = refreshFailure && sourceScope === bannerScope
+    ? refreshDisplay.heldTableOverview(fresh, refreshFailure.at, refreshFailure.incoming) : null;
+  const states=[selected?{...selected,scope:sourceScope}:null,detail||detailFailed?{key:refreshDisplay.tableDetailEvidenceKey(data,selected.id),detail,failed:detailFailed,failure}:null,
     null,0,bannerScope], mod={exports:{}};
   const deps={
     ...bannerModules,
     react:{...React,useState:()=>[states[hook++],()=>{}],useEffect(){},useCallback:fn=>fn,useRef:()=>({current:null})},
     'react/jsx-runtime':jsx,'next/navigation':{useRouter:()=>({replace(){}})},
+    'next/link':{__esModule:true,default:({prefetch,...props})=>jsx.jsx('a',props)},
     '@/lib/language-context':{useLanguage:()=>({lang})}, '@/lib/text/tables':{tablesText},
+    '@/lib/text/tables-home':{tablesHomeText}, '@/lib/sales/table-home-display':tableHome,
+    './TablesReadProvider':{useTablesReadContext:()=>({scope:bannerScope,data:hold ? hold.overview : fresh?.overview,
+      failed:!!hold,loading,delayed:hold?.delayed,readReservations(){},reservationRead:null})},
     '@/lib/sales/table-detail-display':detailDisplay,
     '@/lib/sales/table-menu-display':menuDisplay,
     '@/lib/sales/table-detail-refresh':refreshDisplay,
@@ -123,10 +131,10 @@ for(const lang of ['ko','vi']){
   const html=render(overview({catalog:babaTableCatalog(),orders:[]}),lang),t=tablesText[lang];
   assert.ok(!html.includes('class="question"'));assert.ok(!html.includes('class="tile unknown"'));
   assert.ok(html.includes(`aria-label="BAR11 \u00b7 BAR \u00b7 ${t.idle}"`));
-  assert.ok(!html.includes(t.pendingVerification));assert.ok(!html.includes('statusNotice'));
+  assert.ok(!html.includes(t.pendingVerification));assert.ok(html.includes('statusNotice'));
   assert.ok(!html.includes('class="diagnostic"'));
   const legend=html.match(/<div class="legend">(.*?)<\/div>/s)[1];
-  assert.deepEqual([...legend.matchAll(/<i class="([^"]*)"/g)].map(m=>m[1]),['swatch occupied','swatch paid','swatch reserved']);
+  assert.deepEqual([...legend.matchAll(/<i class="([^"]*)"/g)].map(m=>m[1]),['swatch','swatch occupied','swatch paid','swatch unknown','swatch reserved']);
  });
 
  test(`${lang}: failures remain visible and missing counts are never replaced by zero`,()=>{

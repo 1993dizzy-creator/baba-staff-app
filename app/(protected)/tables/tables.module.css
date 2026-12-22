@@ -48,6 +48,14 @@
 .tileStart { font-size:10px; line-height:14px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .tileStart span { font-size:9px; }
 .tilePaidTime { color:#b91c1c; }
+.reservationTime { color:#6b21a8; font-size:10px; line-height:14px; font-weight:700; }
+.reservationDot { position:absolute; inset:2px 3px auto auto; width:6px; height:6px; border-radius:50%; background:#7e22ce; }
+.reservationStatus { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:4px; color:#4b5563; font-size:11px; line-height:1.4; }
+.reservationStatus p { margin:0; }
+.reservationStatus a { display:inline-flex; flex-shrink:0; min-height:44px; align-items:center; padding:0 4px; color:#6b21a8; }
+.sharedOrderLine { display:flex; justify-content:space-between; align-items:baseline; gap:10px; padding:5px 8px; }
+.sharedOrderLine span { min-width:0; overflow-wrap:anywhere; }
+.sharedOrderLine small { display:block; color:#4b5563; }
 /* Four BAR columns on narrow phones preserve touch targets and two-line labels. */
 @media(max-width:359px) { .barTiles { grid-template-columns:repeat(4,minmax(0,72px)); } }
 .barTiles .tile { padding-inline:1px; }
