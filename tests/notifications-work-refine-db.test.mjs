@@ -43,13 +43,13 @@ async function purchase(db, id, { party = 11, partner = party, ago = DAY + 10, b
   } finally { await db.exec('set session_replication_role = origin'); }
 }
 let payment = 500000;
-async function pay(db, payable, amount, { type = 'payable_payment', status = 'confirmed' } = {}) {
+async function pay(db, payable, amount, { type = 'payable_payment', status = 'confirmed', ago = 0 } = {}) {
   payment += 1;
   await db.exec('set session_replication_role = replica');
   try {
     await db.query(`insert into ledger_transactions(id,operation_id,type,occurred_at,business_date,amount,status,created_by,confirmed_by)
       overriding system value values ($1,gen_random_uuid(),$3,now(),'2026-12-20',$2,$4,1,1)`, [payment, amount, type, status]);
-    await db.query('insert into ledger_payable_allocations(payable_id,payment_transaction_id,allocated_amount) values ($1,$2,$3)', [payable, payment, amount]);
+    await db.query('insert into ledger_payable_allocations(payable_id,payment_transaction_id,allocated_amount,created_at) values ($1,$2,$3,now() - make_interval(mins => $4))', [payable, payment, amount, ago]);
     await db.query(`update ledger_payables p set status = case when a.paid >= p.original_amount then 'paid' else 'partially_paid' end, updated_at = now()
       from (select sum(allocated_amount) paid from ledger_payable_allocations where payable_id = $1) a where p.id = $1`, [payable]);
   } finally { await db.exec('set session_replication_role = origin'); }
@@ -203,7 +203,7 @@ test('C. one notification per supplier: grouping, partial payment, resolve and t
     assert.equal(event.title_ko, '거래처 결제 확인 필요');
     assert.equal(event.body_ko, 'OK FOOD · 알림 시 3건 · 잔액 3,270,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.');
     assert.equal(event.body_vi, 'OK FOOD · Lúc báo 3 phiếu · nợ 3,270,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.');
-    assert.equal(event.href, '/admin/ledger/payables?month=2026-12');
+    assert.equal(event.href, '/admin/ledger/payables', 'opens on the current month');
     const { received } = await one(db, "select created_at + interval '24 hours' received from inventory_logs where id = 700");
     assert.equal(+event.occurred_at, +received, 'fact time = the first item reaching 24 hours');
     assert.equal((await deliveries(db)).length, 1);
@@ -234,13 +234,111 @@ test('C. one notification per supplier: grouping, partial payment, resolve and t
     assert.deepEqual((await events(db)).map(e => [e.status, e.dedupe_key]), [['resolved', 'work:11:1'], ['open', 'work:11:2']]);
     assert.equal((await deliveries(db)).length, 2);
     // Paid and the next one due between two sweeps: the round ends and a new one starts.
-    await pay(db, 704, 100000); await purchase(db, 705, { ago: DAY + 1 });
+    await db.exec("update inventory_logs set created_at = created_at - interval '20 minutes' where id = 704");
+    await pay(db, 704, 100000, { ago: 10 }); await purchase(db, 705, { ago: DAY + 1 });
     const next = await sync(db, 11);
     assert.deepEqual([next.previous.status, next.status], ['resolved', 'created']);
     // Cancelled or corrected through the purchase itself.
     await cancel(db, 705);
     const log = await call(db, 'notification_work_sync_targets_v1', 'purchase_log', [705]);
     assert.equal(log.results.find(r => r.type === PAY).sync.results[0].status, 'resolved');
+  } finally { await db.close(); }
+});
+
+/** The production cancellation: the booking stays confirmed, a reversal is recorded, its payable is cancelled. */
+const reverse = async (db, id, ago) => {
+  await db.exec('set session_replication_role = replica');
+  await db.query(`insert into ledger_transactions(id,operation_id,type,occurred_at,business_date,recognition_month,category_id,amount,status,source_type,source_key,correction_of_id,created_at,created_by,confirmed_by,economic_effect_sign)
+    overriding system value values ($1::bigint+300000,gen_random_uuid(),'expense',now(),'2026-12-19','2026-12-01',1,1,'confirmed','inventory_purchase_reversal','rev:'||($1::bigint)::text,$1,now() - make_interval(mins => $2),1,1,-1)`, [id, ago]);
+  await db.query("update ledger_payables set status='cancelled', updated_at=now() - make_interval(mins => $2) where id=$1", [id, ago]);
+  await db.exec('set session_replication_role = origin');
+};
+
+test('FIX-B. the round continues or ends by the recorded settlement time, not by the sweep time', async t => {
+  // 700 became due 50 minutes ago and was notified; no sweep ran until 700 was settled and 701 was due.
+  const settled = [
+    ['paid after 701 became due', 20, db => pay(db, 700, 100000, { ago: 10 }), 'continues'],
+    ['paid before 701 became due', 20, db => pay(db, 700, 100000, { ago: 30 }), 'new'],
+    ['last partial payment decides', 20, async db => { await pay(db, 700, 40000, { ago: 40 }); await pay(db, 700, 60000, { ago: 5 }); }, 'continues'],
+    ['reversed before 701 became due', 20, db => reverse(db, 700, 30), 'new'],
+    ['reversed after 701 became due', 20, db => reverse(db, 700, 10), 'continues'],
+    ['cancelled without a recorded time', 20, db => cancel(db, 700), 'continues'],
+    ['paid status whose payments do not prove it', 20, async db => { await pay(db, 700, 100000, { ago: 30 });
+      await db.exec("set session_replication_role = replica; update ledger_payable_allocations set allocated_amount = 1; set session_replication_role = origin"); }, 'continues'],
+    // 702 was due from 40 and paid 10 minutes ago, never seen by a sweep: it bridges 700 and 701.
+    ['bridged by a settled purchase no sweep saw', 20, async db => { await pay(db, 700, 100000, { ago: 30 });
+      await purchase(db, 702, { ago: DAY + 40 }); await pay(db, 702, 100000, { ago: 10 }); }, 'continues'],
+    ['an unseen purchase settled before 701 bridges nothing', 20, async db => { await pay(db, 700, 100000, { ago: 30 });
+      await purchase(db, 702, { ago: DAY + 40 }); await pay(db, 702, 100000, { ago: 25 }); }, 'new'],
+  ];
+  for (const [name, due, settle, expected] of settled) await t.test(name, async () => {
+    const db = await refineFixture();
+    try {
+      await on(db, PAY, { push: true }); await subscribe(db, OWNER, '1');
+      await purchase(db, 700, { ago: DAY + 50 });
+      assert.equal((await sync(db, 11)).status, 'created');
+      const [first] = await events(db);
+      await settle(db);
+      await purchase(db, 701, { ago: DAY + due, amount: 70000 });
+      const result = await sync(db, 11);
+      const now = await events(db);
+      if (expected === 'continues') {
+        assert.deepEqual([result.status, result.previous], ['observed', undefined]);
+        assert.deepEqual(now, [first], 'same notification, count and amount as when notified');
+        assert.equal((await deliveries(db)).length, 1, 'no second push');
+        assert.equal((await items(db)).find(i => i.log === 701).generation, 1);
+        await pay(db, 701, 70000);
+        assert.equal((await sync(db, 11)).status, 'resolved');
+      } else {
+        assert.deepEqual([result.previous.status, result.status], ['resolved', 'created']);
+        assert.deepEqual(now.map(e => [e.status, e.dedupe_key]), [['resolved', 'work:11:1'], ['open', 'work:11:2']]);
+        assert.match(now[1].body_ko, /알림 시 1건 · 잔액 70,000₫/);
+        assert.equal((await deliveries(db)).length, 2);
+      }
+      assert.equal((await sync(db, 11)).status, expected === 'continues' ? 'obsolete' : 'observed');
+    } finally { await db.close(); }
+  });
+  await t.test('an excluded leftover neither continues the round nor starts one', async () => {
+    const db = await refineFixture();
+    try {
+      await on(db, PAY, { push: true }); await age(db, PAY, '60 minutes');
+      await purchase(db, 700, { ago: DAY + 50 });
+      assert.equal((await sync(db, 11)).status, 'created');
+      await pay(db, 700, 100000, { ago: 10 });
+      await purchase(db, 701, { ago: 3 * DAY });
+      assert.equal((await sync(db, 11)).status, 'resolved');
+      assert.equal((await items(db)).find(i => i.log === 701)?.generation, null);
+      assert.equal((await events(db)).length, 1);
+    } finally { await db.close(); }
+  });
+  await t.test('a new round later than one hour is in-app only', async () => {
+    const db = await refineFixture();
+    try {
+      await on(db, PAY, { push: true }); await subscribe(db, OWNER, '1');
+      await purchase(db, 700, { ago: DAY + 300 });
+      assert.equal((await sync(db, 11)).status, 'created');
+      await pay(db, 700, 100000, { ago: 200 });
+      await purchase(db, 701, { ago: DAY + 90 });
+      assert.equal((await sync(db, 11)).status, 'created');
+      assert.deepEqual(await deliveries(db), []);
+    } finally { await db.close(); }
+  });
+});
+
+test('FIX-C. month boundary: the November notification still leads to the December purchase that is left', async () => {
+  const db = await refineFixture();
+  try {
+    await on(db, PAY);
+    await purchase(db, 700, { ago: DAY + 50 });
+    await db.exec("set session_replication_role = replica; update ledger_transactions set business_date='2026-11-30' where id=700; set session_replication_role = origin");
+    assert.equal((await sync(db, 11)).status, 'created');
+    const [before] = await events(db);
+    await purchase(db, 701, { ago: DAY + 20 });
+    assert.equal((await sync(db, 11)).status, 'observed');
+    await pay(db, 700, 100000);
+    assert.equal((await sync(db, 11)).status, 'observed', 'only the December purchase is left');
+    assert.deepEqual(await events(db), [before], 'no new event; history unchanged');
+    assert.equal(before.href, '/admin/ledger/payables');
   } finally { await db.close(); }
 });
 
@@ -407,10 +505,43 @@ test('B. supplier registration push: ON when it occurred and since; resolve, ign
     assert.equal((await call(db, 'supplier_alias_notification_sync_v1', id, Number((await one(db, "select split_part(dedupe_key,':',3) g from notification_private.notifications where id=$1", [created.id])).g), Number(created.id))).status, 'resolved');
     await reset();
 
+    // FIX-D. The receipt behind it is corrected away after the event was queued: stopped at claim, or right
+    // before the send when it was already claimed. Another receipt of this occurrence keeps it.
+    const correct = async (root, quantity, supplier) => { log += 1; await db.query(`insert into inventory_logs(id,item_id,item_name,unit,change_quantity,new_purchase_price,new_supplier,prev_supplier,business_date,source,reason,correction_of_inventory_log_id)
+      values($1,1,'QA','can',$3,20000,$4,(select new_supplier from inventory_logs where id=$2),'2026-10-11','quick_save','purchase',$2)`, [log, root, quantity, supplier]); };
+    for (const claimed of [false, true]) for (const [mark, quantity, supplier] of [['Cancelled', -1, null], ['Renamed', 0, 'QA Someone Else']]) {
+      const name = `QA ${mark} ${claimed}`;
+      id = await occur(name); const root = log;
+      assert.equal((await aliasSync(id)).status, 'created');
+      const [first] = claimed ? (await claim()).items : [];
+      if (claimed) assert.deepEqual(await ready(first), [true, true]);
+      if (supplier) await aliasId(supplier);
+      await correct(root, quantity, supplier ?? name);
+      if (claimed) assert.equal((await ready(first))[1], false, name);
+      else assert.deepEqual((await claim()).items, [], name);
+      await reset();
+    }
+    id = await occur('QA Two Receipts');
+    const root = log;
+    await receive('QA Two Receipts');
+    assert.equal((await aliasSync(id)).status, 'created');
+    await correct(root, -1, 'QA Two Receipts');
+    [item] = (await claim()).items;
+    assert.deepEqual(await ready(item), [true, true], 'the second receipt is still valid');
+    // Unknown occurrence evidence.
+    await db.query('update notification_private.supplier_alias_capture set unknown = true where alias_id=$1', [id]);
+    assert.equal((await ready(item))[1], false);
+    await reset();
+    id = await occur('QA Both Again'); await aliasSync(id); await reset();
+    assert.equal((await review(id, 'ignore')).status, 'reviewed');
+    await call(db, 'supplier_alias_notification_sync_v1', id, Number((await one(db, "select split_part(dedupe_key,':',3) g from notification_private.notifications where subject_id=$1::text", [String(id)])).g), (await events(db, ALIAS)).at(-1).id);
+
     // Reopened: a new occurrence with its own push.
     assert.equal((await review(id, 'reopen')).status, 'reviewed');
     assert.equal((await aliasSync(id)).status, 'created');
     assert.equal((await deliveries(db)).length, 1);
+    assert.equal((await work(id)).log_id, null, 'explicit reopening needs no receipt');
+    assert.equal((await one(db, 'select notification_private.supplier_alias_push_current(n.dedupe_key,n.subject_id,n.occurred_at) ok from notification_private.notifications n where n.type_code=$1 order by n.id desc limit 1', [ALIAS])).ok, true);
     // Push OFF -> ON while it waits: not sent (in-app stays).
     await policy(db, ALIAS); await policy(db, ALIAS, { push: true });
     assert.deepEqual((await claim()).items, []);

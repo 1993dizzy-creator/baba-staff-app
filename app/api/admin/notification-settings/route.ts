@@ -1,7 +1,7 @@
 import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse } from "@/lib/notifications/server";
 import { isValidRules, recipientRulesKey } from "@/lib/notifications/rules";
-import { isNotificationTypeCode, isRetiredNotification } from "@/lib/notifications/types";
-import type { NotificationTypePolicy } from "@/lib/notifications/types";
+import { isNotificationActivationReady, isNotificationTypeCode, isRetiredNotification, SUPPLIER_PAYMENT_NOTIFICATION_TYPE } from "@/lib/notifications/types";
+import type { NotificationPushScopes, NotificationTypePolicy } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
 
@@ -9,11 +9,11 @@ export const dynamic = "force-dynamic";
 const notRetired = <T,>(code: (entry: T) => string) => (entry: T) => !isRetiredNotification(code(entry));
 
 type ScopeOutcome = Awaited<ReturnType<typeof notificationRpc.pushScopeList>>;
-function pushScopesPayload(outcome: ScopeOutcome) {
+function pushScopesPayload(outcome: ScopeOutcome): NotificationPushScopes {
   if (outcome.kind === "missing") return { available: false, reason: "not_installed" };
   if (outcome.kind !== "ok" || outcome.data.status !== "ok" || !Array.isArray(outcome.data.scopes)
     || !Array.isArray(outcome.data.typeAreas)) return { available: false, reason: "failed" };
-  return { available: true, scopes: outcome.data.scopes, typeAreas: outcome.data.typeAreas.filter(notRetired((entry: { typeCode: string }) => entry.typeCode)), audit: outcome.data.audit ?? [] };
+  return { available: true, scopes: outcome.data.scopes, typeAreas: outcome.data.typeAreas.filter(notRetired((entry: { typeCode: string }) => entry.typeCode)), audit: Array.isArray(outcome.data.audit) ? outcome.data.audit : [] };
 }
 
 // Owner/master only (checked here and again inside the RPC from users.role).
@@ -65,6 +65,11 @@ export async function PUT(request: Request) {
       && (body.pushEnabled === undefined || body.pushEnabled === current.pushEnabled)
       && recipientRulesKey(current.rules) === recipientRulesKey(body.rules)) {
       return notificationJson({ ok: true, available: true, revision: current.revision, rules: current.rules, changed: false });
+    }
+    // Saved as ON only with its rule installed (checked in the DB now, for this type only). OFF always works.
+    if (body.typeCode === SUPPLIER_PAYMENT_NOTIFICATION_TYPE && body.enabled
+      && !isNotificationActivationReady(body.typeCode, pushScopesPayload(await notificationRpc.pushScopeList(auth.actor.id)))) {
+      return notificationJson({ ok: false, code: "NOTIFICATIONS_DB_PENDING" }, 503);
     }
     const outcome = await notificationRpc.policyUpdate(auth.actor.id, body.typeCode, body.expectedRevision as number,
       { enabled: body.enabled, inAppEnabled: body.inAppEnabled, rules: body.rules,

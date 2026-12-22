@@ -15,7 +15,7 @@ import {
   previewRecipients,
   recipientRulesKey,
 } from "@/lib/notifications/rules";
-import { configuredPushCounts, isPushChannelReady, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
+import { configuredPushCounts, isNotificationActivationReady, isPushChannelReady, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
   NotificationPushScope,
@@ -408,6 +408,8 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const message = messages[type.code];
         const dirty = !sameSettings(draft, saved[type.code]);
         const locked = saving === type.code;
+        // Its rule is not installed (or could not be read): it cannot be turned ON, only OFF.
+        const activationBlocked = !isNotificationActivationReady(type.code, pushScopes);
         const open = openTypes.has(type.code);
         const peopleOpen = openPeople.has(type.code);
         const helpOpen = openHelp.has(type.code);
@@ -473,12 +475,12 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                   <span style={styles.summary} data-testid="notification-summary">
                     {conditionText}
                     <span style={styles.summaryCount}> · {t.recipientsCount.replace("{n}", String(recipientCount))}</span>
-                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective">{inAppDelivery} · {delivery}</span> : null}
+                    {!open ? <span style={styles.delivery} data-testid="notification-push-effective">{activationBlocked ? t.activationPending : `${inAppDelivery} · ${delivery}`}</span> : null}
                   </span>
                 </span>
                 <span style={styles.headerChevron}><ChevronIcon open={open} /></span>
               </button>
-              <NotificationSwitch on={draft.enabled} aria-label={t.enabled} disabled={locked}
+              <NotificationSwitch on={draft.enabled} aria-label={t.enabled} disabled={locked || (activationBlocked && !draft.enabled)}
                 onClick={() => update(type.code, (d) => ({ ...d, enabled: !d.enabled }))} />
             </div>
 
@@ -489,6 +491,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                   <p style={styles.help}>{t.typeTriggers[type.code]}</p>
                 </Section> : null}
                 <Section title={t.channels}>
+                  {activationBlocked ? <p style={styles.help} data-testid="notification-activation-pending">{t.activationPending}</p> : null}
                   {/* The switches show what this type would actually do: a type that is OFF greys both
                       channels out (display only — the stored channel values are kept and come back when the
                       type is turned ON again). */}
@@ -506,7 +509,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                           onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
                         <span style={draft.enabled ? undefined : styles.channelOff}>{t.push}</span>
                       </div>
-                    ) : (
+                    ) : activationBlocked ? null : (
                       <span style={styles.help}>{scopeReadFailed ? t.pushUnknown : t.pushPending}</span>
                     )}
                   </div>
@@ -703,7 +706,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                       {t.discard}
                     </button>
                   ) : null}
-                  <button type="button" style={styles.primary} disabled={busy || saveBlocked || !dirty || draft.baseRevision !== saved[type.code]?.baseRevision} onClick={() => void persist({ kind: "type", code: type.code, draft })}>
+                  <button type="button" style={styles.primary} disabled={busy || saveBlocked || !dirty || (activationBlocked && draft.enabled) || draft.baseRevision !== saved[type.code]?.baseRevision} onClick={() => void persist({ kind: "type", code: type.code, draft })}>
                     {saving === type.code ? t.saving : t.save}
                   </button>
                 </span>

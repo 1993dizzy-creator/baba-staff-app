@@ -47,6 +47,45 @@ test("settings: supplier push is saved through the DB contract; the retired type
   assert.equal(calls[2][3].pushEnabled,true);
 });
 
+test("settings: the supplier payment type is turned ON only with its new rule installed; OFF and other types always save", async () => {
+  const calls=[], reads=[];
+  let scopes, enabled=false;
+  const payment=types.SUPPLIER_PAYMENT_NOTIFICATION_TYPE, other="ledger.inventory_projection_failed";
+  const route=loadTs("app/api/admin/notification-settings/route.ts",{
+    "@/lib/notifications/types":types,
+    "@/lib/notifications/rules":rules,
+    "@/lib/notifications/server":{
+      notificationJson:(body,status)=>Response.json(body,{status}),
+      requireNotificationActor:async()=>({actor:{id:2}}),
+      notificationRpc:{
+        policyList:async()=>({kind:"ok",data:{status:"ok",types:[payment,other,typeCode].map(code=>({
+          code,revision:1,enabled,inAppEnabled:true,pushEnabled:false,rules:{groups:[],userIds:[]},
+        }))}}),
+        policyUpdate:async(...args)=>{calls.push(args);return {kind:"ok",data:{revision:2}};},
+        pushScopeList:async()=>{reads.push(1);return scopes;},
+      },
+      rpcResponse:(out,map)=>Response.json(map(out.data)),
+    },
+  });
+  const send=async(code,on,extra={})=>{const response=await route.PUT(new Request("https://offline.invalid/api/admin/notification-settings",{
+    method:"PUT",body:JSON.stringify({typeCode:code,expectedRevision:1,enabled:on,inAppEnabled:true,rules:{groups:[],userIds:[2]},...extra}),
+  }));return [response.status,(await response.json()).code];};
+  const list=typeAreas=>({kind:"ok",data:{status:"ok",scopes:[],audit:[],typeAreas}});
+  const before=[list([]),list([{typeCode:payment,areaCode:null}]),{kind:"missing"},{kind:"failed"},{kind:"ok",data:{status:"forbidden"}}];
+  for (scopes of before) for (enabled of [false,true]) {
+    calls.length=0;
+    assert.deepEqual(await send(payment,true),[503,"NOTIFICATIONS_DB_PENDING"]);
+    assert.deepEqual(await send(payment,true,{pushEnabled:true}),[503,"NOTIFICATIONS_DB_PENDING"]);
+    assert.deepEqual(calls,[],"never reaches the policy");
+    reads.length=0;
+    for (const [code,on] of [[payment,false],[other,true],[typeCode,true]]) assert.deepEqual(await send(code,on),[200,undefined]);
+    assert.deepEqual([calls.length,reads.length],[3,0],"no extra read for OFF or for other types");
+  }
+  enabled=false; scopes=list([{typeCode:payment,areaCode:"PARTNER"}]); calls.length=0; reads.length=0;
+  assert.deepEqual(await send(payment,true,{pushEnabled:true}),[200,undefined]);
+  assert.deepEqual([calls.length,calls[0][3].pushEnabled,reads.length],[1,true,1]);
+});
+
 test("a claimed delivery of the retired type is never sent, a supplier delivery only after its readiness check", async () => {
   const calls=[];
   let external=0, queued=0, claimed="sales.pos_unpaid_long";
@@ -167,7 +206,7 @@ test("supplier settings cards: push channel once the DB has it, pending before; 
         const push=body.getByRole("switch",{name:text.push,exact:true});
         assert.equal(await push.count(),installed?1:0,label);
         if (installed) assert.equal(await push.isChecked(),false,"registered OFF");
-        else await body.getByText(text.pushPending,{exact:true}).waitFor();
+        else await body.getByText(code===paymentType?text.activationPending:text.pushPending,{exact:true}).waitFor();
       }
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,label);
       if(process.env.SUPPLIER_WORK_QA_ROOT) await page.screenshot({
@@ -175,11 +214,34 @@ test("supplier settings cards: push channel once the DB has it, pending before; 
       // Save: a push value is sent only when the channel exists.
       const card=page.getByTestId(`notification-type-${paymentType}`);
       await card.getByRole("switch",{name:installed?text.push:text.inApp,exact:true}).click();
-      await card.getByRole("button",{name:text.save,exact:true}).click();
+      const save=card.getByRole("button",{name:text.save,exact:true}), master=card.getByRole("switch",{name:text.enabled,exact:true});
+      if (!installed) {
+        // Its rule is missing: while ON nothing can be saved; it can be switched OFF, and then not ON again.
+        assert.equal(await save.isDisabled(),true,label);
+        await master.click();
+        assert.deepEqual([await master.isChecked(),await master.isDisabled()],[false,true],label);
+        const other=page.getByTestId(`notification-type-${typeCode}`);
+        assert.equal(await other.getByRole("switch",{name:text.enabled,exact:true}).isDisabled(),false,label);
+      }
+      await save.click();
       await page.waitForFunction(()=>window.qa.requests.length===2);
       const sent=await page.evaluate(()=>JSON.parse(window.qa.requests[1].init.body));
-      assert.deepEqual([sent.typeCode,sent.inAppEnabled,sent.pushEnabled],
-        installed?[paymentType,true,true]:[paymentType,false,undefined],label);
+      assert.deepEqual([sent.typeCode,sent.enabled,sent.inAppEnabled,sent.pushEnabled],
+        installed?[paymentType,true,true,true]:[paymentType,false,false,undefined],label);
     }
   } finally { await fixture.close(); }
+});
+
+test("supplier payment link: no month opens the current month, which lists earlier and current purchases", async () => {
+  const {selectedLedgerMonth}=await import("../lib/ledger/month-query.ts");
+  const {payableMonthBounds}=await import("../lib/ledger/payables.ts");
+  const targets=[];
+  const page=loadTs("app/(protected)/admin/ledger/payables/page.tsx",{"next/navigation":{redirect:to=>targets.push(to)}});
+  await page.default({searchParams:Promise.resolve({})});
+  await page.default({searchParams:Promise.resolve({month:"2026-11"})});
+  assert.deepEqual(targets,["/admin/ledger/entries","/admin/ledger/entries?month=2026-11"],"existing month links keep working");
+  assert.equal(selectedLedgerMonth(null,"2026-12"),"2026-12");
+  // The payables API lists purchases before the end of the viewed month: November would hide a December one.
+  const listed=month=>["2026-11-30","2026-12-01"].filter(date=>date<payableMonthBounds(month).nextMonthStart);
+  assert.deepEqual([listed("2026-11"),listed("2026-12")],[["2026-11-30"],["2026-11-30","2026-12-01"]]);
 });

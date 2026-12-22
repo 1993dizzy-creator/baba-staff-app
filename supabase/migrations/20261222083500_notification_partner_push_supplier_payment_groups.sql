@@ -17,6 +17,8 @@
 --      never hide a later one of the same supplier.
 --    * Further purchases of a supplier with a current occurrence join it silently; it is resolved when all
 --      its purchases are settled; a purchase that becomes due afterwards starts a new occurrence.
+--      "Afterwards" compares recorded times (payment allocation, purchase reversal), never the time of the
+--      sweep; when they do not prove a gap, the current occurrence simply continues without a new push.
 -- No business row, amount, status or posting is changed. No scan of existing work at install.
 begin;
 set local lock_timeout = '5s';
@@ -85,7 +87,25 @@ language sql stable set search_path=pg_catalog as $$
     or notification_private.supplier_alias_channel_steady(ctx,true)
 $$;
 
--- Push only while this very generation is the pending one, recent, with push ON since it occurred.
+-- The receipt evidence of supplier_alias_current_receipt, read without locks (push checks are read only).
+-- Unclear evidence counts as none.
+create function notification_private.supplier_alias_receipt_valid(
+  p_alias bigint,p_generation bigint,p_first_log bigint,p_name text
+) returns boolean language sql stable set search_path=pg_catalog,public as $$
+  select coalesce(notification_private.supplier_alias_receipt_evidence(p_first_log,p_name,false,false),false)
+    or exists(select 1 from (
+      (select log_id,occurred_at from notification_private.supplier_alias_use_proof
+        where alias_id=p_alias and generation=p_generation and log_id<>p_first_log
+        order by occurred_at desc,log_id desc limit 7)
+      union all
+      select log_id,occurred_at from notification_private.supplier_alias_capture
+        where alias_id=p_alias and generation=p_generation and log_id<>p_first_log
+      order by occurred_at desc,log_id desc limit 7
+    ) p where notification_private.supplier_alias_receipt_evidence(p.log_id,p_name,false,false))
+$$;
+
+-- Push only while this very generation is the pending one, recent, with push ON since it occurred and its
+-- receipt still valid (a reopened candidate has no receipt: its audited action is the occurrence).
 create function notification_private.supplier_alias_push_current(p_key text,p_subject text,p_at timestamptz) returns boolean
 language sql stable set search_path=pg_catalog,public as $$
   select coalesce(p_at > now() - interval '1 hour',false) and exists(
@@ -95,7 +115,11 @@ language sql stable set search_path=pg_catalog,public as $$
       and s.active and s.occurred_at=p_at and p_key=notification_private.supplier_alias_key(s.alias_id,s.generation)
       and a.status='pending' and a.business_partner_id is null
       and (notification_private.supplier_alias_latest_audit(s.alias_id)).id=s.generation
-      and notification_private.supplier_alias_channel_steady(s.context,true))
+      and not exists(select 1 from notification_private.supplier_alias_capture c
+        where c.alias_id=s.alias_id and c.generation=s.generation and c.unknown)
+      and notification_private.supplier_alias_channel_steady(s.context,true)
+      and (s.log_id is null or notification_private.supplier_alias_receipt_valid(s.alias_id,s.generation,
+        s.log_id,a.normalized_name)))
 $$;
 
 -- C. Supplier payment groups ----------------------------------------------------------------------------
@@ -131,7 +155,7 @@ delete from notification_private.work_checks where type_code = 'partner.supplier
 -- supplier. Anything that does not match (another party on the booking, a supplier that is not the one
 -- linked to that party, no original purchase log) is left out rather than guessed.
 create view notification_private.supplier_payment_pending as
-  select p.id payable_id,p.party_id,p.original_amount,p.created_at booked_at,e.id transaction_id,e.business_date,
+  select p.id payable_id,p.party_id,p.original_amount,p.created_at booked_at,e.id transaction_id,
     l.id inventory_log_id,l.created_at received_at
   from public.ledger_payables p
   join public.ledger_transactions e on e.id = p.expense_transaction_id
@@ -169,10 +193,10 @@ $$;
 -- One supplier's purchases that are due now: 24 hours after receipt and still with an amount left.
 -- first_at decides eligibility (policy, install); fact_at is when it became this supplier's work.
 create function notification_private.supplier_payment_due(p_party bigint)
-returns table(inventory_log_id bigint,first_at timestamptz,fact_at timestamptz,booked_at timestamptz,remaining numeric,business_date date)
+returns table(inventory_log_id bigint,first_at timestamptz,fact_at timestamptz,booked_at timestamptz,remaining numeric)
 language sql stable set search_path = pg_catalog, public as $$
   select w.inventory_log_id,greatest(w.received_at + interval '24 hours',b.pending_at),
-    greatest(w.received_at + interval '24 hours',b.party_at),w.booked_at,r.remaining,w.business_date
+    greatest(w.received_at + interval '24 hours',b.party_at),w.booked_at,r.remaining
   from notification_private.supplier_payment_pending w
   cross join lateral notification_private.supplier_payment_since(w.transaction_id) b
   cross join lateral (select w.original_amount - coalesce((select sum(a.allocated_amount)
@@ -184,12 +208,50 @@ $$;
 
 -- What is still open of one occurrence.
 create function notification_private.supplier_payment_open(p_party bigint,p_generation integer)
-returns table(items integer,total numeric,fact_at timestamptz,business_date date)
+returns table(items integer,total numeric,fact_at timestamptz)
 language sql stable set search_path = pg_catalog, public as $$
-  select count(*)::integer,sum(d.remaining),min(i.fact_at),max(d.business_date)
+  select count(*)::integer,sum(d.remaining),min(i.fact_at)
   from notification_private.supplier_payment_due(p_party) d
   join notification_private.supplier_payment_items i
     on i.inventory_log_id = d.inventory_log_id and i.party_id = p_party and i.generation = p_generation
+$$;
+
+-- Was the supplier's current occurrence still unsettled at p_at (when the next purchase became due)?
+-- Only recorded facts end a purchase: the last payment allocation of a fully paid booking, or the reversal
+-- of a cancelled one. False only if every purchase of the occurrence provably ended before p_at; anything
+-- unproven counts as continuing. A purchase that became due since p_since and was settled before any sweep
+-- saw it is considered as well: it may have kept the work going in between.
+create function notification_private.supplier_payment_continuous(
+  p_party bigint,p_generation integer,p_at timestamptz,p_since timestamptz
+) returns boolean language sql stable set search_path = pg_catalog, public as $$
+  with bookings as materialized (
+    select p.id,p.status,p.original_amount,p.created_at,p.updated_at,e.id transaction_id,
+      (e.source_snapshot->>'inventory_log_id')::bigint log_id
+    from public.ledger_payables p join public.ledger_transactions e on e.id = p.expense_transaction_id
+    where p.party_id = p_party and e.source_snapshot->>'paymentVerification' = 'pending'
+      and e.source_type in ('inventory_purchase_candidate','inventory_purchase_log','inventory_purchase_rebook')
+      and e.source_snapshot->>'inventory_log_id' ~ '^[1-9][0-9]{0,15}$'
+  ), purchases as (
+    select i.inventory_log_id log_id from notification_private.supplier_payment_items i
+      where i.party_id = p_party and i.generation = p_generation
+    union
+    select b.log_id from bookings b join public.inventory_logs l on l.id = b.log_id
+      where b.status in ('paid','cancelled') and b.updated_at >= p_at
+        and l.reason = 'purchase' and l.correction_of_inventory_log_id is null
+        and greatest(l.created_at + interval '24 hours',b.created_at) between p_since and p_at
+        and not exists (select 1 from notification_private.supplier_payment_items x
+          where x.inventory_log_id = b.log_id and x.party_id = p_party)
+  )
+  select coalesce(bool_or(coalesce(z.ended_at >= p_at,true)),true)
+  from purchases u
+  left join lateral (select * from bookings b where b.log_id = u.log_id order by b.id desc limit 1) b on true
+  left join lateral (select case b.status
+    when 'paid' then (select max(a.created_at) from public.ledger_payable_allocations a
+      join public.ledger_transactions t on t.id = a.payment_transaction_id and t.status = 'confirmed'
+      where a.payable_id = b.id having sum(a.allocated_amount) >= b.original_amount)
+    when 'cancelled' then (select min(t.created_at) from public.ledger_transactions t
+      where t.correction_of_id = b.transaction_id and t.source_type = 'inventory_purchase_reversal' and t.status = 'confirmed')
+    end ended_at) z on true
 $$;
 
 -- One supplier's decision (the counterpart of work_sync_one). The caller holds the subject's advisory
@@ -205,6 +267,7 @@ declare
   v_generation integer;
   v_name text;
   v_from timestamptz;
+  v_next timestamptz;
   v_previous jsonb;
   v_result jsonb;
 begin
@@ -213,21 +276,31 @@ begin
   select array_agg(m.id) into v_ids from notification_private.work_marks m
     where m.type_code = c_type and m.subject_id = p_party;
   begin
-    -- The current occurrence ends when all its own purchases are settled (before new ones are added).
-    if coalesce(s.active,false) then
-      select * into g from notification_private.supplier_payment_open(p_party,s.generation);
-      if g.items = 0 then
-        v_previous := notification_private.work_close(c_type,p_party,now());
-        s.active := false;
-      end if;
-    end if;
-    v_generation := coalesce(s.generation,0) + case when coalesce(s.active,false) then 0 else 1 end;
-
     -- Each newly due purchase is decided once: only if the type was already ON, with no later policy
     -- change, when it became due. The policy row is shared until this decision commits.
     select enabled,revision,updated_at into v_policy from notification_private.policies
       where type_code = c_type for share nowait;
     select supplier_payment_from into v_from from notification_private.work_runtime where id = 1;
+
+    -- All purchases of the current occurrence are settled: it ends, unless the next eligible purchase was
+    -- already due before that (or this cannot be told). Then the work never stopped: that purchase joins it.
+    if coalesce(s.active,false) then
+      select * into g from notification_private.supplier_payment_open(p_party,s.generation);
+      if g.items = 0 then
+        select min(d.fact_at) into v_next from notification_private.supplier_payment_due(p_party) d
+          left join notification_private.supplier_payment_items x
+            on x.inventory_log_id = d.inventory_log_id and x.party_id = p_party
+          where v_policy.enabled and v_policy.updated_at <= d.first_at and d.first_at >= v_from
+            and (x.inventory_log_id is null or (x.decided_at < d.booked_at and d.fact_at > x.fact_at));
+        if v_next is null or not notification_private.supplier_payment_continuous(
+            p_party,s.generation,v_next,greatest(v_policy.updated_at,v_from)) then
+          v_previous := notification_private.work_close(c_type,p_party,now());
+          s.active := false;
+        end if;
+      end if;
+    end if;
+    v_generation := coalesce(s.generation,0) + case when coalesce(s.active,false) then 0 else 1 end;
+
     -- A later booking is looked at once more: it starts anew only when the purchase came back to this
     -- supplier after having been corrected to another one (a later fact time), never on a plain re-booking.
     insert into notification_private.supplier_payment_items as i(inventory_log_id,party_id,generation,fact_at)
@@ -266,8 +339,9 @@ begin
             'bodyVi',coalesce(v_name,'-') || ' · Lúc báo ' || g.items || ' phiếu · nợ ' || notification_private.work_number(g.total)
               || '₫' || E'\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.',
             'subjectType','ledger_party','subjectId',p_party::text,
-            -- The month view lists every unconfirmed purchase up to that month: the latest month shows all.
-            'href','/admin/ledger/payables?month=' || to_char(coalesce(g.business_date,notification_private.work_business_date(now())),'YYYY-MM')),
+            -- No month: the screen opens on the current month, the only one that lists every purchase still
+            -- unconfirmed (also those that join later) and accepts the payment.
+            'href','/admin/ledger/payables'),
           g.fact_at);
         if coalesce(v_result->>'status','') not in ('created','observed') then
           raise exception using errcode = 'BW901', message = coalesce(v_result->>'status','unknown');
@@ -485,7 +559,9 @@ $patch$;
 revoke all on notification_private.supplier_payment_items,notification_private.supplier_payment_pending
   from public,anon,authenticated,service_role;
 revoke all on function notification_private.supplier_alias_channel_steady(jsonb,boolean),
+  notification_private.supplier_alias_receipt_valid(bigint,bigint,bigint,text),
   notification_private.supplier_alias_push_current(text,text,timestamptz),
+  notification_private.supplier_payment_continuous(bigint,integer,timestamptz,timestamptz),
   notification_private.supplier_payment_since(bigint),notification_private.supplier_payment_due(bigint),
   notification_private.supplier_payment_open(bigint,integer),notification_private.supplier_payment_sync_one(bigint)
 from public,anon,authenticated,service_role;

@@ -130,6 +130,14 @@ export function isPushChannelReady(typeCode: string, scopes: NotificationPushSco
   return scopes.available && scopes.typeAreas.some((entry) => entry.typeCode === typeCode && entry.areaCode !== null);
 }
 
+/**
+ * Turning the supplier payment type ON needs the 24-hour supplier rule of 20261222083500; an older DB would
+ * notify per purchase at once. The PARTNER mapping of that migration is the proof; unread counts as missing.
+ */
+export function isNotificationActivationReady(typeCode: string, scopes: NotificationPushScopes) {
+  return typeCode !== SUPPLIER_PAYMENT_NOTIFICATION_TYPE || isPushChannelReady(typeCode, scopes);
+}
+
 /** Count saved type settings independently of the upper switches so either switch can be restored first. */
 export function configuredPushCounts(
   types: NotificationTypePolicy[], typeAreas: Extract<NotificationPushScopes, { available: true }>["typeAreas"],
