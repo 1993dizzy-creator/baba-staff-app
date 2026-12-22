@@ -6,6 +6,7 @@ import { getBusinessDate } from "@/lib/common/business-time";
 import { monthWindow } from "@/lib/reservations/policy";
 import { reservationStatuses, type Reservation, type ReservationList } from "@/lib/reservations/types";
 import { reservationText } from "@/lib/text/reservations";
+import { tablesHomeText } from "@/lib/text/tables-home";
 import ReservationRows from "@/components/reservations/ReservationRows";
 import ReservationForm from "@/components/reservations/ReservationForm";
 import ReservationDetail from "@/components/reservations/ReservationDetail";
@@ -22,7 +23,7 @@ export default function ReservationsPage() {
 
 function ReservationsContent() {
   const { lang } = useLanguage(); const t = reservationText[lang]; const router = useRouter();
-  const { scope, readReservations } = useTablesReadContext();
+  const { scope, readReservations, invalidateReservations, reservationRead } = useTablesReadContext();
   const [tab, setTab] = useState<"today" | "inbox" | "schedule">("today");
   const [today, setToday] = useState(() => getBusinessDate());
   const [month, setMonth] = useState(() => getBusinessDate().slice(0, 7));
@@ -43,6 +44,7 @@ function ReservationsContent() {
       const range = tab === "schedule" ? monthWindow(month) : null;
       const query = range ? `?from=${range.from}&to=${range.to}&status=${status}` : "";
       const result = range ? await reservationRequest<ReservationList>(query, { signal: controller.signal }) : await readReservations(force);
+      if (result.today !== getBusinessDate()) throw Error("reservation_day_changed");
       if (!controller.signal.aborted) { setData(result); setToday(result.today); }
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -54,29 +56,36 @@ function ReservationsContent() {
     void load(false); const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60000);
     return () => { request.current?.abort(); clearInterval(timer); };
   }, [load]);
+  const refreshAfterChange = () => {
+    invalidateReservations();
+    return load();
+  };
   const select = (id: number) => setModal({ kind: "detail", id });
   async function confirm(r: Reservation) {
     if (lock.current) return; lock.current = true; setBusy(true); setError("");
     try {
       await reservationRequest(`/${r.id}/confirm`, { method: "POST", body: JSON.stringify({ expectedVersion: r.version }) });
-      await load();
+      await refreshAfterChange();
     } catch (e) {
       if (e instanceof ReservationRequestError && e.status === 401) unauthorized();
-      else { if (e instanceof ReservationRequestError && e.status === 409) await load(); setError(errorText(e, t)); }
+      else { if (e instanceof ReservationRequestError && e.status === 409) await refreshAfterChange(); setError(errorText(e, t)); }
     } finally { lock.current = false; setBusy(false); }
   }
-  const allItems = data?.items ?? [];
+  const expiredToday = tab === "today" && data !== null && (reservationRead?.state !== "ready" || reservationRead.data !== data);
+  const currentData = loading || expiredToday ? null : data;
+  const allItems = currentData?.items ?? [];
   const shown = allItems.filter(r => tab !== "schedule" || (day ? r.businessDate === day : r.businessDate.startsWith(month)));
   return <main className={styles.page} lang={lang}>
     <header className={styles.pageHeader}><div><p className={styles.eyebrow}>{today} · {t.businessDay}</p><h1>{t.title}</h1></div>
       <button className={styles.primary} disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>{t.create}</button></header>
-    <div className={styles.summary} aria-label={t.title}>{(["total", "pending", "guests"] as const).map(key => <div key={key}><span>{t[key]}</span><strong>{data?.summary[key] ?? "—"}</strong></div>)}</div>
+    <div className={styles.summary} aria-label={t.title}>{(["total", "pending", "guests"] as const).map(key => <div key={key}><span>{t[key]}</span><strong>{currentData?.summary[key] ?? "—"}</strong></div>)}</div>
     <p className={styles.muted}>{t.zoneHint}<br />{t.activeGuests}</p>
     <nav className={styles.tabs} aria-label={t.title}>{(["today", "inbox", "schedule"] as const).map(key => <button key={key} aria-current={tab === key ? "page" : undefined}
       disabled={busy} onClick={() => { setTab(key); setDay(null); }}>{t[key]}</button>)}</nav>
     {error ? <p role="alert" className={styles.error}>{error} <button disabled={loading} onClick={() => void load()}>{t.retry}</button></p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
-    {data?.truncated ? <p className={styles.notice}>{t.limited}</p> : null}
+    {expiredToday && !loading && !error ? <p role="status">{tablesHomeText[lang].reservationsStale}</p> : null}
+    {currentData?.truncated ? <p className={styles.notice}>{t.limited}</p> : null}
     {tab === "inbox" && data ? <ReservationInbox key={lang} t={t} lang={lang} today={today} allowed={data.permissions.inbox} refreshKey={refreshKey}
       onCreate={sourceInboxId => setModal({ kind: "form", sourceInboxId })} onReservation={select} onUnauthorized={unauthorized} /> : <>
       {tab === "schedule" ? <section className={styles.schedule}>
@@ -94,15 +103,15 @@ function ReservationsContent() {
               {items.length ? <strong>{items.length}</strong> : <small>·</small>}</button>;
           })}</div>{day ? <div className={styles.daySelection}><strong>{day} · {t.businessDay}</strong><button onClick={() => setDay(null)}>{t.clearDay}</button></div> : null}</> : null}
       </section> : <div className={styles.toolbar}><h2>{t.today}</h2><button disabled={loading || busy} onClick={() => void load()}>{t.refresh}</button></div>}
-      {!loading && !shown.length && !error ? <p className={styles.empty}>{t.empty}</p> : null}
-      {!loading && data ? <ReservationRows items={shown} tables={data.tables} t={t} busy={busy} canConfirm={data.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
+      {currentData && !shown.length && !error ? <p className={styles.empty}>{t.empty}</p> : null}
+      {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
     </>}
     <p className={styles.planNote}>{t.planHint}</p>
     {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? modal.sourceInboxId ?? "manual"} t={t} tables={data.tables} today={today}
       existing={modal.existing} sourceInboxId={modal.sourceInboxId} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized}
-      onSaved={(id, partial) => { setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void load(); }} /> : null}
+      onSaved={(id, partial) => { setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange(); }} /> : null}
     {modal?.kind === "detail" && data ? <ReservationDetail key={modal.id} id={modal.id} t={t} lang={lang} tables={data.tables} permissions={data.permissions}
       partial={modal.partial === true} onClose={() => setModal(null)} onEdit={existing => setModal({ kind: "form", existing })}
-      onChanged={() => void load()} onUnauthorized={unauthorized} /> : null}
+      onChanged={() => void refreshAfterChange()} onUnauthorized={unauthorized} /> : null}
   </main>;
 }

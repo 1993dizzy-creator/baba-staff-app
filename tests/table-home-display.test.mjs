@@ -30,15 +30,30 @@ test('next confirmed reservations use table UUIDs and the current business day, 
 test('shared orders exclude unverified, quarantined, merged source and canceled lines without promoting options', () => {
   const line = (id, fields = {}) => ({ id, quantity: 2, option: false, canceled: false, ...fields });
   const order = (id, fields = {}) => ({ id, verifiedOpen: true, lines: [line(id)], ...fields });
-  const kept = order('kept', { lines: [line('main'), line('option', { option: true }), line('void', { canceled: true }), line('zero', { quantity: 0 })] });
+  const kept = order('kept', { locations: ['BAR1', 'BAR2'], lines: [line('main'), line('option', { option: true }), line('void', { canceled: true }), line('zero', { quantity: 0 })] });
   const scene = { snapshotStatus: 'ok', catalogStatus: 'ok', tables: [
-    { state: 'occupied', orders: [kept, order('merged-source', { mergedInto: { orderId: 'kept' } }), order('quarantine', { quarantined: true })] },
-    { state: 'occupied', merge: { role: 'member' }, orders: [kept] },
-    { state: 'unknown', orders: [order('unknown')] },
+    { name: 'BAR1', state: 'occupied', orders: [kept, order('merged-source', { mergedInto: { orderId: 'kept' } }), order('quarantine', { quarantined: true })] },
+    { name: 'BAR2', state: 'occupied', merge: { role: 'member' }, orders: [kept] },
+    { name: 'BAR3', state: 'unknown', orders: [order('unknown')] },
   ], unlinked: [order('unverified', { verifiedOpen: false }), order('missing', { lines: null }),
-    order('partial', { detailsNeedReview: true }), order('duplicate-line', { lines: [line('a'), line('a')] })] };
-  assert.deepEqual(tableHomeOrders(scene).map(({order, lines, needsReview}) => [order.id, lines.map(row => [row.id, row.option]), needsReview]),
-    [['kept', [['main', false], ['option', true]], true], ['missing', [], true], ['partial', [], true], ['duplicate-line', [], true]]);
-  assert.deepEqual(tableHomeOrders({ ...scene, snapshotStatus: 'stale' }), []);
-  assert.deepEqual(tableHomeOrders({ ...scene, catalogStatus: 'unavailable' }), []);
+    order('partial', { detailsNeedReview: true, tableName: 'Unconfirmed POS name' }), order('duplicate-line', { lines: [line('a'), line('a')] })] };
+  const result = tableHomeOrders(scene);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.orders.map(({order, locations, lines, needsReview}) => [order.id, locations, lines.map(row => [row.id, row.option]), needsReview]),
+    [['kept', ['BAR1', 'BAR2'], [['main', false], ['option', true]], true], ['missing', null, [], true], ['partial', null, [], true], ['duplicate-line', null, [], true]]);
+  assert.deepEqual(tableHomeOrders({ ...scene, snapshotStatus: 'stale' }).orders, []);
+  assert.deepEqual(tableHomeOrders({ ...scene, catalogStatus: 'unavailable' }).orders, []);
+});
+
+test('shared orders identify partial views without certifying uncertain or conflicting locations', () => {
+  const order = { id: 'shared', verifiedOpen: true, locations: ['BAR1', 'BAR2'], lines: [{ id: 'meal', quantity: 1 }] };
+  const bar1 = { name: 'BAR1', state: 'occupied', orders: [order] };
+  const bar2 = { name: 'BAR2', state: 'unknown', orders: [order] };
+  const overview = { snapshotStatus: 'ok', catalogStatus: 'ok', tables: [bar1, bar2], unlinked: [] };
+  assert.equal(tableHomeOrders(overview).orders[0].locations, null);
+  assert.equal(tableHomeOrders(overview).partial, true);
+  const conflict = { ...bar2, state: 'occupied', orders: [{ ...order, locations: ['BAR2'] }] };
+  assert.equal(tableHomeOrders({ ...overview, tables: [bar1, conflict] }).orders[0].locations, null);
+  assert.deepEqual(tableHomeOrders({ ...overview, tables: [bar2] }), { orders: [], partial: true });
+  assert.deepEqual(tableHomeOrders({ ...overview, tables: [] }), { orders: [], partial: false });
 });

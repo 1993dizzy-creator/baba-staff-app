@@ -3,7 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
-import { getBusinessDate } from "@/lib/common/business-time";
+import { getBusinessDate, getBusinessWindowByBusinessDate } from "@/lib/common/business-time";
 import { reservationRequest } from "@/components/reservations/client";
 import type { ReservationList } from "@/lib/reservations/types";
 import type { TableOverview } from "@/lib/sales/table-overview";
@@ -13,7 +13,8 @@ import { heldTableOverview, overviewReadFailed, type OverviewHold } from "@/lib/
 type ReservationRead =
   | { state: "loading"; scope: string }
   | { state: "failed"; scope: string }
-  | { state: "ready"; scope: string; data: ReservationList; receivedAt: number };
+  | { state: "stale"; scope: string }
+  | { state: "ready"; scope: string; data: ReservationList; receivedAt: number; expiresAt: number };
 
 function useTablesRead(active: boolean) {
   const router = useRouter();
@@ -88,13 +89,22 @@ function useTablesRead(active: boolean) {
 
   const [reservationRead, setReservationRead] = useState<ReservationRead | null>(null);
   const reservationCache = useRef<Extract<ReservationRead, { state: "ready" }> | null>(null);
-  const reservationFlight = useRef<{ scope: string; controller: AbortController; result: Promise<ReservationList> } | null>(null);
+  const reservationFlight = useRef<{ scope: string; day: string; controller: AbortController; result: Promise<ReservationList> } | null>(null);
+  const invalidateReservations = useCallback(() => {
+    if (scope === null || readWorkBannerScope() !== scope) return;
+    reservationFlight.current?.controller.abort();
+    reservationFlight.current = null;
+    reservationCache.current = null;
+    setReservationRead({ state: "stale", scope });
+  }, [scope]);
   const readReservations = useCallback((force = false, day = getBusinessDate()) => {
     if (scope === null || readWorkBannerScope() !== scope) return Promise.reject(Error("reservation_session_changed"));
+    if (day !== getBusinessDate()) return Promise.reject(Error("reservation_day_changed"));
     const flight = reservationFlight.current;
-    if (flight?.scope === scope && !flight.controller.signal.aborted) return flight.result;
+    if (flight?.scope === scope && flight.day === day && !flight.controller.signal.aborted) return flight.result;
+    flight?.controller.abort();
     const cached = reservationCache.current;
-    if (!force && cached?.scope === scope && cached.data.today === day && Date.now() - cached.receivedAt < 60_000)
+    if (!force && cached?.scope === scope && cached.data.today === day && Date.now() < cached.expiresAt)
       return Promise.resolve(cached.data);
 
     const controller = new AbortController();
@@ -107,7 +117,10 @@ function useTablesRead(active: boolean) {
         || !data.items.every(item => item && Array.isArray(item.tables) && item.tables.every(link => typeof link?.tableId === "string"))
         || typeof data.today !== "string" || typeof data.truncated !== "boolean")
         throw Error("reservation_response_invalid");
-      const received = { state: "ready", scope, data, receivedAt: Date.now() } as const;
+      if (data.today !== day || getBusinessDate() !== day) throw Error("reservation_day_changed");
+      const receivedAt = Date.now();
+      const expiresAt = Math.min(receivedAt + 60_000, getBusinessWindowByBusinessDate(day).end.getTime());
+      const received = { state: "ready", scope, data, receivedAt, expiresAt } as const;
       reservationCache.current = received;
       setReservationRead(received);
       return data;
@@ -117,16 +130,25 @@ function useTablesRead(active: boolean) {
     }).finally(() => {
       if (reservationFlight.current?.controller === controller) reservationFlight.current = null;
     });
-    reservationFlight.current = { scope, controller, result };
+    reservationFlight.current = { scope, day, controller, result };
     return result;
   }, [scope]);
+  // Expire the display without triggering an additional request.
+  useEffect(() => {
+    if (reservationRead?.state !== "ready" || reservationRead.scope !== scope) return;
+    const timer = setTimeout(() => {
+      if (reservationCache.current === reservationRead) reservationCache.current = null;
+      setReservationRead(previous => previous === reservationRead ? { state: "stale", scope } : previous);
+    }, Math.max(0, reservationRead.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [reservationRead, scope]);
   useEffect(() => () => {
     const flight = reservationFlight.current;
     if (flight?.scope === scope) flight?.controller.abort();
   }, [scope]);
 
   return { scope, data, loading, failed, delayed, denied: deniedScope !== null && deniedScope === scope, acceptOverview, load,
-    reservationRead: reservationRead?.scope === scope ? reservationRead : null, readReservations };
+    reservationRead: reservationRead?.scope === scope ? reservationRead : null, readReservations, invalidateReservations };
 }
 
 const TablesReadContext = createContext<ReturnType<typeof useTablesRead> | null>(null);

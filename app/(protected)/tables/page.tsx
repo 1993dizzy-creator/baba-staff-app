@@ -45,6 +45,7 @@ export default function TablesPage() {
   const reservations = data && reservationRead?.state === "ready"
     ? tableHomeReservations(reservationRead.data, data.businessDate, data.serverNow) : null;
   const reservationStatus = !reservationRead || reservationRead.state === "loading" ? home.reservationsLoading
+    : reservationRead.state === "stale" ? home.reservationsStale
     : reservationRead.state === "failed" ? home.reservationsUnavailable
     : reservationRead.data.truncated ? home.reservationsLimited
     : !reservations ? home.reservationsUnavailable

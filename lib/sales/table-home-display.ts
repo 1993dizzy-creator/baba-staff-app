@@ -28,25 +28,38 @@ export function tableHomeReservations(list: ReservationList, businessDate: strin
 }
 
 export function tableHomeOrders(overview: TableOverview) {
-  if (overview.snapshotStatus !== "ok" || overview.catalogStatus !== "ok") return [];
-  const current = new Map<string, TableOrder>();
+  if (overview.snapshotStatus !== "ok" || overview.catalogStatus !== "ok") return { orders: [], partial: false };
+  const current = new Map<string, { order: TableOrder; locations: string[] | null }>();
   const uncertain = new Set<string>();
-  const consider = (order: TableOrder) => {
+  const occupied = new Map(overview.tables.filter(table => table.state === "occupied").map(table => [table.name, table]));
+  const consider = (order: TableOrder, locations: string[] | null) => {
     if (!order.verifiedOpen || order.quarantined || order.mergedInto) return;
     const previous = current.get(order.id);
-    if (!previous) current.set(order.id, order);
-    else if (previous.collectedAt !== order.collectedAt || previous.detailsNeedReview !== order.detailsNeedReview
-      || JSON.stringify(previous.lines) !== JSON.stringify(order.lines)) uncertain.add(order.id);
+    if (!previous) current.set(order.id, { order, locations });
+    else {
+      if (JSON.stringify(previous.locations) !== JSON.stringify(locations)) previous.locations = null;
+      if (previous.order.collectedAt !== order.collectedAt || previous.order.detailsNeedReview !== order.detailsNeedReview
+        || JSON.stringify(previous.order.lines) !== JSON.stringify(order.lines)) uncertain.add(order.id);
+    }
   };
-  for (const table of overview.tables) {
-    if (table.state === "occupied" && table.merge?.role !== "member") table.orders.forEach(consider);
+  for (const table of occupied.values()) {
+    if (table.merge?.role === "member") continue;
+    for (const order of table.orders) {
+      const locations = order.locations;
+      consider(order, locations?.includes(table.name) && locations.every(name =>
+        occupied.get(name)?.orders.some(candidate => candidate.id === order.id && candidate.verifiedOpen && !candidate.quarantined && !candidate.mergedInto))
+        ? locations : null);
+    }
   }
-  overview.unlinked.forEach(consider);
-  return [...current.values()].map(order => {
+  overview.unlinked.forEach(order => consider(order, null));
+  const orders = [...current.values()].map(({ order, locations }) => {
     const candidates = order.lines ?? [];
     const needsReview = uncertain.has(order.id) || order.detailsNeedReview || !order.lines || !candidates.length
       || new Set(candidates.map(line => line.id)).size !== candidates.length;
     const lines = needsReview ? [] : candidates.filter(line => !line.canceled && Number.isFinite(line.quantity) && line.quantity > 0);
-    return { order, lines, needsReview: needsReview || lines.length !== candidates.length };
+    return { order, locations, lines, needsReview: needsReview || lines.length !== candidates.length };
   });
+  const partial = overview.collection?.health === "partial" || overview.tables.some(table => table.state === "unknown")
+    || overview.unlinkedReceiptCount > 0 || orders.some(order => !order.locations || order.needsReview);
+  return { orders, partial };
 }

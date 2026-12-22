@@ -14,7 +14,7 @@ export default function CurrentStoreOrders() {
   const t = tablesHomeText[lang], tableText = tablesText[lang];
   const { data, failed, loading, load } = useTablesReadContext();
   const available = !failed && data?.snapshotStatus === "ok" && data.catalogStatus === "ok";
-  const orders = available ? tableHomeOrders(data) : [];
+  const current = available ? tableHomeOrders(data) : null;
   return <main className={styles.page}>
     <header className={styles.header}>
       <div><h1>{t.ordersTitle}</h1><p className={styles.muted}>{t.orderSource}</p></div>
@@ -23,11 +23,11 @@ export default function CurrentStoreOrders() {
     {data?.snapshotAt ? <p className={styles.muted}>{tableText.collectedLabel}{" "}
       <time dateTime={data.snapshotAt}>{stamp(data.snapshotAt, lang)}</time></p> : null}
     {loading && !data ? <p role="status">{tableText.loading}</p>
-      : !available ? <p role="status">{t.snapshotUnavailable}</p>
-      : !orders.length ? <p role="status">{t.noOrders}</p> : <>
-      <p className={styles.notice}>{t.stationUnknown}</p>
-      {orders.map(({ order, lines, needsReview }) => <article key={order.id} className={styles.order} data-store-order={order.id}>
-        <h3>{order.locations?.join(", ") || order.tableName || t.unlinked}
+      : !current ? <p role="status">{t.snapshotUnavailable}</p> : <>
+      {current.partial ? <p role="status" className={styles.notice}>{t.partialOrders}</p> : null}
+      {!current.orders.length ? <p>{current.partial ? t.noConfirmedOrders : t.noOrders}</p> : <p className={styles.notice}>{t.stationUnknown}</p>}
+      {current.orders.map(({ order, locations, lines, needsReview }) => <article key={order.id} className={styles.order} data-store-order={order.id}>
+        <h3>{locations?.join(", ") ?? t.unlinked}
           {" · "}{tableText.order} {order.number?.trim() || tableText.orderNumberMissing}</h3>
         {order.collectedAt ? <p className={styles.muted}>{tableText.collectedLabel}{" "}
           <time dateTime={order.collectedAt}>{stamp(order.collectedAt, lang)}</time></p> : null}
