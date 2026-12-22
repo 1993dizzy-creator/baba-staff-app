@@ -61,8 +61,10 @@ begin
       and (m.cash_count > 0 or m.move_count = 0 or t.source_key ilike 'pos-balance:%'
         or t.source_key ilike 'sheet-recon:%:pos-cash:%:balance-v1')
   loop
+    -- Legacy keys encode whole VND without the stored numeric(16,3) scale.
     if (v_previous.source_key is distinct from v_key and
-        v_previous.source_key is distinct from (v_legacy_prefix || v_previous.amount || ':balance-v1'))
+        (v_previous.amount <> trunc(v_previous.amount)
+         or v_previous.source_key is distinct from (v_legacy_prefix || trim_scale(v_previous.amount) || ':balance-v1')))
        or v_previous.status <> 'confirmed' or v_previous.correction_of_id is not null or v_previous.economic_effect_sign <> 1
        or v_previous.move_count <> 1 or v_previous.cash_count <> 1
        or abs(v_previous.cash_amount) is distinct from v_previous.amount

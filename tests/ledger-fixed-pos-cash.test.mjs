@@ -15,7 +15,9 @@ const key = day => `pos-balance:${date(day)}:1:daily-close`;
 
 async function install(db) {
   await db.query(fixtureSql);
-  await db.query(`alter table ledger_fund_accounts add column type text;
+  await db.query(`alter table ledger_transactions alter column amount type numeric(16,3);
+    alter table ledger_movements alter column amount type numeric(16,3);
+    alter table ledger_fund_accounts add column type text;
     update ledger_fund_accounts set type = case when id = 1 then 'cash' else 'bank' end;
     create table pos_sales_sync_runs(id bigint primary key);`);
   await db.query(posClose.slice(posClose.indexOf('create table public.pos_sales_business_day_closures'),
@@ -51,9 +53,22 @@ test('fixed POS is capped per daily cash aggregate and includes absolute legacy 
     assert.equal(await run(db, 4, 20, { actor: 2 }), 'forbidden');
     assert.equal(await run(db, 24, 20), 'pos_cash_close_missing');
     assert.equal(await legacy(db, 21, 800), 'created');
+    const { rows: [original] } = await db.query(`
+      select t.amount::text as voucher, m.amount::text as movement
+      from ledger_transactions t join ledger_movements m on t.id=m.transaction_id
+      where t.source_key='sheet-recon:2026-12-21:pos-cash:800:balance-v1'`);
+    assert.deepEqual(original, { voucher: '800.000', movement: '-800.000' });
     assert.equal(await run(db, 21, 201, { from: null, to: 1 }), 'pos_cash_daily_limit');
     assert.equal(await run(db, 21, 200, { from: null, to: 1 }), 'created');
     assert.equal(await run(db, 21, 1), 'duplicate_source');
+    for (const [day, keyAmount] of [[6, '800'], [7, '800.001']]) {
+      const legacyKey = `sheet-recon:${date(day)}:pos-cash:${keyAmount}:balance-v1`;
+      assert.equal(await legacy(db, day, 800, legacyKey), 'created');
+      // Give both rows the same fractional value so a movement mismatch cannot mask the key check.
+      await db.query(`with changed as (update ledger_transactions set amount=800.001 where source_key=$1 returning id)
+        update ledger_movements set amount=-800.001 where transaction_id=(select id from changed)`, [legacyKey]);
+      assert.equal(await run(db, day, 199), 'pos_cash_history_unclear');
+    }
     assert.equal(await legacy(db, 22, 50, null), 'created', 'unchanged general manual path');
     assert.equal(await run(db, 22, 10), 'pos_cash_history_unclear');
     assert.equal(await legacy(db, 23, 30), 'created');
@@ -63,7 +78,7 @@ test('fixed POS is capped per daily cash aggregate and includes absolute legacy 
       select sum(abs(m.amount)) as absolute_total, sum(m.amount) as net_total, count(*)::int as movements
       from ledger_transactions t join ledger_movements m on t.id=m.transaction_id
       where t.business_date='2026-12-21' and t.type='balance_adjustment'`);
-    assert.deepEqual(rows[0], { absolute_total: '1000', net_total: '-600', movements: 2 });
+    assert.deepEqual(rows[0], { absolute_total: '1000.000', net_total: '-600.000', movements: 2 });
     await db.query("insert into ledger_month_closures(month,status) values('2026-12-01','closed')");
     assert.equal(await run(db, 5, 20), 'month_closed');
     const signature = 'public.ledger_create_fixed_pos_cash_adjustment_v1(timestamptz,numeric,bigint,bigint,text,text,bigint,text)';
@@ -101,6 +116,6 @@ test('independent PostgreSQL connections serialize competing cash adjustments', 
     const { rows: [totals] } = await first.query(`
       select count(*)::int as vouchers, sum(abs(m.amount))::text as amount
       from ledger_transactions t join ledger_movements m on t.id=m.transaction_id where t.source_key=$1`, [key(10)]);
-    assert.deepEqual(totals, { vouchers: 1, amount: '600' });
+    assert.deepEqual(totals, { vouchers: 1, amount: '600.000' });
   } finally { await Promise.allSettled([first.end(), second.end()]); }
 });
