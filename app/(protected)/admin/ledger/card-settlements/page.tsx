@@ -13,13 +13,14 @@ import { CARD_AUTO_ALLOCATED_STATUS, sumCardMoney } from "@/lib/ledger/card-sett
 import type { AutoCardFeeMonth } from "@/lib/ledger/card-fee-policy";
 import CardFeeAnalysis, { CardFeeHistory, type CardFeeEstimateView, type CardFeeHistoryView, type CardFeeView } from "./CardFeeAnalysis";
 import ManualCardSaleForm from "./ManualCardSaleForm";
-import { manualCardLabel } from "./CardDepositForm";
+import { CardDepositResult, manualCardLabel } from "./CardDepositForm";
+import type { CardDepositEvidence } from "@/lib/ledger/card-deposit-verification";
 type Account = { id: number; code: string; display_name: string };
 type Sale = { id: number; business_date: string; amount: number; allocatedGrossAmount: number; outstandingGrossAmount: number };
 type Rec = { id: number; deposit_date: string; deposit_amount: number; matched_gross_amount: number; difference_amount: number; status: string; confirmed_at: string | null; confirmed_by: number | null; cancelled_at: string | null; cancelled_by: number | null; cancel_reason: string | null; memo: string | null; destination: { display_name: string } | null };
 type Data = { month:string; canVerifyManualSales?: boolean; accounts: Account[]; sales: Sale[]; monthlySales: Sale[]; priorUnreconciledSales: Sale[]; totalReconciliationCount:number; totalHistoryCount:number; totalCancelledCount:number; reconciliations: Rec[]; summary: { monthlyCardGross: number; monthlyReconciledGross: number; monthlySettledGross:number; monthlyUnreconciledGross: number; totalUnreconciledGross: number; cardPendingBalance: number; monthlyUnallocatedGross: number; monthlyPending: number | null; bookedExceptionFees: number | null; unexplainedDifference: number | null; legacyDepositReviewCount: number; actualCardDeposits: number; monthlyUnmatchedDeposits: number; monthlyCompletedGross: number; monthlyCompletedDeposit: number; monthlyCompletedDifference: number; actualDifferenceRate: number | null } };
 type FeeState = { autoFeeMonths:AutoCardFeeMonth[]; autoStatus:string; remainingRate:number|null; confirmedRate:number|null;  month:string; hasCardSales:boolean; historicalConfirmedFee:number; currentOutstanding:number; projectedTotalFee:number; monthEndFee:number; finalConfirmedFee:number|null; monthClosed:boolean; earlierUnconfirmedMonth:string|null; blockerReason:string|null; canConfirm:boolean; canCancel:boolean; closure:{ id:number; fee_amount:number|string; confirmed_at:string; memo?:string|null; finalization_business_date?:string|null }|null; estimate?:CardFeeEstimateView; feeHistory?:CardFeeHistoryView; settlementStatus?:CardFeeView["settlementStatus"]; estimateException?:CardFeeView["estimateException"] };
-type DepositLine ={ id: number; pos_card_transaction_id: number; allocated_gross_amount: number | string; sale: { id: number; business_date: string; amount: number | string; source_type?: string; memo?: string | null } | null };
+type DepositLine ={ id: number; pos_card_transaction_id: number; allocated_gross_amount: number | string; sale: { id: number; business_date: string; amount: number | string; source_type?: string; memo?: string | null; source_key?: string | null } | null };
 const monthNow = () => getBusinessDate().slice(0, 7);
 const money = (n: number) => `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(n)} ₫`;
 const shortDate = (date:string) => `${date.slice(5,7)}/${date.slice(8,10)}`;
@@ -89,7 +90,8 @@ function CardSettlementsContent() {
   const [drilldown, setDrilldown] = useState<Record<string, unknown> | null>(null);
   const [inspectedDeposit,setInspectedDeposit]=useState<Rec|null>(null);
   const [cancelOpen,setCancelOpen]=useState(false), [cancelReason,setCancelReason]=useState("");
-  const [depositLines,setDepositLines]=useState<DepositLine[]|null>(null);
+  const [depositDetail,setDepositDetail]=useState<(CardDepositEvidence & { lines: DepositLine[] }) | null>(null);
+  const depositLines: DepositLine[] | undefined = depositDetail?.lines;
   const [loadedFee,setFee]=useState<FeeState|null>(null);
   const [readFailure, setReadFailure] = useState<{ month: string; fee?: boolean; data?: boolean } | null>(null);
   const [feeCancelOpen,setFeeCancelOpen]=useState(false), [feeCancelReason,setFeeCancelReason]=useState("");
@@ -109,7 +111,7 @@ function CardSettlementsContent() {
     if (!signal?.aborted) setFee(b);
   }, [month]);
   useEffect(() => {
-    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositLines(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");setReadFailure(null);
+    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositDetail(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");setReadFailure(null);
     const controller = new AbortController();
     void load(controller.signal).catch(() => { if (!controller.signal.aborted) setReadFailure(state => ({ ...state, month, data: true })); });
     void loadFee(controller.signal).catch(() => { if (!controller.signal.aborted) setReadFailure(state => ({ ...state, month, fee: true })); });
@@ -139,7 +141,7 @@ function CardSettlementsContent() {
   }
   function selectMonth(nextMonth:string) {
     if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(nextMonth))return;
-    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositLines(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");
+    ++inspectVersion.current;setData(null);setFee(null);setInspectedDeposit(null);setDepositDetail(null);setCancelOpen(false);setCancelReason("");setFeeCancelOpen(false);setFeeCancelReason("");setDrilldown(null);setMessage("");
     router.push(ledgerMonthHref(pathname,searchParams.toString(),nextMonth),{scroll:false});
   }
   function shiftMonth(delta:number) {
@@ -149,14 +151,14 @@ function CardSettlementsContent() {
   }
   async function inspect(row: Rec) {
     const version = ++inspectVersion.current;
-    setMessage(""); setCancelOpen(false); setCancelReason(""); setDepositLines(null); setInspectedDeposit(row);
+    setMessage(""); setCancelOpen(false); setCancelReason(""); setDepositDetail(null); setInspectedDeposit(row);
     try {
       const r = await fetch(`/api/admin/ledger/card-settlements/${row.id}`, { cache: "no-store" }), b = await r.json();
       if (!r.ok) throw new Error(b.code);
-      if (version === inspectVersion.current) setDepositLines(b.reconciliation.lines ?? []);
+      if (version === inspectVersion.current) setDepositDetail(b.reconciliation);
     } catch (e) { if (version === inspectVersion.current) setMessage(`${t.readFailed}: ${(e as Error).message}`); }
   }
-  const closeInspected = () => { ++inspectVersion.current; setInspectedDeposit(null); setDepositLines(null); setCancelOpen(false); setCancelReason(""); };
+  const closeInspected = () => { ++inspectVersion.current; setInspectedDeposit(null); setDepositDetail(null); setCancelOpen(false); setCancelReason(""); };
   const inspectedGross=Number(inspectedDeposit?.matched_gross_amount);
   // Historical matched rows may carry a booked difference; cancelling reverses it too.
   const inspectedHasDifference=Number(inspectedDeposit?.difference_amount)>0;
@@ -252,12 +254,14 @@ function CardSettlementsContent() {
         {/* matched and auto_allocated share one layout: the gross applied to sales is shown as stored. */}
         <div className={styles.grid}><Card title={t.actualDeposit} value={money(Number(inspectedDeposit.deposit_amount))}/><Card title={t.appliedToSales} value={money(inspectedGross)}/></div>
         <p className={styles.hint}>{inspectedDeposit.destination?.display_name??"-"}</p>{inspectedDeposit.memo?<p className={styles.hint}>{inspectedDeposit.memo}</p>:null}
+        {depositDetail?.deposit ? <CardDepositResult lang={lang} record={depositDetail} /> : null}
         {inspectedWasAuto?<p className={styles.hint}>{t.autoAppliedHint}</p>:null}
         {isLegacyPending(inspectedDeposit.status)?<p className={styles.notice}>{t.legacyHint}</p>:null}
         {depositLines?.length?<section aria-label={t.appliedSales}><h3 className={styles.sectionTitle}>{t.appliedSales}</h3><div className={styles.list}>{depositLines.map(line=><article key={line.id} className={styles.saleRow}>
           <div className={styles.saleHeading}>{line.sale?<time dateTime={line.sale.business_date}>{saleDateLabel(line.sale.business_date)}</time>:<span>#{line.pos_card_transaction_id}</span>}<strong>{money(Number(line.allocated_gross_amount))}</strong>{line.sale?.source_type === "manual"
             ? <span>{manualCardLabel[lang]} · #{line.pos_card_transaction_id}</span>
             : <button type="button" className={styles.secondary} onClick={()=>void openPos(Number(line.pos_card_transaction_id))}>{t.posDetail}</button>}</div>
+          {line.sale?.source_key ? <p className={styles.hint} style={{ overflowWrap: "anywhere" }}>#{line.pos_card_transaction_id} · {line.sale.source_key}</p> : null}
           {line.sale?.source_type === "manual" && line.sale.memo ? <p className={styles.hint}>{line.sale.memo}</p> : null}
         </article>)}</div></section>:null}
         {inspectedDeposit.status==="cancelled"?<div className={styles.cancelRecord}><strong>{t.cancelRecord}</strong><p>{inspectedDeposit.cancel_reason??t.noReason}</p><small>{inspectedDeposit.cancelled_at?new Date(inspectedDeposit.cancelled_at).toLocaleString(lang==="vi"?"vi-VN":"ko-KR",{timeZone:"Asia/Ho_Chi_Minh"}):"-"}</small></div>:null}

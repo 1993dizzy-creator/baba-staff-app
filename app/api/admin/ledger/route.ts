@@ -794,6 +794,10 @@ export async function POST(request: Request) {
       if (!categoryResult.data) return ledgerJson({ ok: false, code: "PARTNER_CATEGORY_MISSING", categoryName }, 400);
       categoryId = Number(categoryResult.data.id);
       partyId = Number(bridgeResult.data.ledger_party_id);
+      if (typeof body.sourceKey === "string" && body.sourceKey.startsWith("sheet-entry:")
+        && (categoryId !== body.categoryId || partyId !== body.partyId)) {
+        return ledgerJson({ ok: false, code: "MANUAL_PARTNER_MAPPING_CHANGED" }, 409);
+      }
     }
     const { data, error } = await supabaseServer.rpc("ledger_create_manual_transaction_v1", {
       p_type: body.type, p_occurred_at: body.occurredAt, p_recognition_month: body.recognitionMonth || null,
@@ -801,6 +805,8 @@ export async function POST(request: Request) {
       p_from_account_id: body.fromAccountId || null, p_to_account_id: body.toAccountId || null,
       p_memo: body.memo || null, p_reason: body.reason || null, p_actor_user_id: auth.actor.id, p_source_key: body.sourceKey || null,
     });
+    if (error?.code === "P0001" && error.message === "LEDGER_MONTH_CLOSED")
+      return ledgerJson({ ok: false, code: "MONTH_CLOSED" }, 409);
     if (error) throw error;
     const result = data as { status?: string };
     if (result.status !== "created") {

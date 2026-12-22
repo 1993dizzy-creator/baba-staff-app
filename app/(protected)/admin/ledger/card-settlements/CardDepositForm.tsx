@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { BarField, keepingInputStyle } from "@/components/bar/keeping/KeepingUi";
 import { planCardDepositWithFees, type AutoCardFeeMonth } from "@/lib/ledger/card-fee-policy";
 import { formatLedgerAmountInput, parseLedgerAmount, sanitizeLedgerAmountInput } from "@/lib/ledger/manual-entry-amount";
-import { manualBusinessDate } from "@/lib/ledger/manual-transaction-form";
+import { getBusinessDate, payablePaymentOccurredAt } from "@/lib/common/business-time";
+import { cardDepositMatches, type CardDepositEvidence, type CardDepositRequest } from "@/lib/ledger/card-deposit-verification";
+import { parkLedgerDraft, resumeLedgerDraft, verificationDraftKey } from "@/lib/ledger/verification-draft";
 import styles from "./card-settlements.module.css";
 
 // 카드 실제 입금 등록(장부 내역 추가 › 수입 › 카드입금). 일반 수입이 아니라 기존 카드정산 API
@@ -37,6 +39,9 @@ export const cardDepositText = {
     staleReplay: "배분이 바뀌었습니다. 미리보기를 다시 확인해주세요.",
     lowHistoricalBalance: "소급 기간 중 카드 정산대기 잔액이 입금액보다 적은 날이 있습니다.",
     created: (count: number) => count > 0 ? `카드 입금을 등록하고 카드매출 ${count}건을 자동 정산했습니다.` : "카드 입금을 등록했습니다.",
+    dateOnly: "입금 시각 미상 · 현지 12:00:00 기록", corporateBank: "법인 계좌",
+    checkResult: "입금 결과 조회", park: "이 요청을 보류하고 다른 입금 입력", hold: "입금 결과가 미확정입니다. 원래 일시와 금액을 보존하고 다시 등록하지 마세요.",
+    collision: "같은 일시·금액·법인 계좌의 입금 기록이 있습니다. 기존 기록을 확인하세요.",
     businessDate: (date: string) => `03:00 이전이라 ${date} 영업일 입금으로 정산합니다.`,
   },
   vi: {
@@ -55,6 +60,9 @@ export const cardDepositText = {
     staleReplay: "Phân bổ đã thay đổi. Hãy kiểm tra lại bản xem trước.",
     lowHistoricalBalance: "Trong thời gian hồi tố có ngày số dư chờ quyết toán thẻ thấp hơn khoản tiền về.",
     created: (count: number) => count > 0 ? `Đã ghi nhận tiền thẻ và tự động quyết toán ${count} doanh thu thẻ.` : "Đã ghi nhận tiền thẻ.",
+    dateOnly: "Không rõ giờ · ghi sổ lúc 12:00:00", corporateBank: "Tài khoản công ty",
+    checkResult: "Tra cứu kết quả", park: "Giữ yêu cầu và nhập khoản khác", hold: "Chưa xác nhận được kết quả. Giữ nguyên thời điểm và số tiền, không ghi lại.",
+    collision: "Đã có bản ghi cùng thời điểm, số tiền và tài khoản công ty. Hãy kiểm tra bản ghi.",
     businessDate: (date: string) => `Trước 03:00 nên quyết toán theo ngày kinh doanh ${date}.`,
   },
 } as const;
@@ -64,8 +72,26 @@ const shortDate = (date: string) => `${date.slice(5, 7)}/${date.slice(8, 10)}`;
 const localNow = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 16);
 
 // 입금일시(베트남 현지) → RPC와 같은 영업일(03:00 이전은 전날).
-export function cardDepositBusinessDate(depositAt: string) {
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(depositAt) ? manualBusinessDate(depositAt.slice(0, 10), depositAt.slice(11, 16)) : depositAt.slice(0, 10);
+function exactCardDepositAt(value: string) {
+  const parts = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}(?::\d{2})?))?$/.exec(value);
+  return parts ? payablePaymentOccurredAt(parts[1], parts[2] ?? "") : null;
+}
+
+export function cardDepositBusinessDate(value: string) {
+  const occurredAt = exactCardDepositAt(value);
+  return occurredAt ? getBusinessDate(new Date(occurredAt)) : "";
+}
+
+type CardAttempt = CardDepositRequest & { collision?: true };
+type CardDepositKey = Pick<CardDepositRequest, "depositAt" | "amount">;
+const cardDepositIdentity = (request: CardDepositKey) => `${request.depositAt}:${request.amount}`;
+
+async function readCardDepositStatus(request: CardDepositKey) {
+  const query = new URLSearchParams({ depositAt: request.depositAt, amount: String(request.amount) });
+  const response = await fetch(`/api/admin/ledger/card-settlements/status?${query}`, { cache: "no-store" });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw new Error(result.code ?? "CARD_DEPOSIT_STATUS_UNAVAILABLE");
+  return result as { status: "absent" | "ambiguous" | "found"; reconciliation?: CardDepositEvidence };
 }
 
 // reason: the RPC result reason (e.g. legacy_unallocated_deposits) that explains a review stop.
@@ -110,38 +136,120 @@ export function useCardDepositSources(month: string, enabled: boolean) {
 
 export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreated }: {
   lang: Lang; sources: CardDepositSources | null; saving: boolean; setSaving: (value: boolean) => void;
-  onCreated: (allocationCount: number) => Promise<void> | void;
+  onCreated: (allocationCount: number, evidence?: CardDepositEvidence) => Promise<void> | void;
 }) {
   const t = cardDepositText[lang];
   const [depositAt, setDepositAt] = useState(localNow), [amount, setAmount] = useState(""), [memo, setMemo] = useState("");
   const [error, setError] = useState("");
   const [replayReason, setReplayReason] = useState("");
   const [reviewed, setReviewed] = useState<{ key: string; preview: ReplayPreview } | null>(null);
+  const [pending, setPending] = useState<CardAttempt | null>(null);
+  const [evidence, setEvidence] = useState<CardDepositEvidence | null>(null);
+  const [dateOnly, setDateOnly] = useState(false);
   const inFlight = useRef(false);
+  useEffect(() => {
+    try {
+      const stored = sessionStorage.getItem(verificationDraftKey("card"));
+      if (stored) setPending(JSON.parse(stored));
+    } catch { /* The normal deposit send path independently requires storage. */ }
+  }, []);
+  const occurredAt = exactCardDepositAt(depositAt);
   const businessDate = cardDepositBusinessDate(depositAt);
   // Same FIFO contract as ledger_create_card_deposit_auto_allocate_v1; the RPC re-plans under lock on save.
   const plan = planCardDepositWithFees(sources?.sales ?? [], parseLedgerAmount(amount) ?? 0, businessDate, sources?.autoFeeMonths ?? []);
   const replay = Boolean(sources?.latestActiveDepositDate && businessDate < sources.latestActiveDepositDate);
   const reviewKey = JSON.stringify([depositAt, amount, memo, replayReason]);
   const preview = reviewed?.key === reviewKey ? reviewed.preview : null;
-  const canSubmit = !!sources && !saving && (replay
+  const canSubmit = !!sources && !saving && !pending && !!occurredAt && (replay
     ? Boolean(depositAt && (parseLedgerAmount(amount) ?? 0) > 0 && replayReason.trim())
     : plan.error === null);
+  async function readPending() {
+    const depositAmount = parseLedgerAmount(amount);
+    if (inFlight.current || saving || (!pending && (!occurredAt || depositAmount === null))) return;
+    inFlight.current = true; setSaving(true); setError(""); setEvidence(null);
+    try {
+      const storageKey = verificationDraftKey("card");
+      const lookup = { depositAt: occurredAt ?? "", amount: depositAmount ?? 0 };
+      const held = pending ? null : resumeLedgerDraft(storageKey, cardDepositIdentity(lookup));
+      const original = pending ?? (held ? JSON.parse(held) as CardAttempt : null);
+      if (held) setPending(original);
+      if (original && sessionStorage.getItem(storageKey) !== JSON.stringify(original)) throw new Error(t.hold);
+      const result = await readCardDepositStatus(original ?? lookup), actual = result.reconciliation;
+      if (storageKey !== verificationDraftKey("card")) throw new Error(t.hold);
+      setEvidence(actual ?? null);
+      if (original && !original.collision && actual && cardDepositMatches(original, actual)) {
+        sessionStorage.removeItem(storageKey);
+        setPending(null);
+        await onCreated(actual.lines.length, actual);
+        return;
+      }
+      if (original?.collision || result.status === "ambiguous") setError(t.collision);
+      else if (original || !actual) setError(t.hold);
+    } catch {
+      setError(t.hold);
+    } finally {
+      inFlight.current = false; setSaving(false);
+    }
+  }
+
   async function submit() {
     const depositAmount = parseLedgerAmount(amount);
-    if (inFlight.current || !canSubmit || depositAmount === null) return;
+    if (inFlight.current || !canSubmit || !occurredAt || depositAmount === null) return;
     inFlight.current = true; setSaving(true); setError("");
     try {
       const endpoint = replay ? "/api/admin/ledger/card-settlements/replay" : "/api/admin/ledger/card-settlements";
+      const request = { depositAt: occurredAt, amount: depositAmount, memo };
+      const snapshot: CardDepositRequest = { ...request, businessDate,
+        allocations: plan.rows.map(({ transactionId, allocatedAmount }) => ({ transactionId, allocatedAmount })) };
+      const storageKey = replay ? null : verificationDraftKey("card");
+      if (storageKey) {
+        if (sessionStorage.getItem(storageKey)) throw new Error(t.hold);
+        const held = resumeLedgerDraft(storageKey, cardDepositIdentity(snapshot));
+        if (held) {
+          setPending(JSON.parse(held));
+          return;
+        }
+        const existing = await readCardDepositStatus(snapshot);
+        if (storageKey !== verificationDraftKey("card")) throw new Error(t.hold);
+        if (existing.status !== "absent") {
+          const collision = { ...snapshot, collision: true } as const;
+          sessionStorage.setItem(storageKey, JSON.stringify(collision));
+          setPending(collision);
+          setEvidence(existing.reconciliation ?? null);
+          throw new Error(t.collision);
+        }
+        sessionStorage.setItem(storageKey, JSON.stringify(snapshot));
+        setPending(snapshot);
+      }
       const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-        depositAt: `${depositAt}:00+07:00`, amount: depositAmount, memo,
-        ...(replay ? { reason: replayReason, previewToken: preview?.previewToken } : {}),
+        ...request, ...(replay ? { reason: replayReason, previewToken: preview?.previewToken } : {}),
       }) });
       const body = await response.json();
       if (replay && !response.ok) setReviewed(null);
+      if (storageKey && body.code === "DUPLICATE_CARD_DEPOSIT") {
+        const collision = { ...snapshot, collision: true } as const;
+        sessionStorage.setItem(storageKey, JSON.stringify(collision));
+        setPending(collision);
+        throw new Error(t.collision);
+      }
+      if (storageKey && !response.ok && ["MONTH_CLOSED", "INVALID_INPUT", "INSUFFICIENT_UNSETTLED_CARD_SALES",
+        "INSUFFICIENT_CARD_PENDING", "CARD_FEE_REVIEW_REQUIRED", "CARD_DATA_INVALID", "CARD_FIFO_PREVIEW_REQUIRED"].includes(body.code)) {
+        sessionStorage.removeItem(storageKey);
+        setPending(null);
+      }
       if (!response.ok) throw new Error(cardDepositErrorMessage(String(body.code), lang, body.result?.reason));
       if (replay && body.result?.status === "preview") {
         setReviewed({ key: reviewKey, preview: body.result });
+        return;
+      }
+      if (storageKey) {
+        const result = await readCardDepositStatus(snapshot), actual = result.reconciliation;
+        setEvidence(actual ?? null);
+        if (!actual || actual.id !== body.result?.reconciliationId || actual.deposit_transaction_id !== body.result?.transactionId
+          || !cardDepositMatches(snapshot, actual)) throw new Error(t.hold);
+        sessionStorage.removeItem(storageKey);
+        setPending(null);
+        await onCreated(actual.lines.length, actual);
         return;
       }
       await onCreated(Array.isArray(body.result?.allocations) ? body.result.allocations.length : 0);
@@ -151,8 +259,18 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
       inFlight.current = false; setSaving(false);
     }
   }
-  return { depositAt, setDepositAt, amount, setAmount, memo, setMemo, businessDate, plan, canSubmit, error, submit,
-    replay, replayReason, setReplayReason, preview, submitLabel: replay ? preview ? t.applyReplay : t.previewReplay : t.submitDeposit };
+  function parkPending() {
+    if (!pending || saving || inFlight.current) return;
+    try {
+      parkLedgerDraft(verificationDraftKey("card"), cardDepositIdentity(pending), pending);
+      setPending(null); setEvidence(null); setAmount(""); setMemo(""); setError("");
+    } catch { setError(t.hold); }
+  }
+  return { depositAt, setDepositAt: (value: string) => { setDepositAt(value); setEvidence(null); }, occurredAt,
+    amount, setAmount: (value: string) => { setAmount(value); setEvidence(null); }, memo, setMemo, businessDate, plan, canSubmit, error, submit,
+    pending, evidence, readPending, parkPending, dateOnly, setDateOnly, replay, replayReason, setReplayReason, preview,
+    submitLabel: replay ? preview ? t.applyReplay : t.previewReplay : t.submitDeposit };
+
 }
 
 export type CardDepositDraft = ReturnType<typeof useCardDepositDraft>;
@@ -162,10 +280,25 @@ export function CardDepositFields({ lang, draft, sources, sourcesError, disabled
   lang: Lang; draft: CardDepositDraft; sources: CardDepositSources | null; sourcesError: string | null; disabled: boolean;
 }) {
   const t = cardDepositText[lang], { plan } = draft;
+  if (draft.pending) return <section className={styles.preview} data-card-deposit-pending>
+    <p>{draft.pending.depositAt} · {money(draft.pending.amount)} · {t.corporateBank}</p>
+    {draft.pending.memo ? <p>{draft.pending.memo}</p> : null}
+    <ul>{draft.pending.allocations.map(line => <li key={line.transactionId}>#{line.transactionId} · {money(line.allocatedAmount)}</li>)}</ul>
+    {draft.evidence ? <CardDepositResult lang={lang} record={draft.evidence} showAllocations /> : null}
+    <p role="alert">{draft.error || (draft.pending.collision ? t.collision : t.hold)}</p>
+    <button type="button" disabled={disabled} className={styles.secondary} onClick={() => void draft.readPending()}>{t.checkResult}</button>
+    <button type="button" disabled={disabled} className={styles.secondary} onClick={draft.parkPending}>{t.park}</button>
+  </section>;
+  const dateOnly = draft.dateOnly;
   const saleDateLabel = (date: string) => `${t.saleDate} ${shortDate(date)}`;
   return <div className={styles.formGrid} data-card-deposit-form>
-    <BarField label={`📅 ${t.depositDate}`} required compact>{({ id }) => <input id={id} data-card-deposit-field="deposit-at" required type="datetime-local" disabled={disabled} value={draft.depositAt} onChange={e => draft.setDepositAt(e.target.value)} style={keepingInputStyle} />}</BarField>
-    {draft.businessDate !== draft.depositAt.slice(0, 10) ? <p className={styles.hint} data-card-deposit-field="business-date-note">{t.businessDate(draft.businessDate)}</p> : null}
+    <BarField label={`📅 ${t.depositDate}`} required compact>{({ id }) => <input id={id} data-card-deposit-field="deposit-at" required type={dateOnly ? "date" : "datetime-local"} step={dateOnly ? undefined : 1} disabled={disabled} value={draft.depositAt} onChange={e => draft.setDepositAt(e.target.value)} style={keepingInputStyle} />}</BarField>
+    <label className={styles.hint}><input type="checkbox" checked={dateOnly} disabled={disabled}
+      onChange={event => {
+        draft.setDateOnly(event.target.checked);
+        draft.setDepositAt(event.target.checked ? draft.depositAt.slice(0, 10) : draft.depositAt ? `${draft.depositAt}T12:00:00` : "");
+      }} /> {t.dateOnly}</label>
+    {draft.businessDate && draft.businessDate !== draft.depositAt.slice(0, 10) ? <p className={styles.hint} data-card-deposit-field="business-date-note">{t.businessDate(draft.businessDate)}</p> : null}
     <BarField label={`💵 ${t.depositAmount}`} required compact>{({ id }) => <input id={id} data-card-deposit-field="amount" required inputMode="numeric" autoComplete="off" disabled={disabled} value={formatLedgerAmountInput(draft.amount)} onChange={e => draft.setAmount(sanitizeLedgerAmountInput(e.target.value))} style={keepingInputStyle} />}</BarField>
     {draft.replay ? <>
       <p className={styles.hint}>{t.replayHint}</p>
@@ -192,15 +325,31 @@ export function CardDepositFields({ lang, draft, sources, sourcesError, disabled
       : plan.error === "review_required" ? <p role="alert" className={styles.validation}>{plan.reviewReason === "legacy_unallocated_deposits" ? t.legacyBlocked : t.reviewRequired}</p>
       : plan.error ? <p role="alert" className={styles.validation}>{t.invalidAmount}</p>
       : <>
+        <p>{draft.occurredAt} · {t.corporateBank}</p>
         <ol className={styles.previewRows}>{plan.rows.map(row => <li key={row.transactionId}>
           <div><time dateTime={row.businessDate}>{saleDateLabel(row.businessDate)}</time><span>{t.thisSettlement} <strong>{money(row.allocatedAmount)}</strong></span></div>
-          {sources.sales?.find(sale => sale.id === row.transactionId)?.source_type === "manual" ? <div>{manualCardLabel[lang]} · #{row.transactionId}</div> : null}
-          <div className={styles.previewBalance}>{money(row.outstandingBefore)} → {money(row.outstandingAfter)}</div>
+          {sources.sales?.find(sale => sale.id === row.transactionId)?.source_type === "manual" ? <div>{manualCardLabel[lang]}</div> : null}
+          <div className={styles.previewBalance}>{money(row.outstandingBefore)} → {money(row.outstandingAfter)} · #{row.transactionId}</div>
         </li>)}</ol>
         <p className={styles.previewTotal}>{t.totalSettlement} <strong>{money(plan.totalAllocated)}</strong> = {t.actualDeposit}</p>
       </>}
     </section>}
     <BarField label={`📝 ${t.memo}`} compact>{({ id }) => <input id={id} data-card-deposit-field="memo" disabled={disabled} value={draft.memo} onChange={e => draft.setMemo(e.target.value)} style={keepingInputStyle} />}</BarField>
+    <button type="button" disabled={disabled || !draft.occurredAt || parseLedgerAmount(draft.amount) === null}
+      className={styles.secondary} onClick={() => void draft.readPending()}>{t.checkResult}</button>
+    {draft.evidence ? <CardDepositResult lang={lang} record={draft.evidence} showAllocations /> : null}
     {draft.error ? <p role="alert" className={styles.validation}>{draft.error}</p> : null}
   </div>;
+}
+
+export function CardDepositResult({ lang, record, showAllocations }: { lang: Lang; record: CardDepositEvidence; showAllocations?: boolean }) {
+  const occurredAt = new Date(Date.parse(record.deposit.occurred_at) + 7 * 3_600_000).toISOString().slice(0, 19);
+  return <section className={styles.preview} data-card-deposit-result>
+    <p>{lang === "vi" ? "Quyết toán" : "정산"} #{record.id} · {lang === "vi" ? "Bút toán" : "전표"} #{record.deposit_transaction_id} · {record.status}</p>
+    <p><time dateTime={record.deposit.occurred_at}>{occurredAt}+07:00</time> · {money(Number(record.deposit_amount))}</p>
+    {record.deposit.source_key ? <p style={{ overflowWrap: "anywhere" }}>{record.deposit.source_key}</p> : null}
+    <ul>{record.deposit.movements.map(move => <li key={move.id}>{move.fund_account?.display_name} · #{move.id} · {money(Number(move.amount))}</li>)}</ul>
+    {showAllocations ? <ul>{record.lines.map(line => <li key={line.id}>#{line.pos_card_transaction_id} · {money(Number(line.allocated_gross_amount))}</li>)}</ul> : null}
+    {record.audit ? <p>{lang === "vi" ? "Kiểm toán" : "감사"} #{record.audit.id} · #{record.audit.actor_user_id} · {record.audit.created_at}</p> : null}
+  </section>;
 }
