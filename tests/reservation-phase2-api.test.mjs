@@ -46,6 +46,12 @@ test('all five roles list/detail via signed session; Staff minimum DTO remains s
     const r=await create(db,payload({requestKey:undefined}));const h=harness(db);
     for(const [id,role] of [[1,'owner'],[2,'master'],[3,'manager'],[4,'leader'],[5,'staff']]) {
       login(h,id,role);
+      const beforeHomeRead = h.calls.length;
+      const homeList = await h.request('list');
+      assert.equal(homeList.response.status,200);
+      assert.deepEqual(h.calls.slice(beforeHomeRead), [['reservation_list_v1', {
+        p_actor_user_id: id, p_business_date_from: homeList.body.today, p_business_date_to: homeList.body.today, p_statuses: null,
+      }]]);
       const list=await h.request('list',{query:'?from=2026-11-15&to=2026-11-15'});
       assert.equal(list.response.status,200,role);assert.equal(list.body.tables.length,27);
       assert.equal(list.body.permissions.manage,role!=='staff');

@@ -42,7 +42,9 @@ for (const lang of ['ko','vi']) test(`${lang}: store link, nested activation and
 test('shared page remains inside protected layout; admin authorization and global session checks are unchanged', () => {
   const page = readFileSync('app/(protected)/tables/page.tsx','utf8');
   assert.doesNotMatch(page,/requireRole|canAccessAdmin|\/admin\/tables/);
-  assert.match(page,/fetch\("\/api\/tables"/);
+  assert.match(page,/useTablesReadContext\(\)/);
+  const provider = readFileSync('app/(protected)/tables/TablesReadProvider.tsx','utf8');
+  assert.match(provider,/fetch\("\/api\/tables"/);
   const layout = readFileSync('app/(protected)/layout.tsx','utf8');
   assert.match(layout,/isLoggedIn/); assert.match(layout, /UserSessionRefresher/);
 });
