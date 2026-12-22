@@ -2,7 +2,7 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } from "@/lib/payroll/payment-snapshot";
-import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting, withPayrollSourceState } from "@/lib/payroll/accounting-server";
 import { confirmedPayrollAccounting } from "@/lib/payroll/accounting";
 import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
@@ -58,6 +58,8 @@ export async function POST(request:Request){
       if(!validPaymentTargetIds((members??[]).map(row=>Number(row.user_id)),userId))return fail("PAYROLL_EMPLOYEE_NOT_IN_BATCH");
       if(members!.find(row=>Number(row.user_id)===userId)?.payment_status==="paid")return fail("PAYROLL_EMPLOYEE_ALREADY_PAID");
     }
+    // 계산 전에 읽은 원천 상태를 지급 함수가 잠금 안에서 다시 비교한다.
+    const sourceStates=await loadPayrollSourceStates(month,[userId]);
     const [overview,accounting]=await Promise.all([loadPayrollOverview(month),loadPayrollAccounting(month)]);
     const accountingOf=new Map(overview.employees.map(item=>[item.userId,resolvePayrollAccounting(item,overview.rawByUser.get(item.userId),accounting)]));
     if(!validPaymentTargetIds(overview.employees.map(item=>item.userId),userId))return payrollJson({ok:false,code:"INVALID_PAYMENT_TARGETS"},409);
@@ -77,7 +79,7 @@ export async function POST(request:Request){
     const calculationSnapshot=buildEmployeePaymentSnapshot(employee,raw,overview.snapshot.sourceSnapshot as Record<string,unknown>,confirmation);const calculationHash=payrollPaymentSnapshotHash(calculationSnapshot);
     if(calculationHash!==expectedHash)return payrollJson({ok:false,code:"PAYROLL_CALCULATION_STALE",message:"급여 계산 결과가 변경되었습니다. 다시 확인해주세요.",messageVi:"Kết quả tính lương đã thay đổi. Vui lòng kiểm tra lại."},409);
     if(actualPaidAmount!==netPayoutAmount&&!differenceReason)return payrollJson({ok:false,code:"PAYROLL_PAYMENT_REASON_REQUIRED"},400);
-    const{data,error}=await supabaseServer.rpc("payroll_pay_employee_v3",{p_month:`${month}-01`,p_targets:targets,p_user_id:userId,p_calculation_snapshot:calculationSnapshot,p_calculation_hash:calculationHash,p_calculated_net_amount:netPayoutAmount,p_actual_paid_amount:actualPaidAmount,p_difference_reason:differenceReason||null,p_payment_date:paymentDate,p_fund_account_id:fundAccountId,p_actor_user_id:auth.actor.id,p_engine_version:overview.snapshot.sourceSnapshot.engineVersion,p_common_settings_snapshot:overview.snapshot.sourceSnapshot,p_director_insurance_amount:confirmation?.directorInsuranceAmount??overview.directorInsuranceAmount});
+    const{data,error}=await supabaseServer.rpc("payroll_pay_employee_v3",{p_month:`${month}-01`,p_targets:targets,p_user_id:userId,p_calculation_snapshot:withPayrollSourceState(calculationSnapshot,sourceStates?.[userId]),p_calculation_hash:calculationHash,p_calculated_net_amount:netPayoutAmount,p_actual_paid_amount:actualPaidAmount,p_difference_reason:differenceReason||null,p_payment_date:paymentDate,p_fund_account_id:fundAccountId,p_actor_user_id:auth.actor.id,p_engine_version:overview.snapshot.sourceSnapshot.engineVersion,p_common_settings_snapshot:overview.snapshot.sourceSnapshot,p_director_insurance_amount:confirmation?.directorInsuranceAmount??overview.directorInsuranceAmount});
     return error?fail(error.message):payrollJson({ok:true,result:data});
   }catch(error){return fail(error instanceof Error?error.message:"PAYROLL_PAYMENT_FAILED")}
 }

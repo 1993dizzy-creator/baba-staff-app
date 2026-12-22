@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import PayrollModal from "./PayrollModal";
 import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import {
-  confirmedPayrollAccounting, expectedConfirmedNet, parsePayrollAccountingRequest, payrollAccountingStatusLabel,
+  confirmedPayrollAccounting, expectedConfirmedNet, parsePayrollAccountingRequest, payrollAccountingStatusLabel, supersededByAccountingDocument,
   PAYROLL_ACCOUNTING_AMOUNT_KEYS, PAYROLL_ACCOUNTING_ENDPOINT,
   type PayrollAccountingAmounts, type PayrollAccountingBasis,
 } from "@/lib/payroll/accounting";
@@ -22,8 +22,11 @@ const copy = {
     selected: "선택 직원", empty: "회계 확정할 수 있는 미지급 직원이 없습니다.", close: "닫기", save: "선택 직원 회계 확정", loading: "처리 중…",
     basis: "확정 근거", statement: "회계 명세서", exception: "별도 지급 예외", ref: "명세서 행(이름·사번)", approval: "예외 승인 근거",
     employeeInsuranceAmount: "직원 보험", employerInsuranceAmount: "회사 보험", employeePitAmount: "직원 TNCN", companyPitAmount: "회사 TNCN", netAmount: "최종 실수령",
-    reason: "차액 사유", app: "APP 예상", undetermined: "미확정", difference: "공제 계산과 차액", fill: "APP 예상값 넣기",
-    blank: "금액 칸은 비워 두면 미확정입니다. 0원으로 확정하려면 0을 직접 입력하세요.",
+    reason: "차액 사유", app: "APP 예상", undetermined: "미확정", unregistered: "미등록", difference: "공제 계산과 차액", fill: "APP 예상값 넣기",
+    blank: "금액 칸은 비워 두면 미확정입니다. 0원으로 확정하려면 0을 직접 입력하세요. 보험 미등록·TNCN 미확정 금액은 APP 예상값으로 채워지지 않습니다.",
+    outdated: "이 회계 원본은 이미 더 새로운 버전으로 확정되었습니다. 최신 버전으로 다시 확인해주세요.",
+    supersede: (names: string) => `같은 원본의 다른 버전으로 확정된 직원은 저장하면 재확인이 필요한 상태로 바뀝니다: ${names}`,
+    superseded: (count: number) => `이전 버전으로 확정된 ${count}명은 다시 확정해야 지급할 수 있습니다.`, documentChanged: "회계 원본이 새 버전으로 바뀜",
     invalid: "빈 금액, 원본 식별자·버전, 명세서 행 또는 승인 근거, 차액 사유를 확인해주세요.",
     revoke: "확정 해제", revokeReason: "해제 사유", done: "회계 확정을 저장했습니다.", revoked: "회계 확정을 해제했습니다.",
     changed: "급여 원천이나 지급 상태가 바뀌었습니다. 새로 불러온 금액을 다시 확인해주세요.",
@@ -37,8 +40,11 @@ const copy = {
     selected: "Nhân viên đã chọn", empty: "Không có nhân viên chưa chi trả nào có thể xác nhận.", close: "Đóng", save: "Xác nhận nhân viên đã chọn", loading: "Đang xử lý…",
     basis: "Căn cứ", statement: "Bảng lương kế toán", exception: "Ngoại lệ chi riêng", ref: "Dòng trong bảng (tên·mã)", approval: "Căn cứ duyệt ngoại lệ",
     employeeInsuranceAmount: "BH nhân viên", employerInsuranceAmount: "BH công ty", employeePitAmount: "TNCN nhân viên", companyPitAmount: "TNCN công ty", netAmount: "Thực nhận cuối cùng",
-    reason: "Lý do chênh lệch", app: "APP dự kiến", undetermined: "Chưa xác định", difference: "Chênh lệch so với phép trừ", fill: "Điền số APP dự kiến",
-    blank: "Ô trống nghĩa là chưa xác nhận. Muốn xác nhận 0₫, hãy nhập số 0.",
+    reason: "Lý do chênh lệch", app: "APP dự kiến", undetermined: "Chưa xác định", unregistered: "Chưa đăng ký", difference: "Chênh lệch so với phép trừ", fill: "Điền số APP dự kiến",
+    blank: "Ô trống nghĩa là chưa xác nhận. Muốn xác nhận 0₫, hãy nhập số 0. BH chưa đăng ký và TNCN chưa xác định sẽ không được điền từ số APP.",
+    outdated: "Tài liệu này đã được xác nhận theo phiên bản mới hơn. Hãy kiểm tra lại theo phiên bản mới nhất.",
+    supersede: (names: string) => `Khi lưu, nhân viên đã xác nhận theo phiên bản khác của cùng tài liệu sẽ cần xác nhận lại: ${names}`,
+    superseded: (count: number) => `${count} người theo phiên bản cũ phải được xác nhận lại trước khi chi trả.`, documentChanged: "Tài liệu kế toán đã có phiên bản mới",
     invalid: "Kiểm tra ô trống, mã·phiên bản tài liệu, dòng trong bảng hoặc căn cứ duyệt và lý do chênh lệch.",
     revoke: "Bỏ xác nhận", revokeReason: "Lý do bỏ xác nhận", done: "Đã lưu xác nhận kế toán.", revoked: "Đã bỏ xác nhận kế toán.",
     changed: "Dữ liệu lương hoặc trạng thái chi trả đã thay đổi. Hãy kiểm tra lại số tiền vừa tải.",
@@ -73,6 +79,7 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
   const knownDirector = unpaid.map(employee => confirmedPayrollAccounting(employee.accounting)?.directorInsuranceAmount).find(amount => amount !== undefined);
   const directorText = director ?? (knownDirector === undefined ? "" : String(knownDirector));
   const chosen = eligible.filter(employee => drafts[employee.userId]);
+  const superseding = chosen.length ? supersededByAccountingDocument(unpaid, source, new Set(chosen.map(employee => employee.userId))) : [];
   const rows = chosen.map(employee => {
     const draft = drafts[employee.userId];
     const amounts = Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => [key, asAmount(draft.amounts[key])])) as Record<AmountKey, number | null>;
@@ -109,13 +116,14 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
       const response = await requestWrite(PAYROLL_ACCOUNTING_ENDPOINT, { method, headers: { "Content-Type": "application/json" }, body });
       const data = await response.json().catch(() => null);
       if (response.ok && data?.ok === true) {
-        setNotice({ error: false, text: success });
+        const superseded = Number(data.result?.supersededCount ?? 0);
+        setNotice({ error: false, text: superseded > 0 ? `${success} ${t.superseded(superseded)}` : success });
         setRevoking(null);
         if (method === "POST") { sent.current = null; setDrafts({}); }
       } else if (response.status < 500 && data?.ok === false) {
         const code = String(data.code);
         setNotice({ error: true, text: CHANGED.has(code) ? t.changed : code === "PAYROLL_ACCOUNTING_DIRECTOR_CONFLICT" ? t.directorConflict
-          : code === "PAYROLL_ACCOUNTING_SOURCE_REF_DUPLICATE" ? t.duplicate
+          : code === "PAYROLL_ACCOUNTING_SOURCE_REF_DUPLICATE" ? t.duplicate : code === "PAYROLL_ACCOUNTING_SOURCE_OUTDATED" ? t.outdated
           : code === "INVALID_ACCOUNTING_CONFIRMATION" || code === "PAYROLL_ACCOUNTING_REASON_REQUIRED" ? t.invalid : `${t.failed} (${code})` });
       } else setNotice({ error: true, text: t.unknown });
     } catch {
@@ -156,15 +164,17 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
             {field(t.fingerprint, source.fingerprint, fingerprint => setSource({ ...source, fingerprint }))}
             <label>{t.director}<input inputMode="numeric" value={directorText} onChange={event => setDirector(event.target.value)} /></label>
           </div>
+          {superseding.length ? <p role="note">{t.supersede(superseding.map(employee => employee.name).join(", "))}</p> : null}
           {!eligible.length ? <p>{t.empty}</p> : null}
           {eligible.map(employee => {
-            const { app, status, confirmation } = employee.accounting!;
+            const { app, status, confirmation, recheckReason } = employee.accounting!;
             const draft = drafts[employee.userId];
             const difference = rows.find(row => row.input.userId === employee.userId)?.difference;
-            const show = (amount: number | null) => amount === null ? t.undetermined : formatVnd(amount);
+            const show = (amount: number | null, key?: AmountKey) => amount !== null ? formatVnd(amount)
+              : key === "employeeInsuranceAmount" || key === "employerInsuranceAmount" ? t.unregistered : t.undetermined;
             return <section key={employee.userId} className={styles.row} aria-label={employee.name}>
               <label className={styles.check}><input type="checkbox" checked={Boolean(draft)} onChange={event => toggle(employee, event.target.checked)} />
-                {employee.name} · {payrollAccountingStatusLabel(status, lang)}
+                {employee.name} · {payrollAccountingStatusLabel(status, lang)}{recheckReason === "document" ? ` (${t.documentChanged})` : ""}
                 {status === "confirmed" && confirmation ? ` ${formatVnd(confirmation.netAmount)}` : ` · ${t.app} ${show(app!.netAmount)}`}</label>
               {draft ? <>
                 <div className={styles.grid}>
@@ -177,7 +187,7 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
                 </div>
                 <div className={styles.grid}>{PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => <label key={key}>{t[key]}
                   <input inputMode="numeric" value={draft.amounts[key]} onChange={event => edit(employee.userId, { amounts: { ...draft.amounts, [key]: event.target.value } })} />
-                  <small>{t.app} {show(app![key])}</small></label>)}</div>
+                  <small>{t.app} {show(app![key], key)}</small></label>)}</div>
                 {difference ? <p>{t.difference} {formatVnd(difference)}</p> : null}
                 {difference ? field(t.reason, draft.reason, reason => edit(employee.userId, { reason }), 500) : null}
               </> : status === "confirmed" && confirmation ? revoking?.id === confirmation.id ? <div className={styles.grid}>

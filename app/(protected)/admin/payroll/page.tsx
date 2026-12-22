@@ -24,13 +24,14 @@ import { attendanceText } from "@/lib/text";
 import { PayrollDashboardFilters, PayrollDashboardSummary } from "@/components/payroll/PayrollDashboardSummary";
 import BulkPayrollPayment from "@/components/payroll/BulkPayrollPayment";
 import PayrollAccountingConfirm from "@/components/payroll/PayrollAccountingConfirm";
+import { PayrollStatusTotals } from "@/components/payroll/PayrollStatusTotals";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewCategoryLabel } from "@/lib/payroll/review-reasons";
 
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
-type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null };
+type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null; employee_insurance_total?:number; employer_insurance_total?:number; employee_pit_total?:number; company_pit_total?:number; actual_company_cost_total?:number };
 type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; accountingState?:"available"|"unavailable"|"unknown"|null; paymentBatch:Run|null };
 type ReviewWorkResult = NonNullable<ReturnType<typeof collectPayrollReviewWork>>;
 type ReviewWorkRows = ReviewWorkResult["rows"];
@@ -301,6 +302,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         {group.part!=="owner"&&<CombinedPartTotal employees={group.employees} lang={lang} partName={partLabel(l,group.part)} future={overview?.future===true}/>}
       </section>)}
     </section>
+    {overview?.monthClosed&&overview.summary&&overview.employees.length>0&&(overview.accountingState==="available"||overview.paymentBatch)&&<PayrollStatusTotals employees={overview.employees} summary={overview.summary} batch={overview.paymentBatch} lang={lang}/>}
     {overview&&<InsuranceSummaryCard taxUndetermined={overview.future?0:overview.employees.filter(employee=>employee.tax?.status==="requires_review"&&employee.payment?.payment_status!=="paid").length} current={overview.future?null:overview.summary} projected={overview.projectedSummary} mealAllowancePolicyMissing={overview.mealAllowancePolicyMissing} lang={lang}/>}
   </section></Container>;
 }

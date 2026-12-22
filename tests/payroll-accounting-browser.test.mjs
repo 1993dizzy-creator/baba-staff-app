@@ -139,9 +139,69 @@ for (const [lang, status, reason, amount] of [
       else {
         await pay.click();
         const dialog = page.getByRole('dialog');
-        assert.match(await dialog.textContent(), lang === 'ko' ? /APP 예상 실수령.*TNCN 미확정.*회계 확정 실수령/s : /APP dự kiến.*Chưa xác định TNCN.*Kế toán đã chốt/s);
+        assert.match(await dialog.textContent(), lang === 'ko' ? /APP 예상 실수령.*TNCN 미확정.*회계 확정 실수령/s : /APP dự kiến.*Chưa xác định BH·TNCN.*Kế toán đã chốt/s);
         assert.ok(await dialog.locator('input').evaluateAll(inputs => inputs.some(input => input.value.replace(/\D/g, '') === '8300000')));
       }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
+    });
+  });
+}
+
+const summary = { totalPreInsurancePayoutAmount: 131000000, totalEmployeeInsuranceDeductionAmount: 100000, totalEmployeePitDeductionAmount: 0, totalCompanyPitAmount: 0, totalAdvanceAmount: 500000,
+  totalNetAmount: 130400000, totalEmployerInsuranceAmount: 200000, directorInsuranceAmount: 700000, totalInsuranceRemittanceAmount: 1000000, totalCompanyCostAmount: 132900000, mealAllowanceAmount: 1000000 };
+for (const [lang, t] of Object.entries({
+  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', fill: 'APP 예상값 넣기', insurance: /^직원 보험/, companyInsurance: /^회사 보험/, companyPit: /^회사 TNCN/, net: /^최종 실수령/,
+    unregistered: /미등록/, note: /재확인이 필요한 상태로 바뀝니다: Fixture Two/, saved: /이전 버전으로 확정된 1명/, changed: '회계 원본이 새 버전으로 바뀜', strip: 'APP 예상 · 보험 미등록', zero: /보험 미등록 1명.*확정된 0원이 아닙니다/ },
+  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', fill: 'Điền số APP dự kiến', insurance: /^BH nhân viên/, companyInsurance: /^BH công ty/, companyPit: /^TNCN công ty/, net: /^Thực nhận cuối cùng/,
+    unregistered: /Chưa đăng ký/, note: /sẽ cần xác nhận lại: Fixture Two/, saved: /1 người theo phiên bản cũ/, changed: 'Tài liệu kế toán đã có phiên bản mới', strip: 'APP dự kiến · chưa có BH', zero: /1 người chưa đăng ký BH.*không phải số 0₫ đã chốt/ },
+})) {
+  test(`${lang}: unregistered insurance is never copied as 0, a new version warns, and the three totals stay apart`, { skip }, async () => {
+    await run(lang, async ({ page, request, reply }) => {
+      const tax = { status: 'not_applicable', taxMode: 'not_applicable', accountingName: 'ACC ONE', warningCodes: [], employeePitDeductionAmount: 0, companyPitAmount: 0 };
+      const unregistered = { ...app, employeeInsuranceAmount: null, employerInsuranceAmount: null, employeePitAmount: 0, companyPitAmount: 0, netAmount: null };
+      const base = employee('unconfirmed');
+      const one = { ...base, tax, insuranceEnrolled: false, amounts: { ...base.amounts, currentAmount: 8500000, netPayoutAmount: 8500000, employeeInsuranceDeductionAmount: 0, employerInsuranceAmount: 0 },
+        accounting: { ...base.accounting, app: unregistered } };
+      const two = { ...employee('confirmed'), userId: 42, name: 'Fixture Two' };
+      await request(0, overviewUrl);
+      const paymentBatch = { id: 9, status: 'paying', target_employee_count: 3, paid_employee_count: 1, calculated_net_total: 120000000, actual_paid_total: 120000100, difference_total: 100, completed_at: null,
+        employee_insurance_total: 1, employer_insurance_total: 2, employee_pit_total: 3, company_pit_total: 4, actual_company_cost_total: 121000000 };
+      await reply(0, { ...body([one, two]), summary, projectedSummary: null, paymentBatch });
+      const totals = page.getByTestId('payroll-status-totals');
+      const rows = await totals.getByRole('row').evaluateAll(items => items.map(item => [...item.children].map(cell => cell.textContent.replace(/[^\d—]/g, ''))));
+      assert.deepEqual(rows[3].slice(1), ['130400000', '8300000', '120000100'], 'net: APP expected, confirmed, paid');
+      assert.deepEqual(rows[6].slice(1), ['131900000', String(8300000 + 110000 + 90000 + 500000 + 210000 + 700000), '121000000'], 'company cost');
+      assert.match(await totals.textContent(), t.zero);
+      assert.ok(await totals.evaluate(node => [...node.querySelectorAll('[role="cell"]')].every(cell => cell.scrollWidth <= cell.clientWidth + 1)), 'amounts fit at 320px');
+      await totals.screenshot({ path: `.local/payroll-status/totals-${lang}.png` });
+      await page.locator('button[aria-controls="payroll-part-hall"]').click();
+      assert.match(await page.locator('#payroll-review-41').textContent(), new RegExp(t.strip));
+
+      await page.getByRole('button', { name: t.open }).click();
+      const dialog = page.getByRole('dialog'), box = label => dialog.getByLabel(label, { exact: typeof label === 'string' });
+      await box(t.source).fill('sheet');
+      await box(t.version).fill('v1');
+      await box(t.director).fill('700000');
+      await dialog.getByRole('checkbox').first().check();
+      assert.equal(await dialog.getByRole('note').count(), 0, 'the same version sends nobody back');
+      await box(t.version).fill('v2');
+      assert.match(await dialog.getByRole('note').textContent(), t.note);
+      await dialog.getByRole('button', { name: t.fill }).click();
+      assert.deepEqual([await box(t.insurance).inputValue(), await box(t.companyInsurance).inputValue(), await box(t.companyPit).inputValue(), await box(t.net).inputValue()], ['', '', '0', '']);
+      assert.match(await dialog.locator('section').first().textContent(), t.unregistered);
+      assert.equal(await dialog.getByRole('button', { name: t.save }).isDisabled(), true);
+      await box(t.insurance).fill('0');
+      await box(t.companyInsurance).fill('0');
+      await box(t.net).fill('8500000');
+      await dialog.screenshot({ path: `.local/payroll-status/version-${lang}.png` });
+      await dialog.getByRole('button', { name: t.save }).click();
+      assert.equal((await request(1, endpoint, 'POST')).employees[0].employeeInsuranceAmount, 0);
+      await reply(1, { ok: true, result: { confirmedCount: 1, supersededCount: 1 } });
+      await request(2, overviewUrl);
+      const recheck = { ...two, accounting: { ...two.accounting, status: 'recheck', recheckReason: 'document' } };
+      await reply(2, { ...body([one, recheck]), summary, projectedSummary: null, paymentBatch });
+      assert.match(await dialog.getByRole('status').textContent(), t.saved);
+      await dialog.getByText(t.changed).waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
     });
   });

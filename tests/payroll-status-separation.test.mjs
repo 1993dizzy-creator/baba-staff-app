@@ -24,9 +24,9 @@ function load(file) {
 const { buildEmployeeInsuranceSnapshot } = load('lib/payroll/insurance.ts');
 const { buildPayrollOverviewEmployee } = load('lib/payroll/overview.ts');
 const { buildPayrollOverviewProjectedSummary } = load('lib/payroll/overview-projection.ts');
-const { getPayrollCalculatedNetAmount, buildPayrollPartTotals } = load('lib/payroll/payroll-dashboard.ts');
+const { getPayrollCalculatedNetAmount, buildPayrollPartTotals, buildPayrollStatusTotals } = load('lib/payroll/payroll-dashboard.ts');
 const { payrollAppExpectedAmounts, payrollAccountingSourceHash, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
-const { getPayrollAccountingBlock, getPayrollPayableNet, parsePayrollAccountingRequest } = load('lib/payroll/accounting.ts');
+const { getPayrollAccountingBlock, getPayrollPayableNet, parsePayrollAccountingRequest, supersededByAccountingDocument } = load('lib/payroll/accounting.ts');
 const { selectAttendancePayrollSummary } = load('lib/payroll/attendance-self-summary.ts');
 const { payrollSourceReadiness } = load('lib/payroll/source-export/readiness.ts');
 const { paymentAccountingEvidence } = load('lib/payroll/payment-ledger-view.ts');
@@ -51,7 +51,7 @@ test('missing TNCN information no longer stops the APP calculation, and its tax 
   assert.equal(employee.amounts.currentAmount, null);
   assert.equal(getPayrollCalculatedNetAmount(employee), null);
   assert.deepEqual(buildPayrollPartTotals([employee], () => 8000000).netExcluded, ['QA']);
-  const app = payrollAppExpectedAmounts(employee);
+  const app = payrollAppExpectedAmounts(employee, raw());
   assert.deepEqual([app.preInsurancePayoutAmount, app.employeePitAmount, app.companyPitAmount, app.netAmount], [8000000, null, null, null]);
 });
 test('attendance and contract problems still stop the calculation', () => {
@@ -84,6 +84,9 @@ test('confirmation states: missing table, read failure, unconfirmed, confirmed, 
     assert.equal(getPayrollAccountingBlock({ ...employee, accounting: result }), block);
     assert.equal(getPayrollPayableNet({ ...employee, accounting: result }), net);
   }
+  for (const [row, reason] of [[{ sourceHash: 'x' }, 'app'], [{ paid: true, ended: true }, 'cancelled'], [{ ended: true, superseded: true }, 'document'], [{}, undefined]]) {
+    assert.equal(view(row).recheckReason, reason);
+  }
   // Accounting settings do not invalidate a confirmation; payroll sources do.
   assert.equal(payrollAccountingSourceHash({ ...employee, tax: { ...employee.tax, status: 'calculated' } }, { ...source, insuranceSnapshot: { enrolled: true } }), hash);
   assert.notEqual(payrollAccountingSourceHash({ ...employee, amounts: { ...employee.amounts, advanceAmount: 1 } }, source), hash);
@@ -97,6 +100,50 @@ test('the self screen shows confirmed deductions only when confirmed, and is rea
   assert.equal(estimate.summary.taxStatus, 'requires_review');
   const result = selectAttendancePayrollSummary([employee], 1, { status: 'confirmed', sourceHash: 'x', app: null, confirmation: { employeeInsuranceAmount: 5, employeePitAmount: 6, companyPitAmount: 7 } });
   assert.deepEqual([result.summary.employeeInsuranceDeductionAmount, result.summary.employeePitDeductionAmount, result.summary.companyPitAmount], [5, 6, 7]);
+});
+test('an unregistered insurance 0 is undetermined; a registered not-enrolled 0 and a confirmed 0 are amounts', () => {
+  const global = { employeeRateBp: 1050, employerRateBp: 2150, directorEnabled: true, directorUserId: 7, directorBaseAmount: 1000, directorRateBp: 100, directorEmployeeRateBp: 100, settingsUpdatedAt: null };
+  const notEnrolled = { id: 3, userId: 1, isEnrolled: false, insuranceBaseAmount: 0, effectiveMonth: '2026-01-01', revision: 1 };
+  const amounts = (setting, userId) => {
+    const source = { ...raw(), insuranceSnapshot: buildEmployeeInsuranceSnapshot(setting, global, userId) };
+    return payrollAppExpectedAmounts(build(source), source);
+  };
+  assert.deepEqual([amounts(null, 1).employeeInsuranceAmount, amounts(null, 1).employerInsuranceAmount], [null, null]);
+  assert.deepEqual([amounts(notEnrolled, 1).employeeInsuranceAmount, amounts(notEnrolled, 1).employerInsuranceAmount], [0, 0]);
+  assert.equal(amounts(null, 7).employeeInsuranceAmount, 0, 'the mapped director is registered in the common settings');
+  const employee = { ...build(), blockingCount: 0 }, app = amounts(null, 1);
+  const zero = { employeeInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0 };
+  assert.equal(selectAttendancePayrollSummary([employee], 1, { status: 'unconfirmed', sourceHash: 'x', app, confirmation: null }).summary.insuranceUndetermined, true);
+  assert.equal('insuranceUndetermined' in selectAttendancePayrollSummary([employee], 1, { status: 'confirmed', sourceHash: 'x', app, confirmation: zero }).summary, false);
+});
+test('closed-month totals keep APP expected, accounting confirmed and actually paid amounts apart', () => {
+  const confirmation = { employeeInsuranceAmount: 100, employerInsuranceAmount: 200, employeePitAmount: 30, companyPitAmount: 4, netAmount: 7000, directorInsuranceAmount: 50, app: { advanceAmount: 500 } };
+  const app = { employeeInsuranceAmount: null }, status = view => ({ ...build(), accounting: { sourceHash: 'x', app, confirmation: null, ...view } });
+  const employees = [
+    { ...status({ status: 'confirmed', confirmation }), payment: { payment_status: 'paid', actual_paid_amount: 7100 } },
+    status({ status: 'confirmed', confirmation: { ...confirmation, netAmount: 6000 } }), status({ status: 'unconfirmed' }),
+    status({ status: 'recheck', confirmation: { ...confirmation, netAmount: 999999 } }),
+  ];
+  const summary = { totalEmployeeInsuranceDeductionAmount: 1, totalEmployeePitDeductionAmount: 2, totalNetAmount: 3, totalEmployerInsuranceAmount: 4, totalCompanyPitAmount: 5, totalCompanyCostAmount: 60, mealAllowanceAmount: 10 };
+  const batch = { paid_employee_count: 1, actual_paid_total: 7100, employee_insurance_total: 100, employer_insurance_total: 200, employee_pit_total: 30, company_pit_total: 4, actual_company_cost_total: 7984 };
+  const totals = buildPayrollStatusTotals({ employees, summary, batch });
+  assert.deepEqual(totals.expected, { employeeInsurance: 1, employeePit: 2, net: 3, employerInsurance: 4, companyPit: 5, companyCost: 50 });
+  assert.deepEqual([totals.confirmedCount, totals.confirmed], [2, { employeeInsurance: 200, employeePit: 60, net: 13000, employerInsurance: 400, companyPit: 8, companyCost: 13000 + 200 + 60 + 1000 + 400 + 8 + 50 }]);
+  assert.deepEqual([totals.paidCount, totals.paid], [1, { employeeInsurance: 100, employeePit: 30, net: 7100, employerInsurance: 200, companyPit: 4, companyCost: 7984 }]);
+  assert.deepEqual([totals.insuranceUnregistered, totals.taxUndetermined], [3, 3], 'paid employees are settled');
+  const none = buildPayrollStatusTotals({ employees: [status({ status: 'unconfirmed' })], summary, batch: null });
+  assert.deepEqual([none.confirmed, none.paid], [null, null], 'no confirmation or payment is not a 0 total');
+  const part = buildPayrollPartTotals(employees, () => 1);
+  assert.deepEqual([part.confirmedCount, part.confirmedTotal, part.paidCount, part.paidTotal], [2, 13000, 1, 7100]);
+});
+test('the confirmation screen names who a new document version will send back', () => {
+  const person = (userId, patch = {}) => ({ ...build(), userId, accounting: { status: 'confirmed', confirmation: { basis: 'statement', sourceId: 'Sheet', sourceVersion: 'v1', sourceFingerprint: null, ...patch } } });
+  const people = [person(1), person(2), person(3, { basis: 'exception' }), person(4, { sourceId: 'other' }), person(5, { sourceVersion: 'v2' })];
+  const ids = (source, chosen = [1]) => supersededByAccountingDocument(people, { id: '', version: '', fingerprint: '', ...source }, new Set(chosen)).map(item => item.userId);
+  assert.deepEqual(ids({ id: ' sheet', version: 'V2' }), [2]);
+  assert.deepEqual(ids({ id: 'sheet', version: 'v1' }), [5]);
+  assert.deepEqual(ids({ id: 'sheet', version: 'v2', fingerprint: 'f' }), [2, 5]);
+  assert.deepEqual(ids({ id: 'sheet' }), []);
 });
 test('run ledger evidence exists only for payments made from a confirmation', () => {
   assert.equal(paymentAccountingEvidence({ employee: {} }), null);

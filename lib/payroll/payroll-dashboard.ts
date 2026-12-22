@@ -1,6 +1,8 @@
 // Presentation-only projections for /admin/payroll. They read the overview
 // payload as-is and never recalculate payroll, payment, or ledger amounts.
 
+import { confirmedPayrollAccounting, type PayrollAccountingView } from "./accounting.ts";
+
 export type PayrollDashboardFilter = "all" | "review" | "unpaid" | "paid";
 
 export const PAYROLL_DASHBOARD_FILTERS: readonly PayrollDashboardFilter[] = ["all", "review", "unpaid", "paid"];
@@ -17,6 +19,7 @@ type DashboardEmployee = {
     netPayoutAmount: number;
   };
   payment?: { payment_status: "unpaid" | "paid"; actual_paid_amount: number | null } | null;
+  accounting?: PayrollAccountingView;
 };
 
 export const isPayrollEmployeePaid = (employee: DashboardEmployee) =>
@@ -116,6 +119,8 @@ export function buildPayrollPartTotals<T extends DashboardEmployee>(
   let netTotal = 0;
   let paidTotal = 0;
   let paidCount = 0;
+  let confirmedTotal = 0;
+  let confirmedCount = 0;
   const contractExcluded: string[] = [];
   const netExcluded: string[] = [];
   for (const employee of employees) {
@@ -125,13 +130,60 @@ export function buildPayrollPartTotals<T extends DashboardEmployee>(
     const netAmount = getPayrollCalculatedNetAmount(employee, future);
     if (netAmount === null) netExcluded.push(employee.name);
     else netTotal += netAmount;
+    const confirmation = confirmedPayrollAccounting(employee.accounting);
+    if (confirmation) {
+      confirmedTotal += confirmation.netAmount;
+      confirmedCount += 1;
+    }
     const paidAmount = getPayrollActualPaidAmount(employee);
     if (paidAmount !== null) {
       paidTotal += paidAmount;
       paidCount += 1;
     }
   }
-  return { contractMonthlyTotal, contractExcluded, netTotal, netExcluded, paidTotal, paidCount };
+  return { contractMonthlyTotal, contractExcluded, netTotal, netExcluded, confirmedTotal, confirmedCount, paidTotal, paidCount };
+}
+
+export type PayrollStatusAmounts = {
+  employeeInsurance: number; employeePit: number; net: number; employerInsurance: number; companyPit: number; companyCost: number;
+};
+/**
+ * 종료 월의 APP 예상 · 회계 확정 · 실제 지급 합계. 예상은 급여 요약, 실제 지급은 지급 배치에 저장된 합계를 그대로 옮긴다.
+ * 확정·지급 인원이 없으면 0이 아니라 null이다.
+ */
+export function buildPayrollStatusTotals(input: {
+  employees: readonly (DashboardEmployee & { tax?: { status: string } | null })[];
+  summary: { totalEmployeeInsuranceDeductionAmount: number; totalEmployeePitDeductionAmount: number; totalNetAmount: number;
+    totalEmployerInsuranceAmount: number; totalCompanyPitAmount: number; totalCompanyCostAmount: number; mealAllowanceAmount: number };
+  batch: { paid_employee_count: number; actual_paid_total: number; employee_insurance_total?: number; employer_insurance_total?: number;
+    employee_pit_total?: number; company_pit_total?: number; actual_company_cost_total?: number } | null;
+}) {
+  const { employees, summary, batch } = input;
+  const confirmations = employees.flatMap(employee => confirmedPayrollAccounting(employee.accounting) ?? []);
+  const total = (pick: (item: (typeof confirmations)[number]) => number) => confirmations.reduce((sum, item) => sum + pick(item), 0);
+  const open = employees.filter(employee => !isPayrollEmployeePaid(employee));
+  const confirmed: PayrollStatusAmounts | null = confirmations.length === 0 ? null : {
+    employeeInsurance: total(item => item.employeeInsuranceAmount), employeePit: total(item => item.employeePitAmount), net: total(item => item.netAmount),
+    employerInsurance: total(item => item.employerInsuranceAmount), companyPit: total(item => item.companyPitAmount),
+    // 지급 배치의 총인건비와 같은 항목이다. 법인장 보험비는 월에 한 번만 더한다.
+    companyCost: total(item => item.netAmount + item.employeeInsuranceAmount + item.employeePitAmount + item.app.advanceAmount
+      + item.employerInsuranceAmount + item.companyPitAmount) + confirmations[0].directorInsuranceAmount,
+  };
+  const paid: PayrollStatusAmounts | null = !batch || batch.paid_employee_count === 0 ? null : {
+    employeeInsurance: Number(batch.employee_insurance_total ?? 0), employeePit: Number(batch.employee_pit_total ?? 0), net: Number(batch.actual_paid_total),
+    employerInsurance: Number(batch.employer_insurance_total ?? 0), companyPit: Number(batch.company_pit_total ?? 0),
+    companyCost: Number(batch.actual_company_cost_total ?? 0),
+  };
+  const expected: PayrollStatusAmounts = {
+    employeeInsurance: summary.totalEmployeeInsuranceDeductionAmount, employeePit: summary.totalEmployeePitDeductionAmount, net: summary.totalNetAmount,
+    employerInsurance: summary.totalEmployerInsuranceAmount, companyPit: summary.totalCompanyPitAmount,
+    companyCost: summary.totalCompanyCostAmount - summary.mealAllowanceAmount,
+  };
+  return {
+    target: employees.length, expected, confirmed, confirmedCount: confirmations.length, paid, paidCount: batch?.paid_employee_count ?? 0,
+    insuranceUnregistered: open.filter(employee => employee.accounting?.app?.employeeInsuranceAmount === null).length,
+    taxUndetermined: open.filter(employee => employee.tax?.status === "requires_review").length,
+  };
 }
 
 // 필터 연동 파트 펼침: "전체"는 기본 정책(owner만 펼침)을 유지하고, 그 외 필터는 해당 필터에

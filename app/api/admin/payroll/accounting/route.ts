@@ -1,6 +1,6 @@
 import { supabaseServer } from "@/lib/supabase/server";
 import { expectedConfirmedNet, parsePayrollAccountingRequest } from "@/lib/payroll/accounting";
-import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
 import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
@@ -39,6 +39,9 @@ export async function POST(request: Request) {
     if (prior.data) return prior.data.request_hash === requestHash && Number(prior.data.confirmed_by) === auth.actor.id
       ? payrollJson({ ok: true, result: prior.data.result }) : failed("PAYROLL_ACCOUNTING_REQUEST_CONFLICT");
 
+    // Read before the calculation: the database compares it again when it writes.
+    const sourceStates = await loadPayrollSourceStates(input.month, input.employees.map(row => row.userId));
+    if (!sourceStates) return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
     const [overview, accounting] = await Promise.all([loadPayrollOverview(input.month), loadPayrollAccounting(input.month)]);
     if (accounting.state !== "available") return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
     const employees = new Map(overview.employees.map(employee => [employee.userId, employee]));
@@ -56,7 +59,7 @@ export async function POST(request: Request) {
         return failed("PAYROLL_ACCOUNTING_REASON_REQUIRED", 400, { userId: row.userId });
       }
       // The APP side of the record always comes from this calculation, never from the client.
-      rows.push({ ...row, appSourceHash: sourceHash, app: view.app });
+      rows.push({ ...row, appSourceHash: sourceHash, sourceState: sourceStates[row.userId], app: view.app });
     }
     const { data, error } = await supabaseServer.rpc("payroll_confirm_accounting_v1", {
       p_request_id: input.requestId, p_request_hash: requestHash, p_month: `${input.month}-01`,

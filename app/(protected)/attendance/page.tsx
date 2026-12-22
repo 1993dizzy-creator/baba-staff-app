@@ -118,6 +118,7 @@ const payrollSummaryCopy = {
     companyPit: "TNCN 회사 부담",
     pitNotApplicable: "TNCN 미적용",
     pitRequiresReview: "TNCN 미확정(회계 확인 전)",
+    insuranceUndetermined: "보험 미확정(회계 확인 전)",
     insuranceConfirmed: "보험 공제(회계 확정)",
     employeePitConfirmed: "TNCN 공제(회계 확정)",
     companyPitConfirmed: "TNCN 회사 부담(회계 확정)",
@@ -144,6 +145,7 @@ const payrollSummaryCopy = {
     companyPit: "TNCN công ty chịu",
     pitNotApplicable: "Không áp dụng TNCN",
     pitRequiresReview: "TNCN chưa xác định (chờ kế toán)",
+    insuranceUndetermined: "BH chưa xác định (chờ kế toán)",
     insuranceConfirmed: "BH (kế toán đã chốt)",
     employeePitConfirmed: "Khấu trừ TNCN (kế toán đã chốt)",
     companyPitConfirmed: "TNCN công ty chịu (đã chốt)",
@@ -1191,7 +1193,7 @@ function MyAttendance() {
               {adjustmentTotal === null ? "-" : formatAdjustmentAmount(adjustmentTotal)}
             </strong>
             {payrollSummary &&
-            payrollSummary.employeeInsuranceDeductionAmount > 0 ? (
+            (payrollSummary.employeeInsuranceDeductionAmount > 0 || payrollSummary.accountingStatus === "confirmed") ? (
               <div style={insuranceDeductionStyle}>
                 <span style={insuranceDeductionLabelStyle}>{payrollSummary.accountingStatus === "confirmed" ? ps.insuranceConfirmed : ps.insuranceDeduction}</span>
                 <strong style={insuranceDeductionValueStyle}>
@@ -1201,6 +1203,8 @@ function MyAttendance() {
                   )}
                 </strong>
               </div>
+            ) : payrollSummary?.insuranceUndetermined ? (
+              <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.insuranceUndetermined}</span><strong style={insuranceDeductionValueStyle}>—</strong></div>
             ) : null}
             {payrollSummary?.accountingStatus === "confirmed" ? (<>
               <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.employeePitConfirmed}</span><strong style={insuranceDeductionValueStyle}>{formatSignedVnd(payrollSummary.employeePitDeductionAmount, "-")}</strong></div>

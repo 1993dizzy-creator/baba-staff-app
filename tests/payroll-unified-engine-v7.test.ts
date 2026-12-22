@@ -147,7 +147,7 @@ test("overview and employee payment share the same monthly snapshot calculation"
   assert.match(overviewRoute,/loadPayrollOverview\(month,\{/);
   assert.match(payments,/loadPayrollOverview\(month\)/);
   assert.match(overviewServer,/loadPayrollMonthSnapshot\(month/);
-  assert.match(payments,/p_calculation_snapshot:calculationSnapshot/);
+  assert.match(payments,/p_calculation_snapshot:withPayrollSourceState\(calculationSnapshot,/);
 });
 
 test("late and early-leave deduction snapshots carry the full T8 cross-check trail",()=>{

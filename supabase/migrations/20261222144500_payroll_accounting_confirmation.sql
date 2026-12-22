@@ -7,6 +7,7 @@ begin;
 -- month-level director insurance stated by that document.
 create table public.payroll_accounting_sources (
   request_id uuid primary key,
+  seq bigint generated always as identity unique,
   request_hash text not null check (request_hash ~ '^[0-9a-f]{64}$'),
   payroll_month date not null check (payroll_month = date_trunc('month', payroll_month)::date),
   source_id text check (length(source_id) <= 300),
@@ -17,6 +18,8 @@ create table public.payroll_accounting_sources (
   confirmed_at timestamptz not null default now(),
   result jsonb not null
 );
+create index payroll_accounting_sources_document
+  on public.payroll_accounting_sources (payroll_month, lower(source_id), seq);
 
 -- No row means "not confirmed". Every amount is NOT NULL, so an explicit 0 is a
 -- confirmed zero and can never stand in for a missing value.
@@ -41,7 +44,8 @@ create table public.payroll_accounting_confirmations (
   paid_payment_id bigint references public.payroll_employee_payments(id),
   ended_at timestamptz,
   ended_by bigint references public.users(id),
-  end_reason text check (end_reason in ('replaced', 'revoked', 'payment_cancelled')),
+  -- source_superseded: a newer version of the same accounting document was used.
+  end_reason text check (end_reason in ('replaced', 'revoked', 'payment_cancelled', 'source_superseded')),
   end_note text check (length(end_note) <= 500),
   check ((ended_at is null) = (end_reason is null)),
   check (basis <> 'statement' or nullif(btrim(source_ref), '') is not null),
@@ -62,6 +66,60 @@ revoke all on public.payroll_accounting_sources, public.payroll_accounting_confi
   from public, anon, authenticated, service_role;
 grant select on public.payroll_accounting_sources, public.payroll_accounting_confirmations to service_role;
 
+-- State of the stored rows the APP payroll of one employee is calculated from.
+-- The server reads it before it calculates; confirmation and payment read it again
+-- under their locks. A source committed in between can then not be confirmed or paid
+-- on the old calculation. Insurance and TNCN settings are left out on purpose: the
+-- accounting confirmation replaces those amounts.
+create function payroll_payment_private.source_state_shared(p_month date) returns text
+language sql stable security definer set search_path = pg_catalog, public set timezone = 'UTC' as $$
+  select md5(concat_ws('|',
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.store_setting_versions v),
+    (select jsonb_agg(to_jsonb(v) order by v.setting_version_id)::text from public.store_attendance_policies v),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.store_business_hours v),
+    (select jsonb_agg(to_jsonb(v) order by v.year)::text from public.store_holiday_calendars v
+      where v.year = extract(year from p_month)::integer),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.store_holidays v
+      where v.calendar_year = extract(year from p_month)::integer),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.store_holiday_operation_policies v
+      join public.store_holidays h on h.id = v.holiday_id and h.calendar_year = extract(year from p_month)::integer),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.payroll_attendance_bonus_policy_versions v),
+    (select jsonb_agg(jsonb_build_array(v.late_major_threshold_minutes, v.late_minor_penalty_minutes,
+      v.late_major_penalty_rate_bp, v.unauthorized_absence_penalty_days))::text from public.payroll_settings v)))
+$$;
+create function payroll_payment_private.source_state(p_month date, p_user_id bigint, p_shared text) returns text
+language sql stable security definer set search_path = pg_catalog, public set timezone = 'UTC' as $$
+  select md5(concat_ws('|', p_shared,
+    (select (to_jsonb(v) - 'password')::text from public.users v where v.id = p_user_id),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.payroll_contract_versions v where v.user_id = p_user_id),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.employee_work_schedule_versions v where v.user_id = p_user_id),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.employee_level_program_versions v where v.user_id = p_user_id),
+    (select jsonb_agg(to_jsonb(v))::text from public.payroll_first_month_policies v where v.user_id = p_user_id),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.payroll_attendance_bonus_eligibility_versions v
+      where v.user_id = p_user_id),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.attendance_records v
+      where v.user_id = p_user_id and v.work_date >= p_month and v.work_date < (p_month + interval '1 month')::date),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.attendance_record_manual_overrides v
+      join public.attendance_records a on a.id = v.attendance_record_id
+      where a.user_id = p_user_id and a.work_date >= p_month and a.work_date < (p_month + interval '1 month')::date),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.payroll_part_time_extra_work_decisions v
+      where v.user_id = p_user_id and v.payroll_month = p_month),
+    (select jsonb_agg(to_jsonb(v) order by v.id)::text from public.payroll_monthly_adjustments v
+      where v.user_id = p_user_id and v.payroll_month = p_month)))
+$$;
+create function public.payroll_source_states_v1(p_month date, p_user_ids bigint[]) returns jsonb
+language plpgsql stable security definer set search_path = pg_catalog, public as $$
+declare v_shared text;
+begin
+  if p_month is null or not isfinite(p_month) or p_month <> date_trunc('month', p_month)::date
+     or coalesce(cardinality(p_user_ids), 0) not between 1 and 250 then
+    raise exception 'PAYROLL_ACCOUNTING_INVALID' using errcode = '22023';
+  end if;
+  v_shared := payroll_payment_private.source_state_shared(p_month);
+  return (select jsonb_object_agg(u, payroll_payment_private.source_state(p_month, u, v_shared))
+    from (select distinct u from unnest(p_user_ids) u where u is not null) ids);
+end $$;
+
 create function public.payroll_confirm_accounting_v1(
   p_request_id uuid, p_request_hash text, p_month date, p_source jsonb, p_rows jsonb, p_actor_user_id bigint
 ) returns jsonb
@@ -75,6 +133,9 @@ declare
   v_source_id text := nullif(btrim(p_source->>'sourceId'), '');
   v_version text := nullif(btrim(p_source->>'sourceVersion'), '');
   v_fingerprint text := nullif(btrim(p_source->>'sourceFingerprint'), '');
+  v_latest public.payroll_accounting_sources%rowtype;
+  v_shared text;
+  v_superseded integer := 0;
   v_result jsonb;
 begin
   perform public.payroll_assert_actor_v2(p_actor_user_id);
@@ -118,9 +179,11 @@ begin
     raise exception 'PAYROLL_ACCOUNTING_DIRECTOR_CONFLICT' using errcode = '55000';
   end if;
 
+  v_shared := payroll_payment_private.source_state_shared(p_month);
   for v_row in
     select * from jsonb_to_recordset(p_rows) as r(
-      "userId" bigint, basis text, "sourceRef" text, "approvalReference" text, "appSourceHash" text, app jsonb,
+      "userId" bigint, basis text, "sourceRef" text, "approvalReference" text, "appSourceHash" text,
+      "sourceState" text, app jsonb,
       "employeeInsuranceAmount" bigint, "employerInsuranceAmount" bigint, "employeePitAmount" bigint,
       "companyPitAmount" bigint, "netAmount" bigint, "differenceReason" text)
   loop
@@ -145,6 +208,10 @@ begin
        and nullif(btrim(v_row."differenceReason"), '') is null then
       raise exception 'PAYROLL_ACCOUNTING_REASON_REQUIRED' using errcode = '22023';
     end if;
+    -- The APP payroll was calculated before this lock; its rows must be unchanged.
+    if v_row."sourceState" is distinct from payroll_payment_private.source_state(p_month, v_row."userId", v_shared) then
+      raise exception 'PAYROLL_ACCOUNTING_SOURCE_CHANGED' using errcode = '55000';
+    end if;
     v_users := v_users || v_row."userId";
   end loop;
 
@@ -156,6 +223,30 @@ begin
       select 1 from public.payroll_employee_payments p where p.payroll_batch_id = v_batch.id and p.user_id = u)) then
     raise exception 'PAYROLL_EMPLOYEE_NOT_IN_BATCH' using errcode = '55000';
   end if;
+  -- One document has one current version. Confirming even one employee from a changed
+  -- version ends every other unpaid confirmation read from the older one: its amounts
+  -- may have changed too. Paid rows, other documents and approved exceptions stay.
+  if v_source_id is not null then
+    select * into v_latest from public.payroll_accounting_sources
+      where payroll_month = p_month and lower(source_id) = lower(v_source_id) order by seq desc limit 1;
+    if found and (lower(v_latest.source_version), lower(v_latest.source_fingerprint))
+         is distinct from (lower(v_version), lower(v_fingerprint)) then
+      if exists (select 1 from public.payroll_accounting_sources
+          where payroll_month = p_month and lower(source_id) = lower(v_source_id)
+            and (lower(source_version), lower(source_fingerprint))
+              is not distinct from (lower(v_version), lower(v_fingerprint))) then
+        raise exception 'PAYROLL_ACCOUNTING_SOURCE_OUTDATED' using errcode = '55000';
+      end if;
+      update public.payroll_accounting_confirmations c
+        set ended_at = now(), ended_by = p_actor_user_id, end_reason = 'source_superseded'
+        from public.payroll_accounting_sources s
+        where s.request_id = c.request_id and lower(s.source_id) = lower(v_source_id)
+          and c.payroll_month = p_month and c.basis = 'statement' and c.ended_at is null
+          and c.paid_payment_id is null and c.user_id <> all(v_users);
+      get diagnostics v_superseded = row_count;
+    end if;
+  end if;
+
   if exists (select 1 from public.payroll_accounting_confirmations c
       join public.payroll_accounting_sources s on s.request_id = c.request_id
       where c.payroll_month = p_month and c.ended_at is null and c.user_id <> all(v_users)
@@ -164,7 +255,7 @@ begin
   end if;
 
   v_result := jsonb_build_object('requestId', p_request_id, 'month', to_char(p_month, 'YYYY-MM'),
-    'confirmedCount', cardinality(v_users));
+    'confirmedCount', cardinality(v_users), 'supersededCount', v_superseded);
   insert into public.payroll_accounting_sources(request_id, request_hash, payroll_month, source_id, source_version,
     source_fingerprint, director_insurance_amount, confirmed_by, result)
   values (p_request_id, p_request_hash, p_month, v_source_id, v_version, v_fingerprint, v_director, p_actor_user_id, v_result);
@@ -254,6 +345,15 @@ begin
      or v_batch.director_insurance_amount is distinct from v_director then
     raise exception 'PAYROLL_ACCOUNTING_MISMATCH' using errcode = '55000';
   end if;
+  -- The month and employee locks are held here. Contract corrections take neither, so
+  -- wait for one that is still open; it re-checks paid payrolls after this commit.
+  perform 1 from public.payroll_contract_versions where user_id = new.user_id order by id for share;
+  if v_snapshot#>>'{accountingConfirmation,sourceState}' is distinct from payroll_payment_private.source_state(
+       v_batch.payroll_month, new.user_id, payroll_payment_private.source_state_shared(v_batch.payroll_month)) then
+    raise exception 'PAYROLL_ACCOUNTING_SOURCE_CHANGED' using errcode = '55000';
+  end if;
+  -- Only needed for this check; the stored snapshot keeps matching its calculation hash.
+  new.calculation_snapshot := v_snapshot #- '{accountingConfirmation,sourceState}';
   update public.payroll_accounting_confirmations set paid_payment_id = new.id where id = v_row.id;
   return new;
 end $$;
@@ -261,10 +361,14 @@ create trigger payroll_employee_payments_accounting_guard
   before insert or update of payment_status on public.payroll_employee_payments
   for each row execute function payroll_payment_private.accounting_payment_guard();
 
-revoke all on function payroll_payment_private.accounting_payment_guard() from public, anon, authenticated, service_role;
-revoke all on function public.payroll_confirm_accounting_v1(uuid, text, date, jsonb, jsonb, bigint),
+revoke all on function payroll_payment_private.accounting_payment_guard(),
+  payroll_payment_private.source_state_shared(date), payroll_payment_private.source_state(date, bigint, text)
+  from public, anon, authenticated, service_role;
+revoke all on function public.payroll_source_states_v1(date, bigint[]),
+  public.payroll_confirm_accounting_v1(uuid, text, date, jsonb, jsonb, bigint),
   public.payroll_revoke_accounting_v1(date, bigint, text, bigint) from public, anon, authenticated, service_role;
-grant execute on function public.payroll_confirm_accounting_v1(uuid, text, date, jsonb, jsonb, bigint),
+grant execute on function public.payroll_source_states_v1(date, bigint[]),
+  public.payroll_confirm_accounting_v1(uuid, text, date, jsonb, jsonb, bigint),
   public.payroll_revoke_accounting_v1(date, bigint, text, bigint) to service_role;
 
 commit;

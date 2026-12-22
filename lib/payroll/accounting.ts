@@ -22,12 +22,12 @@ export const PAYROLL_ACCOUNTING_AMOUNT_KEYS = [
   "employeeInsuranceAmount", "employerInsuranceAmount", "employeePitAmount", "companyPitAmount", "netAmount",
 ] as const satisfies readonly (keyof PayrollAccountingAmounts)[];
 
-/** APP 예상값. TNCN을 정할 수 없으면 세액과 실수령은 0이 아니라 null이다. */
+/** APP 예상값. 보험 미등록이나 TNCN 미확정으로 정할 수 없는 금액과 실수령은 0이 아니라 null이다. */
 export type PayrollAppExpectedAmounts = {
   preInsurancePayoutAmount: number;
   advanceAmount: number;
-  employeeInsuranceAmount: number;
-  employerInsuranceAmount: number;
+  employeeInsuranceAmount: number | null;
+  employerInsuranceAmount: number | null;
   employeePitAmount: number | null;
   companyPitAmount: number | null;
   netAmount: number | null;
@@ -49,6 +49,8 @@ export type PayrollAccountingConfirmation = PayrollAccountingAmounts & {
   confirmedAt: string;
   app: PayrollAppExpectedAmounts;
 };
+/** recheck 이유: APP 급여 원천 변경 · 지급 취소 · 같은 회계 원본의 새 버전. */
+export type PayrollAccountingRecheck = "app" | "cancelled" | "document";
 export type PayrollAccountingView = {
   status: PayrollAccountingStatus;
   /** 현재 APP 급여 원천 해시. 확정 요청은 이 값과 같아야 한다. */
@@ -56,6 +58,7 @@ export type PayrollAccountingView = {
   app: PayrollAppExpectedAmounts | null;
   /** status가 confirmed일 때만 지급에 쓴다. recheck이면 이전 확정값(참고용)이다. */
   confirmation: PayrollAccountingConfirmation | null;
+  recheckReason?: PayrollAccountingRecheck;
 };
 
 type AccountingEmployee = {
@@ -90,6 +93,19 @@ export function payrollAccountingStatusLabel(status: PayrollAccountingStatus | "
     recheck: ["회계 재확인 필요", "Cần kế toán xác nhận lại"],
   } satisfies Record<PayrollAccountingStatus | "tax", [string, string]>;
   return label[status][lang === "vi" ? 1 : 0];
+}
+
+/** 같은 회계 원본의 다른 버전으로 확정돼 있어, 이 원본으로 저장하면 재확인으로 바뀔 미지급 직원. DB와 같은 기준이며 안내에만 쓴다. */
+export function supersededByAccountingDocument<T extends AccountingEmployee & { userId: number }>(
+  employees: readonly T[], source: { id: string; version: string; fingerprint: string }, chosen: ReadonlySet<number>,
+) {
+  const key = (value: string | null) => (value ?? "").trim().toLowerCase();
+  if (!key(source.id) || !(key(source.version) || key(source.fingerprint))) return [];
+  return employees.filter(employee => {
+    const confirmed = confirmedPayrollAccounting(employee.accounting);
+    return confirmed?.basis === "statement" && !chosen.has(employee.userId) && key(confirmed.sourceId) === key(source.id)
+      && (key(confirmed.sourceVersion) !== key(source.version) || key(confirmed.sourceFingerprint) !== key(source.fingerprint));
+  });
 }
 
 export type PayrollAccountingRowInput = PayrollAccountingAmounts & {

@@ -123,6 +123,9 @@ export function CompensationCard({
   const accountingBlock = future || !monthClosed || employee.payment?.payment_status === "paid" ? null : getPayrollAccountingBlock(employee);
   const accountingConfirmation = future ? null : confirmedPayrollAccounting(employee.accounting);
   const taxUndetermined = employee.calculationStatus === "calculable" && employee.tax?.status === "requires_review";
+  // 보험 설정이 없는 직원의 계산상 보험 0원은 확정된 0원이 아니다.
+  const insuranceUnregistered = !accountingConfirmation && employee.payment?.payment_status !== "paid"
+    && Boolean(employee.accounting?.app) && employee.accounting?.app?.employeeInsuranceAmount === null;
   const paymentUnavailable = employee.calculationStatus !== "calculable" || !employee.calculationHash || accountingBlock !== null;
   const paymentBlocked = !future && monthClosed && employee.payment?.payment_status !== "paid" && paymentUnavailable;
   const blockingReasonLabels = paymentBlocked
@@ -195,7 +198,8 @@ export function CompensationCard({
               <ReviewProblemBadge category={reviewReasons.categories[0]} userId={employee.userId} month={month} lang={lang} onExtraWork={focusExtraWork} />
               {reviewReasons.categories.length > 1 && <button type="button" style={s.reviewMoreButton} aria-expanded={moreReasonsOpen} aria-controls={`payroll-review-more-${employee.userId}`} title={reviewReasons.categories.slice(1).map(category => payrollReviewCategoryLabel(category, lang)).join(", ")} onClick={() => setMoreReasonsOpen(open => !open)}>+{reviewReasons.categories.length - 1}</button>}
             </> : <>
-              <span style={s.amountStripLabel}>{accountingConfirmation ? payrollAccountingStatusLabel("confirmed", lang) : taxUndetermined ? (lang === "vi" ? "Trước khấu trừ · chưa rõ TNCN" : "공제 전 급여 · TNCN 미확정") : (lang === "vi" ? "Thực nhận đã tính" : "계산 실수령")}</span>
+              <span style={s.amountStripLabel}>{accountingConfirmation ? payrollAccountingStatusLabel("confirmed", lang) : taxUndetermined ? (lang === "vi" ? "Trước khấu trừ · chưa rõ TNCN" : "공제 전 급여 · TNCN 미확정")
+                : insuranceUnregistered ? (lang === "vi" ? "APP dự kiến · chưa có BH" : "APP 예상 · 보험 미등록") : (lang === "vi" ? "Thực nhận đã tính" : "계산 실수령")}</span>
               {accountingConfirmation ? <b style={s.amountStripValue}>{formatVnd(accountingConfirmation.netAmount)}</b>
                 : taxUndetermined ? <b style={s.amountStripValue}>{formatVnd(employee.amounts.preInsurancePayoutAmount)}</b>
                 : calculatedNetAmount === null
@@ -273,6 +277,7 @@ export function CompensationCard({
               <DetailSection icon="🛡️" title={lang === "vi" ? "Tính thực nhận nhân viên" : "직원 지급 계산"}>
                 <Row label={t.preInsurancePayout} value={formatVnd(employee.amounts.preInsurancePayoutAmount)} highlight="subtotal" />
                 {(employee.insuranceEnrolled || employee.amounts.employeeInsuranceDeductionAmount > 0) && <Row label={t.employeeInsuranceDeduction} value={formatSignedVnd(employee.amounts.employeeInsuranceDeductionAmount, "-")} />}
+                {insuranceUnregistered && <Row label={t.employeeInsuranceDeduction} value={lang === "vi" ? "Chưa đăng ký" : "미등록"} />}
                 {employee.amounts.advanceAmount > 0 && <Row label={t.advance} value={formatSignedVnd(employee.amounts.advanceAmount, "-")} />}
                 {employee.amounts.otherDeductionAmount > 0 && <details style={s.taxDetails}><summary style={s.taxDetailsSummary}>{lang === "vi" ? "Khoản trừ khác đã tính trong tổng trên" : "지급대상액에 이미 반영된 기타 공제"}</summary><Row label={t.otherDeduction} value={formatSignedVnd(employee.amounts.otherDeductionAmount, "-")} /></details>}
               {(employee.tax?.status === "requires_review" || employee.tax?.taxMode === "resident_progressive") && <DetailSection icon="🧾" title={taxText.title}>
@@ -404,6 +409,7 @@ export function CombinedPartTotal({
         <>
           <div style={s.totalRow}><span style={s.totalLabel}>{vi ? "Lương hợp đồng (quy đổi tháng)" : "계약급여 (월 환산)"}</span><b style={s.totalAmount}>{formatVnd(totals.contractMonthlyTotal)}</b></div>
           <div style={s.totalRow}><span style={s.totalLabel}>{vi ? "Thực nhận đã tính" : "계산 실수령"}</span><b style={s.totalAmount}>{formatVnd(totals.netTotal)}</b></div>
+          {totals.confirmedCount > 0 && <div style={s.totalRow}><span style={s.totalLabel}>{vi ? `Kế toán đã chốt (${people(totals.confirmedCount)})` : `회계 확정 (${people(totals.confirmedCount)})`}</span><b style={s.totalAmount}>{formatVnd(totals.confirmedTotal)}</b></div>}
           <div style={{...s.totalRow,borderBottom:0}}><span style={s.totalLabel}>{vi ? `Thực trả (${people(totals.paidCount)})` : `실제 지급 (${people(totals.paidCount)})`}</span><b style={s.totalAmount}>{formatVnd(totals.paidTotal)}</b></div>
           {totals.contractExcluded.length > 0 && (
             <small style={s.totalExcluded}>{vi ? "Chưa tính lương hợp đồng" : "계약급여 합계 제외"}: {excludedLine(totals.contractExcluded)}</small>
@@ -861,7 +867,7 @@ function PaymentSalarySummary({ employeeName, month, calculatedAmount, expected,
   employeeName: string;
   month: string;
   calculatedAmount: number;
-  /** 회계 확정 직원이면 확정 당시 APP 예상 실수령(TNCN 미확정이면 null). */
+  /** 회계 확정 직원이면 확정 당시 APP 예상 실수령(보험·TNCN을 정할 수 없었으면 null). */
   expected: { netAmount: number | null } | null;
   lang: "ko" | "vi";
 }) {
@@ -871,7 +877,7 @@ function PaymentSalarySummary({ employeeName, month, calculatedAmount, expected,
       <PaymentCard summary>
         <PaymentKeyValue label={vi ? "Nhân viên" : "직원"} value={employeeName} wrap />
         <PaymentKeyValue label={vi ? "Tháng lương" : "급여 대상 월"} value={month} />
-        {expected && <PaymentKeyValue label={vi ? "APP dự kiến" : "APP 예상 실수령"} value={expected.netAmount === null ? (vi ? "Chưa xác định TNCN" : "TNCN 미확정") : formatVnd(expected.netAmount)} />}
+        {expected && <PaymentKeyValue label={vi ? "APP dự kiến" : "APP 예상 실수령"} value={expected.netAmount === null ? (vi ? "Chưa xác định BH·TNCN" : "보험·TNCN 미확정") : formatVnd(expected.netAmount)} />}
         <PaymentKeyValue label={expected ? (vi ? "Kế toán đã chốt" : "회계 확정 실수령") : (vi ? "Lương thực nhận tính toán" : "계산 최종 실수령액")} value={formatVnd(calculatedAmount)} />
       </PaymentCard>
     </PaymentSection>

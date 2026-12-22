@@ -236,7 +236,7 @@ function EmployeeSheet({employee,month,lines,mismatched,accounts,mealAllowanceEl
       {paid?<>
         <Row label={vi?"Thực trả":"실지급액"} value={formatVnd(employee.actual_paid_amount??0)} strong/>
         {evidence&&<Row label={vi?"Kế toán đã chốt":"회계 확정액"} value={formatVnd(evidence.confirmedNet)}/>}
-        <Row label={vi?"APP tính":"APP 계산액"} value={evidence?(evidence.appNet===null?(vi?"Chưa xác định TNCN":"TNCN 미확정"):formatVnd(evidence.appNet)):formatVnd(employee.calculated_net_amount??0)}/>
+        <Row label={vi?"APP tính":"APP 계산액"} value={evidence?(evidence.appNet===null?(vi?"Chưa xác định BH·TNCN":"보험·TNCN 미확정"):formatVnd(evidence.appNet)):formatVnd(employee.calculated_net_amount??0)}/>
         <Row label={vi?"Chênh lệch":"차액"} value={signedVnd(difference)}/>
         <div style={styles.block}><span style={styles.rowLabel}>{vi?"Ngày chi thực tế · tài khoản":"실제 지급일 · 출금계좌"}</span><ul style={styles.plainList}>{lines.map((line,index)=><li key={index} style={styles.payLine} data-testid="run-ledger-pay-line">
           <span style={styles.payLineMain}>{line.paymentDate??"—"} · {accountName(line.fundAccountId,accounts,vi)}{line.kind==="penalty_refund"?<small style={styles.refundChip}>{vi?"hoàn phạt":"패널티 반환"}</small>:null}</span><b style={styles.nowrap}>{formatVnd(line.amount)}</b>

@@ -53,7 +53,7 @@ function fixture({ unavailable = false, denied = false, members = null, rpcError
     '@/lib/supabase/server':{supabaseServer},
     '@/lib/payroll/bulk-payment':bulkPayment,
     '@/lib/payroll/accounting':{confirmedPayrollAccounting},
-    '@/lib/payroll/accounting-server':{loadPayrollAccounting:async()=>({state:'unavailable'}),resolvePayrollAccounting:()=>({status:'unavailable',confirmation:null})},
+    '@/lib/payroll/accounting-server':{loadPayrollSourceStates:async()=>null,withPayrollSourceState:snapshot=>snapshot,loadPayrollAccounting:async()=>({state:'unavailable'}),resolvePayrollAccounting:()=>({status:'unavailable',confirmation:null})},
     '@/lib/payroll/overview-server':{loadPayrollOverview:async () => {
       calls.overview++;
       return {employees:[1,2,3].map(employee),rawByUser:new Map([[1,{}],[2,{}],[3,{}]]),

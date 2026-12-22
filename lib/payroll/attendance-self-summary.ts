@@ -14,6 +14,8 @@ export type AttendancePayrollSummary = {
   companyPitAmount: number;
   /** confirmed이면 보험·TNCN 금액은 예상이 아니라 회계 확정액이다. */
   accountingStatus: PayrollAccountingStatus;
+  /** 보험 설정이 없고 회계도 확정하지 않음: 보험 0원은 확정액이 아니다. */
+  insuranceUndetermined?: boolean;
 };
 
 export function getAttendanceAdjustmentTotal(
@@ -141,6 +143,7 @@ export function selectAttendancePayrollSummary(
       employeePitDeductionAmount: confirmed?.employeePitAmount ?? employee.tax.employeePitDeductionAmount,
       companyPitAmount: confirmed?.companyPitAmount ?? employee.tax.companyPitAmount,
       accountingStatus: accounting?.status ?? "unavailable",
+      ...(!confirmed && accounting?.app && accounting.app.employeeInsuranceAmount === null ? { insuranceUndetermined: true } : {}),
     },
     incentives,
     penalties,

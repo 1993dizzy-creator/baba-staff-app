@@ -31,13 +31,19 @@ const db = {
     };
     return query;
   },
-  async rpc(name, args) { current.calls.push({ name, args }); return current.rpcError ? { data: null, error: current.rpcError } : { data: { status: 'paying' }, error: null }; },
+  async rpc(name, args) {
+    if (name === 'payroll_source_states_v1') {
+      current.order.push('state');
+      return current.tableError ? { data: null, error: { code: 'PGRST202', message: name } } : { data: Object.fromEntries(args.p_user_ids.map(id => [id, 'state-' + id])), error: null };
+    }
+    current.calls.push({ name, args }); return current.rpcError ? { data: null, error: current.rpcError } : { data: { status: 'paying' }, error: null };
+  },
 };
 const stubs = new Map([
   ['server-only', {}],
   ['@/lib/supabase/server', { supabaseServer: db }],
   ['@/lib/payroll/monthly-run', { validPayrollMonth: value => /^\d{4}-\d{2}$/.test(value ?? '') ? value : null }],
-  ['@/lib/payroll/overview-server', { loadPayrollOverview: async () => { current.overviews++; return current.overview; } }],
+  ['@/lib/payroll/overview-server', { loadPayrollOverview: async () => { current.overviews++; current.order.push('calculate'); return current.overview; } }],
   ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: 1 }, response: null }, payrollJson: response }],
 ]);
 function load(file) {
@@ -72,8 +78,8 @@ function fixture({ taxReview = true } = {}) {
     adjustments: [], automaticPenalties: [],
   }));
   const rawByUser = new Map(contracts.map(contract => [contract.userId, { contractSnapshot: [contract], attendanceSnapshot: { calculationDate: '2026-08-31', days: 26 },
-    items: [], reviews: [], insuranceSnapshot: {}, partTimeExtraWork: [] }]));
-  return current = { batch: null, members: [], accounting: [], receipts: [], reads: [], calls: [], overviews: 0, tableError: null, rpcError: null,
+    items: [], reviews: [], insuranceSnapshot: { settingVersionId: contract.id, isDirectorInsuranceMapped: false }, partTimeExtraWork: [] }]));
+  return current = { batch: null, members: [], accounting: [], receipts: [], reads: [], calls: [], order: [], overviews: 0, tableError: null, rpcError: null,
     overview: { employees, rawByUser, period: { asOfDate: '2026-08-31' }, snapshot: { context: { contracts }, sourceSnapshot: { engineVersion: 'monthly-payroll-v12' } }, directorInsuranceAmount: 2700000 } };
 }
 const employee = id => current.overview.employees.find(row => row.userId === id);
@@ -111,6 +117,9 @@ for (const [kind, payWith] of [['individual', pay], ['bulk', payBulk]]) {
     assert.deepEqual([snapshot.employee.amounts.employeeInsuranceDeductionAmount, snapshot.employee.amounts.employerInsuranceAmount,
       snapshot.employee.tax.employeePitDeductionAmount, snapshot.employee.tax.companyPitAmount, snapshot.employee.amounts.advanceAmount], [110000, 210000, 90000, 0, 500000]);
     assert.equal(snapshot.accountingConfirmation.id, 710);
+    // The source state is read before the calculation and sent for the database to compare.
+    assert.deepEqual(current.order, ['state', 'calculate']);
+    assert.equal(snapshot.accountingConfirmation.sourceState, 'state-10');
     assert.equal(snapshot.accountingConfirmation.app.netAmount, null);
     assert.equal(snapshot.accountingConfirmation.app.employeeInsuranceAmount, 100000);
     const targets = args.p_targets;
@@ -123,6 +132,7 @@ for (const [kind, payWith] of [['individual', pay], ['bulk', payBulk]]) {
       ['attendance changed', () => { store(10); current.overview.rawByUser.get(10).attendanceSnapshot.days = 25; }, 'ACCOUNTING_RECHECK_REQUIRED'],
       ['advance changed', () => { store(10); employee(10).amounts.advanceAmount = 0; }, 'ACCOUNTING_RECHECK_REQUIRED'],
       ['payment cancelled', () => store(10, { paid_payment_id: 5, ended_at: '2026-09-11T00:00:00Z' }), 'ACCOUNTING_RECHECK_REQUIRED'],
+      ['newer document version', () => store(10, { ended_at: '2026-09-11T00:00:00Z', end_reason: 'source_superseded' }), 'ACCOUNTING_RECHECK_REQUIRED'],
       ['read failure', () => { store(10); current.tableError = { code: '57014', message: 'canceling statement' }; }, 'ACCOUNTING_STATUS_UNKNOWN'],
       ['contract missing', () => { store(10); employee(10).contract = null; }, 'MISSING_CONTRACT'],
       ['attendance blocking', () => { store(10); employee(10).calculationStatus = 'requires_review'; employee(10).blockingCount = 1;
@@ -170,8 +180,34 @@ test('confirming records server-side APP values with undetermined tax as null, n
   const { name, args } = current.calls[0];
   assert.equal(name, 'payroll_confirm_accounting_v1');
   assert.deepEqual(args.p_rows.map(row => row.userId), [10, 20]);
+  assert.deepEqual(args.p_rows.map(row => row.sourceState), ['state-10', 'state-20']);
+  assert.deepEqual(current.order, ['state', 'calculate']);
   assert.deepEqual(args.p_rows[0].app, { preInsurancePayoutAmount: pre, advanceAmount: 500000, employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: null, companyPitAmount: null, netAmount: null });
   assert.equal(current.overviews, 1);
+});
+test('an unregistered insurance is recorded as undetermined, while a registered or typed 0 stays 0', async () => {
+  fixture({ taxReview: false });
+  for (const id of [10, 20]) Object.assign(employee(id).amounts, { employeeInsuranceDeductionAmount: 0, employerInsuranceAmount: 0, currentAmount: 3500000, netPayoutAmount: 3500000 });
+  current.overview.rawByUser.get(10).insuranceSnapshot.settingVersionId = null;
+  const zero = { employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0, netAmount: 3500000 };
+  assert.equal((await send(accounting, 'POST', request([input(10, zero), input(20, zero)]))).status, 200);
+  const [unregistered, registered] = current.calls[0].args.p_rows;
+  assert.deepEqual([unregistered.app.employeeInsuranceAmount, unregistered.app.employerInsuranceAmount, unregistered.app.netAmount, unregistered.app.employeePitAmount], [null, null, null, 0]);
+  assert.deepEqual([registered.app.employeeInsuranceAmount, registered.app.employerInsuranceAmount, registered.app.netAmount], [0, 0, 3500000]);
+  assert.deepEqual([unregistered.employeeInsuranceAmount, unregistered.netAmount], [0, 3500000], 'the typed 0 is the confirmed amount');
+  // A tax that deducts payroll insurance is unknown together with it.
+  employee(10).tax.insuranceDeductionMode = 'payroll';
+  await send(accounting, 'POST', request([input(10, zero)]));
+  assert.equal(current.calls[1].args.p_rows[0].app.employeePitAmount, null);
+});
+test('a source change found by the database is reported as a change, not a failure', async () => {
+  fixture(); store(10);
+  current.rpcError = { code: '55000', message: 'PAYROLL_ACCOUNTING_SOURCE_CHANGED' };
+  assert.equal((await (await pay(10)).json()).code, 'PAYROLL_ACCOUNTING_STALE');
+  assert.equal((await (await payBulk(10)).json()).code, 'PAYROLL_ACCOUNTING_STALE');
+  assert.equal((await (await send(accounting, 'POST', request([input(10)]))).json()).code, 'PAYROLL_ACCOUNTING_SOURCE_CHANGED');
+  current.rpcError = { code: '55000', message: 'PAYROLL_ACCOUNTING_SOURCE_OUTDATED' };
+  assert.equal((await (await send(accounting, 'POST', request([input(10)]))).json()).code, 'PAYROLL_ACCOUNTING_SOURCE_OUTDATED');
 });
 test('confirming refuses missing amounts, changed sources, unexplained differences, uncalculated and unknown employees', async () => {
   fixture();

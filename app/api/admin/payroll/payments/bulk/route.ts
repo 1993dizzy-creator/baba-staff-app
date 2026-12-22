@@ -1,5 +1,5 @@
 import { supabaseServer } from "@/lib/supabase/server";
-import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting, withPayrollSourceState } from "@/lib/payroll/accounting-server";
 import { confirmedPayrollAccounting } from "@/lib/payroll/accounting";
 import { parseBulkPaymentRequest, validBulkPaymentId } from "@/lib/payroll/bulk-payment";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
@@ -73,6 +73,8 @@ export async function POST(request: Request) {
       return failed(batch.data?.status === "completed" ? "PAYROLL_BATCH_COMPLETED" : "PAYROLL_EMPLOYEE_ALREADY_PAID");
     }
 
+    // Read before the calculation: the payment function compares it again under its locks.
+    const sourceStates = await loadPayrollSourceStates(input.month, input.payments.map(payment => payment.userId));
     const [overview, accounting] = await Promise.all([loadPayrollOverview(input.month), loadPayrollAccounting(input.month)]);
     const accountingOf = new Map(overview.employees.map(employee =>
       [employee.userId, resolvePayrollAccounting(employee, overview.rawByUser.get(employee.userId), accounting)]));
@@ -110,7 +112,7 @@ export async function POST(request: Request) {
       if (calculatedNetAmount !== payment.actualPaidAmount && !payment.differenceReason) {
         return payrollJson({ ok: false, code: "PAYROLL_PAYMENT_REASON_REQUIRED", userId: payment.userId }, 400);
       }
-      prepared.push({ ...payment, calculationSnapshot, calculatedNetAmount });
+      prepared.push({ ...payment, calculationSnapshot: withPayrollSourceState(calculationSnapshot, sourceStates?.[payment.userId]), calculatedNetAmount });
     }
     const { data, error } = await supabaseServer.rpc("payroll_pay_bulk_v1", {
       p_month: month, p_targets: targets, p_payments: prepared, p_residuals: input.residuals,

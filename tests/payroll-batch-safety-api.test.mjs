@@ -11,7 +11,8 @@ const db={from(table){assert.ok(['payroll_payment_batches','payroll_employee_pay
   async maybeSingle(){return {data:current.batch,error:null};},
   // This file covers the database before the accounting confirmation migration.
   then(resolve){if(table==='payroll_accounting_confirmations')return resolve({data:null,error:{code:'PGRST205',message:`Could not find the table 'public.${table}'`}});resolve({data:current.members.filter(row=>filters.every(([k,v])=>row[k]===v)),error:null});}};},
-  async rpc(name,args){current.calls.push({name,args});return {data:{status:'paying'},error:null};}};
+  // The accounting confirmation migration is not applied in this fixture.
+  async rpc(name,args){if(name==='payroll_source_states_v1')return {data:null,error:{code:'PGRST202',message:name}};current.calls.push({name,args});return {data:{status:'paying'},error:null};}};
 const stubs=new Map([
   ['@/lib/supabase/server',{supabaseServer:db}],
   ['@/lib/payroll/monthly-run',{validPayrollMonth:v=>/^\d{4}-\d{2}$/.test(v??'')?v:null}],
