@@ -216,42 +216,59 @@ language sql stable set search_path = pg_catalog, public as $$
     on i.inventory_log_id = d.inventory_log_id and i.party_id = p_party and i.generation = p_generation
 $$;
 
--- Was the supplier's current occurrence still unsettled at p_at (when the next purchase became due)?
--- Only recorded facts end a purchase: the last payment allocation of a fully paid booking, or the reversal
--- of a cancelled one. False only if every purchase of the occurrence provably ended before p_at; anything
--- unproven counts as continuing. A purchase that became due since p_since and was settled before any sweep
--- saw it is considered as well: it may have kept the work going in between.
+-- When a booking recorded as payment-pending ended: the last payment allocation of a fully paid one or the
+-- reversal of a cancelled one. 'infinity' while it is open or when the records do not prove an end.
+create function notification_private.supplier_payment_ended(p_payable bigint) returns timestamptz
+language sql stable set search_path = pg_catalog, public as $$
+  select coalesce((select case p.status
+    when 'paid' then (select max(a.created_at) from public.ledger_payable_allocations a
+      join public.ledger_transactions t on t.id = a.payment_transaction_id and t.status = 'confirmed'
+      where a.payable_id = p.id having sum(a.allocated_amount) >= p.original_amount)
+    when 'cancelled' then (select min(t.created_at) from public.ledger_transactions t
+      where t.correction_of_id = p.expense_transaction_id and t.source_type = 'inventory_purchase_reversal'
+        and t.status = 'confirmed')
+    end from public.ledger_payables p where p.id = p_payable),'infinity'::timestamptz)
+$$;
+
+-- Did the supplier's work go on without a gap from its current occurrence until p_at (when the next
+-- purchase became due)? Followed from the recorded end of the occurrence through purchases that became due
+-- since p_since but were settled before any sweep saw them: each must have started before the work so far
+-- ended. One that started after a gap belongs to later work, even if it overlaps the next purchase.
+-- An unproven end counts as still open; only a proven gap returns false.
 create function notification_private.supplier_payment_continuous(
   p_party bigint,p_generation integer,p_at timestamptz,p_since timestamptz
 ) returns boolean language sql stable set search_path = pg_catalog, public as $$
   with bookings as materialized (
-    select p.id,p.status,p.original_amount,p.created_at,p.updated_at,e.id transaction_id,
-      (e.source_snapshot->>'inventory_log_id')::bigint log_id
-    from public.ledger_payables p join public.ledger_transactions e on e.id = p.expense_transaction_id
-    where p.party_id = p_party and e.source_snapshot->>'paymentVerification' = 'pending'
-      and e.source_type in ('inventory_purchase_candidate','inventory_purchase_log','inventory_purchase_rebook')
-      and e.source_snapshot->>'inventory_log_id' ~ '^[1-9][0-9]{0,15}$'
-  ), purchases as (
-    select i.inventory_log_id log_id from notification_private.supplier_payment_items i
-      where i.party_id = p_party and i.generation = p_generation
-    union
-    select b.log_id from bookings b join public.inventory_logs l on l.id = b.log_id
-      where b.status in ('paid','cancelled') and b.updated_at >= p_at
-        and l.reason = 'purchase' and l.correction_of_inventory_log_id is null
-        and greatest(l.created_at + interval '24 hours',b.created_at) between p_since and p_at
-        and not exists (select 1 from notification_private.supplier_payment_items x
-          where x.inventory_log_id = b.log_id and x.party_id = p_party)
+    -- The latest booking of each purchase.
+    select distinct on (x.log_id) x.* from (
+      select p.id,p.status,p.updated_at,e.id transaction_id,(e.source_snapshot->>'inventory_log_id')::bigint log_id,
+        count(*) over (partition by e.source_snapshot->>'inventory_log_id') bookings
+      from public.ledger_payables p join public.ledger_transactions e on e.id = p.expense_transaction_id
+      where p.party_id = p_party and e.source_snapshot->>'paymentVerification' = 'pending'
+        and e.source_type in ('inventory_purchase_candidate','inventory_purchase_log','inventory_purchase_rebook')
+        and e.source_snapshot->>'inventory_log_id' ~ '^[1-9][0-9]{0,15}$'
+    ) x order by x.log_id,x.id desc
+  ), own as materialized (
+    select coalesce(max(notification_private.supplier_payment_ended(b.id)),'infinity') ended_at
+    from notification_private.supplier_payment_items i left join bookings b on b.log_id = i.inventory_log_id
+    where i.party_id = p_party and i.generation = p_generation
+  ), unseen as materialized (
+    select f.started_at,z.ended_at
+    from own o join bookings b on b.updated_at >= o.ended_at and (b.status in ('paid','cancelled') or b.bookings > 1)
+    join public.inventory_logs l on l.id = b.log_id and l.reason = 'purchase' and l.correction_of_inventory_log_id is null
+    cross join lateral notification_private.supplier_payment_since(b.transaction_id) w
+    cross join lateral (select greatest(l.created_at + interval '24 hours',w.pending_at) first_at,
+      greatest(l.created_at + interval '24 hours',w.party_at) started_at) f
+    cross join lateral (select notification_private.supplier_payment_ended(b.id) ended_at) z
+    where f.first_at >= p_since and f.started_at <= p_at and z.ended_at > f.started_at
+      and not exists (select 1 from notification_private.supplier_payment_items x
+        where x.inventory_log_id = b.log_id and x.party_id = p_party)
   )
-  select coalesce(bool_or(coalesce(z.ended_at >= p_at,true)),true)
-  from purchases u
-  left join lateral (select * from bookings b where b.log_id = u.log_id order by b.id desc limit 1) b on true
-  left join lateral (select case b.status
-    when 'paid' then (select max(a.created_at) from public.ledger_payable_allocations a
-      join public.ledger_transactions t on t.id = a.payment_transaction_id and t.status = 'confirmed'
-      where a.payable_id = b.id having sum(a.allocated_amount) >= b.original_amount)
-    when 'cancelled' then (select min(t.created_at) from public.ledger_transactions t
-      where t.correction_of_id = b.transaction_id and t.source_type = 'inventory_purchase_reversal' and t.status = 'confirmed')
-    end ended_at) z on true
+  -- A gap: some recorded end before p_at, not before the occurrence's own, at which nothing else was open.
+  select not exists (
+    select 1 from (select ended_at from own union all select u.ended_at from unseen u join own o on u.ended_at > o.ended_at) x
+    where x.ended_at < p_at
+      and not exists (select 1 from unseen u where u.started_at <= x.ended_at and u.ended_at > x.ended_at))
 $$;
 
 -- One supplier's decision (the counterpart of work_sync_one). The caller holds the subject's advisory
@@ -561,6 +578,7 @@ revoke all on notification_private.supplier_payment_items,notification_private.s
 revoke all on function notification_private.supplier_alias_channel_steady(jsonb,boolean),
   notification_private.supplier_alias_receipt_valid(bigint,bigint,bigint,text),
   notification_private.supplier_alias_push_current(text,text,timestamptz),
+  notification_private.supplier_payment_ended(bigint),
   notification_private.supplier_payment_continuous(bigint,integer,timestamptz,timestamptz),
   notification_private.supplier_payment_since(bigint),notification_private.supplier_payment_due(bigint),
   notification_private.supplier_payment_open(bigint,integer),notification_private.supplier_payment_sync_one(bigint)

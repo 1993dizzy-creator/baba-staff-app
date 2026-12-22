@@ -270,14 +270,36 @@ test('FIX-B. the round continues or ends by the recorded settlement time, not by
       await purchase(db, 702, { ago: DAY + 40 }); await pay(db, 702, 100000, { ago: 10 }); }, 'continues'],
     ['an unseen purchase settled before 701 bridges nothing', 20, async db => { await pay(db, 700, 100000, { ago: 30 });
       await purchase(db, 702, { ago: DAY + 40 }); await pay(db, 702, 100000, { ago: 25 }); }, 'new'],
+    // FINAL. Clock of the review at sweep 11:10: A due 10:00, paid 10:20; B due 10:30, paid 11:00; C due 10:50.
+    ['FINAL: gap 10:20-10:30 before an unseen B that overlaps C', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 40 }); await pay(db, 702, 100000, { ago: 10 }); }, 'new', 70],
+    ['FINAL: no gap, B due 10:15', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 55 }); await pay(db, 702, 100000, { ago: 10 }); }, 'continues', 70],
+    ['FINAL: a chain of unseen purchases without a gap', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 55 }); await pay(db, 702, 100000, { ago: 35 });
+      await purchase(db, 703, { ago: DAY + 40 }); await pay(db, 703, 100000, { ago: 10 }); }, 'continues', 70],
+    ['FINAL: a gap later in the chain', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 55 }); await pay(db, 702, 100000, { ago: 45 });
+      await purchase(db, 703, { ago: DAY + 40 }); await pay(db, 703, 100000, { ago: 10 }); }, 'new', 70],
+    ['FINAL: unseen purchase paid within its 24 hours bridges nothing', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 30 }); await pay(db, 702, 100000, { ago: 45 }); }, 'new', 70],
+    ['FINAL: B without a gap and without a provable end', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 55 }); await cancel(db, 702); }, 'continues', 70],
+    ['FINAL: gap before a B without a provable end', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 40 }); await cancel(db, 702); }, 'new', 70],
+    ['FINAL: B re-booked after the gap started keeps its real start', 20, async db => { await pay(db, 700, 100000, { ago: 50 });
+      await purchase(db, 702, { ago: DAY + 55, booked: DAY }); await reverse(db, 702, 45);
+      await purchase(db, 802, { log: 702, source: 'inventory_purchase_rebook', corrects: 702, booked: 45 }); await pay(db, 802, 100000, { ago: 10 }); }, 'continues', 70],
   ];
-  for (const [name, due, settle, expected] of settled) await t.test(name, async () => {
+  for (const [name, due, settle, expected, first700 = 50] of settled) await t.test(name, async () => {
     const db = await refineFixture();
     try {
       await on(db, PAY, { push: true }); await subscribe(db, OWNER, '1');
-      await purchase(db, 700, { ago: DAY + 50 });
+      await purchase(db, 700, { ago: DAY + first700 });
       assert.equal((await sync(db, 11)).status, 'created');
       const [first] = await events(db);
+      const pushed = (await deliveries(db)).length;
+      assert.equal(pushed, first700 < 60 ? 1 : 0, 'one hour limit');
       await settle(db);
       await purchase(db, 701, { ago: DAY + due, amount: 70000 });
       const result = await sync(db, 11);
@@ -285,7 +307,7 @@ test('FIX-B. the round continues or ends by the recorded settlement time, not by
       if (expected === 'continues') {
         assert.deepEqual([result.status, result.previous], ['observed', undefined]);
         assert.deepEqual(now, [first], 'same notification, count and amount as when notified');
-        assert.equal((await deliveries(db)).length, 1, 'no second push');
+        assert.equal((await deliveries(db)).length, pushed, 'no second push');
         assert.equal((await items(db)).find(i => i.log === 701).generation, 1);
         await pay(db, 701, 70000);
         assert.equal((await sync(db, 11)).status, 'resolved');
@@ -293,7 +315,7 @@ test('FIX-B. the round continues or ends by the recorded settlement time, not by
         assert.deepEqual([result.previous.status, result.status], ['resolved', 'created']);
         assert.deepEqual(now.map(e => [e.status, e.dedupe_key]), [['resolved', 'work:11:1'], ['open', 'work:11:2']]);
         assert.match(now[1].body_ko, /알림 시 1건 · 잔액 70,000₫/);
-        assert.equal((await deliveries(db)).length, 2);
+        assert.equal((await deliveries(db)).length, pushed + 1);
       }
       assert.equal((await sync(db, 11)).status, expected === 'continues' ? 'obsolete' : 'observed');
     } finally { await db.close(); }
