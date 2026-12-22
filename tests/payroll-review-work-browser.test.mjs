@@ -11,6 +11,9 @@ const stubs = {
   "@/components/employee/EmployeeNameWithLevel": `const React=require("react");exports.__esModule=true;
     exports.default=({name})=>React.createElement("span",null,name);
     exports.EmployeeLevelDisabledBadgeScope=({children})=>children;`,
+  // Bulk payment reads its own availability; these tests count the page's requests.
+  "@/components/payroll/BulkPayrollPayment": "module.exports=()=>null;",
+  "./bulk-payroll-payment.module.css": 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
   "./PartTimeExtraWorkSection.module.css": 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
 };
 const skip = !process.env.PLAYWRIGHT_MODULE_PATH;
@@ -99,7 +102,7 @@ for (const lang of ["ko", "vi"]) {
       await filter.click();
       await openReview();
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
-      assert.equal(await banner.locator("li").count(), 1);
+      assert.equal(await banner.locator("li:has(button)").count(), 1);
       assert.match(await banner.getByRole("link").getAttribute("href"), /userId=41/);
       assert.doesNotMatch(await banner.getByRole("link").getAttribute("href"), /month=/i);
       assert.equal(await banner.locator("button button, button a").count(), 0);
@@ -275,11 +278,14 @@ test("shared tax policy reasons show the affected count and link to cards withou
       review({ warningCodes: tax.warningCodes, tax }),
       review({ userId: 42, name: "Another Employee", warningCodes: tax.warningCodes, tax }),
     ]));
-    await banner.locator("button[aria-expanded]").click();
-    await banner.getByText("공통 세무 정책", { exact: true }).waitFor();
-    assert.equal(await banner.getByText(/영향 2명/).count(), 1);
-    assert.equal(await banner.getByRole("link").count(), 0);
-    await banner.getByRole("button", { name: /Another Employee/ }).click();
+    // These rows also carry calculationStatus requires_review; tax alone is never a payroll review.
+    assert.equal(await banner.count(), 0);
+    const accounting = page.locator('[data-work-banner="info"]').filter({ hasText: "보험·TNCN 회계 확인 대기" });
+    await accounting.locator("button[aria-expanded]").click();
+    await accounting.getByText("공통 세무 정책", { exact: true }).waitFor();
+    assert.equal(await accounting.getByText(/영향 2명/).count(), 1);
+    assert.equal(await accounting.getByRole("link").count(), 0);
+    await accounting.getByRole("button", { name: /Another Employee/ }).click();
     await page.waitForFunction(() => document.activeElement.id === "payroll-review-42");
     assert.equal(await count(), 1);
   });

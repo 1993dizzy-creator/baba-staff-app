@@ -19,8 +19,9 @@ export function payrollSourceReadiness(input: {
   insuranceSettingMissing: boolean;
 }) {
   const blockingCodes = input.reviewCodes.filter((code) => EXPORT_BLOCKING_CODES.has(code));
-  if (input.taxRequiresReview) blockingCodes.push("TAX_SETTING_REQUIRES_REVIEW");
   const warningCodes = input.reviewCodes.filter((code) => !EXPORT_BLOCKING_CODES.has(code));
+  // 보험·TNCN은 회계가 확정할 항목이므로 회계 전달을 막지 않고 안내로만 넘긴다.
+  if (input.taxRequiresReview) warningCodes.push("TAX_SETTING_REQUIRES_REVIEW");
   if (input.insuranceSettingMissing) warningCodes.push("INSURANCE_SETTING_MISSING");
   return {
     readyForAccounting: blockingCodes.length === 0,

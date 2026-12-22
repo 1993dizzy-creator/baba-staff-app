@@ -3,6 +3,8 @@ import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } from "@/lib/payroll/payment-snapshot";
+import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { confirmedPayrollAccounting } from "@/lib/payroll/accounting";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
 import { lockPaidExtraWorkReview } from "@/lib/payroll/paid-extra-work";
 import { loadMealAllowanceCostSummary } from "@/lib/payroll/meal-allowance-server";
@@ -55,7 +57,9 @@ export async function GET(request: Request) {
     const paymentBatchPromise=Promise.resolve(
       supabaseServer.from("payroll_payment_batches").select("*").eq("payroll_month",`${month}-01`).maybeSingle(),
     );
-    const [overview,{data:run,error:runError}]=await Promise.all([overviewPromise,paymentBatchPromise]);if(runError)throw runError;
+    // 회계확정은 산정과 별개다. 종료된 월만 한 번 읽고, 읽지 못해도 급여 산정 화면은 그대로 보여준다.
+    const accountingPromise=isClosedPayrollMonth(month)?loadPayrollAccounting(month):null;
+    const [overview,{data:run,error:runError},accounting]=await Promise.all([overviewPromise,paymentBatchPromise,accountingPromise]);if(runError)throw runError;
     const paymentsPromise=run
       ? Promise.resolve(supabaseServer.from("payroll_employee_payments").select("user_id,payment_status,calculation_snapshot,calculated_net_amount,actual_paid_amount,difference_amount,difference_reason,payment_date,fund_account_id,fund_account:ledger_fund_accounts(display_name),paid_at,paid_by,paid_actor:users!payroll_employee_payments_paid_by_fkey(name,full_name,username)").eq("payroll_batch_id",run.id))
       : Promise.resolve({data:[],error:null});
@@ -67,15 +71,16 @@ export async function GET(request: Request) {
       const raw=overview.rawByUser.get(employee.userId);
       const frozen=paidFirstMonthEmployee(payment?.payment_status,payment?.calculation_snapshot);
       if(frozen)restoredFirstMonthPayment=true;
-      const calculationHash=frozen?payrollPaymentSnapshotHash(payment!.calculation_snapshot):raw?payrollPaymentSnapshotHash(buildEmployeePaymentSnapshot(employee,raw,overview.snapshot.sourceSnapshot as Record<string,unknown>)):null;
+      const accountingView=accounting?resolvePayrollAccounting(employee,raw,accounting):undefined;
+      const calculationHash=frozen?payrollPaymentSnapshotHash(payment!.calculation_snapshot):raw?payrollPaymentSnapshotHash(buildEmployeePaymentSnapshot(employee,raw,overview.snapshot.sourceSnapshot as Record<string,unknown>,confirmedPayrollAccounting(accountingView))):null;
       const visibleEmployee=frozen??(payment?.payment_status==="paid"
         ? lockPaidExtraWorkReview(employee,payment.calculation_snapshot as Record<string,unknown>|null)
         : employee);
       const publicPayment=payment?{...payment}:null;
       if(publicPayment)delete publicPayment.calculation_snapshot;
       const bulkPaymentEligible = Boolean(calculationHash) && payment?.payment_status !== "paid" && (!run || Boolean(payment))
-        && assessPaymentTarget(employee,overview).isPayable;
-      return{...visibleEmployee,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,calculationHash,bulkPaymentEligible};
+        && assessPaymentTarget(employee,overview,accountingView).isPayable;
+      return{...visibleEmployee,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,calculationHash,bulkPaymentEligible,accounting:accountingView};
     });
     // Rehire/profile edits may remove an old employment interval from the live
     // candidate set. Keep the new policy's paid employee visible from its evidence.
@@ -85,7 +90,7 @@ export async function GET(request: Request) {
       if(!frozen)continue;
       const publicPayment={...payment};delete publicPayment.calculation_snapshot;
       employees.push({...frozen,payment:publicPayment,batchStatus:run?.status??null,batchId:run?.id??null,
-        calculationHash:payrollPaymentSnapshotHash(payment.calculation_snapshot),bulkPaymentEligible:false});
+        calculationHash:payrollPaymentSnapshotHash(payment.calculation_snapshot),bulkPaymentEligible:false,accounting:undefined});
       restoredFirstMonthPayment=true;
     }
     // 식대비용은 지급 snapshot/hash(위 employees[].calculationHash, payrollPaymentSnapshotHash)와
@@ -103,7 +108,7 @@ export async function GET(request: Request) {
     const summary={...overview.summary,mealAllowanceAmount:mealAllowance.currentAmount,totalCompanyCostAmount:overview.summary.totalCompanyCostAmount+mealAllowance.currentAmount};
     const projectedSummary=overview.projectedSummary?{...overview.projectedSummary,mealAllowanceAmount:mealAllowance.projectedAmount,totalCompanyCostAmount:overview.projectedSummary.totalCompanyCostAmount+mealAllowance.projectedAmount}:null;
     const mealAllowanceEligibleUserIds=mealAllowance.eligibleUserIds;
-    return payrollJson({ok:true,month,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null});
+    return payrollJson({ok:true,month,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null});
   } catch {
     return payrollJson({ ok: false, code: "PAYROLL_OVERVIEW_READ_FAILED" }, 500);
   }

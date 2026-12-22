@@ -94,7 +94,10 @@ test('baseline HEAD and new code give byte-identical legacy rows, overview, paym
     assert.ok(base(actual).amount>0);
     const overviewInput={employee:actual,user,contracts:[c],period:{month:'2026-11',asOfDate:'2026-11-30',levelAsOfDate:'2026-11-30',future:false}};
     const a=load('lib/payroll/overview.ts').buildPayrollOverviewEmployee(overviewInput);
-    const b=oldLoad('lib/payroll/overview.ts').buildPayrollOverviewEmployee({...overviewInput,employee:before});assert.deepEqual(a,b);
+    const b=oldLoad('lib/payroll/overview.ts').buildPayrollOverviewEmployee({...overviewInput,employee:before});
+    // This fixture has no TNCN policy: since BABA-PAYROLL-STATUS that is an accounting reason, so only the two status fields differ.
+    assert.equal(b.calculationStatus,'requires_review');assert.deepEqual(a.warningCodes,b.warningCodes.filter(code=>!code.startsWith('TAX_')));
+    b.calculationStatus=a.calculationStatus;b.warningCodes=a.warningCodes;assert.deepEqual(a,b);
     const make=load('lib/payroll/payment-snapshot.ts').buildEmployeePaymentSnapshot;
     assert.deepEqual(make(a,actual,{}),make(b,before,{}));assert.equal(snapshotHash(make(a,actual,{})),snapshotHash(make(b,before,{})));
     assert.equal('firstMonthProration' in a,false);assert.equal('firstMonthPolicyReview' in a,false);
@@ -112,7 +115,8 @@ test('first-month forecast uses the same payment base, while contract header/sor
   const a=projected([overview],0),b=projected([legacy],0);
   assert.equal(a.totalPreInsurancePayoutAmount,4000000);
   assert.equal(b.totalPreInsurancePayoutAmount,8000000);
-  assert.deepEqual(projected([legacy],0),oldLoad('lib/payroll/overview-projection.ts').buildPayrollOverviewProjectedSummary([legacy],0));
+  const {taxUndeterminedEmployeeCount,...totals}=projected([legacy],0);assert.equal(taxUndeterminedEmployeeCount,1);
+  assert.deepEqual(totals,oldLoad('lib/payroll/overview-projection.ts').buildPayrollOverviewProjectedSummary([legacy],0));
 });
 test('pre-deploy missing RPC is compatible only with enrollment OFF; switching OFF never hides existing policies',async()=>{
   const prior=process.env.PAYROLL_FIRST_MONTH_PRORATION_ENABLED;

@@ -104,7 +104,7 @@ test("overview, payment snapshot/hash, and calculated net amount carry advance",
   assert.match(overview, /manualIncentiveAmount:payrollAdjustmentIncentiveAmount,manualPenaltyAmount,employeeInsuranceDeductionAmount,advanceAmount/);
   assert.match(paymentSnapshot, /return \{employee,[\s\S]*adjustmentsSnapshot:employee\.adjustments/);
   assert.match(payments, /payrollPaymentSnapshotHash\(calculationSnapshot\)/);
-  assert.match(payments, /p_calculated_net_amount:employee\.amounts\.netPayoutAmount/);
+  assert.match(payments, /confirmation\?\.netAmount\?\?employee\.amounts\.netPayoutAmount[\s\S]*p_calculated_net_amount:netPayoutAmount/);
 });
 
 test("admin and attendance UI use the requested bilingual combined label and separate details", () => {

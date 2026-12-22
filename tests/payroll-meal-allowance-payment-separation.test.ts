@@ -37,7 +37,7 @@ test("monthly-run.ts (the payroll fact-calculation engine) never references meal
 test("overview route: meal allowance may load in parallel but never enters employees[].calculationHash", () => {
   assert.match(
     overviewRoute,
-    /payrollPaymentSnapshotHash\(buildEmployeePaymentSnapshot\(employee,raw,overview\.snapshot\.sourceSnapshot as Record<string,unknown>\)\)/,
+    /payrollPaymentSnapshotHash\(buildEmployeePaymentSnapshot\(employee,raw,overview\.snapshot\.sourceSnapshot as Record<string,unknown>,confirmedPayrollAccounting\(accountingView\)\)\)/,
   );
   const employeeMapping = overviewRoute.slice(
     overviewRoute.indexOf("const employees=overview.employees.map"),

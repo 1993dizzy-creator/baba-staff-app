@@ -20,7 +20,8 @@ async function computePayrollEstimate(month: string): Promise<PayrollEstimateSou
       // is deliberately not added here (unlike the Payroll overview API's display summary).
       companyCost,
       unavailableCount: overview.employees.filter((employee) => employee.calculationStatus === "unavailable").length,
-      reviewCount: overview.employees.filter((employee) => employee.calculationStatus === "requires_review").length,
+      reviewCount: overview.employees.filter((employee) => employee.calculationStatus === "requires_review"
+        || (employee.calculationStatus === "calculable" && employee.tax.status === "requires_review")).length,
     };
   } catch {
     return { ok: false };

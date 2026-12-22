@@ -117,7 +117,10 @@ const payrollSummaryCopy = {
     employeePit: "TNCN 예상 공제",
     companyPit: "TNCN 회사 부담",
     pitNotApplicable: "TNCN 미적용",
-    pitRequiresReview: "TNCN 설정 확인 필요",
+    pitRequiresReview: "TNCN 미확정(회계 확인 전)",
+    insuranceConfirmed: "보험 공제(회계 확정)",
+    employeePitConfirmed: "TNCN 공제(회계 확정)",
+    companyPitConfirmed: "TNCN 회사 부담(회계 확정)",
     incentive: "인센티브",
     penalty: "패널티&가불",
     advance: "가불",
@@ -140,7 +143,10 @@ const payrollSummaryCopy = {
     employeePit: "Khấu trừ TNCN dự kiến",
     companyPit: "TNCN công ty chịu",
     pitNotApplicable: "Không áp dụng TNCN",
-    pitRequiresReview: "Cần kiểm tra cài đặt TNCN",
+    pitRequiresReview: "TNCN chưa xác định (chờ kế toán)",
+    insuranceConfirmed: "BH (kế toán đã chốt)",
+    employeePitConfirmed: "Khấu trừ TNCN (kế toán đã chốt)",
+    companyPitConfirmed: "TNCN công ty chịu (đã chốt)",
     incentive: "Thưởng",
     penalty: "Phạt & Ứng lương",
     advance: "Ứng lương",
@@ -1187,7 +1193,7 @@ function MyAttendance() {
             {payrollSummary &&
             payrollSummary.employeeInsuranceDeductionAmount > 0 ? (
               <div style={insuranceDeductionStyle}>
-                <span style={insuranceDeductionLabelStyle}>{ps.insuranceDeduction}</span>
+                <span style={insuranceDeductionLabelStyle}>{payrollSummary.accountingStatus === "confirmed" ? ps.insuranceConfirmed : ps.insuranceDeduction}</span>
                 <strong style={insuranceDeductionValueStyle}>
                   {formatSignedVnd(
                     payrollSummary.employeeInsuranceDeductionAmount,
@@ -1196,7 +1202,10 @@ function MyAttendance() {
                 </strong>
               </div>
             ) : null}
-            {payrollSummary?.taxStatus === "requires_review" ? (
+            {payrollSummary?.accountingStatus === "confirmed" ? (<>
+              <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.employeePitConfirmed}</span><strong style={insuranceDeductionValueStyle}>{formatSignedVnd(payrollSummary.employeePitDeductionAmount, "-")}</strong></div>
+              {payrollSummary.companyPitAmount > 0 ? <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.companyPitConfirmed}</span><strong style={insuranceDeductionValueStyle}>{formatSignedVnd(payrollSummary.companyPitAmount, "+")}</strong></div> : null}
+            </>) : payrollSummary?.taxStatus === "requires_review" ? (
               <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.pitRequiresReview}</span><strong style={insuranceDeductionValueStyle}>—</strong></div>
             ) : payrollSummary?.taxMode === "not_applicable" ? (
               <div style={insuranceDeductionStyle}><span style={insuranceDeductionLabelStyle}>{ps.pitNotApplicable}</span><strong style={insuranceDeductionValueStyle}>0₫</strong></div>

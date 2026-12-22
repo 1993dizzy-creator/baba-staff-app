@@ -1,0 +1,88 @@
+import { supabaseServer } from "@/lib/supabase/server";
+import { expectedConfirmedNet, parsePayrollAccountingRequest } from "@/lib/payroll/accounting";
+import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { validPayrollMonth } from "@/lib/payroll/monthly-run";
+import { loadPayrollOverview } from "@/lib/payroll/overview-server";
+import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
+import { payrollPaymentSnapshotHash } from "@/lib/payroll/payment-snapshot";
+import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
+
+export const dynamic = "force-dynamic";
+
+const failed = (code: string, status = 409, extra: Record<string, unknown> = {}) => payrollJson({ ok: false, code, ...extra }, status);
+
+function writeFailure(error: { code?: string; message: string }) {
+  if (error.code === "PGRST202") return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
+  const code = error.message.split(":")[0];
+  if (code === "PAYROLL_ACCOUNTING_INVALID") return failed("INVALID_ACCOUNTING_CONFIRMATION", 400);
+  if (code === "PAYROLL_ACCOUNTING_REASON_REQUIRED") return failed(code, 400);
+  if (code.startsWith("PAYROLL_ACCOUNTING_") || ["PAYROLL_MONTH_NOT_CLOSED", "PAYROLL_SPECIAL_SETTLEMENT_COMPLETED",
+    "PAYROLL_BATCH_COMPLETED", "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_EMPLOYEE_NOT_IN_BATCH"].includes(code)) return failed(code);
+  console.error("[PAYROLL_ACCOUNTING_WRITE_FAILED]", error.code);
+  return failed("PAYROLL_ACCOUNTING_WRITE_FAILED", 500);
+}
+
+export async function POST(request: Request) {
+  const auth = await requirePayrollActor();
+  if (auth.response || !auth.actor) return auth.response;
+  const input = parsePayrollAccountingRequest(await request.json().catch(() => null));
+  if (!input) return failed("INVALID_ACCOUNTING_CONFIRMATION", 400);
+  if (!isClosedPayrollMonth(input.month)) return failed("PAYROLL_MONTH_NOT_CLOSED");
+  const requestHash = payrollPaymentSnapshotHash(input);
+  try {
+    // A retry after a lost response returns the stored result, whatever changed since.
+    const prior = await supabaseServer.from("payroll_accounting_sources").select("request_hash,confirmed_by,result").eq("request_id", input.requestId).maybeSingle();
+    if (prior.error) {
+      if (["42P01", "PGRST205"].includes(prior.error.code ?? "")) return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
+      throw prior.error;
+    }
+    if (prior.data) return prior.data.request_hash === requestHash && Number(prior.data.confirmed_by) === auth.actor.id
+      ? payrollJson({ ok: true, result: prior.data.result }) : failed("PAYROLL_ACCOUNTING_REQUEST_CONFLICT");
+
+    const [overview, accounting] = await Promise.all([loadPayrollOverview(input.month), loadPayrollAccounting(input.month)]);
+    if (accounting.state !== "available") return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
+    const employees = new Map(overview.employees.map(employee => [employee.userId, employee]));
+    const rows = [];
+    for (const { sourceHash, ...row } of input.employees) {
+      const employee = employees.get(row.userId);
+      const raw = overview.rawByUser.get(row.userId);
+      // Attendance, contract, level and extra-work problems are settled before accounting.
+      if (!employee || !raw || employee.calculationStatus !== "calculable" || employee.blockingCount > 0) {
+        return failed("PAYROLL_ACCOUNTING_CALCULATION_REQUIRED", 409, { userId: row.userId });
+      }
+      const view = resolvePayrollAccounting(employee, raw, accounting);
+      if (!view.app || view.sourceHash !== sourceHash) return failed("PAYROLL_ACCOUNTING_SOURCE_CHANGED", 409, { userId: row.userId });
+      if (expectedConfirmedNet(view.app, row) !== row.netAmount && !row.differenceReason) {
+        return failed("PAYROLL_ACCOUNTING_REASON_REQUIRED", 400, { userId: row.userId });
+      }
+      // The APP side of the record always comes from this calculation, never from the client.
+      rows.push({ ...row, appSourceHash: sourceHash, app: view.app });
+    }
+    const { data, error } = await supabaseServer.rpc("payroll_confirm_accounting_v1", {
+      p_request_id: input.requestId, p_request_hash: requestHash, p_month: `${input.month}-01`,
+      p_source: { sourceId: input.sourceId, sourceVersion: input.sourceVersion, sourceFingerprint: input.sourceFingerprint,
+        directorInsuranceAmount: input.directorInsuranceAmount },
+      p_rows: rows, p_actor_user_id: auth.actor.id,
+    });
+    return error ? writeFailure(error) : payrollJson({ ok: true, result: data });
+  } catch (error) {
+    console.error("[PAYROLL_ACCOUNTING_CONFIRM_FAILED]", (error as { code?: string } | null)?.code);
+    return failed("PAYROLL_ACCOUNTING_WRITE_FAILED", 500);
+  }
+}
+
+export async function DELETE(request: Request) {
+  const auth = await requirePayrollActor();
+  if (auth.response || !auth.actor) return auth.response;
+  const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+  const month = validPayrollMonth(typeof body?.month === "string" ? body.month : null);
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  const id = body?.confirmationId;
+  if (!month || typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || !reason || reason.length > 500) {
+    return failed("INVALID_ACCOUNTING_CONFIRMATION", 400);
+  }
+  const { data, error } = await supabaseServer.rpc("payroll_revoke_accounting_v1", {
+    p_month: `${month}-01`, p_confirmation_id: id, p_reason: reason, p_actor_user_id: auth.actor.id,
+  });
+  return error ? writeFailure(error) : payrollJson({ ok: true, result: data });
+}

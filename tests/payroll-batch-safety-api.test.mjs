@@ -7,9 +7,10 @@ import ts from 'typescript';
 
 const external=createRequire(import.meta.url),cache=new Map();let current;
 const response=(body,status=200)=>new Response(JSON.stringify(body),{status});
-const db={from(table){assert.ok(['payroll_payment_batches','payroll_employee_payments'].includes(table));const filters=[];return {select(){return this;},eq(k,v){filters.push([k,v]);return this;},
+const db={from(table){assert.ok(['payroll_payment_batches','payroll_employee_payments','payroll_accounting_confirmations'].includes(table));const filters=[];return {select(){return this;},or(){return this;},order(){return this;},eq(k,v){filters.push([k,v]);return this;},
   async maybeSingle(){return {data:current.batch,error:null};},
-  then(resolve){resolve({data:current.members.filter(row=>filters.every(([k,v])=>row[k]===v)),error:null});}};},
+  // This file covers the database before the accounting confirmation migration.
+  then(resolve){if(table==='payroll_accounting_confirmations')return resolve({data:null,error:{code:'PGRST205',message:`Could not find the table 'public.${table}'`}});resolve({data:current.members.filter(row=>filters.every(([k,v])=>row[k]===v)),error:null});}};},
   async rpc(name,args){current.calls.push({name,args});return {data:{status:'paying'},error:null};}};
 const stubs=new Map([
   ['@/lib/supabase/server',{supabaseServer:db}],

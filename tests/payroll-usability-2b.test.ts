@@ -110,7 +110,7 @@ test("non-calculable employees show the top-priority problem badge in the net-am
   assert.match(strip, /\+\{reviewReasons\.categories\.length - 1\}<\/button>/);
   assert.match(strip, /aria-expanded=\{moreReasonsOpen\}/);
   // 정상 계산 직원은 기존 계산 실수령 표시 유지
-  assert.match(strip, /: <>\n\s*<span style=\{s\.amountStripLabel\}>\{lang === "vi" \? "Thực nhận đã tính" : "계산 실수령"\}<\/span>/);
+  assert.match(strip, /: \(lang === "vi" \? "Thực nhận đã tính" : "계산 실수령"\)\}<\/span>/);
   // 배지는 헤더 버튼 밖(형제)에 있어 버튼 중첩이 없다
   const headStart = card.indexOf("<button style={s.head} onClick={toggle}") + 1;
   const head = card.slice(headStart, card.indexOf("</button>", headStart));

@@ -90,6 +90,13 @@ export function summarizePaymentSnapshot(snapshot: unknown): SnapshotSummaryItem
   return items;
 }
 
+/** 회계 확정액으로 지급된 기록이면 APP 예상 실수령(미확정이면 null)과 확정 실수령을 따로 돌려준다. 이전 지급은 null. */
+export function paymentAccountingEvidence(snapshot: unknown): { appNet: number | null; confirmedNet: number } | null {
+  const evidence = isRecord(snapshot) && isRecord(snapshot.accountingConfirmation) ? snapshot.accountingConfirmation : null;
+  if (!evidence || !isSafeNumber(evidence.netAmount)) return null;
+  return { confirmedNet: evidence.netAmount, appNet: isRecord(evidence.app) && isSafeNumber(evidence.app.netAmount) ? evidence.app.netAmount : null };
+}
+
 export type PaymentApplicabilityBadge = { key: string; label: string; description: string };
 
 // 지급장부 직원 상태 배지(💯 개근 · 🍚 식대 · 🛡️ 보험 · TNCN).

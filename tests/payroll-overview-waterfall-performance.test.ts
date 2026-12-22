@@ -43,7 +43,7 @@ test("overview route overlaps overview with its payment batch query", () => {
   // overlaps with overviewPromise via the same Promise.all below.
   assert.match(route, /const overviewPromise=loadPayrollOverview\(month,\{/);
   assert.match(route, /const paymentBatchPromise=Promise\.resolve\([\s\S]*?payroll_payment_batches/);
-  assert.match(route, /Promise\.all\(\[overviewPromise,paymentBatchPromise\]\)/);
+  assert.match(route, /Promise\.all\(\[overviewPromise,paymentBatchPromise,accountingPromise\]\)/);
   // paymentBatchPromise is constructed textually after the onSnapshotReady
   // hook body, and the hook body (up to that point) never references
   // paymentBatchPromise/run — confirming no dependency either direction.

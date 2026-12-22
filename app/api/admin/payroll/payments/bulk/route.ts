@@ -1,4 +1,6 @@
 import { supabaseServer } from "@/lib/supabase/server";
+import { loadPayrollAccounting, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
+import { confirmedPayrollAccounting } from "@/lib/payroll/accounting";
 import { parseBulkPaymentRequest, validBulkPaymentId } from "@/lib/payroll/bulk-payment";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
@@ -71,9 +73,11 @@ export async function POST(request: Request) {
       return failed(batch.data?.status === "completed" ? "PAYROLL_BATCH_COMPLETED" : "PAYROLL_EMPLOYEE_ALREADY_PAID");
     }
 
-    const overview = await loadPayrollOverview(input.month);
+    const [overview, accounting] = await Promise.all([loadPayrollOverview(input.month), loadPayrollAccounting(input.month)]);
+    const accountingOf = new Map(overview.employees.map(employee =>
+      [employee.userId, resolvePayrollAccounting(employee, overview.rawByUser.get(employee.userId), accounting)]));
     const employees = new Map(overview.employees.map(employee => [employee.userId, employee]));
-    const assessed = overview.employees.map(employee => assessPaymentTarget(employee, overview));
+    const assessed = overview.employees.map(employee => assessPaymentTarget(employee, overview, accountingOf.get(employee.userId)));
     const byId = new Map(assessed.map(target => [target.userId, target]));
     const targets = members.data ? members.data.map(member => byId.get(Number(member.user_id)) ?? {
       userId: Number(member.user_id), employeeName: member.employee_name, part: member.part_snapshot,
@@ -91,27 +95,33 @@ export async function POST(request: Request) {
     if (unavailable.length) return payrollJson({ ok: false, code: "PAYROLL_BATCH_PREFLIGHT_FAILED", employees: unavailable }, 409);
 
     const prepared = [];
+    let directorInsuranceAmount = overview.directorInsuranceAmount;
     for (const payment of input.payments) {
       const employee = employees.get(payment.userId)!;
       const raw = overview.rawByUser.get(payment.userId)!;
-      const calculationSnapshot = buildEmployeePaymentSnapshot(employee, raw, overview.snapshot.sourceSnapshot as Record<string, unknown>);
+      const confirmation = confirmedPayrollAccounting(accountingOf.get(payment.userId));
+      const calculatedNetAmount = confirmation?.netAmount ?? employee.amounts.netPayoutAmount;
+      // One month has one director amount; the DB guard rejects a payment that disagrees.
+      if (confirmation) directorInsuranceAmount = confirmation.directorInsuranceAmount;
+      const calculationSnapshot = buildEmployeePaymentSnapshot(employee, raw, overview.snapshot.sourceSnapshot as Record<string, unknown>, confirmation);
       if (payrollPaymentSnapshotHash(calculationSnapshot) !== payment.calculationHash) {
         return payrollJson({ ok: false, code: "PAYROLL_CALCULATION_STALE", userId: payment.userId }, 409);
       }
-      if (employee.amounts.netPayoutAmount !== payment.actualPaidAmount && !payment.differenceReason) {
+      if (calculatedNetAmount !== payment.actualPaidAmount && !payment.differenceReason) {
         return payrollJson({ ok: false, code: "PAYROLL_PAYMENT_REASON_REQUIRED", userId: payment.userId }, 400);
       }
-      prepared.push({ ...payment, calculationSnapshot, calculatedNetAmount: employee.amounts.netPayoutAmount });
+      prepared.push({ ...payment, calculationSnapshot, calculatedNetAmount });
     }
     const { data, error } = await supabaseServer.rpc("payroll_pay_bulk_v1", {
       p_month: month, p_targets: targets, p_payments: prepared, p_residuals: input.residuals,
       p_actor_user_id: auth.actor.id, p_engine_version: overview.snapshot.sourceSnapshot.engineVersion,
-      p_common_settings_snapshot: overview.snapshot.sourceSnapshot, p_director_insurance_amount: overview.directorInsuranceAmount,
+      p_common_settings_snapshot: overview.snapshot.sourceSnapshot, p_director_insurance_amount: directorInsuranceAmount,
       p_request_id: input.requestId, p_request_hash: requestHash,
     });
     if (!error) return payrollJson({ ok: true, result: data });
     if (error.code === "PGRST202" && error.message.includes("payroll_pay_bulk_v1")) return failed("PAYROLL_BULK_UNAVAILABLE");
     const code = error.message.split(":")[0];
+    if (code.startsWith("PAYROLL_ACCOUNTING_")) return failed("PAYROLL_ACCOUNTING_STALE");
     if (error.message === "PAYROLL_INVALID_PAYMENT_REQUEST") return failed("INVALID_PAYMENT", 400);
     if (["PAYROLL_FUND_ACCOUNT_INVALID", "PAYROLL_PAYMENT_REASON_REQUIRED"].includes(code)) return failed(code, 400);
     if (["PAYROLL_BULK_REQUEST_CONFLICT", "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_BATCH_COMPLETED",

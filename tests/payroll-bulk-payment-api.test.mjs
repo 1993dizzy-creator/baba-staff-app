@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import ts from 'typescript';
 import * as bulkPayment from '../lib/payroll/bulk-payment.ts';
+import { confirmedPayrollAccounting } from '../lib/payroll/accounting.ts';
 import { stablePayrollSourceHash } from '../lib/payroll/source-export/stable-hash.ts';
 
 const amount = 3000000;
@@ -51,6 +52,8 @@ function fixture({ unavailable = false, denied = false, members = null, rpcError
   const deps = {
     '@/lib/supabase/server':{supabaseServer},
     '@/lib/payroll/bulk-payment':bulkPayment,
+    '@/lib/payroll/accounting':{confirmedPayrollAccounting},
+    '@/lib/payroll/accounting-server':{loadPayrollAccounting:async()=>({state:'unavailable'}),resolvePayrollAccounting:()=>({status:'unavailable',confirmation:null})},
     '@/lib/payroll/overview-server':{loadPayrollOverview:async () => {
       calls.overview++;
       return {employees:[1,2,3].map(employee),rawByUser:new Map([[1,{}],[2,{}],[3,{}]]),

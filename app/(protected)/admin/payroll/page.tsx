@@ -23,6 +23,7 @@ import { payrollCostTableText, payrollOverviewText } from "@/lib/text/payroll-ov
 import { attendanceText } from "@/lib/text";
 import { PayrollDashboardFilters, PayrollDashboardSummary } from "@/components/payroll/PayrollDashboardSummary";
 import BulkPayrollPayment from "@/components/payroll/BulkPayrollPayment";
+import PayrollAccountingConfirm from "@/components/payroll/PayrollAccountingConfirm";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewCategoryLabel } from "@/lib/payroll/review-reasons";
@@ -30,7 +31,9 @@ import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewC
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
 type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null };
-type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; paymentBatch:Run|null };
+type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; accountingState?:"available"|"unavailable"|"unknown"|null; paymentBatch:Run|null };
+type ReviewWorkResult = NonNullable<ReturnType<typeof collectPayrollReviewWork>>;
+type ReviewWorkRows = ReviewWorkResult["rows"];
 type MonthWrites = { revision: number; pending: number; needsRead: boolean; listeners: Set<() => void> };
 type WorkFreshness = "ready" | "writing" | "refresh";
 
@@ -202,18 +205,18 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
   const reviewPeople = (count: number) => vi ? `${count} người` : `${count}명`;
   const reviewCardLabel = vi ? "Xem hồ sơ lương" : "급여 카드 보기";
-  const reviewDetails = reviewWork && <>
-    {reviewWork.commonTax.length > 0 && <div data-work-detail="item">
+  const reviewDetails = (rows: ReviewWorkRows, commonTax: ReviewWorkResult["commonTax"] = []) => <>
+    {commonTax.length > 0 && <div data-work-detail="item">
       <strong>{vi ? "Chính sách thuế chung" : "공통 세무 정책"}</strong>
-      <ul data-work-detail="list">{reviewWork.commonTax.map(([code, affected]) => <li key={code} data-work-detail="item">
+      <ul data-work-detail="list">{commonTax.map(([code, affected]) => <li key={code} data-work-detail="item">
         <div data-work-detail="heading">
           <span>{reviewLabel(l, code)}</span><span data-work-detail="meta">{vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</span>
         </div>
-        <span data-work-detail="meta">{reviewWork.rows.filter(row => row.codes.has(code)).map(row => row.employee.name).join(" · ")}</span>
+        <span data-work-detail="meta">{rows.filter(row => row.codes.has(code)).map(row => row.employee.name).join(" · ")}</span>
       </li>)}</ul>
     </div>}
     <ul data-work-detail="list">
-      {reviewWork.rows.map(({ employee, codes }) => {
+      {rows.map(({ employee, codes }) => {
         const individualCodes = [...codes].filter(code => !isCommonPayrollTaxReview(code));
         return <li key={employee.userId} data-work-detail="item">
           <strong>{employee.name}</strong>
@@ -255,6 +258,10 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   return <Container noPaddingTop><section style={styles.page}>
     <div style={styles.monthHeader}><button type="button" style={styles.monthButton} onClick={()=>moveMonth(-1)} aria-label={vi?"Tháng trước":"이전 달"}>‹</button><div style={styles.monthTitle}>{monthText(month,attendance.monthFormat)}</div><button type="button" style={styles.monthButton} onClick={()=>moveMonth(1)} aria-label={vi?"Tháng sau":"다음 달"}>›</button></div>
     {overview&&<><PayrollDashboardSummary summary={dashboardSummary} paymentBatch={overview.paymentBatch} lang={lang}/>{overview.employees.length>0&&<PayrollDashboardFilters value={filter} counts={filterCounts} lang={lang} onChange={changeFilter}/>}</>}
+    {overview?.accountingState === "available" && overview.month === month && month !== "2026-10" && overview.paymentBatch?.status !== "completed" && <PayrollAccountingConfirm
+      key={`accounting:${writeKey}`} month={month} employees={overview.employees} lang={lang}
+      locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
+    {overview?.accountingState === "unknown" && overview.month === month && <p role="alert" style={styles.error}>{vi ? "Chưa đọc được trạng thái xác nhận kế toán. Tạm khóa chi trả lương; kết quả tính lương vẫn hiển thị." : "회계 확정 상태를 읽지 못했습니다. 급여 산정은 볼 수 있지만 지급은 잠시 막습니다."}</p>}
     {overview?.monthClosed && overview.month === month && month !== "2026-10" && <BulkPayrollPayment
       key={writeKey} storageScope={writeKey} month={month} employees={overview.employees} lang={lang}
       locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
@@ -275,8 +282,12 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
           description: `${month} · ${vi ? "Chỉ tính các lý do kiểm tra riêng của bảng lương." : "급여 고유 검토 사유가 있는 직원만 집계합니다."}`,
-          details: reviewDetails }
+          details: reviewDetails(reviewWork.rows) }
         : { id: "payroll-review", kind: "info", title: reviewUnavailable }),
+      reviewWork && reviewWork.accountingRows.length > 0 && { id: "payroll-accounting", kind: "info",
+        title: vi ? "Chờ kế toán xác nhận BH/TNCN" : "보험·TNCN 회계 확인 대기", count: reviewWork.accountingRows.length, countSuffix: vi ? " người" : "명",
+        description: `${month} · ${vi ? "Lương trước khấu trừ vẫn được tính. Số thuế chưa xác định, không phải 0₫." : "공제 전 급여 산정은 정상입니다. 세액은 0원이 아니라 미확정입니다."}`,
+        details: reviewDetails(reviewWork.accountingRows, reviewWork.commonTax) },
     ]} />
     <section style={styles.overviewSection} aria-busy={loading}>
       {workFreshness === "refresh" && !loading && !error && <div role="status" style={styles.refreshing}>
@@ -290,11 +301,11 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         {group.part!=="owner"&&<CombinedPartTotal employees={group.employees} lang={lang} partName={partLabel(l,group.part)} future={overview?.future===true}/>}
       </section>)}
     </section>
-    {overview&&<InsuranceSummaryCard current={overview.future?null:overview.summary} projected={overview.projectedSummary} mealAllowancePolicyMissing={overview.mealAllowancePolicyMissing} lang={lang}/>}
+    {overview&&<InsuranceSummaryCard taxUndetermined={overview.future?0:overview.employees.filter(employee=>employee.tax?.status==="requires_review"&&employee.payment?.payment_status!=="paid").length} current={overview.future?null:overview.summary} projected={overview.projectedSummary} mealAllowancePolicyMissing={overview.mealAllowancePolicyMissing} lang={lang}/>}
   </section></Container>;
 }
 
-  function InsuranceSummaryCard({current,projected,mealAllowancePolicyMissing,lang}:{current:InsuranceSummary|null;projected:ProjectedSummaryWithMeal|null;mealAllowancePolicyMissing:boolean;lang:"ko"|"vi"}){const t=payrollOverviewText[lang];const table=payrollCostTableText[lang];const amount=(summary:InsuranceSummary|null,key:keyof InsuranceSummary)=>summary?formatVnd(summary[key]):"—";return <section style={styles.summaryCard}><div style={costStyles.grid} role="table" aria-label={t.companyCost}><div style={{...costStyles.cell,...costStyles.header,...costStyles.descriptionHeader}} role="columnheader">{table.description}</div><div style={{...costStyles.cell,...costStyles.header}} role="columnheader">{table.current}</div><div style={{...costStyles.cell,...costStyles.header}} role="columnheader">{table.projected}</div><CostGroup title={table.payrollGroup}/><CostRow label={table.preInsurancePayout} fullLabel={t.preInsurancePayout} current={amount(current,"totalPreInsurancePayoutAmount")} projected={amount(projected,"totalPreInsurancePayoutAmount")}/><CostRow label={table.employeeInsuranceDeduction} fullLabel={t.employeeInsuranceDeduction} current={amount(current,"totalEmployeeInsuranceDeductionAmount")} projected={amount(projected,"totalEmployeeInsuranceDeductionAmount")}/><CostRow label={table.employeePitDeduction} fullLabel={t.employeePitDeduction} current={amount(current,"totalEmployeePitDeductionAmount")} projected={amount(projected,"totalEmployeePitDeductionAmount")}/><CostRow label={table.advance} fullLabel={t.advance} current={amount(current,"totalAdvanceAmount")} projected={amount(projected,"totalAdvanceAmount")}/><CostRow label={table.netPayout} fullLabel={t.netPayout} current={amount(current,"totalNetAmount")} projected={amount(projected,"totalNetAmount")} emphasis="net"/><CostGroup title={table.companyGroup}/><CostRow label={table.mealAllowance} fullLabel={t.mealAllowance} current={amount(current,"mealAllowanceAmount")} projected={amount(projected,"mealAllowanceAmount")}/><CostRow label={table.employerInsurance} fullLabel={t.employerInsurance} current={amount(current,"totalEmployerInsuranceAmount")} projected={amount(projected,"totalEmployerInsuranceAmount")}/><CostRow label={table.directorInsurance} fullLabel={t.directorInsurance} current={amount(current,"directorInsuranceAmount")} projected={amount(projected,"directorInsuranceAmount")}/><CostRow label={table.companyPit} fullLabel={t.companyPit} current={amount(current,"totalCompanyPitAmount")} projected={amount(projected,"totalCompanyPitAmount")}/><CostRow label={table.insuranceRemittance} fullLabel={t.insuranceRemittance} current={amount(current,"totalInsuranceRemittanceAmount")} projected={amount(projected,"totalInsuranceRemittanceAmount")}/><CostRow label={table.companyCost} fullLabel={t.companyCost} current={amount(current,"totalCompanyCostAmount")} projected={amount(projected,"totalCompanyCostAmount")} emphasis="total"/></div><small style={costStyles.help}>{table.projectionHelp}{projected?.partial?` ${table.partialProjection} (${projected.includedEmployeeCount}/${projected.includedEmployeeCount+projected.unavailableEmployeeCount})`:projected?"":` ${table.unavailableProjection}`}</small><small style={costStyles.help}>{table.mealAllowanceProjectionHelp}</small>{mealAllowancePolicyMissing?<small role="alert" style={costStyles.mealAllowanceWarning}>{table.mealAllowancePolicyMissing}</small>:null}</section>}
+  function InsuranceSummaryCard({taxUndetermined,current,projected,mealAllowancePolicyMissing,lang}:{taxUndetermined:number;current:InsuranceSummary|null;projected:ProjectedSummaryWithMeal|null;mealAllowancePolicyMissing:boolean;lang:"ko"|"vi"}){const t=payrollOverviewText[lang];const table=payrollCostTableText[lang];const amount=(summary:InsuranceSummary|null,key:keyof InsuranceSummary)=>summary?formatVnd(summary[key]):"—";return <section style={styles.summaryCard}><div style={costStyles.grid} role="table" aria-label={t.companyCost}><div style={{...costStyles.cell,...costStyles.header,...costStyles.descriptionHeader}} role="columnheader">{table.description}</div><div style={{...costStyles.cell,...costStyles.header}} role="columnheader">{table.current}</div><div style={{...costStyles.cell,...costStyles.header}} role="columnheader">{table.projected}</div><CostGroup title={table.payrollGroup}/><CostRow label={table.preInsurancePayout} fullLabel={t.preInsurancePayout} current={amount(current,"totalPreInsurancePayoutAmount")} projected={amount(projected,"totalPreInsurancePayoutAmount")}/><CostRow label={table.employeeInsuranceDeduction} fullLabel={t.employeeInsuranceDeduction} current={amount(current,"totalEmployeeInsuranceDeductionAmount")} projected={amount(projected,"totalEmployeeInsuranceDeductionAmount")}/><CostRow label={table.employeePitDeduction} fullLabel={t.employeePitDeduction} current={amount(current,"totalEmployeePitDeductionAmount")} projected={amount(projected,"totalEmployeePitDeductionAmount")}/><CostRow label={table.advance} fullLabel={t.advance} current={amount(current,"totalAdvanceAmount")} projected={amount(projected,"totalAdvanceAmount")}/><CostRow label={table.netPayout} fullLabel={t.netPayout} current={amount(current,"totalNetAmount")} projected={amount(projected,"totalNetAmount")} emphasis="net"/><CostGroup title={table.companyGroup}/><CostRow label={table.mealAllowance} fullLabel={t.mealAllowance} current={amount(current,"mealAllowanceAmount")} projected={amount(projected,"mealAllowanceAmount")}/><CostRow label={table.employerInsurance} fullLabel={t.employerInsurance} current={amount(current,"totalEmployerInsuranceAmount")} projected={amount(projected,"totalEmployerInsuranceAmount")}/><CostRow label={table.directorInsurance} fullLabel={t.directorInsurance} current={amount(current,"directorInsuranceAmount")} projected={amount(projected,"directorInsuranceAmount")}/><CostRow label={table.companyPit} fullLabel={t.companyPit} current={amount(current,"totalCompanyPitAmount")} projected={amount(projected,"totalCompanyPitAmount")}/><CostRow label={table.insuranceRemittance} fullLabel={t.insuranceRemittance} current={amount(current,"totalInsuranceRemittanceAmount")} projected={amount(projected,"totalInsuranceRemittanceAmount")}/><CostRow label={table.companyCost} fullLabel={t.companyCost} current={amount(current,"totalCompanyCostAmount")} projected={amount(projected,"totalCompanyCostAmount")} emphasis="total"/></div><small style={costStyles.help}>{table.projectionHelp}{projected?.partial?` ${table.partialProjection} (${projected.includedEmployeeCount}/${projected.includedEmployeeCount+projected.unavailableEmployeeCount})`:projected?"":` ${table.unavailableProjection}`}</small>{taxUndetermined>0||(projected?.taxUndeterminedEmployeeCount??0)>0?<small role="note" style={costStyles.mealAllowanceWarning}>{table.taxUndetermined} ({Math.max(taxUndetermined,projected?.taxUndeterminedEmployeeCount??0)})</small>:null}<small style={costStyles.help}>{table.mealAllowanceProjectionHelp}</small>{mealAllowancePolicyMissing?<small role="alert" style={costStyles.mealAllowanceWarning}>{table.mealAllowancePolicyMissing}</small>:null}</section>}
 function CostGroup({title}:{title:string}){return <div role="rowheader" style={costStyles.group}>{title}</div>}
 function CostRow({label,fullLabel,current,projected,emphasis}:{label:string;fullLabel:string;current:string;projected:string;emphasis?:"net"|"total"}){return <><div style={{...costStyles.cell,...costStyles.label,...(emphasis?costStyles.emphasisLabel:{})}} role="cell" title={fullLabel} aria-label={fullLabel}>{label}</div><div style={{...costStyles.cell,...costStyles.number,...(emphasis==="net"?costStyles.net:{}),...(emphasis==="total"?costStyles.total:{})}} role="cell">{current}</div><div style={{...costStyles.cell,...costStyles.number,...(emphasis==="net"?costStyles.net:{}),...(emphasis==="total"?costStyles.total:{})}} role="cell">{projected}</div></>}
 

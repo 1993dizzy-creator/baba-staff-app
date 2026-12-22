@@ -427,7 +427,7 @@ test("payroll banner filters paid and resolved candidates, opens the review card
   const employee = {
     userId: 41, name: user.name, username: user.username, part: "hall", role: "staff",
     calculationStatus: "requires_review", contract: { payType: "monthly", calculationBasis: "attendance" },
-    payment: null, warningCodes: ["CONTRACT_OVERLAP", "TAX_POLICY_MISSING"], tax: { status: "requires_review" },
+    payment: null, warningCodes: ["CONTRACT_OVERLAP"], tax: { status: "requires_review", warningCodes: ["TAX_POLICY_MISSING"] },
     amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 },
     partTimeExtraWork: [
       { attendanceRecordId: 1, status: "review_required" },
@@ -462,9 +462,14 @@ test("payroll banner filters paid and resolved candidates, opens the review card
         hasText: lang === "ko" ? "급여 검토 필요" : "Cần kiểm tra lương",
       });
       await review.locator(".toggle").click();
-      await review.getByText(lang === "ko" ? "공통 세무 정책" : "Chính sách thuế chung", { exact: true }).waitFor();
-      assert.equal(await review.getByText(lang === "ko" ? "영향 1명" : "Ảnh hưởng 1 người", { exact: true }).count(), 1);
-      assert.equal(await review.getByText(lang === "ko" ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
+      const accounting = page.locator('[data-work-banner="info"]').filter({
+        hasText: lang === "ko" ? "보험·TNCN 회계 확인 대기" : "Chờ kế toán xác nhận BH/TNCN",
+      });
+      await accounting.locator(".toggle").click();
+      await accounting.getByText(lang === "ko" ? "공통 세무 정책" : "Chính sách thuế chung", { exact: true }).waitFor();
+      assert.equal(await accounting.getByText(lang === "ko" ? "영향 1명" : "Ảnh hưởng 1 người", { exact: true }).count(), 1);
+      assert.equal(await accounting.getByText(lang === "ko" ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
+      assert.equal(await review.getByText(/TNCN/).count(), 0);
       assert.equal(await review.getByRole("link").count(), 1);
       assert.match(await review.getByRole("link").getAttribute("href"), /userId=41/);
       assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 1);

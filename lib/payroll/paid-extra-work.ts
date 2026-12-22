@@ -31,7 +31,7 @@ export function lockPaidExtraWorkReview(employee: PayrollOverviewEmployee, snaps
   const reviewCount = Math.max(0, employee.reviewCount - removedReviews);
   const blockingCount = Math.max(0, employee.blockingCount - removedReviews);
   const calculationStatus = employee.calculationStatus === "requires_review" && reviewCount === 0 &&
-    employee.levelApplication.status !== "requires_review" && employee.tax.status !== "requires_review"
+    employee.levelApplication.status !== "requires_review"
     ? "calculable" : employee.calculationStatus;
   return {
     ...employee,

@@ -4,21 +4,27 @@ import { collectPayrollReviewWork, PAYROLL_REVIEW_WORK_CODES } from "../lib/payr
 
 const employee = (userId, warningCodes = [], extra = {}) => ({
   userId, name: "Same name", part: null, calculationStatus: "requires_review",
-  payment: null, batchId: null, warningCodes, tax: { status: "requires_review" }, ...extra,
+  payment: null, batchId: null, warningCodes, tax: { status: "requires_review", warningCodes: [] }, ...extra,
 });
 const overview = (employees, options = {}) => ({ employees, future: false, paymentBatch: null, ...options });
 const work = (employees, options) => collectPayrollReviewWork(overview(employees, options));
-const empty = { rows: [], commonTax: [] };
+const empty = { rows: [], accountingRows: [], commonTax: [] };
+const taxCodes = PAYROLL_REVIEW_WORK_CODES.filter(code => code.startsWith("TAX_") || code.startsWith("OVERTIME_TAX_"));
+const taxReview = (...warningCodes) => ({ status: "requires_review", warningCodes });
 
 test("counts all explicit F3 codes once per warning and one employee per user ID", () => {
   const snapshot = [
-    employee(12, [...PAYROLL_REVIEW_WORK_CODES, "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"]),
-    employee(12, ["TAX_POLICY_MISSING", "CALCULATION_FAILED"]),
-    employee(13, ["TAX_POLICY_MISSING"], { calculationStatus: "unavailable" }),
+    employee(12, [...PAYROLL_REVIEW_WORK_CODES, "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], { tax: taxReview(...taxCodes) }),
+    employee(12, ["CALCULATION_FAILED"], { tax: taxReview("TAX_POLICY_MISSING") }),
+    employee(13, [], { calculationStatus: "calculable", tax: taxReview("TAX_POLICY_MISSING") }),
+    employee(14, [], { calculationStatus: "calculable", tax: taxReview("TAX_POLICY_MISSING"), accounting: { status: "confirmed" } }),
   ];
   const result = work(snapshot);
-  assert.deepEqual(result.rows.map(row => row.employee.userId), [12, 13]);
-  assert.deepEqual([...result.rows[0].codes], [...PAYROLL_REVIEW_WORK_CODES]);
+  // Insurance/TNCN reasons wait for accounting and never count as a payroll review.
+  assert.deepEqual(result.rows.map(row => row.employee.userId), [12]);
+  assert.deepEqual([...result.rows[0].codes], PAYROLL_REVIEW_WORK_CODES.filter(code => !taxCodes.includes(code)));
+  assert.deepEqual(result.accountingRows.map(row => row.employee.userId), [12, 13]);
+  assert.deepEqual([...result.accountingRows[0].codes], taxCodes);
   assert.deepEqual(result.commonTax, [["TAX_POLICY_MISSING", 2], ["TAX_POLICY_INVALID", 1]]);
 });
 

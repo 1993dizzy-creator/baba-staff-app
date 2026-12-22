@@ -14,6 +14,7 @@ import { calculatePayrollInsuranceTotals } from "@/lib/payroll/insurance";
 import { calculateContractMonthlyEquivalent } from "@/lib/payroll/work-policy";
 import type { MonthlyAttendanceStanding } from "@/lib/attendance/monthly-standing";
 import type { PartTimeExtraWorkCandidate } from "@/lib/payroll/part-time-extra-work";
+import type { PayrollAccountingView } from "@/lib/payroll/accounting";
 import {
   calculateManualAdjustmentTotals,
   calculatePayrollPayoutAmounts,
@@ -112,12 +113,15 @@ export type PayrollOverviewEmployee = {
   };
   reviewCount: number;
   blockingCount: number;
+  /** 급여 산정 사유만 담는다. 보험·TNCN(회계) 사유는 tax.warningCodes에 있다. */
   warningCodes: string[];
   payment?: {user_id:number;payment_status:"unpaid"|"paid";calculated_net_amount:number|null;actual_paid_amount:number|null;difference_amount:number|null;difference_reason:string|null;payment_date:string|null;fund_account_id:number|null;fund_account?:{display_name:string}|null;paid_at:string|null;paid_by:number|null;paid_actor?:{name:string|null;full_name:string|null;username:string|null}|null}|null;
   batchStatus?: "paying"|"completed"|null;
   batchId?: number|null;
   calculationHash?: string|null;
   bulkPaymentEligible?: boolean;
+  /** 조회 응답에만 붙는 회계확정 상태. 지급 스냅샷의 employee에는 넣지 않는다. */
+  accounting?: PayrollAccountingView;
   attendanceStanding?: MonthlyAttendanceStanding | null;
 };
 
@@ -188,7 +192,7 @@ export function buildPayrollOverviewEmployee(input: {
   const tax=calculateEmployeePit({taxableCompensationAmount,employeeInsuranceDeductionAmount,policy:input.taxPolicy??null,profile:input.taxSetting??null,reviewWarningCodes:items.flatMap(entry=>entry.taxReviewCode?[entry.taxReviewCode]:[])});
   const {netPayoutAmount}=calculatePayrollPayoutAmounts({automaticPreInsuranceAmount,manualIncentiveAmount:payrollAdjustmentIncentiveAmount,manualPenaltyAmount,employeeInsuranceDeductionAmount,employeePitDeductionAmount:tax.employeePitDeductionAmount,advanceAmount});
   const unavailable = period.future || !contract || compensation?.combinedSalary===null;
-  const requiresReview = !unavailable && (employee.reviews.length > 0 || levelStatus === "requires_review" || tax.status === "requires_review");
+  const requiresReview = !unavailable && (employee.reviews.length > 0 || levelStatus === "requires_review");
   const days = ((employee.attendanceSnapshot.days ?? []) as Array<{ facts?: { lateMinutes?: number; earlyLeaveMinutes?: number } }>);
   const unresolvedAttendanceCount=new Set(employee.reviews.filter(review=>review.businessDate&&["MISSING_CHECK_IN","MISSING_CHECK_OUT","INVALID_TIME_RANGE"].includes(review.warningCode)).map(review=>review.businessDate)).size;
 
@@ -262,7 +266,7 @@ export function buildPayrollOverviewEmployee(input: {
     partTimeExtraWork: employee.partTimeExtraWork,
     reviewCount: employee.reviews.length + extraCompensationReview,
     blockingCount,
-    warningCodes: [...new Set([...warningCodes, ...tax.warningCodes])],
+    warningCodes,
     attendanceStanding: null,
   };
 }

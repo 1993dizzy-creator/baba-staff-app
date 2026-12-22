@@ -24,7 +24,7 @@ test("loadPayrollOverview: existing callers without onSnapshotReady are unaffect
   // The other existing caller (payments/route.ts) still calls
   // loadPayrollOverview(month) with no options object at all.
   const paymentsRoute = read("app/api/admin/payroll/payments/route.ts");
-  assert.match(paymentsRoute, /loadPayrollOverview\(month\);/);
+  assert.match(paymentsRoute, /loadPayrollOverview\(month\),loadPayrollAccounting\(month\)/);
 });
 
 test("onSnapshotReady fires only after snapshot resolves, and does not gate on standing/bonus versions/adjustments", () => {
@@ -52,7 +52,7 @@ test("route: mealAllowancePromise is created inside onSnapshotReady, not after a
   const hookStart = route.indexOf("onSnapshotReady:({snapshot,period})=>{");
   const mealAllowanceAssignIndex = route.indexOf("mealAllowancePromise=loadMealAllowanceCostSummary(month,{", hookStart);
   const paymentBatchPromiseIndex = route.indexOf("const paymentBatchPromise=Promise.resolve(");
-  const firstAwaitIndex = route.indexOf("await Promise.all([overviewPromise,paymentBatchPromise])");
+  const firstAwaitIndex = route.indexOf("await Promise.all([overviewPromise,paymentBatchPromise,accountingPromise])");
   assert.ok(hookStart >= 0);
   // mealAllowancePromise is assigned strictly inside the onSnapshotReady
   // callback body, which is textually (and, per the previous test,
@@ -115,7 +115,7 @@ test("failure contract unchanged: any thrown error (including a meal allowance r
 test("response shape and other route logic (payments, employees, summary, projectedSummary, paymentBatch) are untouched", () => {
   assert.match(
     route,
-    /return payrollJson\(\{ok:true,month,asOfDate:overview\.period\.asOfDate,future:overview\.period\.future,monthClosed:isClosedPayrollMonth\(month\),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance\.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview\.attendanceBonusEligibleUserIds,paymentBatch:run\?\?null\}\);/,
+    /return payrollJson\(\{ok:true,month,asOfDate:overview\.period\.asOfDate,future:overview\.period\.future,monthClosed:isClosedPayrollMonth\(month\),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance\.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview\.attendanceBonusEligibleUserIds,paymentBatch:run\?\?null,accountingState:accounting\?\.state\?\?null\}\);/,
   );
   assert.match(route, /const summary=\{\.\.\.overview\.summary,mealAllowanceAmount:mealAllowance\.currentAmount/);
 });

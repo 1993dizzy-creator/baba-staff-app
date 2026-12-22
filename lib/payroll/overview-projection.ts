@@ -7,6 +7,8 @@ export type PayrollOverviewProjectedSummary = ReturnType<typeof calculatePayroll
   includedEmployeeCount: number;
   unavailableEmployeeCount: number;
   partial: boolean;
+  /** 합계에는 포함했지만 TNCN을 확정할 수 없는 인원. 그 세액은 0원 확정이 아니다. */
+  taxUndeterminedEmployeeCount: number;
 };
 
 export function buildPayrollOverviewProjectedSummary(
@@ -16,7 +18,7 @@ export function buildPayrollOverviewProjectedSummary(
   const included = employees.flatMap((employee) => {
     if (employee.firstMonthPolicyReview) return [];
     const contractMonthlyAmount = employee.firstMonthProration?.amount ?? getPayrollHeaderAmount(employee);
-    if (contractMonthlyAmount === null || employee.tax.status === "requires_review") return [];
+    if (contractMonthlyAmount === null) return [];
     const preInsurancePayoutAmount = Math.max(0,
         contractMonthlyAmount
         + employee.amounts.incentiveAmount
@@ -39,6 +41,7 @@ export function buildPayrollOverviewProjectedSummary(
       profile: employee.tax.profileSnapshot,
     });
     return [{
+      taxUndetermined: employee.tax.status === "requires_review" || tax.status === "requires_review",
       preInsurancePayoutAmount,
       employeeInsuranceDeductionAmount: employee.amounts.employeeInsuranceDeductionAmount,
       employeePitDeductionAmount: tax.employeePitDeductionAmount,
@@ -58,5 +61,6 @@ export function buildPayrollOverviewProjectedSummary(
     directorAmount: directorInsuranceAmount,
   });
   const unavailableEmployeeCount = employees.length - included.length;
-  return { ...totals, includedEmployeeCount: included.length, unavailableEmployeeCount, partial: unavailableEmployeeCount > 0 };
+  return { ...totals, includedEmployeeCount: included.length, unavailableEmployeeCount, partial: unavailableEmployeeCount > 0,
+    taxUndeterminedEmployeeCount: included.filter((item) => item.taxUndetermined).length };
 }

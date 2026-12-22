@@ -1,0 +1,195 @@
+"use client";
+
+import { useRef, useState } from "react";
+import PayrollModal from "./PayrollModal";
+import { formatVnd } from "@/lib/payroll/payroll-page-money";
+import {
+  confirmedPayrollAccounting, expectedConfirmedNet, parsePayrollAccountingRequest, payrollAccountingStatusLabel,
+  PAYROLL_ACCOUNTING_AMOUNT_KEYS, PAYROLL_ACCOUNTING_ENDPOINT,
+  type PayrollAccountingAmounts, type PayrollAccountingBasis,
+} from "@/lib/payroll/accounting";
+import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
+import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
+import styles from "./bulk-payroll-payment.module.css";
+
+type AmountKey = keyof PayrollAccountingAmounts;
+type Draft = { basis: PayrollAccountingBasis; ref: string; approval: string; reason: string; amounts: Record<AmountKey, string> };
+
+const copy = {
+  ko: {
+    title: "회계 확정", description: "회계 명세서의 확정 금액을 직원별로 기록합니다. 급여 지급은 실행되지 않습니다.",
+    source: "회계 원본 식별자", version: "원본 버전", fingerprint: "원본 지문(버전이 없을 때)", director: "법인장 보험비(확정)",
+    selected: "선택 직원", empty: "회계 확정할 수 있는 미지급 직원이 없습니다.", close: "닫기", save: "선택 직원 회계 확정", loading: "처리 중…",
+    basis: "확정 근거", statement: "회계 명세서", exception: "별도 지급 예외", ref: "명세서 행(이름·사번)", approval: "예외 승인 근거",
+    employeeInsuranceAmount: "직원 보험", employerInsuranceAmount: "회사 보험", employeePitAmount: "직원 TNCN", companyPitAmount: "회사 TNCN", netAmount: "최종 실수령",
+    reason: "차액 사유", app: "APP 예상", undetermined: "미확정", difference: "공제 계산과 차액", fill: "APP 예상값 넣기",
+    blank: "금액 칸은 비워 두면 미확정입니다. 0원으로 확정하려면 0을 직접 입력하세요.",
+    invalid: "빈 금액, 원본 식별자·버전, 명세서 행 또는 승인 근거, 차액 사유를 확인해주세요.",
+    revoke: "확정 해제", revokeReason: "해제 사유", done: "회계 확정을 저장했습니다.", revoked: "회계 확정을 해제했습니다.",
+    changed: "급여 원천이나 지급 상태가 바뀌었습니다. 새로 불러온 금액을 다시 확인해주세요.",
+    directorConflict: "이미 확정되었거나 지급이 시작된 이번 달 법인장 보험비와 다릅니다.",
+    duplicate: "같은 명세서 행이 다른 직원에게 이미 연결되어 있습니다.",
+    unknown: "저장 결과를 확인하지 못했습니다. 같은 내용으로 다시 저장하면 중복되지 않습니다.", failed: "저장하지 못했습니다.",
+  },
+  vi: {
+    title: "Xác nhận kế toán", description: "Ghi nhận số tiền kế toán đã chốt cho từng nhân viên. Thao tác này không chi trả lương.",
+    source: "Mã tài liệu kế toán", version: "Phiên bản tài liệu", fingerprint: "Dấu vân tay tài liệu (khi không có phiên bản)", director: "BH giám đốc (đã chốt)",
+    selected: "Nhân viên đã chọn", empty: "Không có nhân viên chưa chi trả nào có thể xác nhận.", close: "Đóng", save: "Xác nhận nhân viên đã chọn", loading: "Đang xử lý…",
+    basis: "Căn cứ", statement: "Bảng lương kế toán", exception: "Ngoại lệ chi riêng", ref: "Dòng trong bảng (tên·mã)", approval: "Căn cứ duyệt ngoại lệ",
+    employeeInsuranceAmount: "BH nhân viên", employerInsuranceAmount: "BH công ty", employeePitAmount: "TNCN nhân viên", companyPitAmount: "TNCN công ty", netAmount: "Thực nhận cuối cùng",
+    reason: "Lý do chênh lệch", app: "APP dự kiến", undetermined: "Chưa xác định", difference: "Chênh lệch so với phép trừ", fill: "Điền số APP dự kiến",
+    blank: "Ô trống nghĩa là chưa xác nhận. Muốn xác nhận 0₫, hãy nhập số 0.",
+    invalid: "Kiểm tra ô trống, mã·phiên bản tài liệu, dòng trong bảng hoặc căn cứ duyệt và lý do chênh lệch.",
+    revoke: "Bỏ xác nhận", revokeReason: "Lý do bỏ xác nhận", done: "Đã lưu xác nhận kế toán.", revoked: "Đã bỏ xác nhận kế toán.",
+    changed: "Dữ liệu lương hoặc trạng thái chi trả đã thay đổi. Hãy kiểm tra lại số tiền vừa tải.",
+    directorConflict: "Khác với BH giám đốc của tháng đã được xác nhận hoặc đã bắt đầu chi trả.",
+    duplicate: "Dòng này trong bảng đã được gắn với nhân viên khác.",
+    unknown: "Chưa xác nhận được kết quả lưu. Lưu lại cùng nội dung sẽ không bị trùng.", failed: "Không thể lưu.",
+  },
+};
+const CHANGED = new Set(["PAYROLL_ACCOUNTING_SOURCE_CHANGED", "PAYROLL_ACCOUNTING_CALCULATION_REQUIRED", "PAYROLL_ACCOUNTING_NOT_CONFIRMED",
+  "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_BATCH_COMPLETED", "PAYROLL_EMPLOYEE_NOT_IN_BATCH"]);
+// Blank or malformed input stays invalid; it is never read as 0.
+const asAmount = (value: string) => /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
+
+export default function PayrollAccountingConfirm({ month, employees, lang, locked, refresh, requestWrite }: {
+  month: string; employees: readonly PayrollOverviewEmployee[]; lang: "ko" | "vi"; locked: boolean;
+  refresh: () => Promise<boolean>; requestWrite: PayrollOverviewWrite;
+}) {
+  const t = copy[lang];
+  const [open, setOpen] = useState(false);
+  const [source, setSource] = useState({ id: "", version: "", fingerprint: "" });
+  const [director, setDirector] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<number, Draft>>({});
+  const [revoking, setRevoking] = useState<{ id: number; reason: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(null);
+  const inFlight = useRef(false);
+  const sent = useRef<{ body: string; requestId: string } | null>(null);
+
+  const unpaid = employees.filter(employee => employee.payment?.payment_status !== "paid" && employee.accounting);
+  const eligible = unpaid.filter(employee => employee.calculationStatus === "calculable" && employee.accounting!.sourceHash && employee.accounting!.app);
+  const confirmedCount = unpaid.filter(employee => confirmedPayrollAccounting(employee.accounting)).length;
+  const knownDirector = unpaid.map(employee => confirmedPayrollAccounting(employee.accounting)?.directorInsuranceAmount).find(amount => amount !== undefined);
+  const directorText = director ?? (knownDirector === undefined ? "" : String(knownDirector));
+  const chosen = eligible.filter(employee => drafts[employee.userId]);
+  const rows = chosen.map(employee => {
+    const draft = drafts[employee.userId];
+    const amounts = Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => [key, asAmount(draft.amounts[key])])) as Record<AmountKey, number | null>;
+    const { employeeInsuranceAmount, employeePitAmount, netAmount } = amounts;
+    const difference = employeeInsuranceAmount === null || employeePitAmount === null || netAmount === null ? null
+      : netAmount - expectedConfirmedNet(employee.accounting!.app!, { employeeInsuranceAmount, employeePitAmount });
+    return { difference, input: { userId: employee.userId, sourceHash: employee.accounting!.sourceHash!, basis: draft.basis,
+      sourceRef: draft.basis === "statement" ? draft.ref : "", approvalReference: draft.basis === "exception" ? draft.approval : "",
+      differenceReason: draft.reason, ...amounts } };
+  });
+  const request = {
+    month, sourceId: source.id, sourceVersion: source.version, sourceFingerprint: source.fingerprint,
+    directorInsuranceAmount: asAmount(directorText), employees: rows.map(row => row.input),
+  };
+  const ready = rows.every(row => !row.difference || row.input.differenceReason.trim())
+    && parsePayrollAccountingRequest({ ...request, requestId: "00000000-0000-4000-8000-000000000000" }) !== null;
+
+  const edit = (id: number, patch: Partial<Draft>) => setDrafts(current => ({ ...current, [id]: { ...current[id], ...patch } }));
+  function toggle(employee: PayrollOverviewEmployee, selected: boolean) {
+    setDrafts(current => {
+      const next = { ...current };
+      if (selected) next[employee.userId] = { basis: "statement", ref: employee.tax.accountingName ?? "", approval: "", reason: "",
+        amounts: { employeeInsuranceAmount: "", employerInsuranceAmount: "", employeePitAmount: "", companyPitAmount: "", netAmount: "" } };
+      else delete next[employee.userId];
+      return next;
+    });
+  }
+  async function send(method: "POST" | "DELETE", body: string, success: string) {
+    if (inFlight.current || locked) return;
+    inFlight.current = true;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await requestWrite(PAYROLL_ACCOUNTING_ENDPOINT, { method, headers: { "Content-Type": "application/json" }, body });
+      const data = await response.json().catch(() => null);
+      if (response.ok && data?.ok === true) {
+        setNotice({ error: false, text: success });
+        setRevoking(null);
+        if (method === "POST") { sent.current = null; setDrafts({}); }
+      } else if (response.status < 500 && data?.ok === false) {
+        const code = String(data.code);
+        setNotice({ error: true, text: CHANGED.has(code) ? t.changed : code === "PAYROLL_ACCOUNTING_DIRECTOR_CONFLICT" ? t.directorConflict
+          : code === "PAYROLL_ACCOUNTING_SOURCE_REF_DUPLICATE" ? t.duplicate
+          : code === "INVALID_ACCOUNTING_CONFIRMATION" || code === "PAYROLL_ACCOUNTING_REASON_REQUIRED" ? t.invalid : `${t.failed} (${code})` });
+      } else setNotice({ error: true, text: t.unknown });
+    } catch {
+      setNotice({ error: true, text: t.unknown });
+    } finally {
+      await refresh();
+      inFlight.current = false;
+      setBusy(false);
+    }
+  }
+  function save() {
+    if (!ready) return;
+    const body = JSON.stringify(request);
+    // The same content keeps its request ID, so a retry after a lost response is a replay.
+    if (sent.current?.body !== body) sent.current = { body, requestId: crypto.randomUUID() };
+    void send("POST", JSON.stringify({ ...request, requestId: sent.current.requestId }), t.done);
+  }
+
+  const field = (label: string, value: string, onChange: (value: string) => void, maxLength = 300) =>
+    <label>{label}<input maxLength={maxLength} value={value} onChange={event => onChange(event.target.value)} /></label>;
+
+  return <>
+    <button type="button" className={styles.primary} disabled={locked} onClick={() => { setNotice(null); setOpen(true); }}>
+      {t.title} {confirmedCount}/{unpaid.length}</button>
+    {open ? <PayrollModal title={`${t.title} · ${month}`} closeLabel={t.close} onClose={() => { if (!busy) setOpen(false); }}
+      footer={<div className={styles.actions}>
+        <button type="button" className={styles.primary} disabled={!ready || busy || locked} onClick={save}>{t.save} ({chosen.length})</button>
+      </div>}>
+      <div className={styles.content}>
+        <p>{t.description}</p>
+        <p>{t.blank}</p>
+        {busy ? <p role="status">{t.loading}</p> : null}
+        {notice ? <p role={notice.error ? "alert" : "status"}>{notice.text}</p> : null}
+        <fieldset disabled={busy || locked} className={styles.fields}>
+          <div className={styles.grid}>
+            {field(t.source, source.id, id => setSource({ ...source, id }))}
+            {field(t.version, source.version, version => setSource({ ...source, version }))}
+            {field(t.fingerprint, source.fingerprint, fingerprint => setSource({ ...source, fingerprint }))}
+            <label>{t.director}<input inputMode="numeric" value={directorText} onChange={event => setDirector(event.target.value)} /></label>
+          </div>
+          {!eligible.length ? <p>{t.empty}</p> : null}
+          {eligible.map(employee => {
+            const { app, status, confirmation } = employee.accounting!;
+            const draft = drafts[employee.userId];
+            const difference = rows.find(row => row.input.userId === employee.userId)?.difference;
+            const show = (amount: number | null) => amount === null ? t.undetermined : formatVnd(amount);
+            return <section key={employee.userId} className={styles.row} aria-label={employee.name}>
+              <label className={styles.check}><input type="checkbox" checked={Boolean(draft)} onChange={event => toggle(employee, event.target.checked)} />
+                {employee.name} · {payrollAccountingStatusLabel(status, lang)}
+                {status === "confirmed" && confirmation ? ` ${formatVnd(confirmation.netAmount)}` : ` · ${t.app} ${show(app!.netAmount)}`}</label>
+              {draft ? <>
+                <div className={styles.grid}>
+                  <label>{t.basis}<select value={draft.basis} onChange={event => edit(employee.userId, { basis: event.target.value === "exception" ? "exception" : "statement" })}>
+                    <option value="statement">{t.statement}</option><option value="exception">{t.exception}</option></select></label>
+                  {draft.basis === "statement" ? field(t.ref, draft.ref, ref => edit(employee.userId, { ref }), 200)
+                    : field(t.approval, draft.approval, approval => edit(employee.userId, { approval }), 500)}
+                  <button type="button" onClick={() => edit(employee.userId, { amounts: Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key =>
+                    [key, app![key] === null ? "" : String(app![key])])) as Draft["amounts"] })}>{t.fill}</button>
+                </div>
+                <div className={styles.grid}>{PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => <label key={key}>{t[key]}
+                  <input inputMode="numeric" value={draft.amounts[key]} onChange={event => edit(employee.userId, { amounts: { ...draft.amounts, [key]: event.target.value } })} />
+                  <small>{t.app} {show(app![key])}</small></label>)}</div>
+                {difference ? <p>{t.difference} {formatVnd(difference)}</p> : null}
+                {difference ? field(t.reason, draft.reason, reason => edit(employee.userId, { reason }), 500) : null}
+              </> : status === "confirmed" && confirmation ? revoking?.id === confirmation.id ? <div className={styles.grid}>
+                {field(t.revokeReason, revoking.reason, reason => setRevoking({ id: confirmation.id, reason }), 500)}
+                <button type="button" disabled={!revoking.reason.trim()} onClick={() => void send("DELETE",
+                  JSON.stringify({ month, confirmationId: confirmation.id, reason: revoking.reason }), t.revoked)}>{t.revoke}</button>
+              </div> : <div className={styles.actions}><button type="button" onClick={() => setRevoking({ id: confirmation.id, reason: "" })}>{t.revoke}</button></div> : null}
+            </section>;
+          })}
+          {!ready && chosen.length > 0 ? <p>{t.invalid}</p> : null}
+        </fieldset>
+      </div>
+    </PayrollModal> : null}
+  </>;
+}

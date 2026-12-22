@@ -22,6 +22,7 @@ import {
   type PaymentApplicabilityBadge,
   type PaymentLedgerFilter,
   type SnapshotSummaryItem,
+  paymentAccountingEvidence,
 } from "@/lib/payroll/payment-ledger-view";
 import {
   buildPaymentOutflows,
@@ -227,14 +228,15 @@ function EmployeeSheet({employee,month,lines,mismatched,accounts,mealAllowanceEl
   const badges=getPaymentApplicabilityBadges({snapshot:employee.calculation_snapshot,month,mealAllowanceEligible,lang});
   const notes=lines.filter(line=>line.note);
   const meta=[partLabel(lang,employee.part_snapshot),employee.position_snapshot?getEmployeeRoleLabel(employee.position_snapshot,lang):null].filter(Boolean).join(" · ");
-  const{calculation_snapshot:snapshot,...record}=employee;
+  const{calculation_snapshot:snapshot,...record}=employee;const evidence=paymentAccountingEvidence(snapshot);
   const footer=<div style={styles.sheetFooter}><span style={styles.rowLabel}>{paid?(vi?"Tổng thực trả":"총 실지급"):(vi?"Trạng thái":"상태")}</span>{paid?<b style={styles.sheetTotal} data-testid="run-ledger-sheet-total">{formatVnd(employee.actual_paid_amount??0)}</b>:<span style={styles.unpaid}>{vi?"Chưa trả":"미지급"}</span>}</div>;
   return <PayrollModal title={employee.employee_name} closeLabel={vi?"Đóng":"닫기"} onClose={onClose} footer={footer} placement={wide?"top":"bottom"} sheetStyle={wide?styles.sheetWide:styles.sheetMobile}>
     <div style={styles.sheetBody} data-testid="run-ledger-sheet">
       <small style={styles.meta}>{meta}</small>
       {paid?<>
         <Row label={vi?"Thực trả":"실지급액"} value={formatVnd(employee.actual_paid_amount??0)} strong/>
-        <Row label={vi?"APP tính":"APP 계산액"} value={formatVnd(employee.calculated_net_amount??0)}/>
+        {evidence&&<Row label={vi?"Kế toán đã chốt":"회계 확정액"} value={formatVnd(evidence.confirmedNet)}/>}
+        <Row label={vi?"APP tính":"APP 계산액"} value={evidence?(evidence.appNet===null?(vi?"Chưa xác định TNCN":"TNCN 미확정"):formatVnd(evidence.appNet)):formatVnd(employee.calculated_net_amount??0)}/>
         <Row label={vi?"Chênh lệch":"차액"} value={signedVnd(difference)}/>
         <div style={styles.block}><span style={styles.rowLabel}>{vi?"Ngày chi thực tế · tài khoản":"실제 지급일 · 출금계좌"}</span><ul style={styles.plainList}>{lines.map((line,index)=><li key={index} style={styles.payLine} data-testid="run-ledger-pay-line">
           <span style={styles.payLineMain}>{line.paymentDate??"—"} · {accountName(line.fundAccountId,accounts,vi)}{line.kind==="penalty_refund"?<small style={styles.refundChip}>{vi?"hoàn phạt":"패널티 반환"}</small>:null}</span><b style={styles.nowrap}>{formatVnd(line.amount)}</b>

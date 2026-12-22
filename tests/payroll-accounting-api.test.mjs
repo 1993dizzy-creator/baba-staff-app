@@ -1,0 +1,209 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, existsSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import ts from 'typescript';
+
+// The real routes, preflight, snapshot and accounting helpers over an in-memory database.
+const external = createRequire(import.meta.url), cache = new Map();
+let current;
+const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
+const db = {
+  from(table) {
+    current.reads.push(table);
+    const filters = [];
+    const rows = () => table === 'payroll_accounting_confirmations' ? current.accounting : table === 'payroll_employee_payments' ? current.members : [];
+    const query = {
+      select() { return query; }, or() { return query; }, order() { return query; }, async limit() { return { data: [], error: null }; },
+      eq(key, value) { filters.push([key, value]); return query; },
+      async maybeSingle() {
+        if (table === 'payroll_accounting_sources') return current.tableError ? { data: null, error: current.tableError }
+          : { data: current.receipts.find(row => filters.every(([key, value]) => row[key] === value)) ?? null, error: null };
+        return { data: table === 'payroll_payment_batches' ? current.batch : null, error: null };
+      },
+      then(done, failed) {
+        const result = table === 'payroll_accounting_confirmations' && current.tableError ? { data: null, error: current.tableError }
+          : { data: rows().filter(row => filters.every(([key, value]) => key === 'payroll_month' || row[key] === value)), error: null };
+        return Promise.resolve(result).then(done, failed);
+      },
+    };
+    return query;
+  },
+  async rpc(name, args) { current.calls.push({ name, args }); return current.rpcError ? { data: null, error: current.rpcError } : { data: { status: 'paying' }, error: null }; },
+};
+const stubs = new Map([
+  ['server-only', {}],
+  ['@/lib/supabase/server', { supabaseServer: db }],
+  ['@/lib/payroll/monthly-run', { validPayrollMonth: value => /^\d{4}-\d{2}$/.test(value ?? '') ? value : null }],
+  ['@/lib/payroll/overview-server', { loadPayrollOverview: async () => { current.overviews++; return current.overview; } }],
+  ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: 1 }, response: null }, payrollJson: response }],
+]);
+function load(file) {
+  const path = resolve(file);
+  if (cache.has(path)) return cache.get(path).exports;
+  const loaded = { exports: {} };
+  cache.set(path, loaded);
+  const code = ts.transpileModule(readFileSync(path, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  new Function('require', 'module', 'exports', code)(name => {
+    if (stubs.has(name)) return stubs.get(name);
+    if (!name.startsWith('.') && !name.startsWith('@/')) return external(name);
+    const child = name.startsWith('@/') ? resolve(name.slice(2)) : resolve(dirname(path), name);
+    return load(existsSync(child) ? child : child + '.ts');
+  }, loaded, loaded.exports);
+  return loaded.exports;
+}
+const accounting = load('app/api/admin/payroll/accounting/route.ts');
+const single = load('app/api/admin/payroll/payments/route.ts');
+const bulk = load('app/api/admin/payroll/payments/bulk/route.ts');
+const { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } = load('lib/payroll/payment-snapshot.ts');
+const { payrollAccountingSourceHash, loadPayrollAccounting, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
+
+const pre = 4000000;
+function fixture({ taxReview = true } = {}) {
+  const contracts = [10, 20].map(id => ({ id, userId: id, effectiveFrom: '2026-08-01', effectiveTo: null, revision: 1 }));
+  const employees = contracts.map(contract => ({
+    userId: contract.userId, name: 'QA ' + contract.userId, part: 'hall', position: 'staff', contract, levelInfo: { level: 1 },
+    calculationStatus: 'calculable', blockingCount: 0,
+    tax: { status: taxReview ? 'requires_review' : 'calculated', warningCodes: taxReview ? ['TAX_PROFILE_REQUIRES_REVIEW'] : [], employeePitDeductionAmount: 0, companyPitAmount: 0 },
+    amounts: { preInsurancePayoutAmount: pre, employeeInsuranceDeductionAmount: 100000, employerInsuranceAmount: 200000, advanceAmount: 500000,
+      employeePitDeductionAmount: 0, companyPitAmount: 0, currentAmount: taxReview ? null : 3400000, netPayoutAmount: 3400000 },
+    adjustments: [], automaticPenalties: [],
+  }));
+  const rawByUser = new Map(contracts.map(contract => [contract.userId, { contractSnapshot: [contract], attendanceSnapshot: { calculationDate: '2026-08-31', days: 26 },
+    items: [], reviews: [], insuranceSnapshot: {}, partTimeExtraWork: [] }]));
+  return current = { batch: null, members: [], accounting: [], receipts: [], reads: [], calls: [], overviews: 0, tableError: null, rpcError: null,
+    overview: { employees, rawByUser, period: { asOfDate: '2026-08-31' }, snapshot: { context: { contracts }, sourceSnapshot: { engineVersion: 'monthly-payroll-v12' } }, directorInsuranceAmount: 2700000 } };
+}
+const employee = id => current.overview.employees.find(row => row.userId === id);
+const sourceHash = id => payrollAccountingSourceHash(employee(id), current.overview.rawByUser.get(id));
+const confirmed = { employeeInsuranceAmount: 110000, employerInsuranceAmount: 210000, employeePitAmount: 90000, companyPitAmount: 0, netAmount: 3300000 };
+const store = (id, extra = {}) => current.accounting.push({
+  id: 700 + id, user_id: id, basis: 'statement', source_ref: 'row ' + id, approval_reference: null, app_source_hash: sourceHash(id),
+  app_amounts: { preInsurancePayoutAmount: pre, advanceAmount: 500000, employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: null, companyPitAmount: null, netAmount: null },
+  employee_insurance_amount: 110000, employer_insurance_amount: 210000, employee_pit_amount: 90000, company_pit_amount: 0, net_amount: 3300000,
+  difference_reason: null, confirmed_by: 1, confirmed_at: '2026-09-05T00:00:00Z', paid_payment_id: null, ended_at: null,
+  source: { source_id: 'sheet', source_version: 'v1', source_fingerprint: null, director_insurance_amount: 2650000 }, ...extra,
+});
+const hashOf = async id => {
+  const view = resolvePayrollAccounting(employee(id), current.overview.rawByUser.get(id), await loadPayrollAccounting('2026-08'));
+  return payrollPaymentSnapshotHash(buildEmployeePaymentSnapshot(employee(id), current.overview.rawByUser.get(id), current.overview.snapshot.sourceSnapshot, view.status === 'confirmed' ? view.confirmation : null));
+};
+const send = (route, method, body) => route[method](new Request('http://local.test/', { method, body: JSON.stringify(body) }));
+const pay = async (id, extra = {}) => send(single, 'POST', { month: '2026-08', userId: id, fundAccountId: 1, actualPaidAmount: 3300000, paymentDate: '2026-09-10', calculationHash: await hashOf(id), ...extra });
+const payBulk = async (id, extra = {}) => send(bulk, 'POST', { requestId: randomUUID(), month: '2026-08', residuals: [], payments: [{ userId: id, amountBasis: 'statement', calculationHash: await hashOf(id),
+  actualPaidAmount: 3300000, differenceReason: '', allocations: [{ paymentDate: '2026-09-10', fundAccountId: 1, amount: 3300000 }], ...extra }] });
+const codes = async result => (await result.json()).employees?.flatMap(row => row.reasonCodes ?? row.failureCodes ?? []) ?? [];
+
+for (const [kind, payWith] of [['individual', pay], ['bulk', payBulk]]) {
+  test(`${kind}: a TNCN-review employee is paid from the confirmed amounts, with APP values kept apart`, async () => {
+    fixture(); store(10);
+    const result = await payWith(10);
+    assert.equal(result.status, 200, JSON.stringify(await result.clone().json()));
+    assert.equal(current.calls.length, 1);
+    assert.equal(current.overviews, 1, 'one payroll calculation');
+    assert.equal(current.reads.filter(table => table === 'payroll_accounting_confirmations').length, 2, 'one read for the route, one for this test hash');
+    const { args } = current.calls[0];
+    assert.equal(args.p_director_insurance_amount, 2650000);
+    const snapshot = args.p_calculation_snapshot ?? args.p_payments[0].calculationSnapshot;
+    assert.equal(args.p_calculated_net_amount ?? args.p_payments[0].calculatedNetAmount, 3300000);
+    assert.deepEqual([snapshot.employee.amounts.employeeInsuranceDeductionAmount, snapshot.employee.amounts.employerInsuranceAmount,
+      snapshot.employee.tax.employeePitDeductionAmount, snapshot.employee.tax.companyPitAmount, snapshot.employee.amounts.advanceAmount], [110000, 210000, 90000, 0, 500000]);
+    assert.equal(snapshot.accountingConfirmation.id, 710);
+    assert.equal(snapshot.accountingConfirmation.app.netAmount, null);
+    assert.equal(snapshot.accountingConfirmation.app.employeeInsuranceAmount, 100000);
+    const targets = args.p_targets;
+    assert.deepEqual([targets[0].isPayable, targets[1].isPayable], [true, false], 'the other unconfirmed employee does not block this one');
+    assert.deepEqual(targets[1].failureCodes, ['ACCOUNTING_UNCONFIRMED']);
+  });
+  test(`${kind}: unconfirmed, changed, cancelled, unreadable and really broken payrolls are refused before any write`, async () => {
+    for (const [name, prepare, code] of [
+      ['unconfirmed', () => {}, 'ACCOUNTING_UNCONFIRMED'],
+      ['attendance changed', () => { store(10); current.overview.rawByUser.get(10).attendanceSnapshot.days = 25; }, 'ACCOUNTING_RECHECK_REQUIRED'],
+      ['advance changed', () => { store(10); employee(10).amounts.advanceAmount = 0; }, 'ACCOUNTING_RECHECK_REQUIRED'],
+      ['payment cancelled', () => store(10, { paid_payment_id: 5, ended_at: '2026-09-11T00:00:00Z' }), 'ACCOUNTING_RECHECK_REQUIRED'],
+      ['read failure', () => { store(10); current.tableError = { code: '57014', message: 'canceling statement' }; }, 'ACCOUNTING_STATUS_UNKNOWN'],
+      ['contract missing', () => { store(10); employee(10).contract = null; }, 'MISSING_CONTRACT'],
+      ['attendance blocking', () => { store(10); employee(10).calculationStatus = 'requires_review'; employee(10).blockingCount = 1;
+        current.overview.rawByUser.get(10).reviews = [{ reviewLevel: 'blocking', warningCode: 'MISSING_CHECK_OUT' }]; }, 'MISSING_CHECK_OUT'],
+    ]) {
+      fixture(); prepare();
+      const result = await payWith(10, { accounting: { status: 'confirmed' } });
+      assert.equal(result.status, 409, name);
+      assert.ok((await codes(result)).includes(code), name);
+      assert.deepEqual(current.calls, [], name);
+    }
+  });
+  test(`${kind}: before the migration the previous rule stays`, async () => {
+    const missing = { code: 'PGRST205', message: "Could not find the table 'public.payroll_accounting_confirmations' in the schema cache" };
+    fixture(); current.tableError = missing;
+    const refused = await payWith(10);
+    assert.equal(refused.status, 409);
+    assert.ok((await codes(refused)).includes('TAX_REQUIRES_REVIEW'));
+    fixture({ taxReview: false }); current.tableError = missing;
+    const allocations = [{ paymentDate: '2026-09-10', fundAccountId: 1, amount: 3400000 }];
+    assert.equal((await payWith(10, { actualPaidAmount: 3400000, ...(kind === 'bulk' ? { allocations } : {}) })).status, 200);
+    const args = current.calls[0].args;
+    assert.equal(args.p_director_insurance_amount, 2700000);
+    assert.equal('accountingConfirmation' in (args.p_calculation_snapshot ?? args.p_payments[0].calculationSnapshot), false);
+  });
+}
+
+test('actual paid differing from the confirmed net needs a reason, and a stale client hash is refused', async () => {
+  fixture(); store(10);
+  assert.equal((await (await pay(10, { actualPaidAmount: 3300001 })).json()).code, 'PAYROLL_PAYMENT_REASON_REQUIRED');
+  const oldHash = await hashOf(10);
+  current.accounting[0].net_amount = 3200000;
+  assert.equal((await (await pay(10, { calculationHash: oldHash })).json()).code, 'PAYROLL_CALCULATION_STALE');
+  assert.deepEqual(current.calls, []);
+  current.rpcError = { code: '55000', message: 'PAYROLL_ACCOUNTING_MISMATCH' };
+  assert.equal((await (await pay(10, { actualPaidAmount: 3200000 })).json()).code, 'PAYROLL_ACCOUNTING_STALE');
+});
+
+const input = (id, extra = {}) => ({ userId: id, sourceHash: sourceHash(id), basis: 'statement', sourceRef: 'row ' + id, approvalReference: '', differenceReason: '', ...confirmed, ...extra });
+const request = (rows, extra = {}) => ({ requestId: randomUUID(), month: '2026-08', sourceId: 'sheet', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000, employees: rows, ...extra });
+test('confirming records server-side APP values with undetermined tax as null, never the client copy', async () => {
+  fixture();
+  const result = await send(accounting, 'POST', request([input(20), input(10, { app: { preInsurancePayoutAmount: 1 } })]));
+  assert.equal(result.status, 200, JSON.stringify(await result.clone().json()));
+  const { name, args } = current.calls[0];
+  assert.equal(name, 'payroll_confirm_accounting_v1');
+  assert.deepEqual(args.p_rows.map(row => row.userId), [10, 20]);
+  assert.deepEqual(args.p_rows[0].app, { preInsurancePayoutAmount: pre, advanceAmount: 500000, employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: null, companyPitAmount: null, netAmount: null });
+  assert.equal(current.overviews, 1);
+});
+test('confirming refuses missing amounts, changed sources, unexplained differences, uncalculated and unknown employees', async () => {
+  fixture();
+  for (const bad of [{ employeePitAmount: null }, { employeePitAmount: '' }, { netAmount: '3300000' }, { netAmount: undefined }, { sourceRef: ' ' }, { basis: 'exception' }]) {
+    assert.equal((await send(accounting, 'POST', request([input(10, bad)]))).status, 400, JSON.stringify(bad));
+  }
+  assert.equal((await send(accounting, 'POST', request([input(10)], { sourceVersion: '' }))).status, 400);
+  assert.equal((await send(accounting, 'POST', request([input(10), input(20, { sourceRef: 'ROW 10' })]))).status, 400);
+  assert.equal(current.overviews, 0);
+  const code = async body => (await (await send(accounting, 'POST', body)).json()).code;
+  assert.equal(await code(request([input(10, { sourceHash: 'a'.repeat(64) })])), 'PAYROLL_ACCOUNTING_SOURCE_CHANGED');
+  assert.equal(await code(request([input(10, { netAmount: 3300001 })])), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
+  assert.equal(await code(request([{ ...input(10), userId: 99 }])), 'PAYROLL_ACCOUNTING_CALCULATION_REQUIRED');
+  employee(10).calculationStatus = 'requires_review';
+  assert.equal(await code(request([input(10)])), 'PAYROLL_ACCOUNTING_CALCULATION_REQUIRED');
+  assert.equal(await code(request([input(20)], { month: '2999-01' })), 'PAYROLL_MONTH_NOT_CLOSED');
+  assert.deepEqual(current.calls, []);
+});
+test('authorization, missing migration, replay and revoke', async () => {
+  fixture(); current.denied = true;
+  for (const method of ['POST', 'DELETE']) assert.equal((await send(accounting, method, {})).status, 403);
+  assert.deepEqual([current.reads, current.calls], [[], []]);
+  fixture(); const body = request([input(10)]);
+  current.tableError = { code: 'PGRST205', message: "Could not find the table 'public.payroll_accounting_sources'" };
+  assert.equal((await (await send(accounting, 'POST', body)).json()).code, 'PAYROLL_ACCOUNTING_UNAVAILABLE');
+  current.tableError = null;
+  await send(accounting, 'POST', body);
+  current.receipts.push({ request_id: body.requestId, request_hash: current.calls[0].args.p_request_hash, confirmed_by: 1, result: { confirmedCount: 1 } });
+  assert.deepEqual(await (await send(accounting, 'POST', body)).json(), { ok: true, result: { confirmedCount: 1 } });
+  assert.equal((await send(accounting, 'POST', { ...body, directorInsuranceAmount: 1 })).status, 409);
+  assert.equal(current.calls.length, 1);
+  assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: ' ' })).status, 400);
+  assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: 'wrong file' })).status, 200);
+  assert.deepEqual(current.calls[1].args, { p_month: '2026-08-01', p_confirmation_id: 710, p_reason: 'wrong file', p_actor_user_id: 1 });
+});

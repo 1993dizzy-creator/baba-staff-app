@@ -1,3 +1,4 @@
+import { confirmedPayrollAccounting, type PayrollAccountingStatus, type PayrollAccountingView } from "./accounting.ts";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
 
 export type AttendancePayrollSummary = {
@@ -11,6 +12,8 @@ export type AttendancePayrollSummary = {
   calculatedPitAmount: number;
   employeePitDeductionAmount: number;
   companyPitAmount: number;
+  /** confirmed이면 보험·TNCN 금액은 예상이 아니라 회계 확정액이다. */
+  accountingStatus: PayrollAccountingStatus;
 };
 
 export function getAttendanceAdjustmentTotal(
@@ -63,9 +66,11 @@ export type AttendancePayrollData = {
 export function selectAttendancePayrollSummary(
   employees: PayrollOverviewEmployee[],
   actorId: number,
+  accounting?: PayrollAccountingView,
 ): AttendancePayrollData | null {
   const employee = employees.find((item) => item.userId === actorId);
   if (!employee) return null;
+  const confirmed = confirmedPayrollAccounting(accounting);
 
   const incentives = [
     ...(employee.automaticIncentives ?? []).map((item) => ({
@@ -125,7 +130,7 @@ export function selectAttendancePayrollSummary(
       employee.attendanceStanding?.perfectAttendanceCurrent === true,
     summary: {
       employeeInsuranceDeductionAmount:
-        employee.amounts.employeeInsuranceDeductionAmount,
+        confirmed?.employeeInsuranceAmount ?? employee.amounts.employeeInsuranceDeductionAmount,
       incentiveAmount: employee.amounts.incentiveAmount,
       penaltyAmount: employee.amounts.penaltyAmount,
       advanceAmount: employee.amounts.advanceAmount,
@@ -133,15 +138,16 @@ export function selectAttendancePayrollSummary(
       taxMode: employee.tax.taxMode,
       taxBurdenMode: employee.tax.taxBurdenMode,
       calculatedPitAmount: employee.tax.calculatedPitAmount,
-      employeePitDeductionAmount: employee.tax.employeePitDeductionAmount,
-      companyPitAmount: employee.tax.companyPitAmount,
+      employeePitDeductionAmount: confirmed?.employeePitAmount ?? employee.tax.employeePitDeductionAmount,
+      companyPitAmount: confirmed?.companyPitAmount ?? employee.tax.companyPitAmount,
+      accountingStatus: accounting?.status ?? "unavailable",
     },
     incentives,
     penalties,
     advances,
     sourceReadiness: {
-      readyForAccounting: employee.blockingCount === 0 && employee.tax.status !== "requires_review",
-      blockingCodes: employee.blockingCount === 0 && employee.tax.status !== "requires_review"
+      readyForAccounting: employee.blockingCount === 0,
+      blockingCodes: employee.blockingCount === 0
         ? []
         : [...new Set(employee.warningCodes)].sort(),
     },

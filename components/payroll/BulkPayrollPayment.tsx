@@ -7,6 +7,7 @@ import {
   BULK_PAYMENT_ENDPOINT, parseBulkPaymentRequest, paymentGroupKey, summarizeBulkPayments, validBulkPaymentId,
   type BulkEmployeePayment, type BulkPaymentRequest,
 } from "@/lib/payroll/bulk-payment";
+import { confirmedPayrollAccounting, getPayrollPayableNet } from "@/lib/payroll/accounting";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
 import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import styles from "./bulk-payroll-payment.module.css";
@@ -21,6 +22,9 @@ const emptyDraft: Draft = { basis: "app", actual: null, reason: "", date: "", ac
 const initialDate = () => new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit",
 }).format(new Date());
+const baseLabel = (employee: PayrollOverviewEmployee, t: { calculated: string; confirmed: string }) => confirmedPayrollAccounting(employee.accounting) ? t.confirmed : t.calculated;
+const initialDraft = (employee: PayrollOverviewEmployee): Draft => ({ ...emptyDraft,
+  basis: confirmedPayrollAccounting(employee.accounting)?.basis === "statement" ? "statement" : "app" });
 const asAmount = (value: string) => value.trim() === "" ? 0 : Number(value);
 
 const copy = {
@@ -29,7 +33,7 @@ const copy = {
     selectAll: "지급 가능 직원 전체 선택", clear: "선택 해제", selected: "선택 직원", empty: "지급 가능한 미지급 직원이 없습니다.",
     close: "닫기", commonDate: "공통 지급일", commonAccount: "공통 지급계좌", useCommon: "공통 적용",
     chooseAccount: "계좌 선택", app: "별도 지급 · APP 기준", statement: "회계 명세서 · 실지급액 기준",
-    basis: "지급액 기준", calculated: "APP 계산액", actual: "실제 지급액", difference: "차액",
+    basis: "지급액 기준", calculated: "APP 계산액", confirmed: "회계 확정액", actual: "실제 지급액", difference: "차액",
     commonReason: "공통 차액 사유", reason: "직원별 차액 사유", date: "지급일", account: "지급계좌",
     split: "여러 날짜·계좌로 전액 지급", transfer: "지급 건", add: "지급 건 추가", remove: "제거",
     totals: "이번 기록의 계좌별 출금", residual: "반올림 잔차", residualReason: "잔차 근거", withdrawal: "출금액",
@@ -47,7 +51,7 @@ const copy = {
     selectAll: "Chọn tất cả nhân viên đủ điều kiện", clear: "Bỏ chọn", selected: "Nhân viên đã chọn", empty: "Không có nhân viên chưa chi đủ điều kiện.",
     close: "Đóng", commonDate: "Ngày chi chung", commonAccount: "Tài khoản chi chung", useCommon: "Dùng giá trị chung",
     chooseAccount: "Chọn tài khoản", app: "Chi riêng · theo APP", statement: "Theo bảng kế toán · số thực chi",
-    basis: "Căn cứ số tiền", calculated: "APP tính", actual: "Thực chi", difference: "Chênh lệch",
+    basis: "Căn cứ số tiền", calculated: "APP tính", confirmed: "Kế toán đã chốt", actual: "Thực chi", difference: "Chênh lệch",
     commonReason: "Lý do chênh lệch chung", reason: "Lý do riêng của nhân viên", date: "Ngày chi", account: "Tài khoản chi",
     split: "Chi đủ qua nhiều ngày hoặc tài khoản", transfer: "Khoản chi", add: "Thêm khoản chi", remove: "Xóa",
     totals: "Tổng chi lần này theo tài khoản", residual: "Chênh lệch làm tròn", residualReason: "Căn cứ chênh lệch làm tròn", withdrawal: "Số tiền rút",
@@ -122,10 +126,11 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
       else sessionStorage.removeItem(memoryKey);
     } catch { /* Writes remain recoverable in the current dialog. */ }
   }
-  function toggle(id: number, selected: boolean) {
+  function toggle(employee: PayrollOverviewEmployee, selected: boolean) {
+    const id = employee.userId;
     setDrafts(current => {
       const next = { ...current };
-      if (selected) next[id] = emptyDraft;
+      if (selected) next[id] = initialDraft(employee);
       else delete next[id];
       return next;
     });
@@ -136,7 +141,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
   const payments: BulkEmployeePayment[] = chosen.map(employee => {
     const draft = drafts[employee.userId];
     const actualPaidAmount = draft.actual !== null ? asAmount(draft.actual)
-      : draft.basis === "app" ? employee.amounts.netPayoutAmount : 0;
+      : draft.basis === "app" || confirmedPayrollAccounting(employee.accounting) ? getPayrollPayableNet(employee) : 0;
     const allocations = draft.splits.length ? draft.splits.map(line => ({
       paymentDate: line.date, fundAccountId: line.account, amount: asAmount(line.amount),
     })) : [{ paymentDate: draft.date || date, fundAccountId: draft.account || account, amount: actualPaidAmount }];
@@ -152,7 +157,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
   });
   const totals = summarizeBulkPayments(review?.payments ?? payments, review?.residuals ?? requestedResiduals);
   const readyToReview = payments.length > 0 && payments.every((payment, index) =>
-    payment.actualPaidAmount === chosen[index].amounts.netPayoutAmount || payment.differenceReason.length > 0)
+    payment.actualPaidAmount === getPayrollPayableNet(chosen[index]) || payment.differenceReason.length > 0)
     && parseBulkPaymentRequest({ requestId: "00000000-0000-4000-8000-000000000000", month, payments, residuals: requestedResiduals }) !== null;
 
   function startReview() {
@@ -198,7 +203,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
         storePending(null);
         setReview(null);
         setOutcome(null);
-        const stale = ["PAYROLL_CALCULATION_STALE", "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_BATCH_COMPLETED", "PAYROLL_BATCH_TARGET_MISMATCH"].includes(data.code);
+        const stale = ["PAYROLL_CALCULATION_STALE", "PAYROLL_ACCOUNTING_STALE", "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_BATCH_COMPLETED", "PAYROLL_BATCH_TARGET_MISMATCH"].includes(data.code);
         setError(stale ? t.stale : data.code === "PAYROLL_LEDGER_MONTH_CLOSED" ? t.closed
           : data.code === "PAYROLL_BULK_RESIDUAL_EXISTS" ? t.residualExists : `${t.failed} (${data.code})`);
         await refresh();
@@ -257,7 +262,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
           <label>{t.commonReason}<input maxLength={500} value={commonReason} onChange={event => setCommonReason(event.target.value)} /></label>
           <div className={styles.actions}>
             <button type="button" disabled={!eligible.length} onClick={() => setDrafts(current =>
-              Object.fromEntries(eligible.map(employee => [employee.userId, current[employee.userId] ?? emptyDraft]))) }>{t.selectAll}</button>
+              Object.fromEntries(eligible.map(employee => [employee.userId, current[employee.userId] ?? initialDraft(employee)]))) }>{t.selectAll}</button>
             <button type="button" disabled={!chosen.length} onClick={() => setDrafts({})}>{t.clear}</button>
           </div>
           {!eligible.length ? <p>{t.empty}</p> : null}
@@ -266,19 +271,19 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
             const payment = payments.find(row => row.userId === employee.userId);
             return <section key={employee.userId} className={styles.row}>
               <label className={styles.check}><input type="checkbox" checked={Boolean(draft)}
-                onChange={event => toggle(employee.userId, event.target.checked)} />
-                {employee.name} · {t.calculated} {formatVnd(employee.amounts.netPayoutAmount)}</label>
+                onChange={event => toggle(employee, event.target.checked)} />
+                {employee.name} · {baseLabel(employee, t)} {formatVnd(getPayrollPayableNet(employee))}</label>
               {draft && payment ? <>
                 <div className={styles.grid}>
                   <label>{t.basis}<select value={draft.basis} onChange={event => edit(employee.userId, {
                     basis: event.target.value === "statement" ? "statement" : "app", actual: null,
                   })}><option value="app">{t.app}</option><option value="statement">{t.statement}</option></select></label>
-                  <label>{t.actual}<input inputMode="numeric" value={draft.actual ?? (draft.basis === "app" ? String(employee.amounts.netPayoutAmount) : "")}
+                  <label>{t.actual}<input inputMode="numeric" value={draft.actual ?? (draft.basis === "app" || confirmedPayrollAccounting(employee.accounting) ? String(getPayrollPayableNet(employee)) : "")}
                     onChange={event => edit(employee.userId, { actual: event.target.value })} /></label>
                   <label>{t.reason}<input maxLength={500} value={draft.reason} placeholder={commonReason}
                     onChange={event => edit(employee.userId, { reason: event.target.value })} /></label>
                 </div>
-                <p>{t.difference} {formatVnd(payment.actualPaidAmount - employee.amounts.netPayoutAmount)}</p>
+                <p>{t.difference} {formatVnd(payment.actualPaidAmount - getPayrollPayableNet(employee))}</p>
                 {!draft.splits.length ? <div className={styles.grid}>
                   <label>{t.date} <small>{draft.date ? "" : date}</small><input type="date" value={draft.date} onChange={event => edit(employee.userId, { date: event.target.value })} /></label>
                   <label>{t.account}{accountSelector(draft.account, value => edit(employee.userId, { account: value }), true)}</label>
@@ -320,7 +325,7 @@ export default function BulkPayrollPayment({ month, employees, lang, locked, sto
           {review ? <ul>{review.payments.map(payment => {
             const employee = employees.find(item => item.userId === payment.userId);
             return <li key={payment.userId}>{employee?.name ?? `#${payment.userId}`} · {payment.amountBasis === "app" ? t.app : t.statement}
-              {employee ? ` · ${t.calculated} ${formatVnd(employee.amounts.netPayoutAmount)}` : ""} · {t.actual} {formatVnd(payment.actualPaidAmount)}
+              {employee ? ` · ${baseLabel(employee, t)} ${formatVnd(getPayrollPayableNet(employee))}` : ""} · {t.actual} {formatVnd(payment.actualPaidAmount)}
               {payment.differenceReason ? ` · ${payment.differenceReason}` : ""}
               <ul>{payment.allocations.map(part => <li key={paymentGroupKey(part)}>{part.paymentDate} · {accountName(part.fundAccountId)} · {formatVnd(part.amount)}</li>)}</ul>
             </li>;
