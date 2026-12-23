@@ -603,6 +603,8 @@ export type MergeReceiptEvidence = ReceiptLink & {
 export type MergeProofVersion = 1 | 2;
 /** First DB read contract that verifies version 2 proofs and stores merge links. */
 export const MERGE_LINK_CONTRACT = 6;
+const MERGE_RETRY_CONTRACT = 7;
+type MergeRetryEvidence = { target: CollectedOrder; memberIds: string[]; paidTotal: number };
 
 type MenuEntry = { item: string; price: number; quantity: number; amount: number };
 type MenuMap = Map<string, MenuEntry>;
@@ -807,6 +809,41 @@ export function linkedMergeReceipt(input: { businessDate: string; branchId: stri
 
 const activeReceipt = (receipt: ReceiptLink) => !(receipt.isCanceled === true || receipt.paymentStatus === 4 || receipt.paymentStatus === 5);
 
+/** The DB captures a whole cohort, not a selectable subset of vanished orders. */
+function retryMergedOrders(input: Parameters<typeof proveMergedOrders>[0], evidence: MergeRetryEvidence,
+  listed: CollectedOrder[], cutoff: string, now: number) {
+  const { target, memberIds, paidTotal } = evidence;
+  const currentTarget = listed.find(order => order.orderId === target.orderId);
+  const candidates = input.candidates;
+  if (!currentTarget || currentTarget.status !== ORDER_STATUS_PAID_CANDIDATE || currentTarget.lines !== null
+    || currentTarget.totalAmount !== paidTotal
+    || currentTarget.businessDate !== input.businessDate || Date.parse(currentTarget.orderDate) !== Date.parse(target.orderDate)
+    || !candidates.length || candidates.length !== memberIds.length
+    || !candidates.every(order => memberIds.includes(order.orderId) && !!order.quarantinedAt && !order.mergeTargetOrderId)) return null;
+  const parts = [target, ...candidates];
+  const tables = mergeTableTokens(parts.map(order => singleTable(order) ?? "").join(","));
+  if (!tables || (currentTarget.tableName && JSON.stringify(mergeTableTokens(currentTarget.tableName)) !== JSON.stringify(tables))) return null;
+  if (listed.some(order => plainOpen(order) && mergeTableTokens(order.tableName)?.some(table => tables.includes(table)))) return null;
+  const starts = parts.map(order => Date.parse(order.orderDate));
+  if (!starts.every(Number.isFinite)) return null;
+  const selectable = input.receipts.filter(receipt => receipt.orderId === target.orderId && receipt.businessDate === input.businessDate
+    && receipt.branchId === input.branchId && receipt.paymentStatus === 3 && receipt.isCanceled === false
+    && JSON.stringify(mergeTableTokens(receipt.tableName)) === JSON.stringify(tables)
+    && typeof receipt.refDate === "string" && Date.parse(receipt.refDate) >= Math.max(...starts) && Date.parse(receipt.refDate) <= now
+    && calculateStoreBusinessDate(receipt.refDate, cutoff) === input.businessDate);
+  if (selectable.length !== 1) return null;
+  const receipt = selectable[0];
+  // Even a different candidate payment on a member's table can make attribution ambiguous.
+  if (input.receipts.some(other => other.receiptId !== receipt.receiptId && other.businessDate === input.businessDate
+    && other.branchId === input.branchId && other.paymentStatus === 3 && activeReceipt(other)
+    && (typeof other.refDate !== "string" || Date.parse(other.refDate) >= Math.min(...starts))
+    && mergeTableTokens(other.tableName)?.some(table => tables.includes(table)))) return null;
+  const proof = proveMergedOrders({ ...input,
+    previousOrders: input.previousOrders.map(order => order.orderId === target.orderId ? target : order) });
+  return proof.size === memberIds.length && memberIds.every(id => proof.get(id)?.receiptId === receipt.receiptId
+    && proof.get(id)?.targetOrderId === target.orderId) ? proof : null;
+}
+
 /**
  * CUKCUK order merge: merged orders vanish from the list and never get their own receipt.
  * A vanished order is closed only when exactly one combination of vanished orders plus one
@@ -908,6 +945,7 @@ export async function collectOpenOrderSnapshot(
     quarantineUnproven?: boolean;
     /** 2 only with a DB that verifies the same proof (read contract >= 5). */
     mergeProofVersion?: MergeProofVersion;
+    mergeRetry?: MergeRetryEvidence;
     deadlineAt?: number; now?: () => number }
 ) {
   const windowStart = Date.parse(input.windowFrom);
@@ -1101,9 +1139,14 @@ export async function collectOpenOrderSnapshot(
     }
     const remaining = mergeCandidates.filter((candidate) => !settled.has(toId(candidate.previous.orderId)));
     if (evidenceRead) {
-      proven = proveMergedOrders({ businessDate: input.businessDate, branchId: input.branchId,
+      const proofInput: Parameters<typeof proveMergedOrders>[0] = { businessDate: input.businessDate, branchId: input.branchId,
         candidates: remaining.map((candidate) => candidate.previous), previousOrders: input.previousOrders ?? [], listedIds, receipts,
-        version: input.mergeProofVersion ?? 1 });
+        version: input.mergeProofVersion ?? 1 };
+      proven = proveMergedOrders(proofInput);
+      if (!proven.size && input.mergeRetry && settled.size === 0 && receiptClosedVanished.length === 0) {
+        const listed = orders.filter(order => listedIds.has(order.orderId));
+        proven = retryMergedOrders(proofInput, input.mergeRetry, listed, input.cutoff, (input.now ?? Date.now)()) ?? proven;
+      }
     }
     for (const candidate of remaining) {
       const proof = proven.get(toId(candidate.previous.orderId));
@@ -1209,6 +1252,7 @@ export async function runOpenOrderSync(
     const previous = await deps.rpc(OPEN_ORDERS_RPC.read, { p_scope: input.scope, p_business_date: input.businessDate });
     const previousOrders = Array.isArray(previous?.orders) ? (previous.orders as CollectedOrder[]) : [];
     const contract = previous?.recoveryContractVersion;
+    const retryEnabled = typeof contract === "number" && contract >= MERGE_RETRY_CONTRACT;
     assertWithinDeadline({ relogins: 0, maxRelogins: 0, deadlineAt, now }, OPEN_ORDERS_REQUEST_TIMEOUT_MS, "login");
     await deps.transport.login();
     const mergeEvidence = typeof contract === "number" && contract >= 3 && deps.loadReceiptEvidence && deps.loadMergeReceiptEvidence;
@@ -1225,6 +1269,7 @@ export async function runOpenOrderSync(
       // Contract 6 commits verify manual lines and merge links; an older DB would reject such a
       // proof (or store a link as a fresh open row), so it keeps the version 1 proof only.
       mergeProofVersion: mergeEvidence && typeof contract === "number" && contract >= MERGE_LINK_CONTRACT ? 2 : 1,
+      mergeRetry: retryEnabled && mergeEvidence && previous.mergeRetry ? previous.mergeRetry as MergeRetryEvidence : undefined,
     });
     // Raw provider rows (customer names/phones) are not persisted.
     const payload = orders.map((order) => ({
@@ -1250,7 +1295,8 @@ export async function runOpenOrderSync(
       }, checkpoint))
       : manifestWithChanges;
     const committed = await deps.rpc(OPEN_ORDERS_RPC.commit, {
-      p_run_id: runId, p_owner_token: ownerToken, p_manifest: observedManifest, p_orders: payload,
+      p_run_id: runId, p_owner_token: ownerToken, p_manifest: retryEnabled ? { ...observedManifest, mergeRetryVersion: 1 } : observedManifest,
+      p_orders: payload,
     });
     if (quarantined.length) {
       // Committed, but partial: the same fixed fields as a failure diagnostic, never IDs.

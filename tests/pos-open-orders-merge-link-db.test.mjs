@@ -20,8 +20,7 @@ import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 import { PREREQUISITES } from './helpers/pos-open-orders-native-fixture.mjs';
 import { installCleaningFixture, context, confirm } from './helpers/tables-cleaning-fixture.mjs';
 
-const dir = 'supabase/' + 'migrations/';
-const sql = name => readFileSync(dir + name, 'utf8');
+const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
 const base = sql('20261109210000_pos_open_orders_v1.sql');
 const QUARANTINE = sql('20261119080000_pos_open_orders_vanished_quarantine.sql');
 const LAST = sql('20261119144531_pos_open_orders_last_verified_table.sql');
@@ -30,6 +29,7 @@ const PRODUCTION = [sql('20261110170329_pos_open_orders_vanished_receipt_evidenc
 const NEW_FILE = '20261125123044_pos_open_orders_merge_links.sql';
 const LINKS = sql(NEW_FILE);
 const UPGRADED = [...PRODUCTION, LINKS];
+const RETRY = sql('20261223171323_pos_open_orders_merge_retry.sql');
 
 const date = calculateStoreBusinessDate(new Date().toISOString(), '03:00');
 const branchId = 'branch-fixture';
@@ -85,10 +85,10 @@ async function rpc(db, name, args) {
     pos_open_orders_fail: ['p_run_id','p_owner_token','p_code'] }[name];
   const values = names.map(key => typeof args[key] === 'object' ? JSON.stringify(args[key]) : args[key]);
   if (name === 'pos_open_orders_claim') values.push(0);
-  await db.exec('set role service_role');
+  await db.query('set role service_role');
   try { return (await db.query(`select public.${name}(${values.map((_, i) => '$' + (i + 1)).join(',')}) as result`, values)).rows[0].result; }
   catch (error) { const e = new Error(core.openOrdersRpcErrorCode(error)); e.detail = error.detail; throw e; }
-  finally { await db.exec('reset role'); }
+  finally { await db.query('reset role'); }
 }
 const read = (db, day = date) => rpc(db, 'pos_open_orders_read', { p_scope: scope, p_business_date: day });
 async function claimed(db, day = date) {
@@ -804,4 +804,250 @@ test('DB: a closed link cannot be reopened while its receipt is still the single
     assert.deepEqual([error.message, error.detail], ['open_orders_vanished', 'merge_member_invalid']);
     assert.deepEqual((await read(db)).orders, before.orders);
   } finally { await db.close(); }
+});
+
+async function installRetry(db) {
+  await db.exec('create table public.users(id bigint primary key)');
+  await db.exec(sql('202607190001_create_store_settings_foundation.sql'));
+  await db.exec(RETRY);
+}
+
+async function retryDatabase() {
+  const db = await database();
+  await installRetry(db);
+  return db;
+}
+
+const retrySource = { ...t2, status: 2, statusClass: 'unknown' };
+const unpaidBaseline = () => transport({ listed: [retrySource, bar9] });
+const directPaid = () => transport({ listed: [], paid: [bar9Merged] });
+const evidenceRows = async db => (await db.query(`select run_id, created_at, octet_length(target::text) bytes,
+  pg_column_size(e) row_bytes from pos_open_orders_private.merge_retry e`)).rows;
+
+test('contract 7 preserves the first paid transition, closes after payment evidence arrives and consumes evidence once', async t => {
+  const db = await retryDatabase();
+  const baselineDb = await database();
+  try {
+    const permissions = (await db.query(`select
+      has_function_privilege('authenticated','public.pos_open_orders_read(text,date)','execute') as auth_read,
+      has_function_privilege('anon','public.pos_open_orders_commit(uuid,uuid,jsonb,jsonb)','execute') as anon_commit,
+      has_function_privilege('service_role','public.pos_open_orders_commit(uuid,uuid,jsonb,jsonb)','execute') as service_commit,
+      has_function_privilege('service_role','pos_open_orders_private.commit_v1(uuid,uuid,jsonb,jsonb)','execute') as bypass,
+      has_table_privilege('service_role','pos_open_orders_private.merge_retry','select,insert,update') as raw_evidence`)).rows[0];
+    assert.deepEqual(permissions, { auth_read: false, anon_commit: false, service_commit: true, bypass: false, raw_evidence: false });
+    await addReceipt(db, { id: 9080, orderId: retrySource.orderId, status: 1, details: [], tableName: '2' });
+    await addReceipt(db, { status: 1 });
+    await committed(db, unpaidBaseline());
+    await committed(baselineDb, unpaidBaseline());
+    const oldRequests = directPaid(), newRequests = directPaid();
+    const first = await committed(db, newRequests);
+    await committed(baselineDb, oldRequests);
+    assert.deepEqual(newRequests.calls, oldRequests.calls);
+    assert.equal(first.quarantined, 1);
+    const preserved = await read(db);
+    assert.equal(preserved.recoveryContractVersion, 7);
+    assert.equal(byId(preserved, bar9.orderId).lines, null);
+    assert.deepEqual(preserved.mergeRetry.memberIds, [retrySource.orderId]);
+    assert.deepEqual(core.mergeOrderMenu([preserved.mergeRetry.target], 2), core.mergeOrderMenu([bar9], 2));
+    assert.equal(byId(preserved, retrySource.orderId).quarantineReason, 'vanished_unconfirmed');
+    const [hold] = await evidenceRows(db);
+    assert(hold.bytes > 0 && hold.bytes <= 24576);
+    assert.equal((await evidenceRows(db)).length, 1);
+    const counts = { read: 0, receipt: 0, mergeReceipts: 0, commit: 0 };
+    const load = async (count, fn, store) => { count[fn]++; return store(); };
+    const readAndCommit = (store, count, replay) => async (name, args) => {
+      if (name === 'pos_open_orders_read') count.read++;
+      if (name === 'pos_open_orders_commit') {
+        count.commit++;
+        replay.args = args;
+      }
+      return rpc(store, name, args);
+    };
+    const collectCounted = (store, t, count, replay = {}) => committed(store, t, {
+      rpc: readAndCommit(store, count, replay), loadReceiptEvidence: () => load(count, 'receipt', () => links(store)),
+      loadMergeReceiptEvidence: () => load(count, 'mergeReceipts', () => mergeEvidence(store)),
+    });
+    await db.exec('update public.pos_sales_receipts set payment_status=3 where id=9081');
+    // The older source receipt blocks closure until its cancellation is also visible.
+    await committed(db, directPaid());
+    assert.equal(byId(await read(db), retrySource.orderId).quarantineReason, 'vanished_unconfirmed');
+    assert.deepEqual(await evidenceRows(db), [hold]);
+    const failure = await run(db, directPaid(), { loadMergeReceiptEvidence: async () => { throw Error('isolated read failure'); } });
+    assert.equal(failure.status, 'failed');
+    assert.deepEqual(await evidenceRows(db), [hold]);
+    assert.equal(byId(await read(db), retrySource.orderId).quarantineReason, 'vanished_unconfirmed');
+    await db.exec('update public.pos_sales_receipts set payment_status=4,is_canceled=true where id=9080');
+    await addReceipt(baselineDb);
+    const before = { read: 0, receipt: 0, mergeReceipts: 0, commit: 0 };
+    const baselineRequests = directPaid(), retryRequests = directPaid(), replay = {};
+    await collectCounted(baselineDb, baselineRequests, before);
+    await collectCounted(db, retryRequests, counts, replay);
+    assert.deepEqual(counts, before);
+    assert.deepEqual(retryRequests.calls, baselineRequests.calls);
+    const after = await read(db);
+    assert.deepEqual(linkOf(byId(after, retrySource.orderId)), [null, null, 9081, bar9.orderId, null]);
+    assert.equal(after.mergeRetry, undefined);
+    assert.equal(tile(await overviewOf(db), '2').state, 'paid');
+    assert.equal((await overviewOf(db)).summary.paidCumulative, 1);
+    assert.equal((await classify(db)).merged, 1);
+    assert.equal((await classify(db)).converted, 1);
+    await rpc(db, 'pos_open_orders_commit', replay.args);
+    await committed(db, directPaid());
+    assert.equal((await overviewOf(db)).summary.paidCumulative, 1);
+    assert.equal((await evidenceRows(db)).length, 0);
+    t.diagnostic(JSON.stringify({ pos: retryRequests.calls, rpcAndEvidenceReads: counts,
+      targetJsonBytes: hold.bytes, bufferRowBytes: hold.row_bytes, baselineBufferRows: 0, peakBufferRows: 1 }));
+    await db.exec('update public.pos_sales_receipts set payment_status=4,is_canceled=true where id=9081');
+    const canceled = await run(db, directPaid());
+    assert.equal(canceled.status, 'failed'); // Legacy proof-only closure invalidation still fails safely.
+    assert.equal((await classify(db)).merged, 0);
+    assert.notEqual((await overviewOf(db)).summary.paidCumulative, 1);
+  } finally { await db.close(); await baselineDb.close(); }
+});
+
+test('contract 7 keeps unknown for competing receipts, changed evidence and forged retry commits', async () => {
+  const db = await retryDatabase();
+  try {
+    await committed(db, unpaidBaseline());
+    await committed(db, directPaid());
+    await addReceipt(db, { tableName: 'BAR9, 3' });
+    const forged = { ...retrySource, closureReceiptId: 9081, closureMergedIntoOrderId: bar9.orderId };
+    const targetPaid = { ...bar9Merged, status: 4, statusClass: 'paid_candidate', tableName: null, lines: null };
+    const forgedManifest = { mode: 'full', mergeRetryVersion: 1, mergeRetry: { target: bar9, memberIds: [retrySource.orderId] } };
+    assert.equal((await rejectedCommit(db, [forged, targetPaid], forgedManifest)).detail, 'merged_menu_mismatch');
+    assert.equal((await rejectedCommit(db, [forged, { ...targetPaid, orderId: 'other' }], forgedManifest)).detail, 'merged_target_invalid');
+    const previousRequest = await rpc(db, 'pos_open_orders_claim', {
+      p_run_id: randomUUID(), p_owner_token: randomUUID(), p_scope: scope, p_branch_id: branchId, p_business_date: date,
+    });
+    assert.equal(previousRequest.status, 'collecting');
+    const queued = await rpc(db, 'pos_open_orders_claim', {
+      p_run_id: randomUUID(), p_owner_token: randomUUID(), p_scope: scope, p_branch_id: branchId, p_business_date: date,
+    });
+    assert.equal(queued.status, 'busy');
+    await db.exec("update pos_open_orders_private.runs set lease_until=clock_timestamp()-interval '1 minute' where status='collecting'");
+    await db.exec("update public.pos_sales_receipts set raw_json=jsonb_set(raw_json,'{TableName}','\"BAR9, 2\"'::jsonb),branch_id='wrong' where id=9081");
+    await committed(db, directPaid());
+    await db.exec("update public.pos_sales_receipts set branch_id='branch-fixture',business_date=business_date+1 where id=9081");
+    await committed(db, directPaid());
+    await db.exec('update public.pos_sales_receipts set business_date=business_date-1,total_amount=total_amount+1 where id=9081');
+    await committed(db, directPaid());
+    await db.exec("update public.pos_sales_receipts set total_amount=total_amount-1,raw_json=jsonb_set(raw_json,'{SAInvoiceDetails,0,Quantity}','2'::jsonb) where id=9081");
+    await committed(db, directPaid());
+    await db.exec("update public.pos_sales_receipts set raw_json=jsonb_set(raw_json,'{SAInvoiceDetails,0,Quantity}','1'::jsonb) where id=9081");
+    await addReceipt(db, { id: 9082 });
+    await committed(db, directPaid());
+    assert.equal(byId(await read(db), retrySource.orderId).closureReceiptId, null);
+    await db.exec('update public.pos_sales_receipts set payment_status=4,is_canceled=true where id=9081');
+    await committed(db, directPaid());
+    assert.equal(byId(await read(db), retrySource.orderId).closureReceiptId, 9082);
+  } finally { await db.close(); }
+});
+
+test('contract 7 invalidates expired, reappearing and re-split cohorts and older clients remain safe', async t => {
+  for (const kind of ['expired', 'reappeared', 're-split', 'changed paid total', 'competing order', 'previous day', 'old client', 'ambiguous cohort']) {
+    await t.test(kind, async () => {
+      const db = await retryDatabase();
+      try {
+        await committed(db, unpaidBaseline());
+        if (kind === 'old client') {
+          await committed(db, directPaid(), { rpc: async (name, args) => {
+            const value = await rpc(db, name, args);
+            return name === 'pos_open_orders_read' ? { ...value, recoveryContractVersion: 6 } : value;
+          } });
+          assert.equal((await evidenceRows(db)).length, 0);
+          assert.equal(byId(await read(db), retrySource.orderId).quarantineReason, 'vanished_unconfirmed');
+          await addReceipt(db);
+          const claim = { ...retrySource, closureReceiptId: 9081, closureMergedIntoOrderId: bar9.orderId };
+          const closedTarget = { ...bar9Merged, status: 4, statusClass: 'paid_candidate', lines: null, tableName: null };
+          assert.equal((await rejectedCommit(db, [claim, closedTarget], {
+            mode: 'full', mergeRetryVersion: 1, mergeRetry: { target: bar9, memberIds: [retrySource.orderId] },
+          })).detail, 'merged_menu_mismatch');
+          return;
+        }
+        if (kind === 'ambiguous cohort') {
+          const otherSource = order('extra', '2', 3, t2.lines);
+          await committed(db, transport({ listed: [retrySource, otherSource, bar9] }));
+          await committed(db, directPaid());
+          assert.equal((await evidenceRows(db)).length, 0);
+          return;
+        }
+        await committed(db, directPaid());
+        assert.equal((await evidenceRows(db)).length, 1);
+        if (kind === 'expired') {
+          await db.exec("update pos_open_orders_private.merge_retry set created_at=clock_timestamp()-interval '31 minutes'");
+          assert.equal((await read(db)).mergeRetry, undefined);
+        }
+        const changed = kind === 'reappeared' ? transport({ listed: [retrySource], paid: [bar9Merged] })
+          : kind === 're-split' ? transport({ listed: [bar9, retrySource] })
+          : kind === 'changed paid total' ? transport({ listed: [], paid: [{ ...bar9Merged, totalAmount: bar9Merged.totalAmount + 1 }] })
+          : kind === 'competing order' ? transport({ listed: [order('new-source', '2', 3, t2.lines)], paid: [bar9Merged] })
+          : directPaid();
+        const day = addStoreDays(date, 1);
+        if (kind === 'previous day') {
+          assert.equal((await read(db, day)).mergeRetry, undefined);
+          const result = await run(db, changed, {}, inputFor(day));
+          assert.equal(result.status, 'committed');
+        } else {
+          await committed(db, changed);
+        }
+        assert.equal((await evidenceRows(db)).length, 0);
+        assert.equal(byId(await read(db), retrySource.orderId).closureReceiptId, null);
+      } finally { await db.close(); }
+    });
+  }
+});
+
+test('contract 7 native PostgreSQL fences concurrent receipt cancellation and replay', {
+  skip: !process.env.QA_POSTGRES_BIN, timeout: 90000,
+}, async t => {
+  const { nativeInventoryPostgres } = await import('./helpers/inventory-native-postgres.mjs');
+  const { setTimeout: wait } = await import('node:timers/promises');
+  const runtime = await nativeInventoryPostgres({ testContext: t });
+  const db = await runtime.connect('postgres');
+  const collector = await runtime.connect('postgres');
+  const writer = await runtime.connect('postgres');
+  const concurrent = await runtime.connect('postgres');
+  // Reuse the isolated SQL fixture with independent native client sessions.
+  db.exec = sqlText => db.query(sqlText);
+  await db.exec(PREREQUISITES);
+  await db.exec('alter table public.pos_sales_receipts add column ref_date timestamptz');
+  await db.exec(base);
+  for (const migration of UPGRADED) await db.exec(migration);
+  await installRetry(db);
+  await committed(db, unpaidBaseline());
+  await committed(db, directPaid());
+  await addReceipt(db);
+  await writer.query('begin');
+  let pending;
+  try {
+    await writer.query('update public.pos_sales_receipts set payment_status=4,is_canceled=true where id=9081');
+    pending = run(collector, directPaid(), { loadReceiptEvidence: () => links(collector), loadMergeReceiptEvidence: () => mergeEvidence(collector) });
+    let blocked = false;
+    for (let attempt = 0; attempt < 50 && !blocked; attempt++) {
+      blocked = (await db.query("select cardinality(pg_blocking_pids($1)) > 0 as blocked", [collector.processID])).rows[0].blocked;
+      if (!blocked) await wait(50);
+    }
+    assert.equal(blocked, true, 'the commit must wait on the concurrent receipt writer');
+    await writer.query('commit');
+  } finally {
+    await writer.query('rollback');
+  }
+  const rejected = await pending;
+  assert.equal(rejected.status, 'failed');
+  assert.equal(byId(await read(db), retrySource.orderId).quarantineReason, 'vanished_unconfirmed');
+  assert.equal((await evidenceRows(db)).length, 1);
+
+  await addReceipt(db, { id: 9082 });
+  await committed(collector, directPaid(), {
+    rpc: async (name, args) => {
+      if (name !== 'pos_open_orders_commit') return rpc(collector, name, args);
+      const results = await Promise.all([rpc(collector, name, args), rpc(concurrent, name, args)]);
+      assert.deepEqual(results.map(result => result.status), ['committed', 'committed']);
+      return results[0];
+    },
+  });
+  assert.equal(byId(await read(db), retrySource.orderId).closureReceiptId, 9082);
+  assert.equal((await evidenceRows(db)).length, 0);
+  assert.equal((await overviewOf(db)).summary.paidCumulative, 1);
+  t.diagnostic(runtime.version);
 });
