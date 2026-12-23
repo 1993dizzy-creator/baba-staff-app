@@ -23,24 +23,39 @@
 --               { status: 'failed', checkedAt, reason, attempts >= 2 }  auth timeout http_error unavailable incomplete_data
 --               { status: 'not_finished', checkedAt }                   sheet only: the day is not closed in the sheet
 --               { status: 'not_run' }                                   (or absent) no conclusion, no notification
---   accounts  { code, sheet, app, explained, balancedThrough }: balances; explained = part covered by items
+--   accounts  { code, sheet, app, explained, balancedThrough }: balances up to businessDateTo; explained = the part
+--             caused by the transactions of this run (sheet - APP), which is derived again here
 --   items     up to 100 transactions { sourceKey, fingerprint, area, businessDate, status, confirmedAt, relation,
---               compared, attemptedAt, change, removedRef }
+--               compared, sheetAccount, attempt, change, removedRef }
 --     sourceKey  stable identity of the transaction (existing sourceKey, file:tab:transaction, UUID,
 --                ledger-transaction:<id>); a row or cell position is refused
---     relation   { kind: inventory_log | ledger_transaction | payable | partner, id }: the real APP object. Needed
---                whenever an APP amount is stated; without one the transaction exists in the sheet only
+--     businessDate  the day the case was first reported for; it stays the same for the life of the case
+--     relation   { kind: inventory_log | ledger_transaction | payable | partner, id, also: [ids] }: the real APP
+--                object, needed whenever an APP value is stated; also = further entries of the same sheet
+--                transaction (partial or repeated bookings). One payment of several sheet lines: relate each line
+--                to its payable
 --     compared   { field: { sheet, app } }; the difference is derived here, never declared:
 --                amount, paymentStatus (paid partial unpaid), account (fund code, 'a>b' for a transfer),
---                businessDate, allocation, postings (expected / found entries; grouped and partial payments
---                count as expected), posting ({ app: failed | unknown | done }, automatic posting)
+--                businessDate, allocation, postings (expected / found entries), posting ({ app: failed |
+--                unknown | done }, automatic posting)
 --                app: null = not found in the APP, sheet: null = not found in the sheet; never 0
---     change     proof that an older business day changed later: { kind: 'ledger_transaction' | 'inventory_log', id }
---                or { kind: 'sheet', changedAt, ref }
+--     sheetAccount  account of the sheet line; required when the transaction is not in the APP
+--     attempt    { at, requestId and / or ref } of a failed / unknown automatic posting
+--     change     { kind: 'sheet', changedAt, ref }: the sheet itself was edited; or, for an older business day,
+--                { kind: 'ledger_transaction' | 'inventory_log', id }
+--
+-- Every stated APP value is read again from the ledger rows of the related object (ledger_sheet_review_facts:
+-- an entry together with its corrections, its movements, payables, allocations, card matching). It uses the
+-- given ids only; it never searches for a counterpart. A value that differs, cannot be told from those rows, or
+-- a different day / account that is not mentioned makes the item 'held' (with the reason): nothing is recorded,
+-- opened or closed for it, and it explains no balance.
+-- An entry belongs to one case. A case keeps its area, business date and entries: an entry may only be left
+-- when it is no longer in force, and only one booked later, carrying the sourceKey or for the same purchase
+-- can take its place (of two alike entries neither); a changed sheet value needs the sheet change behind it.
 --
 -- Complete = sheet, app and postCheck (and pos for sales / card) are 'ok', after the business day ended.
 -- An incomplete run may only report failed steps and failed / unknown automatic postings; with any other
--- item or a balance it is refused as a whole.
+-- item or a balance it is refused as a whole. It adds to an open case and never replaces what is known.
 -- A case ends only when a later complete run confirms EVERY field compared in the round (and always amount,
 -- account and business date), when both sides are proven gone, when the failed step succeeds for the whole
 -- failed period, or when the account balance is explained. Absence from a run changes nothing.
@@ -76,6 +91,16 @@ create table notification_private.ledger_sheet_review_cases (
   -- Latest value of every field compared in the current round.
   compared jsonb not null,
   relation jsonb,
+  party_name text,
+  sheet_account text,
+  -- Ledger entries (first entry of each correction chain) this case is about, and the payments / purchases
+  -- they are allocated to.
+  entries bigint[] not null default '{}',
+  linked bigint[] not null default '{}',
+  attempt jsonb,
+  -- First and latest confirmation of the current round.
+  opened_at timestamptz,
+  confirmed_at timestamptz,
   -- The current round; before the first one: generation 0, not active.
   generation integer not null default 0 check (generation >= 0),
   active boolean not null default false,
@@ -173,17 +198,138 @@ language sql stable set search_path = pg_catalog, public as $$
   from found f having count(*) > 0
 $$;
 
--- Validates one transaction and returns the observation. Raises SR001 with the reason.
+-- The first entry of a correction chain. Corrections, reversals and rebookings are rows of their own that
+-- point to the entry they change.
+create function notification_private.ledger_sheet_review_root(p_id bigint) returns bigint
+language sql stable set search_path = pg_catalog, public as $$
+  with recursive up as (
+    select t.id,t.correction_of_id from public.ledger_transactions t where t.id = p_id
+    union
+    select t.id,t.correction_of_id from up join public.ledger_transactions t on t.id = up.correction_of_id
+  )
+  select id from up where correction_of_id is null
+$$;
+
+-- What the ledger itself says about the named objects, by id. Null = no such object. A value that these rows
+-- do not state unambiguously is null.
+--   entries    chains in force (not cancelled, not fully reversed); amount / effects are their net values
+--   effects    { fund code: net change }, of the payments when the entry itself moved no money
+--   linked     payments of the entries' payables, or the entries paid by a payment
+create function notification_private.ledger_sheet_review_facts(p_kind text,p_ids bigint[]) returns jsonb
+language plpgsql stable set search_path = pg_catalog, public as $$
+declare
+  v_ids bigint[] := p_ids; v_roots bigint[]; v_entries bigint[]; v_family bigint[]; v_payables bigint[]; v_paid bigint[]; v_linked bigint[];
+  v_amount numeric; v_effects jsonb; v_codes text[]; v_dates date[]; v_account text; v_status text; v_allocation numeric; v_areas text[];
+  v_type text; v_direct boolean;
+begin
+  if p_kind = 'inventory_log' then
+    -- The booking of the purchase, as its ledger candidate records it.
+    select array_agg(x.resolved_transaction_id) into v_ids from (select c.resolved_transaction_id from public.ledger_candidates c
+      where c.source_type = 'inventory_purchase_log' and c.source_key = 'inventory-log:' || p_ids[1] and c.status = 'confirmed'
+      order by c.id desc limit 1) x where x.resolved_transaction_id is not null;
+  elsif p_kind = 'payable' then
+    select array_agg(p.expense_transaction_id) into v_ids from public.ledger_payables p where p.id = p_ids[1];
+    if v_ids is null then return null; end if;
+  elsif p_kind <> 'ledger_transaction' then
+    v_ids := null;
+  elsif (select count(*) from public.ledger_transactions t where t.id = any(p_ids)) <> cardinality(p_ids) then
+    return null;
+  end if;
+  select coalesce(array_agg(distinct notification_private.ledger_sheet_review_root(x)),'{}') into v_roots from unnest(v_ids) x;
+
+  with recursive chain as (
+    select t.id root,t.id,t.status,t.amount * t.economic_effect_sign net from public.ledger_transactions t where t.id = any(v_roots)
+    union
+    select c.root,t.id,t.status,t.amount * t.economic_effect_sign from chain c join public.ledger_transactions t on t.correction_of_id = c.id
+  ), live as (
+    select c.root,sum(c.net) net,array_agg(c.id) ids from chain c where c.status = 'confirmed' group by c.root having sum(c.net) <> 0
+  )
+  select coalesce((select array_agg(root order by root) from live),'{}'),(select sum(net) from live),
+    coalesce((select array_agg(x) from live,unnest(live.ids) x),'{}') into v_entries,v_amount,v_family;
+
+  -- Which work these entries are (purchases are recognized by ledger_sheet_review_relation).
+  select array_agg(distinct a) into v_areas from (select t.*,c.name category from public.ledger_transactions t
+      left join public.ledger_categories c on c.id = t.category_id where t.id = any(v_roots)) t
+    cross join lateral unnest(case
+      when t.type = 'payroll_payment' or t.source_type like 'payroll\_%' then array['payroll']
+      when t.type = 'card_settlement_deposit' or t.source_type like 'card\_%' then array['card']
+      when t.type = 'sales' then array['sales'] when t.type = 'income' then array['income']
+      when t.type = 'balance_adjustment' then case when t.source_key like '%:pos-cash:%' then array['sales'] else array['transfer'] end
+      when t.type in ('transfer','investment','owner_settlement','owner_settlement_payment') then array['transfer']
+      when t.type = 'prepaid_expense_payment' or t.source_type = 'recurring_expense' then array['recurring']
+      when t.type = 'expense' and exists (select 1 from public.ledger_recurring_expense_plans p where p.is_active and p.category_id = t.category_id)
+        then array['expense','recurring']
+      when t.type = 'expense' and t.category in ('급여/인건비','인건비','급여') then array['expense','payroll']
+      when t.type in ('expense','expense_recognition','payable_payment') then array['expense'] else '{}'::text[] end) a
+    where not exists (select 1 from public.ledger_transactions o where o.id = any(v_roots) and o.type <> t.type);
+  select min(t.type) into v_type from public.ledger_transactions t where t.id = any(v_entries);
+
+  select jsonb_object_agg(code,net) into v_effects from (select f.code,sum(m.amount) net from public.ledger_movements m
+    join public.ledger_fund_accounts f on f.id = m.fund_account_id where m.transaction_id = any(v_family) group by f.code having sum(m.amount) <> 0) x;
+  v_direct := v_effects is not null;
+  select array_agg(distinct t.business_date) into v_dates from public.ledger_transactions t where t.id = any(v_family);
+  if v_type = 'payable_payment' then
+    select sum(a.allocated_amount),array_agg(distinct notification_private.ledger_sheet_review_root(p.expense_transaction_id)),
+        case when bool_and(p.status = 'paid') then 'paid' when bool_and(p.status in ('paid','partially_paid')) then 'partial' end
+      into v_allocation,v_linked,v_status
+      from public.ledger_payable_allocations a join public.ledger_payables p on p.id = a.payable_id where a.payment_transaction_id = any(v_family);
+  elsif v_type = 'card_settlement_deposit' then
+    select sum(c.matched_gross_amount) into v_allocation from public.ledger_card_reconciliations c
+      where c.deposit_transaction_id = any(v_family) and c.status <> 'cancelled';
+    v_status := 'paid';
+  else
+    select array_agg(p.id),case when bool_and(p.status = 'paid') then 'paid' when bool_and(p.status = 'unpaid') then 'unpaid' else 'partial' end
+      into v_payables,v_status from public.ledger_payables p where p.expense_transaction_id = any(v_family) and p.status <> 'cancelled';
+    if v_payables is null then
+      v_status := case when v_direct then 'paid' end;
+    else
+      select sum(a.allocated_amount),array_agg(distinct notification_private.ledger_sheet_review_root(t.id)),array_agg(t.id)
+        into v_allocation,v_linked,v_paid from public.ledger_payable_allocations a join public.ledger_transactions t on t.id = a.payment_transaction_id
+        where a.payable_id = any(v_payables) and t.status = 'confirmed';
+      v_allocation := coalesce(v_allocation,0);
+      if not v_direct then
+        -- Paid later: account and day are those of the payments, as far as they agree.
+        select jsonb_object_agg(code,net) into v_effects from (select f.code,-sum(a.allocated_amount) net from public.ledger_payable_allocations a
+          join public.ledger_movements m on m.transaction_id = a.payment_transaction_id join public.ledger_fund_accounts f on f.id = m.fund_account_id
+          where a.payable_id = any(v_payables) and a.payment_transaction_id = any(v_paid) group by f.code) x;
+        select array_agg(distinct t.business_date) into v_dates from public.ledger_transactions t where t.id = any(v_paid);
+      end if;
+    end if;
+  end if;
+  select array_agg(k order by v_effects->>k like '-%' desc) into v_codes from jsonb_object_keys(v_effects) k
+    where k <> 'card_clearing' or v_type is distinct from 'card_settlement_deposit';
+  v_account := case when v_type = 'transfer' then case when cardinality(v_codes) = 2 and v_effects->>v_codes[1] like '-%'
+      and v_effects->>v_codes[2] not like '-%' then v_codes[1] || '>' || v_codes[2] end
+    when cardinality(v_codes) = 1 then v_codes[1] end;
+  return jsonb_build_object('entries',to_jsonb(v_entries),'linked',to_jsonb(coalesce(v_linked,'{}')),'areas',to_jsonb(coalesce(v_areas,'{}')),
+    'amount',v_amount,'account',v_account,'businessDate',case when cardinality(v_dates) = 1 then v_dates[1] end,
+    'paymentStatus',v_status,'allocation',v_allocation,'postings',cardinality(v_entries),'effects',coalesce(v_effects,'{}'));
+end $$;
+
+-- The entry a posting request led to, if it did: payment request UUID or the sourceKey of a manual entry.
+create function notification_private.ledger_sheet_review_request_entry(p_request text) returns bigint
+language sql stable set search_path = pg_catalog, public as $$
+  select min(x.id) from (
+    select r.payment_transaction_id id from public.ledger_payable_payment_requests r
+      where r.request_id = case when p_request ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then p_request::uuid end
+    union all
+    select t.id from public.ledger_transactions t where t.source_type = 'manual' and t.source_key = p_request
+  ) x join public.ledger_transactions t on t.id = x.id and t.status = 'confirmed'
+$$;
+
+-- Validates one transaction and returns the observation. Raises SR001 (malformed: the run is refused) or
+-- SR003 (not supported by the ledger rows: this item is held) with the reason.
 create function notification_private.ledger_sheet_review_item(p_item jsonb,p_from date,p_to date,p_finished timestamptz) returns jsonb
 language plpgsql stable set search_path = pg_catalog, public as $$
 declare
+  c_ref constant text := '^[A-Za-z0-9][A-Za-z0-9:_./-]{7,199}$';
   v_key text := p_item->>'sourceKey'; v_area text := p_item->>'area'; v_status text := p_item->>'status';
-  v_date date; v_confirmed timestamptz; v_attempted timestamptz; v_changed timestamptz; v_compared jsonb := '{}'::jsonb;
-  v_field record; v_s jsonb; v_a jsonb; v_kind text; v_id bigint; v_root bigint; v_party text; v_purchase boolean := false;
-  v_tx public.ledger_transactions; v_tx_area text; v_diffs text[]; v_gone boolean;
+  v_date date; v_confirmed timestamptz; v_changed timestamptz; v_compared jsonb := '{}'::jsonb; v_attempt jsonb;
+  v_field record; v_s jsonb; v_a jsonb; v_kind text; v_id bigint; v_ids bigint[]; v_root bigint; v_party text; v_purchase boolean := false;
+  v_facts jsonb; v_diffs text[]; v_gone boolean; v_account text; v_amount numeric; v_effect jsonb; v_month text;
 begin
   if jsonb_typeof(p_item) is distinct from 'object' or exists (select 1 from jsonb_object_keys(p_item) k where k not in
-      ('sourceKey','fingerprint','area','businessDate','status','confirmedAt','relation','compared','attemptedAt','change','removedRef')) then
+      ('sourceKey','fingerprint','area','businessDate','status','confirmedAt','relation','compared','sheetAccount','attempt','change','removedRef')) then
     raise exception using errcode = 'SR001', message = 'item_shape';
   end if;
   -- Not a row or cell position in any part: positions move when the sheet is edited.
@@ -238,42 +384,80 @@ begin
     v_compared := v_compared || jsonb_build_object(v_field.key,jsonb_build_object('sheet',v_s,'app',v_a));
   end loop;
   v_diffs := notification_private.ledger_sheet_review_diffs(v_compared);
-  v_gone := v_compared->'amount' = '{"sheet":null,"app":null}'::jsonb;
+  v_gone := coalesce(v_compared->'amount' = '{"sheet":null,"app":null}'::jsonb,false);
+  v_account := v_compared->'account'->>'sheet';
+  if p_item ? 'sheetAccount' then
+    if coalesce(p_item->>'sheetAccount','') !~ (case when v_area = 'transfer' then '^[a-z_]+>[a-z_]+$' else '^[a-z_]+$' end)
+        or exists (select 1 from regexp_split_to_table(p_item->>'sheetAccount','>') part
+          where not exists (select 1 from public.ledger_fund_accounts f where f.code = part))
+        or coalesce(v_account <> p_item->>'sheetAccount',false) then
+      raise exception using errcode = 'SR001', message = 'sheet_account';
+    end if;
+    v_account := p_item->>'sheetAccount';
+  elsif v_account is null and jsonb_typeof(v_compared->'amount'->'sheet') = 'number' and v_compared->'amount'->'app' = 'null'::jsonb then
+    raise exception using errcode = 'SR001', message = 'sheet_account';
+  end if;
 
   -- The real APP object.
   if p_item ? 'relation' then
     v_kind := p_item->'relation'->>'kind';
     if v_kind is null or v_kind not in ('inventory_log','ledger_transaction','payable','partner')
         or coalesce(p_item->'relation'->>'id','') !~ '^[1-9][0-9]{0,15}$'
-        or exists (select 1 from jsonb_object_keys(p_item->'relation') k where k not in ('kind','id')) then
+        or exists (select 1 from jsonb_object_keys(p_item->'relation') k where k not in ('kind','id','also')) then
       raise exception using errcode = 'SR001', message = 'relation';
     end if;
-    v_id := (p_item->'relation'->>'id')::bigint;
-    select root_log_id,party_name into v_root,v_party from notification_private.ledger_sheet_review_relation(v_kind,v_id);
+    v_id := (p_item->'relation'->>'id')::bigint; v_ids := array[v_id];
+    if p_item->'relation' ? 'also' then
+      if v_kind <> 'ledger_transaction' or jsonb_typeof(p_item->'relation'->'also') <> 'array'
+          or exists (select 1 from jsonb_array_elements(p_item->'relation'->'also') x where x::text !~ '^[1-9][0-9]{0,15}$') then
+        raise exception using errcode = 'SR001', message = 'relation';
+      end if;
+      select v_ids || array_agg(x::bigint) into v_ids from jsonb_array_elements_text(p_item->'relation'->'also') x;
+      if cardinality(v_ids) > 20 or cardinality(v_ids) <> (select count(distinct x) from unnest(v_ids) x) then
+        raise exception using errcode = 'SR001', message = 'relation';
+      end if;
+    end if;
+    select root_log_id,party_name into v_root,v_party from notification_private.ledger_sheet_review_relation(v_kind,
+      case when v_kind = 'ledger_transaction' then notification_private.ledger_sheet_review_root(v_id) else v_id end);
     v_purchase := found;
-    if v_kind = 'ledger_transaction' then
-      select t.* into v_tx from public.ledger_transactions t where t.id = v_id;
-      if not found then raise exception using errcode = 'SR001', message = 'relation'; end if;
-      v_tx_area := case when v_tx.type = 'payroll_payment' or v_tx.source_type like 'payroll\_%' then 'payroll'
-        when v_tx.type = 'card_settlement_deposit' or v_tx.source_type like 'card\_%' then 'card'
-        when v_tx.type = 'sales' then 'sales' when v_tx.type = 'transfer' then 'transfer' end;
-    elsif v_kind = 'payable' then
-      if not exists (select 1 from public.ledger_payables p where p.id = v_id) then raise exception using errcode = 'SR001', message = 'relation'; end if;
-    elsif not v_purchase then
-      raise exception using errcode = 'SR001', message = 'relation';
-    end if;
-    -- The object must belong to the stated area.
-    if v_purchase <> (v_area = 'purchase') or (v_tx_area is not null and v_tx_area <> v_area) then
+    if v_kind in ('inventory_log','partner') and not v_purchase then raise exception using errcode = 'SR001', message = 'relation'; end if;
+    v_facts := notification_private.ledger_sheet_review_facts(v_kind,case when v_kind = 'inventory_log' then array[v_root] else v_ids end);
+    if v_facts is null then raise exception using errcode = 'SR001', message = 'relation'; end if;
+    -- The object must be work of the stated area.
+    if v_purchase <> (v_area = 'purchase') or (not v_purchase and not v_facts->'areas' ? v_area) then
       raise exception using errcode = 'SR001', message = 'relation_area';
     end if;
+    if v_kind = 'ledger_transaction' then select to_char(t.business_date,'YYYY-MM') into v_month from public.ledger_transactions t where t.id = v_id; end if;
   end if;
-  -- A stated APP amount needs the object it was read from; a supplier alone is none.
-  if jsonb_typeof(v_compared->'amount'->'app') = 'number' and (v_kind is null or v_kind = 'partner') then
-    raise exception using errcode = 'SR001', message = 'relation';
+
+  -- Stated APP values against the ledger rows of that object.
+  for v_field in select key,value->'app' app from jsonb_each(v_compared) where key <> 'posting' loop
+    if v_field.app = 'null'::jsonb then
+      -- "Not in the APP": the named object, or an entry carrying this sourceKey, says otherwise.
+      if jsonb_typeof(v_facts->'amount') = 'number' or notification_private.ledger_sheet_review_request_entry(v_key) is not null then
+        raise exception using errcode = 'SR003', message = 'app_value_amount';
+      end if;
+    elsif v_facts is null or v_kind = 'partner' then
+      raise exception using errcode = 'SR001', message = 'relation';
+    elsif v_facts->v_field.key = 'null'::jsonb then
+      raise exception using errcode = 'SR003', message = 'app_unverified_' || v_field.key;
+    elsif v_facts->v_field.key <> v_field.app then
+      raise exception using errcode = 'SR003', message = 'app_value_' || v_field.key;
+    end if;
+  end loop;
+  -- A difference in day or account that the item does not mention: probably another entry.
+  if jsonb_typeof(v_compared->'amount'->'app') = 'number' then
+    if not v_compared ? 'businessDate' and v_facts->>'businessDate' <> v_date::text then
+      raise exception using errcode = 'SR003', message = 'app_undeclared_businessDate';
+    elsif not v_compared ? 'account' and v_facts->>'account' <> v_account then
+      raise exception using errcode = 'SR003', message = 'app_undeclared_account';
+    end if;
   end if;
-  -- Only in the APP: a confirmed entry that really moved money, never an unpaid purchase.
-  if jsonb_typeof(v_compared->'amount'->'sheet') = 'null' and not v_gone and not (coalesce(v_kind = 'ledger_transaction' and v_tx.status = 'confirmed',false)
-      and exists (select 1 from public.ledger_movements m where m.transaction_id = v_id)) then
+  if v_compared->'posting'->>'app' = 'done' and coalesce(v_facts->'entries','[]') = '[]'::jsonb then
+    raise exception using errcode = 'SR003', message = 'app_value_posting';
+  end if;
+  -- Only in the APP: an entry that really moved money, never an unpaid purchase.
+  if v_compared->'amount'->'sheet' = 'null'::jsonb and not v_gone and v_facts->'effects' = '{}'::jsonb then
     raise exception using errcode = 'SR001', message = 'app_entry';
   end if;
 
@@ -282,40 +466,126 @@ begin
         or not (v_compared ?& array['account','businessDate'] or v_gone) then
       raise exception using errcode = 'SR001', message = 'match_unproven';
     end if;
-    -- Both sides gone: named evidence, and the entry it was about is no longer in force.
-    if v_gone and (coalesce(p_item->>'removedRef','') !~ '^[A-Za-z0-9][A-Za-z0-9:_./-]{7,199}$'
-        or coalesce(v_tx.status = 'confirmed' and not exists (select 1 from public.ledger_transactions r
-          where r.correction_of_id = v_id and r.status = 'confirmed'),false)) then
-      raise exception using errcode = 'SR001', message = 'removal_unproven';
+    if v_gone and coalesce(p_item->>'removedRef','') !~ c_ref then raise exception using errcode = 'SR001', message = 'removal_unproven'; end if;
+  elsif v_diffs = '{}' then
+    raise exception using errcode = 'SR001', message = 'no_difference';
+  end if;
+  if 'posting' = any(v_diffs) then
+    -- Which request, or which recorded execution, failed or stayed unanswered.
+    v_attempt := p_item->'attempt';
+    if jsonb_typeof(v_attempt) is distinct from 'object' or exists (select 1 from jsonb_object_keys(v_attempt) k where k not in ('at','requestId','ref'))
+        or coalesce(notification_private.ledger_sheet_review_time(v_attempt->'at') > v_confirmed,true) or not v_attempt ?| array['requestId','ref']
+        or (v_attempt ? 'requestId' and coalesce(v_attempt->>'requestId','') !~ '^[A-Za-z0-9][A-Za-z0-9:_.-]{15,199}$')
+        or (v_attempt ? 'ref' and coalesce(v_attempt->>'ref','') !~ c_ref) then
+      raise exception using errcode = 'SR001', message = 'attempt';
     end if;
-  else
-    if v_diffs = '{}' then raise exception using errcode = 'SR001', message = 'no_difference'; end if;
-    if 'posting' = any(v_diffs) then
-      v_attempted := notification_private.ledger_sheet_review_time(p_item->'attemptedAt');
-      if v_attempted is null or v_attempted > v_confirmed then raise exception using errcode = 'SR001', message = 'attempted_at'; end if;
+    -- The request did succeed, or the only thing reported is a failure of something that is booked.
+    if notification_private.ledger_sheet_review_request_entry(v_attempt->>'requestId') is not null
+        or (v_diffs = array['posting'] and (coalesce(v_facts->'entries','[]') <> '[]'::jsonb
+          or notification_private.ledger_sheet_review_request_entry(v_key) is not null)) then
+      raise exception using errcode = 'SR003', message = 'attempt_succeeded';
     end if;
-    if p_item ? 'change' then
-      if p_item->'change'->>'kind' = 'sheet' and coalesce(p_item->'change'->>'ref','') ~ '^[A-Za-z0-9][A-Za-z0-9:_./-]{7,199}$' then
-        v_changed := notification_private.ledger_sheet_review_time(p_item->'change'->'changedAt');
-      elsif coalesce(p_item->'change'->>'id','') ~ '^[1-9][0-9]{0,15}$' then
-        -- The time comes from the record itself: the related one, or a later correction of it.
-        if p_item->'change'->>'kind' = 'ledger_transaction' and v_kind = 'ledger_transaction' then
-          select t.created_at into v_changed from public.ledger_transactions t
-            where t.id = (p_item->'change'->>'id')::bigint and v_id in (t.id,t.correction_of_id);
-        elsif p_item->'change'->>'kind' = 'inventory_log' and v_purchase then
-          select l.created_at into v_changed from public.inventory_logs l
-            where l.id = (p_item->'change'->>'id')::bigint and v_root in (l.id,l.correction_of_inventory_log_id);
-        end if;
+  end if;
+  if p_item ? 'change' then
+    if p_item->'change'->>'kind' = 'sheet' and coalesce(p_item->'change'->>'ref','') ~ c_ref then
+      v_changed := notification_private.ledger_sheet_review_time(p_item->'change'->'changedAt');
+    elsif coalesce(p_item->'change'->>'id','') ~ '^[1-9][0-9]{0,15}$' then
+      -- The time comes from the record itself: a related entry, or a later correction of it.
+      if p_item->'change'->>'kind' = 'ledger_transaction' then
+        select t.created_at into v_changed from public.ledger_transactions t where t.id = (p_item->'change'->>'id')::bigint
+          and v_facts->'entries' @> to_jsonb(notification_private.ledger_sheet_review_root(t.id));
+      elsif p_item->'change'->>'kind' = 'inventory_log' and v_purchase then
+        select l.created_at into v_changed from public.inventory_logs l
+          where l.id = (p_item->'change'->>'id')::bigint and v_root in (l.id,l.correction_of_inventory_log_id);
       end if;
-      if v_changed is null or v_changed > v_confirmed then raise exception using errcode = 'SR001', message = 'change'; end if;
+    end if;
+    if v_changed is null or v_changed > v_confirmed then raise exception using errcode = 'SR001', message = 'change'; end if;
+  end if;
+
+  -- What this difference does to each balance: sheet line minus what the entries really moved.
+  if v_compared ? 'amount' and not v_gone then
+    v_amount := (v_compared->'amount'->>'sheet')::numeric;
+    if v_amount is null then
+      v_effect := '{}';
+    elsif v_account like '%>%' and v_area = 'transfer' then
+      v_effect := jsonb_build_object(split_part(v_account,'>',1),-v_amount,split_part(v_account,'>',2),v_amount);
+    elsif v_account is not null and v_account not like '%>%' then
+      v_effect := case when v_area = 'card' and v_account <> 'card_clearing' then jsonb_build_object(v_account,v_amount,'card_clearing',-v_amount)
+        when v_area in ('income','sales','card') then jsonb_build_object(v_account,v_amount)
+        when v_area <> 'transfer' then jsonb_build_object(v_account,-v_amount) end;
+    end if;
+    if v_effect is not null then
+      select coalesce(jsonb_object_agg(k,d),'{}') into v_effect from (select k,coalesce((v_effect->>k)::numeric,0) - coalesce((v_facts->'effects'->>k)::numeric,0) d
+        from (select jsonb_object_keys(v_effect) k union select jsonb_object_keys(coalesce(v_facts->'effects','{}'))) x) y
+        where d <> 0
+        -- An entry that moved the account the other way (refund, adjustment): the sheet side is not known for sure.
+        having not exists (select 1 from jsonb_each_text(v_effect) e where e.value::numeric * (v_facts->'effects'->>e.key)::numeric < 0);
     end if;
   end if;
   return jsonb_strip_nulls(jsonb_build_object('key',v_key,'kind','transaction','status',v_status,'area',v_area,'from',v_date,'to',v_date,
-      'fingerprint',p_item->>'fingerprint','root',v_root,
-      'party',v_party,'relation',p_item->'relation',
-      'transactionId',v_tx.id,'transactionMonth',to_char(v_tx.business_date,'YYYY-MM'),
-      'attemptedAt',v_attempted,'changedAt',v_changed,'changeKind',p_item->'change'->>'kind','gone',nullif(v_gone,false)))
+      'fingerprint',p_item->>'fingerprint','confirmedAt',v_confirmed,'root',v_root,'party',v_party,'relation',p_item->'relation',
+      'transactionId',case when v_kind = 'ledger_transaction' then v_id end,'transactionMonth',v_month,
+      'sheetAccount',v_account,'attempt',v_attempt,'changedAt',v_changed,'changeKind',p_item->'change'->>'kind','gone',nullif(v_gone,false),'effect',v_effect,
+      'entries',coalesce(v_facts->'entries','[]'),'linked',coalesce(v_facts->'linked','[]')))
     || jsonb_build_object('compared',v_compared);
+end $$;
+
+-- Is this still the transaction the case is about? Null = yes, otherwise the reason.
+create function notification_private.ledger_sheet_review_identity(c notification_private.ledger_sheet_review_cases,o jsonb) returns text
+language plpgsql stable set search_path = pg_catalog, public as $$
+declare
+  v_new bigint[] := array(select x::bigint from jsonb_array_elements_text(o->'entries') x);
+  v_linked bigint[] := array(select x::bigint from jsonb_array_elements_text(o->'linked') x);
+begin
+  -- One entry answers for one sheet transaction only.
+  if exists (select 1 from notification_private.ledger_sheet_review_cases x where x.kind = 'transaction' and x.source_key <> o->>'key'
+      and x.entries && (v_new || v_linked)) then
+    return 'entry_in_use';
+  end if;
+  if c.id is null then return null; end if;
+  if c.area <> o->>'area' then return 'area_changed'; end if;
+  if c.date_from <> (o->>'from')::date then return 'business_date_changed'; end if;
+  if c.root_log_id <> (o->>'root')::bigint then return 'purchase_changed'; end if;
+  -- An entry is left only when it was cancelled or fully reversed.
+  if exists (select 1 from unnest(c.entries) x where x <> all(v_new)
+      and notification_private.ledger_sheet_review_facts('ledger_transaction',array[x])->'entries' <> '[]'::jsonb) then
+    return 'entry_in_force';
+  end if;
+  if coalesce((o->>'gone')::boolean,false) then
+    -- Nor may the purchase itself, or the requested posting, be booked.
+    return case when notification_private.ledger_sheet_review_request_entry(c.attempt->>'requestId') is not null
+      or (c.root_log_id is not null and notification_private.ledger_sheet_review_facts('inventory_log',array[c.root_log_id])->'entries' <> '[]'::jsonb)
+      then 'entry_in_force' end;
+  end if;
+  -- A new entry: booked after the case was opened, under this sourceKey, or for the same purchase.
+  if exists (select 1 from public.ledger_transactions t where t.id = any(v_new) and t.id <> all(c.entries)
+      and not (t.created_at > c.opened_at or coalesce(t.source_type = 'manual' and t.source_key = c.source_key,false)
+        or coalesce(c.root_log_id = (o->>'root')::bigint,false))) then
+    return 'entry_unlinked';
+  end if;
+  -- Linked by its time and values only: not when the ledger holds another free entry just like it.
+  if exists (select 1 from public.ledger_transactions t join public.ledger_transactions x on x.type = t.type and x.business_date = t.business_date
+        and x.amount = t.amount and x.status = 'confirmed' and x.correction_of_id is null and x.id <> t.id
+      where t.id = any(v_new) and t.id <> all(c.entries)
+        and not (coalesce(t.source_type = 'manual' and t.source_key = c.source_key,false) or coalesce(c.root_log_id = (o->>'root')::bigint,false)
+          or coalesce(t.id = notification_private.ledger_sheet_review_root(notification_private.ledger_sheet_review_request_entry(c.attempt->>'requestId')),false))
+        and x.id <> all(v_new) and not exists (select 1 from notification_private.ledger_sheet_review_cases y where x.id = any(y.entries))
+        and (select array_agg((m.fund_account_id,m.amount) order by m.fund_account_id) from public.ledger_movements m where m.transaction_id = x.id)
+          is not distinct from (select array_agg((m.fund_account_id,m.amount) order by m.fund_account_id) from public.ledger_movements m where m.transaction_id = t.id)) then
+    return 'entry_ambiguous';
+  end if;
+  if c.active and o->'compared'->'posting'->>'app' = 'done'
+      and notification_private.ledger_sheet_review_root(notification_private.ledger_sheet_review_request_entry(c.attempt->>'requestId')) <> all(v_new) then
+    return 'entry_unlinked';
+  end if;
+  -- The sheet side moved: only with the sheet change made since it was last confirmed.
+  if (o->>'changeKind' = 'sheet' and (o->>'changedAt')::timestamptz > c.confirmed_at) is not true and (
+      exists (select 1 from jsonb_each(o->'compared') f where c.compared ? f.key and c.compared->f.key->'sheet' is distinct from f.value->'sheet')
+      or c.sheet_account <> o->>'sheetAccount'
+      or (not c.compared ? 'businessDate' and o->'compared'->'businessDate'->>'sheet' <> c.date_from::text)) then
+    return 'sheet_change_unproven';
+  end if;
+  return null;
 end $$;
 
 -- Two lines: what and why, then the values. Unknown values are named, never shown as 0.
@@ -415,22 +685,31 @@ begin
   return v_first || E'\n' || v_line;
 end $$;
 
--- An open notification of another source about the very same problem of the same purchase.
+-- An open notification of another source with the same proven cause. Sharing the purchase is not enough:
+-- the sheet must agree with the purchase record, so that the ledger entry is the one thing that is wrong.
 create function notification_private.ledger_sheet_review_covered(p_root bigint,p_compared jsonb) returns boolean
-language sql stable set search_path = pg_catalog as $$
-  select p_root is not null and case
-    -- The purchase itself is not (rightly) in the ledger: internal source check, or failed booking.
-    when d.diffs <@ array['amount','postings'] then exists (select 1 from notification_private.notifications n
-      where n.type_code in ('ledger.inventory_purchase_review','ledger.inventory_projection_failed') and n.status = 'open'
-        and n.subject_id = p_root::text and (n.type_code <> 'ledger.inventory_purchase_review' or n.dedupe_key like 'work:%'))
-    -- The supplier payment notification waits for the payment of this very purchase.
-    when d.diffs = array['paymentStatus'] and p_compared->'paymentStatus'->>'app' = 'unpaid' then exists (
+language sql stable set search_path = pg_catalog, public as $$
+  select coalesce(case
+    when p_root is null then false
+    -- Internal source check (booked with another amount), or a booking that failed (not booked).
+    when d.diffs = array['amount'] then exists (
+      select 1 from public.inventory_logs l cross join lateral notification_private.inventory_projection_work(l.id) w
+        join notification_private.notifications n on n.status = 'open' and n.subject_id = l.id::text
+          and case when p_compared->'amount'->'app' = 'null'::jsonb
+            then w.state = 'failed' and n.type_code = 'ledger.inventory_projection_failed'
+            else w.state = 'review' and n.type_code = 'ledger.inventory_purchase_review' and n.dedupe_key like 'work:%' end
+      where l.id = p_root and l.change_quantity > 0
+        and not exists (select 1 from public.inventory_logs f where f.correction_of_inventory_log_id = l.id)
+        and inventory_ledger_private.purchase_billed_amount_v1(l.id,null)->>'mode' = 'auto'
+        and round(l.change_quantity * l.new_purchase_price,3) = (p_compared->'amount'->>'sheet')::numeric)
+    -- The supplier payment notification waits for the payment of this very purchase, of the same amount.
+    when d.diffs = array['paymentStatus'] and p_compared ? 'amount' and p_compared->'paymentStatus'->>'app' = 'unpaid' then exists (
       select 1 from notification_private.supplier_payment_items i
         join notification_private.work_subjects s on s.type_code = 'partner.supplier_payment_unconfirmed'
           and s.subject_id = i.party_id and s.generation = i.generation and s.active and s.state = 'created'
         join notification_private.notifications n on n.id = s.notification_id and n.status = 'open'
       where i.inventory_log_id = p_root)
-    else false end
+    else false end,false)
   from (select notification_private.ledger_sheet_review_diffs(p_compared) diffs) d
 $$;
 
@@ -446,7 +725,7 @@ declare
   v_items jsonb := coalesce(p_run->'items','[]'::jsonb); v_accounts jsonb := coalesce(p_run->'accounts','[]'::jsonb);
   o jsonb; v_all jsonb := '[]'::jsonb; v_errors jsonb := '[]'::jsonb; v_index integer := 0; v_gap numeric; v_date date;
   c notification_private.ledger_sheet_review_cases; v_policy record; v_floor timestamptz; v_fact timestamptz; v_compared jsonb;
-  v_focus record; v_href text; v_result jsonb; v_status text; v_results jsonb := '[]'::jsonb; v_message text; v_missing jsonb;
+  v_focus record; v_href text; v_result jsonb; v_status text; v_results jsonb := '[]'::jsonb; v_message text; v_missing jsonb; v_reason text; v_unknown boolean := false; v_balance numeric;
 begin
   v_from := notification_private.ledger_sheet_review_date(p_run->'businessDateFrom');
   v_to := notification_private.ledger_sheet_review_date(p_run->'businessDateTo');
@@ -524,8 +803,22 @@ begin
       if exists (select 1 from jsonb_array_elements(v_all) x where x->>'key' = o->>'key') then
         raise exception using errcode = 'SR001', message = 'source_key_repeated';
       end if;
+      -- A difference whose effect on the balances is not known, that is held (here or below), or that uses an
+      -- entry of another item of this run explains nothing.
+      if o->>'status' = 'mismatch' and v_accounts <> '[]'::jsonb and not v_unknown then
+        select * into c from notification_private.ledger_sheet_review_cases where source_key = o->>'key';
+        v_unknown := not o ? 'effect' or notification_private.ledger_sheet_review_identity(c,o) is not null
+          or exists (select 1 from jsonb_array_elements(v_all) x cross join jsonb_array_elements(x->'entries') e
+            where (o->'entries') || (o->'linked') @> e.value)
+          or exists (select 1 from jsonb_array_elements(v_all) x cross join jsonb_array_elements(x->'linked') e where o->'entries' @> e.value);
+      end if;
       v_all := v_all || jsonb_build_array(o);
-    exception when sqlstate 'SR001' then
+    exception when sqlstate 'SR003' then
+      get stacked diagnostics v_message = message_text;
+      v_unknown := true;
+      select v_all || jsonb_build_array(jsonb_build_object('key',i->>'sourceKey','kind','transaction','status','held','reason',v_message))
+        into v_all from (select v_items->v_index i) x;
+    when sqlstate 'SR001' then
       get stacked diagnostics v_message = message_text;
       v_errors := v_errors || jsonb_build_array(jsonb_build_object('index',v_index,'reason',v_message));
     end;
@@ -544,16 +837,19 @@ begin
         or exists (select 1 from jsonb_array_elements(v_all) x where x->>'key' = 'account:' || (v_s->>'code')) then
       return jsonb_build_object('status','invalid_input','reason','accounts');
     end if;
-    if v_s->'explained' <> '0'::jsonb and not exists (select 1 from jsonb_array_elements(v_all) x
-        where x->>'kind' = 'transaction' and x->>'status' = 'mismatch') then
-      return jsonb_build_object('status','invalid_input','reason','accounts_explained');
-    end if;
-    v_gap := (v_s->>'sheet')::numeric - (v_s->>'app')::numeric - (v_s->>'explained')::numeric;
-    v_all := v_all || jsonb_build_array(jsonb_build_object('key','account:' || (v_s->>'code'),'kind','account','from',v_to,'to',v_to,
-      'status',case when v_gap = 0 then 'matched' else 'mismatch' end,
+    -- The APP balance as the ledger has it (one sum per listed account), and the explained part as the listed
+    -- transactions really account for it: same account, same sign, same total. Otherwise no conclusion.
+    select coalesce(sum(m.amount),0) into v_balance from public.ledger_movements m join public.ledger_transactions t on t.id = m.transaction_id
+      where m.fund_account_id = (select f.id from public.ledger_fund_accounts f where f.code = v_s->>'code') and t.status = 'confirmed' and t.business_date <= v_to;
+    select coalesce(sum((x->'effect'->>(v_s->>'code'))::numeric),0) into v_gap from jsonb_array_elements(v_all) x where x->>'status' = 'mismatch';
+    v_reason := case when v_balance <> (v_s->>'app')::numeric then 'app_balance' when v_unknown then 'effect_unknown'
+      when v_gap <> (v_s->>'explained')::numeric then 'explained' end;
+    v_gap := (v_s->>'sheet')::numeric - v_balance - v_gap;
+    v_all := v_all || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('key','account:' || (v_s->>'code'),'kind','account','from',v_to,'to',v_to,
+      'status',case when v_reason is not null then 'held' when v_gap = 0 then 'matched' else 'mismatch' end,'reason',v_reason,
       -- It appeared on the business day after the last balanced one.
       'factAt',case when v_date is not null then notification_private.ledger_sheet_review_day_end(v_date + 1) end,
-      'compared',jsonb_build_object('account',v_s->>'code','sheet',v_s->'sheet','app',v_s->'app','residual',v_gap)));
+      'compared',jsonb_build_object('account',v_s->>'code','sheet',v_s->'sheet','app',v_s->'app','residual',v_gap))));
   end loop;
 
   begin
@@ -563,7 +859,12 @@ begin
     perform 1 from notification_private.push_scopes where code in ('ALL','LEDGER') order by code for share;
 
     for o in select value from jsonb_array_elements(v_all) loop
+      if o->>'status' = 'held' then
+        v_results := v_results || jsonb_build_array(jsonb_build_object('key',o->>'key','status','held','reason',o->>'reason'));
+        continue;
+      end if;
       select * into c from notification_private.ledger_sheet_review_cases where source_key = o->>'key' for update;
+      v_reason := null;
       -- A step or balance that is fine and was not a case: nothing to report.
       continue when o->>'kind' <> 'transaction' and o->>'status' = 'matched' and c.active is not true;
       if c.id is null and o->>'status' = 'matched' then
@@ -574,11 +875,16 @@ begin
             where r.complete and r.finished_at >= v_finished and r.business_date_from <= (o->>'from')::date and r.business_date_to >= (o->>'to')::date
               and case o->>'key' when 'check:pos' then r.areas && array['sales','card'] else o->>'kind' = 'check' or 'account' = any(r.areas) end) then
         v_status := 'stale'; -- a later run already decided this case
+      elsif o->>'kind' = 'transaction' and (v_complete or c.active is not true)
+          and notification_private.ledger_sheet_review_identity(c,o) is not null then
+        -- Another transaction, or a change nobody proved: the case stays as it is.
+        v_status := case when o->>'status' = 'matched' then 'unproven' else 'held' end;
+        v_reason := notification_private.ledger_sheet_review_identity(c,o);
       elsif o->>'status' = 'matched' then
         if not c.active then
           v_status := 'already_matched';
-        elsif c.kind = 'transaction' and (c.area <> o->>'area' or not coalesce((o->>'gone')::boolean,false)
-              and exists (select 1 from jsonb_object_keys(c.compared) k where not o->'compared' ? k))
+        elsif c.kind = 'transaction' and not coalesce((o->>'gone')::boolean,false)
+              and exists (select 1 from jsonb_object_keys(c.compared) k where not o->'compared' ? k)
             or c.kind <> 'transaction' and (v_to < c.date_to or c.kind = 'check' and v_from > c.date_from) then
           -- Something compared before was not confirmed, or not the whole failed period: nothing changes.
           v_status := 'unproven';
@@ -596,7 +902,10 @@ begin
         if v_status <> 'unproven' then
           update notification_private.ledger_sheet_review_cases set active = false,
             cleared_at = case when c.active then v_finished else cleared_at end,compared = o->'compared',
-            fingerprint = o->>'fingerprint',last_run_id = v_run_id,last_finished_at = v_finished where id = c.id;
+            fingerprint = o->>'fingerprint',confirmed_at = (o->>'confirmedAt')::timestamptz,sheet_account = coalesce(o->>'sheetAccount',sheet_account),
+            entries = array(select x::bigint from jsonb_array_elements_text(o->'entries') x),
+            linked = array(select x::bigint from jsonb_array_elements_text(o->'linked') x),
+            last_run_id = v_run_id,last_finished_at = v_finished where id = c.id;
         end if;
       else
         -- A field not mentioned again keeps its last value: only a confirmed one can close.
@@ -607,7 +916,7 @@ begin
             v_status := 'covered'; -- the next run decides again
           else
             v_fact := case when o->>'kind' = 'transaction' then greatest(notification_private.ledger_sheet_review_day_end((o->>'to')::date),
-                (o->>'attemptedAt')::timestamptz,
+                (o->'attempt'->>'at')::timestamptz,
                 -- A sheet change counts only when a complete run after the start had covered that day and area before it.
                 case when o->>'changeKind' is distinct from 'sheet' or exists (select 1 from notification_private.ledger_sheet_review_runs r
                     where r.complete and o->>'area' = any(r.areas) and (o->>'to')::date between r.business_date_from and r.business_date_to
@@ -616,7 +925,7 @@ begin
               else (o->>'factAt')::timestamptz end;
             v_fact := greatest(v_fact,c.cleared_at);
             if not v_policy.enabled then v_status := 'disabled';
-            elsif v_fact is null or (v_fact < greatest(v_policy.updated_at,v_floor) and o ? 'changedAt') then v_status := 'held';
+            elsif v_fact is null or (v_fact < greatest(v_policy.updated_at,v_floor) and o ? 'changedAt') then v_status := 'held'; v_reason := 'occurrence_unproven';
             elsif v_fact < greatest(v_policy.updated_at,v_floor) then v_status := 'disabled'; end if;
           end if;
         elsif c.state = 'disabled' then
@@ -625,20 +934,33 @@ begin
         if v_status is null or v_status = 'disabled' then
           if c.id is null then
             insert into notification_private.ledger_sheet_review_cases(source_key,kind,area,date_from,date_to,root_log_id,fingerprint,compared,
-                relation,last_run_id,last_finished_at)
+                relation,party_name,sheet_account,entries,linked,attempt,confirmed_at,last_run_id,last_finished_at)
               values (o->>'key',o->>'kind',o->>'area',(o->>'from')::date,(o->>'to')::date,(o->>'root')::bigint,o->>'fingerprint',v_compared,
-                o->'relation',v_run_id,v_finished) returning * into c;
+                o->'relation',o->>'party',o->>'sheetAccount',array(select x::bigint from jsonb_array_elements_text(o->'entries') x),
+                array(select x::bigint from jsonb_array_elements_text(o->'linked') x),o->'attempt',(o->>'confirmedAt')::timestamptz,
+                v_run_id,v_finished) returning * into c;
+          elsif c.active and c.kind = 'transaction' and not v_complete then
+            -- Only the posting is new: everything a complete run established stays.
+            update notification_private.ledger_sheet_review_cases set compared = v_compared,attempt = coalesce(o->'attempt',attempt),
+              last_run_id = v_run_id,last_finished_at = v_finished where id = c.id returning * into c;
           else
             -- A failure lasting several runs keeps its whole period.
             update notification_private.ledger_sheet_review_cases set area = o->>'area',
               date_from = case when c.active and c.kind = 'check' then least(date_from,(o->>'from')::date) else (o->>'from')::date end,
               date_to = case when c.active and c.kind = 'check' then greatest(date_to,(o->>'to')::date) else (o->>'to')::date end,
-              root_log_id = (o->>'root')::bigint,fingerprint = o->>'fingerprint',compared = v_compared,relation = o->'relation',
+              root_log_id = coalesce((o->>'root')::bigint,case when c.active then root_log_id end),
+              party_name = coalesce(o->>'party',case when c.active then party_name end),
+              relation = coalesce(o->'relation',case when c.active then relation end),
+              sheet_account = coalesce(o->>'sheetAccount',case when c.active then sheet_account end),
+              attempt = coalesce(o->'attempt',case when c.active then attempt end),
+              entries = array(select x::bigint from jsonb_array_elements_text(o->'entries') x),
+              linked = array(select x::bigint from jsonb_array_elements_text(o->'linked') x),
+              fingerprint = o->>'fingerprint',compared = v_compared,confirmed_at = (o->>'confirmedAt')::timestamptz,
               last_run_id = v_run_id,last_finished_at = v_finished where id = c.id returning * into c;
           end if;
           if not c.active then
             -- Recorded before the upsert: the push enqueue trigger (same statement) checks this row.
-            update notification_private.ledger_sheet_review_cases set generation = generation + 1,active = true,
+            update notification_private.ledger_sheet_review_cases set generation = generation + 1,active = true,opened_at = confirmed_at,
               state = case when v_status = 'disabled' then 'disabled' else 'created' end,occurred_at = v_finished,
               policy_revision = case when v_status is null then v_policy.revision end,notification_id = null
               where id = c.id returning * into c;
@@ -658,15 +980,15 @@ begin
           end if;
           v_result := public.notification_upsert_v2(c_type,notification_private.ledger_sheet_review_key(c.id,c.generation),
             jsonb_build_object('titleKo','장부 검토 필요','titleVi','Cần kiểm tra sổ sách',
-              'bodyKo',notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,o->>'party',c.compared,false),
-              'bodyVi',notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,o->>'party',c.compared,true),
+              'bodyKo',notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,c.party_name,c.compared,false),
+              'bodyVi',notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,c.party_name,c.compared,true),
               'subjectType','ledger_sheet_review','subjectId',c.id::text,'href',v_href),c.occurred_at);
           v_status := coalesce(v_result->>'status','unknown');
           if v_status not in ('created','observed') then raise exception using errcode = 'SR002', message = v_status; end if;
           update notification_private.ledger_sheet_review_cases set notification_id = (v_result->>'id')::bigint where id = c.id;
         end if;
       end if;
-      v_results := v_results || jsonb_build_array(jsonb_build_object('key',o->>'key','status',v_status));
+      v_results := v_results || jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('key',o->>'key','status',v_status,'reason',v_reason)));
     end loop;
     v_result := jsonb_build_object('status','ok','runId',v_run_id,'complete',v_complete,'results',v_results);
     insert into notification_private.ledger_sheet_review_runs(run_id,business_date_from,business_date_to,areas,complete,finished_at,payload_hash,result)
@@ -714,7 +1036,11 @@ revoke all on function notification_private.ledger_sheet_review_key(bigint,integ
   notification_private.ledger_sheet_review_time(jsonb),
   notification_private.ledger_sheet_review_diffs(jsonb),
   notification_private.ledger_sheet_review_relation(text,bigint),
+  notification_private.ledger_sheet_review_root(bigint),
+  notification_private.ledger_sheet_review_facts(text,bigint[]),
+  notification_private.ledger_sheet_review_request_entry(text),
   notification_private.ledger_sheet_review_item(jsonb,date,date,timestamptz),
+  notification_private.ledger_sheet_review_identity(notification_private.ledger_sheet_review_cases,jsonb),
   notification_private.ledger_sheet_review_body(text,text,date,text,jsonb,boolean),
   notification_private.ledger_sheet_review_covered(bigint,jsonb),
   notification_private.ledger_sheet_review_publish(jsonb),

@@ -36,6 +36,7 @@
       "businessDate": "2026-12-22",
       "status": "mismatch",
       "confirmedAt": "2026-12-23T06:15:00+07:00",
+      "sheetAccount": "store_cash",
       "compared": { "amount": { "sheet": 2200000, "app": null } }
     }
   ]
@@ -58,6 +59,31 @@
 }
 ```
 
+## DB가 다시 확인하는 것
+
+게시자가 적은 APP 값은 믿지 않고 `relation`이 가리키는 장부 원천(정정 포함 순액, 자금 이동, 미지급·지급 배분, 카드 배분)에서
+다시 읽는다. 지정된 ID만 읽으며 상대 거래를 찾아 주지 않는다. 다르거나 원천에서 하나로 정해지지 않으면 그 항목은
+`held`이고 아무것도 기록·생성·해결하지 않는다.
+
+| 구분 | 규칙 | `reason` |
+|---|---|---|
+| APP 값 | 금액·지급상태·계좌·귀속일·배분·건수가 원천과 같아야 함 | `app_value_*` |
+| | 원천에서 하나로 정해지지 않음 (미지급 매입의 계좌, 두 계좌로 나눈 지급 등) | `app_unverified_*` |
+| | 귀속일·계좌가 다른데 비교 항목에 적지 않음 | `app_undeclared_*` |
+| 영역 | 전표 유형·원천·분류가 게시한 영역과 맞아야 함 | 회차 거부 `relation_area` |
+| 사건 동일성 | 영역, 최초 영업일, 입고 원본이 바뀌지 않음 | `area_changed` `business_date_changed` `purchase_changed` |
+| | 기존 전표는 취소·전액 반전된 뒤에만 벗어날 수 있음 (`relation` 생략, `removedRef`도 동일) | `entry_in_force` |
+| | 새 전표는 같은 `sourceKey`, 같은 입고, 또는 사건 발생 뒤 기표된 것만 인정 | `entry_unlinked` |
+| | 발생 뒤 기표된 전표와 값이 똑같은 다른 전표가 있으면 판정하지 않음 | `entry_ambiguous` |
+| | 한 전표는 한 사건에만 사용 | `entry_in_use` |
+| | 시트 값이 바뀌었으면 마지막 확인 이후의 `change`(kind `sheet`) 필요 | `sheet_change_unproven` |
+| 계좌 | APP 잔액이 장부 합계와 같아야 함 | `app_balance` |
+| | `explained` = 이 회차 거래가 그 계좌에 미치는 영향의 합 (계좌·부호·합계) | `explained` |
+| | 보류되었거나 금액·계좌를 모르는 거래가 있으면 판정하지 않음 | `effect_unknown` |
+| 자동 기표 | 요청이 실제로 기표되었거나 해당 전표가 이미 있음 | `attempt_succeeded` |
+
+불완전 회차는 열린 사건에 자동 기표 상태만 더한다. 기존 금액·전표·계좌 근거는 바꾸지 않는다.
+
 ## 게시자가 지킬 것
 
 | 상황 | 게시 방법 |
@@ -66,8 +92,10 @@
 | Dot 보고에 접근하지 못함 | 게시하지 않음 (`not_run`) |
 | 시트 정리 미완료 | `steps.sheet.status = not_finished`, 거래·잔액 없음 |
 | 조회 실패 (2회 이상 확인) | 해당 단계 `failed` + `reason`, 거래·잔액 없음 |
-| 자동 기표 실패·제출 결과 미확정 | `compared.posting.app = failed / unknown` + `attemptedAt` (불완전 회차에서도 가능) |
+| 자동 기표 실패·제출 결과 미확정 | `compared.posting.app = failed / unknown` + `attempt` { `at`, `requestId`(지급 요청 UUID·수동 기표 sourceKey) 또는 `ref`(실행 기록) }. 불완전 회차에서도 가능. 식별자가 없으면 게시하지 않음 |
 | 원인을 모르는 계좌 잔차 | `accounts`에 잔액, `explained`에 게시한 거래로 설명되는 금액, `balancedThrough`에 마지막 일치 영업일 |
+| APP에 없는 거래 | `amount.app = null` + `sheetAccount`(시트의 계좌, 자금 이동은 `출금>입금`) |
+| 여러 전표가 시트 한 건 | `relation.also`에 나머지 전표 ID. 한 지급이 시트 여러 줄이면 줄마다 해당 `payable` |
 | 활성화 이전 영업일이 나중에 바뀜 | `change`에 실제 변경 전표·입고 ID 또는 시트 변경 시각과 revision |
 
 `explained`와 잔차는 모두 `시트 − APP` 부호를 쓴다. 이전 실패를 해결하려면 실패했던 영업일까지 포함한 범위로 다시 검산한다.
@@ -77,12 +105,18 @@
 회차: `ok` `duplicate` `conflict` `incomplete` `stale`(24시간 초과) `invalid_input` `invalid_items` `busy`(같은 회차 재시도).
 
 항목: `created` `observed` `resolved` `already_matched` `unknown_case` `unproven`(이전 비교 항목이나 실패 범위가 빠짐, 유지)
-`stale`(더 늦은 회차가 이미 판정) `disabled`(활성화 전 기준선) `held`(발생 시점 미입증, 기록 없음)
-`covered`(같은 입고의 기존 알림이 열려 있음).
+`stale`(더 늦은 회차가 이미 판정) `disabled`(활성화 전 기준선) `held`(원천과 다르거나 확인 불가, 기록 없음)
+`covered`(원인이 같음이 확인된 기존 알림이 열려 있음). `held`와 `unproven`에는 `reason`이 붙는다.
+
+`covered`는 시트 금액이 입고 원본 금액과 같고 장부 금액만 다르거나 기표에 실패한 경우, 또는 같은 입고의 미지급만 남은 경우다.
+같은 입고라는 이유만으로는 생략하지 않고 둘 다 표시한다.
 
 ## 한계
 
 - 활성화 전에 끝난 영업일의 문제는 알리지 않는다. 정책을 저장하면 그 시각이 새 기준이 된다.
 - 이미 열린 장부 검토 알림이 있는 상태에서 나중에 내부 입고 알림이 생기면 둘 다 표시된다.
 - 06:00 게시는 현재 발송 예약 시간대 밖이고 PUSH는 1시간 안에만 유효하므로 사실상 APP 표시만 기대할 수 있다.
+- `requestId`가 장부에 없다는 것은 확인하지만 `ref`의 실행 기록과 시트 값·`removedRef`·revision은 DB가 확인할 수 없다. 06:00 검산의 책임이다.
+- 사건 발생 전에 이미 있던 전표를 게시자가 놓쳐 `미반영`으로 알린 경우, 그 전표에 같은 `sourceKey`가 없으면 자동 해결되지 않는다.
+  발생 뒤 기표된 전표는 모든 값이 같고 유일할 때만 인정하며, 그것이 같은 실제 거래인지는 `relation`을 적은 게시자가 책임진다.
 - DB 접속 자체가 안 되면 게시할 수 없다. 기존 보고로 알린다.

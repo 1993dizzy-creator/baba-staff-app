@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const REVIEW = 'ledger.inventory_purchase_review';
 const r = async (c, sql, args) => (await c.query(sql, args)).rows;
@@ -19,6 +19,7 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
     class Database { exec(sql) { return admin.query(sql); } query(sql, args) { return admin.query(sql, args); } }
     await refineFixture({ Database });
     await admin.query(RETIRE_PENDING_MIGRATION);
+    await admin.query(LEDGER_SOURCE_TABLES);
     await admin.query(SHEET_REVIEW_MIGRATION);
     await admin.query(`update notification_private.policies set enabled = true where type_code='${REVIEW}';
       ${agePolicySql(REVIEW, '20 days')}
@@ -28,7 +29,7 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
     const run = (runId, minutes, keys) => ({ runId, businessDateFrom: d, businessDateTo: d, finishedAt: at(minutes),
       areas: ['purchase'], steps: Object.fromEntries(['sheet', 'app', 'postCheck'].map(s => [s, { status: 'ok', checkedAt: at(minutes), ref: `evidence-${s}`, count: 5 }])),
       items: keys.map(k => ({ sourceKey: `sheet2026:12:parallel-${k}`, fingerprint: 'a'.repeat(32), businessDate: d, status: 'mismatch', area: 'purchase', confirmedAt: at(minutes),
-        relation: { kind: 'inventory_log', id: 100 }, compared: { amount: { sheet: 200, app: 100 } } })) });
+        sheetAccount: 'store_cash', compared: { amount: { sheet: 200, app: null } } })) });
     const open = async () => (await r(admin, "select count(*)::int n from notification_private.notifications where type_code=$1 and status='open'", [REVIEW]))[0].n;
     const connections = [];
     for (let i = 0; i < 4; i++) connections.push(await cluster.connect());
