@@ -214,13 +214,17 @@ $$;
 -- do not state unambiguously is null.
 --   entries    chains in force (not cancelled, not fully reversed); amount / effects are their net values
 --   effects    { fund code: net change }, of the payments when the entry itself moved no money
+--   basis      what effects are: 'direct' (the entry moved the money itself), 'payment' (a payment of payables),
+--              'payable' (a debt: the confirmed payments allocated to it, amount is only the principal);
+--              null = the money really paid cannot be told (no or mixed movements, non-cash allocation)
+--   lastDate   latest business day of that money
 --   linked     payments of the entries' payables, or the entries paid by a payment
 create function notification_private.ledger_sheet_review_facts(p_kind text,p_ids bigint[]) returns jsonb
 language plpgsql stable set search_path = pg_catalog, public as $$
 declare
   v_ids bigint[] := p_ids; v_roots bigint[]; v_entries bigint[]; v_family bigint[]; v_payables bigint[]; v_paid bigint[]; v_linked bigint[];
   v_amount numeric; v_effects jsonb; v_codes text[]; v_dates date[]; v_account text; v_status text; v_allocation numeric; v_areas text[];
-  v_type text; v_direct boolean;
+  v_type text; v_direct boolean; v_basis text;
 begin
   if p_kind = 'inventory_log' then
     -- The booking of the purchase, as its ledger candidate records it.
@@ -267,6 +271,7 @@ begin
   select jsonb_object_agg(code,net) into v_effects from (select f.code,sum(m.amount) net from public.ledger_movements m
     join public.ledger_fund_accounts f on f.id = m.fund_account_id where m.transaction_id = any(v_family) group by f.code having sum(m.amount) <> 0) x;
   v_direct := v_effects is not null;
+  v_basis := case when v_direct then case when v_type = 'payable_payment' then 'payment' else 'direct' end end;
   select array_agg(distinct t.business_date) into v_dates from public.ledger_transactions t where t.id = any(v_family);
   if v_type = 'payable_payment' then
     select sum(a.allocated_amount),array_agg(distinct notification_private.ledger_sheet_review_root(p.expense_transaction_id)),
@@ -287,12 +292,14 @@ begin
         into v_allocation,v_linked,v_paid from public.ledger_payable_allocations a join public.ledger_transactions t on t.id = a.payment_transaction_id
         where a.payable_id = any(v_payables) and t.status = 'confirmed';
       v_allocation := coalesce(v_allocation,0);
+      v_basis := null;
       if not v_direct then
         -- Paid later: account and day are those of the payments, as far as they agree.
         select jsonb_object_agg(code,net) into v_effects from (select f.code,-sum(a.allocated_amount) net from public.ledger_payable_allocations a
           join public.ledger_movements m on m.transaction_id = a.payment_transaction_id join public.ledger_fund_accounts f on f.id = m.fund_account_id
           where a.payable_id = any(v_payables) and a.payment_transaction_id = any(v_paid) group by f.code) x;
         select array_agg(distinct t.business_date) into v_dates from public.ledger_transactions t where t.id = any(v_paid);
+        if coalesce((select sum(e.value::numeric) from jsonb_each_text(v_effects) e),0) = -v_allocation then v_basis := 'payable'; end if;
       end if;
     end if;
   end if;
@@ -303,7 +310,8 @@ begin
     when cardinality(v_codes) = 1 then v_codes[1] end;
   return jsonb_build_object('entries',to_jsonb(v_entries),'linked',to_jsonb(coalesce(v_linked,'{}')),'areas',to_jsonb(coalesce(v_areas,'{}')),
     'amount',v_amount,'account',v_account,'businessDate',case when cardinality(v_dates) = 1 then v_dates[1] end,
-    'paymentStatus',v_status,'allocation',v_allocation,'postings',cardinality(v_entries),'effects',coalesce(v_effects,'{}'));
+    'paymentStatus',v_status,'allocation',v_allocation,'postings',cardinality(v_entries),'effects',coalesce(v_effects,'{}'),
+    'basis',v_basis,'lastDate',(select max(x) from unnest(v_dates) x));
 end $$;
 
 -- The entry a posting request led to, if it did: payment request UUID or the sourceKey of a manual entry.
@@ -327,6 +335,7 @@ declare
   v_date date; v_confirmed timestamptz; v_changed timestamptz; v_compared jsonb := '{}'::jsonb; v_attempt jsonb;
   v_field record; v_s jsonb; v_a jsonb; v_kind text; v_id bigint; v_ids bigint[]; v_root bigint; v_party text; v_purchase boolean := false;
   v_facts jsonb; v_diffs text[]; v_gone boolean; v_account text; v_amount numeric; v_effect jsonb; v_month text;
+  v_booked boolean; v_paid numeric; v_known boolean := true;
 begin
   if jsonb_typeof(p_item) is distinct from 'object' or exists (select 1 from jsonb_object_keys(p_item) k where k not in
       ('sourceKey','fingerprint','area','businessDate','status','confirmedAt','relation','compared','sheetAccount','attempt','change','removedRef')) then
@@ -502,10 +511,27 @@ begin
     if v_changed is null or v_changed > v_confirmed then raise exception using errcode = 'SR001', message = 'change'; end if;
   end if;
 
-  -- What this difference does to each balance: sheet line minus what the entries really moved.
-  if v_compared ? 'amount' and not v_gone then
+  -- What this difference does to each balance: money the sheet paid minus money the entries really moved, both
+  -- up to the end of this run's period. No effect stated = not known: the balance is held.
+  v_booked := coalesce(v_facts->'entries','[]') <> '[]'::jsonb;
+  if v_compared ? 'amount' and not v_gone
+      and (not v_booked or (v_facts->>'basis' is not null and coalesce((v_facts->>'lastDate')::date <= p_to,true))) then
     v_amount := (v_compared->'amount'->>'sheet')::numeric;
-    if v_amount is null then
+    if v_booked and v_facts->>'basis' <> 'payment' and v_amount is not null then
+      -- The amount of a debt is its principal. Paid is what the sheet allocates, or all of it when it says so.
+      v_paid := case when v_facts->>'basis' = 'payable' and v_compared ? 'allocation' then (v_compared->'allocation'->>'sheet')::numeric
+        when v_facts->>'basis' = 'direct' and not v_compared ? 'paymentStatus' or v_compared->'paymentStatus'->>'sheet' = 'paid' then v_amount end;
+      if v_paid > v_amount or v_compared->'paymentStatus'->>'sheet' <>
+          (case when v_paid = v_amount then 'paid' when v_paid > 0 then 'partial' else 'unpaid' end) then
+        v_paid := null;
+      end if;
+      v_known := v_paid is not null; v_amount := v_paid;
+    elsif v_amount is null and v_facts->>'basis' = 'payable' and v_compared ? 'allocation' then
+      v_known := false; -- not in the sheet, yet paid there
+    end if;
+    if not v_known then
+      v_effect := null;
+    elsif v_amount is null then
       v_effect := '{}';
     elsif v_account like '%>%' and v_area = 'transfer' then
       v_effect := jsonb_build_object(split_part(v_account,'>',1),-v_amount,split_part(v_account,'>',2),v_amount);

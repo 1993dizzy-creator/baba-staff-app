@@ -447,6 +447,63 @@ scenario('account balances: the explained part is derived from this run\'s trans
   assert.deepEqual((await events(db)).map(e => e.status), [...Array(already).fill('open'), 'resolved'], 'a zero balance closes no transaction');
 });
 
+scenario('account balances: a purchase debt counts with the money really paid, never with its principal', {}, async (db, c) => {
+  await db.exec(`insert into inventory_logs(id,item_id,item_name,category,unit,change_quantity,new_purchase_price,new_supplier,business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id)
+    values (724,1,'QA 맥주','Drinks','can',2,18000,'Won Mart','${c.d}','quick_save','purchase',10,1)`);
+  await call(db, 'ledger_project_inventory_purchase_log_v1', 724, OWNER);
+  const partly = await purchase(db, 724), whole = await purchase(db, 720), open = await purchase(db, 721);
+  // The structure of a real partial payment: principal 36,000, paid 27,000 in cash.
+  await payment(db, 9801, { payables: { [partly.payable]: 27000 }, date: c.d });
+  const balance = async code => Number((await one(db, "select coalesce(sum(m.amount),0) b from ledger_movements m join ledger_transactions t on t.id=m.transaction_id join ledger_fund_accounts f on f.id=m.fund_account_id where f.code=$1 and t.status='confirmed' and t.business_date<=$2", [code, c.d])).b);
+  const effect = async (id, compared, extra = {}) => (await one(db, 'select notification_private.ledger_sheet_review_item($1::jsonb,$2::date,$2::date,$3::timestamptz) r',
+    [JSON.stringify(mismatch(c, 'purchase', compared, { relation: { kind: 'payable', id }, confirmedAt: c.at(9), ...CASH, ...extra })), c.d, c.at(9)])).r.effect;
+  const both = v => ({ sheet: v, app: v }), partial = { amount: both(36000), paymentStatus: both('partial') };
+  const due = { ...partial, allocation: { sheet: 30000, app: 27000 } };
+  for (const relation of [{ kind: 'payable', id: partly.payable }, { kind: 'inventory_log', id: 724 }, { kind: 'ledger_transaction', id: partly.tx }]) {
+    assert.deepEqual(await effect(partly.payable, due, { relation }), { store_cash: -3000 }, relation.kind);
+  }
+  // The payment entry itself: its amount is the money.
+  assert.deepEqual(await effect(0, { amount: { sheet: 30000, app: 27000 }, paymentStatus: both('partial') }, tx(9801)), { store_cash: -3000 });
+  // Paid in full in the sheet; paid from another account.
+  assert.deepEqual(await effect(partly.payable, { amount: both(36000), paymentStatus: { sheet: 'paid', app: 'partial' } }), { store_cash: -9000 });
+  assert.deepEqual(await effect(partly.payable, { ...due, account: { sheet: 'baba_corporate_bank', app: 'store_cash' } }, { sheetAccount: undefined }), { store_cash: 27000, baba_corporate_bank: -30000 });
+  assert.deepEqual(await effect(partly.payable, { amount: { sheet: null, app: 36000 } }), { store_cash: 27000 }, 'not in the sheet at all');
+  // Unpaid in the APP: all of it, or the stated part.
+  const unpaid = { amount: both(300000), paymentStatus: { sheet: 'paid', app: 'unpaid' } };
+  assert.deepEqual(await effect(open.payable, unpaid), { store_cash: -300000 });
+  assert.deepEqual(await effect(open.payable, { amount: both(300000), paymentStatus: { sheet: 'partial', app: 'unpaid' }, allocation: { sheet: 100000, app: 0 } }), { store_cash: -100000 });
+  // What the sheet paid, or from where, is not known.
+  for (const [compared, extra] of [
+    [{ amount: { sheet: 40000, app: 36000 } }], [{ ...partial, amount: { sheet: 40000, app: 36000 } }], [due, { sheetAccount: undefined }],
+    [{ ...due, paymentStatus: { sheet: 'paid', app: 'partial' } }], [{ ...due, allocation: { sheet: 36000, app: 27000 } }], [{ ...due, allocation: { sheet: 0, app: 27000 } }],
+    [{ amount: both(36000), allocation: { sheet: 40000, app: 27000 } }], [{ amount: { sheet: null, app: 36000 }, allocation: { sheet: 30000, app: 27000 } }],
+  ]) assert.equal(await effect(partly.payable, compared, extra), undefined, JSON.stringify(compared));
+
+  // In a run: exactly -3,000 explains the balance; the principal or the 9,000 still open does not.
+  let minute = 60;
+  const cash = await balance('store_cash');
+  const send = async (explained, compared, balanceNow = cash, extra = {}) => reasons(await publish(db, run(c, --minute, [mismatch(c, 'purchase', compared, { relation: { kind: 'payable', id: partly.payable }, ...CASH, ...extra })],
+    { areas: [...AREAS, 'account'], accounts: [{ code: 'store_cash', sheet: balanceNow + explained, app: balanceNow, explained, balancedThrough: c.prev }] })));
+  assert.deepEqual(await send(-3000, due), [['created', null]]);
+  for (const wrong of [-9000, -36000, -30000, 3000, 0]) assert.deepEqual((await send(wrong, due)).at(-1), ['held', 'explained'], String(wrong));
+  assert.deepEqual((await send(-3000, { amount: both(36000), paymentStatus: { sheet: 'paid', app: 'partial' } })).at(-1), ['held', 'effect_unknown'], 'the sheet status changed without a sheet change');
+  assert.deepEqual((await send(-3000, due, cash, { sheetAccount: undefined })).at(-1), ['held', 'effect_unknown']);
+  // One payment for two purchases, each line with its own part.
+  await payment(db, 9802, { payables: { [whole.payable]: 200000, [open.payable]: 100000 }, date: c.d });
+  assert.deepEqual(await effect(whole.payable, { amount: both(200000), paymentStatus: { sheet: 'partial', app: 'paid' }, allocation: { sheet: 150000, app: 200000 } }), { store_cash: 50000 });
+  assert.deepEqual(await effect(open.payable, { amount: both(300000), paymentStatus: both('partial'), allocation: { sheet: 110000, app: 100000 } }), { store_cash: -10000 });
+  // A payment after the period, and an allocation that moved no money: not decided.
+  await payment(db, 9803, { payables: { [open.payable]: 50000 }, date: new Date(Date.parse(c.d) + 86400000).toISOString().slice(0, 10) });
+  assert.equal(await effect(open.payable, { amount: both(300000), paymentStatus: both('partial'), allocation: { sheet: 160000, app: 150000 } }), undefined);
+  await entry(db, 9804, { source: 'ledger_correction', amount: 1000, sign: -1, date: c.d });
+  await db.exec(`insert into ledger_payable_allocations(payable_id,payment_transaction_id,allocated_amount) values (${partly.payable},9804,1000)`);
+  assert.equal(await effect(partly.payable, { ...due, allocation: { sheet: 30000, app: 28000 } }), undefined, 'non-cash allocation');
+  await cancel(db, 9804);
+  // Direct money on top of a debt.
+  await entry(db, 9805, { source: 'ledger_correction', of: partly.tx, amount: 500, date: c.d, accounts: { store_cash: -500 } });
+  assert.equal(await effect(partly.payable, { ...due, amount: both(36500) }), undefined, 'mixed');
+});
+
 scenario('never retroactive: OFF, switched ON later, before the start; a proven later change and a recurrence are new', { enabled: false }, async (db, c) => {
   const unposted = { amount: { sheet: 350000, app: null } }, item = (name, extra) => mismatch(c, 'expense', unposted, { ...CASH, sourceKey: key(name), ...extra });
   assert.deepEqual(statuses(await publish(db, run(c, 60, [item('known-while-off')]))), ['disabled']);

@@ -79,8 +79,19 @@
 | | 시트 값이 바뀌었으면 마지막 확인 이후의 `change`(kind `sheet`) 필요 | `sheet_change_unproven` |
 | 계좌 | APP 잔액이 장부 합계와 같아야 함 | `app_balance` |
 | | `explained` = 이 회차 거래가 그 계좌에 미치는 영향의 합 (계좌·부호·합계) | `explained` |
-| | 보류되었거나 금액·계좌를 모르는 거래가 있으면 판정하지 않음 | `effect_unknown` |
+| | 보류되었거나 실제 지급액·계좌를 확정할 수 없는 거래가 있으면 판정하지 않음 | `effect_unknown` |
 | 자동 기표 | 요청이 실제로 기표되었거나 해당 전표가 이미 있음 | `attempt_succeeded` |
+
+매입 채무(`inventory_log`, `payable`)의 `amount`는 원금이지 지급액이 아니다. 계좌 영향은 실제 지급액으로만 계산한다.
+
+- APP 쪽: 확정된 지급 배분과 그 지급의 자금 이동. 둘의 합이 다르거나(비현금 배분) 직접 지출이 섞여 있으면 `effect_unknown`.
+- 시트 쪽: `allocation.sheet`. 없으면 `paymentStatus.sheet = paid`일 때만 원금 전액. `partial`인데 `allocation`이 없거나 상태와 금액이
+  모순되면 `effect_unknown`. 계좌는 `account` 또는 `sheetAccount`로 적는다.
+- 지급 전표 자체(`ledger_transaction`)를 가리키면 `amount`가 곧 지급액이다. APP에 없는 거래의 `amount.sheet`는 `sheetAccount`에서 실제 나간(들어온) 금액이다.
+- 회차 종료일 뒤의 지급이 포함된 거래도 판정하지 않는다.
+
+예: 원금 36,000₫, APP 지급 27,000₫, 시트 지급 30,000₫ → `amount` 36,000/36,000, `paymentStatus` partial/partial,
+`allocation` 30,000/27,000, `sheetAccount` store_cash → 계좌 영향 −3,000₫.
 
 불완전 회차는 열린 사건에 자동 기표 상태만 더한다. 기존 금액·전표·계좌 근거는 바꾸지 않는다.
 
