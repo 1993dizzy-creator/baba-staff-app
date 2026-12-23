@@ -76,12 +76,21 @@ function ReservationsContent() {
   const allItems = currentData?.items ?? [];
   const shown = allItems.filter(r => tab !== "schedule" || (day ? r.businessDate === day : r.businessDate.startsWith(month)));
   return <main className={styles.page} lang={lang}>
-    <header className={styles.pageHeader}><div><p className={styles.eyebrow}>{today} · {t.businessDay}</p><h1>{t.title}</h1></div>
+    <header className={styles.pageHeader}><div><h1>{t.title}</h1><p className={styles.businessDay}><time dateTime={today}>{today}</time> · {t.businessDay}</p></div>
       <button className={styles.primary} disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>{t.create}</button></header>
-    <div className={styles.summary} aria-label={t.title}>{(["total", "pending", "guests"] as const).map(key => <div key={key}><span>{t[key]}</span><strong>{currentData?.summary[key] ?? "—"}</strong></div>)}</div>
-    <p className={styles.muted}>{t.zoneHint}<br />{t.activeGuests}</p>
     <nav className={styles.tabs} aria-label={t.title}>{(["today", "inbox", "schedule"] as const).map(key => <button key={key} aria-current={tab === key ? "page" : undefined}
       disabled={busy} onClick={() => { setTab(key); setDay(null); }}>{t[key]}</button>)}</nav>
+    {tab === "today" ? <>
+      <div className={styles.overviewBar}>
+        <dl className={styles.summary}>{(["total", "pending", "guests"] as const).map(key => <div key={key}><dt>{t[key]}</dt><dd>{currentData?.summary[key] ?? "—"}</dd></div>)}</dl>
+        <button className={styles.refresh} type="button" aria-label={t.refresh} title={t.refresh} disabled={loading || busy} onClick={() => void load()}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 6.1a8 8 0 0 1 13.9 3.4M17.9 17.9A8 8 0 0 1 4 14.5" />
+          </svg>
+        </button>
+      </div>
+      <p className={styles.muted}>{t.activeGuests}</p>
+    </> : null}
     {error ? <p role="alert" className={styles.error}>{error} <button disabled={loading} onClick={() => void load()}>{t.retry}</button></p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
     {expiredToday && !loading && !error ? <p role="status">{tablesHomeText[lang].reservationsStale}</p> : null}
@@ -100,13 +109,13 @@ function ReservationsContent() {
             const items = allItems.filter(r => r.businessDate === date);
             return <button key={date} className={styles.day} data-outside={!date.startsWith(month)} aria-pressed={day === date}
               aria-label={`${date} · ${items.length} ${t.total}`} onClick={() => setDay(date)}><span>{Number(date.slice(8))}</span>
-              {items.length ? <strong>{items.length}</strong> : <small>·</small>}</button>;
+              {items.length ? <strong>{items.length}</strong> : null}</button>;
           })}</div>{day ? <div className={styles.daySelection}><strong>{day} · {t.businessDay}</strong><button onClick={() => setDay(null)}>{t.clearDay}</button></div> : null}</> : null}
-      </section> : <div className={styles.toolbar}><h2>{t.today}</h2><button disabled={loading || busy} onClick={() => void load()}>{t.refresh}</button></div>}
+      </section> : null}
       {currentData && !shown.length && !error ? <p className={styles.empty}>{t.empty}</p> : null}
       {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
     </>}
-    <p className={styles.planNote}>{t.planHint}</p>
+    <footer className={styles.planNote}><p>{t.zoneHint}</p><p>{t.planHint}</p></footer>
     {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? modal.sourceInboxId ?? "manual"} t={t} tables={data.tables} today={today}
       existing={modal.existing} sourceInboxId={modal.sourceInboxId} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized}
       onSaved={(id, partial) => { setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange(); }} /> : null}

@@ -61,11 +61,11 @@ export default function ReservationInbox({ t, lang, today, allowed, refreshKey, 
     {truncated ? <p role="status">{t.limited}</p> : null}
     {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}</p> : null}
     <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy} onClick={() => void open(i.id)}>
-      <strong>{t.inboxId} #{i.id}</strong><span className={styles.badge}>{t.inboxStates[i.status]}</span><span>{stamp(i.receivedAt, lang)}</span>
+      <strong>{t.inboxId} #{i.id}</strong><span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span><span className={styles.inboxTime}>{stamp(i.receivedAt, lang)}</span>
       {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
     {item && detail ? <ReservationDialog title={`${t.inboxId} #${item.id}`} closeLabel={t.close} busy={busy} onClose={() => { setDetail(null); setError(""); }}>
       {error ? <p role="alert" className={styles.error}>{error}</p> : null}
-      <span className={styles.badge}>{t.inboxStates[item.status]}</span>
+      <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span>
       <dl className={styles.facts}><div><dt>{t.received}</dt><dd>{stamp(item.receivedAt, lang)}</dd></div>
         <div><dt>{t.messageAt}</dt><dd>{stamp(item.messageAt, lang)}</dd></div><div><dt>{t.sender}</dt><dd>{item.senderName ?? "—"}</dd></div>
         <div><dt>{t.deliveries}</dt><dd>{item.deliveryCount}</dd></div><div><dt>{t.reprocessCount}</dt><dd>{item.reprocessCount}</dd></div></dl>
