@@ -1,7 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { usePathname } from "next/navigation";
+import SubNav from "@/components/SubNav";
 import { useLanguage } from "@/lib/language-context";
 import { tablesNavigationText } from "@/lib/text/tables-navigation";
 import { TablesReadProvider } from "./TablesReadProvider";
@@ -16,12 +16,16 @@ export default function TablesLayout({ children }: { children: React.ReactNode }
     { href: "/tables/reservations", label: t.reservations },
     { href: "/tables/kitchen", label: t.kitchen },
     { href: "/tables/bar", label: "BAR" },
-  ];
+  ].map(tab => ({
+    ...tab,
+    active: pathname === tab.href,
+    prefetch: false,
+    ariaCurrent: pathname === tab.href ? "page" as const : undefined,
+  }));
 
   const content = <>
     <nav className={styles.navigation} aria-label={t.mainNavigation}>
-      {tabs.map(({ href, label }) => <Link key={href} href={href} prefetch={false}
-        aria-current={pathname === href ? "page" : undefined} className={styles.tab}>{label}</Link>)}
+      <SubNav tabs={tabs} />
     </nav>
     {pathname === "/tables" ? <div className={styles.canvas}>{children}</div> : children}
   </>;
