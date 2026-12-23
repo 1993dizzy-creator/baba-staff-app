@@ -220,8 +220,16 @@ export default function TablesPage() {
   };
   const areaName = (key: string) => key === "bar" ? t.bar : key === "floor1" ? t.floor1 : key === "floor2" ? t.floor2 : key.replace(/^other:/, "");
   const areas = ["bar", "floor1", "floor2", ...new Set(data?.tables.filter(item => item.area.startsWith("other:")).map(item => item.area) ?? [])];
+  const unknownTables = data?.tables.filter(item => item.state === "unknown") ?? [];
+  // A successful collection can report evidence_conflict solely because these tiles await payment.
+  const paymentPendingOnly = data?.snapshotStatus === "ok" && health === "evidence_conflict"
+    && data.collection?.hasSuccess === true && data.collection.normalWaiting === false
+    && data.summary.occupiedPartial === true && data.summary.paidCumulativeEvidence?.status === "ok"
+    && data.unlinked?.length === 0 && data.unlinkedReceiptCount === 0
+    && unknownTables.length > 0 && unknownTables.length === data.summary.unknown
+    && unknownTables.every(item => item.paymentPending === true);
   const diagnostic = data ? data.catalogStatus !== "ok" ? t.unavailable
-    : collectionWarning ? collectionWarning
+    : paymentPendingOnly ? null : collectionWarning ? collectionWarning
     : data.snapshotStatus === "waiting" ? normalWaiting ? waitingMessage : t.waiting
     : data.snapshotStatus !== "ok" ? t.unavailable
     : data.summary.unknown > 0 || data.unlinkedReceiptCount > 0 || data.summary.occupiedPartial ? t.partial : null : null;
