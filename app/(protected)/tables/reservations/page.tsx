@@ -76,20 +76,26 @@ function ReservationsContent() {
   const allItems = currentData?.items ?? [];
   const shown = allItems.filter(r => tab !== "schedule" || (day ? r.businessDate === day : r.businessDate.startsWith(month)));
   return <main className={styles.page} lang={lang}>
-    <header className={styles.pageHeader}><div><h1>{t.title}</h1><p className={styles.businessDay}><time dateTime={today}>{today}</time> · {t.businessDay}</p></div>
-      <button className={styles.primary} disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>{t.create}</button></header>
+    <h1 className={styles.srOnly}>{t.title}</h1>
     <nav className={styles.tabs} aria-label={t.title}>{(["today", "inbox", "schedule"] as const).map(key => <button key={key} aria-current={tab === key ? "page" : undefined}
       disabled={busy} onClick={() => { setTab(key); setDay(null); }}>{t[key]}</button>)}</nav>
+    <header className={styles.pageHeader}><p className={styles.businessDay}><time dateTime={today}>{today}</time> · {t.businessDay}</p>
+      <button className={styles.primary} disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>{t.create}</button></header>
     {tab === "today" ? <>
       <div className={styles.overviewBar}>
-        <dl className={styles.summary}>{(["total", "pending", "guests"] as const).map(key => <div key={key}><dt>{t[key]}</dt><dd>{currentData?.summary[key] ?? "—"}</dd></div>)}</dl>
+        <dl className={styles.summary}>{(["total", "pending", "guests"] as const).map(key => <div key={key}>
+          <dt>{key === "total" ? t.summaryTotal : t[key]}</dt>
+          <dd aria-describedby={key === "guests" ? "reservation-guest-count" : undefined}>
+            {currentData ? `${currentData.summary[key]}${t.summaryUnits[key]}` : "—"}
+          </dd>
+        </div>)}</dl>
         <button className={styles.refresh} type="button" aria-label={t.refresh} title={t.refresh} disabled={loading || busy} onClick={() => void load()}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 6.1a8 8 0 0 1 13.9 3.4M17.9 17.9A8 8 0 0 1 4 14.5" />
           </svg>
         </button>
       </div>
-      <p className={styles.muted}>{t.activeGuests}</p>
+      <p id="reservation-guest-count" className={styles.srOnly}>{t.activeGuests}</p>
     </> : null}
     {error ? <p role="alert" className={styles.error}>{error} <button disabled={loading} onClick={() => void load()}>{t.retry}</button></p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
@@ -103,7 +109,7 @@ function ReservationsContent() {
             {reservationStatuses.map(s => <option key={s} value={s}>{t.states[s]}</option>)}</select></label>
           <div className={styles.segment}><button aria-pressed={view === "calendar"} onClick={() => setView("calendar")}>{t.calendar}</button>
             <button aria-pressed={view === "list"} onClick={() => setView("list")}>{t.list}</button></div></div>
-        {view === "calendar" ? <><p className={styles.muted}>{t.selectDay}</p><div className={styles.calendar}>
+        {view === "calendar" ? <><p className={styles.muted}>{t.selectDay} · {t.bookingDayCutoff}</p><div className={styles.calendar}>
           {t.weekdays.map(s => <span key={s} className={styles.weekday}>{s}</span>)}
           {calendarWindow.days.map(date => {
             const items = allItems.filter(r => r.businessDate === date);
@@ -112,10 +118,11 @@ function ReservationsContent() {
               {items.length ? <strong>{items.length}</strong> : null}</button>;
           })}</div>{day ? <div className={styles.daySelection}><strong>{day} · {t.businessDay}</strong><button onClick={() => setDay(null)}>{t.clearDay}</button></div> : null}</> : null}
       </section> : null}
-      {currentData && !shown.length && !error ? <p className={styles.empty}>{t.empty}</p> : null}
+      {currentData && !shown.length && !error ? <p className={tab === "today" ? styles.todayEmpty : styles.empty}>
+        {tab === "today" ? t.todayEmpty : t.empty}
+      </p> : null}
       {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
     </>}
-    <footer className={styles.planNote}><p>{t.zoneHint}</p><p>{t.planHint}</p></footer>
     {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? modal.sourceInboxId ?? "manual"} t={t} tables={data.tables} today={today}
       existing={modal.existing} sourceInboxId={modal.sourceInboxId} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized}
       onSaved={(id, partial) => { setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange(); }} /> : null}
