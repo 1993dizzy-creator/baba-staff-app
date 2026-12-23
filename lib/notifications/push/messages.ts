@@ -35,12 +35,12 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
   },
   // 09-EXPANSION.
   "attendance.early_leave_review": {
-    ko: { name: "조퇴 검토", body: "검토가 필요한 조퇴 기록을 확인해 주세요." },
-    vi: { name: "Xem xét về sớm", body: "Vui lòng kiểm tra lượt về sớm cần xem xét." },
+    ko: { name: "조퇴 판정 검토", body: "검토가 필요한 조퇴 기록을 확인해 주세요." },
+    vi: { name: "Xét duyệt về sớm", body: "Vui lòng kiểm tra lượt về sớm cần xem xét." },
   },
   "attendance.missing_checkout": {
-    ko: { name: "미퇴근", body: "퇴근 기록이 없는 근무를 확인해 주세요." },
-    vi: { name: "Chưa chấm công ra", body: "Vui lòng kiểm tra ca làm chưa có giờ ra." },
+    ko: { name: "미퇴근 확인", body: "퇴근 기록이 없는 근무를 확인해 주세요." },
+    vi: { name: "Xác nhận thiếu giờ ra", body: "Vui lòng kiểm tra ca làm chưa có giờ ra." },
   },
   "ledger.inventory_purchase_review": {
     ko: { name: "장부 검토 필요", body: "확인이 필요한 장부 항목이 있습니다." },

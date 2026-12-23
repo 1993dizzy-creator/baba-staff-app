@@ -171,6 +171,25 @@ export async function syncTargets(targets: WorkTargets[], tally: Tally, remainin
   }
 }
 
+/**
+ * 10D: the one subject an administrator just handled from the notification center, decided before the answer
+ * so the card and the badge are current at the next read. Best effort: on busy, timeout or a missing DB the
+ * group sweep of the same write (after the response) decides it. Never fails the saved attendance change.
+ */
+export async function syncWorkSubject(type: (typeof WORK_GROUPS)["attendance"][number], subject: number): Promise<boolean> {
+  if (!isId(subject) || Date.now() < missingUntil) return false;
+  try {
+    const { data, error } = await supabaseServer.rpc("notification_work_sync_v1", { p_type: type, p_subject: subject })
+      .abortSignal(AbortSignal.timeout(WORK_SYNC_LIMITS.syncTimeoutMs));
+    if (error) { console.warn("[WORK_NOTIFICATION_SUBJECT]", { code: error.code }); return false; }
+    return data?.status === "ok" && Array.isArray(data.results)
+      && data.results.every((entry: { status?: unknown }) => entry.status !== "retry" && entry.status !== "unknown");
+  } catch (caught) {
+    console.warn("[WORK_NOTIFICATION_SUBJECT]", { name: (caught as Error)?.name });
+    return false;
+  }
+}
+
 async function releaseGroup(types: readonly string[], lease: string, remaining: () => number): Promise<boolean> {
   try {
     // Only this run's lease: after expiry another run may hold the group, and its lease stays.

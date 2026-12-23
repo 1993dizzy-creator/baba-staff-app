@@ -101,10 +101,15 @@ test('the summarized wording is the wording the SQL writers actually store (KO a
 test('09-EXPANSION work types: area label + key fact; fixed instruction line dropped; other wording falls back', () => {
   assert.deepEqual(both(item('attendance.early_leave_review', '조퇴 검토', 'Xem xét về sớm',
     'Khoi · 2026-12-20 · 45분\n조퇴 기록을 검토해 주세요.', 'Khoi · 2026-12-20 · 45 phút\nVui lòng xem xét lượt về sớm.')), [
-    ['근태 - 조퇴 검토', 'Khoi · 26-12-20 · 45분', true], ['Chấm công - Xem xét về sớm', 'Khoi · 20/12/2026 · 45 phút', true]]);
+    ['근태 - 조퇴 판정 검토', 'Khoi · 26-12-20 · 45분', true], ['Chấm công - Xét duyệt về sớm', 'Khoi · 20/12/2026 · 45 phút', true]]);
+  // 10D: an open card shows the current minutes on its buttons; a resolved one keeps the stored minutes.
+  const early = status => ({ ...item('attendance.early_leave_review', '조퇴 검토', 'Xem xét về sớm',
+    'Khoi · 2026-12-20 · 45분\n조퇴 기록을 검토해 주세요.', 'Khoi · 2026-12-20 · 45 phút\nVui lòng xem xét lượt về sớm.'), status });
+  assert.deepEqual(both(early('open')).map(c => c[1]), ['Khoi · 26-12-20', 'Khoi · 20/12/2026']);
+  assert.deepEqual(both(early('resolved')).map(c => c[1]), ['Khoi · 26-12-20 · 45분', 'Khoi · 20/12/2026 · 45 phút']);
   assert.deepEqual(both(item('attendance.missing_checkout', '미퇴근', 'Chưa chấm công ra',
     'Khoi · 2026-12-20\n퇴근 기록을 확인해 주세요.', 'Khoi · 2026-12-20\nVui lòng kiểm tra giờ ra.')), [
-    ['근태 - 미퇴근', 'Khoi · 26-12-20', true], ['Chấm công - Chưa chấm công ra', 'Khoi · 20/12/2026', true]]);
+    ['근태 - 미퇴근 확인', 'Khoi · 26-12-20', true], ['Chấm công - Xác nhận thiếu giờ ra', 'Khoi · 20/12/2026', true]]);
   assert.deepEqual(both(item('ledger.inventory_purchase_pending', '입고 확정대기', 'Phiếu nhập chờ xác nhận',
     '맥주 · 2026-12-19\n장부내역에서 입고를 확정해 주세요.', 'Bia · 2026-12-19\nVui lòng xác nhận phiếu nhập trong sổ.')), [
     ['장부 - 입고 확정대기', '맥주 · 26-12-19', true], ['Sổ sách - Phiếu nhập chờ xác nhận', 'Bia · 19/12/2026', true]]);

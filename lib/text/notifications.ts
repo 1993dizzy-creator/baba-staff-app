@@ -100,6 +100,34 @@ export const notificationText = {
   },
 } as const;
 
+/** 10D: attendance decisions on the notification card (existing judgement and correction). */
+export const attendanceReviewText = {
+  ko: {
+    staffCheckOut: "직원 퇴근시간", averageCheckOut: "전체 평균 퇴근시간",
+    averagePending: (count: number) => `미퇴근 ${count}명 · 미확정`, averageSelf: "본인 기록만 있음",
+    useRaw: "일반 조퇴", useEffective: "전체 조기퇴근", deduct: (minutes: number) => `${minutes}분 차감`,
+    checkIn: "출근시간", checkOutRecord: "퇴근기록", notRecorded: "미기록", plannedCheckOut: "정정 예정시간",
+    correctCheckOut: "퇴근시간 정정", confirmCheckOut: (time: string) => `퇴근시간을 ${time}으로 정정하시겠습니까?`,
+    working: "처리 중…", loading: "근태 정보를 불러오는 중…", loadFailed: "근태 정보를 불러오지 못했습니다.", retry: "다시 조회",
+    nothing: "처리할 내용이 없습니다. 이미 처리되었거나 근태 기록이 변경되었습니다.",
+    manualOnly: "자동 정정할 수 없는 기록입니다. 근태 화면에서 확인해주세요.",
+    saved: "처리되었습니다.", refused: "처리하지 못했습니다. 최신 값을 확인해주세요.",
+    unknown: "처리 결과를 확인하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해주세요.",
+  },
+  vi: {
+    staffCheckOut: "Giờ ra của nhân viên", averageCheckOut: "Giờ ra TB toàn bộ",
+    averagePending: (count: number) => `${count} người chưa ra · tạm tính`, averageSelf: "Chỉ có giờ của người này",
+    useRaw: "Về sớm cá nhân", useEffective: "Cả quán về sớm", deduct: (minutes: number) => `Trừ ${minutes} phút`,
+    checkIn: "Giờ vào", checkOutRecord: "Giờ ra", notRecorded: "Chưa ghi nhận", plannedCheckOut: "Giờ ra sẽ ghi",
+    correctCheckOut: "Điều chỉnh giờ ra", confirmCheckOut: (time: string) => `Điều chỉnh giờ ra thành ${time}?`,
+    working: "Đang xử lý…", loading: "Đang tải dữ liệu chấm công…", loadFailed: "Không tải được dữ liệu chấm công.", retry: "Thử lại",
+    nothing: "Không còn mục cần xử lý. Đã được xử lý hoặc dữ liệu chấm công đã thay đổi.",
+    manualOnly: "Không thể tự điều chỉnh bản ghi này. Vui lòng kiểm tra ở màn hình chấm công.",
+    saved: "Đã xử lý.", refused: "Không xử lý được. Vui lòng kiểm tra giá trị mới nhất.",
+    unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
+  },
+} as const;
+
 export const notificationSettingsText = {
   ko: {
     tab: "알림설정",
@@ -112,8 +140,8 @@ export const notificationSettingsText = {
       "inventory.pos_deduction_pending": "POS 재고 미차감",
       "ledger.inventory_projection_failed": "입고 장부 반영 실패",
       "ledger.reserve_allocation_pending": "준비금 확정대기",
-      "attendance.early_leave_review": "조퇴 검토",
-      "attendance.missing_checkout": "미퇴근",
+      "attendance.early_leave_review": "조퇴 판정 검토",
+      "attendance.missing_checkout": "미퇴근 확인",
       "ledger.inventory_purchase_pending": "입고 확정대기",
       "ledger.inventory_purchase_review": "장부 검토 필요",
       "inventory.low_stock": "재고 부족",
@@ -233,8 +261,8 @@ export const notificationSettingsText = {
       "inventory.pos_deduction_pending": "POS chưa trừ kho",
       "ledger.inventory_projection_failed": "Lỗi ghi sổ nhập kho",
       "ledger.reserve_allocation_pending": "Khoản dự phòng chờ xác nhận",
-      "attendance.early_leave_review": "Xem xét về sớm",
-      "attendance.missing_checkout": "Chưa chấm công ra",
+      "attendance.early_leave_review": "Xét duyệt về sớm",
+      "attendance.missing_checkout": "Xác nhận thiếu giờ ra",
       "ledger.inventory_purchase_pending": "Phiếu nhập chờ xác nhận",
       "ledger.inventory_purchase_review": "Cần kiểm tra sổ sách",
       "inventory.low_stock": "Tồn kho thấp",

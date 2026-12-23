@@ -5,12 +5,14 @@ import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
+import { AttendanceReviewPanel, useAttendanceReviews } from "@/components/notifications/AttendanceReviewPanel";
 import PushWorkIcon from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { notificationHubText, notificationText } from "@/lib/text/notifications";
 import { notificationCardText } from "@/lib/notifications/card";
+import { reviewSubject } from "@/lib/notifications/attendance-review";
 import {
   isSafeInternalHref,
   type NotificationFilter,
@@ -161,6 +163,8 @@ function NotificationHistory() {
   const itemsRef = useRef<NotificationItem[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
   const summary = useSyncExternalStore(subscribeNotificationSummary, getNotificationSummary, getServerNotificationSummary);
+
+  const attendance = useAttendanceReviews(items, summary.tick, lang);
 
   useEffect(() => {
     mounted.current = true;
@@ -327,7 +331,7 @@ function NotificationHistory() {
               aria-busy={refreshing}
               title={refreshing ? t.loading : t.refresh}
               disabled={refreshing || busyId !== null}
-              onClick={() => void refreshNotificationSummary("manual")}
+              onClick={() => { attendance.reload(); void refreshNotificationSummary("manual"); }}
             />
           ) : null}
         </div>
@@ -369,11 +373,12 @@ function NotificationHistory() {
             const card = notificationCardText(item, lang);
             const canOpen = isSafeInternalHref(item.href);
             const resolved = item.status === "resolved";
+            const direct = reviewSubject(item) !== null;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
               <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
-                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null) }}>
+                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(direct ? styles.cardDirect : null) }}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
                     <PushWorkIcon code={item.typeCode} color={tone.color} />
@@ -396,6 +401,7 @@ function NotificationHistory() {
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
+                {direct ? <AttendanceReviewPanel item={item} lang={lang} state={attendance} /> : null}
               </li>
             );
           })}
@@ -441,6 +447,8 @@ const styles = {
     background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, overflowWrap: "anywhere",
   },
   cardResolved: { background: "#f8fafc" },
+  // 10D: the attendance decision sits under the same slim card row.
+  cardDirect: { flexWrap: "wrap" },
   side: { flex: "none", width: 44, display: "flex", flexDirection: "column", alignItems: "center", gap: 2 },
   icon: {
     flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center",

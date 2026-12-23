@@ -7,7 +7,7 @@
 
 export type CardLang = "ko" | "vi";
 export type NotificationCardText = { label: string; detail: string | null; summarized: boolean };
-type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null };
+type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -18,8 +18,8 @@ const LABELS = {
   pos: { ko: "재고 - POS 미차감", vi: "Tồn kho - POS chưa trừ kho" },
   projection: { ko: "장부 - 입고 반영 실패", vi: "Sổ sách - Ghi sổ phiếu nhập thất bại" },
   reserve: { ko: "장부 - 준비금 확정대기", vi: "Sổ sách - Dự phòng chờ xác nhận" },
-  earlyLeave: { ko: "근태 - 조퇴 검토", vi: "Chấm công - Xem xét về sớm" },
-  missingCheckout: { ko: "근태 - 미퇴근", vi: "Chấm công - Chưa chấm công ra" },
+  earlyLeave: { ko: "근태 - 조퇴 판정 검토", vi: "Chấm công - Xét duyệt về sớm" },
+  missingCheckout: { ko: "근태 - 미퇴근 확인", vi: "Chấm công - Xác nhận thiếu giờ ra" },
   purchasePending: { ko: "장부 - 입고 확정대기", vi: "Sổ sách - Phiếu nhập chờ xác nhận" },
   ledgerReview: { ko: "장부 검토 필요", vi: "Cần kiểm tra sổ sách" },
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
@@ -112,7 +112,9 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     // Display order only, like the leave card: KO YY-MM-DD, VI DD/MM/YYYY.
     // A missing date ("-") keeps the line as written.
     const match = work.dated ? WORK_DATE.exec(lines[0]) : null;
-    const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${match[5]}` : lines[0];
+    // 10D: an open early-leave card shows the current minutes on its decision buttons, not the stored ones.
+    const suffix = item.typeCode === "attendance.early_leave_review" && item.status === "open" ? "" : match?.[5] ?? "";
+    const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${suffix}` : lines[0];
     return { label: LABELS[work.label][lang], detail };
   }
   switch (item.typeCode) {

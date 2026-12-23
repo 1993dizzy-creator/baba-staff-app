@@ -30,11 +30,11 @@ const EXPECTED = {
     vi: ['Kiểm tra chốt ngày', 'Vui lòng kiểm tra tình trạng chốt ngày.'] },
   // 09-EXPANSION / -REFINE: the POS unpaid type is retired, both supplier types are push-capable.
   'attendance.early_leave_review': {
-    ko: ['조퇴 검토', '검토가 필요한 조퇴 기록을 확인해 주세요.'],
-    vi: ['Xem xét về sớm', 'Vui lòng kiểm tra lượt về sớm cần xem xét.'] },
+    ko: ['조퇴 판정 검토', '검토가 필요한 조퇴 기록을 확인해 주세요.'],
+    vi: ['Xét duyệt về sớm', 'Vui lòng kiểm tra lượt về sớm cần xem xét.'] },
   'attendance.missing_checkout': {
-    ko: ['미퇴근', '퇴근 기록이 없는 근무를 확인해 주세요.'],
-    vi: ['Chưa chấm công ra', 'Vui lòng kiểm tra ca làm chưa có giờ ra.'] },
+    ko: ['미퇴근 확인', '퇴근 기록이 없는 근무를 확인해 주세요.'],
+    vi: ['Xác nhận thiếu giờ ra', 'Vui lòng kiểm tra ca làm chưa có giờ ra.'] },
   'ledger.inventory_purchase_review': {
     ko: ['장부 검토 필요', '확인이 필요한 장부 항목이 있습니다.'],
     vi: ['Cần kiểm tra sổ sách', 'Có mục sổ sách cần kiểm tra.'] },

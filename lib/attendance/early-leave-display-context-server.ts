@@ -8,7 +8,10 @@ import {
   type EarlyLeaveDisplayContext,
 } from "./early-leave-display-context";
 
-export async function loadEarlyLeaveDisplayContexts(targets: readonly EarlyLeaveDisplayTarget[]): Promise<Map<number, EarlyLeaveDisplayContext>> {
+export async function loadEarlyLeaveDisplayContexts(
+  targets: readonly EarlyLeaveDisplayTarget[],
+  openRecords: readonly { user_id: number; work_date: string }[] = [],
+): Promise<Map<number, EarlyLeaveDisplayContext>> {
   if (targets.length === 0) return new Map();
   const dates = [...new Set(targets.map((record) => record.work_date))].sort();
   const firstDate = dates[0];
@@ -37,5 +40,5 @@ export async function loadEarlyLeaveDisplayContexts(targets: readonly EarlyLeave
     readAll<EarlyLeaveDisplayAttendance>(attendanceQuery),
     readAll<EarlyLeaveDisplaySchedule>(scheduleQuery),
   ]);
-  return buildEarlyLeaveDisplayContexts(targets, attendance, schedules);
+  return buildEarlyLeaveDisplayContexts(targets, attendance, schedules, openRecords);
 }

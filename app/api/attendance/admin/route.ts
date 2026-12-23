@@ -35,7 +35,8 @@ import {
   getAttendanceTrackingDisabledMessage,
   isAttendanceTrackingUser,
 } from "@/lib/attendance/tracking-policy";
-import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
+import { scheduleWorkNotificationSweep, syncWorkSubject } from "@/lib/notifications/work";
+import { matchesExpectedReview } from "@/lib/attendance/expected-review";
 
 type Action =
   | "force_check_in"
@@ -80,6 +81,13 @@ function leaveStateConflict(lang: "ko" | "vi") {
   return NextResponse.json({
     ok: false, code: "LEAVE_REQUEST_STATE_CHANGED", message: leaveStateChangedMessage[lang === "vi" ? "vi" : "ko"],
   }, { status: 409 });
+}
+
+/** 10D: what the administrator saw is no longer the current record or policy. Nothing is saved. */
+function reviewChanged(lang: "ko" | "vi") {
+  return NextResponse.json({ ok: false, code: "REVIEW_CHANGED", message: lang === "vi"
+    ? "Dữ liệu chấm công đã thay đổi. Vui lòng kiểm tra lại giá trị mới nhất."
+    : "근태 기록이나 기준이 변경되었습니다. 최신 값을 다시 확인해주세요." }, { status: 409 });
 }
 
 function resolveReplacedPendingLeave(record: ObservedAttendance | null) {
@@ -202,7 +210,7 @@ export async function GET(req: Request) {
         admin_review_at: getAdminMissingCheckoutReviewAt(policy.effectiveStoreCloseAt),
       }));
 
-    const earlyLeaveDisplayContexts = await loadEarlyLeaveDisplayContexts(earlyLeaveReviews);
+    const earlyLeaveDisplayContexts = await loadEarlyLeaveDisplayContexts(earlyLeaveReviews, candidates ?? []);
     return NextResponse.json({
       ok: true,
       unresolvedOpenRecords: enrichedRecords,
@@ -249,6 +257,7 @@ async function handlePost(req: Request) {
       attendance_id,
       is_new,
       selection,
+      expected,
     }: {
       action?: Action;
       user_id?: string | number;
@@ -263,6 +272,8 @@ async function handlePost(req: Request) {
       attendance_id?: string | number;
       is_new?: boolean;
       selection?: unknown;
+      /** 10D: the values shown to the administrator. When sent, a difference refuses the change. */
+      expected?: unknown;
     } = body;
 
     const isNormalizeLateAction =
@@ -327,6 +338,10 @@ async function handlePost(req: Request) {
       const resolved = await resolveAttendanceRecordPolicy({userId: target.user_id, workDate: target.work_date,
         fallbackScheduledStartTime: targetUser.work_start_time, fallbackScheduledEndTime: targetUser.work_end_time,
         checkInAt: target.check_in_at, checkOutAt: target.check_out_at});
+      if (expected !== undefined && !matchesExpectedReview(expected, {
+        userId: Number(target.user_id), workDate: target.work_date, checkOutAt: target.check_out_at,
+        rawMinutes: resolved.rawEarlyLeaveMinutes, effectiveMinutes: resolved.effectiveEarlyLeaveMinutes,
+      })) return reviewChanged(lang);
       const {data: result, error: resolveError} = await supabaseServer.rpc("attendance_admin_resolve_early_leave_v1", {
         p_attendance_record_id: target.id, p_actor_user_id: auth.actor.id, p_selection: selection,
         p_expected_updated_at: target.updated_at, p_expected_check_in_at: target.check_in_at,
@@ -338,6 +353,7 @@ async function handlePost(req: Request) {
         message: result?.status === "payroll_paid_locked"
           ? (lang === "vi" ? "Không thể sửa chấm công đã thanh toán lương." : "급여 지급이 완료된 근태는 변경할 수 없습니다.")
           : (lang === "vi" ? "Dữ liệu đã thay đổi. Vui lòng tải lại." : "기록이나 정책이 변경되었습니다. 새로고침해주세요.")}, {status: result?.status === "forbidden" ? 403 : 409});
+      if (expected !== undefined) await syncWorkSubject("attendance.early_leave_review", Number(target.id));
       return NextResponse.json({ok: true, record: result.record});
     }
 
@@ -1384,6 +1400,11 @@ async function handlePost(req: Request) {
         }, { status: 409 });
       }
 
+      if (expected !== undefined && !matchesExpectedReview(expected, {
+        userId: Number(existing.user_id), workDate: existing.work_date,
+        checkInAt: existing.check_in_at, checkOutAt: autoCheckOutIso,
+      })) return reviewChanged(lang);
+
       if (
         new Date(autoCheckOutIso).getTime() <= new Date(existing.check_in_at).getTime()
       ) {
@@ -1437,7 +1458,7 @@ async function handlePost(req: Request) {
 
       // 다른 요청이 그 사이 이미 퇴근 처리를 완료했다면 check_out_at이 더 이상 null이 아니므로
       // 이 조건부 업데이트는 0건에 매치되어 중복 보정을 막는다.
-      const { data, error } = await supabaseServer
+      const closing = supabaseServer
         .from("attendance_records")
         .update({
           check_out_at: autoCheckOutIso,
@@ -1451,9 +1472,14 @@ async function handlePost(req: Request) {
         })
         .eq("id", existing.id)
         .is("check_out_at", null)
-        .neq("status", ATTENDANCE_STATUS.LEAVE)
-        .select(MUTATION_RECORD_FIELDS)
-        .maybeSingle();
+        .neq("status", ATTENDANCE_STATUS.LEAVE);
+      // 10D: also refuse if another administrator corrected this open record after it was read above.
+      if (expected !== undefined) {
+        closing.eq("check_in_at", existing.check_in_at);
+        if (existing.updated_at === null) closing.is("updated_at", null);
+        else closing.eq("updated_at", existing.updated_at);
+      }
+      const { data, error } = await closing.select(MUTATION_RECORD_FIELDS).maybeSingle();
 
       if (error) {
         return NextResponse.json(
@@ -1492,6 +1518,7 @@ async function handlePost(req: Request) {
         afterSnapshot: data,
         reason: null,
       });
+      if (expected !== undefined) await syncWorkSubject("attendance.missing_checkout", Number(data.id));
 
       return NextResponse.json({ ok: true, record: data });
     }

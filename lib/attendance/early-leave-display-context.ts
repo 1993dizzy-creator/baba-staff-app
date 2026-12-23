@@ -7,6 +7,11 @@ export type EarlyLeaveDisplayContext = {
   actualCheckOutAt: string | null;
   peerAverageCheckOutAt: string | null;
   peerCount: number;
+  /** Every employee with a check-out that business day (any schedule, the reviewed employee included). */
+  storeAverageCheckOutAt: string | null;
+  storeCheckOutCount: number;
+  /** Employees still without a check-out that business day: above 0 the store average is not final. */
+  storeOpenCount: number;
 };
 
 export type EarlyLeaveDisplayTarget = { id: number; user_id: number; work_date: string };
@@ -24,6 +29,7 @@ export function buildEarlyLeaveDisplayContexts(
   targets: readonly EarlyLeaveDisplayTarget[],
   attendance: readonly EarlyLeaveDisplayAttendance[],
   schedules: readonly EarlyLeaveDisplaySchedule[],
+  openRecords: readonly { user_id: number; work_date: string }[] = [],
 ): Map<number, EarlyLeaveDisplayContext> {
   const schedulesByUser = new Map<number, EarlyLeaveDisplaySchedule[]>();
   for (const schedule of schedules) {
@@ -51,17 +57,25 @@ export function buildEarlyLeaveDisplayContexts(
   };
   const groupKey = (date: string, schedule: { start: string; end: string }) => `${date}:${schedule.start}:${schedule.end}`;
   const groups = new Map<string, { sum: number; byUser: Map<number, number> }>();
+  const storeDays = new Map<string, Map<number, number>>();
+  const openDays = new Map<string, Set<number>>();
+  for (const record of openRecords) {
+    openDays.set(record.work_date, (openDays.get(record.work_date) ?? new Set<number>()).add(record.user_id));
+  }
   const recordsById = new Map(attendance.map((record) => [record.id, record]));
   for (const record of attendance) {
     if (record.status === "leave" || !record.check_out_at) continue;
     const checkout = new Date(record.check_out_at).getTime();
     if (!Number.isFinite(checkout)) continue;
+    // One contribution per employee, including if an input accidentally contains duplicates.
+    const offset = checkout - originFor(record.work_date);
+    if (record.status !== "unauthorized_absence") {
+      storeDays.set(record.work_date, (storeDays.get(record.work_date) ?? new Map<number, number>()).set(record.user_id, offset));
+    }
     const schedule = resolveSchedule(record.user_id, record.work_date);
     if (!schedule) continue;
     const key = groupKey(record.work_date, schedule);
     const group = groups.get(key) ?? { sum: 0, byUser: new Map<number, number>() };
-    // One contribution per employee, including if an input accidentally contains duplicates.
-    const offset = checkout - originFor(record.work_date);
     group.sum += offset - (group.byUser.get(record.user_id) ?? 0);
     group.byUser.set(record.user_id, offset);
     groups.set(key, group);
@@ -74,6 +88,9 @@ export function buildEarlyLeaveDisplayContexts(
     const peerCount = (group?.byUser.size ?? 0) - (ownOffset === undefined ? 0 : 1);
     const average = peerCount > 0 && group
       ? originFor(target.work_date) + (group.sum - (ownOffset ?? 0)) / peerCount : null;
+    const store = [...(storeDays.get(target.work_date)?.values() ?? [])];
+    const storeAverage = store.length > 0
+      ? originFor(target.work_date) + store.reduce((sum, offset) => sum + offset, 0) / store.length : null;
     return [target.id, {
       effectiveScheduleStart: schedule?.start ?? null,
       effectiveScheduleEnd: schedule?.end ?? null,
@@ -81,6 +98,9 @@ export function buildEarlyLeaveDisplayContexts(
       // Round the continuous timestamp to the nearest displayed minute, then format in Vietnam time in the UI.
       peerAverageCheckOutAt: average === null ? null : new Date(Math.round(average / 60_000) * 60_000).toISOString(),
       peerCount,
+      storeAverageCheckOutAt: storeAverage === null ? null : new Date(Math.round(storeAverage / 60_000) * 60_000).toISOString(),
+      storeCheckOutCount: store.length,
+      storeOpenCount: openDays.get(target.work_date)?.size ?? 0,
     }];
   }));
 }
