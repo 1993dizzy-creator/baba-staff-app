@@ -1,7 +1,7 @@
 import "server-only";
 import { after } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
-import { dispatchPushDeliveries, schedulePushDispatch } from "./push/server.ts";
+import { dispatchPushDeliveries, PUSH_LIMITS, schedulePushDispatch } from "./push/server.ts";
 
 export const RESERVE_NOTIFICATION_TYPE = "ledger.reserve_allocation_pending";
 
@@ -9,6 +9,8 @@ export const RESERVE_NOTIFICATION_TYPE = "ledger.reserve_allocation_pending";
 export const RESERVE_SYNC_LIMITS = {
   cronDeadlineMs: 8_000,
   afterGenerateDeadlineMs: 4_000,
+  /** Midnight run: synchronization (4 s at most) and push together, counted from the start of its after(). */
+  midnightTotalMs: 30_000,
   /** Candidates per round (DB returns at most this many new + this many stale). */
   batch: 20,
   maxRounds: 3,
@@ -26,7 +28,7 @@ export type ReserveWorkSweep =
 const isId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
 /**
- * Bounded synchronization on the existing reserve paths (03:17 cron, manual generation). Every RPC
+ * Bounded synchronization on the existing paths (03:17 cron, manual generation, day-15 midnight). Every RPC
  * is aborted at the remaining budget, so the run never exceeds deadlineMs. Up to 3 rounds of 20;
  * anything left (or busy / retryable) is found again by the next run: occurrences are only
  * recorded once decided. A DB without the 08-C migration answers "unavailable".
@@ -82,15 +84,18 @@ export async function syncReserveWorkForCron(): Promise<ReserveWorkSweep> {
   return summary;
 }
 
-/** After a manual generation: never delays or fails the ledger response. */
-export function scheduleReserveWorkSweep() {
+/** After a manual generation: never delays or fails the ledger response. totalMs also bounds the push part. */
+export function scheduleReserveWorkSweep({ totalMs }: { totalMs?: number } = {}) {
   try {
     after(async () => {
+      const deadlineAt = totalMs === undefined ? Infinity : Date.now() + totalMs;
       try {
         const summary = await sweepReserveWork({ deadlineMs: RESERVE_SYNC_LIMITS.afterGenerateDeadlineMs });
         if (summary.status !== "ok") return;
         // Push has the common dispatch budget, after (and separate from) the synchronization budget.
         for (const notificationId of summary.createdIds.slice(0, RESERVE_SYNC_LIMITS.pushEvents)) {
+          // Not started: stays queued for the common recovery path.
+          if (deadlineAt - Date.now() < PUSH_LIMITS.roundWorstMs) break;
           await dispatchPushDeliveries({ notificationId, singleRound: true });
         }
       } catch (caught) {
@@ -98,4 +103,19 @@ export function scheduleReserveWorkSweep() {
       }
     });
   } catch { /* the next 03:17 cron sweep picks it up */ }
+}
+
+/**
+ * 10C: pending allocations become work on day 15, 00:00 Vietnam calendar time. True only in the first
+ * 10 minutes of that day: the 00:00 run of the existing 5-minute POS cron, and its 00:05 run as the one
+ * retry (a failed, locked or cut-short pass), both inside the 1-hour push window.
+ */
+export function isReserveDueMidnight(now: number): boolean {
+  const local = new Date(now + 7 * 3_600_000); // Vietnam: UTC+7, no daylight saving
+  return local.getUTCDate() === 15 && local.getUTCHours() === 0 && local.getUTCMinutes() < 10;
+}
+
+/** For the existing midnight cron: outside that window it does nothing at all (no query, no after()). */
+export function scheduleReserveMidnightSweep(now = Date.now()) {
+  if (isReserveDueMidnight(now)) scheduleReserveWorkSweep({ totalMs: RESERVE_SYNC_LIMITS.midnightTotalMs });
 }

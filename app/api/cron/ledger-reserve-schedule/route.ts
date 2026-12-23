@@ -45,7 +45,7 @@ export async function GET(req: Request) {
     });
     if (error) throw error;
     const result = data as { status?: string };
-    // 08-C: notify reserve allocations that are due (incl. a future month that just began) and
+    // 08-C/10C: notify reserve allocations that are due (day 15, 00:00 of their month or later) and
     // close notifications whose allocation is no longer pending. Sync only (bounded 8 s); push is
     // sent after the response by the common dispatch. Never changes the cron outcome.
     const notifications = await syncReserveWorkForCron()

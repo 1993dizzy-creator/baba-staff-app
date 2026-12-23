@@ -2,6 +2,7 @@
 // the common dispatch, and the reserve cron / manual generation keep their outcomes (also on a DB
 // without the 08-C migration).
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { loadTs, nextMock } from './helpers/sales-auth-harness.mjs';
 
@@ -15,6 +16,7 @@ function reserveModule({ candidates, sync = () => ({ data: { status: 'created', 
       return { abortSignal: async signal => { signals.push(signal); return name.endsWith('candidates_v1') ? candidates(calls.length) : sync(args); } };
     } } },
     './push/server.ts': {
+      PUSH_LIMITS: { roundWorstMs: 22_000 },
       schedulePushDispatch: id => { scheduled.push(id); return true; },
       dispatchPushDeliveries: async options => { dispatched.push(options); if (clock) clock.now += 20_000; },
     },
@@ -169,5 +171,84 @@ test('manual generation route: sweep scheduled only when allocations were create
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { ok: true, result: { status: 'ok', createdCount } });
     assert.equal(scheduled, expected);
+  }
+});
+
+test('10C midnight: checked only on day 15, 00:00-00:09 Vietnam time; any other cron run asks nothing', async () => {
+  const { module, calls, after } = reserveModule({ candidates: () => ({ data: { items: [] } }) });
+  // Every run of the existing 5-minute cron over two years.
+  const { schedule } = JSON.parse(readFileSync('vercel.json', 'utf8')).crons.find(c => c.path === '/api/cron/sales-sync');
+  assert.equal(schedule, '*/5 10-18 * * *');
+  const hits = []; let runs = 0;
+  for (let at = Date.UTC(2027, 0, 1); at < Date.UTC(2029, 0, 1); at += 300_000) {
+    const hour = new Date(at).getUTCHours();
+    if (hour < 10 || hour > 18) continue;
+    runs += 1;
+    const before = after.length;
+    module.scheduleReserveMidnightSweep(at);
+    if (after.length > before) hits.push(new Date(at).toISOString());
+  }
+  assert.ok(runs > 70_000);
+  assert.equal(hits.length, 48, 'two runs a month');
+  assert.ok(hits.every(at => /-14T17:0[05]:00/.test(at)), 'day 15, 00:00 and 00:05 in Vietnam');
+  assert.deepEqual(calls, [], 'nothing before the response');
+  const edge = local => module.isReserveDueMidnight(Date.parse(`${local}+07:00`));
+  assert.deepEqual(['2027-01-14T23:59:59.999', '2027-01-15T00:00:00', '2027-01-15T00:09:59.999', '2027-01-15T00:10:00', '2027-01-15T03:17:00'].map(edge),
+    [false, true, true, false, false]);
+  await after[0]();
+  assert.deepEqual(calls.map(c => c.name), ['ledger_reserve_work_candidates_v1'], 'nothing pending: one query');
+});
+
+test('10C midnight: synchronization and push stay inside the total budget; the rest waits for the recovery', async t => {
+  const clock = { now: Date.parse('2027-01-15T00:00:00+07:00') };
+  t.mock.method(Date, 'now', () => clock.now);
+  let ids = [1, 2, 3];
+  const { module, after, dispatched } = reserveModule({
+    candidates: () => { const items = ids; ids = []; return { data: { items } }; },
+    sync: args => ({ data: { status: 'created', id: 100 + args.p_allocation_id } }),
+    clock, // each dispatch takes 20 s
+  });
+  module.scheduleReserveMidnightSweep();
+  await after[0]();
+  assert.deepEqual(dispatched, [{ notificationId: 101, singleRound: true }], '10 s left: no second worst-case round');
+});
+
+test('10C sales-sync cron: response and POS call are the same whatever the reserve check does', async t => {
+  t.mock.method(console, 'warn');
+  const old = process.env.POS_ADMIN_SECRET;
+  process.env.POS_ADMIN_SECRET = 'offline-test-value';
+  try {
+    const run = async (local, candidates, denied = false) => {
+      const clock = t.mock.method(Date, 'now', () => Date.parse(`${local}+07:00`));
+      const reserve = reserveModule({ candidates });
+      const posCalls = [], sweeps = [];
+      const route = loadTs('app/api/cron/sales-sync/route.ts', {
+        'next/server': nextMock,
+        '@/lib/common/business-time': { getBusinessDate: () => '2027-01-14' },
+        '@/lib/pos/cukcuk/sales-sync-cron-shared': {
+          authorizeCron: () => (denied ? Response.json({ ok: false }, { status: 401 }) : null),
+          callSalesSyncRoute: async ({ origin }) => { posCalls.push(origin); assert.equal(reserve.calls.length, 0, 'POS first'); return { syncRes: {}, syncJson: { ok: true }, elapsedMs: 5 }; },
+          buildSalesSyncCronResponse: args => Response.json(args),
+        },
+        '@/lib/notifications/work': { scheduleWorkNotificationSweep: options => { sweeps.push(options); } },
+        '@/lib/notifications/reserve-work': reserve.module,
+      });
+      const response = await route.GET(new Request('http://x/api/cron/sales-sync'));
+      const result = { status: response.status, body: await response.json(), posCalls, sweeps };
+      for (const callback of reserve.after) await callback();
+      clock.mock.restore();
+      return { result, scheduled: reserve.after.length, queries: reserve.calls.length };
+    };
+    const empty = () => ({ data: { items: [] } });
+    const normal = await run('2027-01-14T23:55:00', empty);
+    assert.deepEqual([normal.scheduled, normal.queries, normal.result.posCalls.length], [0, 0, 1]);
+    for (const candidates of [empty, () => ({ data: null, error: { code: 'PGRST202' } }), () => { throw new Error('boom'); }]) {
+      const midnight = await run('2027-01-15T00:00:00', candidates);
+      assert.deepEqual(midnight.result, normal.result);
+      assert.equal(midnight.scheduled, 1);
+    }
+    assert.equal((await run('2027-01-15T00:00:00', empty, true)).scheduled, 0, 'unauthorized: nothing');
+  } finally {
+    if (old === undefined) delete process.env.POS_ADMIN_SECRET; else process.env.POS_ADMIN_SECRET = old;
   }
 });

@@ -6,6 +6,7 @@ import {
   buildSalesSyncCronResponse,
 } from "@/lib/pos/cukcuk/sales-sync-cron-shared";
 import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
+import { scheduleReserveMidnightSweep } from "@/lib/notifications/reserve-work";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -15,6 +16,8 @@ export async function GET(req: Request) {
   if (guardResponse) return guardResponse;
   // 09-EXPANSION: work notification sweep after this response (own budget, never changes the outcome).
   scheduleWorkNotificationSweep({ force: true });
+  // 10C: on day 15 at 00:00-00:09 (Vietnam) also check pending reserves, after this response too.
+  scheduleReserveMidnightSweep();
 
   const posAdminSecret = process.env.POS_ADMIN_SECRET?.trim();
 

@@ -11,6 +11,7 @@ import { fixtureSql as ledgerFixtureSql, migrationFiles, readMigration } from '.
 
 const TYPE = 'ledger.reserve_allocation_pending';
 const MIGRATION = readMigration('20261219094044_ledger_reserve_work_notifications.sql');
+const MID_MONTH = readMigration('20261223135550_reserve_notification_mid_month.sql');
 const RETIRE = readMigration('20261219093858_legacy_retire_reserve_write_rpcs_v1.sql');
 const RETIRE_RESTORE = readFileSync('docs/sql/legacy-cleanup-02e-reserve-rpc-restore.sql', 'utf8');
 const DEVICE_PREFS = readMigration('20261218101720_notification_push_device_preferences.sql');
@@ -391,6 +392,195 @@ test('08-C before 02E: the legacy reserve retirement still passes its own prefli
     assert.equal(kept, 6);
     assert.equal((await admin.query(`select count(*)::int n from pg_trigger where tgname in
       ('ledger_reserve_allocation_work_resolve','ledger_reserve_plan_work_resolve')`)).rows[0].n, 2);
+  } finally {
+    await cluster.stop();
+  }
+});
+
+// 10C: due on day 15, 00:00 Vietnam calendar time. The real definitions run on a test clock: only the
+// text now() of the notification and confirm functions and column defaults is replaced, nothing else.
+async function useTestClock(admin) {
+  await admin.query(`create table public.test_clock(at timestamptz not null);
+    insert into public.test_clock values (now());
+    create function public.test_now() returns timestamptz language sql stable security definer as 'select at from public.test_clock'`);
+  const { rows } = await admin.query(`select pg_get_functiondef(p.oid) d from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+    where p.prokind='f' and p.prosrc like '%now()%' and (n.nspname='notification_private'
+      or (n.nspname='public' and (p.proname like 'notification%' or p.proname like 'ledger_reserve_work%' or p.proname = 'ledger_confirm_reserve_schedule_v2')))`);
+  assert.ok(rows.length > 5);
+  for (const { d } of rows) await admin.query(d.replaceAll('now()', 'public.test_now()'));
+  const { rows: columns } = await admin.query(`select format('alter table %I.%I alter column %I set default public.test_now()',table_schema,table_name,column_name) q
+    from information_schema.columns where column_default='now()'
+      and (table_schema='notification_private' or table_name='ledger_reserve_scheduled_allocations')`);
+  for (const { q } of columns) await admin.query(q);
+  // Argument: Vietnam wall-clock time.
+  return local => admin.query(`update public.test_clock set at=($1::timestamp at time zone 'Asia/Ho_Chi_Minh')`, [local]);
+}
+
+test('10C: pending reserves are notified from day 15, 00:00 (Vietnam), never earlier', { timeout: 240000 }, async t => {
+  const cluster = await startPushCluster('pg-reserve-mid-month', { with04A: true });
+  const { admin } = cluster;
+  try {
+    await baseline(admin);
+    await admin.query(RETIRE);
+    await admin.query(MIGRATION);
+    const policies = async () => (await admin.query('select * from notification_private.policies order by type_code')).rows;
+    const policiesBefore = await policies();
+    const shape = async () => (await admin.query(`select p.oid::regprocedure::text f,p.proacl::text acl,p.proconfig::text config,p.prosecdef,p.provolatile,
+      md5(replace(p.prosrc,chr(13),'')) md5 from pg_proc p where p.proname like '%reserve_work%'
+      or p.proname in ('reserve_month_due_at','reserve_push_current','reserve_business_month') order by 1`)).rows;
+    const shapeBefore = await shape();
+    const gates = await gateDefinitions(admin);
+
+    await t.test('install: only three function bodies change; policies, grants and gates stay; a changed baseline is refused', async () => {
+      const definition = MIGRATION.match(/create function notification_private\.reserve_month_due_at[\s\S]*?\n\$\$;/)[0].replace('create function', 'create or replace function');
+      await admin.query(definition.replace("interval '3 hours'", "interval '4 hours'"));
+      await assert.rejects(admin.query(MID_MONTH), /Unexpected reserve notification baseline/);
+      await admin.query('rollback');
+      await admin.query(definition);
+      assert.deepEqual(await shape(), shapeBefore);
+      await admin.query(MID_MONTH);
+      const after = await shape();
+      const strip = rows => rows.map(row => ({ ...row, md5: null }));
+      assert.deepEqual(strip(after), strip(shapeBefore));
+      assert.deepEqual(after.filter((row, i) => row.md5 !== shapeBefore[i].md5).map(row => row.f).sort(), [
+        'ledger_reserve_work_candidates_v1(integer)', 'ledger_reserve_work_sync_v1(bigint)', 'notification_private.reserve_month_due_at(date)']);
+      assert.deepEqual(await gateDefinitions(admin), gates);
+      assert.deepEqual(await policies(), policiesBefore, 'the type stays OFF');
+    });
+
+    const at = await useTestClock(admin);
+    const api = await cluster.connect();
+    const second = await cluster.connect();
+    const sync = (id, client = api) => rpc(client, 'ledger_reserve_work_sync_v1', [id]);
+    const candidates = async () => (await rpc(api, 'ledger_reserve_work_candidates_v1', [20])).items.map(Number);
+    const occurrence = async id => (await admin.query('select state,occurred_at from notification_private.reserve_work_occurrences where allocation_id=$1', [id])).rows[0];
+    const event = async id => (await admin.query(`select id::int,status,occurred_at,resolution_reason from notification_private.notifications
+      where type_code=$1 and subject_id=$2`, [TYPE, String(id)])).rows;
+    const deliveries = async id => (await admin.query('select count(*)::int n from notification_private.push_deliveries where notification_id=$1', [id])).rows[0].n;
+    const policy = async enabled => {
+      const { revision } = (await admin.query('select revision from notification_private.policies where type_code=$1', [TYPE])).rows[0];
+      const result = await rpc(api, 'notification_policy_update_v1', [U.owner, TYPE, revision, JSON.stringify({ enabled, inAppEnabled: true, pushEnabled: enabled,
+        rules: { groups: [{ roles: ['owner', 'master'], parts: [] }], userIds: [] } })]);
+      assert.equal(result.status, 'ok', JSON.stringify(result));
+    };
+    let plan = 5000;
+    const add = async (month, active = true) => {
+      plan += 1;
+      await admin.query(`insert into ledger_reserve_plans(id,name,target_amount,is_active,fund_account_id) values($1::bigint,'준비금 '||$1::text,100000000,$2,2)`, [plan, active]);
+      return Number((await admin.query(`insert into ledger_reserve_scheduled_allocations(reserve_plan_id,scheduled_month,scheduled_date,planned_amount,rule_snapshot)
+        values ($1,$2,$2,1000,'{}') returning id`, [plan, month])).rows[0].id);
+    };
+    const skip = id => admin.query(`update ledger_reserve_scheduled_allocations set status='skipped',resolved_at=now() where id=$1`, [id]);
+    const vn = local => new Date(local.replace(' ', 'T') + '+07:00').toISOString();
+
+    await at('2031-03-01 03:17:00');
+    const subscribed = await rpc(api, 'notification_push_subscribe_v1', [U.owner, session, vn('2031-03-02 03:17:00'),
+      endpoint('mid'), key, auth, 'ko', null, ...device('mid', 1), 1]);
+    assert.equal(subscribed.status, 'ok', JSON.stringify(subscribed));
+    await admin.query("update notification_private.push_subscriptions set expires_at='2032-01-01'");
+    await policy(true);
+    const [pending, confirmed, inactive, future] = [await add('2031-03-01'), await add('2031-03-01'), await add('2031-03-01', false), await add('2031-04-01')];
+
+    await t.test('day 1 to 14, 23:59:59: no candidate, no notification, no record', async () => {
+      for (const local of ['2031-03-01 03:17:00', '2031-03-10 12:00:00', '2031-03-14 03:17:00', '2031-03-14 23:59:59', '2031-03-14 23:59:59.999']) {
+        await at(local);
+        assert.deepEqual(await candidates(), [], local);
+        assert.equal((await sync(pending)).status, 'not_due', local);
+        assert.deepEqual([await event(pending), await occurrence(pending)], [[], undefined], local);
+      }
+      assert.equal((await rpc(api, 'ledger_confirm_reserve_schedule_v2', [confirmed, U.owner])).status, 'confirmed', 'confirming early works as before');
+    });
+
+    await t.test('day 15, 00:00:00: only the pending allocation of an active plan; push queued once; two runs at once create one', async () => {
+      await at('2031-03-15 00:00:00');
+      assert.deepEqual(await candidates(), [pending], 'confirmed, inactive and next-month allocations are not work');
+      for (const id of [confirmed, inactive, future]) assert.equal((await sync(id)).status, 'obsolete');
+      // The run that loses the race is rolled back (primary key), waits as 'busy' or already sees the event.
+      const both = (await Promise.allSettled([sync(pending), sync(pending, second)])).map(r => r.value?.status ?? r.reason.code);
+      assert.ok(both.every(status => ['created', 'observed', 'busy', '23505'].includes(status)), JSON.stringify(both));
+      assert.equal(both.filter(status => status === 'created').length, 1, JSON.stringify(both));
+      const found = await event(pending);
+      assert.equal(found.length, 1);
+      assert.equal(found[0].occurred_at.toISOString(), vn('2031-03-15 00:00:00'));
+      assert.equal(await deliveries(found[0].id), 1);
+      const claims = await Promise.all([api, second].map(client => rpc(client, 'notification_push_claim_v1', [found[0].id, 20, 90])));
+      const items = claims.flatMap(claim => claim.items);
+      assert.equal(items.length, 1, 'claimed once');
+      assert.equal((await rpc(api, 'notification_push_device_preference_ready_v1', [items[0].deliveryId, items[0].claimToken])).send, true);
+      for (const id of [confirmed, inactive, future]) assert.deepEqual([await event(id), await occurrence(id)], [[], undefined]);
+    });
+
+    await t.test('still pending later: no second notification; skipping or confirming resolves it', async () => {
+      for (const local of ['2031-03-15 00:05:00', '2031-03-15 03:17:00', '2031-03-20 03:17:00', '2031-04-02 03:17:00']) {
+        await at(local);
+        assert.deepEqual(await candidates(), [], local);
+        assert.equal((await sync(pending)).status, 'observed', local);
+      }
+      assert.equal((await event(pending)).length, 1);
+      await skip(pending);
+      const [{ status, resolution_reason }] = await event(pending);
+      assert.deepEqual([status, resolution_reason], ['resolved', 'reserve_allocation_no_longer_pending']);
+      const other = await add('2031-03-01');
+      assert.equal((await sync(other)).status, 'created');
+      assert.equal((await rpc(api, 'ledger_confirm_reserve_schedule_v2', [other, U.owner])).status, 'confirmed');
+      assert.equal((await event(other))[0].status, 'resolved');
+    });
+
+    await t.test('created after the due time: occurs when it was created; found late at 03:17: in-app only', async () => {
+      await at('2031-03-20 10:00:00');
+      const late = await add('2031-03-01');
+      await at('2031-03-20 10:00:01');
+      const created = await sync(late);
+      assert.equal(created.status, 'created');
+      assert.equal((await occurrence(late)).occurred_at.toISOString(), vn('2031-03-20 10:00:00'));
+      assert.equal(await deliveries(created.id), 1);
+      await skip(late);
+      await at('2031-04-15 03:17:00');
+      const found = await sync(future);
+      assert.equal(found.status, 'created', 'next month: its own day 15');
+      assert.equal(await deliveries(found.id), 0, 'past the 1-hour push window');
+      await skip(future);
+    });
+
+    await t.test('OFF on day 15, ON later: never sent; OFF and ON again before day 15: sent on day 15', async () => {
+      await at('2031-05-01 03:17:00');
+      const off = await add('2031-05-01');
+      await policy(false);
+      await at('2031-05-15 00:00:00');
+      assert.deepEqual(await candidates(), [], 'OFF: nothing is listed');
+      await at('2031-05-18 09:00:00');
+      await policy(true);
+      assert.deepEqual(await candidates(), [off]);
+      assert.equal((await sync(off)).status, 'disabled');
+      assert.deepEqual([await event(off), await candidates()], [[], []]);
+      await at('2031-06-01 03:17:00');
+      const next = await add('2031-06-01');
+      await policy(false);
+      assert.equal((await sync(next)).status, 'not_due');
+      assert.equal(await occurrence(next), undefined, 'no permanent exclusion before the due time');
+      await at('2031-06-12 09:00:00');
+      await policy(true);
+      assert.equal((await sync(next)).status, 'not_due');
+      await at('2031-06-15 00:00:00');
+      const created = await sync(next);
+      assert.equal(created.status, 'created');
+      assert.equal(await deliveries(created.id), 1);
+      await skip(next);
+    });
+
+    await t.test('a notification opened under the old rule is neither resolved nor repeated by the new date', async () => {
+      await at('2031-07-01 03:17:00');
+      const old = await add('2031-07-01');
+      const opened = await rpc(api, 'notification_upsert_v2', [TYPE, `reserve-allocation:${old}`,
+        JSON.stringify({ ...payload(), subjectType: 'reserve_allocation', subjectId: String(old) }), vn('2031-07-01 03:17:00')]);
+      assert.equal(opened.status, 'created', JSON.stringify(opened));
+      for (const local of ['2031-07-02 03:17:00', '2031-07-15 00:00:00']) {
+        await at(local);
+        assert.deepEqual(await candidates(), [], local);
+        assert.equal((await sync(old)).status, 'observed', local);
+      }
+      assert.deepEqual((await event(old)).map(e => e.status), ['open']);
+    });
   } finally {
     await cluster.stop();
   }
