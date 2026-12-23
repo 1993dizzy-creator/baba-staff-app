@@ -15,17 +15,17 @@ export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_p
 export const SUPPLIER_PAYMENT_NOTIFICATION_TYPE = "partner.supplier_payment_unconfirmed";
 /**
  * 09-EXPANSION-REFINE: a retired type is never configured, created or pushed. Its past notifications and
- * audit stay readable (labels are kept). The DB enforces the same (types.retired_at, 20261222083500);
- * this list keeps it out of the screens and paths while that migration is not applied.
+ * audit stay readable (labels are kept). The DB enforces the same (types.retired_at, 20261222083500 and
+ * 20261223110500); this list keeps it out of the screens and paths while a migration is not applied.
  */
-export const RETIRED_NOTIFICATION_TYPES = ["sales.pos_unpaid_long"] as const;
+export const RETIRED_NOTIFICATION_TYPES = ["sales.pos_unpaid_long", "ledger.inventory_purchase_pending"] as const;
 export const isRetiredNotification = (typeCode: string) => (RETIRED_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
 /**
  * 09-EXPANSION work types synchronized by notification_work_sync_v1 (20261221150929, 20261222083500). The DB decides
  * occurrence and resolution from the existing business rules; the app only triggers bounded sweeps.
  */
 export const WORK_NOTIFICATION_TYPES = [
-  "attendance.early_leave_review", "attendance.missing_checkout", "ledger.inventory_purchase_pending",
+  "attendance.early_leave_review", "attendance.missing_checkout",
   "ledger.inventory_purchase_review", "inventory.low_stock", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
 ] as const;
 export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
@@ -94,7 +94,6 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   // 09-EXPANSION (20261221150929).
   "attendance.early_leave_review": "ATT",
   "attendance.missing_checkout": "ATT",
-  "ledger.inventory_purchase_pending": "LEDGER",
   "ledger.inventory_purchase_review": "LEDGER",
   "inventory.low_stock": "INV",
   [SUPPLIER_PAYMENT_NOTIFICATION_TYPE]: "PARTNER",

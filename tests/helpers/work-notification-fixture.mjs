@@ -11,6 +11,9 @@ export const WORK_MIGRATION = read(WORK_MIGRATION_FILE);
 /** 09-EXPANSION-REFINE, on top of the applied chain. */
 export const REFINE_MIGRATION_FILE = '20261222083500_notification_partner_push_supplier_payment_groups.sql';
 export const REFINE_MIGRATION = read(REFINE_MIGRATION_FILE);
+/** 10A, on top of 09-EXPANSION-REFINE: purchase_pending retired, then the sheet comparison source (on hold). */
+export const RETIRE_PENDING_MIGRATION = read('20261223110500_retire_inventory_purchase_pending_notification.sql');
+export const SHEET_REVIEW_MIGRATION = read('20261223111500_ledger_sheet_review_notifications.sql');
 export const WORK_TYPES = ['attendance.early_leave_review', 'attendance.missing_checkout', 'ledger.inventory_purchase_pending',
   'ledger.inventory_purchase_review', 'inventory.low_stock', 'sales.pos_unpaid_long', 'partner.supplier_payment_unconfirmed'];
 

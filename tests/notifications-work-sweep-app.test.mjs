@@ -127,6 +127,17 @@ test('run: a resolution reported with the new occurrence is counted; retry, unkn
   assert.deepEqual([run.created, run.resolved, run.retry, run.busy, run.complete], [1, 1, 2, 1, true]);
 });
 
+test('10A: a purchase root named by the retired type (DB before 20261223110500) is synchronized once, as a review', async t => {
+  t.mock.method(console, 'warn');
+  const clock = { now: 1_000_000 };
+  const { module, calls } = workModule({ clock,
+    candidates: () => ({ data: { status: 'ok', items: [{ type: 'ledger.inventory_purchase_pending', subject: 77 }] } }),
+    sync: () => ({ data: { status: 'ok', results: [{ type: 'ledger.inventory_purchase_pending', status: 'obsolete' }, { type: 'ledger.inventory_purchase_review', status: 'observed' }] } }) });
+  const sweep = await module.sweepWorkNotifications({ deadlineMs: 5_000, force: true, now: () => clock.now });
+  assert.deepEqual(calls.filter(c => c.name === 'notification_work_sync_v1').map(c => c.args), [{ p_type: 'ledger.inventory_purchase_review', p_subject: 77 }]);
+  assert.equal(sweep.complete, true);
+});
+
 test('schedule: targets run on their own (never queued behind or dropped with a group run); groups coalesce; crons forced', async t => {
   t.mock.method(console, 'warn');
   const clock = { now: Date.now() };
@@ -139,7 +150,8 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
   } });
   assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable']);
   assert.ok(module.WORK_GROUPS.inventory.includes('partner.supplier_payment_unconfirmed'), 'receiving also finds payments that reached 24 hours');
-  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 6);
+  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 5);
+  assert.ok(!Object.values(module.WORK_GROUPS).flat().includes('ledger.inventory_purchase_pending'), '10A: retired');
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep();

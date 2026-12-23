@@ -5,7 +5,7 @@ import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
 import { isWorkNotification } from "./types.ts";
 
 // BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL/-REFINE): bounded synchronization of the DB-decided work types
-// (20261221150929, 20261222083500). Only existing paths run it, after their own response: the existing POS / reserve
+// (20261221150929, 20261222083500, 20261223110500). Only existing paths run it, after their own response: the existing POS / reserve
 // crons (all types) and business write routes after a successful write (their own type group, plus the
 // subjects the write just resolved). No new cron, polling or business call; a DB without the migration
 // answers "unavailable" and is not asked again for a while.
@@ -48,8 +48,8 @@ export const WORK_GROUPS = {
   attendance: ["attendance.early_leave_review", "attendance.missing_checkout"],
   // Supplier payments too: receiving is when an earlier purchase of the day before reaches its 24 hours,
   // also outside the cron hours.
-  inventory: ["inventory.low_stock", "ledger.inventory_purchase_pending", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
-  purchase: ["ledger.inventory_purchase_pending", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
+  inventory: ["inventory.low_stock", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
+  purchase: ["ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
   payable: ["partner.supplier_payment_unconfirmed"],
 } as const;
 export type WorkGroup = keyof typeof WORK_GROUPS;
@@ -71,7 +71,9 @@ type Candidate = { type: string; subject: number };
 function readCandidates(value: unknown): Candidate[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
-    const type = (item as { type?: unknown })?.type;
+    const found = (item as { type?: unknown })?.type;
+    // A DB before 20261223110500 names a purchase root by the retired pending type: the same subject.
+    const type = found === "ledger.inventory_purchase_pending" ? "ledger.inventory_purchase_review" : found;
     const subject = Number((item as { subject?: unknown })?.subject);
     return typeof type === "string" && isWorkNotification(type) && isId(subject) ? [{ type, subject }] : [];
   });
@@ -82,7 +84,7 @@ function count(tally: Tally, result: unknown, seen?: Set<string>, subject?: numb
   const body = result as { status?: unknown; results?: unknown } | null;
   if (body?.status === "busy") { tally.busy += 1; return; }
   for (const entry of Array.isArray(body?.results) ? body.results as Array<Record<string, unknown>> : []) {
-    // A purchase root answers for both purchase types: mark both as seen.
+    // An older DB answers a purchase root for both purchase types: mark every answered type as seen.
     if (seen && typeof entry.type === "string") seen.add(`${entry.type}:${subject}`);
     // An occurrence ended and a new one started between two runs: both are counted.
     if ((entry.previous as { status?: unknown } | undefined)?.status === "resolved") tally.resolved += 1;

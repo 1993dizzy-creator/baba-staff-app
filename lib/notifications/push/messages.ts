@@ -42,13 +42,9 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "미퇴근", body: "퇴근 기록이 없는 근무를 확인해 주세요." },
     vi: { name: "Chưa chấm công ra", body: "Vui lòng kiểm tra ca làm chưa có giờ ra." },
   },
-  "ledger.inventory_purchase_pending": {
-    ko: { name: "입고 확정대기", body: "장부 확정이 필요한 입고를 확인해 주세요." },
-    vi: { name: "Phiếu nhập chờ duyệt", body: "Vui lòng kiểm tra phiếu nhập cần xác nhận trong sổ." },
-  },
   "ledger.inventory_purchase_review": {
-    ko: { name: "입고 검토 필요", body: "검토가 필요한 입고 내역을 확인해 주세요." },
-    vi: { name: "Phiếu nhập cần xem lại", body: "Vui lòng kiểm tra phiếu nhập cần xem lại." },
+    ko: { name: "입고 장부 검토 필요", body: "장부 확인이 필요한 입고 내역이 있습니다." },
+    vi: { name: "Kiểm tra sổ nhập kho", body: "Có phiếu nhập cần kiểm tra trong sổ." },
   },
   "inventory.low_stock": {
     ko: { name: "재고 부족", body: "기준 수량 이하로 떨어진 재고를 확인해 주세요." },

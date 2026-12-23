@@ -21,7 +21,7 @@ const LABELS = {
   earlyLeave: { ko: "근태 - 조퇴 검토", vi: "Chấm công - Xem xét về sớm" },
   missingCheckout: { ko: "근태 - 미퇴근", vi: "Chấm công - Chưa chấm công ra" },
   purchasePending: { ko: "장부 - 입고 확정대기", vi: "Sổ sách - Phiếu nhập chờ xác nhận" },
-  purchaseReview: { ko: "장부 - 입고 검토 필요", vi: "Sổ sách - Phiếu nhập cần kiểm tra" },
+  purchaseReview: { ko: "장부 - 입고 장부 검토 필요", vi: "Sổ sách - Cần kiểm tra sổ nhập kho" },
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
   supplierPaymentGroup: { ko: "거래처 - 결제 확인 필요", vi: "NCC - Cần xác nhận trả tiền" },
@@ -65,13 +65,16 @@ const WORK: Record<string, WorkCard> = {
     last: { ko: "퇴근 기록을 확인해 주세요.", vi: "Vui lòng kiểm tra giờ ra." }, dated: true },
   "ledger.inventory_purchase_pending": { label: "purchasePending", title: { ko: "입고 확정대기", vi: "Phiếu nhập chờ xác nhận" },
     last: { ko: "장부내역에서 입고를 확정해 주세요.", vi: "Vui lòng xác nhận phiếu nhập trong sổ." }, dated: true },
-  "ledger.inventory_purchase_review": { label: "purchaseReview", title: { ko: "입고 검토 필요", vi: "Phiếu nhập cần kiểm tra" },
+  "ledger.inventory_purchase_review": { label: "purchaseReview", title: { ko: "입고 장부 검토 필요", vi: "Cần kiểm tra sổ nhập kho" },
     last: { ko: "장부내역에서 입고 내용을 검토해 주세요.", vi: "Vui lòng kiểm tra nội dung phiếu nhập trong sổ." }, dated: true },
   "sales.pos_unpaid_long": { label: "posUnpaid", title: { ko: "POS 장기 미결제", vi: "POS chưa thanh toán lâu" },
     last: { ko: "30분 이상 결제되지 않은 영수증을 확인해 주세요.", vi: "Vui lòng kiểm tra hóa đơn chưa thanh toán quá 30 phút." } },
   "partner.supplier_payment_unconfirmed": { label: "supplierPayment", title: { ko: "결제 미확인", vi: "Chưa xác nhận thanh toán" },
     last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." }, dated: true },
 };
+// 10A: the review type has a second source, the accounting-sheet comparison (20261223111500). Its lines carry
+// the values themselves: date, supplier and cause; then sheet / APP (difference = sheet - APP).
+const SHEET_REVIEW = { first: /^(\d{4})-(\d{2})-(\d{2}) · (\S.*)$/, second: { ko: /^시트 \S.* \/ APP \S/, vi: /^Sheet \S.* \/ APP \S/ } };
 // Low stock: line 1 the item, line 2 the stock when the notification was first decided, against the
 // threshold (both kept: no fixed instruction). A snapshot, labelled so: never shown as the current stock.
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
@@ -93,6 +96,13 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   if (item.typeCode === "partner.supplier_payment_unconfirmed" && title === SUPPLIER_PAYMENT.title[lang]) {
     return lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] && SUPPLIER_PAYMENT.first[lang].test(lines[0])
       ? { label: LABELS.supplierPaymentGroup[lang], detail: lines[0] } : null;
+  }
+  if (item.typeCode === "ledger.inventory_purchase_review" && title === WORK[item.typeCode].title[lang]
+    && lines.length === 2 && SHEET_REVIEW.second[lang].test(lines[1])) {
+    const match = SHEET_REVIEW.first.exec(lines[0]);
+    if (!match) return null;
+    return { label: LABELS.purchaseReview[lang],
+      detail: `${lang === "vi" ? `${match[3]}/${match[2]}` : `${match[2]}/${match[3]}`} · ${match[4]}\n${lines[1]}` };
   }
   const work = WORK[item.typeCode];
   if (work) {
