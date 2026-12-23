@@ -6,6 +6,8 @@ type SubNavTab = {
   href: string;
   label: string;
   active: boolean;
+  prefetch?: boolean;
+  ariaCurrent?: "page";
 };
 
 export default function SubNav({
@@ -30,6 +32,8 @@ export default function SubNav({
           <Link
             key={tab.href}
             href={tab.href}
+            prefetch={tab.prefetch}
+            aria-current={tab.ariaCurrent}
             style={{
               flex: 1,
               minWidth: 0,

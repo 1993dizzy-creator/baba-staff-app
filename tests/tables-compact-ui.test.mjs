@@ -131,9 +131,11 @@ for(const lang of ['ko','vi']){
   const html=render(overview({catalog:babaTableCatalog(),orders:[]}),lang),t=tablesText[lang];
   assert.ok(!html.includes('class="question"'));assert.ok(!html.includes('class="tile unknown"'));
   assert.ok(html.includes(`aria-label="BAR11 \u00b7 BAR \u00b7 ${t.idle}"`));
-  assert.ok(!html.includes(t.pendingVerification));assert.ok(html.includes('statusNotice'));
+  assert.ok(!html.includes(t.pendingVerification));assert.ok(!html.includes('statusNotice'));
+  assert.ok(!html.includes('class="reservationStatus"'));
   assert.ok(!html.includes('class="diagnostic"'));
   const legend=html.match(/<div class="legend">(.*?)<\/div>/s)[1];
+  assert.ok(legend.includes(t.noOrders));assert.ok(legend.includes(t.completionEvidence));
   assert.deepEqual([...legend.matchAll(/<i class="([^"]*)"/g)].map(m=>m[1]),['swatch','swatch occupied','swatch paid','swatch unknown','swatch reserved']);
  });
 

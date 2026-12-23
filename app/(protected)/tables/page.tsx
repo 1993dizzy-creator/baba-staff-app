@@ -318,22 +318,12 @@ export default function TablesPage() {
     </div> : null}
     {boardNotice ? <div className={styles.overviewNotice}>{boardNotice}</div> : null}
     {data && data.summary.paidCumulative == null && !normalWaiting ? <p className={styles.cumulativeReview}>{t.paidCumulativeReview}</p> : null}
-    <div className={styles.statusRow}>
-      <div className={styles.legend}>{(["idle", "occupied", "paid", "unknown", "reserved"] as const).map(state => <span key={state}
-        title={state === "paid" ? t.completionEvidence : state === "idle" ? t.noOrders : t[state]}>
-        <i className={cx(styles.swatch, stateClass[state])} aria-hidden="true" />
-        <span aria-hidden="true">{t.legendLabels[state]}</span>
-        <span className={styles.srOnly}>{state === "idle" ? t.noOrders : state === "paid" ? t.completionEvidence : t[state]}</span>
-      </span>)}</div>
-      <details className={styles.statusNotice}><summary>{t.statusInfo}</summary>
-        <div className={styles.statusDetails}><p>{t.noOrders}</p><p>{t.completionEvidence}</p></div>
-      </details>
-    </div>
-    <div className={styles.reservationStatus}>
-      <p>{reservationStatus}{reservations && reservationRead?.state === "ready" ? ` · ${clock(new Date(reservationRead.receivedAt).toISOString())}` : ""}
-        {reservations?.review ? ` · ${home.reservationsReview(reservations.review)}` : ""}<br />{home.reservationSource}</p>
-      <Link href="/tables/reservations" prefetch={false}>{home.reservationLink}</Link>
-    </div>
+    <div className={styles.legend}>{(["idle", "occupied", "paid", "unknown", "reserved"] as const).map(state => <span key={state}
+      title={state === "paid" ? t.completionEvidence : state === "idle" ? t.noOrders : t[state]}>
+      <i className={cx(styles.swatch, stateClass[state])} aria-hidden="true" />
+      <span aria-hidden="true">{t.legendLabels[state]}</span>
+      <span className={styles.srOnly}>{state === "idle" ? t.noOrders : state === "paid" ? t.completionEvidence : t[state]}</span>
+    </span>)}</div>
     {data ? <div className={styles.areas}>{areas.map(area => {
       const areaTables = data?.tables.filter(item => item.area === area) ?? [];
       return <section key={area} className={styles.area}>
