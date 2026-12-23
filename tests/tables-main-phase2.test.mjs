@@ -101,20 +101,43 @@ test('compact VND never rounds across units and marks precision loss; full value
  for(const n of [-1,NaN,Infinity,0.1,Number.MAX_SAFE_INTEGER+1])assert.equal(compactOrderAmount(n),null);
 });
 
-for(const lang of ['ko','vi'])test(`${lang}: one store navigation preserves all four links and the current page`,()=>{
- for(const pathname of ['/tables','/tables/reservations','/tables/kitchen','/tables/bar']){
-  const deps={'react/jsx-runtime':jsx,
-   'next/navigation':{usePathname:()=>pathname},'next/link':{__esModule:true,default:({prefetch,...p})=>jsx.jsx('a',p)},
+function loadTsx(path,deps){
+ const mod={exports:{}};
+ const code=ts.transpileModule(readFileSync(path,'utf8'),{
+  fileName:path,compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX},
+ }).outputText;
+ new Function('require','module','exports',code)(name=>{assert.ok(Object.hasOwn(deps,name),name);return deps[name];},mod,mod.exports);
+ return mod.exports;
+}
+
+for(const lang of ['ko','vi'])test(`${lang}: one store navigation preserves all four links, the current page and disabled prefetch`,()=>{
+ const routes=['/tables','/tables/reservations','/tables/kitchen','/tables/bar'];
+ const text=tablesNavigationText[lang];
+ const labels=[text.tables,text.reservations,text.kitchen,'BAR'];
+ for(const pathname of routes){
+  const links=[];
+  const subNav=loadTsx('components/SubNav.tsx',{
+   'react/jsx-runtime':jsx,
+   'next/link':{__esModule:true,default:({prefetch,...props})=>{
+    links.push({href:props.href,label:props.children,prefetch,weight:props.style.fontWeight});
+    return jsx.jsx('a',props);
+   }},
+  });
+  const {default:Layout}=loadTsx('app/(protected)/tables/layout.tsx',{
+   'react/jsx-runtime':jsx,'next/navigation':{usePathname:()=>pathname},
+   '@/components/SubNav':subNav,
    '@/lib/language-context':{useLanguage:()=>({lang})},'@/lib/text/tables-navigation':{tablesNavigationText},
    './TablesReadProvider':{TablesReadProvider:({children})=>children},
-   './navigation.module.css':{__esModule:true,default:new Proxy({},{get:(_,k)=>k})}};
-  const mod={exports:{}},code=ts.transpileModule(readFileSync('app/(protected)/tables/layout.tsx','utf8'),{fileName:'layout.tsx',compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
-  new Function('require','module','exports',code)(name=>{assert.ok(name in deps,name);return deps[name];},mod,mod.exports);
-  const Layout=mod.exports.default;
+   './navigation.module.css':{__esModule:true,default:new Proxy({},{get:(_,k)=>k})},
+  });
   const html=renderToStaticMarkup(React.createElement(Layout,null,'content'));
   assert.equal((html.match(/<nav /g)??[]).length,1);
   assert.equal((html.match(/<a /g)??[]).length,4);
-  for(const value of [tablesNavigationText[lang].tables,tablesNavigationText[lang].reservations,tablesNavigationText[lang].kitchen,'BAR'])assert.ok(html.includes(value));
-  assert.match(html,new RegExp(`href="${pathname}" aria-current="page"`));
+  assert.ok(html.includes(`aria-label="${text.mainNavigation}"`));
+  assert.equal((html.match(/aria-current="page"/g)??[]).length,1);
+  assert.match(html,new RegExp(`<a href="${pathname}" aria-current="page"`));
+  assert.deepEqual(links,routes.map((href,index)=>({
+   href,label:labels[index],prefetch:false,weight:href===pathname?800:600,
+  })));
  }
 });
