@@ -1,8 +1,10 @@
 const ko = {
   title: "예약 관리", today: "오늘 예약", inbox: "Zalo 수신함", schedule: "전체 일정", create: "예약 등록",
-  total: "오늘 예약", pending: "확인 대기", guests: "예정 인원", businessDay: "영업일", visitDay: "방문 날짜",
+  total: "오늘 예약", summaryTotal: "전체", pending: "확인 대기", guests: "예약 인원", businessDay: "영업일", visitDay: "방문 날짜",
+  summaryUnits: { total: "건", pending: "건", guests: "명" },
   zoneHint: "베트남 시간 · 영업일은 03:00에 시작합니다", planHint: "테이블 배정은 예약 계획입니다. 실제 POS 점유와 별도로 관리합니다.",
-  activeGuests: "예정 인원: 대기·확정·도착 예약 합계", refresh: "새로고침", loading: "불러오는 중…", empty: "예약이 없습니다",
+  activeGuests: "예약 인원: 대기·확정·도착 예약 인원 합계", refresh: "새로고침", loading: "불러오는 중…", empty: "예약이 없습니다",
+  todayEmpty: "오늘 예약이 없습니다", bookingDayCutoff: "영업일 기준 03:00",
   error: "불러오지 못했습니다. 다시 시도해 주세요.", denied: "이 기능에 접근할 권한이 없습니다", retry: "다시 시도",
   conflict: "다른 직원의 변경 또는 테이블 시간 충돌이 있습니다. 최신 정보를 확인한 뒤 다시 진행해 주세요.",
   sourceConflict: "이 메시지에 연결된 예약이 이미 있습니다", unavailable: "일시적으로 처리하지 못했습니다. 최신 상태를 확인해 주세요.",
@@ -32,9 +34,11 @@ const ko = {
 };
 const vi: typeof ko = {
   title: "Quản lý đặt bàn", today: "Đặt bàn hôm nay", inbox: "Hộp thư Zalo", schedule: "Lịch đặt bàn", create: "Thêm đặt bàn",
-  total: "Đặt bàn hôm nay", pending: "Chờ xác nhận", guests: "Khách dự kiến", businessDay: "Ngày kinh doanh", visitDay: "Ngày đến",
+  total: "Đặt bàn hôm nay", summaryTotal: "Tổng", pending: "Chờ xác nhận", guests: "Số khách", businessDay: "Ngày kinh doanh", visitDay: "Ngày đến",
+  summaryUnits: { total: "", pending: "", guests: "" },
   zoneHint: "Giờ Việt Nam · Ngày kinh doanh bắt đầu lúc 03:00", planHint: "Phân bàn là kế hoạch đặt chỗ, được quản lý riêng với tình trạng bàn thực tế trên POS.",
-  activeGuests: "Khách dự kiến: chờ xác nhận, đã xác nhận và đã đến", refresh: "Làm mới", loading: "Đang tải…", empty: "Chưa có đặt bàn",
+  activeGuests: "Số khách của các đặt bàn chờ xác nhận, đã xác nhận và đã đến", refresh: "Làm mới", loading: "Đang tải…", empty: "Chưa có đặt bàn",
+  todayEmpty: "Hôm nay chưa có đặt bàn", bookingDayCutoff: "Ngày kinh doanh bắt đầu lúc 03:00",
   error: "Không tải được dữ liệu. Vui lòng thử lại.", denied: "Bạn không có quyền sử dụng chức năng này", retry: "Thử lại",
   conflict: "Nhân viên khác đã thay đổi dữ liệu hoặc thời gian phân bàn bị trùng. Vui lòng kiểm tra dữ liệu mới nhất rồi thử lại.",
   sourceConflict: "Tin nhắn này đã được liên kết với một đặt bàn", unavailable: "Tạm thời không xử lý được. Vui lòng kiểm tra trạng thái mới nhất.",
