@@ -77,10 +77,16 @@ function ReservationsContent() {
   const shown = allItems.filter(r => tab !== "schedule" || (day ? r.businessDate === day : r.businessDate.startsWith(month)));
   return <main className={styles.page} lang={lang}>
     <h1 className={styles.srOnly}>{t.title}</h1>
-    <nav className={styles.tabs} aria-label={t.title}>{(["today", "inbox", "schedule"] as const).map(key => <button key={key} aria-current={tab === key ? "page" : undefined}
-      disabled={busy} onClick={() => { setTab(key); setDay(null); }}>{t[key]}</button>)}</nav>
-    <header className={styles.pageHeader}><p className={styles.businessDay}><time dateTime={today}>{today}</time> · {t.businessDay}</p>
-      <button className={styles.primary} disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>{t.create}</button></header>
+    <div className={styles.tabRow}>
+      <nav className={styles.tabs} aria-label={t.title}>{(["today", "inbox", "schedule"] as const).map(key => <button key={key} aria-current={tab === key ? "page" : undefined}
+        disabled={busy} onClick={() => { setTab(key); setDay(null); }}>{t[key]}</button>)}</nav>
+      <button className={`${styles.primary} ${styles.createButton}`} type="button" aria-label={t.create}
+        disabled={!data?.permissions.manage || loading || busy} onClick={() => setModal({ kind: "form" })}>
+        <span className={styles.createIcon} aria-hidden="true">+</span>
+        <span className={styles.createLabel}>{t.create}</span>
+      </button>
+    </div>
+    <p className={styles.businessDay}><time dateTime={today}>{today}</time> · {t.businessDay}</p>
     {tab === "today" ? <>
       <div className={styles.overviewBar}>
         <dl className={styles.summary}>{(["total", "pending", "guests"] as const).map(key => <div key={key}>
