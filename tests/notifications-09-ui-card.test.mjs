@@ -108,17 +108,23 @@ test('09-EXPANSION work types: area label + key fact; fixed instruction line dro
   assert.deepEqual(both(item('ledger.inventory_purchase_pending', '입고 확정대기', 'Phiếu nhập chờ xác nhận',
     '맥주 · 2026-12-19\n장부내역에서 입고를 확정해 주세요.', 'Bia · 2026-12-19\nVui lòng xác nhận phiếu nhập trong sổ.')), [
     ['장부 - 입고 확정대기', '맥주 · 26-12-19', true], ['Sổ sách - Phiếu nhập chờ xác nhận', 'Bia · 19/12/2026', true]]);
-  // 10A: the internal source check and the accounting-sheet comparison share the type, not the text.
-  const reviewItem = (ko, vi) => item('ledger.inventory_purchase_review', '입고 장부 검토 필요', 'Cần kiểm tra sổ nhập kho', ko, vi);
-  const reviewLabels = ['장부 - 입고 장부 검토 필요', 'Sổ sách - Cần kiểm tra sổ nhập kho'];
-  assert.deepEqual(both(reviewItem('맥주 · 2026-12-19 · 입고 원본 불일치\n장부내역에서 입고 내용을 검토해 주세요.',
+  // 10B: one name for the whole type. The purchase source check keeps its stored title and text; the ledger
+  // comparison writes the new title with the facts themselves.
+  const purchaseItem = (ko, vi) => item('ledger.inventory_purchase_review', '입고 장부 검토 필요', 'Cần kiểm tra sổ nhập kho', ko, vi);
+  const ledgerItem = (ko, vi) => item('ledger.inventory_purchase_review', '장부 검토 필요', 'Cần kiểm tra sổ sách', ko, vi);
+  const reviewLabels = ['장부 검토 필요', 'Cần kiểm tra sổ sách'];
+  assert.deepEqual(both(purchaseItem('맥주 · 2026-12-19 · 입고 원본 불일치\n장부내역에서 입고 내용을 검토해 주세요.',
     'Bia · 2026-12-19 · Phiếu nhập gốc không khớp\nVui lòng kiểm tra nội dung phiếu nhập trong sổ.')), [
     [reviewLabels[0], '맥주 · 26-12-19 · 입고 원본 불일치', true], [reviewLabels[1], 'Bia · 19/12/2026 · Phiếu nhập gốc không khớp', true]]);
-  assert.deepEqual(both(reviewItem('2026-12-22 · OK Mart · 금액 불일치\n시트 2,500,000₫ / APP 2,300,000₫ · 차액 +200,000₫',
-    '2026-12-22 · OK Mart · Lệch số tiền\nSheet 2,500,000₫ / APP 2,300,000₫ · Lệch +200,000₫')), [
-    [reviewLabels[0], '12/22 · OK Mart · 금액 불일치\n시트 2,500,000₫ / APP 2,300,000₫ · 차액 +200,000₫', true],
-    [reviewLabels[1], '22/12 · OK Mart · Lệch số tiền\nSheet 2,500,000₫ / APP 2,300,000₫ · Lệch +200,000₫', true]]);
-  for (const [, , summarized] of both(reviewItem('OK Mart\n시트 1₫ / APP 2₫', 'OK Mart\nSheet 1₫ / APP 2₫'))) assert.equal(summarized, false, 'other wording is shown as written');
+  for (const [ko, vi] of [
+    ['일반 운영경비 미반영\n시트 2,200,000₫ / APP 미확인', 'Chi phí vận hành · Chưa ghi sổ\nSheet 2,200,000₫ / APP chưa xác định'],
+    ['OK Mart · 금액 불일치\n시트 2,500,000₫ / APP 2,300,000₫ · 차액 +200,000₫', 'OK Mart · Lệch số tiền\nSheet 2,500,000₫ / APP 2,300,000₫ · Lệch +200,000₫'],
+    ['장부 검산 미완료\n실패 단계: 회계시트 조회 · 응답 시간 초과', 'Chưa đối chiếu xong sổ\nBước lỗi: Đọc sheet kế toán · quá thời gian'],
+    ['장부 검산 미완료\n미완료 단계: 회계시트 정리', 'Chưa đối chiếu xong sổ\nBước chưa xong: chốt sheet kế toán'],
+    ['카드 입금·정산 자동 기표 실패\n자동 기표: 실패', 'Tiền thẻ · Tự ghi sổ lỗi\nTự ghi sổ: thất bại'],
+  ]) assert.deepEqual(both(ledgerItem(`2026-12-22 · ${ko}`, `2026-12-22 · ${vi}`)), [
+    [reviewLabels[0], `12/22 · ${ko}`, true], [reviewLabels[1], `22/12 · ${vi}`, true]]);
+  for (const [, , summarized] of both(ledgerItem('OK Mart\n시트 1₫ / APP 2₫', 'OK Mart\nSheet 1₫ / APP 2₫'))) assert.equal(summarized, false, 'other wording is shown as written');
   assert.deepEqual(both(item('inventory.low_stock', '재고 부족', 'Tồn kho thấp',
     '맥주\n알림 시 2 병 · 기준 5 병', 'Bia\nLúc thông báo 2 chai · Mức tối thiểu 5 chai')), [
     ['재고 - 재고 부족', '맥주 · 알림 시 2 병 · 기준 5 병', true], ['Tồn kho - Tồn kho thấp', 'Bia · Lúc thông báo 2 chai · Mức tối thiểu 5 chai', true]]);

@@ -1,11 +1,10 @@
 // BABA-NOTIFICATION-10A on the production migration order with the real inventory, ledger and projection
-// functions (isolated PGlite, synthetic rows only):
-// 1. 20261223110500: purchase_pending retired, purchase_review decided on its own, older callers keep working.
-// 2. 20261223111500: finished accounting-sheet comparison runs as the second source of purchase_review.
+// functions (isolated PGlite, synthetic rows only). 20261223110500: purchase_pending retired, purchase_review
+// decided on its own, older callers keep working. The ledger comparison is tested in notifications-10b-*.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { RETIRE_PENDING_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const PENDING = 'ledger.inventory_purchase_pending', REVIEW = 'ledger.inventory_purchase_review';
 const FAILED = 'ledger.inventory_projection_failed', LOW = 'inventory.low_stock', PAY = 'partner.supplier_payment_unconfirmed';
@@ -47,10 +46,9 @@ const financial = async db => JSON.stringify([
   await rows(db, 'select * from ledger_payables order by id'), await rows(db, 'select * from ledger_payable_allocations order by payable_id'),
   await rows(db, 'select * from ledger_candidates order by id'), await rows(db, 'select * from inventory_logs order by id'),
   await rows(db, 'select * from inventory order by id'), await rows(db, 'select * from ledger_inventory_projection_status order by 1')]);
-const fixture = async ({ retire = true, sheet = false } = {}) => {
+const fixture = async ({ retire = true } = {}) => {
   const db = await refineFixture();
   if (retire) await db.exec(RETIRE_PENDING_MIGRATION);
-  if (sheet) await db.exec(SHEET_REVIEW_MIGRATION);
   return db;
 };
 const KEY = 'B' + 'A'.repeat(86), AUTH = 'C'.repeat(22);
@@ -174,218 +172,5 @@ test('internal review: found, created, resolved without the pending type; text, 
     assert.equal((await sync(db, REVIEW, 710)).results[0].status, 'resolved');
     assert.equal((await one(db, 'select enabled from notification_private.policies where type_code=$1', [FAILED])).enabled, false, 'fixture default kept');
     assert.ok((await call(db, 'notification_policy_list_v1', OWNER)).types.some(x => x.code === FAILED));
-  } finally { await db.close(); }
-});
-
-// ---- 2. Sheet comparison runs ------------------------------------------------------------------------
-const publish = async (db, run) => (await one(db, 'select notification_private.ledger_sheet_review_publish($1::jsonb) r', [JSON.stringify(run)])).r;
-const FP = 'a'.repeat(32);
-/** Dates and times relative to the database clock: D = the last finished business day. */
-async function clock(db) {
-  const { d, prev } = await one(db, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '27 hours')::date::text d, ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '51 hours')::date::text prev");
-  const { now } = await one(db, 'select now() now');
-  const base = new Date(now).getTime();
-  // Successive finish times within the last minutes.
-  return { d, prev, at: minutes => new Date(base - minutes * 60_000).toISOString() };
-}
-let sequence = 0;
-const run = (c, minutes, items, extra = {}) => ({ runId: `dot-0600-${String(++sequence).padStart(4, '0')}`, businessDateFrom: c.prev, businessDateTo: c.d,
-  finishedAt: c.at(minutes), sheetComplete: true, appReadComplete: true, postCheckComplete: true, items, ...extra });
-const SK = 'sheet2026:12:okmart-pay-7f3a91';
-const mismatch = (c, extra = {}) => ({ sourceKey: SK, fingerprint: FP, businessDate: c.d, status: 'mismatch', reconfirmed: true,
-  relation: { kind: 'inventory_log', id: 720 }, cause: 'amount', sheetAmount: 2500000, appAmount: 2300000, ...extra });
-const matched = (c, extra = {}) => ({ sourceKey: SK, fingerprint: FP, businessDate: c.d, status: 'matched', sheetAmount: 2500000, appAmount: 2500000, ...extra });
-const statuses = result => { assert.equal(result.status, 'ok', JSON.stringify(result)); return result.results.map(r => r.status); };
-async function sheetDb({ enabled = true, push = false } = {}) {
-  const db = await fixture({ sheet: true });
-  await receipt(db, 720, { partner: 10 }); await project(db, 720);
-  if (enabled) await on(db, REVIEW, { push });
-  await db.exec("update notification_private.work_runtime set sheet_review_from = now() - interval '20 days'");
-  return db;
-}
-
-test('sheet: occurrence, repeat, update, explicit resolution, recurrence; no financial row changes', async () => {
-  const db = await sheetDb();
-  try {
-    const c = await clock(db), money = await financial(db);
-    const first = run(c, 30, [mismatch(c)]);
-    assert.deepEqual(statuses(await publish(db, first)), ['created']);
-    const [event] = await events(db);
-    assert.deepEqual([event.title_ko, event.title_vi, event.subject_type], ['입고 장부 검토 필요', 'Cần kiểm tra sổ nhập kho', 'ledger_sheet_review']);
-    assert.equal(event.body_ko, `${c.d} · Won Mart · 금액 불일치\n시트 2,500,000₫ / APP 2,300,000₫ · 차액 +200,000₫`);
-    assert.equal(event.body_vi, `${c.d} · Won Mart · Lệch số tiền\nSheet 2,500,000₫ / APP 2,300,000₫ · Lệch +200,000₫`);
-    assert.equal(event.href, '/admin/ledger/entries?month=2026-12&inventoryLogId=720&sourceKey=inventory-log%3A720');
-    assert.deepEqual(event.users, [OWNER, MASTER]);
-    assert.match(event.dedupe_key, /^sheet:\d+:1$/);
-    // The same run again changes nothing; the same id with other content is refused.
-    assert.equal((await publish(db, first)).status, 'duplicate');
-    assert.equal((await publish(db, { ...first, items: [] })).status, 'conflict');
-    assert.equal((await events(db))[0].seen, 1);
-    // The next run still sees it with other values: the same notification, updated.
-    assert.deepEqual(statuses(await publish(db, run(c, 25, [mismatch(c, { appAmount: 2600000 })]))), ['observed']);
-    let list = await events(db);
-    assert.equal(list.length, 1);
-    assert.ok(list[0].body_ko.endsWith('시트 2,500,000₫ / APP 2,600,000₫ · 차액 -100,000₫'));
-    // Not mentioned, or an older run arriving late: stays open.
-    assert.deepEqual(statuses(await publish(db, run(c, 20, []))), []);
-    assert.deepEqual(statuses(await publish(db, run(c, 28, [matched(c)]))), ['stale']);
-    assert.equal((await events(db))[0].status, 'open');
-    // Unproven matches are refused, the explicit one resolves, once.
-    assert.deepEqual((await publish(db, run(c, 19, [matched(c, { appAmount: 1 })]))).errors, [{ index: 0, reason: 'match_unproven' }]);
-    assert.deepEqual(statuses(await publish(db, run(c, 18, [matched(c)]))), ['resolved']);
-    assert.deepEqual((await events(db)).map(e => [e.status, e.resolution_reason]), [['resolved', 'sheet_match_confirmed']]);
-    assert.deepEqual(statuses(await publish(db, run(c, 17, [matched(c)]))), ['already_matched']);
-    // It comes back after the resolution: a new round.
-    assert.deepEqual(statuses(await publish(db, run(c, 16, [mismatch(c)]))), ['created']);
-    list = await events(db);
-    assert.deepEqual(list.map(e => [e.status, e.dedupe_key.split(':')[2]]), [['resolved', '1'], ['open', '2']]);
-    // The sheet transaction was removed: that ends it as well.
-    assert.deepEqual(statuses(await publish(db, run(c, 15, [{ sourceKey: SK, fingerprint: FP, businessDate: c.d, status: 'matched', sourceRemoved: true }]))), ['resolved']);
-    assert.deepEqual(statuses(await publish(db, run(c, 14, [matched(c, { sourceKey: 'sheet2026:12:never-seen-01' })]))), ['unknown_case']);
-    // The internal sweep never touches a sheet notification.
-    assert.deepEqual(statuses(await publish(db, run(c, 13, [mismatch(c)]))), ['created']);
-    await sync(db, REVIEW, 720);
-    assert.equal((await events(db)).at(-1).status, 'open');
-    assert.equal(await financial(db), money);
-  } finally { await db.close(); }
-});
-
-test('sheet: incomplete, stale, malformed and non-purchase runs change nothing', async () => {
-  const db = await sheetDb();
-  try {
-    const c = await clock(db);
-    assert.deepEqual(statuses(await publish(db, run(c, 30, [mismatch(c)]))), ['created']);
-    const state = async () => JSON.stringify([await events(db), await rows(db, 'select * from notification_private.ledger_sheet_review_cases'), await rows(db, 'select run_id from notification_private.ledger_sheet_review_runs')]);
-    const before = await state();
-    for (const flag of ['sheetComplete', 'appReadComplete', 'postCheckComplete']) {
-      for (const value of [false, undefined, 'true']) {
-        assert.equal((await publish(db, run(c, 10, [matched(c)], { [flag]: value }))).status, 'incomplete', `${flag} ${value}`);
-      }
-    }
-    const { today } = await one(db, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '3 hours')::date::text today");
-    assert.equal((await publish(db, run(c, 10, [matched(c)], { businessDateTo: today }))).status, 'incomplete', 'business day not over');
-    assert.equal((await publish(db, run(c, -60, [matched(c)]))).status, 'invalid_input', 'finished in the future');
-    assert.equal((await publish(db, run(c, 25 * 60, [matched(c)], { businessDateFrom: '2026-12-01', businessDateTo: '2026-12-01' }))).status, 'stale');
-    assert.equal((await publish(db, { ...run(c, 10, []), note: 'x' })).status, 'invalid_input');
-    assert.equal((await publish(db, 'Báo cáo: chênh lệch 3 mục')).status, 'invalid_input', 'a written report is not a run');
-    await db.exec(`insert into business_partners values(50,'QA 수리업체',true,'immediate',1,null);
-      insert into ledger_transactions(id,operation_id,type,occurred_at,business_date,recognition_month,amount,status,source_type,source_key,created_by,confirmed_by,category_id)
-        overriding system value values (9001,gen_random_uuid(),'expense',now(),'2026-12-22','2026-12-01',350000,'confirmed','manual','qa:repair',1,1,1)`);
-    const bad = {
-      relation: { relation: undefined }, not_purchase_work: { relation: { kind: 'ledger_transaction', id: 9001 } },
-      not_reconfirmed: { reconfirmed: false }, no_difference: { appAmount: 2500000 }, sheet_amount: { sheetAmount: null },
-      outside_scope: { businessDate: '2026-01-01' }, cause: { cause: 'pending' }, fingerprint: { fingerprint: 'x' }, status: { status: 'hold' },
-      item_shape: { memo: 'account 0123456789' }, amount: { appAmount: '2300000' }, business_date: { businessDate: '2026-02-31' },
-    };
-    for (const [reason, extra] of Object.entries(bad)) {
-      assert.deepEqual((await publish(db, run(c, 10, [mismatch(c, extra)]))).errors, [{ index: 0, reason }], reason);
-    }
-    // Row and cell positions are not an identity (12/23 report: G350, K345, I356).
-    for (const sourceKey of ['K345', 'sheet2026:12:K345', 'sheet2026:12:row345', 'sheet2026:december:345']) {
-      assert.deepEqual((await publish(db, run(c, 10, [mismatch(c, { sourceKey })]))).errors, [{ index: 0, reason: 'source_key' }], sourceKey);
-    }
-    assert.deepEqual((await publish(db, run(c, 10, [mismatch(c, { relation: { kind: 'partner', id: 50 }, cause: 'unmatched', appAmount: null })]))).errors,
-      [{ index: 0, reason: 'not_purchase_work' }], 'a partner without purchases');
-    assert.deepEqual((await publish(db, run(c, 10, [mismatch(c, { relation: { kind: 'partner', id: 10 } })]))).errors, [{ index: 0, reason: 'relation' }]);
-    // Sheet unpaid proves nothing; equal states and an unpaid purchase are normal.
-    for (const [sheetValue, appValue] of [['unpaid', 'paid'], ['paid', 'paid'], ['partial', 'partial']]) {
-      assert.deepEqual((await publish(db, run(c, 10, [mismatch(c, { cause: 'payment_status', appAmount: null, sheetValue, appValue })]))).errors, [{ index: 0, reason: 'no_difference' }]);
-    }
-    // One bad item: the good one is not applied either.
-    assert.deepEqual((await publish(db, run(c, 10, [matched(c), mismatch(c)]))).errors, [{ index: 1, reason: 'source_key_repeated' }]);
-    assert.equal(await state(), before);
-  } finally { await db.close(); }
-});
-
-test('sheet: every cause in KO/VI; unknown APP value is never 0; relation and link', async () => {
-  const db = await sheetDb();
-  try {
-    const c = await clock(db);
-    const { tx } = await one(db, "select resolved_transaction_id::int tx from ledger_candidates where source_key='inventory-log:720'");
-    assert.ok(tx, 'the fixture purchase is booked');
-    const base = { fingerprint: FP, businessDate: c.d, status: 'mismatch', reconfirmed: true, sheetAmount: 120000 };
-    const [y, m, d] = c.d.split('-'), [, pm, pd] = c.prev.split('-');
-    const cases = [
-      [{ cause: 'unmatched', relation: { kind: 'partner', id: 10 } }, 'APP 거래 미확인\n시트 120,000₫ / APP 미확인', 'Chưa thấy giao dịch APP\nSheet 120,000₫ / APP chưa xác định', `/admin/ledger/entries?month=${y}-${m}`],
-      [{ cause: 'payment_status', relation: { kind: 'ledger_transaction', id: tx }, sheetValue: 'paid', appValue: 'unpaid' }, '지급 상태 불일치\n시트 지급 120,000₫ / APP 미지급', 'Lệch trạng thái trả tiền\nSheet đã trả 120,000₫ / APP chưa trả'],
-      [{ cause: 'account', relation: { kind: 'inventory_log', id: 720 }, sheetValue: 'store_cash', appValue: 'baba_corporate_bank' }, '계좌 불일치\n시트 매장 현금 / APP BABA 법인계좌 · 120,000₫', 'Lệch tài khoản\nSheet Tiền mặt / APP TK công ty · 120,000₫'],
-      [{ cause: 'business_date', relation: { kind: 'inventory_log', id: 720 }, sheetValue: c.d, appValue: c.prev }, `귀속일 불일치\n시트 ${m}/${d} / APP ${pm}/${pd} · 120,000₫`, `Lệch ngày ghi sổ\nSheet ${d}/${m} / APP ${pd}/${pm} · 120,000₫`],
-      [{ cause: 'duplicate', relation: { kind: 'inventory_log', id: 720 }, appAmount: 240000 }, '중복 기표 의심\n시트 120,000₫ / APP 240,000₫ · 차액 -120,000₫', 'Nghi ghi sổ trùng\nSheet 120,000₫ / APP 240,000₫ · Lệch -120,000₫'],
-    ];
-    const result = await publish(db, run(c, 30, cases.map(([item], i) => ({ ...base, ...item, sourceKey: `sheet2026:12:cause-case-${i}x` }))));
-    assert.deepEqual(statuses(result), cases.map(() => 'created'));
-    const list = await events(db);
-    const linked = '/admin/ledger/entries?month=2026-12&inventoryLogId=720&sourceKey=inventory-log%3A720';
-    cases.forEach(([, ko, vi, href = linked], i) => {
-      assert.equal(list[i].body_ko, `${c.d} · Won Mart · ${ko}`);
-      assert.equal(list[i].body_vi, `${c.d} · Won Mart · ${vi}`);
-      assert.equal(list[i].href, href);
-    });
-    // An amount for a transaction that was not found in the APP is refused, not shown.
-    assert.deepEqual((await publish(db, run(c, 20, [mismatch(c, { cause: 'unmatched', appAmount: 0 })]))).errors, [{ index: 0, reason: 'app_amount' }]);
-  } finally { await db.close(); }
-});
-
-test('sheet: never retroactive (OFF, turned ON later, before install); a recurrence after ON is new work', async () => {
-  const db = await sheetDb({ enabled: false });
-  try {
-    const c = await clock(db);
-    assert.deepEqual(statuses(await publish(db, run(c, 50, [mismatch(c)]))), ['disabled'], 'OFF');
-    await policy(db, REVIEW); // ON now, after the business day
-    assert.deepEqual(statuses(await publish(db, run(c, 45, [mismatch(c)]))), ['disabled'], 'known since OFF');
-    assert.deepEqual(statuses(await publish(db, run(c, 44, [mismatch(c, { sourceKey: 'sheet2026:12:first-seen-late' })]))), ['disabled'], 'its day ended before ON');
-    assert.deepEqual(await events(db), []);
-    await db.exec(agePolicySql(REVIEW, '40 minutes'));
-    assert.deepEqual(statuses(await publish(db, run(c, 35, [matched(c)]))), ['resolved'], 'a silent round ends silently');
-    assert.deepEqual(statuses(await publish(db, run(c, 34, [mismatch(c)]))), ['created'], 'matched after ON, then different again');
-    assert.equal((await events(db)).length, 1);
-    // Before the install of the contract.
-    await db.exec(`${agePolicySql(REVIEW, '20 days')} update notification_private.work_runtime set sheet_review_from = now();`);
-    assert.deepEqual(statuses(await publish(db, run(c, 20, [mismatch(c, { sourceKey: 'sheet2026:12:before-install' })]))), ['disabled']);
-  } finally { await db.close(); }
-});
-
-test('sheet: an amount already notified by the internal check of the same purchase is not sent twice', async () => {
-  const db = await sheetDb();
-  try {
-    const c = await clock(db);
-    await db.exec("update inventory_logs set change_quantity = 0 where id = 720"); // internal review state
-    assert.equal((await sync(db, REVIEW, 720)).results[0].status, 'created');
-    assert.deepEqual(statuses(await publish(db, run(c, 30, [mismatch(c),
-      mismatch(c, { sourceKey: 'sheet2026:12:other-problem', cause: 'account', appAmount: undefined, sheetValue: 'store_cash', appValue: 'baba_corporate_bank' })]))), ['covered', 'created'], 'another problem stays separate');
-    await db.exec("update inventory_logs set reason = 'adjust' where id = 720");
-    assert.equal((await sync(db, REVIEW, 720)).results[0].status, 'resolved');
-    await db.exec("update inventory_logs set reason = 'purchase', change_quantity = 10 where id = 720");
-    assert.deepEqual(statuses(await publish(db, run(c, 25, [mismatch(c)]))), ['created'], 'still different after the internal one ended');
-  } finally { await db.close(); }
-});
-
-test('sheet: no application role can publish or read; push follows the policy, the round and one hour', async () => {
-  const db = await sheetDb({ push: true });
-  try {
-    const c = await clock(db);
-    for (const role of ['anon', 'authenticated', 'service_role']) {
-      await db.exec(`set role ${role}`);
-      await assert.rejects(db.query("select notification_private.ledger_sheet_review_publish('{}'::jsonb)"), /permission denied/, role);
-      await assert.rejects(db.query('select * from notification_private.ledger_sheet_review_cases'), /permission denied/, role);
-      await db.exec('reset role');
-    }
-    assert.deepEqual(await rows(db, "select p.proname from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname like '%sheet_review%'"), [], 'no API surface');
-    await subscribe(db, OWNER, '1');
-    const queued = () => rows(db, 'select id::int id,status from notification_private.push_deliveries order by id');
-    assert.deepEqual(statuses(await publish(db, run(c, 90, [mismatch(c, { sourceKey: 'sheet2026:12:late-publish-1' })]))), ['created']);
-    assert.deepEqual(await queued(), [], 'published over an hour after the run: in-app only');
-    assert.deepEqual(statuses(await publish(db, run(c, 30, [mismatch(c)]))), ['created']);
-    assert.equal((await queued()).length, 1);
-    const claim = (await call(db, 'notification_push_claim_v1', null, 10, 90)).items;
-    assert.equal(claim.length, 1);
-    const ready = () => call(db, 'notification_push_device_preference_ready_v1', claim[0].deliveryId, claim[0].claimToken);
-    assert.equal((await ready()).send, true);
-    assert.deepEqual(statuses(await publish(db, run(c, 20, [matched(c)]))), ['resolved']);
-    assert.equal((await ready()).send, false, 'resolved between claim and send');
-    // Policy OFF: nothing is created or queued.
-    await policy(db, REVIEW, { enabled: false });
-    assert.deepEqual(statuses(await publish(db, run(c, 10, [mismatch(c)]))), ['disabled']);
-    assert.equal((await queued()).length, 1);
   } finally { await db.close(); }
 });

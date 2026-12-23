@@ -36,8 +36,8 @@ const EXPECTED = {
     ko: ['미퇴근', '퇴근 기록이 없는 근무를 확인해 주세요.'],
     vi: ['Chưa chấm công ra', 'Vui lòng kiểm tra ca làm chưa có giờ ra.'] },
   'ledger.inventory_purchase_review': {
-    ko: ['입고 장부 검토 필요', '장부 확인이 필요한 입고 내역이 있습니다.'],
-    vi: ['Kiểm tra sổ nhập kho', 'Có phiếu nhập cần kiểm tra trong sổ.'] },
+    ko: ['장부 검토 필요', '확인이 필요한 장부 항목이 있습니다.'],
+    vi: ['Cần kiểm tra sổ sách', 'Có mục sổ sách cần kiểm tra.'] },
   'inventory.low_stock': {
     ko: ['재고 부족', '기준 수량 이하로 떨어진 재고를 확인해 주세요.'],
     vi: ['Tồn kho thấp', 'Vui lòng kiểm tra mặt hàng dưới mức tối thiểu.'] },
