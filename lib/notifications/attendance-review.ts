@@ -16,9 +16,11 @@ export type EarlyLeaveReview = {
   rawEarlyLeaveMinutes: number; effectiveEarlyLeaveMinutes: number;
   actualCheckOutAt: string | null;
   storeAverageCheckOutAt: string | null; storeCheckOutCount: number; storeOpenCount: number;
+  sourceVersion: string | null;
 };
 export type MissingCheckout = {
   id: number; user_id: number; work_date: string; check_in_at: string; auto_close_at: string | null;
+  updated_at: string | null;
   user: unknown | null;
 };
 export type AttendanceReviews = { early: Map<number, EarlyLeaveReview>; missing: Map<number, MissingCheckout> };
@@ -57,6 +59,7 @@ async function post(body: Record<string, unknown>): Promise<ReviewOutcome> {
     });
     const json = await response.json();
     if (response.ok && json?.ok === true) return { kind: "saved" };
+    if (json?.ok === false && json.code === "REVIEW_UNAVAILABLE") return { kind: "refused", message: json.message ?? null };
     if (response.status >= 500 || json?.ok !== false) return { kind: "unknown" };
     return { kind: "refused", message: typeof json.message === "string" ? json.message : null };
   } catch {
@@ -67,11 +70,12 @@ async function post(body: Record<string, unknown>): Promise<ReviewOutcome> {
 /** `expected` = the values on the card: the server refuses the decision when any of them has changed. */
 export const decideEarlyLeave = (record: EarlyLeaveReview, selection: EarlyLeaveSelection, lang: "ko" | "vi") => post({
   action: "resolve_early_leave", attendance_id: record.id, selection, lang,
-  expected: { userId: record.user_id, workDate: record.work_date, checkOutAt: record.actualCheckOutAt,
-    rawMinutes: record.rawEarlyLeaveMinutes, effectiveMinutes: record.effectiveEarlyLeaveMinutes },
+  expected: { version: record.sourceVersion, userId: record.user_id, workDate: record.work_date, checkOutAt: record.actualCheckOutAt,
+    rawMinutes: record.rawEarlyLeaveMinutes, effectiveMinutes: record.effectiveEarlyLeaveMinutes,
+    storeAverageCheckOutAt: record.storeAverageCheckOutAt, storeCheckOutCount: record.storeCheckOutCount, storeOpenCount: record.storeOpenCount },
 });
 
 export const correctMissingCheckout = (record: MissingCheckout, lang: "ko" | "vi") => post({
   action: "auto_close_missing_checkout", attendance_id: record.id, user_id: record.user_id, work_date: record.work_date, lang,
-  expected: { userId: record.user_id, workDate: record.work_date, checkInAt: record.check_in_at, checkOutAt: record.auto_close_at },
+  expected: { version: record.updated_at, userId: record.user_id, workDate: record.work_date, checkInAt: record.check_in_at, checkOutAt: record.auto_close_at },
 });

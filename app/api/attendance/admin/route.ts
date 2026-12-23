@@ -29,14 +29,14 @@ import {
 import { recordAttendanceAuditLog } from "@/lib/attendance/audit-log";
 import { EARLY_LEAVE_REVIEW_START_DATE, isEarlyLeaveSelection } from "@/lib/attendance/early-leave-review";
 import { loadEarlyLeaveReviewContexts } from "@/lib/attendance/early-leave-review-server";
-import { loadEarlyLeaveDisplayContexts } from "@/lib/attendance/early-leave-display-context-server";
+import { loadEarlyLeaveDisplayContexts, loadStoreCheckoutEvidence } from "@/lib/attendance/early-leave-display-context-server";
 import {
   ATTENDANCE_TRACKING_DISABLED_CODE,
   getAttendanceTrackingDisabledMessage,
   isAttendanceTrackingUser,
 } from "@/lib/attendance/tracking-policy";
 import { scheduleWorkNotificationSweep, syncWorkSubject } from "@/lib/notifications/work";
-import { matchesExpectedReview } from "@/lib/attendance/expected-review";
+import { matchesExpectedEvidence, matchesExpectedReview } from "@/lib/attendance/expected-review";
 
 type Action =
   | "force_check_in"
@@ -90,6 +90,13 @@ function reviewChanged(lang: "ko" | "vi") {
     : "근태 기록이나 기준이 변경되었습니다. 최신 값을 다시 확인해주세요." }, { status: 409 });
 }
 
+/** 10D-FIX: the current reference could not be read, so the decision is not made. Nothing is saved. */
+function reviewUnavailable(lang: "ko" | "vi") {
+  return NextResponse.json({ ok: false, code: "REVIEW_UNAVAILABLE", message: lang === "vi"
+    ? "Chưa lưu vì không kiểm tra được dữ liệu chấm công mới nhất. Vui lòng thử lại."
+    : "최신 근태 정보를 확인하지 못해 저장하지 않았습니다. 다시 시도해주세요." }, { status: 503 });
+}
+
 function resolveReplacedPendingLeave(record: ObservedAttendance | null) {
   if (record?.status !== ATTENDANCE_STATUS.LEAVE ||
       (record.approval_status !== null && record.approval_status !== APPROVAL_STATUS.PENDING)) return false;
@@ -124,7 +131,7 @@ export async function GET(req: Request) {
     // 이 범위 확장이 조회량을 과도하게 늘리지 않는다.
     const { data: candidates, error } = await supabaseServer
       .from("attendance_records")
-      .select("id, user_id, work_date, check_in_at")
+      .select("id, user_id, work_date, check_in_at, updated_at")
       .not("check_in_at", "is", null)
       .is("check_out_at", null)
       .lte("work_date", businessDate)
@@ -339,9 +346,17 @@ async function handlePost(req: Request) {
         fallbackScheduledStartTime: targetUser.work_start_time, fallbackScheduledEndTime: targetUser.work_end_time,
         checkInAt: target.check_in_at, checkOutAt: target.check_out_at});
       if (expected !== undefined && !matchesExpectedReview(expected, {
-        userId: Number(target.user_id), workDate: target.work_date, checkOutAt: target.check_out_at,
+        version: target.updated_at, userId: Number(target.user_id), workDate: target.work_date, checkOutAt: target.check_out_at,
         rawMinutes: resolved.rawEarlyLeaveMinutes, effectiveMinutes: resolved.effectiveEarlyLeaveMinutes,
       })) return reviewChanged(lang);
+      if (expected !== undefined) {
+        // Read last, right before the decision: another employee's check-out changes the reference that was shown.
+        let evidence;
+        try {
+          evidence = await loadStoreCheckoutEvidence({ id: Number(target.id), user_id: Number(target.user_id), work_date: target.work_date });
+        } catch { return reviewUnavailable(lang); }
+        if (!matchesExpectedEvidence(expected, evidence)) return reviewChanged(lang);
+      }
       const {data: result, error: resolveError} = await supabaseServer.rpc("attendance_admin_resolve_early_leave_v1", {
         p_attendance_record_id: target.id, p_actor_user_id: auth.actor.id, p_selection: selection,
         p_expected_updated_at: target.updated_at, p_expected_check_in_at: target.check_in_at,
@@ -1401,7 +1416,7 @@ async function handlePost(req: Request) {
       }
 
       if (expected !== undefined && !matchesExpectedReview(expected, {
-        userId: Number(existing.user_id), workDate: existing.work_date,
+        version: existing.updated_at, userId: Number(existing.user_id), workDate: existing.work_date,
         checkInAt: existing.check_in_at, checkOutAt: autoCheckOutIso,
       })) return reviewChanged(lang);
 

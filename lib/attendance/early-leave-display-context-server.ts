@@ -19,7 +19,7 @@ export async function loadEarlyLeaveDisplayContexts(
 
   // Batch by dates, never by cards. Page large backlogs rather than silently truncating at the API row limit.
   const attendanceQuery = () => supabaseServer.from("attendance_records")
-    .select("id,user_id,work_date,status,check_out_at").in("work_date", dates)
+    .select("id,user_id,work_date,status,check_out_at,updated_at").in("work_date", dates)
     .not("check_out_at", "is", null).order("id");
   const scheduleQuery = () => supabaseServer.from("employee_work_schedule_versions")
     .select("id,user_id,start_time,end_time,effective_from,effective_to")
@@ -41,4 +41,21 @@ export async function loadEarlyLeaveDisplayContexts(
     readAll<EarlyLeaveDisplaySchedule>(scheduleQuery),
   ]);
   return buildEarlyLeaveDisplayContexts(targets, attendance, schedules, openRecords);
+}
+
+/**
+ * 10D-FIX: the store-wide check-out evidence of one business day as it is now, read in one statement so the
+ * average and both counts belong together. Same calculation as the card. Throws when it cannot be read.
+ */
+export async function loadStoreCheckoutEvidence(target: EarlyLeaveDisplayTarget): Promise<
+  Pick<EarlyLeaveDisplayContext, "storeAverageCheckOutAt" | "storeCheckOutCount" | "storeOpenCount">
+> {
+  const { data, error } = await supabaseServer.from("attendance_records")
+    .select("id,user_id,work_date,status,check_in_at,check_out_at").eq("work_date", target.work_date);
+  if (error || !data) throw new Error("STORE_CHECKOUT_EVIDENCE_READ_FAILED");
+  const day = data as (EarlyLeaveDisplayAttendance & { check_in_at: string | null })[];
+  const context = buildEarlyLeaveDisplayContexts([target], day, [],
+    day.filter((record) => record.check_in_at !== null && record.check_out_at === null)).get(target.id)!;
+  return { storeAverageCheckOutAt: context.storeAverageCheckOutAt, storeCheckOutCount: context.storeCheckOutCount,
+    storeOpenCount: context.storeOpenCount };
 }

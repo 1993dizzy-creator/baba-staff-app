@@ -24,6 +24,7 @@ function client(db, hooks) {
     const where = [], args = [];
     const arg = value => { args.push(value); return `$${args.length}`; };
     const run = async mode => {
+      if (hooks.failRead?.(table, where)) return { data: null, error: { code: '57014', message: 'timeout' } };
       hooks.queries.push(`${verb}:${table}`);
       if (verb === 'update') await hooks.beforeUpdate?.(table);
       const filter = where.length ? ` where ${where.join(' and ')}` : '';
@@ -158,8 +159,9 @@ async function setup() {
   return { db, hooks, get, post, add, record, sync, openCount, cards, audits, day, next };
 }
 const at = (date, time) => `${date}T${time}:00+07:00`;
-const seenEarly = r => ({ userId: r.user_id, workDate: r.work_date, checkOutAt: r.actualCheckOutAt, rawMinutes: r.rawEarlyLeaveMinutes, effectiveMinutes: r.effectiveEarlyLeaveMinutes });
-const seenMissing = r => ({ userId: r.user_id, workDate: r.work_date, checkInAt: r.check_in_at, checkOutAt: r.auto_close_at });
+const seenEarly = r => ({ version: r.sourceVersion, storeAverageCheckOutAt: r.storeAverageCheckOutAt, storeCheckOutCount: r.storeCheckOutCount,
+  storeOpenCount: r.storeOpenCount, userId: r.user_id, workDate: r.work_date, checkOutAt: r.actualCheckOutAt, rawMinutes: r.rawEarlyLeaveMinutes, effectiveMinutes: r.effectiveEarlyLeaveMinutes });
+const seenMissing = r => ({ version: r.updated_at, userId: r.user_id, workDate: r.work_date, checkInAt: r.check_in_at, checkOutAt: r.auto_close_at });
 const decide = (r, selection, expected = seenEarly(r)) => ({ action: 'resolve_early_leave', attendance_id: r.id, selection, expected });
 const correct = (r, expected = seenMissing(r)) => ({ action: 'auto_close_missing_checkout', attendance_id: r.id, user_id: r.user_id, work_date: r.work_date, expected });
 
@@ -202,7 +204,7 @@ test('early leave: card values, both decisions equal the attendance screen, reso
   assert.equal((await s.get()).earlyLeaveReviewRecords.length, 0, 'the existing banner source is empty too');
   // Twice: refused, nothing written again.
   const again = await s.post(decide(card, 'use_effective'));
-  assert.deepEqual([again.status, again.code], [409, 'REVIEW_NOT_REQUIRED']);
+  assert.deepEqual([again.status, again.code], [409, 'REVIEW_CHANGED']);
   assert.equal((await s.record(a)).early_leave_minutes, 120);
   assert.equal((await s.audits(a)).length, 1);
 
@@ -284,10 +286,10 @@ test('concurrent, forged and unauthorized requests save nothing', async () => {
     assert.deepEqual([(await s.audits(m)).length, (await s.audits(e)).length, await s.openCount()], [0, 0, 2]);
   };
   // Another employee, day, time, minutes, or a malformed expectation.
-  for (const patch of [{ userId: U.staffHall }, { workDate: s.next }, { checkOutAt: at(s.day, '22:59') }, { rawMinutes: 0 }, { effectiveMinutes: '60' }]) {
+  for (const patch of [{ version: null }, { version: '2026-12-01T00:00:00+00:00' }, { storeAverageCheckOutAt: null }, { storeCheckOutCount: 9 }, { storeOpenCount: 0 }, { userId: U.staffHall }, { workDate: s.next }, { checkOutAt: at(s.day, '22:59') }, { rawMinutes: 0 }, { effectiveMinutes: '60' }]) {
     assert.equal((await s.post(decide(card, 'use_raw', { ...seenEarly(card), ...patch }))).code, 'REVIEW_CHANGED', JSON.stringify(patch));
   }
-  for (const expected of [null, 'x', {}, { ...seenMissing(open), checkInAt: null }, { ...seenMissing(open), checkOutAt: at(s.next, '02:00') }]) {
+  for (const expected of [null, 'x', {}, { ...seenMissing(open), version: undefined }, { ...seenMissing(open), checkInAt: null }, { ...seenMissing(open), checkOutAt: at(s.next, '02:00') }]) {
     assert.equal((await s.post(correct(open, expected))).code, 'REVIEW_CHANGED', JSON.stringify(expected));
   }
   assert.equal((await s.post({ ...correct(open), user_id: U.staffHall })).status, 404);
@@ -320,7 +322,10 @@ test('concurrent, forged and unauthorized requests save nothing', async () => {
   // Two administrators at the same time: exactly one decision and one audit entry each.
   const both = await Promise.all([s.post(decide(card, 'use_raw')), s.post(decide(card, 'use_effective'))]);
   assert.deepEqual(both.map(r => r.status).sort(), [200, 409]);
-  const closing = await Promise.all([s.post(correct(open)), s.post(correct(open))]);
+  // The record changed after the card was shown (another administrator's edit): the old card is refused, the new one works.
+  assert.equal((await s.post(correct(open))).code, 'REVIEW_CHANGED');
+  const [fresh] = (await s.get()).unresolvedOpenRecords;
+  const closing = await Promise.all([s.post(correct(fresh)), s.post(correct(fresh))]);
   assert.deepEqual(closing.map(r => r.status).sort(), [200, 409]);
   assert.deepEqual([(await s.audits(m)).length, (await s.audits(e)).length, await s.openCount()], [1, 1, 0]);
 });
@@ -344,4 +349,65 @@ test('a failed notification sync never fails the saved change; request count doe
   await s.add(U.staffHall, at(s.day, '20:00'));
   assert.equal((await s.get()).earlyLeaveReviewRecords.length, 3);
   assert.equal(await cost(), single);
+});
+
+test('10D-FIX: a changed reference or source version refuses the decision; the latest card is accepted', async () => {
+  const s = await setup();
+  const id = await s.add(U.staffBar, at(s.day, '23:00'));
+  const other = await s.add(U.leaderBar, null);
+  const third = await s.add(U.leaderHall, at(s.next, '01:00'));
+  await s.sync(EARLY, id);
+  const card = async () => (await s.get()).earlyLeaveReviewRecords.find(r => r.id === id);
+  const write = (sql, args) => s.db.query(`update public.attendance_records set ${sql},updated_at=clock_timestamp() where id=$1`, args);
+  const refused = async (seen, label) => {
+    const answer = await s.post(decide(seen, 'use_raw'));
+    assert.deepEqual([answer.status, answer.code], [409, 'REVIEW_CHANGED'], label);
+    assert.deepEqual([(await s.record(id)).early_leave_minutes, (await s.audits(id)).length, await s.openCount()], [0, 0, 1], label);
+  };
+  let seen = await card();
+  assert.deepEqual([seen.storeCheckOutCount, seen.storeOpenCount], [2, 1]);
+
+  // Another employee checks out: at the current average (only the counts move), then corrected (only the average moves).
+  await write('check_out_at=$2', [other, seen.storeAverageCheckOutAt]);
+  await refused(seen, 'counts');
+  const counted = await card();
+  assert.deepEqual([counted.storeAverageCheckOutAt, counted.storeCheckOutCount, counted.storeOpenCount], [seen.storeAverageCheckOutAt, 3, 0]);
+  await write('check_out_at=$2', [other, at(s.day, '22:00')]);
+  await refused(counted, 'average');
+  // A check-out cancelled: the day is open again.
+  seen = await card();
+  await write('check_out_at=null', [third]);
+  await refused(seen, 'reopened');
+
+  // The reviewed record itself: a note, then the same time written again. Times and minutes are equal, the version is not.
+  for (const change of ["note='x'", 'check_out_at=check_out_at']) {
+    seen = await card();
+    await write(change, [id]);
+    await refused(seen, change);
+    const now = await card();
+    assert.deepEqual([now.rawEarlyLeaveMinutes, now.actualCheckOutAt, now.storeAverageCheckOutAt], [seen.rawEarlyLeaveMinutes, seen.actualCheckOutAt, seen.storeAverageCheckOutAt]);
+  }
+
+  // The reference cannot be read: refused as such, nothing saved.
+  seen = await card();
+  s.hooks.failRead = (table, where) => table === 'attendance_records' && where.length === 1 && where[0].includes('"work_date"');
+  const unread = await s.post(decide(seen, 'use_raw'));
+  assert.deepEqual([unread.status, unread.code], [503, 'REVIEW_UNAVAILABLE']);
+  assert.deepEqual([(await s.record(id)).early_leave_minutes, (await s.audits(id)).length, await s.openCount()], [0, 0, 1]);
+  // The attendance screen (no seen values) does not need the reference and works as before.
+  s.hooks.failRead = null;
+
+  // An employee without a check-out never blocks by itself: the latest card is accepted with the existing minutes.
+  assert.ok(seen.storeOpenCount > 0);
+  assert.equal((await s.post(decide(seen, 'use_effective'))).ok, true);
+  assert.deepEqual([(await s.record(id)).early_leave_minutes, (await s.audits(id)).length, await s.openCount()], [60, 1, 0]);
+
+  // Missing check-out: the version is enough to refuse, the reference of the day is not part of it.
+  const open = (await s.get()).unresolvedOpenRecords.find(r => r.id === third);
+  await write("note='y'", [third]);
+  assert.equal((await s.post(correct(open))).code, 'REVIEW_CHANGED');
+  assert.equal((await s.record(third)).check_out_at, null);
+  const latest = (await s.get()).unresolvedOpenRecords.find(r => r.id === third);
+  await write('check_out_at=$2', [other, at(s.day, '22:30')]);
+  assert.equal((await s.post(correct(latest))).ok, true);
 });

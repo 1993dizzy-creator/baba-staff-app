@@ -24,8 +24,8 @@ const card = (id, typeCode, subjectId, extra = {}) => ({ id, typeCode, domain: '
   subjectType: 'attendance_record', subjectId: String(subjectId), href: '/admin/payroll/attendance/8?month=2026-12&date=2026-12-21',
   status: 'open', firstObservedAt: '2026-12-21T18:30:00Z', lastObservedAt: '2026-12-21T18:30:00Z', resolvedAt: null, readAt: null, ...extra });
 const early = (id, extra = {}) => ({ id, user_id: 8, work_date: '2026-12-21', rawEarlyLeaveMinutes: 120, effectiveEarlyLeaveMinutes: 60,
-  actualCheckOutAt: '2026-12-21T16:00:00Z', storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1, user: { id: 8 }, ...extra });
-const missing = (id, extra = {}) => ({ id, user_id: 9, work_date: '2026-12-21', check_in_at: '2026-12-21T09:02:00Z', auto_close_at: '2026-12-21T16:30:00Z', user: { id: 9 }, ...extra });
+  actualCheckOutAt: '2026-12-21T16:00:00Z', storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1, sourceVersion: '2026-12-21T16:00:00.123456+00:00', user: { id: 8 }, ...extra });
+const missing = (id, extra = {}) => ({ id, user_id: 9, work_date: '2026-12-21', check_in_at: '2026-12-21T09:02:00Z', auto_close_at: '2026-12-21T16:30:00Z', updated_at: '2026-12-21T09:02:00.654321+00:00', user: { id: 9 }, ...extra });
 
 async function open(page, { lang = 'ko', width = 390, items, reviews }) {
   await page.setViewportSize({ width, height: 800 });
@@ -98,7 +98,8 @@ test('decisions: one request per double click, seen values sent, resolved only a
     await open(page, { items, reviews: { earlyLeaveReviewRecords: [early(11)], unresolvedOpenRecords: [missing(13)] } });
     await panel(page, 1).getByRole('button', { name: t.useEffective }).evaluate(node => { node.click(); node.click(); });
     assert.deepEqual(await posted(page), [{ action: 'resolve_early_leave', attendance_id: 11, selection: 'use_effective', lang: 'ko',
-      expected: { userId: 8, workDate: '2026-12-21', checkOutAt: '2026-12-21T16:00:00Z', rawMinutes: 120, effectiveMinutes: 60 } }]);
+      expected: { version: '2026-12-21T16:00:00.123456+00:00', userId: 8, workDate: '2026-12-21', checkOutAt: '2026-12-21T16:00:00Z', rawMinutes: 120, effectiveMinutes: 60,
+        storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1 } }]);
     assert.equal(await panel(page, 3).getByRole('button').isDisabled(), true);
     assert.equal(await page.getByText(t.saved).count(), 0, 'no success before the answer');
     await reply(page, API, { ok: true, record: {} }, { method: 'POST' });
@@ -117,7 +118,7 @@ test('decisions: one request per double click, seen values sent, resolved only a
     answer = true;
     await panel(page, 3).getByRole('button').click();
     assert.deepEqual((await posted(page))[1], { action: 'auto_close_missing_checkout', attendance_id: 13, user_id: 9, work_date: '2026-12-21', lang: 'ko',
-      expected: { userId: 9, workDate: '2026-12-21', checkInAt: '2026-12-21T09:02:00Z', checkOutAt: '2026-12-21T16:30:00Z' } });
+      expected: { version: '2026-12-21T09:02:00.654321+00:00', userId: 9, workDate: '2026-12-21', checkInAt: '2026-12-21T09:02:00Z', checkOutAt: '2026-12-21T16:30:00Z' } });
     // Changed meanwhile: the server's message, the new time, and the card stays unresolved.
     await reply(page, API, { ok: false, code: 'REVIEW_CHANGED', message: '변경됨' }, { method: 'POST', status: 409 });
     await reply(page, API, { ok: true, earlyLeaveReviewRecords: [], unresolvedOpenRecords: [missing(13, { auto_close_at: '2026-12-21T16:00:00Z' })] });
@@ -159,6 +160,25 @@ test('network loss, refusal, failed read, already handled and user switch never 
     await reply(page, API, nothing);
     await panel(page, 1).getByText(t.nothing).waitFor();
     assert.equal(await panel(page, 1).getByRole('button').count(), 0);
+
+    // The reference changed or could not be read: the latest card with a new choice, nothing reported as saved.
+    for (const [status, code, shown] of [[409, 'REVIEW_CHANGED', '00:20'], [503, 'REVIEW_UNAVAILABLE', '00:05']]) {
+      await open(page, { items, reviews });
+      await panel(page, 1).getByRole('button', { name: t.useEffective }).click();
+      await reply(page, API, { ok: false, code, message: code }, { method: 'POST', status });
+      await reply(page, API, { ok: true, unresolvedOpenRecords: [], earlyLeaveReviewRecords: [shown === '00:20'
+        ? early(11, { storeAverageCheckOutAt: '2026-12-21T17:20:00Z', storeCheckOutCount: 9, storeOpenCount: 0 }) : early(11)] });
+      await panel(page, 1).getByText(code).waitFor();
+      assert.ok((await panel(page, 1).innerText()).includes(shown));
+      assert.deepEqual([await panel(page, 1).getByRole('button').count(), (await posted(page)).length], [2, 1], 'no automatic second decision');
+    }
+    // The current state cannot be read after a refusal: no buttons.
+    await open(page, { items, reviews });
+    await panel(page, 1).getByRole('button', { name: t.useRaw }).click();
+    await reply(page, API, { ok: false, code: 'REVIEW_CHANGED', message: 'x' }, { method: 'POST', status: 409 });
+    await reply(page, API, { ok: false }, { status: 500 });
+    await panel(page, 1).getByText(t.loadFailed).waitFor();
+    assert.equal(await panel(page, 1).getByRole('button', { name: t.useRaw }).count(), 0);
 
     // Manual refresh after a failed read: one new read, not one more from the list refresh it starts.
     await open(page, { items });

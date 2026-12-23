@@ -12,10 +12,12 @@ export type EarlyLeaveDisplayContext = {
   storeCheckOutCount: number;
   /** Employees still without a check-out that business day: above 0 the store average is not final. */
   storeOpenCount: number;
+  /** The reviewed record's updated_at exactly as read: its source version. */
+  sourceVersion: string | null;
 };
 
 export type EarlyLeaveDisplayTarget = { id: number; user_id: number; work_date: string };
-export type EarlyLeaveDisplayAttendance = EarlyLeaveDisplayTarget & { status: string; check_out_at: string | null };
+export type EarlyLeaveDisplayAttendance = EarlyLeaveDisplayTarget & { status: string; check_out_at: string | null; updated_at?: string | null };
 export type EarlyLeaveDisplaySchedule = {
   user_id: number;
   start_time: string;
@@ -101,6 +103,7 @@ export function buildEarlyLeaveDisplayContexts(
       storeAverageCheckOutAt: storeAverage === null ? null : new Date(Math.round(storeAverage / 60_000) * 60_000).toISOString(),
       storeCheckOutCount: store.length,
       storeOpenCount: openDays.get(target.work_date)?.size ?? 0,
+      sourceVersion: recordsById.get(target.id)?.updated_at ?? null,
     }];
   }));
 }
