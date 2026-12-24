@@ -49,7 +49,8 @@ export async function readTableOverview(now = new Date()) {
       skipRead = (error as { timedOut?: unknown })?.timedOut === true || tablesReadTimedOut(tablesReadErrorCode(error)) || !budget.allows();
       // The atomic RPC can reject p_day if a cutoff/revision changed since the
       // settings read. This is a required revalidation, not a duplicate lookup.
-      if (!skipRead && (error as { code?: unknown })?.code === "40001") businessTime = undefined;
+      // PT409 is that refusal; 40001 was its code before the no-retry migration.
+      if (!skipRead && ["PT409", "40001"].includes((error as { code?: string })?.code ?? "")) businessTime = undefined;
       // Without a resolved setting there is no safe day/snapshot to build. Do not
       // repeat a timed-out settings lookup just to fabricate a fallback response.
       if (skipRead && !businessTime) throw error;

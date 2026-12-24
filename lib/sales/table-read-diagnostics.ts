@@ -25,6 +25,15 @@ export function tablesReadErrorCode(error: unknown): string {
 /** Statement timeout, PostgREST pool/connection timeout, or our own abort: repeating it only fails late. */
 export const tablesReadTimedOut = (code: string) => code === "timeout" || code === "57014" || code === "PGRST003";
 
+/** Our own stale/conflict refusal from the tables RPCs. PT409 is final for PostgREST (HTTP 409).
+ * 40001 was used before 20261224 and made PostgREST repeat the same outdated request; it stays
+ * accepted until that migration is applied. In 40001 only our message tells it apart from a
+ * genuine PostgreSQL serialization failure. */
+export function tablesStaleRefusal(error: { code?: unknown; message?: unknown } | null | undefined) {
+  return error?.code === "PT409" || error?.code === "40001" && typeof error.message === "string"
+    && /^(auto_normal|cleaning)_(stale|request_conflict)$/.test(error.message);
+}
+
 export function logTablesReadFailure(stage: TablesReadStage, error: unknown, startedAt: number,
   log: (...args: unknown[]) => void = console.error) {
   const code = tablesReadErrorCode(error);

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {PGlite} from '@electric-sql/pglite';
 import {installCleaningFixture,context,confirm,tableId,scope} from './helpers/tables-cleaning-fixture.mjs';
-import {AUTO_NORMAL,enableAuto,autoContext,observe} from './helpers/tables-auto-normal-fixture.mjs';
+import {AUTO_NORMAL,STALE_NO_RETRY,enableAuto,autoContext,observe} from './helpers/tables-auto-normal-fixture.mjs';
 import {buildTableOverview} from '../lib/sales/table-overview.ts';
 import {babaTableCatalog} from '../lib/sales/baba-table-catalog.ts';
 const view=(ctx,day)=>buildTableOverview({businessDate:day,now:new Date(),catalog:babaTableCatalog(),enabled:true,sync:ctx.snapshot.sync,
@@ -21,7 +21,7 @@ const RUN='00000000-0000-4000-8000-000000000001';
 async function setup({successor=true}={}){
  const db=new PGlite();
  const day=await installCleaningFixture(db,{afterCleaning:async d=>{
-  await d.exec(AUTO_NORMAL);await d.exec(QUARANTINE);if(successor)await d.exec(SUCCESSOR);}});
+  await d.exec(AUTO_NORMAL);await d.exec(QUARANTINE);if(successor)await d.exec(SUCCESSOR);await d.exec(STALE_NO_RETRY);}});
  await db.exec('update table_operations_private.config set enabled=true');
  return {db,day};
 }

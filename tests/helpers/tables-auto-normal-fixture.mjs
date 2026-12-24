@@ -3,11 +3,14 @@ import {installCleaningFixture,scope,tableId} from './tables-cleaning-fixture.mj
 import assert from 'node:assert/strict';
 export {scope,tableId};
 export const AUTO_NORMAL=readFileSync(new URL('../../supabase/migrations/20261116095122_tables_auto_normal_v1.sql',import.meta.url),'utf8');
-export async function installAutoFixture(db){
+// Production order: every later evidence migration first, then this one. Its source guard accepts only those bodies.
+export const STALE_NO_RETRY=readFileSync(new URL('../../supabase/migrations/20261224063321_tables_stale_no_retry.sql',import.meta.url),'utf8');
+export async function installAutoFixture(db,{staleNoRetry=true}={}){
  const day=await installCleaningFixture(db);
  const before=(await db.query("select p.oid,md5(pg_get_functiondef(p.oid)) hash from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in('public','table_operations_private','pos_open_orders_private') order by p.oid")).rows;
  await db.exec(AUTO_NORMAL);
  for(const row of before)assert.equal((await db.query('select md5(pg_get_functiondef($1::oid)) hash',[row.oid])).rows[0].hash,row.hash,'Existing function unchanged');
+ if(staleNoRetry)await db.exec(STALE_NO_RETRY);
  return day;
 }
 export async function enableAuto(db){
