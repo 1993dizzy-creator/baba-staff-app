@@ -1,4 +1,5 @@
 "use client";
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { InboxItem, InboxDetail, ReservationTable } from "@/lib/reservations/types";
 import { inboxStatuses } from "@/lib/reservations/types";
@@ -10,7 +11,7 @@ import { errorText, reservationRequest, ReservationRequestError, stamp } from ".
 import styles from "./reservations.module.css";
 
 // The existing inbox DTO contains Zalo records only. Select a different adapter when another source ships.
-const inboxSources = { zalo: { label: "Zalo", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
+const inboxSources = { zalo: { label: "Zalo", icon: "/icons/zalo.svg", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
 const source = inboxSources.zalo;
 
 export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
@@ -62,7 +63,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const candidate = item && canRegister ? source.candidate(item) : null;
   const original = item?.piiPurged ? t.purged : source.displayText(item?.originalText ?? "");
   const canReview = item && !item.piiPurged && ["received", "quarantined"].includes(item.status);
-  const sourceIcon = <span className={styles.inboxSource}>{source.label}</span>;
+  const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={39} height={14} unoptimized />;
   function closeDetail() { setDetail(null); setError(""); }
   return <section>
     <div className={styles.inboxFilters}>
@@ -91,7 +92,9 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
     {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}</p> : null}
     <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
       onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
-      {sourceIcon}<strong>{t.inboxId} #{i.id}</strong><span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span><span className={styles.inboxTime}>{stamp(i.receivedAt, lang)}</span>
+      <span className={styles.inboxCardTitle}>{sourceIcon}<strong>{t.inboxId} #{i.id}</strong></span>
+      <span className={styles.inboxCardMeta}><span>{stamp(i.receivedAt, lang)}</span>
+        <span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span></span>
       {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
     {item && detail ? <ReservationDialog title={t.inboxId} closeLabel={t.close} busy={busy} onClose={closeDetail} returnFocus={messageButton}
       inboxHeader={{ icon: sourceIcon, status: <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span> }}>

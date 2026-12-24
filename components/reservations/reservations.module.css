@@ -117,13 +117,13 @@
 .history li { padding:3px 0 7px 4px; }
 .history p { color:#4b5563; margin:2px 0; font-size:11px; }
 .message { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.6; background:#f3f4f6; border-radius:8px; padding:8px 10px; max-height:38dvh; overflow-y:auto; }
-.page .inboxCard { display:flex; flex-wrap:wrap; text-align:left; align-items:center; gap:4px 8px; padding:8px 10px; }
-.inboxTime { flex-basis:100%; color:#4b5563; font-size:12px; }
+.page .inboxCard { display:grid; text-align:left; gap:4px; padding:8px 10px; }
+.inboxCardTitle,.inboxCardMeta { display:flex; align-items:center; gap:8px; min-width:0; }
+.inboxCardTitle strong { min-width:0; }
+.inboxCardMeta { justify-content:space-between; color:#4b5563; font-size:12px; }
+.inboxCardMeta .badge { flex:none; margin-inline-start:auto; }
 .inboxCard small { color:#854d0e; font-size:11px; }
-.inboxSource {
-  display:inline-grid; place-items:center; flex:none; min-width:32px; min-height:22px; padding:0 3px;
-  border:1px solid #bfdbfe; border-radius:6px; color:#1d4ed8; background:#eff6ff; font-size:10px; font-weight:800;
-}
+.inboxSource { display:block; flex:none; object-fit:contain; }
 .dialog.inboxDialog {
   inset:0; width:calc(100% - 24px); max-width:460px; height:fit-content; max-height:calc(100dvh - 24px);
   margin:auto; padding:0 16px 12px; border-radius:16px; scroll-padding-top:68px;
