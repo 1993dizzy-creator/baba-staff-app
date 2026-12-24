@@ -4,14 +4,18 @@ import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import * as core from '../../lib/pos/cukcuk/open-orders-core.ts';
 import { BABA_TABLES } from '../../lib/sales/baba-table-catalog.ts';
-import { scope } from './tables-cleaning-fixture.mjs';
+import { scope, CHAIN } from './tables-cleaning-fixture.mjs';
+import { cleaningServiceFixture } from './tables-cleaning-service-fixture.mjs';
+import { autoContext } from './tables-auto-normal-fixture.mjs';
+import { loadTs } from './sales-auth-harness.mjs';
+import * as autoNormal from '../../lib/sales/table-auto-normal.ts';
 
 export const sql = name => readFileSync(new URL(`../../supabase/migrations/${name}`, import.meta.url), 'utf8');
 /** Between automatic normal and the 40001 -> PT409 migration, in production order. */
-export const CHAIN = ['20261119080000_pos_open_orders_vanished_quarantine.sql', '20261119123459_tables_quarantine_successor_evidence.sql',
-  '20261119144531_pos_open_orders_last_verified_table.sql', '20261125123044_pos_open_orders_merge_links.sql',
-  '20261125134901_tables_merge_link_evidence.sql'].map(sql);
+export { CHAIN };
 export const DISPLAY = sql('20261224161754_tables_display_evidence.sql');
+/** FIX-02: execution keys of merges proven at payment + 15-minute return. */
+export const PROOF = sql('20261224163653_tables_merge_proof_15min.sql');
 export const branchId = scope.split(':')[1];
 export const idOf = name => BABA_TABLES.find(t => t.MapObjectName === name).MapObjectID;
 export const nameOf = id => BABA_TABLES.find(t => t.MapObjectID === id).MapObjectName;
@@ -83,12 +87,29 @@ export async function board2242(db, day) {
       ParentId: null, AdditionId: null, ItemName: l.itemName, Quantity: 1, Price: l.price, Amount: l.amount, Status: 1 })) }
       : { Id: '00000000-0000-0000-0000-000000000000', Date: '0001-01-01T00:00:00', Status: 0, TotalAmount: 0, OrderDetails: [] } } };
   } };
-  const collect = async () => {
+  const tryCollect = async () => {
     const result = await core.runOpenOrderSync({ rpc: (n, a) => rpc(db, n, a), transport, uuid: randomUUID,
       loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day) },
     { scope, branchId, businessDate: day, windowFrom: new Date(`${day}T03:00:00+07:00`).toISOString(), cutoff: '03:00' });
-    assert.equal(result.status, 'committed', JSON.stringify(result));
+    return result;
   };
+  const collect = async () => { const result = await tryCollect(); assert.equal(result.status, 'committed', JSON.stringify(result)); };
   await collect();
-  return { collect };
+  return { collect, tryCollect };
 }
+
+const ENV = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
+/** The real server module and payment observer on one PGlite database. */
+export async function run(options, body) {
+  const saved = ENV.map(n => process.env[n]), f = await cleaningServiceFixture({ auto: true, chain: CHAIN, after: [DISPLAY], ...options });
+  ENV.slice(0, 3).forEach(n => { process.env[n] = 'true'; }); process.env[ENV[3]] = f.activation;
+  f.calls = []; const original = f.adapter.rpc; f.adapter.rpc = (name, args) => { f.calls.push(name); return original(name, args); };
+  f.worker = loadTs('lib/sales/table-payment-observer-server.ts', { 'server-only': {}, '@/lib/supabase/server': { supabaseServer: f.adapter },
+    './table-auto-normal': autoNormal, './table-cleaning-server': f.service });
+  f.states = async () => Object.fromEntries((await f.service.readCleaningState()).overview.tables.map(t => [t.name, t.state]));
+  f.auto = () => autoContext(f.db, f.day, f.activation);
+  f.count = async table => (await f.db.query(`select count(*)::int n from table_operations_private.${table}`)).rows[0].n;
+  try { await body(f); } finally { await f.db.close(); ENV.forEach((n, i) => saved[i] === undefined ? delete process.env[n] : process.env[n] = saved[i]); }
+}
+export const having = (states, state) => Object.keys(states).filter(n => states[n] === state).sort();
+export const expire = (f, names, minutes = 40) => f.db.query(`update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-make_interval(secs=>$2) where table_id=any($1::uuid[])`, [names.map(idOf), minutes * 60]);

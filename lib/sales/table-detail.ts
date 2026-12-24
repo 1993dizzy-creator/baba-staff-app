@@ -35,8 +35,9 @@ const key = (value: string | null | undefined) => value?.normalize("NFC").trim()
 const idKey = (value: string | null | undefined) => value?.trim().toLowerCase() ?? "";
 export const detailNumber = (value: unknown): number | null =>
   (typeof value === "number" || typeof value === "string" && value.trim() !== "") && Number.isFinite(Number(value)) ? Number(value) : null;
-/** A verified merge linked before payment needs no table-relation review (cleaning like any payment). */
-export const mergeSettled = (merge: TableDetail["merges"][number]) => merge.verified && merge.linked === true;
+/** A verified merge closed by its single paid receipt needs no table-relation review, linked before
+ * payment or proven by the payment. Permission to clean is still only the DB's per-table key. */
+export const mergeSettled = (merge: TableDetail["merges"][number]) => merge.verified;
 const validTime = (value: string | null, now: Date) => value && Number.isFinite(Date.parse(value)) && Date.parse(value) <= now.getTime() ? value : null;
 
 /** Uses central v3 merge closures, never receipt TableName to infer physical movement. */

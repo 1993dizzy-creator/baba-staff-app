@@ -83,6 +83,10 @@ export async function decorateCleaningDetail(detail: TableDetail) {
   // Execution key only. Display evidence alone never enables the button or creates a token.
   const key = state.context.keys[table.id];
   const enabled = cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
+  // A merge without a prior link that the DB gave no key (not proven for this table) needs review;
+  // while a collection runs every key is withheld, so that alone is not a merge problem.
+  const mergeReview = !detail.merges.every(mergeSettled)
+    || !key && !state.display.collecting && detail.merges.some(merge => !merge.linked);
   // Rebind display-only timing to the already-read atomic context. A newer
   // snapshot must not silently drop otherwise valid order/receipt duration.
   const current = detail.current.map(receipt => ({ ...receipt, orderUsage: projectReceiptOrderUsage({
@@ -99,7 +103,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
     timer: table.paymentObservation ? { enabled: true as const, firstVerifiedAt: table.paymentObservation.firstVerifiedAt,
       expiresAt: table.paymentObservation.expiresAt, expired: table.paymentObservation.expired } : detail.timer,
     cleaning: { enabled, reason: table.state === "occupied" ? "active_orders" as const : table.state === "unknown" ? "snapshot_unhealthy" as const
-      : !detail.merges.every(mergeSettled) ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
+      : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
       ...(enabled ? { token: { businessDate: state.day, ...key } } : {}) } };
 }
 

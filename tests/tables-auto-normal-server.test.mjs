@@ -103,7 +103,9 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
   oneNew:[{[a]:ok(1)},true],
   receiptMismatch:[{[a]:ok(1),[b]:ok(9)},true],
   receiptString:[{[a]:ok(1),[b]:ok('2')},true],
-  notThirtyMinutes:[{[a]:ok(1),[b]:ok(2,'2026-12-17T11:50:00Z','2026-12-17T12:19:00Z')},true],
+  fifteenMinutes:[{[a]:ok(1),[b]:ok(2,'2026-12-17T11:50:00Z','2026-12-17T12:05:00Z')},false],
+  fifteenExpired:[{[a]:ok(1),[b]:ok(2,'2026-12-17T11:45:00Z','2026-12-17T12:00:00Z',true)},false],
+  unknownWindow:[{[a]:ok(1),[b]:ok(2,'2026-12-17T11:50:00Z','2026-12-17T12:19:00Z')},true],
   futureStart:[{[a]:ok(1),[b]:ok(2,'2026-12-17T12:01:00Z','2026-12-17T12:31:00Z')},true],
   expiredFlagWrong:[{[a]:ok(1),[b]:ok(2,'2026-12-17T11:00:00Z','2026-12-17T11:30:00Z',false)},true],
   badDate:[{[a]:ok(1),[b]:ok(2,'not-a-date','not-a-date')},true],
@@ -114,7 +116,7 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
  try{
   for(const [name,[observations,expectCall]] of Object.entries(cases)){
    const calls=[];
-   const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key'},
+   const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key',observationWindow:autoNormal.observationWindow},
     './table-cleaning-server':{readCleaningState:async()=>state(observations)},
     '@/lib/supabase/server':{supabaseServer:{rpc(n,args){calls.push(args);return {abortSignal:async()=>({data:{saved:0},error:null})};}}}});
    await worker.observeVerifiedPayments();

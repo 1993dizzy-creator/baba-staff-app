@@ -177,6 +177,8 @@ export function buildTableOverview(input: {
   const revokedIds = new Set(orders.filter(order => order.businessDate === businessDate
     && classifyOrderStatus(order.status) === "paid_candidate"
     && classifyOrdersForBusinessDate([order], receipts, businessDate).receiptCanceled === 1).map(order => order.orderId));
+  // Canceled payment of a merged group: nothing proves how any of its tables ended.
+  const canceledGroupAt = new Map<string, number>();
   const paidByOrder = new Map<string, TableReceipt>();
   const currentPaid = receipts.filter(receipt => receipt.businessDate === businessDate
     && receipt.paymentStatus === 3 && receipt.isCanceled === false);
@@ -273,6 +275,16 @@ export function buildTableOverview(input: {
   const unlinked = projected.filter(order => !assigned.has(order.id));
   const unlocatedOrder = unlinked.some(order => !convertedIds.has(order.id) && !revokedIds.has(order.id) && !mergedIds.has(order.id) && !linkedIds.has(order.id));
   const receiptTables = (receipt: TableReceipt) => locate(receipt.tableName, receipt.orderId) ?? [];
+  for (const id of revokedIds) {
+    if (!membersByTarget.has(id)) continue;
+    const canceled = receipts.filter(receipt => receipt.orderId === id);
+    const at = Math.max(...canceled.map(receipt => receipt.paidAt ? Date.parse(receipt.paidAt) : NaN));
+    // Only the group's own tables; the rest of the board keeps its state.
+    for (const key of [...canceled.flatMap(receiptTables), ...memberTablesOf(id), ...(locate(byId.get(id)?.lastTableName, id) ?? [])]) {
+      const previous = canceledGroupAt.get(key);
+      canceledGroupAt.set(key, Math.max(previous ?? -Infinity, Number.isFinite(at) ? at : Infinity));
+    }
+  }
   const unlinkedReceiptCount = currentPaid.filter(receipt => !paidByOrder.has(receipt.orderId)
     || !receiptTables(receipt).length).length;
   const tables = catalog.tables.map((table): TableTile => {
@@ -318,6 +330,9 @@ export function buildTableOverview(input: {
     }
     else if (unlocatedOrder || receiptIssue || matches.some(order => convertedIds.has(order.id) && !paidByOrder.has(order.id))) state = "unknown";
     else if (snapshotOk && last) state = "paid";
+    // A later payment of this table alone supersedes a canceled merged payment; an older one does not.
+    const canceledAt = canceledGroupAt.get(here);
+    if (canceledAt !== undefined && (state === "idle" || state === "paid" && !(Date.parse(last!.paidAt!) > canceledAt))) state = "unknown";
     // Before the first collection, an open shop's unobserved seats are never certified idle.
     if (waiting && !timing.beforeOpening && state === "idle") state = "unknown";
     // Merge display only (no own state or color). A newer order placed at this table alone takes

@@ -1,28 +1,13 @@
 // BABA-TABLE-HOME-01-PARTIAL-FIX: what the board shows is separate from permission to clean/return.
+// Database with 20261224161754 only: also the compatibility check of the FIX-02 app before 20261224163653.
 // Real migration chain on PGlite + the real server module (table-cleaning-server.ts). Synthetic data.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleaningServiceFixture } from './helpers/tables-cleaning-service-fixture.mjs';
-import { loadTs } from './helpers/sales-auth-harness.mjs';
 import { scope, context, confirm } from './helpers/tables-cleaning-fixture.mjs';
-import { autoContext, observe } from './helpers/tables-auto-normal-fixture.mjs';
+import { observe } from './helpers/tables-auto-normal-fixture.mjs';
 import * as autoNormal from '../lib/sales/table-auto-normal.ts';
-import { CHAIN, DISPLAY, ORDINARY, EXPIRED, OCCUPIED, board2242, claim, idOf, nameOf, putOrder, putReceipt } from './helpers/tables-display-evidence-fixture.mjs';
+import { DISPLAY, ORDINARY, EXPIRED, OCCUPIED, board2242, claim, expire, having, idOf, nameOf, putOrder, putReceipt, run } from './helpers/tables-display-evidence-fixture.mjs';
 
-const ENV = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
-async function run(options, body) {
-  const saved = ENV.map(n => process.env[n]), f = await cleaningServiceFixture({ auto: true, chain: CHAIN, after: [DISPLAY], ...options });
-  ENV.slice(0, 3).forEach(n => { process.env[n] = 'true'; }); process.env[ENV[3]] = f.activation;
-  f.calls = []; const original = f.adapter.rpc; f.adapter.rpc = (name, args) => { f.calls.push(name); return original(name, args); };
-  f.worker = loadTs('lib/sales/table-payment-observer-server.ts', { 'server-only': {}, '@/lib/supabase/server': { supabaseServer: f.adapter },
-    './table-auto-normal': autoNormal, './table-cleaning-server': f.service });
-  f.states = async () => Object.fromEntries((await f.service.readCleaningState()).overview.tables.map(t => [t.name, t.state]));
-  f.auto = () => autoContext(f.db, f.day, f.activation);
-  f.count = async table => (await f.db.query(`select count(*)::int n from table_operations_private.${table}`)).rows[0].n;
-  try { await body(f); } finally { await f.db.close(); ENV.forEach((n, i) => saved[i] === undefined ? delete process.env[n] : process.env[n] = saved[i]); }
-}
-const having = (states, state) => Object.keys(states).filter(n => states[n] === state).sort();
-const expire = (f, names) => f.db.query(`update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-interval '40 minutes' where table_id=any($1::uuid[])`, [names.map(idOf)]);
 /** Fields of the previous contract, without the read time. */
 const executionPart = context => { const rest = { ...context }; delete rest.serverNow; delete rest.display; return rest; };
 
@@ -177,8 +162,7 @@ test('merged payment display: proven only, every existing refusal kept, never a 
     };
     const both = state => ({ 8: state, BAR6: state });
     await scenario('proven', async () => {}, merged, both('paid'));
-    await scenario('receipt canceled', () => db.exec('update pos_sales_receipts set is_canceled=true,payment_status=4'), {},
-      { 8: 'unknown', BAR6: 'idle' }); // the base policy (unchanged) treats the canceled target itself as revoked
+    await scenario('receipt canceled', () => db.exec('update pos_sales_receipts set is_canceled=true,payment_status=4'), {}, both('unknown'));
     await scenario('second active bill of the order', () => putReceipt(db, day, 201, 'six', 'BAR6', { status: 1 }), {}, both('unknown'));
     await scenario('unpaid bill at one table', () => putReceipt(db, day, 201, 'other', '8', { status: 1 }), { BAR6: 200 }, { 8: 'unknown', BAR6: 'paid' });
     await scenario('new guest at 8', () => putOrder(db, day, 'new', { table: '8', start: 5, status: 1 }), { BAR6: 200 }, { BAR6: 'paid' });
@@ -202,7 +186,7 @@ test('merged payment display: proven only, every existing refusal kept, never a 
 
 test('display contract parser: anything malformed keeps the previous rule', () => {
   const legacy = { keys: { a: { receiptId: 1 } }, cleanedTableIds: ['a'], observations: {}, reviewTableIds: ['b'] };
-  const expected = { receipts: legacy.keys, cleanedTableIds: ['a'], observations: {}, reviewTableIds: ['b'] };
+  const expected = { collecting: false, receipts: legacy.keys, cleanedTableIds: ['a'], observations: {}, reviewTableIds: ['b'] };
   const good = { version: 1, collecting: true, receipts: { c: { receiptId: 3, merged: true } }, cleanedTableIds: [], observations: {}, reviewTableIds: [] };
   assert.deepEqual(autoNormal.tableDisplayEvidence({ ...legacy, display: good }).receipts, good.receipts);
   for (const display of [undefined, null, [], 'x', { ...good, version: 2 }, { ...good, collecting: 'yes' }, { ...good, receipts: { c: { receiptId: '3' } } }, { ...good, receipts: { c: null } },
