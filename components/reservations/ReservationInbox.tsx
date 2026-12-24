@@ -1,21 +1,29 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { InboxItem, InboxDetail } from "@/lib/reservations/types";
+import type { InboxItem, InboxDetail, ReservationTable } from "@/lib/reservations/types";
 import { inboxStatuses } from "@/lib/reservations/types";
+import { visibleZaloMessage, zaloInboxCandidate } from "@/lib/reservations/zalo-candidate";
 import type { ReservationCopy } from "@/lib/text/reservations";
 import ReservationDialog from "./ReservationDialog";
+import { ReservationEditor } from "./ReservationForm";
 import { errorText, reservationRequest, ReservationRequestError, stamp } from "./client";
 import styles from "./reservations.module.css";
 
-export default function ReservationInbox({ t, lang, today, allowed, refreshKey, onCreate, onReservation, onUnauthorized }: {
-  t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; onCreate: (source: number) => void;
+// The existing inbox DTO contains Zalo records only. Select a different adapter when another source ships.
+const inboxSources = { zalo: { label: "Zalo", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
+const source = inboxSources.zalo;
+
+export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
+  t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean;
+  tables: ReservationTable[]; onSaved: (id: number, partial: boolean) => void;
   refreshKey: number; onReservation: (id: number) => void; onUnauthorized: () => void;
 }) {
   const [from, setFrom] = useState(today), [to, setTo] = useState(today), [status, setStatus] = useState("received");
   const [items, setItems] = useState<InboxItem[]>([]), [detail, setDetail] = useState<InboxDetail | null>(null);
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const [note, setNote] = useState(""), [truncated, setTruncated] = useState(false);
+  const [note, setNote] = useState(""), [dismissing, setDismissing] = useState(false), [truncated, setTruncated] = useState(false);
   const request = useRef<AbortController | null>(null), detailRequest = useRef<AbortController | null>(null), lock = useRef(false);
+  const messageButton = useRef<HTMLButtonElement | null>(null);
   const load = useCallback(async () => {
     if (!allowed) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -35,7 +43,7 @@ export default function ReservationInbox({ t, lang, today, allowed, refreshKey, 
     setBusy(true); setError("");
     try {
       const result = await reservationRequest<InboxDetail>(`/inbox/${id}`, { signal: controller.signal });
-      if (!controller.signal.aborted) { setDetail(result); setNote(""); }
+      if (!controller.signal.aborted) { setDetail(result); setNote(""); setDismissing(false); }
     } catch (e) { if (!controller.signal.aborted) {
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized(); else setError(errorText(e, t));
     } } finally { if (!controller.signal.aborted) setBusy(false); }
@@ -51,6 +59,11 @@ export default function ReservationInbox({ t, lang, today, allowed, refreshKey, 
   }
   if (!allowed) return <p className={styles.notice} role="status">{t.denied}</p>;
   const item = detail?.item;
+  const candidate = item && canRegister ? source.candidate(item) : null;
+  const original = item?.piiPurged ? t.purged : source.displayText(item?.originalText ?? "");
+  const canReview = item && !item.piiPurged && ["received", "quarantined"].includes(item.status);
+  const sourceIcon = <span className={styles.inboxSource}>{source.label}</span>;
+  function closeDetail() { setDetail(null); setError(""); }
   return <section>
     <div className={styles.inboxFilters}>
       <div className={styles.inboxDates} role="group" aria-label={t.inboxDateRange}>
@@ -76,29 +89,48 @@ export default function ReservationInbox({ t, lang, today, allowed, refreshKey, 
     {loading ? <p role="status">{t.loading}</p> : null}
     {truncated ? <p role="status">{t.limited}</p> : null}
     {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}</p> : null}
-    <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy} onClick={() => void open(i.id)}>
-      <strong>{t.inboxId} #{i.id}</strong><span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span><span className={styles.inboxTime}>{stamp(i.receivedAt, lang)}</span>
+    <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
+      onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
+      {sourceIcon}<strong>{t.inboxId} #{i.id}</strong><span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span><span className={styles.inboxTime}>{stamp(i.receivedAt, lang)}</span>
       {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
-    {item && detail ? <ReservationDialog title={`${t.inboxId} #${item.id}`} closeLabel={t.close} busy={busy} onClose={() => { setDetail(null); setError(""); }}>
+    {item && detail ? <ReservationDialog title={t.inboxId} closeLabel={t.close} busy={busy} onClose={closeDetail} returnFocus={messageButton}
+      inboxHeader={{ icon: sourceIcon, status: <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span> }}>
       {error ? <p role="alert" className={styles.error}>{error}</p> : null}
-      <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span>
-      <dl className={styles.facts}><div><dt>{t.received}</dt><dd>{stamp(item.receivedAt, lang)}</dd></div>
-        <div><dt>{t.messageAt}</dt><dd>{stamp(item.messageAt, lang)}</dd></div><div><dt>{t.sender}</dt><dd>{item.senderName ?? "—"}</dd></div>
-        <div><dt>{t.deliveries}</dt><dd>{item.deliveryCount}</dd></div><div><dt>{t.reprocessCount}</dt><dd>{item.reprocessCount}</dd></div></dl>
+      <p className={styles.inboxMetadata}>{t.received} {stamp(item.receivedAt, lang)}
+        {item.senderName ? <> · {t.sender} {item.senderName}</> : null}</p>
       {item.quarantineReason ? <p>{t.quarantine}: {t.quarantineReasons[item.quarantineReason as keyof typeof t.quarantineReasons] ?? item.quarantineReason}</p> : null}
-      <h3>{t.original}</h3><pre className={styles.message}>{item.piiPurged ? t.purged : item.originalText ?? "—"}</pre>
-      {item.payloadMismatchCount ? <p className={styles.notice}>{t.mismatch} × {item.payloadMismatchCount}</p> : null}
+      <h3>{t.original}</h3><pre className={styles.message}>{original.trim() ? original : "—"}</pre>
+      {item.deliveryCount > 1 || item.payloadMismatchCount > 0 || (item.status === "quarantined" && item.reprocessCount > 0)
+        ? <p className={styles.inboxMetadata}>{[
+          item.deliveryCount > 1 ? `${t.duplicate} × ${item.deliveryCount}` : null,
+          item.payloadMismatchCount > 0 ? `${t.mismatch} × ${item.payloadMismatchCount}` : null,
+          item.status === "quarantined" && item.reprocessCount > 0 ? `${t.reprocessCount} ${item.reprocessCount}` : null,
+        ].filter(Boolean).join(" · ")}</p> : null}
       {item.reviewNote ? <p className={styles.pre}>{t.reviewNote}: {item.reviewNote}</p> : null}
-      <p className={styles.notice}>{t.inboxHistoryLimit}</p>
       {detail.linkedReservations.map(link => <section key={link.reservation.id} className={styles.section}>
-        <button onClick={() => { setDetail(null); onReservation(link.reservation.id); }}>{t.linked} #{link.reservation.id}</button>
+        <button onClick={() => { closeDetail(); onReservation(link.reservation.id); }}>{t.linked} #{link.reservation.id}</button>
         <ol className={styles.history}>{link.events.map(e => <li key={e.id}>{t.events[e.type as keyof typeof t.events] ?? t.history} · {t.staff} #{e.actorUserId ?? "—"} · {stamp(e.createdAt, lang)}</li>)}</ol>
       </section>)}
-      {!item.piiPurged && ["received", "quarantined"].includes(item.status) ? <>
-        <label>{t.reviewNote}<textarea value={note} onChange={e => setNote(e.target.value)} maxLength={500} rows={2} disabled={busy} /></label>
-        <div className={styles.actions}>{item.status === "received" && !item.reservationIds.length ? <button className={styles.primary} disabled={busy} onClick={() => { setDetail(null); onCreate(item.id); }}>{t.candidate}</button> : null}
-          {item.status === "quarantined" ? <button disabled={busy} onClick={() => void act("reprocess")}>{t.reprocess}</button> : null}
-          <button disabled={busy} onClick={() => void act("dismiss")}>{t.dismiss}</button></div></> : null}
+      {candidate && "fields" in candidate ? <section className={styles.section} hidden={dismissing}>
+        <h3>{t.inboxCandidate}</h3>
+        <p className={styles.inboxMetadata}>{Object.values(candidate.fields).some(value => value === null)
+          ? t.inboxCandidateMissing : t.inboxCandidateVerify}</p>
+        <ReservationEditor key={item.id} t={t} tables={tables} inbox={{ id: item.id, fields: candidate.fields }}
+          busy={busy} setBusy={setBusy} onUnauthorized={onUnauthorized}
+          onSaved={(id, partial) => { closeDetail(); onSaved(id, partial); }} />
+      </section> : null}
+      {candidate && "review" in candidate && item.status === "received" && !item.piiPurged && !item.reservationIds.length
+        ? <p className={styles.notice}>{t.inboxReviews[candidate.review]}</p> : null}
+      {canReview && (dismissing ? <div className={styles.section}>
+        <label>{t.reviewNote}<textarea autoFocus value={note} onChange={e => setNote(e.target.value)} maxLength={500} rows={2} disabled={busy} /></label>
+        <div className={styles.actions}>
+          <button type="button" disabled={busy} onClick={() => { setDismissing(false); setError(""); }}>{t.cancel}</button>
+          <button type="button" disabled={busy} onClick={() => void act("dismiss")}>{t.dismiss}</button>
+        </div>
+      </div> : <div className={styles.actions}>
+        {item.status === "quarantined" ? <button type="button" disabled={busy} onClick={() => void act("reprocess")}>{t.reprocess}</button> : null}
+        <button type="button" disabled={busy} onClick={() => { setDismissing(true); setError(""); }}>{t.dismiss}</button>
+      </div>)}
     </ReservationDialog> : null}
   </section>;
 }

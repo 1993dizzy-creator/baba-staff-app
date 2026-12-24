@@ -15,7 +15,7 @@ import { reservationRequest, ReservationRequestError, errorText } from "@/compon
 import styles from "@/components/reservations/reservations.module.css";
 import { useTablesReadContext } from "../TablesReadProvider";
 
-type Modal = { kind: "detail"; id: number; partial?: boolean } | { kind: "form"; existing?: Reservation; sourceInboxId?: number };
+type Modal = { kind: "detail"; id: number; partial?: boolean } | { kind: "form"; existing?: Reservation };
 export default function ReservationsPage() {
   const { scope } = useTablesReadContext();
   return scope === null ? null : <ReservationsContent key={scope} />;
@@ -61,6 +61,9 @@ function ReservationsContent() {
     return load();
   };
   const select = (id: number) => setModal({ kind: "detail", id });
+  const saved = (id: number, partial: boolean) => {
+    setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange();
+  };
   async function confirm(r: Reservation) {
     if (lock.current) return; lock.current = true; setBusy(true); setError("");
     try {
@@ -109,7 +112,7 @@ function ReservationsContent() {
     {expiredToday && !loading && !error ? <p role="status">{tablesHomeText[lang].reservationsStale}</p> : null}
     {currentData?.truncated ? <p className={styles.notice}>{t.limited}</p> : null}
     {tab === "inbox" && data ? <ReservationInbox key={lang} t={t} lang={lang} today={today} allowed={data.permissions.inbox} refreshKey={refreshKey}
-      onCreate={sourceInboxId => setModal({ kind: "form", sourceInboxId })} onReservation={select} onUnauthorized={unauthorized} /> : <>
+      canRegister={data.permissions.manage} tables={data.tables} onSaved={saved} onReservation={select} onUnauthorized={unauthorized} /> : <>
       {tab === "schedule" ? <section className={styles.schedule}>
         <div className={styles.filters}><label>{t.date}<input type="month" value={month} onChange={e => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { setMonth(e.target.value); setDay(null); } }} /></label>
           <label>{t.status}<select value={status} onChange={e => setStatus(e.target.value)}><option value="">{t.allStatuses}</option>
@@ -130,9 +133,8 @@ function ReservationsContent() {
       </p> : null}
       {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
     </>}
-    {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? modal.sourceInboxId ?? "manual"} t={t} tables={data.tables} today={today}
-      existing={modal.existing} sourceInboxId={modal.sourceInboxId} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized}
-      onSaved={(id, partial) => { setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange(); }} /> : null}
+    {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? "manual"} t={t} tables={data.tables} today={today}
+      existing={modal.existing} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized} onSaved={saved} /> : null}
     {modal?.kind === "detail" && data ? <ReservationDetail key={modal.id} id={modal.id} t={t} lang={lang} tables={data.tables} permissions={data.permissions}
       partial={modal.partial === true} onClose={() => setModal(null)} onEdit={existing => setModal({ kind: "form", existing })}
       onChanged={() => void refreshAfterChange()} onUnauthorized={unauthorized} /> : null}

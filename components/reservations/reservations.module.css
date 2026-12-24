@@ -120,6 +120,27 @@
 .page .inboxCard { display:flex; flex-wrap:wrap; text-align:left; align-items:center; gap:4px 8px; padding:8px 10px; }
 .inboxTime { flex-basis:100%; color:#4b5563; font-size:12px; }
 .inboxCard small { color:#854d0e; font-size:11px; }
+.inboxSource {
+  display:inline-grid; place-items:center; flex:none; min-width:32px; min-height:22px; padding:0 3px;
+  border:1px solid #bfdbfe; border-radius:6px; color:#1d4ed8; background:#eff6ff; font-size:10px; font-weight:800;
+}
+.dialog.inboxDialog {
+  inset:0; width:calc(100% - 24px); max-width:460px; height:fit-content; max-height:calc(100dvh - 24px);
+  margin:auto; padding:0 16px 12px; border-radius:16px; scroll-padding-top:68px;
+}
+.inboxDialogHeader {
+  position:sticky; top:0; z-index:1; display:flex; align-items:center; gap:8px; margin:0 -16px 12px;
+  padding:8px 8px 8px 16px; border-bottom:1px solid #e5e7eb; background:#fff;
+}
+.inboxDialogHeader h2 { flex:1; min-width:0; margin:0; font-size:16px; font-weight:800; line-height:1.3; }
+.inboxDialogHeader .badge { flex:none; }
+.dialog .inboxDialogHeader button {
+  flex:0 0 44px; padding:0; border:0; background:transparent; color:#64748b; font-size:24px; line-height:1;
+}
+.inboxMetadata { margin:4px 0 8px; color:#4b5563; font-size:12px; line-height:1.45; }
+.inboxOptions { border:1px solid #e5e7eb; border-radius:8px; }
+.inboxOptions summary { min-height:44px; padding:12px 8px; box-sizing:border-box; color:#374151; font-weight:600; cursor:pointer; }
+.inboxOptions > div { padding:0 8px 8px; }
 
 @media(max-width:359px) {
   .calendar { margin-inline:-7px; column-gap:1px; }

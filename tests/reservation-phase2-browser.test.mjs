@@ -41,7 +41,8 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
     note:'SYNTHETIC PRIVATE NOTE',reservedAt:`${today}T19:00:00+07:00`});
   const confirmed=await create(db,{customerName:'Khách thử nghiệm tên dài để kiểm tra khả năng xuống dòng trong giao diện đặt bàn',reservedAt:`${today}T20:00:00+07:00`});
   await rpc(db,'reservation_transition_v1',[4,confirmed.id,1,'confirmed',null]);
-  const inbox=await ingest(db,{message_text:'Tin nhắn thử nghiệm đặt bàn. Không sử dụng dữ liệu khách hàng thật.'});
+  const inboxText=`@Bot đặt BABA 예약자: 합성고객, ${today} 오후 7시, 4명`;
+  const inbox=await ingest(db,{message_text:inboxText,raw_payload:{text:inboxText}});
   const quarantined=await ingest(db,{status:'quarantined',quarantine_reason:'unknown_event_shape',message_id:null,chat_id:null,
     message_text:null,payload_sha256:'b'.repeat(64),raw_payload:{unknownShape:'SYNTHETIC QUARANTINED ORIGINAL'}});
   const transport=http.createServer((req,res)=>{
@@ -92,8 +93,9 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
     const errors=[];
     async function session(lang='ko',role='leader',width=390) {
       const context=await browser.newContext({viewport:{width,height:900},locale:lang==='ko'?'ko-KR':'vi-VN'});contexts.push(context);
-      await context.addCookies([{name:'baba_session',value:createServerSessionToken(role==='staff'?5:4),url:origin}]);
-      await context.addInitScript(({lang,role})=>localStorage.setItem('baba_user',JSON.stringify({language:lang,role})),{lang,role});
+      const id=role==='staff'?5:4;
+      await context.addCookies([{name:'baba_session',value:createServerSessionToken(id),url:origin}]);
+      await context.addInitScript(({lang,role,id})=>localStorage.setItem('baba_user',JSON.stringify({language:lang,role,id})),{lang,role,id});
       const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
       await page.route('**/*',route=>{
         const u=new URL(route.request().url());
@@ -164,24 +166,55 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       assert.equal((await queryRows(db,"select count(*)::int n from reservation_private.reservation_events where reservation_id=$1 and event_type='status_changed'",[sample.id]))[0].n,1);
       await page.close();
     });
-    await t.test('Inbox original → candidate → linked reservation, with processing-history limitation visible',async()=>{
+    await t.test('Inbox displays the original and editable draft together, then uses the same key on failed registration retry',async()=>{
       const page=await session();const copy=reservationText.ko;
       await page.getByRole('button',{name:copy.inbox,exact:true}).click();
       await page.getByRole('button').filter({hasText:copy.inboxId+' #'+inbox.inboxId}).click();
-      await page.getByRole('dialog').getByText(copy.inboxHistoryLimit,{exact:true}).waitFor();
-      await page.getByRole('dialog').getByRole('button',{name:copy.candidate,exact:true}).click();
-      await page.getByRole('dialog').getByRole('textbox',{name:copy.name,exact:true}).fill('Synthetic Inbox candidate');
-      await page.getByRole('dialog').getByRole('button',{name:copy.save,exact:true}).click();
+      const detail=page.getByRole('dialog',{name:copy.inboxId});
+      await detail.getByText(inboxText.replace('@Bot đặt BABA ',''),{exact:true}).waitFor();
+      assert.equal(await detail.getByLabel(copy.name,{exact:true}).inputValue(),'합성고객');
+      assert.equal(await detail.getByLabel(copy.visitDay,{exact:true}).inputValue(),today);
+      assert.equal(await detail.getByLabel(copy.time,{exact:true}).inputValue(),'19:00');
+      assert.equal(await detail.getByLabel(copy.party,{exact:true}).inputValue(),'4');
+      assert.equal((await queryRows(db,'select count(*)::int n from reservation_private.reservations where source_inbox_id=$1',[inbox.inboxId]))[0].n,0);
+      await detail.getByText(copy.inboxOptions,{exact:true}).click();
+      const tableId=reservationTables[0].id;
+      await detail.getByLabel(copy.table,{exact:true}).selectOption(tableId);
+      const writes=[];
+      await page.route('**/api/tables/reservations',route=>{
+        if(route.request().method()!=='POST')return route.continue();
+        writes.push(route.request().postDataJSON());
+        return writes.length===1 ? route.fulfill({status:503,json:{ok:false,code:'unavailable'}}) : route.continue();
+      });
+      await detail.getByLabel(copy.name,{exact:true}).fill('Synthetic Inbox candidate');
+      const submit=detail.getByRole('button',{name:copy.create,exact:true});
+      await submit.click();
+      await detail.getByRole('alert').waitFor();
+      assert.equal(await detail.getByLabel(copy.name,{exact:true}).inputValue(),'Synthetic Inbox candidate');
+      await submit.click();
       await page.getByRole('dialog').getByText('Synthetic Inbox candidate',{exact:true}).waitFor();
-      assert.equal((await queryRows(db,'select status from reservation_private.inbox where id=$1',[inbox.inboxId]))[0].status,'linked');
+      assert.equal(writes.length,2);
+      assert.deepEqual(writes[0],writes[1]);
+      assert.equal(writes[1].sourceInboxId,inbox.inboxId);
+      assert.deepEqual((await queryRows(db,'select status, message_text from reservation_private.inbox where id=$1',[inbox.inboxId]))[0],
+        {status:'linked',message_text:inboxText});
+      assert.equal((await queryRows(db,'select count(*)::int n from reservation_private.reservations where source_inbox_id=$1',[inbox.inboxId]))[0].n,1);
+      assert.equal((await queryRows(db,`select l.table_id::text from reservation_private.reservation_table_links l
+        join reservation_private.reservations r on r.id=l.reservation_id
+        where r.source_inbox_id=$1 and l.released_at is null`,[inbox.inboxId]))[0].table_id,tableId);
       await page.getByRole('dialog').getByRole('button',{name:copy.close,exact:true}).click();
       await page.locator('select').selectOption('quarantined');
       await page.getByRole('button').filter({hasText:copy.inboxId+' #'+quarantined.inboxId}).click();
       await page.getByRole('dialog').getByText(JSON.stringify({unknownShape:'SYNTHETIC QUARANTINED ORIGINAL'}),{exact:true}).waitFor();
       await page.getByRole('dialog').getByRole('button',{name:copy.reprocess,exact:true}).click();
       await page.getByRole('dialog').getByText(copy.inboxStates.quarantined,{exact:true}).waitFor();
+      assert.equal(await page.getByRole('dialog').getByRole('button',{name:copy.create,exact:true}).count(),0);
+      await page.getByRole('dialog').getByRole('button',{name:copy.dismiss,exact:true}).click();
+      await page.getByRole('dialog').getByLabel(copy.reviewNote,{exact:true}).fill('Synthetic dismissal note');
       await page.getByRole('dialog').getByRole('button',{name:copy.dismiss,exact:true}).click();
       await page.getByRole('dialog').getByText(copy.inboxStates.dismissed,{exact:true}).waitFor();
+      assert.equal((await queryRows(db,'select review_note from reservation_private.inbox where id=$1',[quarantined.inboxId]))[0].review_note,
+        'Synthetic dismissal note');
       await page.close();
     });
     await t.test('loading, empty list, recoverable error and calendar/list filters render in KO and VI',async()=>{
