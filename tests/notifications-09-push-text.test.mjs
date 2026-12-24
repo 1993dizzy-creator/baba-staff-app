@@ -6,7 +6,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
-import { NOTIFICATION_TYPE_AREAS, RETIRED_NOTIFICATION_TYPES } from '../lib/notifications/types.ts';
+import { MANUAL_CHECK_TYPES, NOTIFICATION_TYPE_AREAS, RETIRED_NOTIFICATION_TYPES } from '../lib/notifications/types.ts';
 
 const messages = loadTs('lib/notifications/push/messages.ts', {});
 const EXPECTED = {
@@ -60,7 +60,9 @@ test('09-A-3/UI-FINAL/09-EXPANSION payload: all 13 active types show only the sh
       const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, openCount: 3 });
       assert.deepEqual([p.title, p.body], langs[lang], `${typeCode} ${lang}`);
       assert.deepEqual(Object.keys(p).sort(), ['badge', 'body', 'tag', 'title', 'url', 'v']);
-      assert.deepEqual([p.v, p.tag, p.url, p.badge], [1, 'baba-n-42', '/notifications/open?id=42', 3]);
+      assert.deepEqual([p.v, p.tag, p.url, p.badge], [1, 'baba-n-42',
+        // 10E-UI: these two are read and confirmed in the center itself.
+        MANUAL_CHECK_TYPES.includes(typeCode) ? '/notifications' : '/notifications/open?id=42', 3]);
       assert.ok(p.title.length <= 80 && p.body.length <= 160, 'fits the service worker limits');
       assert.doesNotMatch(p.title + p.body, /\d/, 'no numbers (amounts, receipt ids) on the lock screen');
       assert.ok(!p.title.includes('BABA') && p.title.length <= 22, 'short title: the OS shows the app name and icon');

@@ -45,19 +45,24 @@ test('supplier, sales, projection, POS leader view and reserve: label + key fact
     ['장부 - 준비금 확정대기', '임대료 준비금 · 2027-01 · 60,000,000', true], ['Sổ sách - Dự phòng chờ xác nhận', '임대료 준비금 · 01/2027 · 60,000,000', true]]);
 });
 
-test('POS shortage (real TS writer): business day, receipt, one item with the shortage of that moment, how many more', () => {
+test('POS shortage (real TS writer): business day, table, one item with the shortage of that moment, how many more', () => {
   const written = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: [
     { inventoryItemId: 1, inventoryItemName: 'Bia Tiger', inventoryUnit: 'lon', requiredQuantity: 3, currentQuantity: 1, shortageQuantity: 2, posItemNames: ['Tiger'] },
   ] });
   const ko = notificationCardText(written, 'ko'); const vi = notificationCardText(written, 'vi');
-  assert.deepEqual([ko.label, ko.detail], ['POS 재고 미차감', '영업일 26-12-20 · 영수증 R-0077\nBia Tiger · 알림 시 2 lon 부족']);
-  assert.deepEqual([vi.label, vi.detail], ['POS chưa trừ kho', 'Ngày KD 20/12/2026 · Hóa đơn R-0077\nBia Tiger · lúc báo thiếu 2 lon']);
+  assert.deepEqual([ko.label, ko.detail], ['POS 재고 미차감', '영업일 26-12-20\nBia Tiger · 2 lon 부족']);
+  assert.deepEqual([vi.label, vi.detail], ['POS chưa trừ kho', 'Ngày KD 20/12/2026\nBia Tiger · thiếu 2 lon']);
+  // 10E-UI: the table of the receipt, unknown when the DB does not know it; the shortage itself is the emphasis.
+  const table = t => ({ ...written, detail: { source: 'pos', table: t, items: null } });
+  assert.deepEqual(['ko', 'vi'].map(l => notificationCardText(table('BAR9'), l).detail.split('\n')[0]), ['영업일 26-12-20 · BAR9', 'Ngày KD 20/12/2026 · BAR9']);
+  assert.deepEqual(['ko', 'vi'].map(l => notificationCardText({ ...written, detail: null }, l).detail.split('\n')[0]), ['영업일 26-12-20 · 테이블 미확인', 'Ngày KD 20/12/2026 · Chưa rõ bàn']);
+  for (const c of [ko, vi]) assert.equal(c.detail.slice(...c.emphasis), '2 lon');
   // 10E: more items = the first one and a count; the stock of that moment is never shown as if it were current.
   const shortage = n => ({ inventoryItemId: n, inventoryItemName: `Rượu (chai): ${n}`, inventoryUnit: 'chai', requiredQuantity: 5, currentQuantity: 1, shortageQuantity: 4, posItemNames: ['Set / A'] });
   for (const count of [2, 3, 5]) {
     const many = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: Array.from({ length: count }, (_, i) => shortage(i + 1)) });
-    assert.deepEqual([notificationCardText(many, 'ko').detail, notificationCardText(many, 'vi').detail], [`영업일 26-12-20 · 영수증 R-0077\nRượu (chai): 1 · 알림 시 4 chai 부족 · 외 ${count - 1}개`,
-      `Ngày KD 20/12/2026 · Hóa đơn R-0077\nRượu (chai): 1 · lúc báo thiếu 4 chai · và ${count - 1} mặt hàng khác`]);
+    assert.deepEqual([notificationCardText(many, 'ko').detail, notificationCardText(many, 'vi').detail], [`영업일 26-12-20\nRượu (chai): 1 · 4 chai 부족 · 외 ${count - 1}개`,
+      `Ngày KD 20/12/2026\nRượu (chai): 1 · thiếu 4 chai · và ${count - 1} mặt hàng khác`]);
     assert.ok(!/현재|tồn/.test(notificationCardText(many, 'ko').detail + notificationCardText(many, 'vi').detail));
   }
   const none = buildShortageNotification({ receiptId: 77, businessDate: null, refNo: 'R-0077', items: [] });

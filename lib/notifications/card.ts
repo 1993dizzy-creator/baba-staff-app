@@ -5,9 +5,16 @@
 // text (older wording, unknown or test types, a clipped body) falls back to the original title and body,
 // so nothing is guessed, fetched or dropped. The leave date is re-ordered for display only (no time zone math).
 
+// 10E-UI: a ledger review and a POS shortage also use item.detail (account, area, table, all short items), taken by
+// the DB when the event was written: null = not known (shown as such), absent = an older DB (nothing is claimed).
+
+import type { NotificationDetail } from "./types";
+
 export type CardLang = "ko" | "vi";
-export type NotificationCardText = { label: string; detail: string | null; summarized: boolean };
-type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string };
+/** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. */
+export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number] };
+type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
+  detail?: NotificationDetail | null };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -84,6 +91,56 @@ const WORK: Record<string, WorkCard> = {
 const LEDGER_REVIEW = { title: { ko: "장부 검토 필요", vi: "Cần kiểm tra sổ sách" },
   first: /^(\d{4})-(\d{2})-(\d{2}) · (\S.*)$/,
   second: { ko: /^(?:시트 \S.* \/ APP|실패 단계:|미완료 단계:|자동 기표:) \S/, vi: /^(?:Sheet \S.* \/ APP|Bước lỗi:|Bước chưa xong:|Tự ghi sổ:) \S/ } };
+// 10E-UI: the parts of those lines (difference = sheet - APP, always signed).
+const LEDGER_TEXT = {
+  ko: { sheet: "시트", unknown: "미확인", accountUnknown: "계좌 미확인", check: "장부 검산 미완료", balance: " · 차액 원인 미확인", purchase: "입고",
+    issue: (text: string) => text.replace(/^POS 매출·수금 /, "POS 매출 ").replace(/^POS 매출 금액 불일치$/, "POS 매출 불일치") },
+  vi: { sheet: "Sheet", unknown: "chưa xác định", accountUnknown: "Chưa rõ tài khoản", check: "Chưa đối chiếu xong sổ", balance: " · Chưa rõ nguyên nhân lệch", purchase: "Nhập hàng",
+    issue: (text: string) => text.replace(/^Doanh thu POS · Lệch số tiền$/, "Lệch doanh thu POS") },
+} as const;
+const LEDGER_AMOUNTS = {
+  ko: /^시트 ([\d,.]+₫|미확인) \/ APP ([\d,.]+₫|미확인)(?: · (?:미확인 )?차액 ([+-][\d,.]+₫))?$/,
+  vi: /^Sheet ([\d,.]+₫|chưa xác định) \/ APP ([\d,.]+₫|chưa xác định)(?: · Lệch (?:chưa rõ )?([+-][\d,.]+₫))?$/,
+};
+/** Vietnamese names as in the stored text (ledger_sheet_review_body); other accounts keep their own name. */
+const ACCOUNT_VI: Record<string, string> = { store_cash: "Tiền mặt", baba_corporate_bank: "TK công ty", card_clearing: "Thẻ chờ về",
+  cho_personal_custody: "Cho", vuong_personal_custody: "Vương" };
+const AREAS: Record<string, Record<CardLang, string>> = {
+  purchase: { ko: "입고·거래처 지급", vi: "Nhập hàng, trả NCC" }, expense: { ko: "일반 운영경비", vi: "Chi phí vận hành" },
+  income: { ko: "기타 수입", vi: "Thu khác" }, sales: { ko: "POS 매출", vi: "Doanh thu POS" }, card: { ko: "카드 입금·정산", vi: "Tiền thẻ" },
+  payroll: { ko: "급여 지급", vi: "Trả lương" }, transfer: { ko: "자금 이동", vi: "Chuyển quỹ" }, recurring: { ko: "정기비용", vi: "Chi phí định kỳ" },
+};
+
+type LedgerFacts = {
+  date: string; issue: string; second: string; area: string | null;
+  /** One name, or both sides when they differ; null = this problem is not about an account. undefined = older DB. */
+  account: { sheet: string; app: string } | null | undefined;
+  amounts: { sheet: string; app: string; gap: string | null } | null;
+};
+function ledgerFacts(item: CardSource, lang: CardLang, lines: string[]): LedgerFacts | null {
+  const match = lines.length === 2 && LEDGER_REVIEW.second[lang].test(lines[1]) ? LEDGER_REVIEW.first.exec(lines[0]) : null;
+  if (!match) return null;
+  const words = LEDGER_TEXT[lang];
+  const facts = item.detail?.source === "sheet" ? item.detail : null;
+  const name = (codes: string) => codes.split(">").map((code) => (lang === "vi" ? ACCOUNT_VI[code] : undefined) ?? facts?.accountNames?.[code] ?? code).join("→");
+  const pair = facts?.account;
+  const one = pair?.sheet ?? pair?.app;
+  // A failed check has no account; a balance names its account in the text itself.
+  const without = match[4] === words.check || match[4].endsWith(words.balance);
+  const amounts = LEDGER_AMOUNTS[lang].exec(lines[1]);
+  const issue = words.issue(match[4]);
+  return {
+    date: `${match[1]}-${match[2]}-${match[3]}`,
+    issue: facts?.area === "purchase" && facts.party ? `${words.purchase} · ${issue}` : issue,
+    second: lines[1],
+    area: facts?.area ? AREAS[facts.area]?.[lang] ?? null : null,
+    account: item.detail === undefined ? undefined : without ? null
+      : one ? { sheet: name(pair?.sheet ?? one), app: name(pair?.app ?? one) } : { sheet: words.accountUnknown, app: words.accountUnknown },
+    amounts: amounts ? { sheet: amounts[1], app: amounts[2], gap: amounts[3] ?? null } : null,
+  };
+}
+const dayMonth = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}` : `${date.slice(5, 7)}/${date.slice(8)}`);
+
 // Low stock: line 1 the item, line 2 the stock when the notification was first decided, against the
 // threshold (both kept: no fixed instruction). A snapshot, labelled so: never shown as the current stock.
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
@@ -97,7 +154,29 @@ const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "C
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
 const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
 
-function summarize(item: CardSource, lang: CardLang): { label: string; detail: string } | null {
+type PosFacts = { date: string | null; table: string | null | undefined; items: { name: string; quantity: string }[]; more: number };
+/** The shortage of the moment of the notification: every item when the DB kept them, else those of the stored text. */
+function posFacts(item: CardSource, lang: CardLang, lines: string[]): PosFacts | null {
+  const first = POS_SHORTAGE.first[lang].exec(lines[0]);
+  if (!first) return null;
+  const facts = item.detail?.source === "pos" ? item.detail : null;
+  const base = { date: first[1] ? `${first[1]}-${first[2]}-${first[3]}` : null, table: item.detail === undefined ? undefined : facts?.table ?? null };
+  if (facts?.items?.length) {
+    return { ...base, more: 0, items: facts.items.map((entry) => ({ name: entry.name,
+      quantity: `${entry.shortage.toLocaleString("en-US", { maximumFractionDigits: 3 })}${entry.unit ? ` ${entry.unit}` : ""}` })) };
+  }
+  if (lines.length < 3 || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
+  const rest = lines.slice(1, -1);
+  if (rest.length === 1 && rest[0] === POS_SHORTAGE.noItem[lang]) return { ...base, items: [], more: 0 };
+  const moreLine = POS_SHORTAGE.more[lang].exec(rest[rest.length - 1]);
+  const items = (moreLine ? rest.slice(0, -1) : rest).map((line) => POS_SHORTAGE.item[lang].exec(line));
+  if (!items.length || items.some((entry) => entry === null)) return null;
+  return { ...base, items: items.map((entry) => ({ name: entry![1], quantity: entry![2] })), more: moreLine ? Number(moreLine[1]) : 0 };
+}
+const TABLE_UNKNOWN = { ko: "테이블 미확인", vi: "Chưa rõ bàn" } as const;
+const longDate = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}/${date.slice(0, 4)}` : date);
+
+function summarize(item: CardSource, lang: CardLang): { label: string; detail: string; emphasis?: [number, number] } | null {
   const title = lang === "vi" ? item.titleVi : item.titleKo;
   const body = lang === "vi" ? item.bodyVi : item.bodyKo;
   if (typeof body !== "string") return null;
@@ -107,10 +186,15 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
       ? { label: LABELS.supplierPaymentGroup[lang], detail: lines[0] } : null;
   }
   if (item.typeCode === "ledger.inventory_purchase_review" && title === LEDGER_REVIEW.title[lang]) {
-    const match = lines.length === 2 && LEDGER_REVIEW.second[lang].test(lines[1]) ? LEDGER_REVIEW.first.exec(lines[0]) : null;
-    if (!match) return null;
-    return { label: LABELS.ledgerReview[lang],
-      detail: `${lang === "vi" ? `${match[3]}/${match[2]}` : `${match[2]}/${match[3]}`} · ${match[4]}\n${lines[1]}` };
+    const facts = ledgerFacts(item, lang, lines);
+    if (!facts) return null;
+    const account = !facts.account ? null : facts.account.sheet === facts.account.app ? facts.account.sheet
+      : `${LEDGER_TEXT[lang].sheet} ${facts.account.sheet} / APP ${facts.account.app}`;
+    // Both accounts are already the second line when they are the only difference.
+    const first = [dayMonth(facts.date, lang), account && !facts.second.startsWith(account) ? account : null, facts.issue].filter(Boolean).join(" · ");
+    const detail = `${first}\n${facts.second}`;
+    return { label: LABELS.ledgerReview[lang], detail,
+      ...(facts.amounts?.gap ? { emphasis: [detail.length - facts.amounts.gap.length, detail.length] as [number, number] } : {}) };
   }
   const work = WORK[item.typeCode];
   if (work) {
@@ -121,6 +205,10 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     // 10D/10E: an open card with a direct decision shows the current minutes there, not the stored ones.
     const decided = item.typeCode === "attendance.early_leave_review" || item.typeCode === "payroll.extra_work_review";
     const suffix = decided && item.status === "open" ? "" : match?.[5] ?? "";
+    // 10E-UI: the purchase source check compares no account.
+    if (match && item.typeCode === "ledger.inventory_purchase_review" && item.detail !== undefined) {
+      return { label: LABELS[work.label][lang], detail: `${dayMonth(`${match[2]}-${match[3]}-${match[4]}`, lang)} · ${LEDGER_TEXT[lang].accountUnknown} · ${match[1]}${match[5].replace(/^ · /, "")}` };
+    }
     const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${suffix}` : lines[0];
     return { label: LABELS[work.label][lang], detail };
   }
@@ -154,22 +242,17 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     }
     case "inventory.pos_deduction_pending": {
       if (title === POS_SHORTAGE.title[lang]) {
-        const first = POS_SHORTAGE.first[lang].exec(lines[0]);
-        if (lines.length < 3 || !first || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
-        const [, y, m, d, receipt] = first;
-        const head = `${lang === "vi" ? "Ngày KD" : "영업일"} ${y ? (lang === "vi" ? `${d}/${m}/${y}` : `${y.slice(2)}-${m}-${d}`) : "-"} · ${receipt}`;
-        const rest = lines.slice(1, -1);
-        if (rest.length === 1 && rest[0] === POS_SHORTAGE.noItem[lang]) return { label: LABELS.pos[lang], detail: `${head}\n${rest[0]}` };
-        // 10E: one item and how many more. The quantities are those of the moment of the notification, said
-        // so; the stock of that moment ("현재" in the stored text) is left out: it is not the current stock.
-        const moreLine = POS_SHORTAGE.more[lang].exec(rest[rest.length - 1]);
-        const items = (moreLine ? rest.slice(0, -1) : rest).map((line) => POS_SHORTAGE.item[lang].exec(line));
-        const item = items[0];
-        if (!item || items.some((entry) => entry === null)) return null;
-        const more = items.length - 1 + (moreLine ? Number(moreLine[1]) : 0);
-        return { label: LABELS.pos[lang], detail: `${head}\n${lang === "vi"
-          ? `${item[1]} · lúc báo thiếu ${item[2]}${more ? ` · và ${more} mặt hàng khác` : ""}`
-          : `${item[1]} · 알림 시 ${item[2]} 부족${more ? ` · 외 ${more}개` : ""}`}` };
+        // 10E-UI: the table instead of the receipt number (which stays in the stored text and the audit).
+        const facts = posFacts(item, lang, lines);
+        if (!facts) return null;
+        const date = !facts.date ? "-" : lang === "vi" ? longDate(facts.date, lang) : facts.date.slice(2);
+        const head = [`${lang === "vi" ? "Ngày KD" : "영업일"} ${date}`, facts.table === undefined ? null : facts.table ?? TABLE_UNKNOWN[lang]].filter(Boolean).join(" · ");
+        const short = facts.items[0];
+        if (!short) return { label: LABELS.pos[lang], detail: `${head}\n${POS_SHORTAGE.noItem[lang]}` };
+        const more = facts.items.length - 1 + facts.more;
+        const before = `${head}\n${short.name} · ${lang === "vi" ? "thiếu " : ""}`;
+        return { label: LABELS.pos[lang], emphasis: [before.length, before.length + short.quantity.length],
+          detail: `${before}${short.quantity}${lang === "vi" ? (more ? ` · và ${more} mặt hàng khác` : "") : ` 부족${more ? ` · 외 ${more}개` : ""}`}` };
       }
       break;
     }
@@ -184,4 +267,45 @@ export function notificationCardText(item: CardSource, lang: CardLang): Notifica
   const title = lang === "vi" ? item.titleVi : item.titleKo;
   const body = lang === "vi" ? item.bodyVi : item.bodyKo;
   return { label: title, detail: body || null, summarized: false };
+}
+
+export type NotificationDetailView = {
+  rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "issue" | "sheet" | "app" | "gap" | "content"; value: string; red?: boolean }[];
+  items: { name: string; quantity: string }[];
+  /** Short items an older notification counted without naming them. */
+  more: number;
+  /** Text that is not one of the known forms, shown as it was written. */
+  text: string | null;
+};
+
+/** 10E-UI: the read-only window of a ledger review or POS shortage, from the item already on screen (no request). */
+export function notificationDetailView(item: CardSource, lang: CardLang): NotificationDetailView {
+  const title = lang === "vi" ? item.titleVi : item.titleKo;
+  const body = (lang === "vi" ? item.bodyVi : item.bodyKo) ?? "";
+  const lines = body.split("\n");
+  if (item.typeCode === "inventory.pos_deduction_pending" && title === POS_SHORTAGE.title[lang]) {
+    const facts = posFacts(item, lang, lines);
+    if (facts) return { rows: [{ key: "date", value: facts.date ? longDate(facts.date, lang) : "-" }, { key: "table", value: facts.table ?? TABLE_UNKNOWN[lang] }],
+      items: facts.items, more: facts.more, text: facts.items.length ? null : POS_SHORTAGE.noItem[lang] };
+  }
+  if (item.typeCode === "ledger.inventory_purchase_review") {
+    const facts = title === LEDGER_REVIEW.title[lang] ? ledgerFacts(item, lang, lines) : null;
+    if (facts) {
+      const rows: NotificationDetailView["rows"] = [{ key: "date", value: longDate(facts.date, lang) }];
+      if (facts.account && facts.account.sheet !== facts.account.app) {
+        rows.push({ key: "accountSheet", value: facts.account.sheet }, { key: "accountApp", value: facts.account.app });
+      } else if (facts.account !== null) rows.push({ key: "account", value: facts.account?.sheet ?? LEDGER_TEXT[lang].accountUnknown });
+      if (facts.area) rows.push({ key: "area", value: facts.area });
+      rows.push({ key: "issue", value: facts.issue });
+      if (facts.amounts) rows.push({ key: "sheet", value: facts.amounts.sheet }, { key: "app", value: facts.amounts.app },
+        { key: "gap", value: facts.amounts.gap ?? LEDGER_TEXT[lang].unknown, red: true });
+      else rows.push({ key: "content", value: facts.second });
+      return { rows, items: [], more: 0, text: null };
+    }
+    const work = WORK[item.typeCode];
+    const match = title === work.title[lang] && lines.length === 2 && lines[1] === work.last[lang] ? WORK_DATE.exec(lines[0]) : null;
+    if (match) return { rows: [{ key: "date", value: longDate(`${match[2]}-${match[3]}-${match[4]}`, lang) }, { key: "account", value: LEDGER_TEXT[lang].accountUnknown },
+      { key: "issue", value: `${match[1]}${match[5].replace(/^ · /, "")}` }], items: [], more: 0, text: null };
+  }
+  return { rows: [], items: [], more: 0, text: summarize(item, lang)?.detail ?? (body || title) };
 }

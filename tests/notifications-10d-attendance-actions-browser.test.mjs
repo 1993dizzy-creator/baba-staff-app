@@ -1,10 +1,11 @@
-// BABA-NOTIFICATION-10D: the real notification center page with its attendance decision cards in a browser.
+// BABA-NOTIFICATION-10D: the real notification center page with its attendance decisions in a browser.
+// 10E-UI: the same panel, now in the window a card opens; nothing is read before that. Captures: a new folder per run.
 // Deferred fake transport only (no server, no database). Needs PLAYWRIGHT_MODULE_PATH.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
-import { attendanceReviewText } from '../lib/text/notifications.ts';
+import { attendanceReviewText, notificationDetailText } from '../lib/text/notifications.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const API = '/api/attendance/admin';
@@ -27,7 +28,8 @@ const early = (id, extra = {}) => ({ id, user_id: 8, work_date: '2026-12-21', ra
   actualCheckOutAt: '2026-12-21T16:00:00Z', storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1, sourceVersion: '2026-12-21T16:00:00.123456+00:00', user: { id: 8 }, ...extra });
 const missing = (id, extra = {}) => ({ id, user_id: 9, work_date: '2026-12-21', check_in_at: '2026-12-21T09:02:00Z', auto_close_at: '2026-12-21T16:30:00Z', updated_at: '2026-12-21T09:02:00.654321+00:00', user: { id: 9 }, ...extra });
 
-async function open(page, { lang = 'ko', width = 390, items, reviews }) {
+/** Opens the window of card `show` (first by default); `reviews` answers the read this starts. */
+async function open(page, { lang = 'ko', width = 390, items, reviews, show = items[0]?.id }) {
   await page.setViewportSize({ width, height: 800 });
   await page.reload();
   await page.evaluate(lang => {
@@ -37,8 +39,15 @@ async function open(page, { lang = 'ko', width = 390, items, reviews }) {
     window.mount();
   }, lang);
   await list(page, items);
+  if (show) await openCard(page, show, reviews);
+}
+async function openCard(page, id, reviews) {
+  await page.locator(`[data-notification-id="${id}"] button`).click();
+  await dialog(page).waitFor();
   if (reviews) await reply(page, API, { ok: true, ...reviews });
 }
+const dialog = page => page.locator('[data-notification-detail-dialog]');
+const close = async page => { await dialog(page).locator('header button').click(); await dialog(page).waitFor({ state: 'detached' }); };
 const reads = (page, part) => page.evaluate(part => window.qa.requests.filter(r => r.url.includes(part) && (r.init?.method ?? 'GET') === 'GET').length, part);
 async function reply(page, part, body, { status = 200, method = 'GET', fail = false } = {}) {
   await page.waitForFunction(([part, method]) => window.qa.requests.some(r => !r.done && r.url.includes(part) && (r.init?.method ?? 'GET') === method), [part, method]);
@@ -51,40 +60,55 @@ async function reply(page, part, body, { status = 200, method = 'GET', fail = fa
 const list = (page, items) => reply(page, '/api/notifications?', { ok: true, available: true, items, nextBeforeId: null });
 const summary = (page, openCount) => reply(page, '/api/notifications/summary', { ok: true, available: true, unreadCount: 0, openCount });
 const posted = page => page.evaluate(() => window.qa.requests.filter(r => r.init?.method === 'POST' && r.url.includes('/api/attendance/admin')).map(r => JSON.parse(r.init.body)));
-const panel = (page, id) => page.locator(`[data-notification-id="${id}"] [data-attendance-review]`);
+const panel = page => dialog(page).locator('[data-attendance-review]');
 
-test('cards in KO/VI at 320, 390 and 1280 px: contents, equal buttons, no overflow, one read for all cards', options, async () => {
+test('cards in KO/VI at 320, 390 and 1280 px: contents, equal buttons, no overflow, one read per opened window', options, async () => {
   const fixture = await maintenanceFixture('app/(protected)/notifications/page.tsx', stubs);
   const { page } = fixture;
   try {
-    mkdirSync('.local/notification-10d', { recursive: true });
+    mkdirSync('.local', { recursive: true });
+    const shots = mkdtempSync('.local/notification-10d-');
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const t = attendanceReviewText[lang];
-      await open(page, { lang, width, items: [card(1, EARLY, 11), card(2, EARLY, 12), card(3, MISSING, 13), card(4, EARLY, 14, { status: 'resolved' })],
-        reviews: { earlyLeaveReviewRecords: [early(11), early(12, { storeOpenCount: 0 })], unresolvedOpenRecords: [missing(13)] } });
-      await panel(page, 3).getByRole('button').waitFor();
-      const text = await panel(page, 1).innerText();
+      const reviews = { earlyLeaveReviewRecords: [early(11), early(12, { storeOpenCount: 0 })], unresolvedOpenRecords: [missing(13)] };
+      await open(page, { lang, width, items: [card(1, EARLY, 11), card(2, EARLY, 12), card(3, MISSING, 13), card(4, EARLY, 14, { status: 'resolved' })], show: null });
+      await page.locator('[data-notification-id="4"]').waitFor();
+      assert.equal(await page.locator('li [data-attendance-review]').count(), 0, 'no decision outside the window');
+      assert.equal(await reads(page, API), 0, 'nothing is read before a click');
+      await openCard(page, 1, reviews);
+      await panel(page).getByRole('button').first().waitFor();
+      const text = await panel(page).innerText();
       for (const part of [t.staffCheckOut, '23:00', t.averageCheckOut, '00:05', t.averagePending(1), t.useRaw, t.deduct(120), t.useEffective, t.deduct(60)]) {
         assert.ok(text.includes(part), `${lang} ${part}: ${text}`);
       }
-      assert.equal(await panel(page, 2).locator('[data-average-pending]').count(), 0);
+      // The existing decision alone resolves it: no confirmation buttons, and no assumed standard check-out time.
+      const { complete, keep } = notificationDetailText[lang];
+      for (const name of [complete, keep]) assert.equal(await dialog(page).getByRole('button', { name, exact: true }).count(), 0);
+      assert.doesNotMatch(await dialog(page).innerText(), /기준|quy định/i);
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(),
         lang === 'ko' ? '근태 - 조퇴 판정 검토' : 'Chấm công - Xét duyệt về sớm');
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-detail]').innerText(),
         lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-21' : 'Nguyễn Thị Thanh Hằng · 21/12/2026');
-      const [left, right] = await panel(page, 1).getByRole('button').evaluateAll(nodes => nodes.map(n => ({ box: n.getBoundingClientRect().toJSON(), css: n.style.cssText })));
+      const [left, right] = await panel(page).getByRole('button').evaluateAll(nodes => nodes.map(n => ({ box: n.getBoundingClientRect().toJSON(), css: n.style.cssText })));
+      await page.screenshot({ path: `${shots}/${lang}-${width}-early.png` });
       assert.equal(left.css, right.css);
       for (const key of ['width', 'height', 'top']) assert.ok(Math.abs(left.box[key] - right.box[key]) < 0.5, `${lang} ${width} ${key}`);
       assert.ok(left.box.height >= 44);
-      const gone = await panel(page, 3).innerText();
+      await close(page); await openCard(page, 2, reviews);
+      await panel(page).getByRole('button').first().waitFor();
+      assert.equal(await panel(page).locator('[data-average-pending]').count(), 0);
+      await close(page); await openCard(page, 3, reviews);
+      await panel(page).getByRole('button').waitFor();
+      const gone = await panel(page).innerText();
+      for (const name of [complete, keep]) assert.equal(await dialog(page).getByRole('button', { name, exact: true }).count(), 0);
       for (const part of [t.checkIn, '16:02', t.checkOutRecord, t.notRecorded, t.plannedCheckOut, '23:30', t.correctCheckOut]) assert.ok(gone.includes(part), part);
       assert.equal(await page.locator('[data-notification-id="4"] button').count(), 1, 'a resolved card has only the open arrow');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${lang} ${width} overflow`);
-      assert.equal(await reads(page, API), 1);
-      await page.screenshot({ path: `.local/notification-10d/${lang}-${width}.png` });
+      assert.equal(await reads(page, API), 3);
+      await page.screenshot({ path: `${shots}/${lang}-${width}-missing.png` });
     }
     // Without an unresolved attendance card nothing extra is read.
-    await open(page, { items: [card(4, EARLY, 14, { status: 'resolved' }), card(5, 'attendance.leave_request_pending', 15)] });
+    await open(page, { items: [card(4, EARLY, 14, { status: 'resolved' }), card(5, 'attendance.leave_request_pending', 15)], show: null });
     await page.locator('[data-notification-id="5"]').waitFor();
     assert.equal(await reads(page, API), 0);
   } finally { await fixture.close(); }
@@ -96,34 +120,39 @@ test('decisions: one request per double click, seen values sent, resolved only a
   try {
     const items = [card(1, EARLY, 11), card(3, MISSING, 13)];
     await open(page, { items, reviews: { earlyLeaveReviewRecords: [early(11)], unresolvedOpenRecords: [missing(13)] } });
-    await panel(page, 1).getByRole('button', { name: t.useEffective }).evaluate(node => { node.click(); node.click(); });
+    await panel(page).getByRole('button', { name: t.useEffective }).evaluate(node => { node.click(); node.click(); });
     assert.deepEqual(await posted(page), [{ action: 'resolve_early_leave', attendance_id: 11, selection: 'use_effective', lang: 'ko',
       expected: { version: '2026-12-21T16:00:00.123456+00:00', userId: 8, workDate: '2026-12-21', checkOutAt: '2026-12-21T16:00:00Z', rawMinutes: 120, effectiveMinutes: 60,
         storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1 } }]);
-    assert.equal(await panel(page, 3).getByRole('button').isDisabled(), true);
+    assert.equal(await panel(page).getByRole('button', { name: t.useRaw }).isDisabled(), true);
+    // The window cannot be left while the answer is on its way.
+    assert.equal(await dialog(page).locator('header button').isDisabled(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await dialog(page).count(), 1);
     assert.equal(await page.getByText(t.saved).count(), 0, 'no success before the answer');
     await reply(page, API, { ok: true, record: {} }, { method: 'POST' });
     await page.getByText(t.saved).waitFor();
-    assert.equal(await panel(page, 1).getByRole('button').count(), 0);
-    await reply(page, API, { ok: true, earlyLeaveReviewRecords: [], unresolvedOpenRecords: [missing(13)] });
+    assert.equal(await panel(page).getByRole('button').count(), 0);
     await summary(page, 1); await list(page, [items[1]]);
+    assert.equal(await reads(page, API), 1, 'nothing else is in this window, so nothing is read again');
     await page.locator('[data-notification-id="1"]').waitFor({ state: 'detached' });
+    await close(page); await openCard(page, 3, { earlyLeaveReviewRecords: [], unresolvedOpenRecords: [missing(13)] });
     assert.deepEqual(await page.evaluate(() => window.qa.invalidated), ['2026-12']);
 
     // Missing check-out: nothing is sent when the confirmation is cancelled.
     let answer = false; const asked = [];
-    page.on('dialog', dialog => { asked.push(dialog.message()); return answer ? dialog.accept() : dialog.dismiss(); });
-    await panel(page, 3).getByRole('button').click();
+    page.on('dialog', box => { asked.push(box.message()); return answer ? box.accept() : box.dismiss(); });
+    await panel(page).getByRole('button').click();
     assert.deepEqual([asked, (await posted(page)).length], [[t.confirmCheckOut('23:30')], 1]);
     answer = true;
-    await panel(page, 3).getByRole('button').click();
+    await panel(page).getByRole('button').click();
     assert.deepEqual((await posted(page))[1], { action: 'auto_close_missing_checkout', attendance_id: 13, user_id: 9, work_date: '2026-12-21', lang: 'ko',
       expected: { version: '2026-12-21T09:02:00.654321+00:00', userId: 9, workDate: '2026-12-21', checkInAt: '2026-12-21T09:02:00Z', checkOutAt: '2026-12-21T16:30:00Z' } });
     // Changed meanwhile: the server's message, the new time, and the card stays unresolved.
     await reply(page, API, { ok: false, code: 'REVIEW_CHANGED', message: '변경됨' }, { method: 'POST', status: 409 });
     await reply(page, API, { ok: true, earlyLeaveReviewRecords: [], unresolvedOpenRecords: [missing(13, { auto_close_at: '2026-12-21T16:00:00Z' })] });
-    await panel(page, 3).getByText('변경됨').waitFor();
-    assert.ok((await panel(page, 3).innerText()).includes('23:00'));
+    await panel(page).getByText('변경됨').waitFor();
+    assert.ok((await panel(page).innerText()).includes('23:00'));
     assert.equal(await page.locator('[data-notification-id="3"]').getAttribute('data-status'), 'open');
   } finally { await fixture.close(); }
 });
@@ -137,58 +166,58 @@ test('network loss, refusal, failed read, already handled and user switch never 
     const nothing = { ok: true, earlyLeaveReviewRecords: [], unresolvedOpenRecords: [] };
     for (const [answer, body] of [[{ fail: true }, null], [{ status: 500 }, { ok: false, message: 'x' }]]) {
       await open(page, { items, reviews });
-      await panel(page, 1).getByRole('button', { name: t.useRaw }).click();
+      await panel(page).getByRole('button', { name: t.useRaw }).click();
       await reply(page, API, body, { method: 'POST', ...answer });
       // The change was in fact saved: the current state shows nothing left to do, still without a success text.
       await reply(page, API, nothing);
-      await panel(page, 1).getByText(t.unknown).waitFor();
-      await panel(page, 1).getByRole('button').first().waitFor({ state: 'detached' });
+      await panel(page).getByText(t.unknown).waitFor();
+      await panel(page).getByRole('button').first().waitFor({ state: 'detached' });
       assert.equal(await page.getByText(t.saved).count(), 0);
     }
     await open(page, { items, reviews });
-    await panel(page, 1).getByRole('button', { name: t.useRaw }).click();
+    await panel(page).getByRole('button', { name: t.useRaw }).click();
     await reply(page, API, { ok: false, message: '권한이 없습니다.' }, { method: 'POST', status: 403 });
     await reply(page, API, { ok: true, ...reviews });
-    await panel(page, 1).getByText('권한이 없습니다.').waitFor();
-    assert.equal(await panel(page, 1).getByRole('button').count(), 2);
+    await panel(page).getByText('권한이 없습니다.').waitFor();
+    assert.equal(await panel(page).getByRole('button').count(), 2);
 
     await open(page, { items });
     await reply(page, API, { ok: false }, { status: 500 });
-    await panel(page, 1).getByText(t.loadFailed).waitFor();
-    assert.equal((await panel(page, 1).innerText()).includes('차감'), false, 'unknown values are never shown as 0');
-    await panel(page, 1).getByRole('button', { name: t.retry }).click();
+    await panel(page).getByText(t.loadFailed).waitFor();
+    assert.equal((await panel(page).innerText()).includes('차감'), false, 'unknown values are never shown as 0');
+    await panel(page).getByRole('button', { name: t.retry }).click();
     await reply(page, API, nothing);
-    await panel(page, 1).getByText(t.nothing).waitFor();
-    assert.equal(await panel(page, 1).getByRole('button').count(), 0);
+    await panel(page).getByText(t.nothing).waitFor();
+    assert.equal(await panel(page).getByRole('button').count(), 0);
 
     // The reference changed or could not be read: the latest card with a new choice, nothing reported as saved.
     for (const [status, code, shown] of [[409, 'REVIEW_CHANGED', '00:20'], [503, 'REVIEW_UNAVAILABLE', '00:05']]) {
       await open(page, { items, reviews });
-      await panel(page, 1).getByRole('button', { name: t.useEffective }).click();
+      await panel(page).getByRole('button', { name: t.useEffective }).click();
       await reply(page, API, { ok: false, code, message: code }, { method: 'POST', status });
       await reply(page, API, { ok: true, unresolvedOpenRecords: [], earlyLeaveReviewRecords: [shown === '00:20'
         ? early(11, { storeAverageCheckOutAt: '2026-12-21T17:20:00Z', storeCheckOutCount: 9, storeOpenCount: 0 }) : early(11)] });
-      await panel(page, 1).getByText(code).waitFor();
-      assert.ok((await panel(page, 1).innerText()).includes(shown));
-      assert.deepEqual([await panel(page, 1).getByRole('button').count(), (await posted(page)).length], [2, 1], 'no automatic second decision');
+      await panel(page).getByText(code).waitFor();
+      assert.ok((await panel(page).innerText()).includes(shown));
+      assert.deepEqual([await panel(page).getByRole('button').count(), (await posted(page)).length], [2, 1], 'no automatic second decision');
     }
     // The current state cannot be read after a refusal: no buttons.
     await open(page, { items, reviews });
-    await panel(page, 1).getByRole('button', { name: t.useRaw }).click();
+    await panel(page).getByRole('button', { name: t.useRaw }).click();
     await reply(page, API, { ok: false, code: 'REVIEW_CHANGED', message: 'x' }, { method: 'POST', status: 409 });
     await reply(page, API, { ok: false }, { status: 500 });
-    await panel(page, 1).getByText(t.loadFailed).waitFor();
-    assert.equal(await panel(page, 1).getByRole('button', { name: t.useRaw }).count(), 0);
+    await panel(page).getByText(t.loadFailed).waitFor();
+    assert.equal(await panel(page).getByRole('button', { name: t.useRaw }).count(), 0);
 
     // Manual refresh after a failed read: one new read, not one more from the list refresh it starts.
     await open(page, { items });
     await reply(page, API, { ok: false }, { status: 500 });
-    await panel(page, 1).getByText(t.loadFailed).waitFor();
-    await page.getByRole('button', { name: '새로고침' }).click();
+    await panel(page).getByText(t.loadFailed).waitFor();
+    await page.getByRole('button', { name: '새로고침', includeHidden: true }).evaluate(node => node.click());
     for (let i = await reads(page, '/api/notifications/summary'); i > 0; i -= 1) await summary(page, 1);
     await list(page, items);
     await reply(page, API, { ok: true, ...reviews });
-    await panel(page, 1).getByRole('button', { name: t.useRaw }).waitFor();
+    await panel(page).getByRole('button', { name: t.useRaw }).waitFor();
     assert.equal(await reads(page, API), 2);
 
     // An answer for the previous user is dropped.
@@ -197,6 +226,6 @@ test('network loss, refusal, failed read, already handled and user switch never 
     await page.evaluate(() => { localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'staff' })); });
     await reply(page, API, { ok: true, ...reviews });
     await page.waitForTimeout(100);
-    assert.equal(await panel(page, 1).getByRole('button', { name: t.useRaw }).count(), 0);
+    assert.equal(await panel(page).getByRole('button', { name: t.useRaw }).count(), 0);
   } finally { await fixture.close(); }
 });

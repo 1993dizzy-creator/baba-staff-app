@@ -35,6 +35,13 @@ export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES
 export const isSalesWorkNotification = (typeCode: string) =>
   typeCode === "sales.payment_mismatch" || typeCode === "sales.business_day_close_blocked";
 
+/**
+ * 10E-UI: the only types an owner/master may confirm by hand (the DB enforces the same list). Confirming records who
+ * saw it; the ledger difference or the held deduction stays exactly as it is.
+ */
+export const MANUAL_CHECK_TYPES = ["ledger.inventory_purchase_review", "inventory.pos_deduction_pending"] as const;
+export const isManualCheckType = (typeCode: string) => (MANUAL_CHECK_TYPES as readonly string[]).includes(typeCode);
+
 export const NOTIFICATION_PAGE_SIZE = 30;
 export const NOTIFICATION_UNREAD_CAP = 100;
 
@@ -55,7 +62,22 @@ export type NotificationItem = {
   lastObservedAt: string;
   resolvedAt: string | null;
   readAt: string | null;
+  /** 10E-UI facts taken when the event was written; null = not known, absent = the DB does not provide them yet. */
+  detail?: NotificationDetail | null;
+  /** Confirmed by an administrator (status is then "resolved" for the screen, resolvedAt stays null). */
+  check?: { at: string; by: string } | null;
+  /** Present only when this user may confirm the event as it is shown. */
+  checkVersion?: string | null;
 };
+
+export type NotificationDetail =
+  | {
+    source: "sheet"; kind: "transaction" | "account" | "check"; area: string | null; date: string; party: string | null;
+    /** Fund account codes ("a>b" for a transfer); null = not known. */
+    account: { sheet: string | null; app: string | null } | null;
+    accountNames: Record<string, string> | null;
+  }
+  | { source: "pos"; table: string | null; items: { name: string; unit: string | null; shortage: number }[] | null };
 
 export type NotificationTypePolicy = {
   code: string;

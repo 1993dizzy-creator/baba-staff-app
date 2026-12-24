@@ -371,14 +371,19 @@ export async function syncPosDeductionShortageNotifications(input: {
           if (!isUnchangedHold(rows.get(entry.receiptId), entry)) { summary.staleDetection += 1; continue; }
           // occurredAt = the persisted first-detection marker this run just re-read unchanged (04A-FINAL):
           // a create delayed past a store-wide / INV push OFF period queues no push.
-          const inventoryTargets = entry.items.flatMap((item) => item.inventoryPart
-            ? [{ id: item.inventoryItemId, part: item.inventoryPart }] : []);
+          // 10E-UI: every short item with its shortage of this moment, for the detail window (the stored text
+          // lists three). An item without a part never widens the recipients (the DB matches parts itself).
+          const inventoryTargets = entry.items.map((item) => ({
+            id: item.inventoryItemId, part: item.inventoryPart ?? null,
+            name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null,
+            shortage: Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null,
+          }));
           const notification = {
             ...buildShortageNotification({
               receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,
             }),
             occurredAt: entry.detectedAt,
-            ...(inventoryTargets.length > 0 && inventoryTargets.length <= 1000 ? { inventoryTargets } : {}),
+            ...(inventoryTargets.some((target) => target.part) && inventoryTargets.length <= 1000 ? { inventoryTargets } : {}),
           };
           let result = await upsertNotification(notification, { timeoutMs: remaining() });
           summary.rpcCalls += 1;

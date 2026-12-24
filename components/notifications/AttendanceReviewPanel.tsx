@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import Link from "next/link";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
 import { formatVietnamTime } from "@/lib/common/business-time";
 import { readCachedUserKey, refreshNotificationSummary } from "@/lib/notifications/client";
@@ -9,7 +10,7 @@ import {
   EARLY_LEAVE_TYPE, REVIEW_STALE_MS, correctMissingCheckout, decideEarlyLeave, readAttendanceReviews, reviewSubject,
   type AttendanceReviews, type ReviewOutcome,
 } from "@/lib/notifications/attendance-review";
-import type { NotificationItem } from "@/lib/notifications/types";
+import { isSafeInternalHref, type NotificationItem } from "@/lib/notifications/types";
 import { attendanceReviewText } from "@/lib/text/notifications";
 
 type Lang = "ko" | "vi";
@@ -25,8 +26,8 @@ const ATTENDANCE: ReviewSource<AttendanceReviews> = { subject: reviewSubject, re
 type Message = { id: number; text: string; tone: "error" | "done" };
 
 /**
- * BABA-NOTIFICATION-10D: decisions for the open attendance cards of the list. One existing read covers every
- * card; it is repeated only for a card not covered yet, after an action, on manual refresh, or on a list refresh
+ * BABA-NOTIFICATION-10D: decisions for the given open attendance notifications (10E-UI: the one in the open detail
+ * window, so nothing is read before a card is opened). One existing read covers all; it is repeated only for a card not covered yet, after an action, on manual refresh, or on a list refresh
  * when the values are old. The server re-checks everything at the decision, so older values can only be refused.
  */
 export const useAttendanceReviews = (items: NotificationItem[], tick: number, lang: Lang) => useDirectReviews(ATTENDANCE, items, tick, lang);
@@ -179,7 +180,8 @@ export function AttendanceReviewPanel({ item, lang, state }: {
     {correctable ? <button type="button" style={buttonStyle} disabled={disabled} onClick={() => {
       if (window.confirm(t.confirmCheckOut(time))) void state.run(item, record.work_date, () => correctMissingCheckout(record, lang));
     }}>{state.busyId === item.id ? t.working : t.correctCheckOut}</button>
-      : <p style={styles.note}>{t.manualOnly}</p>}
+      : <p style={styles.note}>{t.manualOnly}{isSafeInternalHref(item.href)
+        ? <> <Link href={item.href} style={{ color: "#1d4ed8", fontWeight: 700 }}>{t.openAttendance}</Link></> : null}</p>}
   </>);
 }
 

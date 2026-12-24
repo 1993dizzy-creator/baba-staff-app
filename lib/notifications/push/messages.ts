@@ -66,6 +66,9 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
   },
 };
 
+/** 10E-UI: read and confirmed in the center itself (MANUAL_CHECK_TYPES), never on a ledger or stock screen. */
+const CENTER_TYPES = new Set(["ledger.inventory_purchase_review", "inventory.pos_deduction_pending"]);
+
 export type PushPayload = {
   v: typeof PUSH_PAYLOAD_VERSION;
   tag: string;
@@ -93,7 +96,7 @@ export function buildPushPayload(input: {
     tag: `baba-n-${input.notificationId}`,
     title,
     body,
-    url: `/notifications/open?id=${input.notificationId}`,
+    url: CENTER_TYPES.has(input.typeCode) ? "/notifications" : `/notifications/open?id=${input.notificationId}`,
     badge,
   };
 }

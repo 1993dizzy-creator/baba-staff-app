@@ -119,6 +119,26 @@ export function refreshNotificationSummary(reason: NotificationRefreshReason = "
   return promise;
 }
 
+/** 10E-UI. saved / changed / ended / forbidden / failed: the server answered. unknown: the confirmation may have been saved. */
+export type ManualCheckOutcome = { kind: "saved"; check: { at: string; by: string } | null }
+  | { kind: "changed" | "ended" | "forbidden" | "failed" | "unknown" };
+
+export async function confirmNotification(input: { id: number; typeCode: string; version: string }): Promise<ManualCheckOutcome> {
+  try {
+    const response = await fetch("/api/notifications/check", {
+      method: "POST", headers: { "Content-Type": "application/json" }, cache: "no-store", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000),
+    });
+    const json = (await response.json()) as { ok?: boolean; available?: boolean; code?: string; check?: { at: string; by: string } | null } | null;
+    if (response.ok && json?.ok === true) return json.available === true ? { kind: "saved", check: json.check ?? null } : { kind: "failed" };
+    if (response.status === 401 || response.status === 403) return { kind: "forbidden" };
+    if (json?.code === "ALREADY_RESOLVED") return { kind: "ended" };
+    if (response.status === 409 || response.status === 404) return { kind: "changed" };
+    return { kind: response.status >= 500 ? "unknown" : "failed" };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
 /** Asks the bell to refresh now (e.g. on entering the notification center). */
 export function announceNotificationsChanged() {
   if (typeof window === "undefined") return;

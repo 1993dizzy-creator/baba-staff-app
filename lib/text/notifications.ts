@@ -100,6 +100,38 @@ export const notificationText = {
   },
 } as const;
 
+/** 10E-UI: the detail window of the center. Confirming a notification is not a ledger correction or a stock deduction. */
+export const notificationDetailText = {
+  ko: {
+    open: "상세 확인", close: "닫기", keep: "미해결 유지", complete: "처리 완료", working: "처리 중…",
+    rows: { date: "영업일", table: "테이블", account: "계좌", accountSheet: "시트 계좌", accountApp: "APP 계좌", area: "장부 분류", issue: "문제 유형",
+      sheet: "시트 금액", app: "APP 금액", gap: "차액", content: "비교 내용" },
+    shortItems: "부족 품목", shortage: (quantity: string) => ["", quantity, " 부족"] as const,
+    more: (count: number) => `외 ${count}개 품목 (알림에 품목명이 기록되지 않음)`,
+    note: { "ledger.inventory_purchase_review": "처리 완료는 알림 확인 기록입니다. 장부 금액은 변경되지 않습니다.",
+      "inventory.pos_deduction_pending": "처리 완료는 알림 확인 기록입니다. 재고는 차감되지 않습니다." } as Record<string, string>,
+    checked: (name: string, time: string) => `관리자 확인: ${name} · ${time}`, resolvedAt: (time: string) => `원본 문제 해결: ${time}`,
+    cardChecked: "처리 완료", notReady: "처리 완료 기능이 아직 준비되지 않았습니다.",
+    saved: "처리 완료로 기록했습니다.", changed: "알림 내용이 변경되어 기록하지 않았습니다. 최신 내용을 확인해 주세요.",
+    ended: "이미 해결된 알림입니다.", forbidden: "이 알림을 처리할 권한이 없습니다.", failed: "처리하지 못했습니다. 미해결 상태로 유지됩니다.",
+    unknown: "처리 결과를 확인하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.",
+  },
+  vi: {
+    open: "Xem chi tiết", close: "Đóng", keep: "Giữ chưa xử lý", complete: "Đã xử lý", working: "Đang xử lý…",
+    rows: { date: "Ngày KD", table: "Bàn", account: "Tài khoản", accountSheet: "TK theo sheet", accountApp: "TK theo APP", area: "Loại sổ", issue: "Vấn đề",
+      sheet: "Số tiền sheet", app: "Số tiền APP", gap: "Chênh lệch", content: "Nội dung so sánh" },
+    shortItems: "Mặt hàng thiếu", shortage: (quantity: string) => ["Thiếu ", quantity, ""] as const,
+    more: (count: number) => `và ${count} mặt hàng khác (thông báo không ghi tên)`,
+    note: { "ledger.inventory_purchase_review": "Chỉ ghi nhận đã xem thông báo. Số tiền trong sổ không thay đổi.",
+      "inventory.pos_deduction_pending": "Chỉ ghi nhận đã xem thông báo. Tồn kho không bị trừ." } as Record<string, string>,
+    checked: (name: string, time: string) => `Quản lý xác nhận: ${name} · ${time}`, resolvedAt: (time: string) => `Vấn đề gốc đã xử lý: ${time}`,
+    cardChecked: "Đã xác nhận", notReady: "Chức năng này chưa sẵn sàng.",
+    saved: "Đã ghi nhận xử lý.", changed: "Chưa ghi nhận vì nội dung thông báo đã thay đổi. Vui lòng kiểm tra nội dung mới nhất.",
+    ended: "Thông báo này đã được xử lý.", forbidden: "Bạn không có quyền xử lý thông báo này.", failed: "Không xử lý được. Thông báo vẫn ở trạng thái chưa xử lý.",
+    unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
+  },
+} as const;
+
 /** 10D: attendance decisions on the notification card (existing judgement and correction). */
 export const attendanceReviewText = {
   ko: {
@@ -110,7 +142,7 @@ export const attendanceReviewText = {
     correctCheckOut: "퇴근시간 정정", confirmCheckOut: (time: string) => `퇴근시간을 ${time}으로 정정하시겠습니까?`,
     working: "처리 중…", loading: "근태 정보를 불러오는 중…", loadFailed: "근태 정보를 불러오지 못했습니다.", retry: "다시 조회",
     nothing: "처리할 내용이 없습니다. 이미 처리되었거나 근태 기록이 변경되었습니다.",
-    manualOnly: "자동 정정할 수 없는 기록입니다. 근태 화면에서 확인해주세요.",
+    manualOnly: "자동 정정할 수 없는 기록입니다. 근태 화면에서 확인해주세요.", openAttendance: "근태 화면 열기",
     saved: "처리되었습니다.", refused: "처리하지 못했습니다. 최신 값을 확인해주세요.",
     unknown: "처리 결과를 확인하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해주세요.",
   },
@@ -122,7 +154,7 @@ export const attendanceReviewText = {
     correctCheckOut: "Điều chỉnh giờ ra", confirmCheckOut: (time: string) => `Điều chỉnh giờ ra thành ${time}?`,
     working: "Đang xử lý…", loading: "Đang tải dữ liệu chấm công…", loadFailed: "Không tải được dữ liệu chấm công.", retry: "Thử lại",
     nothing: "Không còn mục cần xử lý. Đã được xử lý hoặc dữ liệu chấm công đã thay đổi.",
-    manualOnly: "Không thể tự điều chỉnh bản ghi này. Vui lòng kiểm tra ở màn hình chấm công.",
+    manualOnly: "Không thể tự điều chỉnh bản ghi này. Vui lòng kiểm tra ở màn hình chấm công.", openAttendance: "Mở màn hình chấm công",
     saved: "Đã xử lý.", refused: "Không xử lý được. Vui lòng kiểm tra giá trị mới nhất.",
     unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
   },

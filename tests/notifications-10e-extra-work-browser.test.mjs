@@ -1,7 +1,7 @@
 // BABA-NOTIFICATION-10E: the real notification center page with extra-work decisions and the shorter POS shortage
 // card in a browser. Deferred fake transport only (no server, no database). Needs PLAYWRIGHT_MODULE_PATH.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
 import { extraWorkReviewText } from '../lib/text/notifications.ts';
@@ -58,7 +58,8 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
   const fixture = await maintenanceFixture('app/(protected)/notifications/page.tsx', stubs);
   const { page } = fixture;
   try {
-    mkdirSync('.local/notification-10e', { recursive: true });
+    mkdirSync('.local', { recursive: true });
+    const shots = mkdtempSync('.local/notification-10e-'); // a new folder per run
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const t = extraWorkReviewText[lang];
       await open(page, { lang, width, items: [card(1, 11), card(2, 12), card(3, 13), card(4, 14, { status: 'resolved' }), pos(5)],
@@ -73,14 +74,14 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
       assert.ok((await panel(page, 3).innerText()).includes(t.paid));
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(), lang === 'ko' ? '급여 - 추가근무 검토' : 'Lương - Duyệt làm thêm giờ');
       assert.equal(await detail(page, 1), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22' : 'Nguyễn Thị Thanh Hằng · 22/12/2026');
-      assert.equal(await detail(page, 5), lang === 'ko' ? '영업일 26-12-22 · 영수증 R-0077\nBia Tiger · 알림 시 4 lon 부족 · 외 1개'
-        : 'Ngày KD 22/12/2026 · Hóa đơn R-0077\nBia Tiger · lúc báo thiếu 4 lon · và 1 mặt hàng khác');
+      assert.equal(await detail(page, 5), lang === 'ko' ? '영업일 26-12-22\nBia Tiger · 4 lon 부족 · 외 1개'
+        : 'Ngày KD 22/12/2026\nBia Tiger · thiếu 4 lon · và 1 mặt hàng khác');
       const [left, right] = await panel(page, 1).getByRole('button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
       for (const key of ['width', 'height', 'top']) assert.ok(Math.abs(left[key] - right[key]) < 0.5, `${lang} ${width} ${key}`);
       assert.ok(left.height >= 44);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${lang} ${width} overflow`);
       assert.deepEqual(await urls(page), [`${API}?attendanceIds=11,12,13`]);
-      await page.screenshot({ path: `.local/notification-10e/${lang}-${width}.png`, fullPage: true });
+      await page.screenshot({ path: `${shots}/${lang}-${width}.png`, fullPage: true });
     }
     await open(page, { items: [card(4, 14, { status: 'resolved' }), pos(5)] });
     await page.locator('[data-notification-id="5"]').waitFor();

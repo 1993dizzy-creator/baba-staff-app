@@ -9,6 +9,7 @@ import path from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { loadTs, authHarness, nextMock } from './helpers/sales-auth-harness.mjs';
 import { baseSql, currentNotificationMigration, openCountMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
+import { LEDGER, MANAGER, MASTER, OWNER, POS, manualCheckFixture } from './helpers/manual-check-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
 import * as rules from '../lib/notifications/rules.ts';
 
@@ -21,6 +22,7 @@ const ORDER = {
   notification_policy_update_v1: ['p_actor_user_id', 'p_type_code', 'p_expected_revision', 'p_policy'],
   notification_upsert_v2: ['p_type_code', 'p_dedupe_key', 'p_payload', 'p_occurred_at'],
   notification_resolve_v1: ['p_notification_id', 'p_type_code', 'p_dedupe_key', 'p_reason', 'p_evidence'],
+  notification_manual_check_v1: ['p_actor_user_id', 'p_notification_id', 'p_type_code', 'p_version'],
 };
 const JSONB = new Set(['p_policy', 'p_payload', 'p_evidence']);
 
@@ -66,6 +68,7 @@ function harness(db) {
     list: loadTs('app/api/notifications/route.ts', mocks),
     read: loadTs('app/api/notifications/read/route.ts', mocks),
     settings: loadTs('app/api/admin/notification-settings/route.ts', mocks),
+    check: loadTs('app/api/notifications/check/route.ts', mocks),
   };
   const send = async (route, method, { query = '', body } = {}) => {
     const init = { method, ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body), headers: { 'content-type': 'application/json' } } : {}) };
@@ -90,7 +93,8 @@ test('logged out, inactive and login-disabled sessions are refused by every rout
   try {
     const a = harness(db);
     const all = [['summary', 'GET'], ['list', 'GET'], ['read', 'POST', { id: 1 }], ['settings', 'GET'], ['settings', 'PUT',
-      { typeCode: 'system.test_all', expectedRevision: 1, enabled: true, inAppEnabled: true, rules: { groups: [] } }]];
+      { typeCode: 'system.test_all', expectedRevision: 1, enabled: true, inAppEnabled: true, rules: { groups: [] } }],
+      ['check', 'POST', { id: 1, typeCode: POS, version: 'a'.repeat(32) }]];
     for (const [route, method, body] of all) assert.equal((await a.send(route, method, { body })).status, 401, `${route} ${method} logged out`);
     a.login(U.staffBar, 'staff', { is_active: false });
     for (const [route, method, body] of all) assert.equal((await a.send(route, method, { body })).status, 401, `${route} inactive`);
@@ -272,4 +276,38 @@ test('summary: openCount (unresolved) next to the unchanged unreadCount, one RPC
     b.setMode('error');
     assert.equal((await b.send('summary', 'GET')).status, 503, 'a failure is never a 0 count');
   } finally { await before.close(); await after.close(); }
+}));
+
+test('10E-UI confirmation route: session actor, two types only, forged or stale targets refused, a failure is never a success', () => withSecret(async () => {
+  const f = await manualCheckFixture(), { db } = f;
+  try {
+    const a = harness(db);
+    await f.publish(f.run(300, [f.item('cash', 'store_cash', 6140000, 6182900)])); await f.shortage(9612);
+    const [pos, ledger] = await f.list(OWNER);
+    const body = item => ({ id: item.id, typeCode: item.typeCode, version: item.checkVersion });
+    const send = async value => { const r = await a.send('check', 'POST', { body: value }); return [r.status, r.body]; };
+    const saved = async () => (await db.query('select actor_user_id::int actor from notification_private.manual_checks')).rows.map(r => r.actor);
+    for (const role of ['manager', 'leader', 'staff']) { a.login(MANAGER, role); assert.equal((await send(body(pos)))[0], 403, role); }
+    a.login(OWNER, 'owner');
+    for (const bad of ['x', [], {}, { ...body(pos), actorId: 1 }, { ...body(pos), id: '1' }, { ...body(pos), id: -1 }, { ...body(pos), version: 'x' }, { ...body(pos), version: 'a'.repeat(33) },
+      { id: pos.id, typeCode: POS }, { ...body(pos), typeCode: 'y'.repeat(2000) }]) assert.equal((await send(bad))[0], 400, JSON.stringify(bad).slice(0, 60));
+    for (const typeCode of Object.keys(types.NOTIFICATION_TYPE_AREAS).filter(c => c !== LEDGER && c !== POS)) {
+      assert.deepEqual(await send({ ...body(pos), typeCode }), [400, { ok: false, code: 'UNSUPPORTED_TYPE' }]);
+    }
+    assert.deepEqual(a.calls, [], 'all of that is refused before the DB');
+    assert.equal((await send({ ...body(pos), id: 99999 }))[0], 404);
+    assert.equal((await send({ ...body(ledger), version: pos.checkVersion }))[0], 409);
+    assert.equal((await send({ ...body(ledger), typeCode: POS }))[0], 400);
+    for (const mode of ['error', 'throw']) { a.setMode(mode); const [status, json] = await send(body(ledger)); assert.deepEqual([status, json.ok], [503, false], mode); }
+    a.setMode('missing'); assert.notEqual((await send(body(ledger)))[1].available, true, 'DB not migrated: not a success');
+    a.setMode('db'); assert.deepEqual(await saved(), []);
+    a.login(MASTER, 'master');
+    const [status, first] = await send(body(ledger));
+    assert.deepEqual([status, first.ok, first.available, first.already], [200, true, true, false]);
+    a.login(OWNER, 'owner');
+    assert.deepEqual((await send(body(ledger)))[1], { ...first, already: true });
+    assert.deepEqual(await saved(), [MASTER]);
+    await db.query("update notification_private.notifications set status='resolved',resolved_at=now(),resolution_reason='deduction_applied' where id=$1", [pos.id]);
+    assert.deepEqual(await send(body(pos)), [409, { ok: false, code: 'ALREADY_RESOLVED' }]);
+  } finally { await db.close(); }
 }));

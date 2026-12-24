@@ -5,17 +5,18 @@ import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
-import { AttendanceReviewPanel, useAttendanceReviews } from "@/components/notifications/AttendanceReviewPanel";
+import { NotificationDetailDialog } from "@/components/notifications/NotificationDetailDialog";
 import { ExtraWorkReviewPanel, useExtraWorkReviews } from "@/components/notifications/ExtraWorkReviewPanel";
 import PushWorkIcon from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
-import { notificationHubText, notificationText } from "@/lib/text/notifications";
+import { notificationDetailText, notificationHubText, notificationText } from "@/lib/text/notifications";
 import { notificationCardText } from "@/lib/notifications/card";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
 import {
+  isManualCheckType,
   isSafeInternalHref,
   type NotificationFilter,
   type NotificationItem,
@@ -61,6 +62,8 @@ const severityTone = {
   warning: { color: "#b45309", background: "#fffbeb" },
   normal: { color: "#475569", background: "#f1f5f9" },
 } as const;
+/** 10E-UI: cards read (and decided) in the detail window; every other type keeps its card and its link. */
+const opensDetail = (item: NotificationItem) => isManualCheckType(item.typeCode) || reviewSubject(item) !== null;
 const resolvedTone = { color: "#94a3b8", background: "#f1f5f9" } as const;
 
 function formatTime(value: string, lang: "ko" | "vi") {
@@ -166,7 +169,8 @@ function NotificationHistory() {
   useEffect(() => { itemsRef.current = items; }, [items]);
   const summary = useSyncExternalStore(subscribeNotificationSummary, getNotificationSummary, getServerNotificationSummary);
 
-  const attendance = useAttendanceReviews(items, summary.tick, lang);
+  const [selected, setSelected] = useState<{ userKey: string | null; item: NotificationItem } | null>(null);
+  const [notice, setNotice] = useState("");
   const extraWork = useExtraWorkReviews(items, summary.tick, lang);
 
   useEffect(() => {
@@ -188,6 +192,7 @@ function NotificationHistory() {
 
   /** Denied (logged out / permission changed): never keep showing earlier notifications. */
   const deny = useCallback(() => {
+    setSelected(null);
     setItems([]);
     setNextBeforeId(null);
     setRefreshing(false);
@@ -251,14 +256,14 @@ function NotificationHistory() {
   useEffect(() => {
     if (summary.tick === lastTickRef.current) return;
     lastTickRef.current = summary.tick;
-    if (summary.userKey !== userKeyRef.current) { setItems([]); void loadFirst(filter); return; }
+    if (summary.userKey !== userKeyRef.current) { setSelected(null); setItems([]); void loadFirst(filter); return; }
     void reloadLoaded(filter);
   }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded]);
 
   useEffect(() => {
     // Another user on this device: never show the previous user's list.
     const onUser = () => {
-      if (readCachedUserKey() !== userKeyRef.current) { setItems([]); void loadFirst(filter); }
+      if (readCachedUserKey() !== userKeyRef.current) { setSelected(null); setItems([]); void loadFirst(filter); }
     };
     window.addEventListener("baba_user_updated", onUser);
     window.addEventListener("storage", onUser);
@@ -323,6 +328,20 @@ function NotificationHistory() {
     if (mounted.current && readCachedUserKey() === userKey) router.push(item.href);
   }
 
+  function openDetail(item: NotificationItem) {
+    setNotice("");
+    setSelected({ userKey: readCachedUserKey(), item });
+  }
+
+  /** The server recorded the confirmation: this card is handled now; the list and the badge are then read again. */
+  function onConfirmed(id: number, check: NotificationItem["check"]) {
+    setSelected(null);
+    setNotice(notificationDetailText[lang].saved);
+    setItems((current) => (filter === "open" ? current.filter((item) => item.id !== id)
+      : current.map((item) => (item.id === id ? { ...item, status: "resolved" as const, check, checkVersion: null } : item))));
+    void refreshNotificationSummary("manual");
+  }
+
   return (
     <>
       <div style={styles.headerRow}>
@@ -334,7 +353,7 @@ function NotificationHistory() {
               aria-busy={refreshing}
               title={refreshing ? t.loading : t.refresh}
               disabled={refreshing || busyId !== null}
-              onClick={() => { attendance.reload(); extraWork.reload(); void refreshNotificationSummary("manual"); }}
+              onClick={() => { extraWork.reload(); void refreshNotificationSummary("manual"); }}
             />
           ) : null}
         </div>
@@ -348,7 +367,7 @@ function NotificationHistory() {
             key={value}
             type="button"
             aria-pressed={filter === value}
-            onClick={() => setFilter(value)}
+            onClick={() => { setNotice(""); setFilter(value); }}
             style={{ ...styles.filter, ...(filter === value ? styles.filterActive : null) }}
           >
             {t.tabs[value]}
@@ -356,6 +375,7 @@ function NotificationHistory() {
         ))}
       </nav>
 
+      {notice ? <p role="status" style={styles.notice}>{notice}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
 
       {state === "loading" ? <p style={styles.status}>{t.loading}</p> : null}
@@ -374,21 +394,21 @@ function NotificationHistory() {
           {items.map((item) => {
             const title = lang === "vi" ? item.titleVi : item.titleKo;
             const card = notificationCardText(item, lang);
-            const canOpen = isSafeInternalHref(item.href);
+            const detail = opensDetail(item);
+            const canOpen = detail || isSafeInternalHref(item.href);
             const resolved = item.status === "resolved";
-            const attendanceCard = reviewSubject(item) !== null;
             const extraWorkCard = extraWorkSubject(item) !== null;
-            const direct = attendanceCard || extraWorkCard;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
               <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
-                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(direct ? styles.cardDirect : null) }}>
+                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkCard ? styles.cardDirect : null), ...(detail ? styles.cardDetail : null) }}
+                onClick={detail ? (event) => { if (!(event.target as Element).closest("button")) openDetail(item); } : undefined}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
                     <PushWorkIcon code={item.typeCode} color={tone.color} />
                   </span>
-                  <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{t.cardStatus[item.status]}</span>
+                  <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{item.check ? notificationDetailText[lang].cardChecked : t.cardStatus[item.status]}</span>
                 </div>
                 <div style={styles.content}>
                   <div style={styles.topRow}>
@@ -397,16 +417,18 @@ function NotificationHistory() {
                     </div>
                     <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
                   </div>
-                  {card.detail ? <div data-notification-detail style={styles.detail}>{card.detail}</div> : null}
+                  {card.detail ? <div data-notification-detail style={styles.detail}>{card.emphasis
+                    ? <>{card.detail.slice(0, card.emphasis[0])}<strong data-emphasis style={styles.emphasis}>{card.detail.slice(...card.emphasis)}</strong>{card.detail.slice(card.emphasis[1])}</>
+                    : card.detail}</div> : null}
                 </div>
                 {canOpen ? (
-                  <button type="button" style={styles.openButton} aria-label={`${t.open}: ${title}`} title={t.open}
-                    disabled={busyId !== null} onClick={() => void openItem(item)}>
+                  <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail ? card.label : title}`}
+                    title={detail ? notificationDetailText[lang].open : t.open} aria-haspopup={detail ? "dialog" : undefined}
+                    disabled={busyId !== null} onClick={() => (detail ? openDetail(item) : void openItem(item))}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
-                {attendanceCard ? <AttendanceReviewPanel item={item} lang={lang} state={attendance} /> : null}
                 {extraWorkCard ? <ExtraWorkReviewPanel item={item} lang={lang} state={extraWork} /> : null}
               </li>
             );
@@ -419,6 +441,10 @@ function NotificationHistory() {
           {loadingMore ? t.loading : t.loadMore}
         </button>
       ) : null}
+
+      {selected ? <NotificationDetailDialog key={selected.item.id} lang={lang} tick={summary.tick} userKey={selected.userKey}
+        item={reviewSubject(selected.item) !== null ? selected.item : items.find((item) => item.id === selected.item.id) ?? selected.item}
+        onClose={() => setSelected(null)} onConfirmed={onConfirmed} /> : null}
     </>
   );
 }
@@ -441,6 +467,7 @@ const styles = {
   filterActive: { fontWeight: 800, color: "#111827", borderBottom: "3px solid #111827" },
   status: { padding: "28px 0", textAlign: "center", color: "#6b7280", fontSize: 14 },
   error: { color: "#b91c1c", fontSize: 13, fontWeight: 700, margin: "0 0 10px" },
+  notice: { color: "#15803d", fontSize: 13, fontWeight: 700, margin: "0 0 10px" },
   errorBox: {
     display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: 14, borderRadius: 14,
     background: "#fef2f2", color: "#b91c1c", fontSize: 14, fontWeight: 700, border: "1px solid #fecaca",
@@ -453,8 +480,10 @@ const styles = {
     background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, overflowWrap: "anywhere",
   },
   cardResolved: { background: "#f8fafc" },
-  // 10D: the attendance decision sits under the same slim card row.
+  // 10E: the extra work decision sits under the same slim card row.
   cardDirect: { flexWrap: "wrap" },
+  cardDetail: { cursor: "pointer" },
+  emphasis: { color: "#dc2626", fontWeight: 750 },
   side: { flex: "none", width: 44, display: "flex", flexDirection: "column", alignItems: "center", gap: 2 },
   icon: {
     flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center",

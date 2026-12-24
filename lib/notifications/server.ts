@@ -70,7 +70,7 @@ export function rpcResponse(outcome: RpcOutcome, map: (data: Record<string, unkn
   if (status === "ok") return notificationJson({ ok: true, available: true, ...(map(outcome.data) as object) });
   const errors: Record<string, [string, number]> = {
     forbidden: ["FORBIDDEN", 403], invalid_input: ["INVALID_INPUT", 400], not_found: ["NOT_FOUND", 404],
-    version_conflict: ["VERSION_CONFLICT", 409],
+    version_conflict: ["VERSION_CONFLICT", 409], already_resolved: ["ALREADY_RESOLVED", 409], unsupported_type: ["UNSUPPORTED_TYPE", 400],
   };
   const [code, http] = errors[String(status)] ?? ["NOTIFICATIONS_UNAVAILABLE", 503];
   return notificationJson({ ok: false, code, latestRevision: outcome.data.latestRevision }, http);
@@ -83,6 +83,10 @@ export const notificationRpc = {
   }),
   markRead: (actorId: number, id: number) => callRpc("notification_mark_read_v1", { p_actor_user_id: actorId, p_notification_id: id }),
   markAllRead: (actorId: number, upToId: number) => callRpc("notification_mark_all_read_v1", { p_actor_user_id: actorId, p_up_to_id: upToId }),
+  /** 10E-UI: records that an owner/master confirmed this notification; never a source resolution. */
+  manualCheck: (actorId: number, id: number, typeCode: string, version: string) => callRpc("notification_manual_check_v1", {
+    p_actor_user_id: actorId, p_notification_id: id, p_type_code: typeCode, p_version: version,
+  }),
   policyList: (actorId: number) => callRpc("notification_policy_list_v1", { p_actor_user_id: actorId }),
   policyUpdate: (actorId: number, typeCode: string, expectedRevision: number, policy: unknown) => callRpc("notification_policy_update_v1", {
     p_actor_user_id: actorId, p_type_code: typeCode, p_expected_revision: expectedRevision, p_policy: policy,
@@ -114,7 +118,7 @@ export type NotificationWriteInput = {
   /** Internal app path only (validated here and by the DB). */
   href?: string | null;
   /** Target parts from the POS shortage preview, rechecked by the DB at creation. */
-  inventoryTargets?: { id: number; part: string }[];
+  inventoryTargets?: { id: number; part: string | null; name?: string; unit?: string | null; shortage?: number | null }[];
   /**
    * 04A-FINAL: when the business fact happened, from the writer's PERSISTED source evidence (e.g. 02-A
    * pos_sales_receipts.inventory_deduction_shortage_detected_at), for events created later than the
