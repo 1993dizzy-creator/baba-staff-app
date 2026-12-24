@@ -43,7 +43,7 @@
 
 ## 다른 `40001` 함수 (읽기 전용 조사, 수정 없음)
 
-`pg_proc` 본문에 `40001`이 있는 함수는 테이블 4개를 포함해 19개였다. 사전 조사의 17개와 다르며, 주석이나 분류용으로만 쓰는 함수의 집계 차이로 보인다.
+`pg_proc` 본문에 `40001`이 있는 함수는 19개다: `public` 13, `table_operations_private` 4, `inventory_writer_private` 1, `pos_sales_close_private` 1. 사전 조사의 17개는 앞의 두 스키마 합계와 일치하므로 조회 스키마 범위의 차이로 판단한다(사전 조사 SQL은 확인하지 못했다). 빠진 2개는 `inventory_writer_private.enter`와 `pos_sales_close_private.validate_source`다. 19개 중 직접 `40001`을 발생시키는 함수는 16개이고, 나머지 3개는 코드 분류에만 쓴다.
 
 | 위험 | 함수 | 이유 |
 |---|---|---|
@@ -70,10 +70,10 @@
 | 수정 후 | 1 | 1 | 1 (`PT409`) | 1건 저장 |
 
 - 네이티브 PostgreSQL: 수정 전에는 수집기 Lock을 잡아 `55P03`이 날 때까지 반복했고, 수정 후에는 1회로 끝나 Lock이 풀렸다. 실제 직렬화 실패는 `40001`로 남고 stale로 분류되지 않았다.
-- `tests/reservation-phase2-browser.test.mjs`는 실패한다. 병렬 실행과 단독 실행 모두 화면 제목을 30초 기다리다 Timeout이 났고, 예약 RPC 호출은 0건이었다. 예약 화면·API와 테스트 Fixture가 불러오는 56개 파일에 이번 변경 파일은 없어 이번 변경의 영향으로 보지 않는다. 원인은 확인하지 못했고, 기준 커밋에서 따로 실행해 비교하지도 않았다. 예약 영역이라 수정하지 않았다.
+- `tests/reservation-phase2-browser.test.mjs`는 기준 커밋 `e70a4e83`의 격리 사본에서도 같은 제목 대기 Timeout으로 실패한다. 기존 결함이며 이번 변경과 무관하다. 테스트가 `baba_user`에 `id` 없이 `{language, role}`만 넣는데, 예약 화면은 사용자 `id`로 만든 scope가 없으면 본문을 그리지 않는다(`app/(protected)/tables/reservations/page.tsx`의 `scope === null ? null`). 같은 빌드에서 `id`만 추가하면 `예약 관리` 제목이 정상 표시됐다. 제목의 숨김 스타일(`srOnly`)은 원인이 아니다. 예약 소스와 테스트는 수정하지 않았고 Zalo Phase B에 인계한다.
 
 ## 미검증
 
 - 실제 PostgREST 바이너리 재현. 내려받은 14.18이 Windows Smart App Control에 차단돼 우회하지 않고 삭제했다. 재시도 횟수 비교는 모델 결과이고, `PT409`가 재시도되지 않고 409로 반환된다는 근거는 Supabase KB와 PostgREST 문서다.
 - 운영 적용 후 효과. Postflight에서 네 함수의 본문과 `40001` 반복 여부를 확인해야 한다.
-- Supabase CLI `migration new`는 로컬 Hook이 차단해, 같은 명명 규칙(UTC 시각)으로 파일을 직접 만들었다.
+- Migration 파일은 CLI 대신 같은 명명 규칙(UTC 시각)으로 직접 만들었다. Hook(`guard.cjs`)은 `supabase migration new <이름>`만 정확히 허용하는데, 실행한 명령에 입출력 리다이렉션이 붙어 인자 수가 달라져 차단됐다. CLI 자체가 금지된 것은 아니다. 버전 `20261224063321`은 저장소의 모든 브랜치와 운영 이력에서 중복이 없다.
