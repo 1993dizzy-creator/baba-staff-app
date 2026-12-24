@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { notificationCardText, notificationDetailView } from '../lib/notifications/card.ts';
+import { loadTs } from './helpers/sales-auth-harness.mjs';
 import { LEDGER, MANAGER, MASTER, MANUAL_CHECK_MIGRATION, OWNER, POS, call, manualCheckFixture, one, rows } from './helpers/manual-check-fixture.mjs';
 
 const scenario = (name, options, body) => test(name, async t => { const f = await manualCheckFixture(options); try { await body(f, t); } finally { await f.db.close(); } });
@@ -14,12 +15,15 @@ const source = async (db, id) => one(db, `select to_jsonb(n) n,(select jsonb_agg
   (select jsonb_agg(to_jsonb(r) order by r.user_id) from notification_private.recipients r) recipients,(select jsonb_agg(to_jsonb(p) order by p.id) from notification_private.push_deliveries p) pushes,
   (select jsonb_agg(to_jsonb(x) order by x.id) from public.pos_sales_receipts x) receipts,(select md5(string_agg(t::text,'|' order by t.id)) from public.ledger_transactions t) ledger
   from notification_private.notifications n where n.id=$1`, [id]);
+const writer = () => loadTs('lib/notifications/pos-deduction-shortage.ts');
 const checks = db => rows(db, 'select notification_id::int id,revision,type_code,dedupe_key,subject_id,facts,actor_user_id::int actor,actor_name from notification_private.manual_checks order by notification_id,revision');
 
 scenario('existing notifications: account, difference and table are shown after the migration; text, status, times and pushes stay', { migrate: false }, async f => {
   const { db } = f;
   assert.deepEqual((await f.publish(f.run(300, both(f)))).results.map(r => r.status), ['created', 'created']);
   assert.equal((await f.shortage(9612, [{ id: 1, part: 'bar' }])).status, 'created');
+  // The deduction runs keep writing the receipt: only updated_at moves, as on production receipt 9612.
+  await db.exec('update public.pos_sales_receipts set updated_at=now()');
   const old = await f.list(OWNER);
   assert.ok(old.every(i => !('detail' in i) && !('checkVersion' in i)), 'the old DB offers nothing');
   assert.equal(notificationCardText(old.find(i => i.typeCode === POS), 'ko').detail, '영업일 26-12-21\nSông Cái Floral Gin · 0.071 Chai 부족', 'before the migration no table is claimed');
@@ -54,10 +58,11 @@ scenario('confirming: resolved tab, badge and audit for every administrator; the
   for (const actor of [OWNER, MASTER]) assert.deepEqual(await f.check(actor, cho), { ...done, already: true });
   assert.equal((await f.check(MASTER, pos)).status, 'ok');
   assert.equal(await f.badge(MANAGER), 0, 'shared with everyone who sees it');
-  const facts = { amount: { app: 1374400, sheet: 1374000 } };
+  const pair = { app: 'cho_personal_custody', sheet: 'cho_personal_custody' }, amount = { app: 1374400, sheet: 1374000 };
+  const facts = { kind: 'transaction', area: 'sales', date: f.d, party: null, account: pair, sheetAccount: 'cho_personal_custody', amount, differences: { amount } };
   assert.deepEqual((await checks(db)).map(({ actor_name, ...c }) => { assert.ok(actor_name); return c; }), [
     { id: cho.id, revision: 1, type_code: LEDGER, dedupe_key: 'sheet:2:1', subject_id: '2', facts, actor: OWNER },
-    { id: pos.id, revision: 1, type_code: POS, dedupe_key: 'receipt:9612:stock', subject_id: '9612', facts: null, actor: MASTER }]);
+    { id: pos.id, revision: 1, type_code: POS, dedupe_key: 'receipt:9612:stock', subject_id: '9612', facts: { itemCount: 1, items: [[1, 0.071]] }, actor: MASTER }]);
   for (const sql of ['update notification_private.manual_checks set actor_name=$$x$$', 'delete from notification_private.manual_checks', 'truncate notification_private.manual_checks']) {
     await assert.rejects(db.exec(sql), /append-only/);
   }
@@ -81,7 +86,7 @@ scenario('refused: other types, other roles, non-recipients, forged ids and vers
     await db.exec(`update notification_private.policies set enabled=true,in_app_enabled=true from notification_private.types t where t.code=type_code and t.retired_at is null and type_code='${code}'`);
     const item = (await f.list(OWNER, 'all')).find(i => i.id === id);
     if (item) assert.deepEqual([item.checkVersion, item.check, item.detail], [null, null, null], code);
-    const { v } = await one(db, 'select notification_private.manual_check_version(id,dedupe_key,body_ko,detail) v from notification_private.notifications where id=$1', [id]);
+    const { v } = await one(db, 'select notification_private.manual_check_version(id,dedupe_key,body_ko,body_vi,detail) v from notification_private.notifications where id=$1', [id]);
     for (const type of [code, LEDGER, POS]) assert.equal((await f.check(OWNER, { id }, v, type)).status, item ? 'unsupported_type' : 'not_found', code);
   }
   // Not a recipient, or the type switched off meanwhile.
@@ -150,9 +155,10 @@ scenario('a failed check lasting several days stays confirmed until its cause ch
 scenario('POS: every short item, unknown table, the table of the moment, leader without figures, bad detail never loses the event', {}, async f => {
   const { db } = f;
   const many = Array.from({ length: 5 }, (_, n) => ({ id: n + 1, part: n ? null : 'bar', name: `QA ${n + 1}`, unit: 'Chai', shortage: n + 0.5 }));
-  await f.shortage(9612, many); await f.shortage(9613); await f.shortage(9614, null);
+  const table = (name, items) => [{ table: name, itemCount: items.length }, ...items];
+  await f.shortage(9612, table('BAR9', many)); await f.shortage(9613, table(null, many.slice(0, 1))); await f.shortage(9614, null);
   const [blank, none, all] = await f.list(OWNER);
-  assert.deepEqual([blank.detail, none.detail.table], [{ source: 'pos', table: null, items: null }, null]);
+  assert.deepEqual([blank.detail.source, blank.detail.table, blank.detail.items, none.detail.table], ['pos', null, null, null]);
   assert.match(notificationCardText(none, 'ko').detail, /^영업일 26-12-21 · 테이블 미확인\n/);
   assert.deepEqual(notificationDetailView(all, 'ko').items.map(i => [i.name, i.quantity]), many.map(i => [i.name, `${i.shortage} Chai`]));
   assert.equal(notificationCardText(all, 'ko').detail, '영업일 26-12-21 · BAR9\nQA 1 · 0.5 Chai 부족 · 외 4개');
@@ -169,10 +175,139 @@ scenario('POS: every short item, unknown table, the table of the moment, leader 
   // Confirmed, then really deducted and short again: resolved as before, then a new notification.
   await db.exec('alter table public.pos_sales_receipts rename column table_name_x to table_name');
   await f.check(OWNER, all);
-  assert.equal((await f.shortage(9612, many)).id, all.id);
+  assert.equal((await f.shortage(9612, table('BAR9', many))).id, all.id);
   const state = await call(db, 'notification_occurrence_state_v2', POS, [{ key: 'receipt:9612:stock', since: null }], '{}', 30);
   assert.equal(Number(state.items[0].openId), all.id, 'the writer still sees the open occurrence');
   assert.equal((await call(db, 'notification_resolve_v1', all.id, POS, 'receipt:9612:stock', 'deduction_applied', { receiptId: 9612 })).status, 'resolved');
-  const next = await f.shortage(9612, many);
-  assert.equal(next.status, 'created'); assert.ok((await f.list(OWNER)).some(i => i.id === next.id && i.checkVersion));
+  const next = await f.shortage(9612, table('HALL1', many));
+  assert.equal(next.status, 'created'); assert.ok((await f.list(OWNER)).some(i => i.id === next.id && i.checkVersion && i.detail.table === 'HALL1'));
+  assert.equal((await f.list(OWNER, 'resolved')).find(i => i.id === all.id).detail.table, 'BAR9', 'the former notification keeps its table');
+});
+
+scenario('FIX 1: same amounts with another account, date progress, and a stale window after any shown change', {}, async f => {
+  const { db } = f;
+  await f.publish(f.run(300, both(f)));
+  const cash = async () => (await f.list(OWNER, 'all')).find(i => i.subjectId === '1');
+  const seen = await cash();
+  assert.equal((await f.check(OWNER, seen)).status, 'ok');
+  // Production path: the sheet line moves to another account, both sides again equal, amounts unchanged.
+  const other = f.item('cash', 'baba_corporate_bank', 6140000, 6182900, { change: { kind: 'sheet', ref: 'evidence:change', changedAt: f.at(290) } });
+  other.compared.account.app = 'store_cash';
+  assert.equal((await f.publish(f.run(280, [other, both(f)[1]]))).results.find(r => r.key === other.sourceKey).status, 'observed');
+  const moved = await cash();
+  assert.deepEqual([moved.id, moved.status, moved.check], [seen.id, 'open', null], 'not hidden by the confirmation of the other account');
+  assert.equal((await f.check(OWNER, seen)).status, 'version_conflict');
+  assert.equal((await f.check(OWNER, moved)).status, 'ok');
+  // Amounts and differences equal in every field, only the account of both sides differs: facts alone.
+  const facts = async patch => (await one(db, `select notification_private.ledger_sheet_review_detail(jsonb_populate_record(c,$1::jsonb))->'facts' f
+    from notification_private.ledger_sheet_review_cases c where source_key like '%:cho'`, [JSON.stringify(patch)])).f;
+  const compared = account => ({ amount: { sheet: 1374000, app: 1374400 }, businessDate: { sheet: f.d, app: f.d }, account: { sheet: account, app: account } });
+  const base = await facts({});
+  assert.deepEqual(base.differences, { amount: { sheet: 1374000, app: 1374400 } });
+  for (const patch of [{ sheet_account: 'store_cash', compared: compared('store_cash') }, { sheet_account: 'store_cash' }, { area: 'income' }, { party_name: 'QA' }, { date_to: '2026-01-01' },
+    { compared: { ...compared('cho_personal_custody'), postings: { sheet: 1, app: 2 } } }]) assert.notDeepEqual(await facts(patch), base, JSON.stringify(patch));
+  assert.deepEqual(await facts({ compared: { ...compared('cho_personal_custody'), allocation: { sheet: 1, app: 1 } } }), base, 'one more field that agrees is the same problem');
+  // A balance difference: later dates and balances are the same problem, another unexplained amount or account is not.
+  const account = (date_to, account, sheet, app, residual) => facts({ kind: 'account', date_to, compared: { account, sheet, app, residual } });
+  const balance = await account('2026-12-20', 'store_cash', 100, 90, 10);
+  assert.deepEqual(await account('2026-12-21', 'store_cash', 300, 290, 10), balance);
+  assert.notDeepEqual(await account('2026-12-20', 'store_cash', 100, 80, 20), balance);
+  assert.notDeepEqual(await account('2026-12-20', 'cho_personal_custody', 100, 90, 10), balance);
+  // Anything the window shows: a renamed account, another text.
+  const [cho] = await f.list(OWNER);
+  for (const change of [`detail=jsonb_set(detail,'{accountNames}','{"cho_personal_custody":"X"}')`, "body_vi=body_vi||'.'", "body_ko=body_ko||'.'"]) {
+    const now = (await f.list(OWNER)).find(i => i.id === cho.id);
+    await db.query(`update notification_private.notifications set ${change} where id=$1`, [cho.id]);
+    assert.equal((await f.check(OWNER, now)).status, 'version_conflict', change);
+  }
+});
+
+scenario('FIX 2: a detail that cannot be written never keeps the former one or hides a change; recovery and audit', {}, async f => {
+  const { db } = f;
+  await f.publish(f.run(300, both(f)));
+  const cho = async () => (await f.list(OWNER, 'all')).find(i => i.subjectId === '2');
+  const first = await cho(); await f.check(OWNER, first);
+  const audit = await checks(db);
+  const original = (await one(db, "select pg_get_functiondef('notification_private.ledger_sheet_review_detail(notification_private.ledger_sheet_review_cases)'::regprocedure) d")).d;
+  await db.exec(`create or replace function notification_private.ledger_sheet_review_detail(p_case notification_private.ledger_sheet_review_cases) returns jsonb
+    language plpgsql stable set search_path = pg_catalog, public as 'begin raise exception ''qa''; end'`);
+  assert.deepEqual((await f.publish(f.run(280, moved(f, [1300000, 1374400], 290)))).results.map(r => r.status), ['observed', 'observed'], 'the event itself is never lost');
+  const failed = await cho();
+  assert.deepEqual([failed.status, failed.check, Object.keys(failed.detail)], ['open', null, ['facts']]);
+  assert.match(notificationCardText(failed, 'ko').detail, /계좌 미확인 .*\n시트 1,300,000₫/, 'the new text, no account of the former detail');
+  assert.equal((await f.check(OWNER, first)).status, 'version_conflict');
+  // Confirmed as it is shown, then another change that cannot be read either.
+  assert.equal((await f.check(OWNER, failed)).status, 'ok');
+  assert.deepEqual((await f.publish(f.run(260, moved(f, [1200000, 1374400], 270)))).results.map(r => r.status), ['observed', 'observed']);
+  assert.equal((await cho()).status, 'open');
+  // Recovery with the same difference: the complete facts, to be confirmed as such; the history stays.
+  await db.exec(original);
+  assert.deepEqual((await f.publish(f.run(240, moved(f, [1200000, 1374400], 270)))).results.map(r => r.status), ['observed', 'observed']);
+  const back = await cho();
+  assert.deepEqual([back.status, back.detail.source, back.detail.accountNames.cho_personal_custody], ['open', 'sheet', '개인(Cho)']);
+  assert.equal((await f.check(MASTER, back)).status, 'ok');
+  const all = (await checks(db)).filter(c => c.id === first.id);
+  assert.deepEqual([all.map(c => [c.revision, c.actor]), all[0]], [[[1, OWNER], [2, OWNER], [3, MASTER]], audit[0]]);
+  // A new event while the detail cannot be read is created, too; a payload without text leaves text and detail as they are.
+  assert.equal((await f.shortage(9620, [{ table: 'x', itemCount: 1 }, { id: 1, part: 'bar', name: 'x'.repeat(200000), shortage: 1 }])).status, 'created');
+  const before = await one(db, 'select detail,body_ko from notification_private.notifications where id=$1', [first.id]);
+  await call(db, 'notification_upsert_v2', LEDGER, 'sheet:2:1', { severity: 'urgent' }, null);
+  assert.deepEqual(await one(db, 'select detail,body_ko from notification_private.notifications where id=$1', [first.id]), before);
+});
+
+scenario('FIX 3: a former notification shows a table only with evidence from before it', { migrate: false }, async f => {
+  const { db } = f;
+  const ids = [9612, 9701, 9702, 9703, 9704, 9705, 9706];
+  await db.exec(`insert into public.pos_sales_receipts(id,table_name,raw_json,synced_at,created_at) select g,'BAR9','{"TableName":"BAR9"}',now()-interval '181 minutes',now()-interval '3 hours' from generate_series(9701,9706) g`);
+  for (const id of ids) await f.shortage(id, [{ id: 1, part: 'bar' }]);
+  await db.exec("update public.pos_sales_receipts set updated_at=now()+interval '2 days' where id=9612"); // deduction runs only
+  await db.exec(`update public.pos_sales_receipts set table_name='HALL2',raw_json='{"TableName":"HALL2"}',synced_at=now() where id=9701; -- moved and imported again afterwards
+    update public.pos_sales_receipts set synced_at=now() where id=9702; -- imported again, nobody knows what changed
+    update public.pos_sales_receipts set table_name='HALL2' where id=9703; -- differs from the POS document
+    update public.pos_sales_receipts set synced_at=null where id=9704;
+    update public.pos_sales_receipts set raw_json=null where id=9705;
+    delete from public.pos_sales_receipts where id=9706;`);
+  await db.exec(MANUAL_CHECK_MIGRATION);
+  const shown = Object.fromEntries((await f.list(OWNER)).map(i => [i.subjectId, [i.detail.table, notificationCardText(i, 'ko').detail.split('\n')[0]]]));
+  assert.deepEqual(shown, Object.fromEntries(ids.map(id => [id, id === 9612 ? ['BAR9', '영업일 26-12-21 · BAR9'] : [null, '영업일 26-12-21 · 테이블 미확인']])));
+  // New events never look at the receipt themselves: only the writer's own reading counts.
+  await db.exec("insert into public.pos_sales_receipts(id,table_name) values (9801,'HALL9')");
+  await f.shortage(9801, [{ table: 'BAR1', itemCount: 1 }, { id: 1, part: 'bar', name: 'QA', unit: null, shortage: 1 }]);
+  await f.shortage(9802, [{ id: 1, part: 'bar', name: 'QA', unit: null, shortage: 1 }]);
+  const [without, with_] = await f.list(OWNER);
+  assert.deepEqual([with_.detail.table, without.detail.table], ['BAR1', null]);
+});
+
+scenario('FIX 4: items without a part, the display limit and the real count; recipients by part as before', {}, async f => {
+  const { db } = f;
+  const { shortageTargets } = writer();
+  const item = (id, inventoryPart, extra = {}) => ({ inventoryItemId: id, inventoryPart, inventoryItemName: `QA ${id}`, inventoryUnit: 'Chai', requiredQuantity: 2, currentQuantity: 0, shortageQuantity: 1.5, posItemNames: [], ...extra });
+  const scope = async id => (await one(db, 'select pos_inventory_scope s from notification_private.notifications where id=$1', [id])).s;
+  const known = await scope((await f.shortage(9630, [{ id: 1, part: 'bar' }])).id);
+  assert.deepEqual(Object.keys(known), ['1']);
+  const send = async (receipt, items, table = 'BAR9') => (await f.shortage(receipt, shortageTargets(items, table))).id;
+  const view = async id => { const i = (await f.list(OWNER)).find(x => x.id === id); return { ...notificationDetailView(i, 'ko'), card: notificationCardText(i, 'ko').detail.split('\n')[1] }; };
+  // No part at all: shown, but no leader becomes a recipient. One part among several: only that one.
+  const none = await send(9631, [item(1, null), item(2, undefined)]);
+  assert.deepEqual([(await view(none)).items.map(i => i.name), (await view(none)).more, await scope(none)], [['QA 1', 'QA 2'], 0, {}]);
+  const mixed = await send(9632, [item(2, null), item(1, 'bar'), item(1, 'kitchen')]);
+  assert.deepEqual([(await view(mixed)).items.length, await scope(mixed)], [3, known]);
+  // 100 listed, the rest counted; a part behind the limit still decides the recipients.
+  const many = await send(9633, [...Array.from({ length: 120 }, (_, n) => item(1000 + n, null)), item(1, 'bar')]);
+  assert.deepEqual([(await view(many)).items.length, (await view(many)).more, (await view(many)).card, await scope(many)], [100, 21, 'QA 1000 · 1.5 Chai 부족 · 외 120개', known]);
+  const unread = await send(9634, [item(1, 'bar'), item(2, 'bar', { shortageQuantity: NaN }), item(3, 'bar')]);
+  assert.deepEqual([(await view(unread)).items.length, (await view(unread)).more], [2, 1], 'an unreadable amount is counted, not dropped');
+  // Beyond the size the DB takes: recipients first, never a refused notification.
+  const huge = shortageTargets([item(1, 'bar'), ...Array.from({ length: 1100 }, (_, n) => item(2000 + n, n < 150 ? null : 'bar'))], 'BAR9');
+  assert.ok(huge.length === 951 && huge.every(t => Object.keys(t).join() === 'id,part'));
+  assert.ok(shortageTargets(Array.from({ length: 1100 }, (_, n) => item(n + 1, null)), 'BAR9').length === 101);
+  const longest = shortageTargets(Array.from({ length: 100 }, (_, n) => item(5000 + n, null, { inventoryItemName: 'ệ'.repeat(200), inventoryUnit: 'ệ'.repeat(30) })), 'ệ'.repeat(60));
+  assert.equal((await view((await f.shortage(9635, longest)).id)).items.length, 100, 'the longest allowed names fit');
+  // The former DB takes the same array.
+  const old = await manualCheckFixture({ migrate: false });
+  try {
+    const { id, status } = await old.shortage(9632, shortageTargets([item(2, null), item(1, 'bar')], 'BAR9'));
+    assert.deepEqual([status, (await one(old.db, 'select pos_inventory_scope s from notification_private.notifications where id=$1', [id])).s], ['created', known]);
+    assert.equal((await old.shortage(9633, shortageTargets([item(2, null)], 'BAR9'))).status, 'created');
+  } finally { await old.db.close(); }
 });

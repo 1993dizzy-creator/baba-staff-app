@@ -184,6 +184,30 @@ export function buildShortageNotification(detection: {
   };
 }
 
+type ShortageTargets = NonNullable<NotificationWriteInput["inventoryTargets"]>;
+type ShortageTarget = Extract<ShortageTargets[number], { id: number }>;
+const MAX_TARGETS = 1000, MAX_NAMED_ITEMS = 100;
+
+/**
+ * 10E-UI: the short items of this moment for the detail window (the stored text lists three), with the receipt's table
+ * from the same row that proved the hold unchanged, and how many items are short in all. One array, because a DB
+ * without the 10E-UI migration accepts no other key and only looks at id + part. The recipients still come from
+ * those two alone: an item without a part is shown, never matched.
+ */
+export function shortageTargets(items: StockShortageItem[], tableName: string | null): ShortageTargets {
+  const targets = items.flatMap((item, index): ShortageTarget[] => {
+    const part = item.inventoryPart ?? null;
+    if (index >= MAX_NAMED_ITEMS) return part ? [{ id: item.inventoryItemId, part }] : [];
+    return [{ id: item.inventoryItemId, part,
+      name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null,
+      shortage: Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null }];
+  });
+  if (targets.length < MAX_TARGETS) return [{ table: cleanText(tableName) || null, itemCount: items.length }, ...targets];
+  // Recipients first; the window then shows the stored text and its count.
+  const recipients = targets.flatMap((target) => (target.part ? [{ id: target.id, part: target.part }] : []));
+  return recipients.length <= MAX_TARGETS ? recipients : [];
+}
+
 type VerifiedReceipt = {
   noDeductionNeeded: boolean;
   activeDeductionCount: number;
@@ -206,6 +230,7 @@ type ReceiptRowState = {
   updatedAt: string | null;
   pendingStatus: string | null;
   marker: string | null;
+  tableName: string | null;
   appliedWorkflowIds: number[];
 };
 
@@ -221,7 +246,7 @@ async function readReceiptStates(receiptIds: number[], timeoutMs: number) {
     const [receipts, workflows] = await Promise.all([
       supabaseServer
         .from("pos_sales_receipts")
-        .select("id, updated_at, inventory_deduction_pending_status, inventory_deduction_shortage_detected_at")
+        .select("id, updated_at, table_name, inventory_deduction_pending_status, inventory_deduction_shortage_detected_at")
         .in("id", receiptIds)
         .abortSignal(signal),
       supabaseServer
@@ -242,6 +267,7 @@ async function readReceiptStates(receiptIds: number[], timeoutMs: number) {
       updatedAt: typeof row.updated_at === "string" ? row.updated_at : null,
       pendingStatus: typeof row.inventory_deduction_pending_status === "string" ? row.inventory_deduction_pending_status : null,
       marker: typeof row.inventory_deduction_shortage_detected_at === "string" ? row.inventory_deduction_shortage_detected_at : null,
+      tableName: typeof row.table_name === "string" ? row.table_name : null,
       appliedWorkflowIds: applied.get(Number(row.id)) ?? [],
     }]));
   } catch {
@@ -371,19 +397,13 @@ export async function syncPosDeductionShortageNotifications(input: {
           if (!isUnchangedHold(rows.get(entry.receiptId), entry)) { summary.staleDetection += 1; continue; }
           // occurredAt = the persisted first-detection marker this run just re-read unchanged (04A-FINAL):
           // a create delayed past a store-wide / INV push OFF period queues no push.
-          // 10E-UI: every short item with its shortage of this moment, for the detail window (the stored text
-          // lists three). An item without a part never widens the recipients (the DB matches parts itself).
-          const inventoryTargets = entry.items.map((item) => ({
-            id: item.inventoryItemId, part: item.inventoryPart ?? null,
-            name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null,
-            shortage: Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null,
-          }));
+          const inventoryTargets = shortageTargets(entry.items, rows.get(entry.receiptId)?.tableName ?? null);
           const notification = {
             ...buildShortageNotification({
               receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,
             }),
             occurredAt: entry.detectedAt,
-            ...(inventoryTargets.some((target) => target.part) && inventoryTargets.length <= 1000 ? { inventoryTargets } : {}),
+            ...(inventoryTargets.length > 0 ? { inventoryTargets } : {}),
           };
           let result = await upsertNotification(notification, { timeoutMs: remaining() });
           summary.rpcCalls += 1;

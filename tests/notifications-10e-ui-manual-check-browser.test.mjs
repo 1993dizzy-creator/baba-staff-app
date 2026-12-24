@@ -74,7 +74,7 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
   try {
     mkdirSync('.local', { recursive: true });
     const shots = mkdtempSync('.local/notification-10e-ui-');
-    const many = pos(5, { detail: { source: 'pos', table: null, items: Array.from({ length: 24 }, (_, n) => ({ name: `QA Rượu vang đỏ tên rất dài ${n + 1}`, unit: 'Chai', shortage: n + 0.5 })) } });
+    const many = pos(5, { detail: { source: 'pos', table: null, itemCount: 31, items: Array.from({ length: 24 }, (_, n) => ({ name: `QA Rượu vang đỏ tên rất dài ${n + 1}`, unit: 'Chai', shortage: n + 0.5 })) } });
     const items = [ledger(14, 'cho_personal_custody', 1374000, 1374400), ledger(13, 'store_cash', 6140000, 6182900), pos(6), many];
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const t = notificationDetailText[lang], ko = lang === 'ko', at = `${lang} ${width}`;
@@ -117,6 +117,8 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       await show(page, 5);
       assert.equal(await dialog(page).locator('[data-short-item]').count(), 24);
       assert.equal((await rows(page)).find(r => r[0] === 'table')[1], ko ? '테이블 미확인' : 'Chưa rõ bàn');
+      assert.ok((await dialog(page).innerText()).includes(t.more(7)), 'items that are not listed are counted');
+      assert.match(await detail(page, 5), ko ? /외 30개/ : /và 30 mặt hàng khác/);
       const last = await actions(page).last().boundingBox();
       assert.ok(last.y + last.height <= 760, `${at} footer visible`);
       assert.ok(await dialog(page).evaluate(n => n.scrollWidth <= innerWidth));

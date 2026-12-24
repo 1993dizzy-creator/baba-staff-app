@@ -162,7 +162,7 @@ function posFacts(item: CardSource, lang: CardLang, lines: string[]): PosFacts |
   const facts = item.detail?.source === "pos" ? item.detail : null;
   const base = { date: first[1] ? `${first[1]}-${first[2]}-${first[3]}` : null, table: item.detail === undefined ? undefined : facts?.table ?? null };
   if (facts?.items?.length) {
-    return { ...base, more: 0, items: facts.items.map((entry) => ({ name: entry.name,
+    return { ...base, more: Math.max(0, (facts.itemCount ?? 0) - facts.items.length), items: facts.items.map((entry) => ({ name: entry.name,
       quantity: `${entry.shortage.toLocaleString("en-US", { maximumFractionDigits: 3 })}${entry.unit ? ` ${entry.unit}` : ""}` })) };
   }
   if (lines.length < 3 || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;

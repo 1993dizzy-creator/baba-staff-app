@@ -27,6 +27,13 @@ function load(path, deps) {
   return m.exports;
 }
 
+// As on production since 2026-12-04: the writer's inventoryTargets are accepted and matched by part.
+async function installInventoryTargets(pg) {
+  await pg.exec('create table if not exists public.inventory(id bigint primary key, part text)');
+  const work = readFileSync('supabase/migrations/20261204153851_pos_inventory_work_status.sql', 'utf8');
+  await pg.exec('begin;\n' + work.slice(work.indexOf('-- Scope is captured')));
+}
+
 async function notificationDb({ recovery = true, enabled = true, withV2 = true } = {}) {
   const pg = new PGlite();
   await pg.exec(baseSql);
@@ -39,6 +46,7 @@ async function notificationDb({ recovery = true, enabled = true, withV2 = true }
     // 04A (+ FINAL): store-wide / area push switches; the owner has one active device.
     await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
     await pg.exec(readFileSync(UPSERT_CLEANUP_MIGRATION_FILE, 'utf8'));
+    await installInventoryTargets(pg);
     await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
       values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
   }
@@ -78,7 +86,7 @@ const previewBatchRow = (rows, receiptId) => { const row = { id: ++workflowSeq, 
 
 /** Receipt queue (existing protocol) + RPCs on PGlite + call/write accounting. */
 function harness(pg, rows, options = {}) {
-  const calls = { select: 0, update: 0, failedSelect: 0, workflowRead: 0, rpc: [] };
+  const calls = { select: 0, update: 0, failedSelect: 0, workflowRead: 0, rpc: [], targets: [] };
   const writes = [];
   // updated_at is set by a DB trigger in production; here: real time, strictly increasing.
   let clock = 0;
@@ -125,6 +133,7 @@ function harness(pg, rows, options = {}) {
     },
     rpc(fn, args) {
       calls.rpc.push(fn);
+      if (args.p_payload?.inventoryTargets) calls.targets.push(args.p_payload.inventoryTargets);
       return {
         abortSignal: (signal) => new Promise((resolve, reject) => {
           signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
@@ -223,11 +232,13 @@ const later = rows => { for (const r of rows) if (r.inventory_deduction_last_che
 test('first detection: one event with the receipt\'s own business date, KO/VI detail, review link and the marker', async () => {
   const pg = await notificationDb();
   // the final cron runs for 2026-11-30 while this receipt belongs to 2026-12-01 (03:00 boundary)
-  const rows = [receipt(1, { business_date: '2026-12-01' })];
+  const rows = [receipt(1, { business_date: '2026-12-01', table_name: 'BAR9' })];
   const states = { 1: { kind: 'shortage' } };
   const h = harness(pg, rows); const pushed = [];
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   const result = await run(cron, '2026-11-30');
+  // 10E-UI-FIX: the table of the very row that proved the hold unchanged; an item without a part is not dropped.
+  assert.deepEqual(h.calls.targets, [[{ table: 'BAR9', itemCount: 1 }, { id: 7, part: null, name: 'Tiger 330ml', unit: 'can', shortage: 4 }]]);
   assert.equal(result.status, 200);
   const [e] = await events(pg);
   assert.equal(e.dedupe_key, 'receipt:1:stock'); assert.equal(e.status, 'open'); assert.equal(e.subject_id, '1');
@@ -990,6 +1001,7 @@ test('same POS process recovers with the stored marker when v2 becomes available
 
     // Install 04A on the same fixture, leaving v1 installed as it is during app rollout.
     await pg.exec(readFileSync(SCOPE_MIGRATION_FILE, 'utf8'));
+    await installInventoryTargets(pg);
     await pg.query(`insert into notification_private.push_subscriptions (user_id, session_iat, device_hash, device_generation, endpoint, p256dh, auth, expires_at)
       values (1, 1790000000, repeat('D', 43), 1, 'https://fcm.googleapis.com/fcm/send/owner-1', 'B' || repeat('A', 86), repeat('C', 22), now() + interval '20 days')`);
     await toggleScope(pg, 'INV');

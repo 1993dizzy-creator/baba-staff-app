@@ -77,7 +77,10 @@ export type NotificationDetail =
     account: { sheet: string | null; app: string | null } | null;
     accountNames: Record<string, string> | null;
   }
-  | { source: "pos"; table: string | null; items: { name: string; unit: string | null; shortage: number }[] | null };
+  /** itemCount: all short items, also those not listed. */
+  | { source: "pos"; table: string | null; itemCount: number | null; items: { name: string; unit: string | null; shortage: number }[] | null }
+  /** Nothing could be read when the event was written. */
+  | { source?: undefined };
 
 export type NotificationTypePolicy = {
   code: string;

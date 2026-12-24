@@ -25,8 +25,9 @@ export async function manualCheckFixture({ Database, migrate = true, policies = 
   const db = await extraWorkFixture({ Database });
   await db.exec(readFileSync('supabase/migrations/20261201170428_notification_pos_shortage_recovery_v1.sql', 'utf8').replaceAll('\r', '').match(/create function notification_private\.policy_enabled_throughout[\s\S]*?\n\$\$;/)[0]);
   await db.exec(readFileSync('supabase/migrations/20261202092131_notification_occurrence_state_v2.sql', 'utf8').split('drop function')[0]);
-  await db.exec(`alter table public.pos_sales_receipts add column if not exists table_name text;
+  await db.exec(`alter table public.pos_sales_receipts add column if not exists table_name text,add column if not exists raw_json jsonb,add column if not exists synced_at timestamptz,add column if not exists created_at timestamptz;
     insert into public.pos_sales_receipts(id,table_name,ref_no,business_date) values (9612,'BAR9','2601008260','2026-12-21'),(9613,null,'2601008261','2026-12-21'),(9614,'  ','2601008262','2026-12-21');
+    update public.pos_sales_receipts set raw_json=jsonb_build_object('TableName',table_name),synced_at=now()-interval '3 hours 1 second',created_at=now()-interval '3 hours' where id in (9612,9613,9614);
     alter table ledger_transactions drop constraint ledger_transaction_recognition_policy;
     update public.ledger_fund_accounts set display_name = '개인(Cho)' where code = 'cho_personal_custody';
     update public.ledger_fund_accounts set display_name = '매장 현금' where code = 'store_cash';`);
@@ -53,9 +54,9 @@ export async function manualCheckFixture({ Database, migrate = true, policies = 
     steps: { ...Object.fromEntries(['sheet', 'app', 'pos', 'postCheck'].map(s => [s, { status: 'ok', checkedAt: at(minutes), ref: `evidence:${s}`, count: 5 }])), ...steps },
     items: items.map(i => ({ confirmedAt: at(minutes), ...i })), ...extra });
   const publish = async value => (await one(db, 'select notification_private.ledger_sheet_review_publish($1::jsonb) r', [JSON.stringify(value)])).r;
-  const shortage = (receiptId, items = [{ id: 1, part: 'bar', name: 'Sông Cái Floral Gin', unit: 'Chai', shortage: 0.071 }]) => call(db, 'notification_upsert_v2', POS, `receipt:${receiptId}:stock`, {
+  const shortage = (receiptId, items = [{ table: 'BAR9', itemCount: 1 }, { id: 1, part: 'bar', name: 'Sông Cái Floral Gin', unit: 'Chai', shortage: 0.071 }], body = '') => call(db, 'notification_upsert_v2', POS, `receipt:${receiptId}:stock`, {
     titleKo: '재고 부족으로 POS 영수증 미차감', titleVi: 'Hóa đơn POS chưa trừ kho do thiếu hàng',
-    bodyKo: `영업일 2026-12-21 · 영수증 260100${receiptId}\nSông Cái Floral Gin: 필요 0.071 Chai / 현재 0 Chai (부족 0.071 Chai)\n재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.`,
+    bodyKo: `영업일 2026-12-21 · 영수증 260100${receiptId}${body}\nSông Cái Floral Gin: 필요 0.071 Chai / 현재 0 Chai (부족 0.071 Chai)\n재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.`,
     bodyVi: `Ngày kinh doanh 2026-12-21 · Hóa đơn 260100${receiptId}\nSông Cái Floral Gin: cần 0.071 Chai / tồn 0 Chai (thiếu 0.071 Chai)\nVui lòng kiểm tra tồn kho và xử lý bằng cách nhập hàng hoặc tại màn hình kiểm tra trừ kho.`,
     subjectType: 'pos_receipt', subjectId: String(receiptId), href: `/admin/sales/receipts?receiptId=${receiptId}`, ...(items ? { inventoryTargets: items } : {}) }, null);
   const list = async (actor, filter = 'open', before = null) => (await call(db, 'notification_list_v1', actor, filter, before, 30)).items;
