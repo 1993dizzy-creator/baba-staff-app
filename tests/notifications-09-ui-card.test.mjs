@@ -38,20 +38,30 @@ test('supplier, sales, projection, POS leader view and reserve: label + key fact
     ['장부 - 입고 반영 실패', '장부내역에서 해당 입고를 확인해 주세요.', true], ['Sổ sách - Ghi sổ phiếu nhập thất bại', 'Vui lòng kiểm tra phiếu nhập trong sổ.', true]]);
   assert.deepEqual(both(item('inventory.pos_deduction_pending', '담당 파트 POS 재고 미차감', 'POS chưa trừ kho của bộ phận',
     '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.', 'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.')), [
-    ['재고 - POS 미차감', '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.', true], ['Tồn kho - POS chưa trừ kho', 'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.', true]]);
+    ['POS 재고 미차감', '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.', true], ['POS chưa trừ kho', 'Xem tình trạng trừ kho của bộ phận trong doanh thu tháng.', true]]);
   assert.deepEqual(both(item('ledger.reserve_allocation_pending', '준비금 확정대기', 'Khoản dự phòng chờ xác nhận',
     '임대료 준비금 · 2027-01 · 60,000,000\n예정 배정을 확정하거나 건너뛰어 주세요.',
     '임대료 준비금 · 2027-01 · 60,000,000\nVui lòng xác nhận hoặc bỏ qua khoản phân bổ dự kiến.')), [
     ['장부 - 준비금 확정대기', '임대료 준비금 · 2027-01 · 60,000,000', true], ['Sổ sách - Dự phòng chờ xác nhận', '임대료 준비금 · 01/2027 · 60,000,000', true]]);
 });
 
-test('POS shortage (real TS writer): receipt + item lines kept, only the fixed closing instruction dropped', () => {
+test('POS shortage (real TS writer): business day, receipt, one item with the shortage of that moment, how many more', () => {
   const written = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: [
     { inventoryItemId: 1, inventoryItemName: 'Bia Tiger', inventoryUnit: 'lon', requiredQuantity: 3, currentQuantity: 1, shortageQuantity: 2, posItemNames: ['Tiger'] },
   ] });
   const ko = notificationCardText(written, 'ko'); const vi = notificationCardText(written, 'vi');
-  assert.deepEqual([ko.label, ko.detail], ['재고 - POS 미차감', '영업일 2026-12-20 · 영수증 R-0077\nBia Tiger: 필요 3 lon / 현재 1 lon (부족 2 lon) · 상품 Tiger']);
-  assert.deepEqual([vi.label, vi.detail], ['Tồn kho - POS chưa trừ kho', 'Ngày kinh doanh 2026-12-20 · Hóa đơn R-0077\nBia Tiger: cần 3 lon / tồn 1 lon (thiếu 2 lon) · Món Tiger']);
+  assert.deepEqual([ko.label, ko.detail], ['POS 재고 미차감', '영업일 26-12-20 · 영수증 R-0077\nBia Tiger · 알림 시 2 lon 부족']);
+  assert.deepEqual([vi.label, vi.detail], ['POS chưa trừ kho', 'Ngày KD 20/12/2026 · Hóa đơn R-0077\nBia Tiger · lúc báo thiếu 2 lon']);
+  // 10E: more items = the first one and a count; the stock of that moment is never shown as if it were current.
+  const shortage = n => ({ inventoryItemId: n, inventoryItemName: `Rượu (chai): ${n}`, inventoryUnit: 'chai', requiredQuantity: 5, currentQuantity: 1, shortageQuantity: 4, posItemNames: ['Set / A'] });
+  for (const count of [2, 3, 5]) {
+    const many = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: Array.from({ length: count }, (_, i) => shortage(i + 1)) });
+    assert.deepEqual([notificationCardText(many, 'ko').detail, notificationCardText(many, 'vi').detail], [`영업일 26-12-20 · 영수증 R-0077\nRượu (chai): 1 · 알림 시 4 chai 부족 · 외 ${count - 1}개`,
+      `Ngày KD 20/12/2026 · Hóa đơn R-0077\nRượu (chai): 1 · lúc báo thiếu 4 chai · và ${count - 1} mặt hàng khác`]);
+    assert.ok(!/현재|tồn/.test(notificationCardText(many, 'ko').detail + notificationCardText(many, 'vi').detail));
+  }
+  const none = buildShortageNotification({ receiptId: 77, businessDate: null, refNo: 'R-0077', items: [] });
+  assert.deepEqual([notificationCardText(none, 'ko').label, notificationCardText(none, 'ko').detail.split('\n').length], ['POS 재고 미차감', 2]);
   // A body clipped at 500 chars loses the closing line: shown unchanged, nothing dropped.
   const clipped = { ...written, bodyKo: written.bodyKo.split('\n').slice(0, 2).join('\n') + '…' };
   assert.deepEqual(notificationCardText(clipped, 'ko'), { label: written.titleKo, detail: clipped.bodyKo, summarized: false });

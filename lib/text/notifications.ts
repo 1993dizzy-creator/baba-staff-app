@@ -128,6 +128,36 @@ export const attendanceReviewText = {
   },
 } as const;
 
+/** 10E: extra-work decisions on the notification card (existing payroll calculation and decision). */
+export const extraWorkReviewText = {
+  ko: {
+    actual: "실제 근무", contract: "계약 근무", candidate: "인정 후보", amount: "추가 수당",
+    duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)}시간${minutes % 60 ? ` ${minutes % 60}분` : ""}` : `${minutes}분`),
+    approve: "승인", reject: "거절", previous: { approved: "이전 결정: 승인 · 값이 변경됨", rejected: "이전 결정: 거절 · 값이 변경됨" },
+    working: "처리 중…", loading: "추가근무 정보를 불러오는 중…", loadFailed: "추가근무 정보를 불러오지 못했습니다.", retry: "다시 조회",
+    nothing: "처리할 내용이 없습니다. 이미 처리되었거나 근태·계약이 변경되었습니다.",
+    paid: "급여 지급이 완료되어 결정을 변경할 수 없습니다.",
+    saved: "처리되었습니다.", refused: "처리하지 못했습니다. 최신 값을 확인해주세요.",
+    changed: "근태·계약 또는 다른 관리자의 결정이 변경되어 저장하지 않았습니다. 최신 값을 확인해주세요.",
+    unavailable: "현재 값을 확인하지 못해 저장하지 않았습니다. 잠시 후 다시 시도해주세요.",
+    forbidden: "추가근무를 결정할 권한이 없습니다.",
+    unknown: "처리 결과를 확인하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해주세요.",
+  },
+  vi: {
+    actual: "Làm thực tế", contract: "Theo hợp đồng", candidate: "Giờ được xét", amount: "Phụ cấp thêm giờ",
+    duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)} giờ${minutes % 60 ? ` ${minutes % 60} phút` : ""}` : `${minutes} phút`),
+    approve: "Duyệt", reject: "Từ chối", previous: { approved: "Trước đó: đã duyệt · dữ liệu đã đổi", rejected: "Trước đó: từ chối · dữ liệu đã đổi" },
+    working: "Đang xử lý…", loading: "Đang tải dữ liệu làm thêm…", loadFailed: "Không tải được dữ liệu làm thêm.", retry: "Thử lại",
+    nothing: "Không còn mục cần xử lý. Đã được xử lý hoặc chấm công, hợp đồng đã thay đổi.",
+    paid: "Đã trả lương nên không thể thay đổi quyết định.",
+    saved: "Đã xử lý.", refused: "Không xử lý được. Vui lòng kiểm tra giá trị mới nhất.",
+    changed: "Chưa lưu vì chấm công, hợp đồng hoặc quyết định của quản lý khác đã thay đổi. Vui lòng kiểm tra giá trị mới nhất.",
+    unavailable: "Chưa lưu vì không kiểm tra được giá trị hiện tại. Vui lòng thử lại sau.",
+    forbidden: "Bạn không có quyền quyết định giờ làm thêm.",
+    unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
+  },
+} as const;
+
 export const notificationSettingsText = {
   ko: {
     tab: "알림설정",
@@ -144,6 +174,7 @@ export const notificationSettingsText = {
       "attendance.missing_checkout": "미퇴근 확인",
       "ledger.inventory_purchase_pending": "입고 확정대기",
       "ledger.inventory_purchase_review": "장부 검토 필요",
+      "payroll.extra_work_review": "추가근무 검토",
       "inventory.low_stock": "재고 부족",
       "sales.pos_unpaid_long": "POS 장기 미결제",
       "partner.supplier_payment_unconfirmed": "결제 미확인",
@@ -159,7 +190,8 @@ export const notificationSettingsText = {
       "ledger.reserve_allocation_pending": "활성 준비금 계획의 예정 배정이 해당 월 15일 00:00까지 확정되지 않았을 때 발생합니다. 그 이후에 생성된 예정 배정은 생성 시점을 기준으로 합니다. 확정하거나 건너뛰면 해결됩니다.",
       "attendance.early_leave_review": "퇴근 기록이 기준 퇴근시간보다 허용시간을 넘겨 이르고 관리자 결정이 없을 때 발생합니다. 조퇴 처리 방식을 결정하거나 근태를 정정하면 해결됩니다.",
       "attendance.missing_checkout": "출근 기록이 있고 퇴근 기록이 없는 상태로 실제 영업마감 후 30분이 지나면 발생합니다. 퇴근 처리나 근태 보정으로 퇴근 기록이 생기면 해결됩니다.",
-      "ledger.inventory_purchase_review": "입고 원본과 장부 기록의 수량·단가·연결이 맞지 않을 때 발생합니다. 원인을 정정해 정합성 검사를 통과하면 해결됩니다. 정상 확정대기와 후불 미지급은 알리지 않습니다. 회계시트 검산에서 확인된 불일치와 검산 장애는 운영 연계가 시작된 뒤 이 알림으로 함께 알립니다.",
+      "ledger.inventory_purchase_review": "입고 원본과 장부의 불일치 또는 회계시트와 APP 대조에서 확인된 거래·금액·지급상태·계좌 등의 차이, 원인 미확인 잔차, 실제 검산 실패·승인된 자동 기표 실패 또는 반영 미확정이 있을 때 발생합니다. 문제가 해결되고 재검증되면 종료됩니다. 정상적인 확정대기·후불 미지급·승인 범위 밖 정상 보류는 제외합니다.",
+      "payroll.extra_work_review": "하루 추가근무가 계약 기준으로 30분 이상이고 승인·거절 결정이 없을 때, 그 영업일이 끝난 뒤(다음 날 03:00) 발생합니다. 결정 취소나 근태·계약·스케줄·영업시간 변경으로 다시 검토가 필요해질 때도 발생합니다. 승인하거나 거절하면 해결되며, 급여가 지급된 직원은 제외합니다.",
       "inventory.low_stock": "부족 알림을 켠 활성 품목의 현재 수량이 설정한 기준 이하로 떨어질 때 발생합니다. 입고·실사로 기준을 넘거나 부족 관리 대상에서 빠지면 해결됩니다. 리더는 담당 파트 품목만 받습니다.",
       "partner.supplier_payment_unconfirmed": "선불결제 입고가 입고 후 24시간이 지나도 결제 미확인으로 남아 있을 때 거래처별로 하나씩 발생합니다. 24시간 안에 결제하거나 선결제로 충당하면 발생하지 않으며, 알림에 포함된 입고의 결제가 모두 확인되면 해결됩니다.",
     } as Record<string, string>,
@@ -265,6 +297,7 @@ export const notificationSettingsText = {
       "attendance.missing_checkout": "Xác nhận thiếu giờ ra",
       "ledger.inventory_purchase_pending": "Phiếu nhập chờ xác nhận",
       "ledger.inventory_purchase_review": "Cần kiểm tra sổ sách",
+      "payroll.extra_work_review": "Duyệt làm thêm giờ",
       "inventory.low_stock": "Tồn kho thấp",
       "sales.pos_unpaid_long": "POS chưa thanh toán lâu",
       "partner.supplier_payment_unconfirmed": "Chưa xác nhận thanh toán",
@@ -280,7 +313,8 @@ export const notificationSettingsText = {
       "ledger.reserve_allocation_pending": "Phát sinh khi khoản phân bổ dự kiến của kế hoạch dự phòng đang hoạt động chưa được xác nhận đến 00:00 ngày 15 của tháng đó. Khoản được tạo sau thời điểm này tính từ lúc tạo. Được xử lý khi xác nhận hoặc bỏ qua.",
       "attendance.early_leave_review": "Phát sinh khi giờ ra sớm hơn giờ ra chuẩn quá thời gian cho phép và chưa có quyết định của quản lý. Được xử lý khi quyết định cách tính về sớm hoặc sửa chấm công.",
       "attendance.missing_checkout": "Phát sinh khi có giờ vào nhưng chưa có giờ ra sau 30 phút kể từ giờ đóng cửa thực tế. Được xử lý khi có giờ ra do chấm công ra hoặc điều chỉnh.",
-      "ledger.inventory_purchase_review": "Phát sinh khi số lượng, đơn giá hoặc liên kết giữa phiếu nhập gốc và sổ không khớp. Được xử lý khi sửa nguyên nhân và qua kiểm tra khớp sổ. Không báo phiếu chờ xác nhận bình thường và công nợ trả sau. Chênh lệch và sự cố đối chiếu với sheet kế toán cũng sẽ báo qua mục này sau khi được kết nối vận hành.",
+      "ledger.inventory_purchase_review": "Phát sinh khi dữ liệu phiếu nhập gốc không khớp với sổ sách, hoặc qua đối chiếu sheet kế toán với APP xác nhận có sai lệch về giao dịch, số tiền, trạng thái thanh toán, tài khoản; có chênh lệch chưa rõ nguyên nhân, lỗi đối chiếu thực tế, lỗi ghi sổ tự động đã được phê duyệt hoặc chưa xác nhận được kết quả ghi sổ. Được xử lý khi khắc phục và kiểm tra lại thành công. Không báo các mục chờ xác nhận thông thường, công nợ trả sau bình thường hoặc các mục được giữ lại đúng phạm vi phê duyệt.",
+      "payroll.extra_work_review": "Phát sinh sau khi kết thúc ngày kinh doanh (03:00 hôm sau) nếu giờ làm thêm trong ngày từ 30 phút trở lên theo hợp đồng và chưa được duyệt hoặc từ chối. Cũng phát sinh khi quyết định bị hủy hoặc chấm công, hợp đồng, lịch làm, giờ mở cửa thay đổi nên cần xét lại. Được xử lý khi duyệt hoặc từ chối; không báo nhân viên đã được trả lương.",
       "inventory.low_stock": "Phát sinh khi mặt hàng đang hoạt động đã bật cảnh báo có số lượng hiện tại bằng hoặc thấp hơn mức tối thiểu. Được xử lý khi nhập hàng, kiểm kê vượt mức hoặc không còn quản lý thiếu hàng. Trưởng nhóm chỉ nhận mặt hàng của bộ phận mình.",
       "partner.supplier_payment_unconfirmed": "Phát sinh một thông báo cho mỗi nhà cung cấp khi phiếu nhập trả ngay vẫn chưa xác nhận thanh toán sau 24 giờ kể từ lúc nhập. Không phát sinh nếu đã thanh toán hoặc trừ tiền trả trước trong 24 giờ; được xử lý khi mọi phiếu trong thông báo đã xác nhận thanh toán.",
     } as Record<string, string>,

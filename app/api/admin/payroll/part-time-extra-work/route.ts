@@ -3,6 +3,10 @@ import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
 import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
 import { paidExtraWorkAmount, paidExtraWorkRows } from "@/lib/payroll/paid-extra-work";
+import { loadExtraWorkOfUsers, loadExtraWorkReviews, readExtraWorkRecords } from "@/lib/payroll/extra-work-review-server";
+import type { PartTimeExtraWorkCandidate } from "@/lib/payroll/part-time-extra-work";
+import { scheduleWorkNotificationSweep, syncWorkSubject } from "@/lib/notifications/work";
+import { EXTRA_WORK_NOTIFICATION_TYPE } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
 
@@ -10,6 +14,73 @@ const validId = (value: unknown) => {
   const id = Number(value);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 };
+
+const MAX_REVIEW_RECORDS = 100;
+/** Answers that prove the decision transaction was refused or rolled back: nothing was saved. */
+const ROLLED_BACK = new Set(["22023", "42501", "55000", "55P03", "40P01", "40001", "23505", "23514"]);
+const FUNCTION_MISSING = new Set(["PGRST202", "42883"]);
+
+const decisionArgs = (month: string, candidate: PartTimeExtraWorkCandidate, decision: string, reason: string | null, actorId: number) => ({
+  p_payroll_month: `${month}-01`,
+  p_attendance_record_id: Number(candidate.attendanceRecordId),
+  p_user_id: candidate.userId,
+  p_business_date: candidate.businessDate,
+  p_decision: decision,
+  p_candidate_minutes: candidate.candidateMinutes,
+  p_candidate_amount: candidate.candidateAmount,
+  p_hourly_rate_amount: candidate.hourlyRateAmount,
+  p_before_schedule_minutes: candidate.beforeScheduleMinutes,
+  p_after_schedule_minutes: candidate.afterScheduleMinutes,
+  p_excluded_before_open_minutes: candidate.excludedBeforeOpenMinutes,
+  p_excluded_after_close_minutes: candidate.excludedAfterCloseMinutes,
+  p_schedule_start_time: candidate.scheduleStartTime,
+  p_schedule_end_time: candidate.scheduleEndTime,
+  p_store_open_time: candidate.storeOpenTime,
+  p_store_close_time: candidate.storeCloseTime,
+  p_source_hash: candidate.sourceHash,
+  p_source_snapshot: candidate.sourceSnapshot,
+  p_decision_reason: reason,
+  p_actor_user_id: actorId,
+});
+
+/**
+ * 10E: a decision made on a notification card. The card's source hash and its active decision (none, or the one
+ * that went stale) must still be the current ones: compared here on a fresh calculation of that one employee,
+ * then again by the database under the payroll locks. Any difference or failed read saves nothing.
+ */
+async function decideFromCard(input: { month: string; attendanceRecordId: number; decision: string; sourceHash: string;
+  reason: string | null; expectedDecisionId: number | null; actorId: number }) {
+  const { month, attendanceRecordId, expectedDecisionId } = input;
+  let candidate: PartTimeExtraWorkCandidate | undefined;
+  try {
+    const [record] = await readExtraWorkRecords([attendanceRecordId]);
+    if (!record || record.month !== month) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    candidate = (await loadExtraWorkOfUsers(month, [record.userId]))
+      .find((row) => Number(row.candidate.attendanceRecordId) === attendanceRecordId)?.candidate;
+  } catch {
+    return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_UNAVAILABLE" }, 503);
+  }
+  if (!candidate || candidate.sourceHash !== input.sourceHash || (candidate.decision?.id ?? null) !== expectedDecisionId
+    || (candidate.status !== "review_required" && candidate.status !== "stale")) {
+    return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+  }
+  const { data, error } = await supabaseServer.rpc("payroll_admin_set_extra_work_decision_checked_v1", {
+    ...decisionArgs(month, candidate, input.decision, input.reason, input.actorId), p_expected_decision_id: expectedDecisionId,
+  });
+  if (error) {
+    if (error.message.includes("PAID")) return payrollJson({ ok: false, code: "PAYROLL_EMPLOYEE_ALREADY_PAID" }, 409);
+    if (error.message.includes("FORBIDDEN")) return payrollJson({ ok: false, code: "FORBIDDEN" }, 403);
+    if (FUNCTION_MISSING.has(error.code ?? "")) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_UNAVAILABLE" }, 503);
+    if (ROLLED_BACK.has(error.code ?? "")) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    // No proof either way (timeout, lost connection): the card says so and reads the current state.
+    return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
+  }
+  if (data?.status === "changed") return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+  if (data?.status !== "created") return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
+  await syncWorkSubject(EXTRA_WORK_NOTIFICATION_TYPE, attendanceRecordId);
+  scheduleWorkNotificationSweep({ group: "extraWork" });
+  return payrollJson({ ok: true, decision: data });
+}
 
 async function paidPaymentsByUser(month: string) {
   const { data: batch, error: batchError } = await supabaseServer
@@ -26,6 +97,19 @@ export async function GET(request: Request) {
   const auth = await requirePayrollActor();
   if (auth.response) return auth.response;
   const url = new URL(request.url);
+  const rawIds = url.searchParams.get("attendanceIds");
+  if (rawIds !== null) {
+    // 10E: the notification cards, all in one read.
+    const ids = [...new Set(rawIds.split(","))];
+    if (ids.length > MAX_REVIEW_RECORDS || ids.some((id) => !/^[1-9]\d{0,15}$/.test(id) || !validId(id))) {
+      return payrollJson({ ok: false, code: "INVALID_EXTRA_WORK_QUERY" }, 400);
+    }
+    try {
+      return payrollJson({ ok: true, reviews: await loadExtraWorkReviews(ids.map(Number)) });
+    } catch {
+      return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_READ_FAILED" }, 500);
+    }
+  }
   const month = validPayrollMonth(url.searchParams.get("month"));
   const rawUserId = url.searchParams.get("userId");
   const userId = rawUserId === null ? undefined : validId(rawUserId) ?? undefined;
@@ -64,39 +148,29 @@ export async function POST(request: Request) {
   const sourceHash = typeof body?.sourceHash === "string" && /^[a-f0-9]{64}$/.test(body.sourceHash) ? body.sourceHash : null;
   const decisionReason = typeof body?.decisionReason === "string" ? body.decisionReason.trim() || null : null;
   if (!month || !attendanceRecordId || !decision || !sourceHash) return payrollJson({ ok: false, code: "INVALID_EXTRA_WORK_DECISION" }, 400);
+  if (body && "expected" in body) {
+    const expected = body.expected as { decisionId?: unknown } | null;
+    if (!expected || typeof expected !== "object" || !("decisionId" in expected)
+      || (expected.decisionId !== null && (typeof expected.decisionId !== "number" || !validId(expected.decisionId)))) {
+      return payrollJson({ ok: false, code: "INVALID_EXTRA_WORK_DECISION" }, 400);
+    }
+    return decideFromCard({ month, attendanceRecordId, decision, sourceHash, reason: decisionReason,
+      expectedDecisionId: expected.decisionId as number | null, actorId: auth.actor.id });
+  }
   try {
     const overview = await loadPayrollOverview(month);
     const candidate = overview.employees.flatMap(employee => employee.partTimeExtraWork).find(row => row.attendanceRecordId === attendanceRecordId);
     if (!candidate) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_NOT_FOUND" }, 404);
     if (candidate.sourceHash !== sourceHash) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE", current: candidate }, 409);
-    const { data, error } = await supabaseServer.rpc("payroll_admin_set_part_time_extra_work_decision_v1", {
-      p_payroll_month: `${month}-01`,
-      p_attendance_record_id: attendanceRecordId,
-      p_user_id: candidate.userId,
-      p_business_date: candidate.businessDate,
-      p_decision: decision,
-      p_candidate_minutes: candidate.candidateMinutes,
-      p_candidate_amount: candidate.candidateAmount,
-      p_hourly_rate_amount: candidate.hourlyRateAmount,
-      p_before_schedule_minutes: candidate.beforeScheduleMinutes,
-      p_after_schedule_minutes: candidate.afterScheduleMinutes,
-      p_excluded_before_open_minutes: candidate.excludedBeforeOpenMinutes,
-      p_excluded_after_close_minutes: candidate.excludedAfterCloseMinutes,
-      p_schedule_start_time: candidate.scheduleStartTime,
-      p_schedule_end_time: candidate.scheduleEndTime,
-      p_store_open_time: candidate.storeOpenTime,
-      p_store_close_time: candidate.storeCloseTime,
-      p_source_hash: candidate.sourceHash,
-      p_source_snapshot: candidate.sourceSnapshot,
-      p_decision_reason: decisionReason,
-      p_actor_user_id: auth.actor.id,
-    });
+    const { data, error } = await supabaseServer.rpc("payroll_admin_set_part_time_extra_work_decision_v1",
+      decisionArgs(month, candidate, decision, decisionReason, auth.actor.id));
     if (error) {
       if (error.message.includes("STALE_SOURCE")) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
       if (error.message.includes("PAID")) return payrollJson({ ok: false, code: "PAYROLL_EMPLOYEE_ALREADY_PAID" }, 409);
       if (error.message.includes("FORBIDDEN")) return payrollJson({ ok: false, code: "FORBIDDEN" }, 403);
       throw error;
     }
+    scheduleWorkNotificationSweep({ group: "extraWork" });
     return payrollJson({ ok: true, decision: data });
   } catch {
     return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
@@ -120,5 +194,6 @@ export async function DELETE(request: Request) {
     if (error.message.includes("FORBIDDEN")) return payrollJson({ ok: false, code: "FORBIDDEN" }, 403);
     return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_CANCELLATION_FAILED" }, 500);
   }
+  scheduleWorkNotificationSweep({ group: "extraWork" });
   return payrollJson({ ok: true, decision: data });
 }

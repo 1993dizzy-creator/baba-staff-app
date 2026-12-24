@@ -19,6 +19,8 @@ const icons = new Map<string, ReactNode>([
   ["inventory.low_stock", <path key="inventory.low_stock" d="M4 8l8-4 8 4v8l-8 4-8-4V8Zm8 1v4m0 3h.01" />],
   ["sales.pos_unpaid_long", <g key="sales.pos_unpaid_long"><rect x="4" y="6" width="16" height="13" rx="2" /><path d="M4 10h16m-8 3v3l2 1" /></g>],
   ["partner.supplier_payment_unconfirmed", <g key="partner.supplier_payment_unconfirmed"><rect x="4" y="6" width="16" height="13" rx="2" /><path d="M4 10h16m-6 4h.01M9 14h2" /></g>],
+  // 10E
+  ["payroll.extra_work_review", <g key="payroll.extra_work_review"><circle cx="11" cy="12" r="7" /><path d="M11 8v4l2 2m5-9v4m-2-2h4" /></g>],
 ]);
 
 export default function PushWorkIcon({ code, color = "#64748b" }: { code?: string; color?: string }) {

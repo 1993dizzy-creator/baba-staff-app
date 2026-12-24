@@ -15,7 +15,7 @@ const LABELS = {
   supplier: { ko: "거래처 - 등록대기", vi: "Nhà cung cấp - Chờ đăng ký" },
   payment: { ko: "매출 - POS 결제 불일치", vi: "Doanh thu - Thanh toán POS không khớp" },
   close: { ko: "매출 - 영업 마감", vi: "Doanh thu - Chốt ngày" },
-  pos: { ko: "재고 - POS 미차감", vi: "Tồn kho - POS chưa trừ kho" },
+  pos: { ko: "POS 재고 미차감", vi: "POS chưa trừ kho" },
   projection: { ko: "장부 - 입고 반영 실패", vi: "Sổ sách - Ghi sổ phiếu nhập thất bại" },
   reserve: { ko: "장부 - 준비금 확정대기", vi: "Sổ sách - Dự phòng chờ xác nhận" },
   earlyLeave: { ko: "근태 - 조퇴 판정 검토", vi: "Chấm công - Xét duyệt về sớm" },
@@ -25,6 +25,7 @@ const LABELS = {
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
   supplierPaymentGroup: { ko: "거래처 - 결제 확인 필요", vi: "NCC - Cần xác nhận trả tiền" },
+  extraWork: { ko: "급여 - 추가근무 검토", vi: "Lương - Duyệt làm thêm giờ" },
   supplierPayment: { ko: "거래처 - 결제 미확인", vi: "Nhà cung cấp - Chưa xác nhận thanh toán" },
 } as const;
 
@@ -49,7 +50,10 @@ const FIXED: Record<string, { label: keyof typeof LABELS; title: Record<CardLang
 };
 const POS_SHORTAGE = {
   title: { ko: "재고 부족으로 POS 영수증 미차감", vi: "Hóa đơn POS chưa trừ kho do thiếu hàng" },
-  first: { ko: /^영업일 (?:\d{4}-\d{2}-\d{2}|-) · 영수증 \S/, vi: /^Ngày kinh doanh (?:\d{4}-\d{2}-\d{2}|-) · Hóa đơn \S/ },
+  first: { ko: /^영업일 (?:(\d{4})-(\d{2})-(\d{2})|-) · (영수증 \S.*)$/, vi: /^Ngày kinh doanh (?:(\d{4})-(\d{2})-(\d{2})|-) · (Hóa đơn \S.*)$/ },
+  item: { ko: /^(\S.*): 필요 .+ \/ 현재 .+ \(부족 ([^()]+)\)(?: · 상품 .+)?$/, vi: /^(\S.*): cần .+ \/ tồn .+ \(thiếu ([^()]+)\)(?: · Món .+)?$/ },
+  more: { ko: /^외 (\d+)개 품목$/, vi: /^và (\d+) mặt hàng khác$/ },
+  noItem: { ko: "재고 부족으로 차감하지 못했습니다.", vi: "Không thể trừ kho do thiếu hàng." },
   last: { ko: "재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.",
     vi: "Vui lòng kiểm tra tồn kho và xử lý bằng cách nhập hàng hoặc tại màn hình kiểm tra trừ kho." },
 };
@@ -69,6 +73,8 @@ const WORK: Record<string, WorkCard> = {
     last: { ko: "장부내역에서 입고 내용을 검토해 주세요.", vi: "Vui lòng kiểm tra nội dung phiếu nhập trong sổ." }, dated: true },
   "sales.pos_unpaid_long": { label: "posUnpaid", title: { ko: "POS 장기 미결제", vi: "POS chưa thanh toán lâu" },
     last: { ko: "30분 이상 결제되지 않은 영수증을 확인해 주세요.", vi: "Vui lòng kiểm tra hóa đơn chưa thanh toán quá 30 phút." } },
+  "payroll.extra_work_review": { label: "extraWork", title: { ko: "추가근무 검토", vi: "Duyệt làm thêm giờ" },
+    last: { ko: "추가근무를 승인하거나 거절해 주세요.", vi: "Vui lòng duyệt hoặc từ chối giờ làm thêm." }, dated: true },
   "partner.supplier_payment_unconfirmed": { label: "supplierPayment", title: { ko: "결제 미확인", vi: "Chưa xác nhận thanh toán" },
     last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." }, dated: true },
 };
@@ -112,8 +118,9 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     // Display order only, like the leave card: KO YY-MM-DD, VI DD/MM/YYYY.
     // A missing date ("-") keeps the line as written.
     const match = work.dated ? WORK_DATE.exec(lines[0]) : null;
-    // 10D: an open early-leave card shows the current minutes on its decision buttons, not the stored ones.
-    const suffix = item.typeCode === "attendance.early_leave_review" && item.status === "open" ? "" : match?.[5] ?? "";
+    // 10D/10E: an open card with a direct decision shows the current minutes there, not the stored ones.
+    const decided = item.typeCode === "attendance.early_leave_review" || item.typeCode === "payroll.extra_work_review";
+    const suffix = decided && item.status === "open" ? "" : match?.[5] ?? "";
     const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${suffix}` : lines[0];
     return { label: LABELS[work.label][lang], detail };
   }
@@ -147,9 +154,22 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     }
     case "inventory.pos_deduction_pending": {
       if (title === POS_SHORTAGE.title[lang]) {
-        // Receipt line + shortage item lines; only the fixed closing instruction is left out.
-        if (lines.length < 3 || !POS_SHORTAGE.first[lang].test(lines[0]) || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
-        return { label: LABELS.pos[lang], detail: lines.slice(0, -1).join("\n") };
+        const first = POS_SHORTAGE.first[lang].exec(lines[0]);
+        if (lines.length < 3 || !first || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
+        const [, y, m, d, receipt] = first;
+        const head = `${lang === "vi" ? "Ngày KD" : "영업일"} ${y ? (lang === "vi" ? `${d}/${m}/${y}` : `${y.slice(2)}-${m}-${d}`) : "-"} · ${receipt}`;
+        const rest = lines.slice(1, -1);
+        if (rest.length === 1 && rest[0] === POS_SHORTAGE.noItem[lang]) return { label: LABELS.pos[lang], detail: `${head}\n${rest[0]}` };
+        // 10E: one item and how many more. The quantities are those of the moment of the notification, said
+        // so; the stock of that moment ("현재" in the stored text) is left out: it is not the current stock.
+        const moreLine = POS_SHORTAGE.more[lang].exec(rest[rest.length - 1]);
+        const items = (moreLine ? rest.slice(0, -1) : rest).map((line) => POS_SHORTAGE.item[lang].exec(line));
+        const item = items[0];
+        if (!item || items.some((entry) => entry === null)) return null;
+        const more = items.length - 1 + (moreLine ? Number(moreLine[1]) : 0);
+        return { label: LABELS.pos[lang], detail: `${head}\n${lang === "vi"
+          ? `${item[1]} · lúc báo thiếu ${item[2]}${more ? ` · và ${more} mặt hàng khác` : ""}`
+          : `${item[1]} · 알림 시 ${item[2]} 부족${more ? ` · 외 ${more}개` : ""}`}` };
       }
       break;
     }

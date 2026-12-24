@@ -2,7 +2,7 @@ import "server-only";
 import { after } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
-import { isWorkNotification } from "./types.ts";
+import { EXTRA_WORK_NOTIFICATION_TYPE, isWorkNotification } from "./types.ts";
 
 // BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL/-REFINE): bounded synchronization of the DB-decided work types
 // (20261221150929, 20261222083500, 20261223110500). Only existing paths run it, after their own response: the existing POS / reserve
@@ -45,7 +45,9 @@ export const WORK_SYNC_LIMITS = {
 };
 
 export const WORK_GROUPS = {
-  attendance: ["attendance.early_leave_review", "attendance.missing_checkout"],
+  // 10E: a corrected record can start, change or end extra work.
+  attendance: ["attendance.early_leave_review", "attendance.missing_checkout", EXTRA_WORK_NOTIFICATION_TYPE],
+  extraWork: [EXTRA_WORK_NOTIFICATION_TYPE],
   // Supplier payments too: receiving is when an earlier purchase of the day before reaches its 24 hours,
   // also outside the cron hours.
   inventory: ["inventory.low_stock", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
@@ -59,11 +61,16 @@ export type WorkTargets = { kind: "purchase_log" | "ledger_candidate" | "payable
 export type WorkSweep =
   | { status: "unavailable" | "throttled"; elapsedMs: number }
   | { status: "ok"; rounds: number; checked: number; created: number; resolved: number; busy: number; retry: number;
-      complete: boolean; elapsedMs: number; createdIds: number[]; lease: string | null };
+      complete: boolean; elapsedMs: number; createdIds: number[]; lease: string | null;
+      /** The types really asked for (the lease belongs to exactly these). */ types: readonly string[] | null };
 
 const isId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const MISSING = new Set(["PGRST202", "42883", "3F000", "42P01"]);
 let missingUntil = 0;
+/** A DB before 20261224065000 refuses a request naming the extra-work type: it is left out, the others run as before. */
+let extraWorkMissingUntil = 0;
+const supportedTypes = (types: readonly string[] | null, at: number) =>
+  types && at < extraWorkMissingUntil ? types.filter((type) => type !== EXTRA_WORK_NOTIFICATION_TYPE) : types;
 type RunState = { startedAt: number; again: boolean };
 const running = new Map<string, RunState>();
 
@@ -99,15 +106,17 @@ function count(tally: Tally, result: unknown, seen?: Set<string>, subject?: numb
  * Typed, unforced calls take the group lease; later rounds of the same run present its owner token
  * (refused once that lease is no longer theirs). Crons pass force.
  */
-export async function sweepWorkNotifications({ deadlineMs, force, types = null, now = Date.now }: {
+export async function sweepWorkNotifications({ deadlineMs, force, types: requested = null, now = Date.now }: {
   deadlineMs: number; force: boolean; types?: readonly string[] | null; now?: () => number;
 }): Promise<WorkSweep> {
   const started = now();
   if (started < missingUntil) return { status: "unavailable", elapsedMs: 0 };
+  let types = supportedTypes(requested, started);
+  if (types && types.length === 0) return { status: "unavailable", elapsedMs: 0 };
   const deadline = started + deadlineMs;
   const remaining = () => deadline - now();
   const summary = { status: "ok" as const, rounds: 0, checked: 0, created: 0, resolved: 0, busy: 0, retry: 0,
-    complete: false, elapsedMs: 0, createdIds: [] as number[], lease: null as string | null };
+    complete: false, elapsedMs: 0, createdIds: [] as number[], lease: null as string | null, types };
   const seen = new Set<string>();
   while (summary.rounds < WORK_SYNC_LIMITS.maxRounds && remaining() >= 250) {
     summary.rounds += 1;
@@ -117,6 +126,14 @@ export async function sweepWorkNotifications({ deadlineMs, force, types = null, 
         ? { p_force: false, p_lease: summary.lease }
         : { p_force: force || summary.rounds > 1, p_lease: null }),
     }).abortSignal(AbortSignal.timeout(Math.max(1, Math.min(remaining(), WORK_SYNC_LIMITS.candidatesTimeoutMs))));
+    if (!error && data?.status === "invalid_input" && summary.rounds === 1 && types?.includes(EXTRA_WORK_NOTIFICATION_TYPE)) {
+      extraWorkMissingUntil = now() + WORK_SYNC_LIMITS.missingBackoffMs;
+      types = supportedTypes(types, now());
+      if (!types?.length) return { status: "unavailable", elapsedMs: now() - started };
+      summary.types = types;
+      summary.rounds = 0;
+      continue;
+    }
     if (error || data?.status !== "ok") {
       if (error && MISSING.has(error.code ?? "")) missingUntil = now() + WORK_SYNC_LIMITS.missingBackoffMs;
       else if (error) console.warn("[WORK_NOTIFICATION_CANDIDATES]", { code: error.code });
@@ -176,7 +193,7 @@ export async function syncTargets(targets: WorkTargets[], tally: Tally, remainin
  * so the card and the badge are current at the next read. Best effort: on busy, timeout or a missing DB the
  * group sweep of the same write (after the response) decides it. Never fails the saved attendance change.
  */
-export async function syncWorkSubject(type: (typeof WORK_GROUPS)["attendance"][number], subject: number): Promise<boolean> {
+export async function syncWorkSubject(type: (typeof WORK_GROUPS)["attendance" | "extraWork"][number], subject: number): Promise<boolean> {
   if (!isId(subject) || Date.now() < missingUntil) return false;
   try {
     const { data, error } = await supabaseServer.rpc("notification_work_sync_v1", { p_type: type, p_subject: subject })
@@ -230,7 +247,7 @@ export async function runWorkNotifications({ force, types = null, deadlineAt, st
       tally.throttled = true;
     }
     let again = Boolean(state?.again);
-    if (!force && types && sweep.status === "ok" && sweep.lease) again = (await releaseGroup(types, sweep.lease, remaining)) || again;
+    if (!force && types && sweep.status === "ok" && sweep.lease) again = (await releaseGroup(sweep.types ?? types, sweep.lease, remaining)) || again;
     if (!again || sweep.status !== "ok") break;
   }
   const ids = tally.createdIds.slice(0, WORK_SYNC_LIMITS.pushEvents);
@@ -240,6 +257,9 @@ export async function runWorkNotifications({ force, types = null, deadlineAt, st
     tally.pushed += 1;
   }
   tally.pushDeferred = tally.createdIds.length - tally.pushed;
+  // 10E: the existing crons also give waiting retries their turn (one round of the common recovery, with its
+  // own 60 s DB gate; an empty queue is two index probes). Until now a retry needed someone with the app open.
+  if (force && remaining() >= PUSH_LIMITS.roundWorstMs) await dispatchPushDeliveries({ notificationId: null, now });
   tally.totalMs = now() - started;
   return tally;
 }

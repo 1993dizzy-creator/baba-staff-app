@@ -13,6 +13,8 @@ export const NOTIFICATION_DOMAINS = [
 export type NotificationDomain = (typeof NOTIFICATION_DOMAINS)[number];
 export const SUPPLIER_ALIAS_NOTIFICATION_TYPE = "partner.supplier_registration_pending";
 export const SUPPLIER_PAYMENT_NOTIFICATION_TYPE = "partner.supplier_payment_unconfirmed";
+/** 10E (20261224065000): extra work of one attendance record waiting for an approval or a refusal. */
+export const EXTRA_WORK_NOTIFICATION_TYPE = "payroll.extra_work_review";
 /**
  * 09-EXPANSION-REFINE: a retired type is never configured, created or pushed. Its past notifications and
  * audit stay readable (labels are kept). The DB enforces the same (types.retired_at, 20261222083500 and
@@ -27,6 +29,7 @@ export const isRetiredNotification = (typeCode: string) => (RETIRED_NOTIFICATION
 export const WORK_NOTIFICATION_TYPES = [
   "attendance.early_leave_review", "attendance.missing_checkout",
   "ledger.inventory_purchase_review", "inventory.low_stock", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
+  EXTRA_WORK_NOTIFICATION_TYPE,
 ] as const;
 export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
 export const isSalesWorkNotification = (typeCode: string) =>
@@ -97,6 +100,7 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "ledger.inventory_purchase_review": "LEDGER",
   "inventory.low_stock": "INV",
   [SUPPLIER_PAYMENT_NOTIFICATION_TYPE]: "PARTNER",
+  [EXTRA_WORK_NOTIFICATION_TYPE]: "PAYROLL",
 };
 
 export type NotificationPushScope = {

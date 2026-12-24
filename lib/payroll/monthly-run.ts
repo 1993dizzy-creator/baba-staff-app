@@ -227,7 +227,7 @@ function calculateEmployee(user:PayrollSnapshotUserRow,records:AttendanceRow[],i
   return{userId:user.id,employeeName:employeeName(user),contractSnapshot:contracts,attendanceSnapshot:{month:input.month,engineVersion:PAYROLL_RUN_ENGINE_VERSION,days},insuranceSnapshot,recognizedWorkdays,recognizedMinutes,lateMinutes,earlyLeaveMinutes,overtimeCandidateMinutes,partTimeExtraWork,items,reviews:deduped};
 }
 
-export async function loadPayrollMonthSnapshot(month:string,options?:{calculationEndDate?:string|null;userId?:number;attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>;settingTimelineRead?:PayrollStoreSettingTimelineRead;earlyLeaveContextsRead?:EarlyLeaveReviewContextsRead}){
+export async function loadPayrollMonthSnapshot(month:string,options?:{calculationEndDate?:string|null;userId?:number;userIds?:readonly number[];attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>;settingTimelineRead?:PayrollStoreSettingTimelineRead;earlyLeaveContextsRead?:EarlyLeaveReviewContextsRead}){
   const monthDates=payrollMonthDates(month);const start=monthDates[0];const calculationEndDate=options&&"calculationEndDate" in options?options.calculationEndDate:(await resolvePayrollOverviewPeriod(month)).calculationEndDate;const dates=calculationEndDate?monthDates.filter(date=>date<=calculationEndDate):[];const dayBeforeMonth=new Date(`${start}T00:00:00Z`);dayBeforeMonth.setUTCDate(dayBeforeMonth.getUTCDate()-1);const attendanceEnd=dates.at(-1)??dayBeforeMonth.toISOString().slice(0,10);const nextMonth=new Date(`${start}T00:00:00Z`);nextMonth.setUTCMonth(nextMonth.getUTCMonth()+1);const endExclusive=nextMonth.toISOString().slice(0,10);const lastDate=dates.at(-1)??null;
   const userQuery=supabaseServer.from("users").select("id,name,full_name,username,is_active,role,part,position,birth_date,hire_date,termination_date,is_system_account,payroll_eligible_override,level_program_enabled,level_base_date_override,level_base_mode").order("id");
   const attendanceQuery=supabaseServer.from("attendance_records").select("id,user_id,status,work_date,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,note,approval_status,updated_at").gte("work_date",start).lte("work_date",attendanceEnd);
@@ -235,11 +235,13 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
   const scheduleQuery=supabaseServer.from("employee_work_schedule_versions").select("id,user_id,start_time,end_time,unpaid_break_minutes,effective_from,effective_to,revision,change_reason").lt("effective_from",endExclusive).or(`effective_to.is.null,effective_to.gt.${start}`);
   const insuranceQuery=supabaseServer.from("payroll_insurance_setting_versions").select("id,user_id,is_enrolled,insurance_base_amount,effective_month,revision,created_by,created_at,note").lte("effective_month",start).order("effective_month",{ascending:false}).order("revision",{ascending:false});
   const levelProgramQuery=supabaseServer.from("employee_level_program_versions").select(EMPLOYEE_LEVEL_VERSION_SELECT).lt("effective_from",endExclusive).or(`effective_to.is.null,effective_to.gt.${start}`).order("revision",{ascending:false});
-  const targetUserId=options?.userId;
+  const targetUserId=options?.userId;const targetUserIds=targetUserId===undefined?options?.userIds:undefined;
+  // userIds (10E, notification cards): the same reads for a few employees; their attendance goes in as the shared read below.
+  if(targetUserIds&&!options?.attendancePromise)options={...options,attendancePromise:Promise.resolve(attendanceQuery.in("user_id",targetUserIds))};
   const decisionQuery=supabaseServer.from("payroll_part_time_extra_work_decisions").select("id,attendance_record_id,decision,source_hash,decision_reason,decided_by,decided_at").eq("payroll_month",start).is("cancelled_at",null);
   const holidayPremiumPromise=lastDate?loadPayrollHolidayPremiumPoliciesForMonth(month):Promise.resolve([]);
   const[userResult,attendanceResult,overrideResult,contractResult,scheduleResult,settingTimelineResult,holidayPremiumPolicies,decisionResult,insuranceResult,payrollSettingsResult,levelProgramResult,earlyLeaveContexts]=await Promise.all([
-    targetUserId===undefined?userQuery:userQuery.eq("id",targetUserId),
+    targetUserIds?userQuery.in("id",targetUserIds):targetUserId===undefined?userQuery:userQuery.eq("id",targetUserId),
     // When the caller (overview-server.ts) already started an identical
     // attendance_records read — only true for calculationEndDate!==null, see
     // that call site — reuse it instead of firing a second, redundant query.
@@ -249,8 +251,8 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
     // calculationEndDate===null or any other caller.
     options?.attendancePromise??(targetUserId===undefined?attendanceQuery:attendanceQuery.eq("user_id",targetUserId)),
     supabaseServer.from("attendance_record_manual_overrides").select("attendance_record_id").eq("override_metric","late").eq("override_action","normalize").is("revoked_at",null),
-    targetUserId===undefined?contractQuery:contractQuery.eq("user_id",targetUserId),
-    targetUserId===undefined?scheduleQuery:scheduleQuery.eq("user_id",targetUserId),
+    targetUserIds?contractQuery.in("user_id",targetUserIds):targetUserId===undefined?contractQuery:contractQuery.eq("user_id",targetUserId),
+    targetUserIds?scheduleQuery.in("user_id",targetUserIds):targetUserId===undefined?scheduleQuery:scheduleQuery.eq("user_id",targetUserId),
     // 계산 대상 날짜마다 store_get_settings_overview_v1을 반복 호출하던 것을, active
     // store_setting_versions timeline을 한 번만 읽는 것으로 대체한다(dates=[]이면 조회
     // 자체를 하지 않는다). payroll이 쓰는 값은 revision과 store_attendance_policies의
@@ -264,10 +266,10 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
       ? supabaseServer.from("store_setting_versions").select("id,revision,effective_from_business_date,store_attendance_policies(late_grace_minutes,early_leave_grace_minutes),store_business_hours(weekday,is_closed,open_time,close_time)").eq("state","active").lte("effective_from_business_date",lastDate).order("effective_from_business_date",{ascending:true}).order("id",{ascending:true})
       : Promise.resolve({data:[],error:null}),
     holidayPremiumPromise,
-    targetUserId===undefined?decisionQuery:decisionQuery.eq("user_id",targetUserId),
-    targetUserId===undefined?insuranceQuery:insuranceQuery.eq("user_id",targetUserId),
+    targetUserIds?decisionQuery.in("user_id",targetUserIds):targetUserId===undefined?decisionQuery:decisionQuery.eq("user_id",targetUserId),
+    targetUserIds?insuranceQuery.in("user_id",targetUserIds):targetUserId===undefined?insuranceQuery:insuranceQuery.eq("user_id",targetUserId),
     supabaseServer.from("payroll_settings").select("employee_insurance_rate_bp,employer_insurance_rate_bp,director_insurance_enabled,director_insurance_user_id,director_insurance_base_amount,director_insurance_rate_bp,director_employee_insurance_rate_bp,late_major_threshold_minutes,late_minor_penalty_minutes,late_major_penalty_rate_bp,unauthorized_absence_penalty_days,updated_at").eq("id",1).single(),
-    targetUserId===undefined?levelProgramQuery:levelProgramQuery.eq("user_id",targetUserId),
+    targetUserIds?levelProgramQuery.in("user_id",targetUserIds):targetUserId===undefined?levelProgramQuery:levelProgramQuery.eq("user_id",targetUserId),
     loadEarlyLeaveReviewContexts(start,attendanceEnd,targetUserId,options?.earlyLeaveContextsRead),
   ]);
   if(userResult.error||attendanceResult.error||overrideResult.error||contractResult.error||scheduleResult.error||settingTimelineResult.error||decisionResult.error||insuranceResult.error||payrollSettingsResult.error||levelProgramResult.error)throw new Error("PAYROLL_MONTH_SNAPSHOT_READ_FAILED");

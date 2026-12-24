@@ -16,15 +16,20 @@ const candidate=calculatePartTimeExtraWork({payType:'hourly',attendanceRecordId:
   contractId:11,contractRevision:3,minuteRateAmount:35000/60,hourlyRateAmount:35000,
   scheduleId:21,scheduleRevision:4,scheduleStartTime:'18:00',scheduleEndTime:'23:00',storeSettingId:31,storeSettingRevision:5,storeOpenTime:'16:00',storeCloseTime:'01:00'});
 function api(options={}) {
-  const calls=[];
+  const calls=[]; const sweeps=[];
+  // The payroll screen's requests must not enter the notification card path (10E): its loaders refuse here.
+  const cardOnly=()=>{throw new Error('card path entered');};
   const routes=compile('app/api/admin/payroll/part-time-extra-work/route.ts',{
     '@/lib/supabase/server':{supabaseServer:{rpc:async(name,args)=>{calls.push({name,args});return {data:options.result??{status:'created'},error:options.error??null};}}},
     '@/lib/payroll/monthly-run':{validPayrollMonth:v=>/^2026-\d\d$/.test(v)?v:null},
     '@/lib/payroll/overview-server':{loadPayrollOverview:async()=>({employees:[{partTimeExtraWork:options.noCandidate?[]:[candidate]}]})},
     '@/lib/payroll/server':{requirePayrollActor:async()=>options.forbidden?{response:Response.json({code:'FORBIDDEN'},{status:403})}:{actor:{id:1}},payrollJson:(body,status=200)=>Response.json(body,{status})},
     '@/lib/payroll/paid-extra-work':{},
+    '@/lib/payroll/extra-work-review-server':{loadExtraWorkOfUsers:cardOnly,loadExtraWorkReviews:cardOnly,readExtraWorkRecords:cardOnly},
+    '@/lib/notifications/types':compile('lib/notifications/types.ts',{}),
+    '@/lib/notifications/work':{syncWorkSubject:cardOnly,scheduleWorkNotificationSweep:run=>{sweeps.push({run,after:calls.length});}},
   });
-  return {routes,calls};
+  return {routes,calls,sweeps};
 }
 const request=body=>new Request('http://local/api/admin/payroll/part-time-extra-work',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({month:'2026-10',attendanceRecordId:101,decision:'approved',sourceHash:candidate.sourceHash,...body})});
 test('approval API sends recalculated October sum and snapshot, ignoring client amounts',async()=>{
@@ -103,4 +108,17 @@ test('cancellation API preserves Production cancelled/not_active payloads and pa
   const missing=api();
   assert.equal((await missing.routes.DELETE(request({cancellationReason:' '}))).status,400);
   assert.equal(missing.calls.length,0);
+});
+
+test('10E: the notification follows a saved decision or cancellation only, after the write, and changes no answer',async()=>{
+  for(const method of ['POST','DELETE']) {
+    const body=method==='POST'?{}:{cancellationReason:'manager reason'};
+    const saved=api(); const response=await saved.routes[method](request(body));
+    assert.deepEqual([response.status,await response.json()],[200,{ok:true,decision:{status:'created'}}]);
+    assert.deepEqual(saved.sweeps,[{run:{group:'extraWork'},after:1}]);
+    for(const [options,change] of [[{error:{message:'PAYROLL_EXTRA_WORK_LOCKED_FOR_PAID_EMPLOYEE'}},{}],[{error:{message:'other'}},{}],[{forbidden:true},{}],[{},{sourceHash:'b'.repeat(64),cancellationReason:' '}]]) {
+      const refused=api(options); const answer=await refused.routes[method](request({...body,...change}));
+      assert.ok(answer.status>=400); assert.deepEqual(refused.sweeps,[]);
+    }
+  }
 });

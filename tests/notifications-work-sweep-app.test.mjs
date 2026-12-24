@@ -148,9 +148,9 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
       sync: { status: 'ok', results: [{ type: 'partner.supplier_payment_unconfirmed', status: 'resolved' }] } }] } }),
     notification_work_release_v1: () => ({ data: { status: 'ok', again: false } }),
   } });
-  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'inventory', 'purchase', 'payable']);
+  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'extraWork', 'inventory', 'purchase', 'payable']);
   assert.ok(module.WORK_GROUPS.inventory.includes('partner.supplier_payment_unconfirmed'), 'receiving also finds payments that reached 24 hours');
-  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 5);
+  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 6);
   assert.ok(!Object.values(module.WORK_GROUPS).flat().includes('ledger.inventory_purchase_pending'), '10A: retired');
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });

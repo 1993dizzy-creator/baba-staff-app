@@ -59,6 +59,11 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "거래처 결제 확인 필요", body: "결제 확인이 필요한 거래처가 있습니다." },
     vi: { name: "Xác nhận trả tiền NCC", body: "Có nhà cung cấp cần xác nhận thanh toán." },
   },
+  // 10E: never the employee, the minutes or the amount.
+  "payroll.extra_work_review": {
+    ko: { name: "추가근무 검토", body: "승인 또는 거절이 필요한 추가근무가 있습니다." },
+    vi: { name: "Duyệt làm thêm giờ", body: "Có giờ làm thêm cần duyệt hoặc từ chối." },
+  },
 };
 
 export type PushPayload = {

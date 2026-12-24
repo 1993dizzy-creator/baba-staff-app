@@ -13,7 +13,15 @@ import type { NotificationItem } from "@/lib/notifications/types";
 import { attendanceReviewText } from "@/lib/text/notifications";
 
 type Lang = "ko" | "vi";
-type Loaded = { userKey: string | null; at: number; reviews: AttendanceReviews | null };
+type Loaded<T> = { userKey: string | null; at: number; reviews: T | null };
+/** 10E: what differs between the direct decisions; the reading and saving rules below are the same for all. */
+export type ReviewSource<T> = {
+  subject: (item: NotificationItem) => number | null;
+  /** One read for all cards on screen; null when it failed. */
+  read: (lang: Lang, subjects: number[]) => Promise<T | null>;
+  text: Record<Lang, { saved: string; refused: string; unknown: string }>;
+};
+const ATTENDANCE: ReviewSource<AttendanceReviews> = { subject: reviewSubject, read: (lang) => readAttendanceReviews(lang), text: attendanceReviewText };
 type Message = { id: number; text: string; tone: "error" | "done" };
 
 /**
@@ -21,8 +29,11 @@ type Message = { id: number; text: string; tone: "error" | "done" };
  * card; it is repeated only for a card not covered yet, after an action, on manual refresh, or on a list refresh
  * when the values are old. The server re-checks everything at the decision, so older values can only be refused.
  */
-export function useAttendanceReviews(items: NotificationItem[], tick: number, lang: Lang) {
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+export const useAttendanceReviews = (items: NotificationItem[], tick: number, lang: Lang) => useDirectReviews(ATTENDANCE, items, tick, lang);
+
+/** `source` must be a module constant. */
+export function useDirectReviews<T>(source: ReviewSource<T>, items: NotificationItem[], tick: number, lang: Lang) {
+  const [loaded, setLoaded] = useState<Loaded<T> | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [message, setMessage] = useState<Message | null>(null);
@@ -31,11 +42,12 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
   const requestRef = useRef(0);
   const readingRef = useRef(false);
   const coveredRef = useRef<ReadonlySet<string>>(new Set());
-  const loadedRef = useRef<Loaded | null>(null);
-  const key = useMemo(() => items.filter((item) => reviewSubject(item) !== null && !savedIds.has(item.id))
-    .map((item) => String(item.id)).join(","), [items, savedIds]);
+  const loadedRef = useRef<Loaded<T> | null>(null);
+  const pending = useMemo(() => items.filter((item) => source.subject(item) !== null && !savedIds.has(item.id)), [source, items, savedIds]);
+  const key = pending.map((item) => String(item.id)).join(",");
   const keyRef = useRef(key);
-  useEffect(() => { keyRef.current = key; }, [key]);
+  const pendingRef = useRef(pending);
+  useEffect(() => { keyRef.current = key; pendingRef.current = pending; }, [key, pending]);
 
   const load = useCallback(async () => {
     const request = ++requestRef.current;
@@ -43,7 +55,7 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
     coveredRef.current = new Set(keyRef.current.split(","));
     readingRef.current = true;
     setLoading(true);
-    const reviews = await readAttendanceReviews(lang);
+    const reviews = await source.read(lang, pendingRef.current.flatMap((item) => source.subject(item) ?? []));
     // A later read, another user or a closed screen owns the state now.
     if (request !== requestRef.current) return;
     readingRef.current = false;
@@ -51,7 +63,7 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
     const next = { userKey, at: Date.now(), reviews: readCachedUserKey() === userKey ? reviews : null };
     loadedRef.current = next;
     setLoaded(next);
-  }, [lang]);
+  }, [source, lang]);
 
   useEffect(() => () => { requestRef.current += 1; }, []);
 
@@ -76,7 +88,7 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
     setBusyId(item.id);
     setMessage(null);
     const userKey = readCachedUserKey();
-    const t = attendanceReviewText[lang];
+    const t = source.text[lang];
     try {
       const outcome = await action();
       if (readCachedUserKey() !== userKey) return;
@@ -96,7 +108,7 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
       busyRef.current = false;
       setBusyId(null);
     }
-  }, [lang, load]);
+  }, [source, lang, load]);
 
   const reload = useCallback(() => { if (keyRef.current && !busyRef.current) void load(); }, [load]);
   return { loaded, loading, busyId, message, savedIds, run, reload };
@@ -105,6 +117,7 @@ export function useAttendanceReviews(items: NotificationItem[], tick: number, la
 export function AttendanceReviewPanel({ item, lang, state }: {
   item: NotificationItem; lang: Lang; state: ReturnType<typeof useAttendanceReviews>;
 }) {
+  const styles = reviewStyles;
   const t = attendanceReviewText[lang];
   const subject = reviewSubject(item);
   if (subject === null) return null;
@@ -170,7 +183,7 @@ export function AttendanceReviewPanel({ item, lang, state }: {
   </>);
 }
 
-const styles = {
+export const reviewStyles = {
   panel: { flexBasis: "100%", minWidth: 0, display: "grid", gap: 6, padding: "6px 6px 4px 0", borderTop: "1px solid #f1f5f9" },
   columns: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 8 },
   // Rows line up across both columns also when one label wraps (long Vietnamese, 320px).

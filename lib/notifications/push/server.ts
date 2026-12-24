@@ -30,8 +30,9 @@ import { isRetiredNotification, isSalesWorkNotification, isWorkNotification, SUP
 //      re-claimed by the same claim RPC with no event filter: one round, scheduled via after() from
 //      the bell's unread-count request (instance throttle 60 s) and passed through a DB-wide gate
 //      (one scan per 60 s for all instances; an empty queue costs two index probes and no write).
-//      Retries progress only while someone has the app open; otherwise rows expire with their 1 hour
-//      TTL. Deliberate: no new cron in 01-B.
+//      10E: the existing work crons (lib/notifications/work.ts) run the same single round after their own
+//      work. Outside those hours retries still progress only while someone has the app open; otherwise
+//      rows expire with their 1 hour TTL. No cron of its own.
 //
 // Inherent duplicate (documented, not preventable): the push service accepted but the report was
 // lost (process died / report RPC failed) or a send passed its 12 s bound and was still accepted.
@@ -51,6 +52,13 @@ export const PUSH_LIMITS = {
   sendDeadlineMs: 12_000,
   /** A claim older than this is released without sending (defense in depth). */
   maxClaimAgeMs: 20_000,
+  /**
+   * The check right before a send (one RPC). 600 ms until 10E: production answers took 156 ms on average but up
+   * to 1.1 s, so a slow moment turned a deliverable push into a waiting retry. Asked at most twice; nothing
+   * has been sent at that point, so a second question cannot cause a duplicate.
+   */
+  checkTimeoutMs: 1_500,
+  checkAttempts: 2,
   /** Never send with less TTL left than this. */
   minTtlMs: 5_000,
   /** One event dispatch: hard upper bound on its total run time (see roundWorstMs) and rounds. */
@@ -194,6 +202,15 @@ async function report(item: Claimed, result: PushReport) {
 
 const SEND_DEADLINE = Symbol("send_deadline");
 
+/** Read-only check; asked once more only when no answer arrived (timeout, connection), never after an answer. */
+async function checkBeforeSend(rpc: string, item: Claimed): Promise<RpcOutcome> {
+  let outcome: RpcOutcome = { kind: "failed" };
+  for (let attempt = 0; attempt < PUSH_LIMITS.checkAttempts && outcome.kind === "failed"; attempt += 1) {
+    outcome = await callPushRpc(rpc, { p_delivery_id: item.deliveryId, p_claim_token: item.claimToken }, PUSH_LIMITS.checkTimeoutMs);
+  }
+  return outcome;
+}
+
 async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushConfig>, { ok: true }>, now: () => number): Promise<PushReport> {
   if (isRetiredNotification(item.typeCode)) {
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "type_retired" };
@@ -201,6 +218,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   if (!isAllowedPushEndpoint(item.endpoint)) {
     return { outcome: "failed", httpStatus: null, retryAfterSeconds: null, errorCode: "endpoint_rejected" };
   }
+  const checkStarted = now();
   const isLeave = item.typeCode === "attendance.leave_request_pending";
   const isInventoryProjection = item.typeCode === "ledger.inventory_projection_failed";
   const isSalesWork = isSalesWorkNotification(item.typeCode);
@@ -212,9 +230,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
     : isReserveWork ? { rpc: "notification_reserve_push_ready_v1", error: "reserve_send_unverified" }
     : isWork ? { rpc: "notification_work_push_ready_v1", error: "work_send_unverified" } : null;
   if (readiness && !item.checkDevicePreference) {
-    const check = await callPushRpc(readiness.rpc, {
-      p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
-    }, 600);
+    const check = await checkBeforeSend(readiness.rpc, item);
     if (check.kind !== "ok" || check.data.send !== true) {
       return {
         outcome: check.kind === "failed" ? "retry" : "failed",
@@ -223,9 +239,7 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
     }
   }
   if (item.checkDevicePreference) {
-    const check = await callPushRpc("notification_push_device_preference_ready_v1", {
-      p_delivery_id: item.deliveryId, p_claim_token: item.claimToken,
-    }, 600);
+    const check = await checkBeforeSend("notification_push_device_preference_ready_v1", item);
     if (check.kind !== "ok" || check.data.send !== true) {
       return {
         outcome: check.kind === "ok" ? "failed" : "retry",
@@ -246,7 +260,8 @@ async function sendOne(item: Claimed, config: Extract<ReturnType<typeof getPushC
   const payload = buildPushPayload({ notificationId: item.notificationId, typeCode: item.typeCode, lang: item.lang, openCount: item.openCount });
   return sendBounded(item, payload, {
     ttlSeconds: Math.floor(remainingMs / 1000), topic: pushTopic(item.notificationId), urgency: item.severity === "urgent" ? "high" : "normal",
-    deadlineMs: PUSH_LIMITS.sendDeadlineMs - (readiness || item.checkDevicePreference ? 650 : 0),
+    // The check and the send share the one 12 s bound: a slow check shortens the send, never the round.
+    deadlineMs: Math.max(1_000, PUSH_LIMITS.sendDeadlineMs - Math.max(0, now() - checkStarted) - 50),
   }, config);
 }
 
@@ -321,7 +336,8 @@ export type DispatchSummary =
   | { status: "disabled"; reason: string }
   | { status: "not_installed" | "failed" }
   | { status: "ok"; rounds: number; claimed: number; skipped: number; accepted: number; retry: number; gone: number;
-      failed: number; expired: number; unreported: number; throttled: boolean };
+      failed: number; expired: number; unreported: number; throttled: boolean;
+      /** Failure codes of this dispatch and how often (codes only). */ errors: Record<string, number> };
 
 /**
  * Claims and sends due deliveries in just-in-time rounds: one event (after creation, within the
@@ -333,7 +349,7 @@ export async function dispatchPushDeliveries(options: { notificationId: number |
   const now = options.now ?? Date.now;
   const started = now();
   const summary = { status: "ok" as const, rounds: 0, claimed: 0, skipped: 0, accepted: 0, retry: 0, gone: 0, failed: 0,
-    expired: 0, unreported: 0, throttled: false };
+    expired: 0, unreported: 0, throttled: false, errors: {} as Record<string, number> };
   const maxRounds = options.notificationId === null || options.singleRound ? 1 : PUSH_LIMITS.dispatchMaxRounds;
   // A round starts only if its worst case still ends inside the budget: the budget is a hard bound.
   while (summary.rounds < maxRounds && now() - started + PUSH_LIMITS.roundWorstMs <= PUSH_LIMITS.dispatchBudgetMs) {
@@ -355,6 +371,7 @@ export async function dispatchPushDeliveries(options: { notificationId: number |
     await Promise.all(items.map(async (item) => {
       const result = await sendOne(item, config, now);
       summary[result.outcome] += 1;
+      if (result.errorCode) summary.errors[result.errorCode] = (summary.errors[result.errorCode] ?? 0) + 1;
       const recorded = await report(item, result);
       if (recorded.kind !== "ok" || recorded.data.status !== "ok") summary.unreported += 1;
     }));
