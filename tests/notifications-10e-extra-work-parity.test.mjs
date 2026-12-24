@@ -64,6 +64,34 @@ test('boundaries: 29/30/31 minutes, seconds, before/after the shift, midnight an
   assert.equal(payroll.has(90), false);
 });
 
+test('first-month policy: pending, wrong, rehired, moved hire date and normal months give the payroll result; corrections restore it', async () => {
+  const db = await extraWorkFixture(); const api = payrollApi(db);
+  const add = async (user, { hire = '2026-11-10', policy = '2026-11-10', status = 'active', first = user, basis = 'minute', from = '2026-11-01', end = null }) => {
+    await db.query(`insert into public.users(id,role,is_active,name,username,hire_date,termination_date) values($1,'staff',true,$2,$2,$3,$4)`, [user, `QA ${user}`, hire, end]);
+    await db.query(`insert into public.payroll_contract_versions(id,user_id,pay_type,calculation_basis,base_salary,effective_from) values($1,$1,'monthly',$2,9100000,$3)`, [user, basis, from]);
+    await db.query(`insert into public.employee_work_schedule_versions(id,user_id,start_time,end_time,effective_from) values($1,$1,'18:00','23:00','2026-01-01')`, [user]);
+    if (policy) await db.query(`insert into public.payroll_first_month_policies(user_id,hire_date,first_contract_id,status,created_by) values($1,$2,$3,$4,2)`, [user, policy, status === 'active' ? first : null, status]);
+    for (const [i, date] of ['2026-11-20', '2026-12-10'].entries()) await db.query(`insert into public.attendance_records(id,user_id,work_date,status,check_in_at,check_out_at) values($1,$2,$3,'done',$4,$5)`, [user * 10 + i, user, date, at(date, '18:00'), at(date, '23:45')]);
+  };
+  await add(401, { policy: null });                                    // no policy: both months
+  await add(402, { status: 'pending' });                               // unconfirmed: only the next month
+  await add(403, {});                                                  // confirmed, but the contract is not the fixed one: only the next month
+  await add(404, { basis: 'fixed_monthly' });                          // confirmed and normal: fixed salary, never
+  await add(405, { hire: '2026-12-01' });                              // hire date moved to another month: neither month
+  await add(406, { hire: '2026-11-12' });                              // moved inside the month: only the next month
+  await add(407, {}); await db.query(`insert into public.employee_level_audit_logs(user_id,action) values(407,'level_reset_on_rehire')`);
+  await add(408, { end: '2026-12-15' });
+  const open = async () => (await compare(db, api, ['2026-11', '2026-12'])).sql.filter(r => r.state === 'open').map(r => r.id);
+  const next = [4021, 4031, 4061, 4071, 4081];
+  assert.deepEqual(await open(), [4010, 4011, ...next]);
+  // The hire date is put back: payroll finds the extra work of December again, and so does the notification.
+  await db.exec(`update public.users set hire_date='2026-11-10' where id in (405,406)`);
+  assert.deepEqual(await open(), [4010, 4011, ...[...next, 4051].sort()]);
+  // Confirmed later with the fixed contract: normal, but fixed.
+  await db.exec(`update public.payroll_contract_versions set calculation_basis='fixed_monthly' where id=402; update public.payroll_first_month_policies set status='active',first_contract_id=402 where user_id=402`);
+  assert.deepEqual(await open(), [4010, 4011, 4031, 4051, 4061, 4071, 4081]);
+});
+
 test('seeded matrix: contracts, schedules, levels, hours, employment and decisions give the payroll result', async () => {
   const db = await extraWorkFixture(); const api = payrollApi(db);
   let seed = 20261224; const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -93,6 +121,9 @@ test('seeded matrix: contracts, schedules, levels, hours, employment and decisio
     await schedule('2026-01-01', move, 1); if (move) await schedule(move, null, 2);
     if (rnd() < 0.5) await db.query(`insert into public.employee_level_program_versions(id,user_id,enabled,effective_from,effective_to,base_date,base_date_mode,salary_raise_enabled,revision) values($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [++version, u, rnd() < 0.8, pick(['2026-09-01', '2026-11-12']), pick([null, '2026-12-15']), ...pick([[null, null], ['2025-06-20', 'hire_date'], ['2025-06-01', 'hire_month'], ['2025-06-01', 'override_month'], ['2025-06-20', 'override']]), rnd() < 0.8, 1]);
+    // Every third one has a first-month policy: pending or active, for the real or another hire date.
+    if (u % 3 === 0) { const active = u % 2 === 0; await db.query(`insert into public.payroll_first_month_policies(user_id,hire_date,first_contract_id,status,created_by)
+      select id,coalesce(case when $2 then greatest(hire_date,date '2026-08-01') end,'2026-11-05'),case when $3 then (select min(c.id) from public.payroll_contract_versions c where c.user_id=$1) end,case when $3 then 'active' else 'pending' end,2 from public.users where id=$1`, [u, u % 4 < 2, active]); }
     for (const month of months) for (const day of [2, 6, 9, 13, 16, 20]) {
       const date = `${month}-${pad(day)}`; const start = 15 * 60 + Math.floor(rnd() * 240); const out = 22 * 60 + Math.floor(rnd() * 360);
       inserts.push([++record, u, date, pick(['done', 'done', 'done', 'done', 'late', 'leave', 'unauthorized_absence']), new Date(Date.parse(at(date, '0:0')) + start * 60_000 + Math.floor(rnd() * 60_000)).toISOString(),

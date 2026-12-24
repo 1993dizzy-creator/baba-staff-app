@@ -13,6 +13,7 @@ import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION 
 const read = file => readFileSync('supabase/migrations/' + file, 'utf8').replaceAll('\r', '');
 export const EXTRA_WORK_MIGRATION = read('20261224065000_payroll_extra_work_review_notification.sql');
 export const FIRST_ERROR_MIGRATION = read('20261224065500_notification_push_first_error.sql');
+const firstMonth = read('20261114124930_new_fixed_employee_first_month_proration.sql');
 const settings = read('202607190001_create_store_settings_foundation.sql');
 const fn = name => settings.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\$\\$;`))[0];
 
@@ -52,6 +53,11 @@ export async function extraWorkFixture({ Database, migrate = true } = {}) {
     insert into public.store_setting_versions(id,business_day_cutoff_time,effective_from_business_date,state,revision) values(31,'03:00','2026-01-01','active',5);
     insert into public.store_attendance_policies(setting_version_id,early_leave_grace_minutes,late_grace_minutes) values(31,60,0);
     insert into public.store_business_hours(setting_version_id,weekday,is_closed,open_time,close_time) select 31,n,false,'16:00','01:00' from generate_series(0,6) n;`);
+  // The real first-month policy table and read function (the payment and contract functions around them are not needed here).
+  await db.exec(`create table if not exists public.employee_level_audit_logs(id bigint generated always as identity primary key, user_id bigint, action text, created_at timestamptz default now());
+    ${firstMonth.match(/create table public\.payroll_first_month_policies \([\s\S]*?\n\);/)[0]}
+    ${firstMonth.match(/create function public\.payroll_first_month_policies_v1\([\s\S]*?\$\$;/)[0]}
+    grant execute on function public.payroll_first_month_policies_v1(bigint[]) to service_role;`);
   await db.exec(fn('store_business_date_v1')); await db.exec(fn('store_business_date_for_timestamp_v1'));
   for (const name of ['20260909064418_add_part_time_extra_work_decisions', '20260909064505_tighten_part_time_extra_work_privileges',
     '20260909064732_add_part_time_extra_work_decision_rpcs', '20260912070744_fix_extra_work_after_schedule_compatibility',
@@ -143,8 +149,6 @@ export function payrollApi(db) {
     ['./push/server.ts', { dispatchPushDeliveries: async () => {}, PUSH_LIMITS: { roundWorstMs: 22000 } }],
     ['@/lib/auth/server-auth', { getAuthenticatedActor: async () => ({ ok: true, actor: { id: hooks.actorId, role: hooks.role } }) }],
     ['@/lib/store-settings/holidays-server', { loadPayrollHolidayPremiumPoliciesForMonth: async () => [] }],
-    ['./first-month-proration-server', { loadFirstMonthPolicies: async () => new Map() }],
-    ['@/lib/payroll/first-month-proration-server', { loadFirstMonthPolicies: async () => new Map() }],
   ]);
   // The whole payroll overview (tax, bonus, payments) is not under test: its extra work is this same snapshot.
   stubs.set('@/lib/payroll/overview-server', { loadPayrollOverview: async month => ({ employees: (await monthly.loadPayrollMonthSnapshot(month,

@@ -18,6 +18,7 @@ test('extra work decisions on real PostgreSQL', { timeout: 170_000 }, async t =>
     class Database { exec(sql) { return admin.query(sql); } query(sql, args) { return admin.query(sql, args); } }
     await extraWorkFixture({ Database });
     await admin.query(`insert into public.users(id,role,is_active,name,username,hire_date) select g,'staff',true,'QA '||g,'qa'||g,'2026-09-20' from generate_series(301,340) g;
+      insert into public.users(id,role,is_active,name,username,hire_date) select g,'staff',true,'QV '||g,'qv'||g,'2026-09-20' from generate_series(1000,1039) g;
       insert into public.payroll_contract_versions(id,user_id,pay_type,base_salary,effective_from) select g,g,'hourly',35000,'2026-01-01' from generate_series(301,340) g;
       insert into public.employee_work_schedule_versions(id,user_id,start_time,end_time,effective_from) select g,g,'18:00','23:00','2026-01-01' from generate_series(301,340) g;`);
     const one = async (sql, args) => (await admin.query(sql, args)).rows[0];
@@ -66,7 +67,7 @@ test('extra work decisions on real PostgreSQL', { timeout: 170_000 }, async t =>
       await c.query('begin'); await c.query(later);
       const pending = decide(a, x, 'approved', 2).then(r => r.status, e => e.message);
       await waiting(); await c.query('commit');
-      assert.match(await pending, /PAYROLL_EXTRA_WORK_STALE_SOURCE/); assert.deepEqual(await active(200), []);
+      assert.equal(await pending, 'changed'); assert.deepEqual(await active(200), []);
       const y = await candidate(200);
       await a.query('begin'); assert.equal((await decide(a, y, 'approved', 2)).status, 'created');
       const correction = c.query(later); await waiting(); await a.query('commit'); await correction;
@@ -81,6 +82,44 @@ test('extra work decisions on real PostgreSQL', { timeout: 170_000 }, async t =>
       const pending = decide(a, x, 'approved', 2).then(r => r.status, e => e.message);
       await waiting(); await c.query('commit');
       assert.match(await pending, /PAID/); assert.deepEqual(await active(201), []);
+    });
+
+    await t.test('eligibility changed while the decision waits: refused, nothing saved', async () => {
+      const cases = [`update public.attendance_records set status='leave' where id=$r`, `update public.users set termination_date='2026-10-01' where id=$u`,
+        `update public.users set hire_date=current_date+3 where id=$u`, `select pg_advisory_xact_lock($u); update public.payroll_contract_versions set calculation_basis='fixed_monthly' where user_id=$u`,
+        `select pg_advisory_xact_lock(-$u::bigint); update public.employee_work_schedule_versions set end_time='23:40' where user_id=$u`];
+      for (const [i, change] of cases.entries()) {
+        const id = 210 + i, user = 325 + i; await add(id, user); const x = await candidate(id);
+        await c.query('begin'); await c.query(change.replaceAll('$r', id).replaceAll('$u', user));
+        const pending = decide(a, x, i % 2 ? 'approved' : 'rejected', 2).then(r => r.status, e => e.message);
+        await waiting(); await c.query('commit');
+        assert.equal(await pending, 'changed', change); assert.deepEqual(await active(id), []);
+      }
+    });
+
+    await t.test('the other order: an employee change waits for the decision, then its mark is there', async () => {
+      await add(220, 331); const x = await candidate(220);
+      await a.query('begin'); assert.equal((await decide(a, x, 'approved', 2)).status, 'created');
+      const change = c.query('update public.users set hire_date=current_date+3 where id=331'); await waiting(); await a.query('commit'); await change;
+      assert.equal((await active(220)).length, 1); assert.equal((await one('select state from notification_private.extra_work_eval(220)')).state, 'clear');
+    });
+
+    await t.test('a writer that already holds the payroll lock never loses to a card: the card gives way, no deadlock', async () => {
+      await add(221, 332); const x = await candidate(221);
+      await c.query('begin'); await c.query('select pg_advisory_xact_lock(82119,332)');
+      const pending = decide(a, x, 'approved', 2).then(r => r.status, e => e.code);
+      await waiting(); await c.query(`update public.attendance_records set status='leave' where id=221`); await c.query('commit');
+      assert.equal(await pending, '55P03'); assert.deepEqual(await active(221), []);
+    });
+
+    await t.test('a change committed after a check that did not see it is still found', async () => {
+      await add(222, 333); await admin.query(`update public.payroll_contract_versions set calculation_basis='fixed_monthly' where user_id=333`);
+      const sync = async () => (await rpc(a, 'notification_work_sync_v1', { p_type: TYPE, p_subject: 222 })).results[0].status;
+      assert.equal(await sync(), 'obsolete');
+      await c.query('begin'); await c.query(`update public.payroll_contract_versions set calculation_basis='minute' where user_id=333`);
+      assert.equal(await sync(), 'obsolete', 'not visible yet'); await c.query('commit');
+      const found = (await rpc(a, 'notification_work_candidates_v1', { p_limit: 50, p_force: true, p_types: [TYPE], p_lease: null })).items;
+      assert.ok(found.some(i => Number(i.subject) === 222)); assert.equal(await sync(), 'disabled', 'found; the type is still OFF');
     });
 
     await t.test('cost of one candidate request beside 19,000 records: OFF adds next to nothing, ON stays bounded', async () => {
@@ -101,6 +140,8 @@ test('extra work decisions on real PostgreSQL', { timeout: 170_000 }, async t =>
       await admin.query(`update notification_private.policies set enabled=true,updated_at=now()-interval '9 days' where type_code='${TYPE}';
         update notification_private.work_runtime set installed_at=now()-interval '10 days'`);
       const on = await measure([...attendance, TYPE]);
+      const started = performance.now(); await admin.query('update public.users set level_program_enabled=false where id=1005'); const edit = performance.now() - started;
+      t.diagnostic(`employee edit with its marks: ${edit.toFixed(1)} ms`);
       const evaluation = (await one('explain (analyze,format json) select * from notification_private.extra_work_eval(200)'))['QUERY PLAN'][0]['Execution Time'];
       t.diagnostic(`candidates ms: without ${without.ms.toFixed(1)}, OFF ${off.ms.toFixed(1)}, ON ${on.ms.toFixed(1)} (${on.n} items); one eval ${evaluation} ms`);
       assert.ok(off.ms < without.ms + 20 && on.ms < 150 && on.n <= 20 && evaluation < 50);

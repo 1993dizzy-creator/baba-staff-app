@@ -207,6 +207,82 @@ test('discovery: finished days once, later versions, no notification for a runni
   assert.deepEqual(await s.one('select area_code a,requires_occurred_at o from notification_private.type_push_areas where type_code=$1', [TYPE]), { a: 'PAYROLL', o: true });
 });
 
+test('a first-month policy month never opens; a corrected hire date does, from the correction', async () => {
+  const s = await setup();
+  await s.db.query(`update public.users set hire_date=$1 where id in (301,302)`, [s.day]);
+  await s.db.query(`insert into public.payroll_first_month_policies(user_id,hire_date,created_by) values(301,$1,2),(302,date_trunc('month',$1::date)-interval '1 month',2)`, [s.day]);
+  await s.db.exec('delete from notification_private.work_marks');
+  const [a, b] = [await s.add(301, 45), await s.add(302, 45)];
+  for (const r of [a, b]) { assert.equal((await s.sync(r)).status, 'obsolete'); assert.deepEqual(await s.state(r), []); assert.equal(await s.card(r), null); }
+  await s.db.query(`update public.users set hire_date=(date_trunc('month',$1::date)-interval '1 month')::date where id=302`, [s.day]);
+  assert.deepEqual((await s.sweep()).items.map(i => Number(i.subject)), [b]);
+  assert.equal((await s.sync(b)).status, 'created'); assert.equal((await s.sync(a)).status, 'obsolete');
+});
+
+test('changes without a new version or a changed record are found: contract correction, employee, level, cancelled payment', async () => {
+  const s = await setup();
+  const open = async (change, record) => {
+    await s.db.exec(change); assert.ok((await s.sweep()).items.some(i => Number(i.subject) === record), change);
+    assert.equal((await s.sync(record)).status, 'created', change); assert.equal((await s.sync(record)).status, 'observed');
+  };
+  const gone = async (change, record) => { await s.db.exec(change); await s.sync(record); assert.equal((await s.state(record)).at(-1), 'resolved', change); };
+  const r = await s.add(301, 45); await s.db.exec(`update public.payroll_contract_versions set calculation_basis='fixed_monthly' where user_id=301`);
+  assert.equal((await s.sync(r)).status, 'obsolete'); assert.deepEqual((await s.sweep()).items, [], 'checked once, not asked again');
+  // Same row, same revision, same created_at.
+  await open(`update public.payroll_contract_versions set calculation_basis='minute' where user_id=301`, r);
+  for (const [off, on] of [[`payroll_eligible_override=false`, `payroll_eligible_override=null`], [`termination_date='2026-10-01'`, `termination_date=null`], [`hire_date=current_date+5`, `hire_date='2026-09-20'`], [`is_system_account=true`, `is_system_account=false`]]) {
+    await gone(`update public.users set ${off} where id=301`, r); await open(`update public.users set ${on} where id=301`, r);
+  }
+  const month = s.day.slice(0, 7);
+  await s.db.exec(`insert into public.payroll_payment_batches values(1,'${month}-01')`);
+  await gone(`insert into public.payroll_employee_payments values(1,1,301,'paid','{}')`, r);
+  await open(`update public.payroll_employee_payments set payment_status='unpaid' where id=1`, r);
+  // A decided record whose rate changes in place: the decision is stale.
+  assert.equal((await s.decide(await s.card(r))).ok, true);
+  await open(`update public.payroll_contract_versions set base_salary=36000 where user_id=301`, r);
+  // A level version for the day.
+  assert.equal((await s.decide(await s.card(r))).ok, true);
+  await open(`insert into public.employee_level_program_versions(id,user_id,enabled,effective_from,base_date,base_date_mode,revision,created_at) values(1,301,true,'2026-10-01','2025-01-01','hire_month',1,now()-interval '3 minutes')`, r);
+  // Unrelated edits leave nothing; a version for later days touches no finished day.
+  await s.db.exec(`delete from notification_private.work_marks; update public.users set name='QA Renamed',part='kitchen' where id=301; update public.payroll_contract_versions set rounding_mode=rounding_mode where user_id=301;
+    update public.employee_work_schedule_versions set effective_to=current_date+9 where user_id=301; insert into public.employee_work_schedule_versions(id,user_id,start_time,end_time,effective_from,revision) values(990,301,'17:00','23:00',current_date+9,2)`);
+  assert.equal((await s.one('select count(*)::int n from notification_private.work_marks')).n, 0);
+});
+
+test('an employee change never brings back work from before the type was on', async () => {
+  const s = await setup({ enabled: false });
+  const old = await s.add(301, 45, await s.before(3)); await s.db.exec('delete from notification_private.work_marks');   // never checked: from before the installation
+  await s.db.query(`update notification_private.policies set enabled=true,updated_at=now() where type_code=$1`, [TYPE]);
+  await s.db.exec(`update public.users set level_program_enabled=false where id=301; update public.payroll_contract_versions set base_salary=36000 where user_id=301`);
+  assert.deepEqual((await s.sweep()).items, []); assert.deepEqual(await s.state(old), []);
+});
+
+test('eligibility lost after the card was shown: refused in the database, no decision, no audit, notification untouched', async () => {
+  const s = await setup();
+  const month = s.day.slice(0, 7);
+  const changes = [
+    [`update public.attendance_records set status='leave' where id=$r`, `update public.attendance_records set status='done' where id=$r`],
+    [`update public.attendance_records set status='unauthorized_absence' where id=$r`, `update public.attendance_records set status='done' where id=$r`],
+    [`update public.users set payroll_eligible_override=false where id=301`, `update public.users set payroll_eligible_override=null where id=301`],
+    [`update public.users set termination_date='2026-10-01' where id=301`, `update public.users set termination_date=null where id=301`],
+    [`update public.users set is_system_account=true where id=301`, `update public.users set is_system_account=false where id=301`],
+    [`insert into public.payroll_first_month_policies(user_id,hire_date,created_by) values(301,'${month}-01',2)`, `delete from public.payroll_first_month_policies`],
+    [`insert into public.payroll_contract_versions(id,user_id,pay_type,calculation_basis,base_salary,effective_from) values(77,301,'monthly','fixed_monthly',9000000,'${month}-01')`, `delete from public.payroll_contract_versions where id=77`],
+  ];
+  const r = await s.add(301, 45); await s.sync(r);
+  for (const [change, back] of changes) for (const decision of ['approved', 'rejected']) {
+    const seen = await s.card(r); let reached = false;
+    // The server has already recalculated the candidate: only the database can still see the change.
+    s.api.hooks.rpc = async name => { if (name !== 'payroll_admin_set_extra_work_decision_checked_v1') return null; reached = true; s.api.hooks.rpc = null; await s.db.exec(change.replace('$r', r)); return null; };
+    const answer = await s.decide(seen, decision);
+    assert.deepEqual([reached, answer.http, answer.code], [true, 409, 'PAYROLL_EXTRA_WORK_STALE'], change);
+    assert.deepEqual(await s.decisions(r), [], change); assert.deepEqual(await s.state(r), ['open'], change);
+    assert.equal((await s.one(`select count(*)::int n from notification_private.work_marks where edge='clear' and type_code='payroll.extra_work_review'`)).n, 0, change);
+    await s.db.exec(back.replace('$r', r));
+  }
+  assert.equal((await s.decide(await s.card(r))).ok, true); assert.deepEqual(await s.state(r), ['resolved']);
+});
+
 test('a database without the migration: attendance alerts keep their sweep', async () => {
   const db = await extraWorkFixture({ migrate: false }); const hooks = { queries: [], rpc: null };
   const supabaseServer = client(db, hooks); const asked = [];
