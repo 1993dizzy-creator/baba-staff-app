@@ -2,6 +2,7 @@ import { BABA_TABLES } from "../sales/baba-table-catalog.ts";
 import type { ReservationPermissions } from "./types.ts";
 
 export const reservationTables = BABA_TABLES.map(t => ({ id: t.MapObjectID, name: t.MapObjectName, area: t.displayArea }));
+export const defaultReservationDurationMinutes = 150;
 export function permissions(role: string): ReservationPermissions {
   const view = ["owner", "master", "manager", "leader", "staff"].includes(role);
   const manage = ["owner", "master", "manager", "leader"].includes(role);

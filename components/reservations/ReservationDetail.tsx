@@ -1,19 +1,21 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Reservation, ReservationDetail as Detail, ReservationPermissions, ReservationTable } from "@/lib/reservations/types";
+import type { Reservation, ReservationDetail as Detail, ReservationPermissions, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import type { ReservationCopy } from "@/lib/text/reservations";
 import ReservationDialog from "./ReservationDialog";
-import { reservationRequest, ReservationRequestError, errorText, stamp } from "./client";
+import { reservationRequest, ReservationRequestError, errorText, stamp, tableReview } from "./client";
 import styles from "./reservations.module.css";
 
-export default function ReservationDetail({ id, t, lang, permissions: p, tables, partial, onClose, onEdit, onChanged, onUnauthorized }: {
+export default function ReservationDetail({ id, t, lang, permissions: p, tables, partial, initialReview, onClose, onEdit, onChanged, onUnauthorized }: {
   id: number; t: ReservationCopy; lang: "ko" | "vi"; permissions: ReservationPermissions; tables: ReservationTable[]; partial: boolean;
+  initialReview?: ReservationTableReview;
   onClose: () => void; onEdit: (r: Reservation) => void; onChanged: () => void; onUnauthorized: () => void;
 }) {
   const [data, setData] = useState<Detail | null>(null), [error, setError] = useState("");
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false);
   const [showPartial, setShowPartial] = useState(partial);
-  const [reason, setReason] = useState(""), [table, setTable] = useState("");
+  const [reason, setReason] = useState(""), [table, setTable] = useState(initialReview?.tableId ?? "");
+  const [review, setReview] = useState(initialReview ?? null);
   const lock = useRef(false), request = useRef<AbortController | null>(null);
   const reload = useCallback(async (reveal = false) => {
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -31,12 +33,17 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   async function mutate(path: string, body: Record<string, unknown>, method = "POST") {
     if (!data || lock.current) return;
     lock.current = true; setBusy(true); setError("");
+    setReview(null);
     try {
       await reservationRequest(`/${id}${path}`, { method, body: JSON.stringify({ expectedVersion: data.reservation.version, ...body }) });
       setReason(""); setTable(""); onChanged(); await reload();
     } catch (e) {
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized();
-      else { setError(errorText(e, t)); if (e instanceof ReservationRequestError && e.status === 409) { onChanged(); await reload(); } }
+      else {
+        const nextReview = typeof body.tableId === "string" ? tableReview(e, body.tableId) : null;
+        if (nextReview) setReview(nextReview);
+        else { setError(errorText(e, t)); if (e instanceof ReservationRequestError && e.status === 409) { onChanged(); await reload(); } }
+      }
     } finally { lock.current = false; setBusy(false); }
   }
   const r = data?.reservation;
@@ -66,9 +73,22 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
         <div className={styles.chips}>{r.tables.length ? r.tables.map(l => <span key={l.linkId} className={styles.chip}>{tableName(l.tableId)}
           {p.manage ? <button disabled={busy || loading} aria-label={`${t.release} ${tableName(l.tableId)}`} onClick={() => void mutate("/tables", { linkId: l.linkId, reason }, "DELETE")}>{t.release}</button> : null}</span>) : t.noTable}</div>
         {p.manage && ["pending", "confirmed", "arrived"].includes(r.status) ? <div className={styles.assignRow}>
-          <label>{t.table}<select aria-label={t.table} value={table} onChange={e => setTable(e.target.value)} disabled={busy || loading}>
+          <label>{t.table}<select aria-label={t.table} value={table} onChange={e => { setTable(e.target.value); setReview(null); }} disabled={busy || loading}>
             <option value="">{t.noTable}</option>{tables.filter(v => !r.tables.some(l => l.tableId === v.id)).map(v => <option key={v.id} value={v.id}>{v.area === "bar" ? t.bar : v.area === "floor1" ? t.floor1 : t.floor2} · {v.name}</option>)}</select></label>
-          <button disabled={!table || busy || loading} onClick={() => void mutate("/tables", { tableId: table })}>{t.assign}</button></div> : null}
+          <button disabled={!table || busy || loading || !!review} onClick={() => void mutate("/tables", { tableId: table })}>{t.assign}</button></div> : null}
+        {p.manage && review && review.tableId === table && ["pending", "confirmed", "arrived"].includes(r.status)
+          ? <div className={styles.notice}>
+            <strong>{t.overlapNotice} · {tableName(review.tableId)}</strong>
+            <ul>{review.conflicts.map(conflict => <li key={conflict.reservationId}>
+              #{conflict.reservationId} · {stamp(conflict.from, lang)} → {stamp(conflict.to, lang)} · {t.states[conflict.status]}
+            </li>)}</ul>
+            <div className={styles.actions}>
+              <button type="button" disabled={busy || loading} onClick={() => { setReview(null); setTable(""); }}>{t.cancel}</button>
+              <button type="button" disabled={busy || loading} onClick={() => void mutate("/tables", { tableId: table, reviewToken: review.token })}>
+                {t.overlapConfirm}
+              </button>
+            </div>
+          </div> : null}
       </section>
       <section className={styles.section}><h3>{t.status}</h3>
         {p.manage && ["pending", "confirmed", "arrived"].includes(r.status) ? <label>{t.reason}<textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} /></label> : null}

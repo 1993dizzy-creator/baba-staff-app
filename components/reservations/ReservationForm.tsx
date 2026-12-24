@@ -1,16 +1,16 @@
 "use client";
 import { useRef, useState } from "react";
-import type { Reservation, ReservationTable } from "@/lib/reservations/types";
-import { localVisit, visitParts } from "@/lib/reservations/policy";
+import type { Reservation, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
+import { defaultReservationDurationMinutes, localVisit, visitParts } from "@/lib/reservations/policy";
 import type { ReservationCandidate } from "@/lib/reservations/candidate";
 import type { ReservationCopy } from "@/lib/text/reservations";
-import { reservationRequest, errorText, ReservationRequestError } from "./client";
+import { reservationRequest, errorText, ReservationRequestError, tableReview } from "./client";
 import ReservationDialog from "./ReservationDialog";
 import styles from "./reservations.module.css";
 
 type EditorProps = {
   t: ReservationCopy; tables: ReservationTable[];
-  onSaved: (id: number, partial: boolean) => void; onUnauthorized: () => void;
+  onSaved: (id: number, partial: boolean, review?: ReservationTableReview) => void; onUnauthorized: () => void;
 } & ({ today: string; existing?: Reservation; onClose: () => void; inbox?: never }
   | { inbox: { id: number; fields: ReservationCandidate }; today?: never; existing?: never; onClose?: never });
 
@@ -31,7 +31,7 @@ export function ReservationEditor({ t, tables, today, existing, inbox, onClose, 
   const [name, setName] = useState(inbox?.fields.customerName ?? existing?.customerName ?? ""), [contact, setContact] = useState("");
   const [clearContact, setClearContact] = useState(false);
   const [party, setParty] = useState<number | "">(inbox ? inbox.fields.partySize ?? "" : existing?.partySize ?? 2);
-  const [duration, setDuration] = useState(existing?.durationMinutes ?? 120), [note, setNote] = useState(existing?.note ?? "");
+  const [duration, setDuration] = useState(existing?.durationMinutes ?? defaultReservationDurationMinutes), [note, setNote] = useState(existing?.note ?? "");
   const [area, setArea] = useState(""), [table, setTable] = useState("");
   const [error, setError] = useState("");
   const lock = useRef(false), requestKey = useRef<string | null>(null);
@@ -60,12 +60,13 @@ export function ReservationEditor({ t, tables, today, existing, inbox, onClose, 
           method: existing ? "PATCH" : "POST", body: JSON.stringify(payload),
         });
         let partial = false;
+        let review: ReservationTableReview | undefined;
         if (!existing && table) {
           try { await reservationRequest(`/${result.reservation.id}/tables`, { method: "POST",
             body: JSON.stringify({ expectedVersion: result.reservation.version, tableId: table }) }); }
-          catch (e) { if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized(); partial = true; }
+          catch (e) { if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized(); partial = true; review = tableReview(e, table) ?? undefined; }
         }
-        onSaved(result.reservation.id, partial);
+        onSaved(result.reservation.id, partial, review);
       } catch (e) {
         if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized();
         else setError(errorText(e, t));

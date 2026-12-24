@@ -4,7 +4,7 @@ import { getAuthenticatedActor } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { buildZaloInboxPlan, parseAllowedGroupIds } from "@/lib/zalo/webhook-poc";
-import { permissions, reservationTables, isId, isVersion, isTableId, isDateKey, dateRange } from "./policy.ts";
+import { defaultReservationDurationMinutes, permissions, reservationTables, isId, isVersion, isTableId, isDateKey, dateRange } from "./policy.ts";
 import { record, reservationDto, detailDto, inboxDto } from "./dto.ts";
 import { inboxStatuses, reservationStatuses } from "./types.ts";
 
@@ -14,7 +14,7 @@ export type ReservationAction = "list" | "create" | "detail" | "update" | "trans
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const reply = (data: unknown, status = 200) => NextResponse.json(data, { status, headers });
 class ApiError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly metadata: Record<string, number> = {}) { super(code); }
+  constructor(readonly status: number, readonly code: string, readonly metadata: Record<string, unknown> = {}) { super(code); }
 }
 const invalid = () => { throw new ApiError(400, "invalid_input"); };
 const assertId = (value: string | undefined) => {
@@ -62,6 +62,7 @@ function reservationInput(raw: Record<string, unknown>, create: boolean) {
   }
   if (create) {
     if (!uuid(raw.requestKey)) return invalid(); out.requestKey = raw.requestKey;
+    out.durationMinutes ??= defaultReservationDurationMinutes;
     if (raw.sourceInboxId != null) {
       if (!isId(raw.sourceInboxId)) return invalid(); out.sourceInboxId = raw.sourceInboxId;
     }
@@ -84,8 +85,19 @@ async function call(fn: string, args: Record<string, unknown>) {
     const code = String(result.status);
     const status = ({ forbidden: 403, not_found: 404, invalid_input: 400, reason_required: 400, invalid_source: 400,
       version_conflict: 409, table_conflict: 409, source_conflict: 409, invalid_transition: 409 } as Record<string, number>)[code];
-    const meta: Record<string, number> = {};
+    const meta: Record<string, unknown> = {};
     for (const key of ["currentVersion", "conflictReservationId", "reservationId"]) if (isId(result[key])) meta[key] = result[key];
+    if (code === "table_conflict" && typeof result.reviewToken === "string" && /^[a-f0-9]{64}$/.test(result.reviewToken)
+      && Array.isArray(result.conflicts) && result.conflicts.length > 0 && result.conflicts.length <= 20) {
+      const conflicts = result.conflicts.map(value => {
+        const row = record(value);
+        return isId(row.reservationId) && reservationStatuses.some(s => s === row.status)
+          && typeof row.from === "string" && Number.isFinite(Date.parse(row.from))
+          && typeof row.to === "string" && Number.isFinite(Date.parse(row.to))
+          ? { reservationId: row.reservationId, status: row.status, from: row.from, to: row.to } : null;
+      });
+      if (conflicts.every(Boolean)) { meta.reviewToken = result.reviewToken; meta.conflicts = conflicts; }
+    }
     if (status) throw new ApiError(status, code, meta);
     throw new ApiError(503, "unavailable");
   }
@@ -169,7 +181,10 @@ export async function reservationsApi(req: Request, context: ReservationContext 
         data = await call("reservation_transition_v1", { ...common, p_to_status: raw.toStatus, p_reason: raw.reason });
       } else if (action === "assign") {
         if (!isTableId(raw.tableId)) return invalid();
-        data = await call("reservation_link_table_v1", { ...common, p_table_id: raw.tableId });
+        if (raw.reviewToken !== undefined) {
+          if (typeof raw.reviewToken !== "string" || !/^[a-f0-9]{64}$/.test(raw.reviewToken)) return invalid();
+          data = await call("reservation_link_table_review_v1", { ...common, p_table_id: raw.tableId, p_review_token: raw.reviewToken });
+        } else data = await call("reservation_link_table_v1", { ...common, p_table_id: raw.tableId });
       } else {
         if (!isId(raw.linkId) || typeof raw.reason !== "string" || raw.reason.length > 200) return invalid();
         data = await call("reservation_release_table_v1", { ...common, p_link_id: raw.linkId, p_reason: raw.reason });

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { loadTs, authHarness, nextMock } from './helpers/sales-auth-harness.mjs';
 import { fixture, rpc, json, create, ingest, queryRows } from './helpers/reservation-hardening-fixture.mjs';
 import * as policy from '../lib/reservations/policy.ts';
@@ -13,6 +14,7 @@ const order={reservation_list_v1:['p_actor_user_id','p_business_date_from','p_bu
   reservation_create_v1:['p_actor_user_id','p_input'],reservation_update_v1:['p_actor_user_id','p_reservation_id','p_expected_version','p_input'],
   reservation_transition_v1:['p_actor_user_id','p_reservation_id','p_expected_version','p_to_status','p_reason'],
   reservation_link_table_v1:['p_actor_user_id','p_reservation_id','p_expected_version','p_table_id'],
+  reservation_link_table_review_v1:['p_actor_user_id','p_reservation_id','p_expected_version','p_table_id','p_review_token'],
   reservation_release_table_v1:['p_actor_user_id','p_reservation_id','p_expected_version','p_link_id','p_reason'],
   reservation_inbox_list_v1:['p_actor_user_id','p_statuses','p_business_date_from','p_business_date_to','p_limit'],
   reservation_inbox_get_v1:['p_actor_user_id','p_inbox_id'],reservation_inbox_dismiss_v1:['p_actor_user_id','p_inbox_id','p_note'],
@@ -38,6 +40,30 @@ function login(h,id,role) {h.h.setActor({id,role,is_active:true,app_login_enable
 const key=n=>`${String(n).padStart(8,'0')}-1111-4111-8111-111111111111`;
 const payload=extra=>({customerName:'SYNTHETIC PRIVATE NAME',customerContact:'SYNTHETIC PRIVATE CONTACT',note:'SYNTHETIC PRIVATE NOTE',
   partySize:4,durationMinutes:120,reservedAt:'2026-11-15T19:00:00+07:00',requestKey:key(1),...extra});
+
+test('create supplies the new default on the old DB and only a manager can acknowledge a current overlap',async()=>{
+  const old=process.env.BABA_SESSION_SECRET;process.env.BABA_SESSION_SECRET='offline-phase-two-session-secret-32-characters';
+  const db=await fixture();
+  try {
+    const h=harness(db);login(h,4,'leader');
+    const first=(await h.request('create',{body:payload({durationMinutes:undefined})})).body.reservation;
+    assert.equal(first.durationMinutes,150);
+    const tableId=policy.reservationTables[0].id;
+    assert.equal((await h.request('assign',{id:first.id,body:{expectedVersion:first.version,tableId}})).response.status,200);
+    const second=(await h.request('create',{body:payload({requestKey:key(11)})})).body.reservation;
+    const assign={expectedVersion:second.version,tableId};
+    assert.equal((await h.request('assign',{id:second.id,body:assign})).body.reviewToken,undefined);
+    await db.exec(readFileSync('supabase/migrations/20261224133143_reservation_duration_and_overlap_review.sql','utf8'));
+    const conflict=await h.request('assign',{id:second.id,body:assign});
+    assert.equal(conflict.response.status,409);
+    assert.match(conflict.body.reviewToken,/^[a-f0-9]{64}$/);
+    assert.deepEqual(Object.keys(conflict.body.conflicts[0]),['reservationId','status','from','to']);
+    login(h,5,'staff');
+    assert.equal((await h.request('assign',{id:second.id,body:{...assign,reviewToken:conflict.body.reviewToken}})).response.status,403);
+    login(h,4,'leader');
+    assert.equal((await h.request('assign',{id:second.id,body:{...assign,reviewToken:conflict.body.reviewToken}})).response.status,200);
+  } finally { await db.close(); if(old===undefined)delete process.env.BABA_SESSION_SECRET;else process.env.BABA_SESSION_SECRET=old; }
+});
 
 test('all five roles list/detail via signed session; Staff minimum DTO remains safe even if RPC includes unexpected private fields',async()=>{
   const old=process.env.BABA_SESSION_SECRET;process.env.BABA_SESSION_SECRET='offline-phase-two-session-secret-32-characters';

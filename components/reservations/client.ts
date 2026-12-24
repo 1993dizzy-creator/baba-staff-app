@@ -1,13 +1,20 @@
 import type { ReservationCopy } from "@/lib/text/reservations";
+import type { ReservationTableReview } from "@/lib/reservations/types";
 export class ReservationRequestError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly reservationId?: number) { super(code); }
+  constructor(readonly status: number, readonly code: string, readonly reservationId?: number,
+    readonly review?: Omit<ReservationTableReview, "tableId">) { super(code); }
+}
+export function tableReview(error: unknown, tableId: string): ReservationTableReview | null {
+  return error instanceof ReservationRequestError && error.review ? { ...error.review, tableId } : null;
 }
 export async function reservationRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch("/api/tables/reservations" + path, { ...init, cache: "no-store",
     signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
     headers: { "Content-Type": "application/json", ...init?.headers } });
   const body = await response.json().catch(() => null);
-  if (!response.ok || !body?.ok) throw new ReservationRequestError(response.status, body?.code ?? "unavailable", body?.reservationId);
+  if (!response.ok || !body?.ok) throw new ReservationRequestError(response.status, body?.code ?? "unavailable", body?.reservationId,
+    body?.code === "table_conflict" && typeof body.reviewToken === "string" && Array.isArray(body.conflicts)
+      ? { token: body.reviewToken, conflicts: body.conflicts } : undefined);
   return body as T;
 }
 export function errorText(error: unknown, t: ReservationCopy) {

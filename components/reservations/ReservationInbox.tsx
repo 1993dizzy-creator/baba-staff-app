@@ -1,7 +1,7 @@
 "use client";
 import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { InboxItem, InboxDetail, ReservationTable } from "@/lib/reservations/types";
+import type { InboxItem, InboxDetail, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import { inboxStatuses } from "@/lib/reservations/types";
 import { visibleZaloMessage, zaloInboxCandidate } from "@/lib/reservations/zalo-candidate";
 import type { ReservationCopy } from "@/lib/text/reservations";
@@ -16,7 +16,7 @@ const source = inboxSources.zalo;
 
 export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
   t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean;
-  tables: ReservationTable[]; onSaved: (id: number, partial: boolean) => void;
+  tables: ReservationTable[]; onSaved: (id: number, partial: boolean, review?: ReservationTableReview) => void;
   refreshKey: number; onReservation: (id: number) => void; onUnauthorized: () => void;
 }) {
   const [from, setFrom] = useState(today), [to, setTo] = useState(today), [status, setStatus] = useState("received");
@@ -120,7 +120,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
           ? t.inboxCandidateMissing : t.inboxCandidateVerify}</p>
         <ReservationEditor key={item.id} t={t} tables={tables} inbox={{ id: item.id, fields: candidate.fields }}
           busy={busy} setBusy={setBusy} onUnauthorized={onUnauthorized}
-          onSaved={(id, partial) => { closeDetail(); onSaved(id, partial); }} />
+          onSaved={(id, partial, review) => { closeDetail(); onSaved(id, partial, review); }} />
       </section> : null}
       {candidate && "review" in candidate && item.status === "received" && !item.piiPurged && !item.reservationIds.length
         ? <p className={styles.notice}>{t.inboxReviews[candidate.review]}</p> : null}

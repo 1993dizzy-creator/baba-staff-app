@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/language-context";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { monthWindow } from "@/lib/reservations/policy";
-import { reservationStatuses, type Reservation, type ReservationList } from "@/lib/reservations/types";
+import { reservationStatuses, type Reservation, type ReservationList, type ReservationTableReview } from "@/lib/reservations/types";
 import { reservationText } from "@/lib/text/reservations";
 import { tablesHomeText } from "@/lib/text/tables-home";
 import ReservationRows from "@/components/reservations/ReservationRows";
@@ -15,7 +15,7 @@ import { reservationRequest, ReservationRequestError, errorText } from "@/compon
 import styles from "@/components/reservations/reservations.module.css";
 import { useTablesReadContext } from "../TablesReadProvider";
 
-type Modal = { kind: "detail"; id: number; partial?: boolean } | { kind: "form"; existing?: Reservation };
+type Modal = { kind: "detail"; id: number; partial?: boolean; review?: ReservationTableReview } | { kind: "form"; existing?: Reservation };
 export default function ReservationsPage() {
   const { scope } = useTablesReadContext();
   return scope === null ? null : <ReservationsContent key={scope} />;
@@ -61,8 +61,8 @@ function ReservationsContent() {
     return load();
   };
   const select = (id: number) => setModal({ kind: "detail", id });
-  const saved = (id: number, partial: boolean) => {
-    setModal({ kind: "detail", id, partial }); setRefreshKey(v => v + 1); void refreshAfterChange();
+  const saved = (id: number, partial: boolean, review?: ReservationTableReview) => {
+    setModal({ kind: "detail", id, partial, review }); setRefreshKey(v => v + 1); void refreshAfterChange();
   };
   async function confirm(r: Reservation) {
     if (lock.current) return; lock.current = true; setBusy(true); setError("");
@@ -136,7 +136,7 @@ function ReservationsContent() {
     {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? "manual"} t={t} tables={data.tables} today={today}
       existing={modal.existing} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized} onSaved={saved} /> : null}
     {modal?.kind === "detail" && data ? <ReservationDetail key={modal.id} id={modal.id} t={t} lang={lang} tables={data.tables} permissions={data.permissions}
-      partial={modal.partial === true} onClose={() => setModal(null)} onEdit={existing => setModal({ kind: "form", existing })}
+      partial={modal.partial === true} initialReview={modal.review} onClose={() => setModal(null)} onEdit={existing => setModal({ kind: "form", existing })}
       onChanged={() => void refreshAfterChange()} onUnauthorized={unauthorized} /> : null}
   </main>;
 }

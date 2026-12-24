@@ -4,6 +4,10 @@ export const inboxStatuses = ["received", "quarantined", "linked", "dismissed"] 
 export type InboxStatus = typeof inboxStatuses[number];
 export type ReservationPermissions = { view: boolean; manage: boolean; inbox: boolean; reveal: boolean; confirm: boolean };
 export type ReservationTable = { id: string; name: string; area: string };
+export type ReservationTableReview = {
+  tableId: string; token: string;
+  conflicts: { reservationId: number; status: ReservationStatus; from: string; to: string }[];
+};
 export type Reservation = {
   id: number; status: ReservationStatus; partySize: number; reservedAt: string; businessDate: string;
   durationMinutes: number; version: number; confirmedBy: number | null; confirmedAt: string | null;
