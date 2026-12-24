@@ -276,6 +276,91 @@ for (const itemised of [false, true]) test(`FIX 1: after a confirmation (${itemi
   await stock(144, 0);
 });
 
+test('FIX-02: a run that was overtaken does not overwrite the newer observation', async () => {
+  const stored = () => one(db, `select id,dedupe_key,observation_count,body_ko,detail from notification_private.notifications where subject_id='${GIN}' and status='open'`);
+  const start = await stored();
+  // The older run has read the state; the newer one reads it, writes and finishes first.
+  let newer;
+  beforeRpc = async fn => {
+    if (fn !== 'notification_observe_open_v1' || newer) return;
+    newer = buildShortageNotification({ receiptId: GIN, businessDate: '2026-12-21', refNo: '2601008260', items: [gin(0.03)] });
+    assert.equal((await call(db, 'notification_observe_open_v1', start.id, POS, start.dedupe_key, start.observation_count,
+      { bodyKo: newer.bodyKo, bodyVi: newer.bodyVi, inventoryTargets: shortageTargets([gin(0.03)], 'BAR9') })).status, 'observed');
+  };
+  const summary = await run(GIN, [gin(0.04)], { status: 'superseded' });
+  beforeRpc = async () => {};
+  assert.deepEqual([summary.updateSuperseded, summary.updateFailed], [1, 0]);
+  const now = await stored();
+  assert.deepEqual([now.body_ko, now.detail.facts.items, now.observation_count], [newer.bodyKo, [[144, 0.041]], start.observation_count + 1]);
+  // What an overtaken run wanted to say is said by the next one.
+  await run(GIN, [gin(0.04)]);
+  assert.deepEqual((await stored()).detail.facts.items, [[144, 0.031]]);
+});
+
+test('FIX-02: a confirmation covers re-observations of its hold, never a recurrence before a late resolution', async () => {
+  const held = "inventory_deduction_shortage_detected_at=now()-interval '3 days',inventory_deduction_auto_eligible_at=now()-interval '3 days'";
+  const both = async () => { const center = await centerShows(GIN); assert.equal(Boolean(await shown(GIN)), center); return center; };
+  const applied = (at, status = 'applied') => db.exec(`insert into pos_inventory_deduction_receipts(id,receipt_id,status,applied_at) values (901,${GIN},'${status}',${at})`);
+  const same = () => run(GIN, [gin(0)], { status: 'same' });
+  const again = async () => { // this run's own preview saw every applied row
+    const row = (await one(db, `select to_jsonb(r) r from pos_sales_receipts r where id=${GIN}`)).r; calls = [];
+    return syncPosDeductionShortageNotifications({ clearedReceiptIds: [], handledReceiptIds: [GIN], sweep: false, shortages: [{ receiptId: GIN, detectedAt: row.inventory_deduction_shortage_detected_at,
+      businessDate: row.business_date, observedUpdatedAt: row.updated_at, refNo: row.ref_no, items: [gin(0)], observedAppliedWorkflowIds: [901] }] });
+  };
+  await receipt(GIN, held);
+  await run(GIN, [gin(0)]);
+  await confirm(GIN);
+  const base = await sent(), event = (await one(db, `select id from notification_private.notifications where subject_id='${GIN}' and status='open'`)).id;
+
+  // The same event: seen again, after a passing error (new detection time, same queue entry), edited before the
+  // confirmation, or deducted before it (the hold is a later change of that receipt).
+  await same(); assert.equal(await both(), false);
+  await receipt(GIN, "inventory_deduction_shortage_detected_at=now()+interval '1 minute'");
+  await same(); assert.equal(await both(), false, 'a renewed detection time alone');
+  await receipt(GIN, held);
+  await applied("now()-interval '1 day'");
+  await same(); assert.equal(await both(), false, 'deducted before the confirmation');
+  await db.exec('delete from pos_inventory_deduction_receipts where id=901');
+  await applied('null', 'ready');
+  await same(); assert.equal(await both(), false, 'a prepared deduction is not one');
+  await db.exec('delete from pos_inventory_deduction_receipts where id=901');
+
+  // Recurrences with the very same amount while the event is still open.
+  for (const [why, on, off] of [
+    ['deducted, then short again', () => applied('clock_timestamp()'), () => db.exec('delete from pos_inventory_deduction_receipts where id=901')],
+    ['queued and detected again', () => receipt(GIN, "inventory_deduction_shortage_detected_at=clock_timestamp()+interval '1 second',inventory_deduction_auto_eligible_at=clock_timestamp()"), () => receipt(GIN, held)],
+  ]) {
+    await on();
+    assert.ok(await shown(GIN), `${why}: the banner shows it at once`);
+    const before = await sent();
+    assert.equal((await again()).factsUpdated, 1, why);
+    assert.equal(await both(), true, why);
+    assert.equal((await again()).factsUpdated, 0, 'once');
+    // Other figures and back again do not bring the old confirmation back.
+    await stock(144, 0.02); await run(GIN, [gin(0.02)], { status: why.startsWith('deducted') ? 'stale' : 'observed' }); await stock(144, 0);
+    if (!why.startsWith('deducted')) await run(GIN, [gin(0)]);
+    assert.equal(await both(), true, `${why}: still`);
+    assert.deepEqual(await sent(), before, 'no event, recipient, push or confirmation was added');
+    await off();
+    assert.equal(await confirm(GIN), event);
+    assert.equal(await both(), false);
+    await same(); assert.equal(await both(), false, 'the recurrence itself can be confirmed');
+  }
+  assert.deepEqual(await sent(), { ...base, checks: base.checks + 2 });
+});
+
+test('FIX-02: only the POS shortage type gets the new fields', async () => {
+  const LEDGER = 'ledger.inventory_purchase_review';
+  await f.publish(f.run(300, [f.item('cash', 'store_cash', 6140000, 6182900)]));
+  const ledger = await one(db, `select dedupe_key,detail from notification_private.notifications where type_code='${LEDGER}' and status='open'`);
+  assert.ok(ledger.detail.facts, 'it has facts of its own');
+  const keys = async (type, key) => { const r = await call(db, 'notification_occurrence_state_v2', type, [{ key, since: null }], '{}', 5); return [Object.keys(r).sort(), Object.keys(r.items[0]).sort()]; };
+  const old = ['enabledSinceDetection', 'key', 'openFirstObservedAt', 'openId'];
+  assert.deepEqual(await keys(LEDGER, ledger.dedupe_key), [['items', 'status', 'sweep'], old]);
+  assert.deepEqual((await keys(POS, 'receipt:1:stock'))[1], old, 'nothing open');
+  assert.deepEqual((await keys(POS, `receipt:${GIN}:stock`))[1], [...old, 'openBodyKo', 'openFacts', 'openObservationCount', 'openRecurred'].sort());
+});
+
 test('FIX 1: an occurrence resolved during the run stays resolved, and only the service can write', async () => {
   const open = await one(db, `select id,dedupe_key from notification_private.notifications where subject_id='${GIN}' and status='open'`);
   const base = await sent();
@@ -284,13 +369,13 @@ test('FIX 1: an occurrence resolved during the run stays resolved, and only the 
   beforeRpc = async () => {};
   assert.deepEqual([summary.updateFailed, await sent()], [0, base]);
   const good = { bodyKo: 'a', bodyVi: 'b', inventoryTargets: [] };
-  const observe = (...args) => call(db, 'notification_observe_open_v1', ...args);
+  const observe = (id, type, key, payload, count = 1) => call(db, 'notification_observe_open_v1', id, type, key, count, payload);
   assert.equal((await observe(open.id, POS, open.dedupe_key, good)).status, 'not_open');
   assert.equal((await observe(open.id, 'ledger.inventory_purchase_review', open.dedupe_key, good)).status, 'invalid_input');
   assert.equal((await observe(open.id, POS, open.dedupe_key, { ...good, bodyVi: null })).status, 'invalid_input');
   for (const role of ['anon', 'authenticated']) {
     await db.exec(`set role ${role}`);
-    await assert.rejects(db.query(`select notification_observe_open_v1(1,'x','y','{}')`), /permission denied/);
+    await assert.rejects(db.query(`select notification_observe_open_v1(1,'x','y',1,'{}')`), /permission denied/);
     await db.exec('reset role');
   }
   await notify(GIN, '2601008260', { itemised: false });

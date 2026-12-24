@@ -30,6 +30,8 @@ import {
 // Changed facts (11-A-FIX): the state read also returns what the open occurrence says. When the hold now has other short
 // items or amounts, that occurrence is rewritten in place - same event, no push - after the same freshness check as a
 // create, so a confirmation of the earlier facts stops counting (10E-UI contract). Unchanged = no further call.
+// The same happens when the confirmed hold ended and came back before its occurrence was resolved. The write carries the
+// observation count of the state read: a run that was overtaken writes nothing, and the next run repeats a lost change.
 //
 // Freshness without locks (FINAL-3, production RPC contract): a successful manual deduction - the
 // apply_sales_inventory_deduction_batch / reprocess_modified_... / rollback_canceled_... RPCs - does
@@ -100,6 +102,7 @@ export type ShortageSyncSummary = {
   created: number;
   alreadyOpen: number;
   factsUpdated: number;
+  updateSuperseded: number;
   updateFailed: number;
   policyOffSinceDetection: number;
   staleDetection: number;
@@ -332,7 +335,7 @@ function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => void)
 const TIMEOUT = Symbol("timeout");
 
 const emptySummary = (): ShortageSyncSummary => ({
-  state: "skipped", rowCheck: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, factsUpdated: 0, updateFailed: 0, policyOffSinceDetection: 0,
+  state: "skipped", rowCheck: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, factsUpdated: 0, updateSuperseded: 0, updateFailed: 0, policyOffSinceDetection: 0,
   staleDetection: 0, disabled: 0, createFailed: 0, racedAfterCreate: 0, resolved: 0, alreadyResolved: 0,
   stillPending: 0, resolveFailed: 0, deferred: 0, rpcCalls: 0, rowReads: 0, previewReads: 0,
 });
@@ -379,7 +382,7 @@ export async function syncPosDeductionShortageNotifications(input: {
     if (state.status !== "ok") return summary;
 
     const toCreate: ShortageMarker[] = [];
-    const toUpdate: Array<{ id: number; entry: ShortageMarker }> = [];
+    const toUpdate: Array<{ id: number; observationCount: number; entry: ShortageMarker }> = [];
     const toResolve: ResolveEntry[] = [];
     for (const item of state.items) {
       const receiptId = Number(item.key.match(KEY_PATTERN)?.[1]);
@@ -388,8 +391,10 @@ export async function syncPosDeductionShortageNotifications(input: {
         if (item.openId) {
           summary.alreadyOpen += 1;
           // Without an item list (execute-time shortage) nothing is known to have changed.
-          if (item.openFacts && shortage.items.length > 0 && shortage.items.length < MAX_TARGETS
-            && !isSameShortage({ facts: item.openFacts, bodyKo: item.openBodyKo }, shortage)) toUpdate.push({ id: item.openId, entry: shortage });
+          if (item.open && shortage.items.length > 0 && shortage.items.length < MAX_TARGETS
+            && (item.open.recurred || !isSameShortage(item.open, shortage))) {
+            toUpdate.push({ id: item.openId, observationCount: item.open.observationCount, entry: shortage });
+          }
           continue;
         }
         if (item.enabledSinceDetection !== true) { summary.policyOffSinceDetection += 1; continue; }
@@ -455,15 +460,16 @@ export async function syncPosDeductionShortageNotifications(input: {
           else summary.createFailed += 1;
         }
         // After the creates: a new event matters more than the figures of a known one, which the next run repeats.
-        for (const [index, { id, entry }] of updates.entries()) {
+        for (const [index, { id, observationCount, entry }] of updates.entries()) {
           if (remaining() < limits.minCallMs) { summary.deferred += updates.length - index; break; }
           const row = rows.get(entry.receiptId);
           if (!row || !isUnchangedHold(row, entry)) { summary.staleDetection += 1; continue; }
-          const result = await observeOpenNotification(id, {
+          const result = await observeOpenNotification(id, observationCount, {
             ...buildShortageNotification(entry), inventoryTargets: shortageTargets(entry.items, row.tableName),
           }, { timeoutMs: remaining() });
           summary.rpcCalls += 1;
           if (result.status === "observed") summary.factsUpdated += 1;
+          else if (result.status === "superseded") summary.updateSuperseded += 1;
           else if (result.status !== "not_open") summary.updateFailed += 1;
         }
       }

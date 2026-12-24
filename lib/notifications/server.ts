@@ -166,22 +166,23 @@ export async function upsertNotification(
 
 /**
  * 11-A-FIX: rewrites the text and facts of ONE open occurrence whose business facts changed. Unlike upsert it can
- * never create an event (or a push): an occurrence resolved meanwhile stays resolved.
+ * never create an event (or a push): an occurrence resolved meanwhile stays resolved. `observationCount` is the one
+ * getNotificationOccurrenceState returned; an occurrence observed again since is left alone (superseded).
  */
 export async function observeOpenNotification(
-  notificationId: number, input: Pick<NotificationWriteInput, "typeCode" | "dedupeKey" | "bodyKo" | "bodyVi" | "inventoryTargets">,
+  notificationId: number, observationCount: number, input: Pick<NotificationWriteInput, "typeCode" | "dedupeKey" | "bodyKo" | "bodyVi" | "inventoryTargets">,
   options: { timeoutMs?: number } = {},
 ) {
   if (!isNotificationId(notificationId) || !isNotificationTypeCode(input.typeCode) || !isNotificationDedupeKey(input.dedupeKey)) {
     return { status: "invalid_input" as const };
   }
   const outcome = await callRpc("notification_observe_open_v1", {
-    p_notification_id: notificationId, p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey,
+    p_notification_id: notificationId, p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey, p_observation_count: observationCount,
     p_payload: { bodyKo: input.bodyKo, bodyVi: input.bodyVi, inventoryTargets: input.inventoryTargets },
   }, options.timeoutMs);
   if (outcome.kind === "missing") return { status: "not_installed" as const };
   if (outcome.kind === "failed") return { status: "failed" as const };
-  return outcome.data as { status: "observed"; id: number } | { status: "not_open" | "invalid_input" };
+  return outcome.data as { status: "observed"; id: number } | { status: "not_open" | "superseded" | "invalid_input" };
 }
 
 /**
@@ -211,9 +212,12 @@ export type NotificationOccurrenceItem = {
   key: string;
   openId: number | null;
   openFirstObservedAt: string | null;
-  /** What the open occurrence says now; undefined = not reported (before migration 20261224150641, or no facts). */
-  openFacts?: { itemCount?: number | null; items?: unknown };
-  openBodyKo?: string | null;
+  /** What the open occurrence says now; undefined = not reported (another type, before migration 20261224150641, or no facts). */
+  open?: {
+    facts: { itemCount?: number | null; items?: unknown }; bodyKo: string | null; observationCount: number;
+    /** Its confirmed hold ended and came back while the occurrence was still open. */
+    recurred: boolean;
+  };
   /** Policy enabled from the detection (`since`) up to now (audit history); null when no `since`. */
   enabledSinceDetection: boolean | null;
 };
@@ -256,7 +260,9 @@ export async function getNotificationOccurrenceState(
       key: item.key,
       openId: id(item.openId),
       openFirstObservedAt: text(item.openFirstObservedAt),
-      ...(item.openFacts && typeof item.openFacts === "object" ? { openFacts: item.openFacts, openBodyKo: text(item.openBodyKo) } : {}),
+      ...(item.openFacts && typeof item.openFacts === "object" && typeof item.openObservationCount === "number" ? { open: {
+        facts: item.openFacts, bodyKo: text(item.openBodyKo), observationCount: item.openObservationCount, recurred: item.openRecurred === true,
+      } } : {}),
       enabledSinceDetection: typeof item.enabledSinceDetection === "boolean" ? item.enabledSinceDetection : null,
     }] : []),
     sweep: (data.sweep as Array<Record<string, unknown>>).flatMap((item) => {
