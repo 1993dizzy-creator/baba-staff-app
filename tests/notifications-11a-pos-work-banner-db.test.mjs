@@ -12,6 +12,25 @@ const read = file => readFileSync(file, 'utf8').replaceAll('\r', '');
 const MIGRATION = read('supabase/migrations/20261224150641_pos_inventory_work_confirmed_shortages.sql');
 const SNAPSHOT = read('supabase/migrations/20261221104744_optimize_pos_inventory_work_canceled_candidates.sql');
 const native = createRequire(import.meta.url), modules = new Map();
+// The deduction run's own reads and RPCs, on this database. `calls` counts them.
+let calls = [], beforeRpc = async () => {};
+const reply = run => ({ abortSignal: () => run().then(data => ({ data, error: null })) });
+const client = {
+  rpc: (fn, args) => reply(async () => { await beforeRpc(fn); calls.push(fn); return callNamed(fn, args); }),
+  from: table => ({ select: columns => ({ in: (key, ids) => {
+    const run = where => reply(async () => { calls.push(table);
+      return (await rows(db, `select to_jsonb(r) r from (select ${columns} from ${table} where ${key} = any($1) ${where}) r`, [ids])).map(row => row.r); });
+    return { ...run(''), eq: (column, value) => run(`and ${column} = '${value}'`) };
+  } }) }),
+};
+async function callNamed(fn, args) {
+  await db.exec('set role service_role');
+  try {
+    const types = { p_payload: 'jsonb', p_items: 'jsonb', p_evidence: 'jsonb', p_exclude_keys: 'text[]' }, keys = Object.keys(args);
+    return (await db.query(`select public.${fn}(${keys.map((k, i) => `${k} => $${i + 1}${types[k] ? '::' + types[k] : ''}`).join(',')}) r`,
+      keys.map(k => types[k] === 'jsonb' && args[k] ? JSON.stringify(args[k]) : args[k]))).rows[0].r;
+  } finally { await db.exec('reset role'); }
+}
 function load(file) {
   file = path.resolve(file);
   if (modules.has(file)) return modules.get(file).exports;
@@ -20,7 +39,7 @@ function load(file) {
   const source = ts.transpileModule(read(file), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
   new Function('require', 'module', 'exports', source)(name => {
     if (name === 'server-only') return {};
-    if (name === '@/lib/supabase/server') return { supabaseServer: { rpc: () => assert.fail('no read'), from: () => assert.fail('no read') } };
+    if (name === '@/lib/supabase/server') return { supabaseServer: client };
     if (!/^(@\/|\.)/.test(name)) return native(name);
     const target = name.startsWith('@/') ? name.slice(2) : path.resolve(path.dirname(file), name);
     return load(target.endsWith('.ts') ? target : target + '.ts');
@@ -28,7 +47,7 @@ function load(file) {
   return m.exports;
 }
 const { evaluateInventoryWork, nextDeductionRun } = load('lib/sales/inventory-work-status-server.ts');
-const { buildShortageNotification, shortageTargets } = load('lib/notifications/pos-deduction-shortage.ts');
+const { buildShortageNotification, isSameShortage, shortageTargets, syncPosDeductionShortageNotifications } = load('lib/notifications/pos-deduction-shortage.ts');
 
 const GIN = 9612, OTHER = 9613, BOUNDARY = 9532, SERO = 9675;
 const admin = { scope: 'admin' }, bar = { scope: 'part', part: 'bar' }, hall = { scope: 'part', part: 'hall' };
@@ -44,7 +63,7 @@ const receipt = (id, set) => db.exec(`update pos_sales_receipts set ${set} where
 const stock = (id, quantity) => db.exec(`update inventory set quantity = ${quantity} where id = ${id}`);
 const notify = (id, refNo, { itemised = true, items = [ginItem] } = {}) => {
   const { typeCode, dedupeKey, severity, ...text } = buildShortageNotification({ receiptId: id, businessDate: '2026-12-21', refNo, items });
-  return call(db, 'notification_upsert_v2', typeCode, dedupeKey, { ...text, severity, ...(itemised ? { inventoryTargets: shortageTargets(items, 'BAR9') } : {}) }, null);
+  return call(db, 'notification_upsert_v2', typeCode, dedupeKey, { ...text, severity, ...(itemised ? { inventoryTargets: shortageTargets(items, 'BAR9') } : {}) }, new Date().toISOString()); // with its fact time, as the writer: without it no push
 };
 const confirm = async (id, actor = OWNER) => {
   const target = (await f.list(actor)).find(item => item.typeCode === POS && item.subjectId === String(id));
@@ -110,8 +129,15 @@ test('the migration extends the production snapshot only, stays closed, and both
   const meta = () => one(db, `select proowner,proacl::text,provolatile,prosecdef,proconfig,md5(pg_get_functiondef(oid)) h from pg_proc where oid='pos_inventory_work_snapshot_v1()'::regprocedure`);
   const old = await meta(), oldSnapshot = await snapshot();
   assert.equal(old.h, 'bf06b7b8b68c0c954e4421c2dfa6949b', 'the function read from production on 2026-12-24');
+  for (const [fn, hash] of [['notification_occurrence_state_v2(text,jsonb,text[],integer)', '7f48ee505bed6b486e9c90c27b4831c1'],
+    ['notification_private.event_detail(text,text,jsonb)', '23242080da185aa68649b88d8343bac5']]) {
+    assert.equal((await one(db, `select md5(pg_get_functiondef('${fn}'::regprocedure)) h`)).h, hash, `${fn} as in production on 2026-12-24`);
+  }
   await notify(GIN, '2601008260', { itemised: false });
   await confirm(GIN);
+  // The new deduction run on the DB before the migration: nothing is known to have changed, no call is added.
+  await run(GIN, [gin(0.02)], { status: 'unknown' });
+  assert.deepEqual(calls, UNCHANGED);
   // New app, DB before the migration: nothing is assumed, so the confirmed and the queued receipts are still shown.
   assert.deepEqual((await work()).entries.map(entry => entry.receiptId).sort(), [GIN, OTHER, SERO]);
   await db.exec(MIGRATION);
@@ -166,8 +192,6 @@ test('a confirmation covers exactly the confirmed shortage', async () => {
     await visible('edit in progress', ...set('inventory_deduction_processing_paused=true', 'inventory_deduction_processing_paused=false'), 'blocked');
     await visible('failed edit', ...set("inventory_deduction_processing_error='admin_edit_failed'", 'inventory_deduction_processing_error=null'), 'blocked');
     await visible('stock arrived but not deducted', () => stock(144, 5), () => stock(144, 0));
-    await visible('short again after the confirmation', ...set("inventory_deduction_shortage_detected_at=now()+interval '1 minute'", "inventory_deduction_shortage_detected_at=now()-interval '3 days'"), 'shortage');
-    await visible('no recorded hold', ...set('inventory_deduction_shortage_detected_at=null', "inventory_deduction_shortage_detected_at=now()-interval '3 days'"), 'shortage');
   };
   await cases('text');
 
@@ -189,6 +213,156 @@ test('a confirmation covers exactly the confirmed shortage', async () => {
   assert.ok(await shown(GIN));
   await notify(GIN, '2601008260');
   assert.equal(await shown(GIN), undefined);
+});
+
+// What the deduction run reports for a receipt: the hold it just recorded and the short items of its own preview.
+async function run(id, items, { status = 'observed' } = {}) {
+  const row = (await one(db, `select to_jsonb(r) r from pos_sales_receipts r where id=${id}`)).r;
+  calls = [];
+  const summary = await syncPosDeductionShortageNotifications({ clearedReceiptIds: [], handledReceiptIds: [id], sweep: false, shortages: [{
+    receiptId: id, detectedAt: row.inventory_deduction_shortage_detected_at, businessDate: row.business_date, observedUpdatedAt: row.updated_at,
+    refNo: row.ref_no, items, observedAppliedWorkflowIds: [] }] });
+  assert.equal(summary.state, 'ok');
+  assert.equal(summary.factsUpdated, status === 'observed' ? 1 : 0);
+  return summary;
+}
+const UNCHANGED = ['notification_occurrence_state_v2'];
+const CHANGED = [...UNCHANGED, 'pos_sales_receipts', 'pos_inventory_deduction_receipts', 'notification_observe_open_v1'];
+const gin = quantity => ({ ...ginItem, currentQuantity: quantity, shortageQuantity: Number((0.0714 - quantity).toFixed(6)) });
+const centerShows = async id => (await f.list(OWNER)).some(item => item.typeCode === POS && item.subjectId === String(id));
+const sent = () => one(db, `select (select count(*)::int from notification_private.notifications) events,(select count(*)::int from notification_private.recipients) recipients,
+  (select count(*)::int from notification_private.push_deliveries) pushes,(select count(*)::int from notification_private.manual_checks) checks`);
+
+for (const itemised of [false, true]) test(`FIX 1: after a confirmation (${itemised ? 'item' : 'text'} facts) a changed shortage is unresolved in both places, in the same event, without a push`, async () => {
+  const id = GIN;
+  await db.exec(`update notification_private.policies set push_enabled=true where type_code='${POS}';
+    insert into notification_private.push_subscriptions(user_id,session_iat,device_hash,device_generation,endpoint,p256dh,auth,expires_at)
+      values (${OWNER},1790000000,repeat('D',43),1,'https://fcm.googleapis.com/fcm/send/qa','B'||repeat('A',86),repeat('C',22),now()+interval '20 days') on conflict do nothing`);
+  const open = await one(db, `select id,dedupe_key from notification_private.notifications where subject_id='${id}' and status='open'`);
+  await call(db, 'notification_resolve_v1', open.id, POS, open.dedupe_key, 'deduction_applied', {});
+  const pushes = (await sent()).pushes;
+  const event = (await notify(id, '2601008260', { itemised })).id;
+  const base = await sent();
+  assert.ok(base.pushes > pushes, 'a new event does push');
+  await confirm(id);
+  const both = async () => { const center = await centerShows(id); assert.equal(Boolean(await shown(id)), center); return center; };
+
+  await run(id, [gin(0)], { status: 'same' });
+  assert.deepEqual(calls, UNCHANGED, 'no further call while nothing changed');
+  assert.equal(await both(), false);
+
+  await stock(144, 0.02);
+  assert.equal((await f.badge(OWNER)) > 0, (await f.list(OWNER)).length > 0);
+  await run(id, [gin(0.02)]);
+  assert.deepEqual(calls.toSorted(), CHANGED.toSorted());
+  assert.equal(await both(), true);
+  const card = (await f.list(OWNER)).find(item => item.id === event);
+  assert.match(card.bodyKo, /현재 0\.02 Chai \(부족 0\.051 Chai\)/);
+  assert.deepEqual(card.detail.items, [{ name: 'Sông Cái Floral Gin', unit: 'Chai', shortage: 0.051 }]);
+  await run(id, [gin(0.02)], { status: 'same' });
+  assert.deepEqual(calls, UNCHANGED);
+  assert.deepEqual(await sent(), { ...base, checks: base.checks + 1 }, 'no event, recipient, push or confirmation was added');
+  await confirm(id);
+  assert.equal(await both(), false);
+  await run(id, [gin(0.02)], { status: 'same' });
+  assert.equal(await both(), false);
+
+  // The hold is not the recorded one any more, or the run knows no items: nothing is rewritten.
+  await db.exec(`insert into pos_inventory_deduction_receipts(id,receipt_id,status) values (900,${id},'applied')`);
+  assert.equal((await run(id, [gin(0)], { status: 'stale' })).staleDetection, 1);
+  await db.exec('delete from pos_inventory_deduction_receipts where id=900');
+  await run(id, [], { status: 'none' });
+  assert.deepEqual(calls, UNCHANGED);
+  await stock(144, 0);
+});
+
+test('FIX 1: an occurrence resolved during the run stays resolved, and only the service can write', async () => {
+  const open = await one(db, `select id,dedupe_key from notification_private.notifications where subject_id='${GIN}' and status='open'`);
+  const base = await sent();
+  beforeRpc = async fn => { if (fn === 'notification_observe_open_v1') await call(db, 'notification_resolve_v1', open.id, POS, open.dedupe_key, 'deduction_applied', {}); };
+  const summary = await run(GIN, [gin(0.01)], { status: 'resolved' });
+  beforeRpc = async () => {};
+  assert.deepEqual([summary.updateFailed, await sent()], [0, base]);
+  const good = { bodyKo: 'a', bodyVi: 'b', inventoryTargets: [] };
+  const observe = (...args) => call(db, 'notification_observe_open_v1', ...args);
+  assert.equal((await observe(open.id, POS, open.dedupe_key, good)).status, 'not_open');
+  assert.equal((await observe(open.id, 'ledger.inventory_purchase_review', open.dedupe_key, good)).status, 'invalid_input');
+  assert.equal((await observe(open.id, POS, open.dedupe_key, { ...good, bodyVi: null })).status, 'invalid_input');
+  for (const role of ['anon', 'authenticated']) {
+    await db.exec(`set role ${role}`);
+    await assert.rejects(db.query(`select notification_observe_open_v1(1,'x','y','{}')`), /permission denied/);
+    await db.exec('reset role');
+  }
+  await notify(GIN, '2601008260', { itemised: false });
+  await confirm(GIN);
+});
+
+// n short items on one receipt, through the real snapshot and evaluator.
+async function many(n) {
+  await db.exec(`delete from pos_sales_receipt_lines where receipt_id=${OTHER};
+    insert into inventory(id,quantity,item_name,item_name_vi,unit,part) select 10000+i,0,'QA '||i,'QA '||i,'Chai','bar' from generate_series(1,${n}) i on conflict (id) do update set quantity=0;
+    insert into pos_products(id,pos_item_id,item_id,item_code,item_name) select 10000+i,'q'||i,'q'||i,'Q'||i,'QA '||i from generate_series(1,${n}) i on conflict do nothing;
+    insert into pos_item_mappings(id,mapping_type,inventory_item_id,quantity_multiplier,pos_product_id) select 10000+i,'direct',10000+i,1,10000+i from generate_series(1,${n}) i on conflict do nothing;
+    insert into pos_sales_receipt_lines(id,receipt_id,ref_detail_id,sort_order,item_id,item_code,item_name,quantity,ref_detail_type,inventory_item_type)
+      select 10000+i,${OTHER},'m'||i,i,'q'||i,'Q'||i,'QA '||i,1,1,5 from generate_series(1,${n}) i;`);
+  await db.exec(`update notification_private.notifications set status='resolved',resolved_at=now(),resolution_reason='qa' where subject_id='${OTHER}' and status='open'`);
+  return items(n);
+}
+const items = (n, changed) => Array.from({ length: n }, (_, k) => ({ inventoryItemId: 10001 + k, inventoryPart: 'bar', inventoryItemName: `QA ${k + 1}`, inventoryUnit: 'Chai',
+  posItemNames: [`QA ${k + 1}`], requiredQuantity: 1, currentQuantity: k + 1 === changed ? 0.5 : 0, shortageQuantity: k + 1 === changed ? 0.5 : 1 }));
+const both = async () => [Boolean(await shown(OTHER)), await centerShows(OTHER)];
+
+test('FIX 2: an old text confirmation covers up to three listed items, never the ones behind "외 n개"', async () => {
+  await notify(OTHER, '2601008261', { itemised: false, items: await many(3) });
+  await confirm(OTHER);
+  assert.deepEqual(await both(), [false, false]);
+
+  await notify(OTHER, '2601008261', { itemised: false, items: await many(5) });
+  await confirm(OTHER);
+  assert.equal(Boolean(await shown(OTHER)), true, 'two items were only counted');
+  await stock(10004, 0.5); // the fourth: the text stays word for word the same
+  assert.equal(buildShortageNotification({ receiptId: OTHER, businessDate: '2026-12-21', refNo: 'x', items: items(5) }).bodyKo,
+    buildShortageNotification({ receiptId: OTHER, businessDate: '2026-12-21', refNo: 'x', items: items(5, 4) }).bodyKo);
+  assert.equal(Boolean(await shown(OTHER)), true);
+  // The next run stores all five; the center follows, and a confirmation of those counts in both.
+  await run(OTHER, items(5, 4));
+  assert.deepEqual(await both(), [true, true]);
+  await confirm(OTHER);
+  assert.deepEqual(await both(), [false, false]);
+  await run(OTHER, items(5, 4), { status: 'same' });
+  await stock(10004, 0);
+  await run(OTHER, items(5));
+  assert.deepEqual(await both(), [true, true]);
+});
+
+test('FIX 2: a text cut at its length limit proves nothing', () => {
+  const long = Array.from({ length: 3 }, (_, k) => ({ ...ginItem, inventoryItemId: k + 1, inventoryItemName: 'N'.repeat(60), inventoryUnit: 'U'.repeat(20),
+    posItemNames: ['P'.repeat(60), 'Q'.repeat(60)], requiredQuantity: 123456.789, currentQuantity: 1234.567, shortageQuantity: 122222.222 }));
+  const detection = { receiptId: 1, businessDate: '2026-12-21', refNo: 'R'.repeat(40), items: long };
+  const bodyKo = buildShortageNotification(detection).bodyKo;
+  assert.ok(bodyKo.length === 500 && bodyKo.endsWith('…'));
+  assert.equal(isSameShortage({ facts: { text: 'x' }, bodyKo }, detection), false);
+  assert.equal(isSameShortage({ facts: { text: 'x' }, bodyKo: buildShortageNotification({ ...detection, items: [ginItem] }).bodyKo }, { ...detection, items: [ginItem] }), true);
+  assert.equal(isSameShortage({ facts: null, bodyKo }, detection), false);
+});
+
+test('FIX 2: item facts list all of 100, 101 and 998 short items; an incomplete list proves nothing', async () => {
+  for (const n of [100, 101, 998]) {
+    await notify(OTHER, '2601008261', { items: await many(n) });
+    const { detail } = await one(db, `select detail,pg_column_size(detail) size from notification_private.notifications where subject_id='${OTHER}' and status='open'`);
+    assert.deepEqual([detail.items.length, detail.itemCount, detail.facts.items.length, detail.facts.itemCount], [100, n, n, n]);
+    await confirm(OTHER);
+    assert.deepEqual(await both(), [false, false], String(n));
+    await run(OTHER, items(n), { status: 'same' });
+    await stock(10000 + n, 0.5); // the last one
+    assert.equal(Boolean(await shown(OTHER)), true, `${n}: the last item changed`);
+    await run(OTHER, items(n, n));
+    assert.deepEqual(await both(), [true, true]);
+  }
+  const incomplete = { facts: { itemCount: 101, items: items(100).map(item => [item.inventoryItemId, 1]) } };
+  assert.equal(isSameShortage(incomplete, { receiptId: 1, businessDate: null, refNo: null, items: items(101) }), false);
+  assert.equal(isSameShortage(incomplete, { receiptId: 1, businessDate: null, refNo: null, items: items(100) }), false);
+  await db.exec(`update notification_private.notifications set status='resolved',resolved_at=now(),resolution_reason='qa' where subject_id='${OTHER}' and status='open'`);
 });
 
 test('12/17: a physical-count boundary with nothing short is not a banner item, anything unproven is', async () => {

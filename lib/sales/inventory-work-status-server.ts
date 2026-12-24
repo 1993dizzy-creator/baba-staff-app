@@ -1,11 +1,10 @@
 import "server-only";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
-import { buildShortageNotification, shortageTargets } from "@/lib/notifications/pos-deduction-shortage";
+import { isSameShortage, type StoredShortage } from "@/lib/notifications/pos-deduction-shortage";
 import { evaluateInventoryDeductionPreview, type InventoryDeductionPreviewData } from "@/lib/sales/inventory-deduction-preview";
 import {
   evaluateUnifiedInventoryDeductionPreview,
   normalizeInventoryWorkLines,
-  type UnifiedInventoryDeductionPreviewReceipt,
   type InventoryWorkDeductionRow,
   type InventoryWorkReceiptRow,
   type InventoryWorkWorkflowRow,
@@ -26,7 +25,7 @@ export type InventoryWorkSnapshot = PreviewData & {
   /** Shortages confirmed in the notification center, still valid there. Absent before migration 20261224150641. */
   confirmedShortages?: ConfirmedShortage[];
 };
-type ConfirmedShortage = { receipt_id: number; facts: { itemCount?: number | null; items?: unknown }; body_ko: string | null };
+type ConfirmedShortage = { receipt_id: number; facts: StoredShortage["facts"]; body_ko: string | null };
 
 const dates = { businessDateFrom: "1970-01-01", businessDateTo: "2999-12-31" };
 const round = (value: number) => Number(value.toFixed(6));
@@ -37,25 +36,6 @@ function knownQuantity(value?: number | string | null) {
 function inventoryPart(value?: string | null) {
   const normalized = value?.trim().toLowerCase();
   return INVENTORY_PART_VALUES.find((part) => part === normalized) ?? null;
-}
-
-/**
- * The present shortage is the confirmed one: the same short items and amounts the notification keeps as its facts, or,
- * for a notification older than those facts, the very text that was confirmed. The cron does not write a changed
- * amount into an open notification, so the confirmation alone does not prove it.
- */
-function isConfirmedShortage(
-  confirmed: ConfirmedShortage | undefined, current: UnifiedInventoryDeductionPreviewReceipt, businessDate: string | null,
-) {
-  const items = current.stockShortageItems;
-  if (!confirmed?.facts || !items.length) return false;
-  if (Array.isArray(confirmed.facts.items)) {
-    const targets = shortageTargets(items, null).flatMap((item) => "name" in item && item.shortage != null ? [[item.id, item.shortage]] : []);
-    return confirmed.facts.itemCount === items.length && JSON.stringify(confirmed.facts.items) === JSON.stringify(targets.slice(0, 100));
-  }
-  return confirmed.body_ko !== null && confirmed.body_ko === buildShortageNotification({
-    receiptId: current.receiptId, businessDate, refNo: current.refNo, items,
-  }).bodyKo;
 }
 
 const MINUTE = 60_000;
@@ -173,9 +153,12 @@ export function evaluateInventoryWork(
     if (receipt.inventory_deduction_processing_error === "stock_check_boundary_requires_review" && noShortage &&
       !receipt.inventory_deduction_processing_paused && !pending.includes("failed") && !reprocess && !rollback &&
       !receipt.is_canceled && rawReceipt?.status === "ready") continue;
-    // - a hold for stock alone that an administrator confirmed in the notification center.
-    if (current.stockShortage && !receiptHold && !quantityUnknown && !reprocess &&
-      isConfirmedShortage(confirmedShortages.get(receipt.id), current, receipt.business_date)) continue;
+    // - a hold for stock alone that an administrator confirmed in the notification center, still the confirmed one. The
+    //   center itself follows a change with the next deduction run.
+    const confirmed = confirmedShortages.get(receipt.id);
+    if (confirmed && current.stockShortage && !receiptHold && !quantityUnknown && !reprocess &&
+      isSameShortage({ facts: confirmed.facts, bodyKo: confirmed.body_ko }, { receiptId: receipt.id,
+        businessDate: receipt.business_date, refNo: current.refNo, items: current.stockShortageItems })) continue;
     const execution = waiting ? "unconfirmed" : hardHold || quantityUnknown ||
       inputs.some((item) => item.shortage !== null && item.shortage > 0) ? "held" : "available";
     const baseReason: InventoryWorkReason = waiting ? "waiting" : rollback ? "rollback"

@@ -165,6 +165,26 @@ export async function upsertNotification(
 }
 
 /**
+ * 11-A-FIX: rewrites the text and facts of ONE open occurrence whose business facts changed. Unlike upsert it can
+ * never create an event (or a push): an occurrence resolved meanwhile stays resolved.
+ */
+export async function observeOpenNotification(
+  notificationId: number, input: Pick<NotificationWriteInput, "typeCode" | "dedupeKey" | "bodyKo" | "bodyVi" | "inventoryTargets">,
+  options: { timeoutMs?: number } = {},
+) {
+  if (!isNotificationId(notificationId) || !isNotificationTypeCode(input.typeCode) || !isNotificationDedupeKey(input.dedupeKey)) {
+    return { status: "invalid_input" as const };
+  }
+  const outcome = await callRpc("notification_observe_open_v1", {
+    p_notification_id: notificationId, p_type_code: input.typeCode, p_dedupe_key: input.dedupeKey,
+    p_payload: { bodyKo: input.bodyKo, bodyVi: input.bodyVi, inventoryTargets: input.inventoryTargets },
+  }, options.timeoutMs);
+  if (outcome.kind === "missing") return { status: "not_installed" as const };
+  if (outcome.kind === "failed") return { status: "failed" as const };
+  return outcome.data as { status: "observed"; id: number } | { status: "not_open" | "invalid_input" };
+}
+
+/**
  * Resolves ONE occurrence: pass the id returned by upsertNotification for the event whose source
  * business state the caller has just re-checked. A late or duplicate call for an earlier
  * occurrence returns already_resolved and never resolves a recurrence with the same key.
@@ -191,6 +211,9 @@ export type NotificationOccurrenceItem = {
   key: string;
   openId: number | null;
   openFirstObservedAt: string | null;
+  /** What the open occurrence says now; undefined = not reported (before migration 20261224150641, or no facts). */
+  openFacts?: { itemCount?: number | null; items?: unknown };
+  openBodyKo?: string | null;
   /** Policy enabled from the detection (`since`) up to now (audit history); null when no `since`. */
   enabledSinceDetection: boolean | null;
 };
@@ -233,6 +256,7 @@ export async function getNotificationOccurrenceState(
       key: item.key,
       openId: id(item.openId),
       openFirstObservedAt: text(item.openFirstObservedAt),
+      ...(item.openFacts && typeof item.openFacts === "object" ? { openFacts: item.openFacts, openBodyKo: text(item.openBodyKo) } : {}),
       enabledSinceDetection: typeof item.enabledSinceDetection === "boolean" ? item.enabledSinceDetection : null,
     }] : []),
     sweep: (data.sweep as Array<Record<string, unknown>>).flatMap((item) => {
