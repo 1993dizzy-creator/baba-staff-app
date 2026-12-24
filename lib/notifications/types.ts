@@ -76,6 +76,8 @@ export type NotificationDetail =
     /** Fund account codes ("a>b" for a transfer); null = not known. */
     account: { sheet: string | null; app: string | null } | null;
     accountNames: Record<string, string> | null;
+    /** A transaction: both sides of every compared value that differs, and its amounts. */
+    facts?: { differences?: Record<string, { sheet?: unknown; app?: unknown }>; amount?: { sheet: number | null; app: number | null } | null };
   }
   /** itemCount: all short items, also those not listed. */
   | { source: "pos"; table: string | null; itemCount: number | null; items: { name: string; unit: string | null; shortage: number }[] | null }

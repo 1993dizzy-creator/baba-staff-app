@@ -34,8 +34,8 @@ scenario('existing notifications: account, difference and table are shown after 
   const md = `${f.d.slice(5, 7)}/${f.d.slice(8)}`;
   assert.deepEqual((await f.list(OWNER)).map(i => { const c = notificationCardText(i, 'ko'); return [c.label, c.detail, c.detail.slice(...c.emphasis)]; }), [
     ['POS 재고 미차감', '영업일 26-12-21 · BAR9\nSông Cái Floral Gin · 0.071 Chai 부족', '0.071 Chai'],
-    ['장부 검토 필요', `${md} · 개인(Cho) · POS 매출 불일치\n시트 1,374,000₫ / APP 1,374,400₫ · 차액 -400₫`, '-400₫'],
-    ['장부 검토 필요', `${md} · 매장 현금 · POS 매출 불일치\n시트 6,140,000₫ / APP 6,182,900₫ · 차액 -42,900₫`, '-42,900₫']]);
+    ['장부 검토 필요', `${md} · 개인(Cho) · -400₫\n시트 1,374,000₫ / APP 1,374,400₫`, '-400₫'],
+    ['장부 검토 필요', `${md} · 매장 현금 · -42,900₫\n시트 6,140,000₫ / APP 6,182,900₫`, '-42,900₫']]);
   await assert.rejects(db.exec(MANUAL_CHECK_MIGRATION), /already exists/, 'not applied twice');
 });
 
@@ -115,7 +115,7 @@ scenario('ledger: found again = still confirmed; other difference = unresolved a
   // Another difference in the same open event: the confirmation was for the former one.
   assert.deepEqual((await f.publish(f.run(260, moved(f, [1300000, 1374400], 270)))).results.map(r => r.status), ['observed', 'observed']);
   const changed = (await f.list(OWNER)).find(i => i.id === cho.id);
-  assert.ok(changed && notificationCardText(changed, 'ko').detail.endsWith('차액 -74,400₫'));
+  assert.ok(changed && notificationCardText(changed, 'ko').detail.split('\n')[0].endsWith(' · -74,400₫'));
   assert.equal((await f.check(OWNER, cho)).status, 'version_conflict', 'a window opened before the change');
   assert.equal((await f.check(OWNER, changed)).status, 'ok');
   assert.deepEqual((await checks(db)).map(c => [c.id, c.revision, c.facts.amount.sheet]), [[cho.id, 1, 1374000], [cho.id, 2, 1300000]]);
@@ -148,8 +148,9 @@ scenario('a failed check lasting several days stays confirmed until its cause ch
   const other = f.item('cash', 'store_cash', 6000000, 6182900); other.compared.account.sheet = 'baba_corporate_bank';
   assert.equal((await f.publish(f.run(240, [other]))).results.find(r => r.key === other.sourceKey).status, 'created');
   const both2 = (await f.list(OWNER)).find(i => i.detail.kind === 'transaction');
-  assert.match(notificationCardText(both2, 'ko').detail, /^\d\d\/\d\d · 시트 .+ \/ APP 매장 현금 · POS 매출 금액·계좌 불일치\n시트 6,000,000₫ \/ APP 6,182,900₫ · 차액 -182,900₫$/);
-  assert.deepEqual(notificationDetailView(both2, 'ko').rows.slice(1, 3).map(r => r.key), ['accountSheet', 'accountApp']);
+  assert.match(notificationCardText(both2, 'ko').detail, /^\d\d\/\d\d · 시트 .+ \/ APP 매장 현금 · -182,900₫\n시트 6,000,000₫ \/ APP 6,182,900₫$/);
+  assert.deepEqual(notificationDetailView(both2, 'ko').rows.map(r => [r.key, r.value]).slice(1), [['accountSheet', both2.detail.accountNames.baba_corporate_bank], ['accountApp', '매장 현금'],
+    ['area', 'POS 매출·수금'], ['issue', '금액 불일치 · 계좌 불일치'], ['sheet', '6,000,000₫'], ['app', '6,182,900₫'], ['gap', '-182,900₫']]);
 });
 
 scenario('POS: every short item, unknown table, the table of the moment, leader without figures, bad detail never loses the event', {}, async f => {
@@ -310,4 +311,78 @@ scenario('FIX 4: items without a part, the display limit and the real count; rec
     assert.deepEqual([status, (await one(old.db, 'select pos_inventory_scope s from notification_private.notifications where id=$1', [id])).s], ['created', known]);
     assert.equal((await old.shortage(9633, shortageTargets([item(2, null)], 'BAR9'))).status, 'created');
   } finally { await old.db.close(); }
+});
+
+scenario('SLIM: 8 areas and every difference, from the text and facts the DB itself writes; several differences of one event; unknown stays unknown', {}, async f => {
+  const { db } = f;
+  /** One case as stored, through the real text and detail functions. */
+  const shown = async (row, drop) => {
+    const c = { kind: 'transaction', area: 'sales', date_to: '2026-12-23', party_name: null, sheet_account: 'store_cash', ...row };
+    const r = await one(db, `select notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,c.party_name,c.compared,false) ko,
+      notification_private.ledger_sheet_review_body(c.kind,c.area,c.date_to,c.party_name,c.compared,true) vi,notification_private.ledger_sheet_review_detail(c) detail
+      from jsonb_populate_record(null::notification_private.ledger_sheet_review_cases,$1::jsonb) c`, [JSON.stringify(c)]);
+    const item = { typeCode: LEDGER, status: 'open', titleKo: '장부 검토 필요', titleVi: 'Cần kiểm tra sổ sách', bodyKo: r.ko, bodyVi: r.vi, detail: r.detail };
+    if (drop) drop(item);
+    return Object.fromEntries(['ko', 'vi'].map(lang => {
+      const card = notificationCardText(item, lang), view = notificationDetailView(item, lang);
+      assert.ok(card.summarized && !/undefined|NaN|null/.test(card.detail + view.rows.map(x => x.value).join()), JSON.stringify([card, view]));
+      return [lang, { card: card.detail, red: card.emphasis && card.detail.slice(...card.emphasis), rows: Object.fromEntries(view.rows.map(x => [x.key, x.value])) }];
+    }));
+  };
+  const same = { account: { sheet: 'store_cash', app: 'store_cash' }, businessDate: { sheet: '2026-12-23', app: '2026-12-23' } };
+  const areas = { purchase: '입고·거래처 지급', expense: '일반 운영경비', income: '기타 수입', sales: 'POS 매출·수금', card: '카드 입금·정산', payroll: '급여 지급', transfer: '자금 이동', recurring: '정기비용' };
+  for (const [area, name] of Object.entries(areas)) {
+    const { ko, vi } = await shown({ area, compared: { ...same, amount: { sheet: 2500000, app: 2300000 } }, party_name: area === 'purchase' ? 'OK Mart' : null });
+    assert.deepEqual([ko.card, ko.red, vi.card], ['12/23 · 매장 현금 · +200,000₫\n시트 2,500,000₫ / APP 2,300,000₫', '+200,000₫', '23/12 · Tiền mặt · +200,000₫\nSheet 2,500,000₫ / APP 2,300,000₫'], area);
+    assert.deepEqual(ko.rows, { date: '2026-12-23', account: '매장 현금', area: name, ...(area === 'purchase' ? { party: 'OK Mart' } : {}),
+      issue: '금액 불일치', sheet: '2,500,000₫', app: '2,300,000₫', gap: '+200,000₫' });
+    assert.equal(vi.rows.issue, 'Lệch số tiền');
+  }
+  const paid = { amount: { sheet: 500000, app: 500000 } };
+  const transfer = { sheet: 'store_cash>baba_corporate_bank', app: 'store_cash>baba_corporate_bank' };
+  // [compared, card, problem in the window, further rows]
+  for (const [compared, card, issue, more, extra] of [
+    [{ ...same, ...paid, paymentStatus: { sheet: 'paid', app: 'unpaid' } }, /^12\/23 · 매장 현금 · .*지급 상태 불일치\n시트 지급 500,000₫ \/ APP 미지급$/, '지급 상태 불일치', { sheet: '500,000₫', app: '500,000₫', paymentStatus: '시트 지급 / APP 미지급' }],
+    [{ ...same, ...paid, account: { sheet: 'store_cash', app: 'cho_personal_custody' } }, /^12\/23 · .*계좌 불일치\n시트 매장 현금 \/ APP 개인\(Cho\) · 500,000₫$/, '계좌 불일치', { accountSheet: '매장 현금', accountApp: '개인(Cho)' }],
+    [{ ...same, ...paid, businessDate: { sheet: '2026-12-22', app: '2026-12-23' } }, /귀속일 불일치\n/, '귀속일 불일치', { businessDate: '시트 2026-12-22 / APP 2026-12-23' }],
+    [{ ...same, ...paid, allocation: { sheet: 500000, app: 0 } }, /배분 불일치\n시트 500,000₫ \/ APP 0₫$/, '배분 불일치', { allocation: '시트 500,000₫ / APP 0₫' }],
+    [{ amount: { sheet: 2200000, app: null } }, /미반영\n시트 2,200,000₫ \/ APP 미확인$/, '미반영', { account: '매장 현금', sheet: '2,200,000₫', app: '미확인', gap: '미확인' }],
+    [{ amount: { sheet: null, app: 2200000 } }, /시트 내역 미확인\n시트 미확인 \/ APP 2,200,000₫$/, '시트 내역 미확인', { account: '계좌 미확인', sheet: '미확인', gap: '미확인' }, { sheet_account: null }],
+    [{ ...same, amount: { sheet: 500000, app: 1000000 }, postings: { sheet: 1, app: 2 } }, /^12\/23 · 매장 현금 · -500,000₫\n/, '중복 기표 의심 · 금액 불일치', { postings: '시트 1건 / APP 2건', gap: '-500,000₫' }],
+    [{ ...same, amount: { sheet: 500000, app: 200000 }, postings: { sheet: 2, app: 1 } }, /^12\/23 · 매장 현금 · \+300,000₫\n/, '일부 미반영 · 금액 불일치', { postings: '시트 2건 / APP 1건' }],
+    [{ amount: { sheet: 500000, app: null }, postings: { sheet: 1, app: 0 } }, /미반영\n/, '미반영', { postings: '시트 1건 / APP 0건' }],
+    [{ posting: { sheet: 'done', app: 'failed' } }, /자동 기표 실패\n/, '자동 기표 실패', {}],
+    [{ posting: { sheet: 'done', app: 'unknown' }, amount: { sheet: 500000, app: null } }, /결과 미확정 · 미반영\n/, '자동 기표 결과 미확정 · 미반영', { app: '미확인' }],
+    [{ amount: { sheet: 0.5, app: 1000000000000 }, account: transfer }, /^12\/23 · 매장 현금→.+ · -[\d,.]+₫\n/, '금액 불일치', { sheet: '0.5₫' }, { area: 'transfer', sheet_account: transfer.sheet }],
+    // Everything at once: one event, one card.
+    [{ posting: { sheet: 'done', app: 'failed' }, postings: { sheet: 1, app: 2 }, amount: { sheet: 500000, app: 900000 }, paymentStatus: { sheet: 'partial', app: 'paid' },
+      account: { sheet: 'store_cash', app: 'cho_personal_custody' }, businessDate: { sheet: '2026-12-22', app: '2026-12-23' }, allocation: { sheet: 0, app: 1000 } },
+    /^12\/23 · 시트 매장 현금 \/ APP 개인\(Cho\) · -400,000₫\n시트 500,000₫ \/ APP 900,000₫$/, '자동 기표 실패 · 중복 기표 의심 · 금액 불일치 · 지급 상태 불일치 · 계좌 불일치 · 귀속일 불일치 · 배분 불일치',
+    { accountSheet: '매장 현금', accountApp: '개인(Cho)', gap: '-400,000₫', postings: '시트 1건 / APP 2건', paymentStatus: '시트 부분 지급 / APP 지급', businessDate: '시트 2026-12-22 / APP 2026-12-23', allocation: '시트 0₫ / APP 1,000₫' }],
+  ]) {
+    const { ko, vi } = await shown({ compared, ...extra });
+    assert.match(ko.card, card); assert.equal(ko.rows.issue, issue);
+    for (const [key, value] of Object.entries(more)) assert.equal(ko.rows[key], value, `${issue}: ${key}`);
+    assert.deepEqual([Object.keys(vi.rows), vi.card.includes('₫')], [Object.keys(ko.rows), ko.card.includes('₫')]);
+    assert.doesNotMatch(Object.values(vi.rows).join() + vi.card, /[가-힣]/, issue);
+  }
+  // A balance: its unexplained part is not sheet - APP and is named so. A check: the step, no account, no amount.
+  const balance = await shown({ kind: 'account', area: null, sheet_account: null, compared: { account: 'cho_personal_custody', sheet: 1000, app: 5000, residual: -1500 } });
+  assert.deepEqual([balance.ko.card, balance.ko.red, balance.vi.card], ['12/23 · 개인(Cho) · 미확인 차액 -1,500₫\n시트 1,000₫ / APP 5,000₫', '-1,500₫', '23/12 · Cho · Lệch chưa rõ -1,500₫\nSheet 1,000₫ / APP 5,000₫']);
+  assert.deepEqual(balance.ko.rows, { date: '2026-12-23', account: '개인(Cho)', issue: '계좌 차액 원인 미확인', sheet: '1,000₫', app: '5,000₫', residual: '-1,500₫' });
+  for (const [reason, line] of [['timeout', '실패 단계: 회계시트 조회 · 응답 시간 초과'], ['not_finished', '미완료 단계: 회계시트 정리']]) {
+    const { ko } = await shown({ kind: 'check', area: null, sheet_account: null, compared: { step: 'sheet', reason } });
+    assert.deepEqual([ko.card, ko.red, ko.rows], [`12/23 · 장부 검산 미완료\n${line}`, undefined, { date: '2026-12-23', issue: '장부 검산 미완료', content: line }]);
+  }
+  // No facts (they could not be read, or an older DB) or an unknown difference: the stored text, nothing derived.
+  const plain = { ...same, amount: { sheet: 500000, app: 900000 } };
+  for (const drop of [i => { i.detail = { facts: { text: 'x' } }; }, i => { delete i.detail; }]) {
+    const { ko } = await shown({ compared: plain }, drop);
+    assert.match(ko.card, /POS 매출 불일치\n시트 500,000₫ \/ APP 900,000₫ · 차액 -400,000₫$/);
+    assert.deepEqual([ko.rows.account, ko.rows.issue, ko.rows.gap, ko.rows.area], ['계좌 미확인', 'POS 매출 불일치', '-400,000₫', undefined]);
+  }
+  for (const change of [d => { d.other = { sheet: 1, app: 2 }; }, d => { d.paymentStatus = { sheet: 'odd', app: 'paid' }; }]) {
+    const { ko } = await shown({ compared: plain }, i => change(i.detail.facts.differences));
+    assert.deepEqual([ko.rows.issue, ko.rows.gap], ['POS 매출 불일치', '-400,000₫']);
+  }
 });

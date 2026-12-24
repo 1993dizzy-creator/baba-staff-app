@@ -654,8 +654,9 @@ function AttendanceOverview() {
                                 const isAnyProcessing = processingRecordId === record.id;
 
                                 return (
-                                    <div key={record.id} style={unresolvedItemStyle}>
-                                        <div style={unresolvedItemTopRowStyle}>
+                                    <div key={record.id} style={missingCheckoutItemStyle}>
+                                        <div style={missingCheckoutInfoStyle}>
+                                        <div style={missingCheckoutNameRowStyle}>
                                             <span
                                                 style={{
                                                     ...unresolvedItemNameStyle,
@@ -667,7 +668,6 @@ function AttendanceOverview() {
                                             <time style={unresolvedItemDateStyle} dateTime={record.work_date}>{record.work_date}</time>
                                         </div>
 
-                                        <div style={unresolvedItemBottomRowStyle}>
                                             <span style={unresolvedItemMetaStyle}>
                                                 {formatCheckInTime(record.check_in_at)}
                                                 {" · "}
@@ -688,7 +688,9 @@ function AttendanceOverview() {
                                                 </span>
                                             )}
 
-                                            <div style={unresolvedItemButtonsRowStyle}>
+                                        </div>
+
+                                            <div style={missingCheckoutButtonsStyle}>
                                                 {isOrphan ? (
                                                     <button
                                                         type="button"
@@ -736,7 +738,6 @@ function AttendanceOverview() {
                                                     </>
                                                 )}
                                             </div>
-                                        </div>
                                     </div>
                                 );
                             })}
@@ -974,6 +975,33 @@ const unresolvedItemStyle: CSSProperties = {
     padding: 8,
 };
 
+// 10E-UI-SLIM: a missing check-out: what is known on the left, its two actions stacked on the right.
+const missingCheckoutItemStyle: CSSProperties = {
+    ...unresolvedItemStyle,
+    gridTemplateColumns: "minmax(0, 1fr) auto",
+    alignItems: "center",
+};
+
+const missingCheckoutInfoStyle: CSSProperties = {
+    display: "grid",
+    gap: 4,
+    minWidth: 0,
+};
+
+const missingCheckoutNameRowStyle: CSSProperties = {
+    display: "flex",
+    flexWrap: "wrap",
+    alignItems: "baseline",
+    gap: "2px 8px",
+    minWidth: 0,
+};
+
+const missingCheckoutButtonsStyle: CSSProperties = {
+    display: "grid",
+    gap: 6,
+    maxWidth: "min(140px, 28vw)",
+};
+
 const unresolvedItemTopRowStyle: CSSProperties = {
     display: "flex",
     flexWrap: "wrap",
@@ -1030,12 +1058,6 @@ const unresolvedItemDateStyle: CSSProperties = {
     fontVariantNumeric: "tabular-nums",
 };
 
-const unresolvedItemBottomRowStyle: CSSProperties = {
-    display: "grid",
-    gap: 8,
-    minWidth: 0,
-};
-
 const unresolvedItemMetaStyle: CSSProperties = {
     fontSize: 11,
     color: "#6b7280",
@@ -1047,12 +1069,6 @@ const unresolvedAutoTargetStyle: CSSProperties = {
     color: "#1d4ed8",
     fontWeight: 700,
     fontVariantNumeric: "tabular-nums",
-};
-
-const unresolvedItemButtonsRowStyle: CSSProperties = {
-    display: "flex",
-    flexWrap: "wrap",
-    gap: 8,
 };
 
 const unresolvedDetailButtonStyle: CSSProperties = {

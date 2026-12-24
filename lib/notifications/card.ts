@@ -107,11 +107,71 @@ const ACCOUNT_VI: Record<string, string> = { store_cash: "Tiền mặt", baba_co
   cho_personal_custody: "Cho", vuong_personal_custody: "Vương" };
 const AREAS: Record<string, Record<CardLang, string>> = {
   purchase: { ko: "입고·거래처 지급", vi: "Nhập hàng, trả NCC" }, expense: { ko: "일반 운영경비", vi: "Chi phí vận hành" },
-  income: { ko: "기타 수입", vi: "Thu khác" }, sales: { ko: "POS 매출", vi: "Doanh thu POS" }, card: { ko: "카드 입금·정산", vi: "Tiền thẻ" },
+  income: { ko: "기타 수입", vi: "Thu khác" }, sales: { ko: "POS 매출·수금", vi: "Doanh thu POS" }, card: { ko: "카드 입금·정산", vi: "Tiền thẻ" },
   payroll: { ko: "급여 지급", vi: "Trả lương" }, transfer: { ko: "자금 이동", vi: "Chuyển quỹ" }, recurring: { ko: "정기비용", vi: "Chi phí định kỳ" },
 };
 
+// 10E-UI-SLIM: every compared value that differs (ledger_sheet_review_diffs), from the facts stored with the text.
+const DIFFERENCES = ["posting", "postings", "amount", "paymentStatus", "account", "businessDate", "allocation"] as const;
+const DIFFERENCE_TEXT = {
+  ko: { failed: "자동 기표 실패", unknown: "자동 기표 결과 미확정", missingApp: "미반영", missingSheet: "시트 내역 미확인", duplicate: "중복 기표 의심", partial: "일부 미반영",
+    amount: "금액 불일치", paymentStatus: "지급 상태 불일치", account: "계좌 불일치", businessDate: "귀속일 불일치", allocation: "배분 불일치",
+    balance: "계좌 차액 원인 미확인", residual: "미확인 차액", count: (n: number) => `${n}건`, status: { paid: "지급", partial: "부분 지급", unpaid: "미지급" } as Record<string, string> },
+  vi: { failed: "Tự ghi sổ lỗi", unknown: "Chưa rõ kết quả tự ghi sổ", missingApp: "Chưa ghi sổ", missingSheet: "Không thấy trong sheet", duplicate: "Nghi ghi sổ trùng", partial: "Ghi sổ thiếu một phần",
+    amount: "Lệch số tiền", paymentStatus: "Lệch trạng thái trả tiền", account: "Lệch tài khoản", businessDate: "Lệch ngày ghi sổ", allocation: "Lệch phân bổ",
+    balance: "Chưa rõ nguyên nhân lệch", residual: "Lệch chưa rõ", count: (n: number) => `${n} bút toán`, status: { paid: "đã trả", partial: "trả một phần", unpaid: "chưa trả" } as Record<string, string> },
+} as const;
+type SheetDetail = Extract<NotificationDetail, { source: "sheet" }>;
+type Row = NotificationDetailView["rows"][number];
+const won = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })}₫`;
+
+/** The problems of one event and their two sides; null when these facts are absent or hold anything unknown (the text is shown then). */
+function ledgerDifferences(detail: SheetDetail, lang: CardLang): { issue: string; rows: Row[] } | null {
+  const found = detail.facts?.differences;
+  const keys = found ? DIFFERENCES.filter((key) => key in found) : [];
+  if (!found || !keys.length || keys.length !== Object.keys(found).length) return null;
+  const words = DIFFERENCE_TEXT[lang];
+  const issues: string[] = [], rows: Row[] = [];
+  const sides = (key: Row["key"], text: (value: unknown) => string | null) => {
+    const sheet = text(found[key]?.sheet), app = text(found[key]?.app);
+    if (sheet === null || app === null) return false;
+    rows.push({ key, value: `${LEDGER_TEXT[lang].sheet} ${sheet} / APP ${app}` });
+    return true;
+  };
+  const amount = detail.facts?.amount;
+  const missing = "amount" in found && (amount?.app == null || amount?.sheet == null);
+  for (const key of keys) {
+    const { sheet, app } = found[key] ?? {};
+    if (key === "posting") {
+      if (app !== "failed" && app !== "unknown") return null;
+      issues.push(words[app]);
+    } else if (key === "postings") {
+      if (!sides(key, (value) => (typeof value === "number" ? words.count(value) : null))) return null;
+      // As in the text: with one side missing altogether, that is the problem.
+      if (!missing) issues.push(Number(app) > Number(sheet) ? words.duplicate : words.partial);
+    } else if (key === "amount") issues.push(!missing ? words.amount : amount?.app == null ? words.missingApp : words.missingSheet);
+    else {
+      issues.push(words[key]);
+      // The two accounts have their own rows.
+      if (key !== "account" && !sides(key, (value) => (key === "paymentStatus" ? words.status[String(value)] ?? null
+        : key === "allocation" ? (typeof value === "number" ? won(value) : null)
+        : /^\d{4}-\d{2}-\d{2}$/.test(String(value)) ? longDate(String(value), lang) : null))) return null;
+    }
+  }
+  const money = (value: number | null | undefined) => (typeof value === "number" ? won(value) : LEDGER_TEXT[lang].unknown);
+  const figures: Row[] = amount ? [{ key: "sheet", value: money(amount.sheet) }, { key: "app", value: money(amount.app) }] : [];
+  if (amount && "amount" in found) {
+    const gap = missing ? null : Number(amount.sheet) - Number(amount.app);
+    figures.push({ key: "gap", value: gap === null ? LEDGER_TEXT[lang].unknown : `${gap > 0 ? "+" : "-"}${won(Math.abs(gap))}`, red: true });
+  }
+  return { issue: issues.join(" · "), rows: [...figures, ...rows] };
+}
+
 type LedgerFacts = {
+  /** The stored facts of the event; null = none (older DB, or they could not be read): the text alone is shown. */
+  stored: SheetDetail | null;
+  /** The account of a balance, which its text already names. */
+  balance: string | null;
   date: string; issue: string; second: string; area: string | null;
   /** One name, or both sides when they differ; null = this problem is not about an account. undefined = older DB. */
   account: { sheet: string; app: string } | null | undefined;
@@ -130,6 +190,8 @@ function ledgerFacts(item: CardSource, lang: CardLang, lines: string[]): LedgerF
   const amounts = LEDGER_AMOUNTS[lang].exec(lines[1]);
   const issue = words.issue(match[4]);
   return {
+    stored: facts,
+    balance: facts?.kind === "account" && one ? name(one) : null,
     date: `${match[1]}-${match[2]}-${match[3]}`,
     issue: facts?.area === "purchase" && facts.party ? `${words.purchase} · ${issue}` : issue,
     second: lines[1],
@@ -190,6 +252,14 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     if (!facts) return null;
     const account = !facts.account ? null : facts.account.sheet === facts.account.app ? facts.account.sheet
       : `${LEDGER_TEXT[lang].sheet} ${facts.account.sheet} / APP ${facts.account.app}`;
+    // 10E-UI-SLIM: with a known difference: date, account, difference; then both amounts. The problem is in the window.
+    // The unexplained part of a balance is not sheet - APP, so it says what it is.
+    if (facts.stored && facts.amounts?.gap) {
+      const gap = facts.amounts.gap;
+      const line = [dayMonth(facts.date, lang), facts.balance ?? account, facts.balance ? `${DIFFERENCE_TEXT[lang].residual} ${gap}` : gap].filter(Boolean).join(" · ");
+      return { label: LABELS.ledgerReview[lang], detail: `${line}\n${LEDGER_TEXT[lang].sheet} ${facts.amounts.sheet} / APP ${facts.amounts.app}`,
+        emphasis: [line.length - gap.length, line.length] };
+    }
     // Both accounts are already the second line when they are the only difference.
     const first = [dayMonth(facts.date, lang), account && !facts.second.startsWith(account) ? account : null, facts.issue].filter(Boolean).join(" · ");
     const detail = `${first}\n${facts.second}`;
@@ -270,7 +340,8 @@ export function notificationCardText(item: CardSource, lang: CardLang): Notifica
 }
 
 export type NotificationDetailView = {
-  rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "issue" | "sheet" | "app" | "gap" | "content"; value: string; red?: boolean }[];
+  rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "party" | "issue" | "sheet" | "app" | "gap" | "residual"
+    | "paymentStatus" | "businessDate" | "allocation" | "postings" | "content"; value: string; red?: boolean }[];
   items: { name: string; quantity: string }[];
   /** Short items an older notification counted without naming them. */
   more: number;
@@ -294,11 +365,18 @@ export function notificationDetailView(item: CardSource, lang: CardLang): Notifi
       const rows: NotificationDetailView["rows"] = [{ key: "date", value: longDate(facts.date, lang) }];
       if (facts.account && facts.account.sheet !== facts.account.app) {
         rows.push({ key: "accountSheet", value: facts.account.sheet }, { key: "accountApp", value: facts.account.app });
-      } else if (facts.account !== null) rows.push({ key: "account", value: facts.account?.sheet ?? LEDGER_TEXT[lang].accountUnknown });
+      } else if (facts.balance) rows.push({ key: "account", value: facts.balance });
+      else if (facts.account !== null) rows.push({ key: "account", value: facts.account?.sheet ?? LEDGER_TEXT[lang].accountUnknown });
       if (facts.area) rows.push({ key: "area", value: facts.area });
-      rows.push({ key: "issue", value: facts.issue });
+      const differences = facts.stored ? ledgerDifferences(facts.stored, lang) : null;
+      if (differences) {
+        if (facts.stored?.party) rows.push({ key: "party", value: facts.stored.party });
+        rows.push({ key: "issue", value: differences.issue }, ...differences.rows);
+        return { rows, items: [], more: 0, text: null };
+      }
+      rows.push({ key: "issue", value: facts.balance ? DIFFERENCE_TEXT[lang].balance : facts.issue });
       if (facts.amounts) rows.push({ key: "sheet", value: facts.amounts.sheet }, { key: "app", value: facts.amounts.app },
-        { key: "gap", value: facts.amounts.gap ?? LEDGER_TEXT[lang].unknown, red: true });
+        { key: facts.balance ? "residual" : "gap", value: facts.amounts.gap ?? LEDGER_TEXT[lang].unknown, red: true });
       else rows.push({ key: "content", value: facts.second });
       return { rows, items: [], more: 0, text: null };
     }

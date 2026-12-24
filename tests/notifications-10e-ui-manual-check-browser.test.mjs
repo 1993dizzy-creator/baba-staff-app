@@ -26,7 +26,7 @@ const ledger = (id, account, sheet, app, extra = {}) => {
     bodyVi: `2026-12-23 · Doanh thu POS · Lệch số tiền\nSheet ${won(sheet)} / APP ${won(app)} · Lệch ${sign}${won(gap)}`,
     subjectType: 'ledger_review_case', subjectId: String(id), href: '/admin/ledger?month=2026-12', checkVersion: V(id),
     detail: { source: 'sheet', kind: 'transaction', area: 'sales', date: '2026-12-23', party: null, account: { sheet: account, app: account },
-      accountNames: { store_cash: '매장 현금', cho_personal_custody: '개인(Cho)' }, facts: { amount: { sheet, app } } }, ...extra };
+      accountNames: { store_cash: '매장 현금', cho_personal_custody: '개인(Cho)' }, facts: { amount: { sheet, app }, differences: { amount: { sheet, app } } } }, ...extra };
 };
 const pos = (id, extra = {}) => ({ ...base, id, typeCode: 'inventory.pos_deduction_pending', domain: 'inventory', titleKo: '재고 부족으로 POS 영수증 미차감', titleVi: 'Hóa đơn POS chưa trừ kho do thiếu hàng',
   bodyKo: '영업일 2026-12-21 · 영수증 2601008260\nSông Cái Floral Gin: 필요 0.071 Chai / 현재 0 Chai (부족 0.071 Chai)\n재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.',
@@ -75,23 +75,36 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
     mkdirSync('.local', { recursive: true });
     const shots = mkdtempSync('.local/notification-10e-ui-');
     const many = pos(5, { detail: { source: 'pos', table: null, itemCount: 31, items: Array.from({ length: 24 }, (_, n) => ({ name: `QA Rượu vang đỏ tên rất dài ${n + 1}`, unit: 'Chai', shortage: n + 0.5 })) } });
-    const items = [ledger(14, 'cho_personal_custody', 1374000, 1374400), ledger(13, 'store_cash', 6140000, 6182900), pos(6), many];
+    // Several problems of one event, two long accounts and large amounts.
+    const wide = ledger(15, 'a', 123456789000, 987654321000);
+    Object.assign(wide.detail, { party: 'QA Công ty TNHH Thương mại Dịch vụ Hoàng Phương', account: { sheet: 'x', app: 'y' }, accountNames: { x: 'QA Tài khoản ngân hàng dài', y: 'QA 개인 보관금 계좌(Nguyễn)' } });
+    Object.assign(wide.detail.facts.differences, { paymentStatus: { sheet: 'paid', app: 'partial' }, account: { sheet: 'x', app: 'y' }, businessDate: { sheet: '2026-12-22', app: '2026-12-23' } });
+    const items = [ledger(14, 'cho_personal_custody', 1374000, 1374400), ledger(13, 'store_cash', 6140000, 6182900), pos(6), many, wide];
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const t = notificationDetailText[lang], ko = lang === 'ko', at = `${lang} ${width}`;
       await open(page, { lang, width, items });
       await cardOf(page, 14).waitFor();
       assert.deepEqual([await detail(page, 14), await detail(page, 13), await detail(page, 6)], ko ? [
-        '12/23 · 개인(Cho) · POS 매출 불일치\n시트 1,374,000₫ / APP 1,374,400₫ · 차액 -400₫',
-        '12/23 · 매장 현금 · POS 매출 불일치\n시트 6,140,000₫ / APP 6,182,900₫ · 차액 -42,900₫',
+        '12/23 · 개인(Cho) · -400₫\n시트 1,374,000₫ / APP 1,374,400₫',
+        '12/23 · 매장 현금 · -42,900₫\n시트 6,140,000₫ / APP 6,182,900₫',
         '영업일 26-12-21 · BAR9\nSông Cái Floral Gin · 0.071 Chai 부족'] : [
-        '23/12 · Cho · Lệch doanh thu POS\nSheet 1,374,000₫ / APP 1,374,400₫ · Lệch -400₫',
-        '23/12 · Tiền mặt · Lệch doanh thu POS\nSheet 6,140,000₫ / APP 6,182,900₫ · Lệch -42,900₫',
+        '23/12 · Cho · -400₫\nSheet 1,374,000₫ / APP 1,374,400₫',
+        '23/12 · Tiền mặt · -42,900₫\nSheet 6,140,000₫ / APP 6,182,900₫',
         'Ngày KD 21/12/2026 · BAR9\nSông Cái Floral Gin · thiếu 0.071 Chai']);
       assert.deepEqual(await page.locator('[data-emphasis]').evaluateAll(n => n.slice(0, 3).map(x => [x.innerText, getComputedStyle(x).color])),
         [['-400₫', RED], ['-42,900₫', RED], ['0.071 Chai', RED]], at);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${at} overflow`);
       await page.screenshot({ path: `${shots}/${lang}-${width}-cards.png` });
+      assert.ok(await page.locator('[data-notification-detail]').evaluateAll(n => n.every(x => x.scrollWidth <= x.clientWidth + 1)), `${at} card text`);
       const before = await requests(page);
+
+      await show(page, 15);
+      const all = Object.fromEntries((await rows(page)).map(r => [r[0], r[1]]));
+      assert.deepEqual(Object.keys(all), ['date', 'accountSheet', 'accountApp', 'area', 'party', 'issue', 'sheet', 'app', 'gap', 'paymentStatus', 'businessDate']);
+      assert.equal(all.issue.split(' · ').length, 4, `${at} every problem of the event`);
+      assert.ok(await dialog(page).evaluate(n => n.scrollWidth <= innerWidth && [...n.querySelectorAll('dd, dt')].every(x => x.scrollWidth <= x.clientWidth + 1)), `${at} window text`);
+      await page.screenshot({ path: `${shots}/${lang}-${width}-several.png` });
+      await page.keyboard.press('Escape'); await gone(page);
 
       await show(page, 14);
       const seen = await rows(page);
