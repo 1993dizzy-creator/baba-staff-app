@@ -160,7 +160,7 @@ test('the database decides: a valid ending is never given up, whatever the calle
   });
   const helper = `select has_function_privilege(r,'pos_open_orders_private.closure_void_v1(text,date,text)','execute') a,has_function_privilege(r,'pos_open_orders_private.commit_quarantine_v1(uuid,uuid,jsonb,jsonb)','execute') b from unnest(array['anon','authenticated','service_role']) r`;
   await run(FULL, async f => { assert.ok((await f.db.query(helper)).rows.every(r => !r.a && !r.b)); await assert.rejects(f.db.exec(RELEASE), /source_mismatch/); await f.db.exec('rollback'); });
-  await run({ after: [] }, async f => { await f.db.exec(RELEASE); const b = await board2242(f.db, f.day); await b.cancel(b.mergedReceipt); await b.collect(); await b.collect(); }); // independent of FIX-01/02
+  await run({ after: [DISPLAY] }, async f => { await assert.rejects(f.db.exec(RELEASE), /source_mismatch/); await f.db.exec('rollback'); }); // only after both earlier migrations
 });
 
 test('a release decided by the database counts as a partial collection: the payment observer waits for the next one', async () => {
@@ -172,6 +172,52 @@ test('a release decided by the database counts as a partial collection: the paym
     const raced = await b.tryCollect({ onCommitted, loadReceiptEvidence: stale, loadMergeReceiptEvidence: stale });
     assert.deepEqual([raced.status, raced.quarantined, observed], ['committed', 1, 1]);
     assert.equal((await facts(f, 'm-eight')).q, true); assert.equal((await b.tryCollect({ onCommitted })).status, 'committed');
+  });
+});
+
+/** Two orders linked while open (contract 6), then paid by bill 900 and proven by the collector. */
+const linkedPair = async (f, b) => { const a = b.guest('l-three', '3', 9), c = b.guest('l-two', 'BAR2', 8); await b.collect(); b.merge(a, c); await b.collect(); await b.pay(a, 900); await b.collect(); await f.worker.observeVerifiedPayments(); return a; };
+const PAIR = ['3', 'BAR2'], change = (f, id, sql) => f.db.query('update pos_sales_receipts set ' + sql + ' where id=$1', [id]);
+const board = async f => { const s = await f.states(), c = await f.auto(); return names => names.map(n => [s[n], c.keys[idOf(n)]?.receiptId ?? null, c.display.receipts[idOf(n)]?.receiptId ?? null, !!c.observations[idOf(n)]]); };
+const LOCKED = ['unknown', null, null, false];
+
+test('linked merge whose bill no longer meets the link conditions: only the closure ends, the link stays, no collection fails', async () => {
+  const bad = { 'amount below the merged orders': 'total_amount=50000', 'merged table no longer named': `raw_json=raw_json||'{"TableName":"3"}'`,
+    'dated before the orders': "ref_date=ref_date-interval '3 hours'", 'own bill of the merged order': null };
+  for (const [name, sql] of Object.entries(bad)) {
+    if (sql) await run({ after: [DISPLAY, PROOF] }, async f => { const b = await board2242(f.db, f.day); await linkedPair(f, b); await change(f, 900, sql); // RED: before this migration
+      for (let i = 0; i < 2; i++) assert.deepEqual(await b.tryCollect(), { status: 'failed', code: 'open_orders_vanished' }, name); });
+    await run(FULL, async f => {
+      const b = await board2242(f.db, f.day); await linkedPair(f, b); await clean(f, 1, 'BAR2'); const others = (await board(f))([...ORDINARY, '8', 'BAR6']), linkedAt = async () => (await f.db.query("select merge_linked_at::text a,merge_target_table t from pos_open_orders_private.orders where order_id='l-two'")).rows[0], link = await linkedAt(), stored = await facts(f, 'l-two');
+      if (sql) await change(f, 900, sql); else await putReceipt(f.db, f.day, 901, 'l-two', 'BAR2', { status: 1 });
+      const alone = name === 'merged table no longer named'; // then bill 900 is an ordinary payment of table 3
+      for (let i = 0; i <= 3; i++) { if (i) await b.collect(); const now = await board(f);
+        assert.deepEqual(now(['BAR2'])[0], LOCKED, name + i); const three = now(['3'])[0]; assert.deepEqual(three, alone ? ['paid', 900, 900, false] : LOCKED, name + i);
+        assert.deepEqual(now([...ORDINARY, '8', 'BAR6']), others, name + i);
+        if (i === 1) { const entry = (await lastRun(f)).mergeLinks.find(l => l.orderId === 'l-two'); assert.equal(entry.releasedClosure.reason, sql ? 'link_receipt_invalid' : 'merged_order_has_receipt'); assert.equal(entry.releasedClosure.evidenceHash, stored.h); }
+        if (i) { assert.deepEqual(await facts(f, 'l-two'), { ...stored, c: null, m: null, h: null }); assert.deepEqual(await linkedAt(), link); } }
+      if (name.startsWith('amount')) { // corrected back: proven again by the collector, with a new timer and without the old cleaning
+        await change(f, 900, 'total_amount=200000'); assert.deepEqual((await board(f))(PAIR), [LOCKED, LOCKED]);
+        await b.collect(); assert.deepEqual((await board(f))(PAIR), [['paid', 900, 900, false], ['paid', 900, 900, false]]); assert.deepEqual((await f.auto()).cleanedTableIds, []); }
+    });
+  }
+  // Still a valid link payment (discount, other menu, lower but sufficient amount): proven again as before, never released.
+  for (const sql of ['total_amount=150000', 'discount_amount=10000', `raw_json=jsonb_set(raw_json,'{SAInvoiceDetails,0,ItemID}','"other"')`]) await run(FULL, async f => {
+    const b = await board2242(f.db, f.day); await linkedPair(f, b); await change(f, 900, sql);
+    for (let i = 0; i < 2; i++) { assert.deepEqual((await board(f))(PAIR), [['paid', 900, 900, false], ['paid', 900, 900, false]], sql); await b.collect(); } assert.equal((await facts(f, 'l-two')).c, 900); });
+});
+
+test('edited merged bill: no paid display, key or timer before the next collection; the #8885 shape keeps its display', async () => {
+  const edits = ['total_amount=190000', 'discount_amount=10000', `raw_json=jsonb_set(raw_json,'{SAInvoiceDetails,0,ItemID}','"other"')`, `raw_json=jsonb_set(raw_json,'{SAInvoiceDetails,0,Quantity}','2')`];
+  for (const sql of edits) await run(FULL, async f => {
+    const b = await board2242(f.db, f.day); await f.worker.observeVerifiedPayments(); const others = (await board(f))(ORDINARY); await change(f, b.mergedReceipt, sql);
+    for (let i = 0; i < 2; i++) { const now = await board(f); assert.deepEqual([now(['8', 'BAR6']), now(ORDINARY)], [[LOCKED, LOCKED], others], sql + i); await b.collect(); }
+  });
+  // Bill of the surviving order names another table only: shown as paid, never executable; hidden once edited.
+  await run(FULL, async f => {
+    const b = await board2242(f.db, f.day); await change(f, b.mergedReceipt, `raw_json=raw_json||'{"TableName":"BAR6"}'`);
+    for (let i = 0; i < 2; i++) { assert.deepEqual((await board(f))(['BAR6'])[0], ['paid', null, b.mergedReceipt, false]); await b.collect(); }
+    await change(f, b.mergedReceipt, 'total_amount=190000'); assert.deepEqual((await board(f))(['BAR6'])[0], LOCKED);
   });
 });
 
@@ -190,7 +236,7 @@ test('provider failures and unreadable evidence still fail the run and keep the 
 
 test('migration scope', () => {
   const code = RELEASE.replace(/--.*$/gm, '');
-  assert.deepEqual([...code.matchAll(/create (?:or replace )?function (\S+)\(/g)].map(m => m[1].split('.')[1]), ['closure_void_v1', 'commit_quarantine_v1']);
+  assert.deepEqual([...code.matchAll(/create (?:or replace )?function (\S+)\(/g)].map(m => m[1].split('.')[1]), ['closure_void_v1', 'commit_quarantine_v1', 'commit_v1', 'merge_receipt_conflict_v1']);
   assert.doesNotMatch(code, /\bdelete from\b|\binsert into\b|\btruncate\b|\bgrant\b|\bdrop\b|create (?:table|index|trigger|policy)|alter table/i);
   assert.doesNotMatch(code, /update public\./);
 });

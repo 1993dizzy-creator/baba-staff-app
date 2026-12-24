@@ -79,7 +79,7 @@ test('native PostgreSQL closure release: cancel and reissue against a running co
         board.merge(a, c); await board.collect(); await board.pay(a, 900); await board.collect();
         assert.equal((await row('l-two')).c, 900);
         await other.query('begin'); await other.query(CANCEL(900)); const run = board.tryCollect(); await blocked(); await other.query('commit');
-        t.diagnostic('linked race: ' + JSON.stringify(await run)); await board.collect();
+        assert.equal((await run).status, 'committed'); await board.collect();
         assert.deepEqual([await row('l-two'), await keys(['3', 'BAR2']), await keys()], [{ c: null, q: false, l: 'l-three' }, [null, null], [board.mergedReceipt, board.mergedReceipt]]);
       });
       await scenario('receipts locked longer than the limit: the run fails, the snapshot stays, the next one succeeds', async ({ other, board, row }) => {
