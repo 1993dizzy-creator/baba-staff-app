@@ -1,5 +1,5 @@
 const ko = {
-  title: "예약 관리", today: "오늘 예약", inbox: "Zalo 수신함", schedule: "전체 일정", create: "예약 등록",
+  title: "예약 관리", today: "오늘 예약", inbox: "수신함", schedule: "전체 일정", create: "예약 등록",
   total: "오늘 예약", summaryTotal: "전체", pending: "확인 대기", guests: "예약 인원", businessDay: "영업일", visitDay: "방문 날짜",
   summaryUnits: { total: "건", pending: "건", guests: "명" },
   zoneHint: "베트남 시간 · 영업일은 03:00에 시작합니다", planHint: "테이블 배정은 예약 계획입니다. 실제 POS 점유와 별도로 관리합니다.",
@@ -22,7 +22,14 @@ const ko = {
   mismatch: "내용 변경 감지", reprocess: "다시 검토", reprocessCount: "재검토 횟수", dismiss: "무시 처리", reviewNote: "검토 메모",
   candidate: "예약 후보 등록", linked: "연결 예약", inboxEmpty: "수신 메시지가 없습니다", inboxId: "수신 메시지",
   inboxDateRange: "조회 기간", inboxFrom: "시작일", inboxTo: "종료일",
-  inboxHistoryLimit: "수신함의 개별 처리 담당자·이력 조회는 아직 제공되지 않습니다. 연결 예약에서 등록·확정 담당자와 변경 이력을 확인할 수 있습니다.",
+  inboxCandidate: "예약 정보", inboxCandidateMissing: "확인할 수 없는 항목은 비워 두었습니다. 원본을 확인해 입력해 주세요.",
+  inboxCandidateVerify: "등록하기 전에 원본과 예약 정보를 확인해 주세요.", inboxOptions: "추가 정보 및 테이블 배정",
+  inboxReviews: {
+    change: "예약 변경 또는 취소 요청일 수 있습니다. 기존 예약을 확인해 처리해 주세요.",
+    multiple: "여러 예약이나 선택지가 포함된 메시지일 수 있습니다. 내용을 먼저 확인해 주세요.",
+    duplicate: "중복 요청일 수 있습니다. 수신함과 기존 예약을 확인해 주세요.",
+    unavailable: "이 메시지에서 확인할 수 있는 예약 정보가 없습니다.",
+  },
   purged: "보존기간에 따라 개인정보가 삭제되었습니다", duplicate: "중복 수신", partial: "예약은 등록됐지만 테이블 배정이 완료되지 않았습니다. 상세에서 다시 배정해 주세요.",
   limited: "조회 한도에 도달했습니다. 날짜 범위를 줄여 주세요.", privateHint: "개인정보는 권한에 따라 표시됩니다", filter: "필터",
   states: { pending: "확인 대기", confirmed: "확정", arrived: "도착", completed: "이용 완료", cancelled: "취소", no_show: "노쇼" },
@@ -34,7 +41,7 @@ const ko = {
   weekdays: ["월", "화", "수", "목", "금", "토", "일"],
 };
 const vi: typeof ko = {
-  title: "Quản lý đặt bàn", today: "Đặt bàn hôm nay", inbox: "Hộp thư Zalo", schedule: "Lịch đặt bàn", create: "Thêm đặt bàn",
+  title: "Quản lý đặt bàn", today: "Đặt bàn hôm nay", inbox: "Hộp thư đến", schedule: "Lịch đặt bàn", create: "Thêm đặt bàn",
   total: "Đặt bàn hôm nay", summaryTotal: "Tổng", pending: "Chờ xác nhận", guests: "Số khách", businessDay: "Ngày kinh doanh", visitDay: "Ngày đến",
   summaryUnits: { total: "", pending: "", guests: "" },
   zoneHint: "Giờ Việt Nam · Ngày kinh doanh bắt đầu lúc 03:00", planHint: "Phân bàn là kế hoạch đặt chỗ, được quản lý riêng với tình trạng bàn thực tế trên POS.",
@@ -57,7 +64,14 @@ const vi: typeof ko = {
   mismatch: "Phát hiện nội dung thay đổi", reprocess: "Kiểm tra lại", reprocessCount: "Số lần kiểm tra lại", dismiss: "Bỏ qua", reviewNote: "Ghi chú xử lý",
   candidate: "Tạo đề xuất đặt bàn", linked: "Đặt bàn liên kết", inboxEmpty: "Chưa có tin nhắn", inboxId: "Tin nhắn",
   inboxDateRange: "Khoảng ngày", inboxFrom: "Từ ngày", inboxTo: "Đến ngày",
-  inboxHistoryLimit: "Chưa hỗ trợ xem người xử lý và từng bước xử lý của hộp thư. Bạn có thể xem người tạo, người xác nhận và lịch sử trong đặt bàn liên kết.",
+  inboxCandidate: "Thông tin đặt bàn", inboxCandidateMissing: "Các mục chưa rõ được để trống. Vui lòng xem tin nhắn gốc và điền thông tin.",
+  inboxCandidateVerify: "Kiểm tra tin nhắn gốc và thông tin đặt bàn trước khi lưu.", inboxOptions: "Thông tin thêm và phân bàn",
+  inboxReviews: {
+    change: "Tin nhắn có thể là yêu cầu thay đổi hoặc hủy. Vui lòng kiểm tra đặt bàn hiện có.",
+    multiple: "Tin nhắn có thể chứa nhiều lượt đặt bàn hoặc nhiều lựa chọn. Vui lòng kiểm tra nội dung.",
+    duplicate: "Yêu cầu có thể bị trùng. Vui lòng kiểm tra hộp thư và các đặt bàn hiện có.",
+    unavailable: "Không xác định được thông tin đặt bàn từ tin nhắn này.",
+  },
   purged: "Thông tin cá nhân đã được xóa theo thời hạn lưu trữ", duplicate: "Nhận trùng lặp", partial: "Đã tạo đặt bàn nhưng chưa phân bàn thành công. Vui lòng phân bàn lại trong phần chi tiết.",
   limited: "Đã đạt giới hạn truy vấn. Vui lòng thu hẹp khoảng ngày.", privateHint: "Thông tin cá nhân được hiển thị theo quyền truy cập", filter: "Bộ lọc",
   states: { pending: "Chờ xác nhận", confirmed: "Đã xác nhận", arrived: "Đã đến", completed: "Hoàn tất", cancelled: "Đã hủy", no_show: "Không đến" },
