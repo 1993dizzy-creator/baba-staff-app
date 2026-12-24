@@ -22,6 +22,7 @@ const order={reservation_list_v1:['p_actor_user_id','p_business_date_from','p_bu
 function harness(db) {
   const h=authHarness();const calls=[];let override;
   const api=loadTs('lib/reservations/server-api.ts',{'server-only':{},'next/server':nextMock,'@/lib/auth/server-auth':h.auth,
+    '@/lib/pos/cukcuk/open-orders-scope':{openOrdersScope:()=>`${'a'.repeat(64)}:branch-fixture`},
     '@/lib/common/business-time':time,'@/lib/zalo/webhook-poc':zalo,'./policy.ts':policy,'./dto.ts':dto,'./types.ts':types,
     '@/lib/supabase/server':{supabaseServer:{rpc:async(name,args)=>{
       calls.push([name,args]);
@@ -40,6 +41,31 @@ function login(h,id,role) {h.h.setActor({id,role,is_active:true,app_login_enable
 const key=n=>`${String(n).padStart(8,'0')}-1111-4111-8111-111111111111`;
 const payload=extra=>({customerName:'SYNTHETIC PRIVATE NAME',customerContact:'SYNTHETIC PRIVATE CONTACT',note:'SYNTHETIC PRIVATE NOTE',
   partySize:4,durationMinutes:120,reservedAt:'2026-11-15T19:00:00+07:00',requestKey:key(1),...extra});
+
+test('POS correction on the existing assignment route checks the session and scopes the input', async () => {
+  const old = process.env.BABA_SESSION_SECRET;
+  process.env.BABA_SESSION_SECRET = 'offline-phase-two-session-secret-32-characters';
+  try {
+    const h = harness(null);
+    const body = { expectedVersion: 2, posAction: 'link', orderId: ' ORDER-A ', actorUserId: 1, scope: 'invalid' };
+    login(h, 5, 'staff');
+    assert.equal((await h.request('assign', { id: 1, body })).response.status, 403);
+    login(h, 4, 'leader');
+    assert.equal((await h.request('assign', { id: 1, body: { ...body, tableId: policy.reservationTables[0].id } })).response.status, 400);
+    assert.equal(h.calls.length, 0);
+    h.setOverride(() => ({ data: { status: 'pos_order_conflict' }, error: null }));
+    assert.equal((await h.request('assign', { id: 1, body })).response.status, 409);
+    assert.deepEqual(h.calls, [['reservation_pos_link_v1', {
+      p_actor_user_id: 4, p_reservation_id: 1, p_expected_version: 2,
+      p_scope: `${'a'.repeat(64)}:branch-fixture`, p_action: 'link', p_order_id: 'order-a',
+    }]]);
+    h.setOverride(() => ({ data: null, error: { code: '40001' } }));
+    assert.equal((await h.request('assign', { id: 1, body: { expectedVersion: 2, posAction: 'unlink' } })).response.status, 409);
+  } finally {
+    if (old === undefined) delete process.env.BABA_SESSION_SECRET;
+    else process.env.BABA_SESSION_SECRET = old;
+  }
+});
 
 test('create supplies the new default on the old DB and only a manager can acknowledge a current overlap',async()=>{
   const old=process.env.BABA_SESSION_SECRET;process.env.BABA_SESSION_SECRET='offline-phase-two-session-secret-32-characters';

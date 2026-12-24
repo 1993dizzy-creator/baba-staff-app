@@ -37,7 +37,7 @@ const vn = (local) => new Date(`${local.length === 16 ? local + ':00' : local}+0
 const storeBusinessDate = (now) => { const t = new Date(now.getTime() + 7 * 3600_000 - 3 * 3600_000); return t.toISOString().slice(0, 10); };
 
 function harness({ at, enabled = 'true', secret = SECRET, claim = 'collecting', rpcError = {}, login, cukcuk, adapterError,
-  previous = [], receipts = [], auto = false, scheduleError = false } = {}) {
+  previous = [], receipts = [], auto = false, scheduleError = false, reservation = false } = {}) {
   const calls = [];
   const meta = {};
   const rpc = async (name, args) => {
@@ -45,7 +45,7 @@ function harness({ at, enabled = 'true', secret = SECRET, claim = 'collecting', 
     if (rpcError[name]) return { data: null, error: rpcError[name] };
     if (name === 'pos_open_orders_claim') { meta.claimArgs = args; return { data: { status: claim }, error: null }; }
     if (name === 'pos_open_orders_read') return { data: { recoveryContractVersion: 2, sync: null, orders: previous }, error: null };
-    if (name === 'pos_open_orders_commit') { meta.orders = args.p_orders; return { data: { status: 'committed', runId: args.p_run_id, orders: args.p_orders.length, lines: args.p_orders.reduce((s, o) => s + (o.lines?.length ?? 0), 0) }, error: null }; }
+    if (name === 'pos_open_orders_commit') { meta.orders = args.p_orders; meta.manifest = args.p_manifest; return { data: { status: 'committed', runId: args.p_run_id, orders: args.p_orders.length, lines: args.p_orders.reduce((s, o) => s + (o.lines?.length ?? 0), 0) }, error: null }; }
     if (name === 'pos_open_orders_fail') { meta.failCode = args.p_code; return { data: { status: 'failed', code: args.p_code }, error: null }; }
     throw Error('unexpected rpc ' + name);
   };
@@ -77,6 +77,10 @@ function harness({ at, enabled = 'true', secret = SECRET, claim = 'collecting', 
     'next/server': {after:fn=>{if(scheduleError)throw Error('after unavailable');calls.push('after:registered');meta.background=fn;}},
     '@/lib/sales/table-auto-normal': {autoNormalActivation:()=>auto?'activation':null},
     '@/lib/sales/table-payment-observer-server': {observeVerifiedPayments:async()=>{calls.push('observer');}},
+    '@/lib/reservations/pos-reconciliation-server': {
+      reservationPosEnabled:()=>reservation,
+      scheduleReservationArrival:()=>{calls.push('reservation:scheduled');throw Error('synthetic reservation scheduling failure');},
+    },
     '@/lib/pos/cukcuk/sales-sync-cron-shared': cronShared,
     '@/lib/pos/cukcuk/open-orders-sync-server': sync,
     '@/lib/pos/cukcuk/open-orders-cron-policy': policy,
@@ -303,11 +307,12 @@ test('static: current route config/reuse/lock guards and the original cron deliv
   assert.match(src, /export const maxDuration = 180;/);
   const imports = [...src.matchAll(/from "([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(imports, ['@/lib/pos/cukcuk/sales-sync-cron-shared', 'next/server', '@/lib/sales/table-auto-normal',
-    '@/lib/sales/table-payment-observer-server', '@/lib/pos/cukcuk/open-orders-sync-server', '@/lib/pos/cukcuk/open-orders-cron-policy']);
+    '@/lib/sales/table-payment-observer-server', '@/lib/pos/cukcuk/open-orders-sync-server',
+    '@/lib/reservations/pos-reconciliation-server', '@/lib/pos/cukcuk/open-orders-cron-policy']);
   assert.doesNotMatch(src, /pos_open_orders_|advisory|lease_until|fetch\(|loginCukcuk|supabase/);
   assert.ok(src.indexOf('authorizeCron(req)') < src.indexOf('openOrdersSyncEnabled()'));
   assert.ok(src.indexOf('openOrdersSyncEnabled()') < src.indexOf('evaluateOpenOrdersCronWindow(now)'));
-  assert.ok(src.indexOf('evaluateOpenOrdersCronWindow(now)') < src.indexOf('runCentralOpenOrderSync(now)'));
+  assert.ok(src.indexOf('evaluateOpenOrdersCronWindow(now)') < src.indexOf('runCentralOpenOrderSync(now,'));
   assert.equal(policy.OPEN_ORDERS_CRON_LAST_START_MINUTE, 2 * 60 + 54);
   assert.match(src, /17:00–02:54:59/);
   assert.match(src, /"2-57\/5 10-19 \* \* \*"/);
@@ -328,4 +333,102 @@ test('automatic observer is registered only after commit, runs after response, a
  }
  const failed=harness({auto:true,scheduleError:true}),r=await failed.run();assert.equal(r.status,200);assert.equal(r.body.outcome,'committed');
  assert.ok(r.logged.some(x=>x.includes('OBSERVATION_SCHEDULE_FAILED')));
+});
+
+test('reservation integration keeps provider calls and synchronous DB calls identical even if its callback throws', async t => {
+  const orderDate = '2026-11-09T19:58:00+07:00';
+  const entry = { Id: ORDER_ID, No: '1.1', Status: 1, Type: 1, Date: orderDate, TotalAmount: 30000, TableName: 'BAR10' };
+  const cukcuk = url => ({ status: 200, json: new URL(url).pathname.endsWith('/paging')
+    ? { Success: true, Code: 200, Total: 1, Data: [entry] }
+    : { Success: true, Code: 200, Data: { ...entry, OrderDetails: [] } } });
+  const off = harness({ cukcuk });
+  const on = harness({ cukcuk, reservation: true });
+  const start = performance.now();
+  const baseline = await off.run();
+  const baseElapsed = performance.now() - start;
+  const enabledStart = performance.now();
+  const enabled = await on.run();
+  assert.equal(baseline.body.outcome, 'committed');
+  assert.deepEqual(enabled.body, baseline.body);
+  assert.deepEqual(on.calls, [...off.calls, 'reservation:scheduled']);
+  assert.equal(off.meta.manifest.reservationNewOrders, undefined);
+  assert.deepEqual(on.meta.manifest.reservationNewOrders, [{ orderId: ORDER_ID, orderDate: new Date(orderDate).toISOString(), tableName: 'BAR10' }]);
+  t.diagnostic(`POS calls ${cukcukCalls(off.calls).length}/${cukcukCalls(on.calls).length}, DB calls ${off.calls.filter(x=>x.startsWith('rpc:') || x === 'business_date_rpc').length}/${on.calls.filter(x=>x.startsWith('rpc:') || x === 'business_date_rpc').length}, fixture request ${baseElapsed.toFixed(2)}/${(performance.now()-enabledStart).toFixed(2)}ms`);
+  const failed = harness({ cukcuk, reservation: true, rpcError: { pos_open_orders_commit: { message: 'failed' } } });
+  assert.equal((await failed.run()).body.outcome, 'failed');
+  assert.ok(!failed.calls.includes('reservation:scheduled'));
+});
+
+test('reservation reconciliation uses one deferred RPC per successful collection and isolates RPC errors', async t => {
+  const queue = [];
+  const calls = [];
+  const logs = [];
+  t.mock.method(console, 'error', message => logs.push(message));
+  const { scheduleReservationArrival, scheduleReservationReceipts } = load('lib/reservations/pos-reconciliation-server.ts', {
+    'server-only': {}, 'next/server': { after: fn => queue.push(fn) },
+    '@/lib/pos/cukcuk/open-orders-scope': { openOrdersScope: () => SCOPE },
+    '@/lib/pos/cukcuk/sales-sync-cron-shared': cronShared,
+    '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => {
+      calls.push([name, args]);
+      return { abortSignal: async () => ({ error: args.p_sales_run === 11 ? new Error('synthetic') : null }) };
+    } } },
+  });
+  const env = process.env.RESERVATION_POS_AUTO_ENABLED;
+  try {
+    delete process.env.RESERVATION_POS_AUTO_ENABLED;
+    scheduleReservationArrival(ORDER_ID);
+    scheduleReservationReceipts(new Response(), { ok: true, result: { syncRunId: 11 } }, 0);
+    assert.equal(queue.length, 0);
+    process.env.RESERVATION_POS_AUTO_ENABLED = 'true';
+    scheduleReservationArrival(ORDER_ID);
+    scheduleReservationReceipts(new Response(), { ok: true, skipped: true, result: { syncRunId: 11 } }, 0);
+    scheduleReservationReceipts(new Response(null, { status: 500 }), { ok: true, result: { syncRunId: 11 } }, 0);
+    scheduleReservationReceipts(new Response(), { ok: false, result: { syncRunId: 11 } }, 0);
+    scheduleReservationReceipts(new Response(), { ok: true, result: { syncRunId: 11 } }, 0);
+    assert.equal(queue.length, 2);
+    assert.equal(calls.length, 0);
+    for (const exec of queue) await exec();
+    assert.deepEqual(calls, [
+      ['reservation_pos_reconcile_v1', { p_scope: SCOPE, p_order_run: ORDER_ID, p_sales_run: null }],
+      ['reservation_pos_reconcile_v1', { p_scope: SCOPE, p_order_run: null, p_sales_run: 11 }],
+    ]);
+    assert.deepEqual(logs, ['[RESERVATION_POS_RECONCILE_FAILED]']);
+  } finally {
+    if (env === undefined) delete process.env.RESERVATION_POS_AUTO_ENABLED;
+    else process.env.RESERVATION_POS_AUTO_ENABLED = env;
+  }
+});
+
+test('the scheduled final sales route passes the just-closed business date and the same response to reservation reconciliation', async () => {
+  const calls = [];
+  const syncRes = new Response();
+  const syncJson = { ok: true, result: { syncRunId: 17 } };
+  const final = load('app/api/cron/sales-sync-final/route.ts', {
+    'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
+    '@/lib/reservations/pos-reconciliation-server': { scheduleReservationReceipts: (...args) => calls.push(args) },
+    '@/lib/common/business-time': { getBusinessDate: () => assert.fail('unexpected fallback') },
+    '@/lib/store-settings/business-time-core': { addStoreDays },
+    '@/lib/store-settings/business-time-adapter': { loadBusinessTimeAdapter: async () => ({
+      databaseBusinessDate: '2026-12-21', snapshot: { revision: 1, isFallback: false },
+    }) },
+    '@/lib/pos/cukcuk/sales-sync-cron-shared': {
+      ...cronShared, authorizeCron: () => null,
+      callSalesSyncRoute: async ({ businessDate }) => {
+        calls.push(businessDate);
+        return { syncRes, syncJson, elapsedMs: 5 };
+      },
+    },
+  });
+  const env = process.env.POS_ADMIN_SECRET;
+  try {
+    process.env.POS_ADMIN_SECRET = 'fixture';
+    const result = await final.GET(new Request('http://localhost/api/cron/sales-sync-final'));
+    assert.equal(result.status, 200);
+    assert.deepEqual(calls, ['2026-12-20', [syncRes, syncJson, 5]]);
+  } finally {
+    if (env === undefined) delete process.env.POS_ADMIN_SECRET;
+    else process.env.POS_ADMIN_SECRET = env;
+  }
+  const schedule = JSON.parse(readFileSync('vercel.json', 'utf8')).crons.find(c => c.path === '/api/cron/sales-sync-final');
+  assert.equal(schedule.schedule, '0 20 * * *');
 });

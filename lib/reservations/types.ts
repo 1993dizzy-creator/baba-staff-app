@@ -18,6 +18,7 @@ export type Reservation = {
 export type ReservationEvent = { id: number; type: string; fromStatus: string | null; toStatus: string | null;
   actorUserId: number | null; createdAt: string; changes: Record<string, unknown> };
 export type ReservationDetail = { reservation: Reservation; events: ReservationEvent[];
+  posLink?: { orderId: string; linkedAt: string; automatic: boolean } | null;
   tableHistory: { linkId: number; tableId: string; plannedFrom: string; plannedTo: string;
     linkedAt: string; releasedAt: string | null; releaseReason?: string | null }[] };
 export type ReservationList = { items: Reservation[]; today: string; permissions: ReservationPermissions; tables: ReservationTable[];

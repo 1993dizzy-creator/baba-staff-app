@@ -16,6 +16,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   const [showPartial, setShowPartial] = useState(partial);
   const [reason, setReason] = useState(""), [table, setTable] = useState(initialReview?.tableId ?? "");
   const [review, setReview] = useState(initialReview ?? null);
+  const [orderId, setOrderId] = useState("");
   const lock = useRef(false), request = useRef<AbortController | null>(null);
   const reload = useCallback(async (reveal = false) => {
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -36,7 +37,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     setReview(null);
     try {
       await reservationRequest(`/${id}${path}`, { method, body: JSON.stringify({ expectedVersion: data.reservation.version, ...body }) });
-      setReason(""); setTable(""); onChanged(); await reload();
+      setReason(""); setTable(""); setOrderId(""); onChanged(); await reload();
     } catch (e) {
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized();
       else {
@@ -90,6 +91,17 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
             </div>
           </div> : null}
       </section>
+      {p.manage && data.posLink !== undefined && (data.posLink || ["confirmed", "arrived"].includes(r.status)) ? <section className={styles.section}>
+        <h3>{t.posOrder}</h3>
+        {data.posLink ? <div className={styles.chips}>
+          <span>{data.posLink.orderId} · {stamp(data.posLink.linkedAt, lang)}{data.posLink.automatic ? ` · ${t.posAutomatic}` : ""}</span>
+          <button type="button" disabled={busy || loading} onClick={() => void mutate("/tables", { posAction: "unlink" })}>{t.posUnlink}</button>
+        </div> : <div className={styles.assignRow}>
+          <label>{t.posOrderId}<input value={orderId} onChange={e => setOrderId(e.target.value)} maxLength={64} autoComplete="off" /></label>
+          <button type="button" disabled={busy || loading || !/^[a-z0-9_-]{1,64}$/i.test(orderId.trim())}
+            onClick={() => void mutate("/tables", { posAction: "link", orderId })}>{t.posLink}</button>
+        </div>}
+      </section> : null}
       <section className={styles.section}><h3>{t.status}</h3>
         {p.manage && ["pending", "confirmed", "arrived"].includes(r.status) ? <label>{t.reason}<textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} /></label> : null}
         <div className={styles.actions}>
@@ -108,7 +120,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
       <section className={styles.section}><h3>{t.history}</h3><ol className={styles.history}>
         {data.events.map(e => <li key={e.id}><strong>{t.events[e.type as keyof typeof t.events] ?? t.history}</strong>
           {e.toStatus && e.toStatus in t.states ? <span> · {t.states[e.toStatus as keyof typeof t.states]}</span> : null}
-          <p>{actor(e.actorUserId)} · {stamp(e.createdAt, lang)}</p></li>)}
+          <p>{e.changes.systemActor === "reservation_pos" ? t.posAutomatic : actor(e.actorUserId)} · {stamp(e.createdAt, lang)}</p></li>)}
       </ol>{!data.events.length ? <p>{t.noHistory}</p> : null}</section>
       {data.tableHistory.length ? <section className={styles.section}><h3>{t.tableHistory}</h3>{data.tableHistory.map(l => <p key={l.linkId}>
         {tableName(l.tableId)} · {stamp(l.plannedFrom, lang)} → {stamp(l.plannedTo, lang)} {l.releasedAt ? `· ${t.released}` : ""}</p>)}</section> : null}

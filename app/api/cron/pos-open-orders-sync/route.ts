@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { autoNormalActivation } from "@/lib/sales/table-auto-normal";
 import { observeVerifiedPayments } from "@/lib/sales/table-payment-observer-server";
 import { openOrdersSyncEnabled, runCentralOpenOrderSync } from "@/lib/pos/cukcuk/open-orders-sync-server";
+import { reservationPosEnabled, scheduleReservationArrival } from "@/lib/reservations/pos-reconciliation-server";
 import {
   evaluateOpenOrdersCronWindow,
   mapOpenOrdersSyncResult,
@@ -33,7 +34,8 @@ export async function GET(req: Request) {
   }
 
   try {
-    const { status, body } = mapOpenOrdersSyncResult(await runCentralOpenOrderSync(now));
+    const { status, body } = mapOpenOrdersSyncResult(await runCentralOpenOrderSync(now,
+      reservationPosEnabled() ? scheduleReservationArrival : undefined));
     if (!body.ok) console.error("[POS_OPEN_ORDERS_CRON_FAILED]", body.code);
     if (body.outcome === "committed" && autoNormalActivation()) {
       // Registration failure also must not turn an already committed collection into failure.

@@ -13,6 +13,7 @@ import {
   OpenOrderSyncError,
   openOrdersRpcErrorCode,
   runOpenOrderSync,
+  type OpenOrderCommitted,
   type OrderRequest,
   type OrderTransport,
   type MergeReceiptEvidence,
@@ -119,7 +120,7 @@ async function loadMergeReceiptEvidence(businessDate: string): Promise<MergeRece
 }
 
 /** One central run for the current configured business date. */
-export async function runCentralOpenOrderSync(now = new Date()) {
+export async function runCentralOpenOrderSync(now = new Date(), onCommitted?: OpenOrderCommitted) {
   if (!openOrdersSyncEnabled()) return { status: "not_enabled" };
   const adapter = await loadBusinessTimeAdapter(now);
   const businessDate = adapter.databaseBusinessDate;
@@ -127,7 +128,7 @@ export async function runCentralOpenOrderSync(now = new Date()) {
   // Business day D starts at D cutoff (Asia/Ho_Chi_Minh, +07:00, no DST).
   const windowFrom = new Date(`${businessDate}T${cutoff}:00+07:00`).toISOString();
   return runOpenOrderSync(
-    { rpc, transport: createCukcukOrderTransport(), uuid: randomUUID, loadReceiptEvidence, loadMergeReceiptEvidence,
+    { rpc, transport: createCukcukOrderTransport(), uuid: randomUUID, loadReceiptEvidence, loadMergeReceiptEvidence, onCommitted,
       onDiagnostic: (diagnostic) => console.error("[OPEN_ORDERS_SYNC_DIAGNOSTIC]", diagnostic) },
     { scope: openOrdersScope(), branchId: openOrdersBranchId(), businessDate, windowFrom, cutoff }
   );

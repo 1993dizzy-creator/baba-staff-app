@@ -19,7 +19,7 @@ export async function reservationRequest<T>(path: string, init?: RequestInit): P
 }
 export function errorText(error: unknown, t: ReservationCopy) {
   if (!(error instanceof ReservationRequestError)) return t.unavailable;
-  if (error.status === 409) return error.code === "source_conflict" ? t.sourceConflict : t.conflict;
+  if (error.status === 409) return error.code === "source_conflict" ? t.sourceConflict : error.code === "pos_order_conflict" ? t.posConflict : t.conflict;
   if (error.status === 403) return t.denied;
   if (error.status === 400) return t.invalid;
   return t.unavailable;

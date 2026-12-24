@@ -1225,6 +1225,7 @@ export function openOrdersRpcErrorCode(error: { message?: string; code?: string 
 }
 
 export type OpenOrderRpc = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+export type OpenOrderCommitted = (runId: string) => void;
 
 /**
  * Claim -> collect -> commit, or record the failure. The DB claim is the single
@@ -1234,6 +1235,7 @@ export type OpenOrderRpc = (name: string, args: Record<string, unknown>) => Prom
 export async function runOpenOrderSync(
   deps: { rpc: OpenOrderRpc; transport: OrderTransport; uuid: () => string; now?: () => number;
     onDiagnostic?: (diagnostic: OpenOrderSyncDiagnostic) => void;
+    onCommitted?: OpenOrderCommitted;
     loadReceiptEvidence?: (businessDate: string) => Promise<ReceiptLink[]>;
     loadMergeReceiptEvidence?: (businessDate: string) => Promise<MergeReceiptEvidence[]> },
   input: { scope: string; branchId: string; businessDate: string; windowFrom: string; cutoff: string; limit?: number; retryDelayMs?: number }
@@ -1294,8 +1296,19 @@ export async function runOpenOrderSync(
         orders, unverifiedListings, detectedAt: now(), staleAfterMs: DEFAULT_STALE_AFTER_MS,
       }, checkpoint))
       : manifestWithChanges;
+    let commitManifest: Record<string, unknown> = retryEnabled ? { ...observedManifest, mergeRetryVersion: 1 } : observedManifest;
+    if (deps.onCommitted && !quarantined.length && Array.isArray(previous.orders)) {
+      try {
+        const known = new Set(previousOrders.map(order => order.orderId));
+        const fresh = orders.filter(order => order.businessDate === input.businessDate && order.statusClass === "open"
+          && !order.quarantineReason && !order.mergeTargetOrderId && !known.has(order.orderId));
+        if (fresh.length > 0 && fresh.length <= 200) {
+          commitManifest = { ...commitManifest, reservationNewOrders: fresh.map(({ orderId, orderDate, tableName }) => ({ orderId, orderDate, tableName })) };
+        }
+      } catch { /* Optional evidence never fails collection. */ }
+    }
     const committed = await deps.rpc(OPEN_ORDERS_RPC.commit, {
-      p_run_id: runId, p_owner_token: ownerToken, p_manifest: retryEnabled ? { ...observedManifest, mergeRetryVersion: 1 } : observedManifest,
+      p_run_id: runId, p_owner_token: ownerToken, p_manifest: commitManifest,
       p_orders: payload,
     });
     if (quarantined.length) {
@@ -1305,6 +1318,9 @@ export async function runOpenOrderSync(
         deps.onDiagnostic?.({ ...syncFailureDiagnostic(new OpenOrderSyncError("orders_vanished_unconfirmed", undefined, first),
           "orders_vanished_quarantined"), quarantinedCount: quarantined.length });
       } catch { /* Diagnostics never change the run outcome. */ }
+    }
+    if (deps.onCommitted && committed.status === "committed" && committed.replay !== true && !quarantined.length) {
+      try { deps.onCommitted(runId); } catch { /* An observer cannot fail a committed collection. */ }
     }
     return committed;
   } catch (error) {

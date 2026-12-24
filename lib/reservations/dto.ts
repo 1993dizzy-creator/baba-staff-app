@@ -42,13 +42,20 @@ const safeChanges = (v: unknown) => {
   }
   for (const k of ["hasReason", "hasContact", "payloadMismatch"]) if (typeof r[k] === "boolean") out[k] = r[k];
   if (typeof r.confirmedAt === "string" && Number.isFinite(Date.parse(r.confirmedAt))) out.confirmedAt = r.confirmedAt;
+  if (r.systemActor === "reservation_pos") out.systemActor = r.systemActor;
+  if (typeof r.orderId === "string" && /^[a-z0-9_-]{1,64}$/.test(r.orderId)) out.orderId = r.orderId;
+  if (number(r.receiptId) !== null) out.receiptId = r.receiptId;
   const fields = array(r.fields).filter(v => ["customerName", "customerContact", "note", "partySize", "reservedAt", "durationMinutes"].includes(String(v)));
   if (fields.length) out.fields = fields;
   return out;
 };
 export function detailDto(value: unknown, p: ReservationPermissions, reveal = false): ReservationDetail {
   const r = record(value);
-  return { reservation: reservationDto(r.reservation, p, true, reveal), events: array(r.events).map(v => {
+  const pos = record(r.posLink);
+  const posLink = typeof pos.orderId === "string" && /^[a-z0-9_-]{1,64}$/.test(pos.orderId) && typeof pos.linkedAt === "string"
+    ? { orderId: pos.orderId, linkedAt: pos.linkedAt, automatic: pos.automatic === true } : null;
+  return { reservation: reservationDto(r.reservation, p, true, reveal),
+    ...(p.manage && "posLink" in r ? { posLink } : {}), events: array(r.events).map(v => {
     const e = record(v);
     return { id: number(e.id) ?? 0, type: text(e.type) ?? "", fromStatus: text(e.fromStatus), toStatus: text(e.toStatus),
       actorUserId: number(e.actorUserId), createdAt: text(e.createdAt) ?? "", changes: p.manage ? safeChanges(e.changes) : {} };

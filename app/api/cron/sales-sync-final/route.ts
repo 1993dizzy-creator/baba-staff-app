@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { scheduleReservationReceipts } from "@/lib/reservations/pos-reconciliation-server";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { addStoreDays } from "@/lib/store-settings/business-time-core";
 import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adapter";
@@ -76,6 +77,7 @@ export async function GET(req: Request) {
     posAdminSecret,
     businessDate: resolved.targetBusinessDate,
   });
+  scheduleReservationReceipts(syncRes, syncJson, elapsedMs);
 
   return buildSalesSyncCronResponse({
     syncRes,
