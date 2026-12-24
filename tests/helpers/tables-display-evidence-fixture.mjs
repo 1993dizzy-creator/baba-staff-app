@@ -21,6 +21,11 @@ export const idOf = name => BABA_TABLES.find(t => t.MapObjectName === name).MapO
 export const nameOf = id => BABA_TABLES.find(t => t.MapObjectID === id).MapObjectName;
 export const ago = minutes => new Date(Date.now() - minutes * 60_000).toISOString();
 
+/** The collector's evidence hash (commit_merge_v1) for a merge closed by this receipt without a link. */
+export const seal = (db, receipt) => db.query(`update pos_open_orders_private.orders m set closure_evidence_hash=(select md5(concat_ws('|',x.id::text,
+    lower(m.closure_merged_into_order_id),x.branch_id,x.business_date::text,trim_scale(x.total_amount)::text,pos_open_orders_private.merge_receipt_menu_v2(x.raw_json)::text,
+    (select jsonb_agg(n.order_id order by n.order_id) from pos_open_orders_private.orders n where n.closure_receipt_id=x.id)::text))
+   from pos_sales_receipts x where x.id=m.closure_receipt_id) where m.closure_receipt_id=$1::bigint`, [receipt]);
 /** A stored order row, as the collector leaves it. */
 export async function putOrder(db, day, id, { table = null, start = 60, status = 4, quarantined = null, closedBy = null, into = null, link = null } = {}) {
   await db.query(`insert into pos_open_orders_private.orders(scope,business_date,order_id,order_no,status,status_class,order_date,total_amount,table_name,has_lines,run_id,observed_at,
@@ -28,9 +33,11 @@ export async function putOrder(db, day, id, { table = null, start = 60, status =
     values($1,$2,$3,$3,$4,$5,clock_timestamp()-make_interval(mins=>$6),100000,$7,false,'00000000-0000-4000-8000-000000000001',clock_timestamp()-interval '1 minute',
      $8::bigint,$9::text,case when $8::bigint is null then null else clock_timestamp() end,$10::text,case when $10::text is null then null else clock_timestamp() end,case when $10::text is null then null else 'BAR6, 8' end)`,
   [scope, day, id, status, status === 1 ? 'open' : status === 4 ? 'paid_candidate' : status === 5 ? 'canceled' : 'unknown', start, table, closedBy, into, link]);
+  if (into && !link) await seal(db, closedBy);
   if (quarantined !== null) await db.query(`update pos_open_orders_private.orders set quarantined_at=clock_timestamp(),quarantine_reason='vanished_unconfirmed' where order_id=$1`, [id]);
 }
-export async function putReceipt(db, day, id, orderId, table, { paidAgo = 20, status = 3, canceled = false, amount = 100000, details = [] } = {}) {
+export async function putReceipt(db, day, id, orderId, table, { paidAgo = 20, status = 3, canceled = false, amount = 100000,
+  details = table?.includes(',') ? [{ RefDetailType: 1, ItemID: 'item', ItemName: 'Synthetic', Quantity: 1, UnitPrice: amount, Amount: amount }] : [] } = {}) {
   await db.query(`insert into pos_sales_receipts(id,source,branch_id,business_date,payment_status,is_canceled,total_amount,final_amount,ref_date,ref_no,raw_json)
     values($1::bigint,'cukcuk',$2,$3,$4,$5,$6,$6,clock_timestamp()-make_interval(mins=>$7),$8,$9)`, [id, branchId, day, status, canceled, amount, paidAgo, String(id),
     JSON.stringify({ OrderId: orderId, TableName: table, DiscountAmount: 0, PromotionAmount: 0, PromotionItemsAmount: 0, SAInvoiceDetails: details })]);
@@ -95,7 +102,12 @@ export async function board2242(db, day) {
   };
   const collect = async () => { const result = await tryCollect(); assert.equal(result.status, 'committed', JSON.stringify(result)); };
   await collect();
-  return { collect, tryCollect };
+  /** What the POS shows next: a guest's open order, then the same order paid (Status 4, no table name). */
+  const guest = (id, table) => { const order = row(id, table, 0); listed.push(order); rows.push(header(order)); return order; };
+  const pay = async (order, receiptId) => { listed.splice(listed.indexOf(order), 1);
+    Object.assign(rows.find(r => r.Id === order.orderId), { Status: 4, TableName: null });
+    await putReceipt(db, day, receiptId, order.orderId, order.tableName, { paidAgo: 0, details: details([order]) }); };
+  return { collect, tryCollect, guest, pay, mergedReceipt: id, mergedDetails: details([six, eight]) };
 }
 
 const ENV = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];

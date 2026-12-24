@@ -15,13 +15,20 @@
 -- 4. The two order invalidation hooks judge the row a transaction commits. The collector re-inserts
 --    every order without its closure and restores the closure later in the same transaction; judged
 --    row by row, that step ended every timer and cleaning of a merged payment at each 5-minute run.
---    A committed change still invalidates for good, also when it is reverted later.
+--    A committed change still invalidates for good, also when it is reverted later. For events of a
+--    merged payment that includes what its proof reads outside the epoch: last listed table, links,
+--    quarantine, the collector's evidence hash, and receipts of the merged orders themselves.
+-- 5. The collector's own conditions for keeping a merge closed now also gate the keys: the surviving
+--    order has this single active receipt, no merged order has one of its own (under any table name),
+--    and the receipt still has the content the collector proved. Between a receipt change and the
+--    next collection the keys stay closed. The collector and its rules are not touched.
 -- Keys, epochs and observations of ordinary payments and of linked merges are byte-identical.
 begin;
 set local lock_timeout = '5s';
 
 do $$ declare f record; begin
  if to_regprocedure('pos_open_orders_private.merge_table_tokens_v1(text)') is null
+  or to_regprocedure('pos_open_orders_private.merge_receipt_menu_v2(jsonb)') is null or to_regprocedure('pos_open_orders_private.merge_zero_v1(jsonb)') is null
   or to_regprocedure('table_operations_private.merge_link_receipt_v1(text,date,bigint,text)') is null then
   raise exception 'tables_merge_proof_dependency_missing';end if;
  for f in select * from (values
@@ -29,7 +36,9 @@ do $$ declare f record; begin
   ('table_operations_private.auto_context_v1(text,date,uuid)','754b1193d3f7e1abf38e835e3951993b'),
   ('table_operations_private.merged_payment_display_v1(text,date)','5c605c9a64a453bcab20f47f619be62f'),
   ('table_operations_private.invalidate_order_v1()','f771d465346fa53788721e827c6c0664'),
-  ('table_operations_private.auto_invalidate_order_v1()','0b7596e84dc282c871798dad60a3fa5c')) v(signature,body_md5) loop
+  ('table_operations_private.auto_invalidate_order_v1()','0b7596e84dc282c871798dad60a3fa5c'),
+  ('table_operations_private.invalidate_receipt_v1()','d4b247c28a596d72f7184b8bb2e605a5'),
+  ('table_operations_private.auto_invalidate_receipt_v1()','a1da5dc23187e926ead117c39f5551fe')) v(signature,body_md5) loop
   if to_regprocedure(f.signature) is null or (select md5(replace(p.prosrc,E'\r\n',E'\n')) from pg_proc p
     where p.oid=to_regprocedure(f.signature)) is distinct from f.body_md5 then
    raise exception 'tables_merge_proof_source_mismatch: %',f.signature;end if;
@@ -39,14 +48,19 @@ end $$;
 -- True when p_receipt is the single paid receipt that closed a proof-only merge and p_table is one of
 -- the tables its composite TableName names, with every named table explained: a catalog table that is
 -- the single table of an order this receipt closed, except at most one, the surviving order's own.
+-- The receipt must still be the plain bill the collector proved: closure_evidence_hash is recomputed
+-- exactly as commit_merge_v1 does.
 create function table_operations_private.merge_proof_receipt_v1(p_scope text,p_day date,p_receipt bigint,p_table text)
 returns boolean language sql stable set search_path='' as $$
  select exists(select 1 from public.pos_sales_receipts x
   cross join lateral (select pos_open_orders_private.merge_table_tokens_v1(x.raw_json->>'TableName') names,
    lower(nullif(btrim(x.raw_json->>'OrderId'),'')) target) k
+  cross join lateral (select pos_open_orders_private.merge_receipt_menu_v2(x.raw_json) menu) b
   where x.id=p_receipt and x.source='cukcuk' and x.branch_id=split_part(p_scope,':',2) and x.business_date=p_day
    and x.payment_status=3 and x.is_canceled=false and x.ref_date<=statement_timestamp()
-   and k.target is not null and cardinality(k.names)>1
+   and k.target is not null and cardinality(k.names)>1 and b.menu is not null and coalesce(x.discount_amount,0)=0
+   and pos_open_orders_private.merge_zero_v1(x.raw_json->'DiscountAmount') and pos_open_orders_private.merge_zero_v1(x.raw_json->'PromotionAmount')
+   and pos_open_orders_private.merge_zero_v1(x.raw_json->'PromotionItemsAmount')
    and exists(select 1 from unnest(k.names) t where lower(t)=lower(p_table))
    -- The surviving order itself: present, not canceled, merged away or quarantined, and its last
    -- listed table (when known) is one of the named tables.
@@ -66,12 +80,54 @@ returns boolean language sql stable set search_path='' as $$
     and (m.closure_receipt_id is distinct from x.id or lower(m.closure_merged_into_order_id) is distinct from k.target
      or m.quarantined_at is not null or m.order_date>x.ref_date
      or not exists(select 1 from unnest(k.names) n where lower(n)=lower(btrim(m.table_name)))))
+   and (select count(*)>0 and bool_and(m.closure_evidence_hash is not distinct from md5(concat_ws('|',x.id::text,k.target,x.branch_id,
+     x.business_date::text,trim_scale(x.total_amount)::text,b.menu::text,g.members::text))) from pos_open_orders_private.orders m
+    cross join (select jsonb_agg(n.order_id order by n.order_id) members from pos_open_orders_private.orders n
+     where n.scope=p_scope and n.business_date=p_day and n.closure_receipt_id=x.id) g
+    where m.scope=p_scope and m.business_date=p_day and m.closure_receipt_id=x.id)
    and not exists(select 1 from unnest(k.names) n where not exists(select 1 from table_operations_private.catalog c
     where c.branch_id=x.branch_id and lower(c.table_name)=lower(n)))
    and (select count(*) from unnest(k.names) n where not exists(select 1 from pos_open_orders_private.orders m
     where m.scope=p_scope and m.business_date=p_day and m.closure_receipt_id=x.id and lower(btrim(m.table_name))=lower(n)))<=1)
 $$;
 revoke all on function table_operations_private.merge_proof_receipt_v1(text,date,bigint,text) from public,anon,authenticated,service_role;
+
+-- Receipt evidence against a merge closed by p_receipt, as the collector judges it (business day and the
+-- next, any table name): a second active receipt of the surviving order, or an active receipt of a
+-- merged order. One canceled later, or a changed state of p_receipt itself, needs a later collection
+-- run (closure_confirmed_at) before the merge counts again. A bill first stored as canceled has no
+-- status_changed_at and never was such evidence.
+create function table_operations_private.merge_receipt_conflict_v1(p_scope text,p_day date,p_receipt bigint)
+returns boolean language sql stable set search_path='' as $$
+ with closed as (select lower(m.order_id) order_id,lower(m.closure_merged_into_order_id) target,m.closure_confirmed_at confirmed
+   from pos_open_orders_private.orders m where m.scope=p_scope and m.business_date=p_day
+    and m.closure_receipt_id=p_receipt and m.closure_merged_into_order_id is not null)
+ select exists(select 1 from closed) and exists(select 1 from (
+   select x.id,lower(btrim(x.raw_json->>'OrderId')) order_id,x.status_changed_at changed,
+    x.is_canceled is not true and (x.payment_status is null or x.payment_status not in(4,5)) active
+   from public.pos_sales_receipts x where x.source='cukcuk' and x.business_date in(p_day,p_day+1)) x
+  join closed m on x.order_id in(m.order_id,m.target)
+  where x.active and x.id<>p_receipt or x.changed>m.confirmed and (x.id=p_receipt or x.order_id=m.order_id))
+$$;
+revoke all on function table_operations_private.merge_receipt_conflict_v1(text,date,bigint) from public,anon,authenticated,service_role;
+
+-- Whether a stored cleaning or timer rests on a merge that no longer qualifies: its own merged
+-- payment, or an earlier proof-only merge of its table. Only merged orders in its epoch are read.
+create function table_operations_private.merged_event_void_v1(p_scope text,p_day date,p_table text,p_receipt bigint,p_epoch jsonb)
+returns boolean language sql stable set search_path='' as $$
+ select exists(select 1 from (select distinct (v->>4)::bigint receipt from jsonb_array_elements(p_epoch) v
+    where v->>0<>'quarantined' and jsonb_typeof(v->4)='number' and jsonb_typeof(v->5)='string') m
+  where case when m.receipt=p_receipt then table_operations_private.merge_receipt_conflict_v1(p_scope,p_day,m.receipt)
+     or not (table_operations_private.merge_link_receipt_v1(p_scope,p_day,m.receipt,p_table)
+      or table_operations_private.merge_proof_receipt_v1(p_scope,p_day,m.receipt,p_table))
+   when exists(select 1 from pos_open_orders_private.orders o where o.scope=p_scope and o.business_date=p_day
+     and o.closure_receipt_id=m.receipt and lower(btrim(o.table_name))=lower(p_table)
+     and o.merge_target_order_id is distinct from o.closure_merged_into_order_id)
+    then table_operations_private.merge_receipt_conflict_v1(p_scope,p_day,m.receipt)
+     or not table_operations_private.merge_proof_receipt_v1(p_scope,p_day,m.receipt,p_table)
+   else false end)
+$$;
+revoke all on function table_operations_private.merged_event_void_v1(text,date,text,bigint,jsonb) from public,anon,authenticated,service_role;
 
 create or replace function table_operations_private.evidence_v1(p_scope text,p_day date,p_table uuid) returns jsonb
 language plpgsql stable set search_path='' as $$
@@ -80,7 +136,8 @@ begin
  select * into c from table_operations_private.catalog where table_id=p_table and branch_id=split_part(p_scope,':',2);
  if not found then return null;end if;
  -- Receipts that closed a merge on this day: the only ones a composite TableName can qualify for.
- select array_agg(distinct o.closure_receipt_id) into v_merged from pos_open_orders_private.orders o
+ -- Never null: null and(...) would still run the proofs for every receipt.
+ select coalesce(array_agg(distinct o.closure_receipt_id),'{}') into v_merged from pos_open_orders_private.orders o
   where o.scope=p_scope and o.business_date=p_day and o.closure_merged_into_order_id is not null;
  select * into r from public.pos_sales_receipts p where source='cukcuk' and branch_id=c.branch_id and business_date=p_day
   and payment_status=3 and is_canceled=false
@@ -92,6 +149,7 @@ begin
   or public.store_business_date_for_timestamp_v1(r.ref_date)::date<>p_day
   or nullif(btrim(r.raw_json->>'OrderId'),'') is null then return null;end if;
  linked:=lower(btrim(r.raw_json->>'TableName')) is distinct from lower(c.table_name);
+ if linked and table_operations_private.merge_receipt_conflict_v1(p_scope,p_day,r.id) then return null;end if;
  -- A newer receipt with a composite TableName naming this table (canceled, or not proven above) is
  -- the latest fact here: an older payment is never revived. After a merged payment the same holds
  -- for any newer receipt of this table.
@@ -107,6 +165,7 @@ begin
   and o.closure_merged_into_order_id is not null and (o.closure_receipt_id=r.id or lower(btrim(o.table_name))=lower(c.table_name))
   and o.merge_target_order_id is distinct from o.closure_merged_into_order_id
   and not (table_operations_private.merge_proof_receipt_v1(p_scope,p_day,o.closure_receipt_id,c.table_name)
+   and not table_operations_private.merge_receipt_conflict_v1(p_scope,p_day,o.closure_receipt_id)
    and exists(select 1 from public.pos_sales_receipts x where x.id=o.closure_receipt_id and x.ref_date<=r.ref_date))) then return null;end if;
  if exists(select 1 from public.pos_sales_receipts x where x.source='cukcuk' and x.branch_id=c.branch_id
   and x.business_date between p_day and p_day+1 and x.is_canceled is not true and (x.payment_status is null or x.payment_status not in(4,5))
@@ -181,6 +240,7 @@ begin
   if r.id is null or v_order is null or r.ref_date is null or r.ref_date>statement_timestamp()
    or r.final_amount is null or r.final_amount<0
    or public.store_business_date_for_timestamp_v1(r.ref_date)::date<>p_day then continue;end if;
+  if table_operations_private.merge_receipt_conflict_v1(p_scope,p_day,r.id) then continue;end if;
   -- A composite TableName counts only when every part is a catalog table and all parts but at most
   -- one (the surviving order's own) are tables of orders this very receipt closed into its order.
   if cardinality(pos_open_orders_private.merge_table_tokens_v1(r.raw_json->>'TableName'))>1 and (
@@ -290,26 +350,31 @@ begin
 end $$;
 
 create or replace function table_operations_private.invalidate_order_v1() returns trigger language plpgsql security definer set search_path='' as $$
-declare fact jsonb;
+declare fact jsonb; more jsonb;
 begin
  if (select enabled from table_operations_private.config where singleton) is distinct from true then return new;end if;
  -- The row as this transaction leaves it, not an intermediate step of the collector's rewrite.
- select jsonb_build_array(o.order_id,o.order_date,o.status,o.table_name,o.closure_receipt_id,o.closure_merged_into_order_id) into fact
+ select jsonb_build_array(o.order_id,o.order_date,o.status,o.table_name,o.closure_receipt_id,o.closure_merged_into_order_id),jsonb_build_array(o.last_table_name,o.merge_target_order_id,o.quarantined_at,o.closure_evidence_hash) into fact,more
   from pos_open_orders_private.orders o where o.scope=new.scope and o.business_date=new.business_date and o.order_id=new.order_id;
  if fact is null then return new;end if;
- if tg_op='UPDATE' and fact is not distinct from jsonb_build_array(old.order_id,old.order_date,old.status,old.table_name,old.closure_receipt_id,old.closure_merged_into_order_id) then return new;end if;
+ if tg_op='UPDATE' and fact is not distinct from jsonb_build_array(old.order_id,old.order_date,old.status,old.table_name,old.closure_receipt_id,old.closure_merged_into_order_id)
+  and more is not distinct from jsonb_build_array(old.last_table_name,old.merge_target_order_id,old.quarantined_at,old.closure_evidence_hash) then return new;end if;
  insert into table_operations_private.invalidations(event_id,reason)
  select e.id,'order_generation_changed' from table_operations_private.cleaning_events e
  join table_operations_private.catalog c on c.table_id=e.table_id
  where e.scope=new.scope and e.business_date=new.business_date
-  and (lower(btrim(new.table_name))=lower(c.table_name) or exists(select 1 from jsonb_array_elements(e.order_epoch) v where v->>0=new.order_id))
-  and not exists(select 1 from jsonb_array_elements(e.order_epoch) previous_fact where previous_fact=fact)
+  and ((lower(btrim(new.table_name))=lower(c.table_name) or exists(select 1 from jsonb_array_elements(e.order_epoch) v where v->>0=new.order_id))
+    and not exists(select 1 from jsonb_array_elements(e.order_epoch) previous_fact where previous_fact=fact)
+   -- A merged payment also depends on facts outside its epoch (last table, links, quarantine, proof).
+   or case when exists(select 1 from jsonb_array_elements(e.order_epoch) v where jsonb_typeof(v->5)='string'
+      and (v->>0=new.order_id or v->>5 in(new.order_id,fact->>5,more->>1,old.closure_merged_into_order_id,old.merge_target_order_id)))
+    then table_operations_private.merged_event_void_v1(e.scope,e.business_date,c.table_name,e.receipt_id,e.order_epoch) else false end)
   and not exists(select 1 from table_operations_private.invalidations i where i.event_id=e.id)
  on conflict(event_id) do nothing;
  return new;
 end $$;
 create or replace function table_operations_private.auto_invalidate_order_v1() returns trigger language plpgsql security definer set search_path='' as $$
-declare fact jsonb;
+declare fact jsonb; more jsonb;
 begin
  if (select enabled from table_operations_private.auto_config where singleton) is distinct from true then return new;end if;
  if tg_op='UPDATE' and (old.scope,old.business_date) is distinct from (new.scope,new.business_date) then
@@ -322,19 +387,72 @@ begin
    on conflict(event_id) do nothing;
  end if;
  -- The row as this transaction leaves it, not an intermediate step of the collector's rewrite.
- select jsonb_build_array(o.order_id,o.order_date,o.status,o.table_name,o.closure_receipt_id,o.closure_merged_into_order_id) into fact
+ select jsonb_build_array(o.order_id,o.order_date,o.status,o.table_name,o.closure_receipt_id,o.closure_merged_into_order_id),jsonb_build_array(o.last_table_name,o.merge_target_order_id,o.quarantined_at,o.closure_evidence_hash) into fact,more
   from pos_open_orders_private.orders o where o.scope=new.scope and o.business_date=new.business_date and o.order_id=new.order_id;
  if fact is null then return new;end if;
- if tg_op='UPDATE' and fact is not distinct from jsonb_build_array(old.order_id,old.order_date,old.status,old.table_name,old.closure_receipt_id,old.closure_merged_into_order_id) then return new;end if;
+ if tg_op='UPDATE' and fact is not distinct from jsonb_build_array(old.order_id,old.order_date,old.status,old.table_name,old.closure_receipt_id,old.closure_merged_into_order_id)
+  and more is not distinct from jsonb_build_array(old.last_table_name,old.merge_target_order_id,old.quarantined_at,old.closure_evidence_hash) then return new;end if;
  insert into table_operations_private.auto_invalidations(event_id,reason)
  select e.id,'order_generation_changed' from table_operations_private.payment_observations e
  join table_operations_private.catalog c on c.table_id=e.table_id
  where e.scope=new.scope and e.business_date=new.business_date
-  and (lower(btrim(new.table_name))=lower(c.table_name) or exists(select 1 from jsonb_array_elements(e.order_epoch) v where v->>0=new.order_id))
-  and not exists(select 1 from jsonb_array_elements(e.order_epoch) previous_fact where previous_fact=fact)
+  and ((lower(btrim(new.table_name))=lower(c.table_name) or exists(select 1 from jsonb_array_elements(e.order_epoch) v where v->>0=new.order_id))
+    and not exists(select 1 from jsonb_array_elements(e.order_epoch) previous_fact where previous_fact=fact)
+   -- A merged payment also depends on facts outside its epoch (last table, links, quarantine, proof).
+   or case when exists(select 1 from jsonb_array_elements(e.order_epoch) v where jsonb_typeof(v->5)='string'
+      and (v->>0=new.order_id or v->>5 in(new.order_id,fact->>5,more->>1,old.closure_merged_into_order_id,old.merge_target_order_id)))
+    then table_operations_private.merged_event_void_v1(e.scope,e.business_date,c.table_name,e.receipt_id,e.order_epoch) else false end)
   and not exists(select 1 from table_operations_private.auto_invalidations i where i.event_id=e.id)
  on conflict(event_id) do nothing;
  return new;
+end $$;
+create or replace function table_operations_private.invalidate_receipt_v1() returns trigger language plpgsql security definer set search_path='' as $$
+declare r public.pos_sales_receipts%rowtype;
+begin
+ if (select enabled from table_operations_private.config where singleton) is distinct from true then
+  if tg_op='DELETE' then return old;else return new;end if;
+ end if;
+ if tg_op='UPDATE' and table_operations_private.receipt_business_v1(to_jsonb(new)) is not distinct from table_operations_private.receipt_business_v1(to_jsonb(old)) then return new;end if;
+ if tg_op='DELETE' then r:=old;else r:=new;end if;
+ insert into table_operations_private.invalidations(event_id,reason)
+ select e.id,'receipt_changed' from table_operations_private.cleaning_events e join table_operations_private.catalog c on c.table_id=e.table_id
+ where (r.source='cukcuk' and e.business_date=r.business_date and split_part(e.scope,':',2)=r.branch_id
+  and (e.receipt_id=r.id or lower(btrim(r.raw_json->>'TableName'))=lower(c.table_name))
+  -- A receipt of any order of a merged payment, whatever table it names (the collector's own rule).
+  or case when r.source='cukcuk' and r.business_date in(e.business_date,e.business_date+1)
+    and exists(select 1 from jsonb_array_elements(e.order_epoch) v where jsonb_typeof(v->5)='string'
+     and (lower(btrim(r.raw_json->>'OrderId')) in(lower(v->>0),lower(v->>5)) or exists(select 1 from pos_open_orders_private.orders m
+      where m.scope=e.scope and m.business_date=e.business_date and m.order_id=lower(btrim(r.raw_json->>'OrderId')) and m.closure_receipt_id::text=v->>4)))
+   then table_operations_private.merged_event_void_v1(e.scope,e.business_date,c.table_name,e.receipt_id,e.order_epoch) else false end)
+  and not exists(select 1 from table_operations_private.invalidations i where i.event_id=e.id)
+ on conflict(event_id) do nothing;
+ if tg_op='DELETE' then return old;else return new;end if;
+end $$;
+create or replace function table_operations_private.auto_invalidate_receipt_v1() returns trigger language plpgsql security definer set search_path='' as $$
+declare r public.pos_sales_receipts%rowtype; prior_row public.pos_sales_receipts%rowtype;
+begin
+ if (select enabled from table_operations_private.auto_config where singleton) is distinct from true then
+  if tg_op='DELETE' then return old;else return new;end if;
+ end if;
+ if tg_op='UPDATE' and table_operations_private.receipt_business_v1(to_jsonb(new)) is not distinct from table_operations_private.receipt_business_v1(to_jsonb(old)) then return new;end if;
+ if tg_op='DELETE' then r:=old;else r:=new;end if;
+ if tg_op='UPDATE' then prior_row:=old;else prior_row:=r;end if;
+ insert into table_operations_private.auto_invalidations(event_id,reason)
+ select e.id,'receipt_changed' from table_operations_private.payment_observations e join table_operations_private.catalog c on c.table_id=e.table_id
+ where (e.receipt_id in(r.id,prior_row.id)
+  or (r.source='cukcuk' and e.business_date=r.business_date and split_part(e.scope,':',2)=r.branch_id
+   and lower(btrim(r.raw_json->>'TableName'))=lower(c.table_name))
+  or (prior_row.source='cukcuk' and e.business_date=prior_row.business_date and split_part(e.scope,':',2)=prior_row.branch_id
+   and lower(btrim(prior_row.raw_json->>'TableName'))=lower(c.table_name))
+  -- A receipt of any order of a merged payment, whatever table it names (the collector's own rule).
+  or case when r.source='cukcuk' and r.business_date in(e.business_date,e.business_date+1)
+    and exists(select 1 from jsonb_array_elements(e.order_epoch) v where jsonb_typeof(v->5)='string'
+     and (lower(btrim(r.raw_json->>'OrderId')) in(lower(v->>0),lower(v->>5)) or exists(select 1 from pos_open_orders_private.orders m
+      where m.scope=e.scope and m.business_date=e.business_date and m.order_id=lower(btrim(r.raw_json->>'OrderId')) and m.closure_receipt_id::text=v->>4)))
+   then table_operations_private.merged_event_void_v1(e.scope,e.business_date,c.table_name,e.receipt_id,e.order_epoch) else false end)
+  and not exists(select 1 from table_operations_private.auto_invalidations i where i.event_id=e.id)
+ on conflict(event_id) do nothing;
+ if tg_op='DELETE' then return old;else return new;end if;
 end $$;
 -- Same names, events and functions; only fired at commit, still inside the collector's transaction.
 drop trigger tables_cleaning_order_invalidation on pos_open_orders_private.orders;
@@ -347,8 +465,10 @@ create constraint trigger tables_auto_order_invalidation after insert or update 
 do $$ declare f record; begin
  for f in select * from (values
   ('table_operations_private.auto_context_v1(text,date,uuid)','50c270f5313cf4c94ed10a0d7544b91c',true),
-  ('table_operations_private.evidence_v1(text,date,uuid)','7dfbac4a7b2eee6ec9420e43db899124',false),
-  ('table_operations_private.merged_payment_display_v1(text,date,jsonb)','4622b9eec41b0731c9b98e81bc8585d0',false),
+  ('table_operations_private.evidence_v1(text,date,uuid)','ece98bbda4443befb5fdd85f0acf9031',false),
+  ('table_operations_private.merged_payment_display_v1(text,date,jsonb)','88fea0108313ec95d476eecce680895b',false),
+  ('table_operations_private.merge_receipt_conflict_v1(text,date,bigint)',null,false),
+  ('table_operations_private.merged_event_void_v1(text,date,text,bigint,jsonb)',null,false),
   ('table_operations_private.merge_proof_receipt_v1(text,date,bigint,text)',null,false)) v(signature,body_md5,service) loop
   if not exists(select 1 from pg_proc p where p.oid=to_regprocedure(f.signature)
     and (f.body_md5 is null or md5(replace(p.prosrc,E'\r\n',E'\n'))=f.body_md5) and p.prosecdef=f.service and p.provolatile='s'
@@ -360,8 +480,13 @@ do $$ declare f record; begin
  end loop;
  if (select count(*) from pg_trigger t join pg_proc p on p.oid=t.tgfoid
    where t.tgrelid='pos_open_orders_private.orders'::regclass and t.tgenabled='O' and t.tgdeferrable and t.tginitdeferred and p.prosecdef
-   and p.proconfig @> array['search_path=""'] and md5(replace(p.prosrc,E'\r\n',E'\n'))=any(array['a364433879295c97a8a0dbaa6197f200','b3cc1b80ee27661669a6112ee197c44f'])
+   and p.proconfig @> array['search_path=""'] and md5(replace(p.prosrc,E'\r\n',E'\n'))=any(array['885940e4615801b6387b6cd3b8ad7337','0d257e833f237b8492873e32553b984a'])
    and t.tgname in('tables_cleaning_order_invalidation','tables_auto_order_invalidation'))<>2 then
+  raise exception 'tables_merge_proof_hook_postcheck_failed';end if;
+ if (select count(*) from pg_trigger t join pg_proc p on p.oid=t.tgfoid
+   where t.tgrelid='public.pos_sales_receipts'::regclass and t.tgenabled='O' and not t.tgdeferrable and p.prosecdef
+   and p.proconfig @> array['search_path=""'] and md5(replace(p.prosrc,E'\r\n',E'\n'))=any(array['ea2f10c0f71751808cdf3dd22d8be95f','f5c12133e31d59e06b4cf2dfc7649d6b'])
+   and t.tgname in('tables_cleaning_receipt_invalidation','tables_auto_receipt_invalidation'))<>2 then
   raise exception 'tables_merge_proof_hook_postcheck_failed';end if;
 end $$;
 commit;

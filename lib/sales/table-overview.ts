@@ -276,8 +276,9 @@ export function buildTableOverview(input: {
   const unlocatedOrder = unlinked.some(order => !convertedIds.has(order.id) && !revokedIds.has(order.id) && !mergedIds.has(order.id) && !linkedIds.has(order.id));
   const receiptTables = (receipt: TableReceipt) => locate(receipt.tableName, receipt.orderId) ?? [];
   for (const id of revokedIds) {
-    if (!membersByTarget.has(id)) continue;
     const canceled = receipts.filter(receipt => receipt.orderId === id);
+    // The next collection releases or quarantines the members; the canceled bill still names the group.
+    if (!membersByTarget.has(id) && !canceled.some(receipt => receiptTables(receipt).length > 1)) continue;
     const at = Math.max(...canceled.map(receipt => receipt.paidAt ? Date.parse(receipt.paidAt) : NaN));
     // Only the group's own tables; the rest of the board keeps its state.
     for (const key of [...canceled.flatMap(receiptTables), ...memberTablesOf(id), ...(locate(byId.get(id)?.lastTableName, id) ?? [])]) {

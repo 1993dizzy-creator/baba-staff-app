@@ -7,7 +7,7 @@ import { scope } from './helpers/tables-cleaning-fixture.mjs';
 import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 import { buildTableOverview } from '../lib/sales/table-overview.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
-import { DISPLAY, PROOF, ORDINARY, OCCUPIED, ago, board2242, claim, expire, having, idOf, putOrder, putReceipt, run } from './helpers/tables-display-evidence-fixture.mjs';
+import { DISPLAY, PROOF, ORDINARY, OCCUPIED, ago, board2242, claim, expire, having, idOf, putOrder, putReceipt, run, seal } from './helpers/tables-display-evidence-fixture.mjs';
 
 const FULL = { after: [DISPLAY, PROOF] };
 const request = (n, token) => ({ requestId: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, ...token });
@@ -192,13 +192,155 @@ test('canceled and reissued merged receipt: old proof is void, only its own tabl
   assert.deepEqual(having(view([], [canceled]), 'unknown'), []); // ordinary canceled payment: existing policy
 });
 
+const live = async f => [await f.count('payment_observations') - await f.count('auto_invalidations'), await f.count('cleaning_events') - await f.count('invalidations')];
+const keysOf = async f => { const c = await f.auto(); return ['8', 'BAR6'].map(n => c.keys[idOf(n)]?.receiptId ?? null); };
+
+test('proof facts outside the epoch: a committed change ends old records for good, a rewrite inside one transaction does not', async () => {
+  await run(FULL, async f => {
+    const { db, day } = f;
+    const start = async () => { await db.exec('delete from table_operations_private.auto_invalidations;delete from table_operations_private.invalidations;delete from table_operations_private.payment_observations;delete from table_operations_private.cleaning_events'); await mergedPair(f);
+      await putReceipt(db, day, 210, 'seven', '7'); await putOrder(db, day, 'seven');
+      await f.worker.observeVerifiedPayments(); await f.service.confirmTableCleaning(idOf('8'), 1, request(1, (await f.getDetail(idOf('8'))).cleaning.token));
+      assert.deepEqual(await live(f), [3, 1]); };
+    const changes = {
+      'last table of the surviving order': ["last_table_name='7'", "last_table_name='BAR6'", 'six'],
+      'quarantine of the member': ["closure_receipt_id=null,closure_merged_into_order_id=null,closure_evidence_hash=null,quarantined_at=clock_timestamp(),quarantine_reason='vanished_unconfirmed',status=1,status_class='open'",
+        "closure_receipt_id=200,closure_merged_into_order_id='six',closure_evidence_hash=md5('x'),quarantined_at=null,quarantine_reason=null,status=4,status_class='paid_candidate'", 'eight'],
+      'link of the surviving order': ["merge_target_order_id='other',merge_linked_at=clock_timestamp(),merge_target_table='7',status=1,status_class='open',table_name='BAR6',last_table_name=null,last_table_observed_at=null", "merge_target_order_id=null,merge_linked_at=null,merge_target_table=null,status=4,status_class='paid_candidate',table_name=null,last_table_name='BAR6',last_table_observed_at=order_date", 'six'],
+      'evidence hash of the member': ["closure_evidence_hash=md5('x')", null, 'eight'],
+    };
+    for (const [label, [change, back, id]] of Object.entries(changes)) {
+      const set = async sql => { if (sql) await db.exec(`update pos_open_orders_private.orders set ${sql} where order_id='${id}'`); if (sql !== change) await seal(db, 200); };
+      await start(); await db.exec('begin'); await set(change); await set(back); await db.exec('commit');
+      assert.deepEqual([await live(f), await keysOf(f)], [[3, 1], [200, 200]], label + ': same transaction');
+      await set(change); assert.deepEqual([await live(f), await keysOf(f)], [[1, 0], [null, null]], label + ': committed'); // table 7 stays
+      await set(back); assert.deepEqual([await live(f), await keysOf(f)], [[1, 0], [200, 200]], label + ': restored, old records stay void');
+      const c = await f.auto(); assert.deepEqual([Object.keys(c.observations), c.cleanedTableIds], [[idOf('7')], []], label);
+    }
+    // A link into the paid order appears and disappears again.
+    await start(); await putOrder(db, day, 'late', { table: '5', start: 40, status: 1, link: 'six' });
+    assert.deepEqual([await live(f), await keysOf(f)], [[1, 0], [null, null]]);
+    await db.exec("delete from pos_open_orders_private.orders where order_id='late'");
+    assert.deepEqual([await live(f), await keysOf(f)], [[1, 0], [200, 200]]);
+    // A later ordinary payment at 8 rests on the earlier merge as well.
+    await start(); await putReceipt(db, day, 220, 'later', '8', { paidAgo: 5 }); await putOrder(db, day, 'later', { start: 15 });
+    await f.worker.observeVerifiedPayments(); assert.deepEqual(await keysOf(f), [220, 200]);
+    await db.exec("update pos_open_orders_private.orders set last_table_name='7' where order_id='six'");
+    await db.exec("update pos_open_orders_private.orders set last_table_name='BAR6' where order_id='six'");
+    assert.deepEqual(Object.keys((await f.auto()).observations), [idOf('7')]);
+    // Three tables: a receipt of the member at 5 also reaches the later payment at 8.
+    await start(); await db.exec(`update pos_sales_receipts set raw_json=raw_json||'{"TableName":"BAR6, 5, 8"}' where id=200`);
+    await putOrder(db, day, 'five', { table: '5', start: 50, closedBy: 200, into: 'six' });
+    await putReceipt(db, day, 220, 'later', '8', { paidAgo: 5 }); await putOrder(db, day, 'later', { start: 15 }); await f.worker.observeVerifiedPayments();
+    const seen = async () => Object.keys((await f.auto()).observations).sort(), expected = ['8', 'BAR6', '5', '7'].map(idOf).sort();
+    assert.deepEqual(await seen(), expected);
+    await putReceipt(db, day, 230, 'five', '12'); assert.deepEqual(await keysOf(f), [null, null]); await db.exec('delete from pos_sales_receipts where id=230');
+    assert.deepEqual([await keysOf(f), (await seen()).filter(id => ['8', 'BAR6', '5'].map(idOf).includes(id))], [[220, 200], []]);
+    // Linked merge and ordinary payment: facts their own evidence does not use never end them.
+    await clearDay(db); await db.exec('delete from table_operations_private.auto_invalidations;delete from table_operations_private.payment_observations');
+    await putReceipt(db, day, 301, 'nine', 'BAR9, 2'); await putOrder(db, day, 'nine');
+    await putOrder(db, day, 'two', { table: '2', start: 50, closedBy: 301, into: 'nine', link: 'nine' });
+    await putReceipt(db, day, 210, 'seven', '7'); await putOrder(db, day, 'seven');
+    await f.worker.observeVerifiedPayments();
+    await db.exec("update pos_open_orders_private.orders set last_table_name='BAR9',last_table_observed_at=order_date where order_id in('nine','seven')");
+    await db.exec("update pos_open_orders_private.orders set closure_confirmed_at=clock_timestamp() where order_id='two'");
+    assert.deepEqual([await f.count('payment_observations'), await f.count('auto_invalidations')], [3, 0]);
+    // ... but a receipt of the linked member itself is the same conflict.
+    await putReceipt(db, day, 302, 'two', null); assert.deepEqual([await f.count('auto_invalidations'), (await f.auto()).keys[idOf('BAR9')]], [2, undefined]);
+  });
+});
+
+test('a receipt of the merged order itself: locked at once under any table name, reopened only by the next collection', async () => {
+  for (const table of ['7', null, '8']) await run(FULL, async f => {
+    const { db, day } = f, b = await board2242(db, day), label = 'own receipt at ' + table;
+    await f.worker.observeVerifiedPayments(); await f.service.confirmTableCleaning(idOf('8'), 1, request(1, (await f.getDetail(idOf('8'))).cleaning.token));
+    const all = await f.count('payment_observations'); assert.deepEqual(await keysOf(f), [b.mergedReceipt, b.mergedReceipt]);
+    // The receipt collector is ahead of the open-order collector.
+    await putReceipt(db, day, 500, 'm-eight', table, { paidAgo: 1 }); await db.exec('update pos_sales_receipts set status_changed_at=clock_timestamp() where id=500');
+    assert.deepEqual(await keysOf(f), [null, null], label); assert.equal((await f.getDetail(idOf('BAR6'))).cleaning.enabled, false);
+    const states = await f.states(); assert.ok(!['8', 'BAR6'].some(n => states[n] === 'idle'), label + JSON.stringify(states));
+    assert.equal(await f.count('invalidations'), 1); assert.ok(await f.count('auto_invalidations') >= 2);
+    // Canceled again before any collection: still locked, then proven again by the real collector.
+    await db.exec('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=500');
+    assert.deepEqual(await keysOf(f), [null, null], label + ': canceled, not collected');
+    await b.collect();
+    const c = await f.auto();
+    if (table === '8') assert.equal(c.keys[idOf('8')], undefined, 'a newer canceled bill at 8 keeps that table locked');
+    else assert.equal(c.keys[idOf('8')]?.receiptId, b.mergedReceipt, label);
+    assert.equal(c.keys[idOf('BAR6')]?.receiptId, b.mergedReceipt, label);
+    assert.deepEqual([c.observations[idOf('8')], c.observations[idOf('BAR6')], c.cleanedTableIds.includes(idOf('8'))], [undefined, undefined, false], label);
+    assert.ok(all >= 12);
+  });
+  // A bill of the merged order first seen as canceled never was active: no conflict, nothing invalidated.
+  await run(FULL, async f => {
+    const b = await board2242(f.db, f.day); await f.worker.observeVerifiedPayments();
+    await putReceipt(f.db, f.day, 500, 'm-eight', '7', { paidAgo: 50, status: 4, canceled: true });
+    const o = (await f.auto()).observations; assert.deepEqual([await keysOf(f), o[idOf('8')]?.receiptId, o[idOf('BAR6')]?.receiptId], [[b.mergedReceipt, b.mergedReceipt], b.mergedReceipt, b.mergedReceipt]);
+  });
+  // The own receipt stays: the collector drops the merge, nothing of the group is cleanable by it.
+  await run(FULL, async f => {
+    const b = await board2242(f.db, f.day); await putReceipt(f.db, f.day, 500, 'm-eight', '7', { paidAgo: 1 }); await b.tryCollect();
+    assert.deepEqual(await keysOf(f), [null, null]);
+  });
+});
+
+/** What the collector submits for the merged order after the cancellation. The existing commit rule
+ * (commit_quarantine_v1, unchanged here) refuses to quarantine an order already closed by evidence. */
+const release = async (f, b) => {
+  assert.deepEqual(await b.tryCollect(), { status: 'failed', code: 'open_orders_vanished' }); assert.deepEqual(await keysOf(f), [null, null]);
+  await f.db.exec("update pos_open_orders_private.orders set closure_receipt_id=null,closure_merged_into_order_id=null,closure_evidence_hash=null,closure_confirmed_at=null,quarantined_at=clock_timestamp(),quarantine_reason='vanished_unconfirmed' where order_id='m-eight'");
+};
+test('merged payment canceled, tables reused: the new payment is cleaned or returned after 15 minutes, old records stay void', async () => {
+  await run(FULL, async f => {
+    const { db, day } = f, b = await board2242(db, day);
+    await f.worker.observeVerifiedPayments(); await f.service.confirmTableCleaning(idOf('8'), 1, request(1, (await f.getDetail(idOf('8'))).cleaning.token));
+    await db.query('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=$1', [b.mergedReceipt]);
+    const pick = async () => { const s = await f.states(); return [s['8'], s.BAR6, s['4'], s['7']]; };
+    assert.deepEqual(await pick(), ['unknown', 'unknown', 'paid', 'paid']);
+    await release(f, b); await b.collect(); assert.deepEqual(await pick(), ['unknown', 'unknown', 'paid', 'paid'], 'after the next collection');
+    assert.deepEqual(await keysOf(f), [null, null]);
+    const g8 = b.guest('g-eight', '8'), g6 = b.guest('g-six', 'BAR6'); await b.collect();
+    let s = await pick(); assert.equal(s[1], 'occupied'); assert.ok(['occupied', 'unknown'].includes(s[0]), s[0]); assert.deepEqual(await keysOf(f), [null, null]);
+    await b.pay(g8, 600); await b.pay(g6, 601); await b.collect(); await f.worker.observeVerifiedPayments();
+    assert.deepEqual([await keysOf(f), await pick()], [[600, 601], ['paid', 'paid', 'paid', 'paid']]);
+    const o = (await f.auto()).observations; assert.deepEqual([o[idOf('8')].receiptId, o[idOf('BAR6')].receiptId, o[idOf('8')].expired], [600, 601, false]);
+    const detail = await f.getDetail(idOf('8')); assert.deepEqual([detail.cleaning.enabled, detail.cleaning.token.receiptId], [true, 600]);
+    await f.service.confirmTableCleaning(idOf('8'), 1, request(2, detail.cleaning.token));
+    assert.deepEqual((await pick()).slice(0, 2), ['idle', 'paid']);
+    const age = seconds => db.query("update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-make_interval(secs=>$1) where receipt_id=601", [seconds]);
+    await age(890); assert.equal((await pick())[1], 'paid'); await age(900); assert.equal((await pick())[1], 'idle');
+    await b.collect(); assert.deepEqual((await pick()).slice(0, 2), ['idle', 'idle']);
+    assert.deepEqual([await f.count('cleaning_events'), await f.count('invalidations')], [2, 1]);
+  });
+});
+
+test('merged payment canceled and reissued: locked without a new proof, a new timer with one', async () => {
+  await run(FULL, async f => {
+    const { db, day } = f, b = await board2242(db, day); await f.worker.observeVerifiedPayments();
+    const old = (await f.auto()).observations[idOf('8')];
+    await db.query('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=$1', [b.mergedReceipt]);
+    await putReceipt(db, day, 700, 'm-six', 'BAR6, 8', { paidAgo: 1, amount: 200000, details: b.mergedDetails });
+    assert.deepEqual(await keysOf(f), [null, null]);
+    await release(f, b); await b.collect(); // the POS no longer lists the menu of the paid order: the existing proof rule refuses
+    assert.deepEqual(await keysOf(f), [null, null]); const s = await f.states(); assert.deepEqual([s['8'], s.BAR6, s['7']], ['unknown', 'unknown', 'paid']);
+    // The closure as the collector writes it once the reissued bill is proven.
+    await db.exec("update pos_open_orders_private.orders set quarantined_at=null,quarantine_reason=null,closure_receipt_id=700,closure_merged_into_order_id='m-six',closure_evidence_hash=md5('x'),closure_confirmed_at=clock_timestamp() where order_id='m-eight'");
+    assert.deepEqual(await keysOf(f), [null, null], 'closure without the matching evidence hash');
+    await seal(db, 700); assert.deepEqual(await keysOf(f), [700, 700]);
+    await f.worker.observeVerifiedPayments(); const now = (await f.auto()).observations;
+    for (const n of ['8', 'BAR6']) { assert.equal(now[idOf(n)].receiptId, 700); assert.ok(Date.parse(now[idOf(n)].firstVerifiedAt) > Date.parse(old.firstVerifiedAt)); assert.equal(now[idOf(n)].expired, false); }
+    assert.deepEqual((await f.states())['8'], 'paid');
+  });
+});
+
 test('migration scope: evidence, one context, private helpers; no data change, grant or stored-time rewrite', async () => {
   const code = PROOF.replace(/--.*$/gm, '');
-  // The two hooks keep their own insert into the invalidation tables; nothing else writes.
-  const outsideHooks = code.replace(/create or replace function table_operations_private\.(?:auto_)?invalidate_order_v1[\s\S]*?end \$\$;/g, '');
+  // The four hooks keep their own insert into the invalidation tables; nothing else writes.
+  const outsideHooks = code.replace(/create or replace function table_operations_private\.(?:auto_)?invalidate_(?:order|receipt)_v1[\s\S]*?end \$\$;/g, '');
   assert.doesNotMatch(outsideHooks.replace(/after insert or update on/g, ''), /\b(insert\s+into|delete\s+from|update\s+\w)|\btruncate\b|\bgrant\b|\balter\b|create (?:table|index|policy)/i);
   assert.deepEqual([...code.matchAll(/create (?:or replace )?function (\S+)\(/g)].map(m => m[1].split('.')[1]),
-    ['merge_proof_receipt_v1', 'evidence_v1', 'merged_payment_display_v1', 'auto_context_v1', 'invalidate_order_v1', 'auto_invalidate_order_v1']);
+    ['merge_proof_receipt_v1', 'merge_receipt_conflict_v1', 'merged_event_void_v1', 'evidence_v1', 'merged_payment_display_v1', 'auto_context_v1',
+      'invalidate_order_v1', 'auto_invalidate_order_v1', 'invalidate_receipt_v1', 'auto_invalidate_receipt_v1']);
   assert.deepEqual(code.match(/drop [^;]+;/g), ['drop function table_operations_private.merged_payment_display_v1(text,date);',
     'drop trigger tables_cleaning_order_invalidation on pos_open_orders_private.orders;', 'drop trigger tables_auto_order_invalidation on pos_open_orders_private.orders;']);
   assert.doesNotMatch(code, /30 minutes/);

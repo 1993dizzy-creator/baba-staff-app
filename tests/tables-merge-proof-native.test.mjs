@@ -13,8 +13,8 @@ const attempt = p => p.then(value => ({ value }), error => ({ error }));
 const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
 const PAIR = ['BAR6', '8'].map(idOf);
 const LOCK = "select pg_advisory_xact_lock(hashtextextended('pos_open_orders:'||$1,0))";
-const CLOSED = "closure_receipt_id=200,closure_merged_into_order_id='six',closure_confirmed_at=clock_timestamp()";
-const OPENED = 'closure_receipt_id=null,closure_merged_into_order_id=null,closure_confirmed_at=null';
+const CLOSED = "closure_receipt_id=200,closure_merged_into_order_id='six',closure_confirmed_at=clock_timestamp(),closure_evidence_hash=";
+const OPENED = 'closure_receipt_id=null,closure_merged_into_order_id=null,closure_confirmed_at=null,closure_evidence_hash=null';
 const CANCEL = 'update pos_sales_receipts set is_canceled=true,payment_status=4 where id=200';
 
 async function pair(db, day) {
@@ -27,11 +27,13 @@ const clean = (client, day, c, n, actor) => { const key = c.keys[idOf('8')];
 /** What the collector's commit does to a closed order: delete, insert without the closure, restore it. */
 async function rewrite(client, change) {
   await client.query(LOCK, [scope]);
+  const { rows: [{ hash }] } = await client.query("select closure_evidence_hash hash from pos_open_orders_private.orders where order_id='eight'");
   await client.query('create temp table kept on commit drop as select * from pos_open_orders_private.orders');
   await client.query('delete from pos_open_orders_private.orders');
   await client.query('update kept set ' + OPENED);
   await client.query('insert into pos_open_orders_private.orders select * from kept');
-  if (!change) await client.query(`update pos_open_orders_private.orders set ${CLOSED} where order_id='eight'`);
+  if (!change) await client.query(`update pos_open_orders_private.orders set ${CLOSED}'${hash}' where order_id='eight'`);
+  return hash;
 }
 
 test('native PostgreSQL merge proof: races, collector rewrites and cost',
@@ -66,9 +68,9 @@ test('native PostgreSQL merge proof: races, collector rewrites and cost',
         assert.deepEqual((await auto()).observations, first);
         await b.query('begin'); await rewrite(b); await b.query('commit');
         assert.deepEqual([await count('auto_invalidations'), await count('invalidations'), await count('cleaning_events')], [0, 0, 1]);
-        await b.query('begin'); await rewrite(b, true); await b.query('commit');
+        await b.query('begin'); const hash = await rewrite(b, true); await b.query('commit');
         assert.deepEqual([await count('auto_invalidations'), await count('invalidations')], [2, 1]);
-        await b.query(`update pos_open_orders_private.orders set ${CLOSED} where order_id='eight'`);
+        await b.query(`update pos_open_orders_private.orders set ${CLOSED}'${hash}' where order_id='eight'`);
         const c = await auto(); assert.deepEqual([c.observations, c.cleanedTableIds], [{}, []]);
       });
       await scenario('cancellation first: a waiting confirmation and the observer are refused', [DISPLAY, PROOF], async ({ db, a, b, day, activation, count, auto }) => {
@@ -86,6 +88,17 @@ test('native PostgreSQL merge proof: races, collector rewrites and cost',
         const canceling = b.query(CANCEL); await settle(200); await a.query('commit'); await canceling;
         assert.deepEqual([await count('cleaning_events'), await count('invalidations'), await count('auto_invalidations')], [1, 1, 2]);
         const c = await auto(); assert.deepEqual([c.cleanedTableIds, c.observations, c.keys[idOf('8')]], [[], {}, undefined]);
+      });
+      await scenario('own receipt of the merged order committed before a waiting confirmation: refused; after one: invalidated', [DISPLAY, PROOF], async ({ db, a, b, day, activation, count, auto }) => {
+        await pair(db, day); await observe(db, day, activation, undefined, PAIR); const manual = await context(db, day);
+        await b.query('begin'); await putReceipt(b, day, 201, 'eight', '7', { paidAgo: 1 });
+        const waiting = attempt(clean(a, day, manual, 1, 1)); await settle(300); await b.query('commit');
+        assert.equal((await waiting).error?.code, 'PT409');
+        assert.deepEqual([await count('cleaning_events'), await count('auto_invalidations'), (await auto()).keys[idOf('BAR6')]], [0, 2, undefined]);
+        await db.exec('delete from pos_sales_receipts where id=201'); const again = await context(db, day);
+        await a.query('begin'); await clean(a, day, again, 2, 1);
+        const own = putReceipt(b, day, 201, 'eight', null, { paidAgo: 1 }); await settle(200); await a.query('commit'); await own;
+        assert.deepEqual([await count('cleaning_events'), await count('invalidations')], [1, 1]);
       });
       await scenario('new guest committed before a waiting confirmation: only that table is refused', [DISPLAY, PROOF], async ({ db, a, b, day, count, auto }) => {
         await pair(db, day); const manual = await context(db, day);
