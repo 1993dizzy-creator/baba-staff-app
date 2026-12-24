@@ -6,6 +6,7 @@ import {
 } from "@/lib/sales/inventory-deduction-unified-preview";
 import {
   getNotificationOccurrenceState,
+  observeOpenNotification,
   resolveNotification,
   upsertNotification,
   type NotificationWriteInput,
@@ -25,6 +26,12 @@ import {
 // Only this writer resolves, and only on evidence that the receipt needs no further deduction, so a
 // resolved occurrence means its hold ended: a hold seen after that is a real recurrence, however
 // soon it comes. A lost create (response lost) left an OPEN occurrence, so it is never duplicated.
+//
+// Changed facts (11-A-FIX): the state read also returns what the open occurrence says. When the hold now has other short
+// items or amounts, that occurrence is rewritten in place - same event, no push - after the same freshness check as a
+// create, so a confirmation of the earlier facts stops counting (10E-UI contract). Unchanged = no further call.
+// The same happens when the confirmed hold ended and came back before its occurrence was resolved. The write carries the
+// observation count of the state read: a run that was overtaken writes nothing, and the next run repeats a lost change.
 //
 // Freshness without locks (FINAL-3, production RPC contract): a successful manual deduction - the
 // apply_sales_inventory_deduction_batch / reprocess_modified_... / rollback_canceled_... RPCs - does
@@ -94,6 +101,9 @@ export type ShortageSyncSummary = {
   verify: "skipped" | "ok" | "failed" | "timeout";
   created: number;
   alreadyOpen: number;
+  factsUpdated: number;
+  updateSuperseded: number;
+  updateFailed: number;
   policyOffSinceDetection: number;
   staleDetection: number;
   disabled: number;
@@ -197,15 +207,36 @@ const MAX_TARGETS = 1000, MAX_NAMED_ITEMS = 100;
 export function shortageTargets(items: StockShortageItem[], tableName: string | null): ShortageTargets {
   const targets = items.flatMap((item, index): ShortageTarget[] => {
     const part = item.inventoryPart ?? null;
-    if (index >= MAX_NAMED_ITEMS) return part ? [{ id: item.inventoryItemId, part }] : [];
+    const shortage = Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null;
+    // Behind the listed ones: still part of what a confirmation covers, unless there are too many to send.
+    if (index >= MAX_NAMED_ITEMS) {
+      return items.length < MAX_TARGETS ? [{ id: item.inventoryItemId, part, shortage }] : part ? [{ id: item.inventoryItemId, part }] : [];
+    }
     return [{ id: item.inventoryItemId, part,
-      name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null,
-      shortage: Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null }];
+      name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null, shortage }];
   });
   if (targets.length < MAX_TARGETS) return [{ table: cleanText(tableName) || null, itemCount: items.length }, ...targets];
   // Recipients first; the window then shows the stored text and its count.
   const recipients = targets.flatMap((target) => (target.part ? [{ id: target.id, part: target.part }] : []));
   return recipients.length <= MAX_TARGETS ? recipients : [];
+}
+
+export type StoredShortage = { facts?: { itemCount?: number | null; items?: unknown } | null; bodyKo?: string | null };
+
+/**
+ * The present shortage is the stored one - the only test the cron and the POS work banner use. Facts must list every
+ * short item with its amount. A notification older than those facts has its text alone, which proves nothing once it
+ * leaves items out ("외 n개") or was cut at its length limit.
+ */
+export function isSameShortage(stored: StoredShortage, detection: Parameters<typeof buildShortageNotification>[0]) {
+  const { items } = detection;
+  if (!stored.facts || items.length === 0) return false;
+  if (Array.isArray(stored.facts.items)) {
+    return stored.facts.itemCount === items.length && JSON.stringify(stored.facts.items) ===
+      JSON.stringify(items.map((item) => [item.inventoryItemId, Number(item.shortageQuantity.toFixed(3))]));
+  }
+  const body = buildShortageNotification(detection).bodyKo;
+  return items.length <= MAX_ITEMS && typeof body === "string" && !body.endsWith("…") && stored.bodyKo === body;
 }
 
 type VerifiedReceipt = {
@@ -304,7 +335,7 @@ function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => void)
 const TIMEOUT = Symbol("timeout");
 
 const emptySummary = (): ShortageSyncSummary => ({
-  state: "skipped", rowCheck: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, policyOffSinceDetection: 0,
+  state: "skipped", rowCheck: "skipped", verify: "skipped", created: 0, alreadyOpen: 0, factsUpdated: 0, updateSuperseded: 0, updateFailed: 0, policyOffSinceDetection: 0,
   staleDetection: 0, disabled: 0, createFailed: 0, racedAfterCreate: 0, resolved: 0, alreadyResolved: 0,
   stillPending: 0, resolveFailed: 0, deferred: 0, rpcCalls: 0, rowReads: 0, previewReads: 0,
 });
@@ -351,12 +382,21 @@ export async function syncPosDeductionShortageNotifications(input: {
     if (state.status !== "ok") return summary;
 
     const toCreate: ShortageMarker[] = [];
+    const toUpdate: Array<{ id: number; observationCount: number; entry: ShortageMarker }> = [];
     const toResolve: ResolveEntry[] = [];
     for (const item of state.items) {
       const receiptId = Number(item.key.match(KEY_PATTERN)?.[1]);
       const shortage = shortageByKey.get(item.key);
       if (shortage) {
-        if (item.openId) { summary.alreadyOpen += 1; continue; }
+        if (item.openId) {
+          summary.alreadyOpen += 1;
+          // Without an item list (execute-time shortage) nothing is known to have changed.
+          if (item.open && shortage.items.length > 0 && shortage.items.length < MAX_TARGETS
+            && (item.open.recurred || !isSameShortage(item.open, shortage))) {
+            toUpdate.push({ id: item.openId, observationCount: item.open.observationCount, entry: shortage });
+          }
+          continue;
+        }
         if (item.enabledSinceDetection !== true) { summary.policyOffSinceDetection += 1; continue; }
         toCreate.push(shortage);
         continue;
@@ -379,16 +419,18 @@ export async function syncPosDeductionShortageNotifications(input: {
     // --- creates: freshness of the recorded hold, then the create, then one race re-check ---------
     const creates = toCreate.slice(0, limits.maxCreates);
     summary.deferred += toCreate.length - creates.length;
+    const updates = toUpdate.slice(0, limits.maxCreates);
+    summary.deferred += toUpdate.length - updates.length;
     const created: Array<{ id: number; entry: ShortageMarker }> = [];
-    if (creates.length > 0) {
+    if (creates.length + updates.length > 0) {
       let rows: Map<number, ReceiptRowState> | null = null;
       if (remaining() >= limits.minCallMs) {
         summary.rowReads += 1;
-        rows = await readReceiptStates(creates.map((entry) => entry.receiptId), remaining());
+        rows = await readReceiptStates([...creates, ...updates.map((update) => update.entry)].map((entry) => entry.receiptId), remaining());
       }
       if (!rows) {
         summary.rowCheck = "failed";
-        summary.deferred += creates.length;
+        summary.deferred += creates.length + updates.length;
       } else {
         summary.rowCheck = "ok";
         for (const [index, entry] of creates.entries()) {
@@ -416,6 +458,19 @@ export async function syncPosDeductionShortageNotifications(input: {
           else if (result.status === "observed") summary.alreadyOpen += 1;
           else if (result.status === "disabled") summary.disabled += 1;
           else summary.createFailed += 1;
+        }
+        // After the creates: a new event matters more than the figures of a known one, which the next run repeats.
+        for (const [index, { id, observationCount, entry }] of updates.entries()) {
+          if (remaining() < limits.minCallMs) { summary.deferred += updates.length - index; break; }
+          const row = rows.get(entry.receiptId);
+          if (!row || !isUnchangedHold(row, entry)) { summary.staleDetection += 1; continue; }
+          const result = await observeOpenNotification(id, observationCount, {
+            ...buildShortageNotification(entry), inventoryTargets: shortageTargets(entry.items, row.tableName),
+          }, { timeoutMs: remaining() });
+          summary.rpcCalls += 1;
+          if (result.status === "observed") summary.factsUpdated += 1;
+          else if (result.status === "superseded") summary.updateSuperseded += 1;
+          else if (result.status !== "not_open") summary.updateFailed += 1;
         }
       }
     }
