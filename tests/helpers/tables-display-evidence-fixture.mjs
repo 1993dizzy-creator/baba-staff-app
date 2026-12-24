@@ -16,6 +16,8 @@ export { CHAIN };
 export const DISPLAY = sql('20261224161754_tables_display_evidence.sql');
 /** FIX-02: execution keys of merges proven at payment + 15-minute return. */
 export const PROOF = sql('20261224163653_tables_merge_proof_15min.sql');
+/** FIX-03: an ending whose receipt evidence ended releases its own order only. */
+export const RELEASE = sql('20261224175909_pos_open_orders_closure_release.sql');
 export const branchId = scope.split(':')[1];
 export const idOf = name => BABA_TABLES.find(t => t.MapObjectName === name).MapObjectID;
 export const nameOf = id => BABA_TABLES.find(t => t.MapObjectID === id).MapObjectName;
@@ -61,7 +63,7 @@ async function rpc(db, name, args) {
 }
 const line = id => ({ detailId: id + '-l', parentDetailId: null, additionId: null, itemId: 'item-' + id, itemName: 'Synthetic', unitName: null,
   quantity: 1, price: 100000, amount: 100000, lineStatus: 1, isOption: false, isOrphanOption: false, isCanceled: false });
-const receiptRows = async (db, day) => (await db.query(`select id, branch_id, business_date::text bd, payment_status, is_canceled, total_amount, discount_amount,
+export const receiptRows = async (db, day) => (await db.query(`select id, branch_id, business_date::text bd, payment_status, is_canceled, total_amount, discount_amount,
   raw_json r, ref_date from public.pos_sales_receipts where source='cukcuk' and business_date in ($1::date, $1::date + 1) order by id`, [day])).rows
   .map(x => ({ orderId: x.r.OrderId ?? '', receiptId: Number(x.id), paymentStatus: x.payment_status, isCanceled: x.is_canceled, businessDate: x.bd, branchId: x.branch_id,
     totalAmount: Number(x.total_amount), discountAmount: Number(x.discount_amount), headerDiscounts: [x.r.DiscountAmount, x.r.PromotionAmount, x.r.PromotionItemsAmount],
@@ -94,20 +96,26 @@ export async function board2242(db, day) {
       ParentId: null, AdditionId: null, ItemName: l.itemName, Quantity: 1, Price: l.price, Amount: l.amount, Status: 1 })) }
       : { Id: '00000000-0000-0000-0000-000000000000', Date: '0001-01-01T00:00:00', Status: 0, TotalAmount: 0, OrderDetails: [] } } };
   } };
-  const tryCollect = async () => {
+  const tryCollect = async (deps = {}) => {
     const result = await core.runOpenOrderSync({ rpc: (n, a) => rpc(db, n, a), transport, uuid: randomUUID,
-      loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day) },
+      loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day), ...deps },
     { scope, branchId, businessDate: day, windowFrom: new Date(`${day}T03:00:00+07:00`).toISOString(), cutoff: '03:00' });
     return result;
   };
   const collect = async () => { const result = await tryCollect(); assert.equal(result.status, 'committed', JSON.stringify(result)); };
   await collect();
   /** What the POS shows next: a guest's open order, then the same order paid (Status 4, no table name). */
-  const guest = (id, table) => { const order = row(id, table, 0); listed.push(order); rows.push(header(order)); return order; };
+  const guest = (id, table, start = 0) => { const order = row(id, table, start); listed.push(order); rows.push(header(order)); return order; };
+  /** Merged in the POS: `from` disappears, `into` holds both tables and menus. */
+  const merge = (into, from) => { listed.splice(listed.indexOf(from), 1); rows.splice(rows.findIndex(r => r.Id === from.orderId), 1);
+    Object.assign(into, { tableName: into.tableName + ', ' + from.tableName, lines: [...into.lines, ...from.lines], totalAmount: into.totalAmount + from.totalAmount });
+    Object.assign(rows.find(r => r.Id === into.orderId), { TableName: into.tableName, TotalAmount: into.totalAmount }); };
+  const cancel = receipt => db.query('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=$1', [receipt]);
+  const bill = (receiptId, order, paidAgo = 0) => putReceipt(db, day, receiptId, order.orderId, order.tableName, { paidAgo, amount: order.totalAmount, details: details(order.lines.map(l => ({ lines: [l] }))) });
   const pay = async (order, receiptId) => { listed.splice(listed.indexOf(order), 1);
     Object.assign(rows.find(r => r.Id === order.orderId), { Status: 4, TableName: null });
-    await putReceipt(db, day, receiptId, order.orderId, order.tableName, { paidAgo: 0, details: details([order]) }); };
-  return { collect, tryCollect, guest, pay, mergedReceipt: id, mergedDetails: details([six, eight]) };
+    await bill(receiptId, order); };
+  return { collect, tryCollect, guest, pay, merge, cancel, bill, listed, rows, transport, mergedReceipt: id, mergedDetails: details([six, eight]) };
 }
 
 const ENV = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];

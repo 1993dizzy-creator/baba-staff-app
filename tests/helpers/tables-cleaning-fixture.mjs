@@ -7,8 +7,9 @@ const sql=name=>readFileSync(new URL('../../supabase/migrations/'+name,import.me
 /** BABA_TABLES_LATEST=true runs the existing suites on the newest table functions instead of their own era's. */
 export const LATEST=process.env.BABA_TABLES_LATEST==='true';
 export const CHAIN=['20261119080000_pos_open_orders_vanished_quarantine.sql','20261119123459_tables_quarantine_successor_evidence.sql',
- '20261119144531_pos_open_orders_last_verified_table.sql','20261125123044_pos_open_orders_merge_links.sql','20261125134901_tables_merge_link_evidence.sql'].map(sql);
-export const NEWEST=['20261224161754_tables_display_evidence.sql','20261224163653_tables_merge_proof_15min.sql'].map(sql);
+ '20261119144531_pos_open_orders_last_verified_table.sql','20261125123044_pos_open_orders_merge_links.sql','20261125134901_tables_merge_link_evidence.sql',
+ '20261223171323_pos_open_orders_merge_retry.sql'].map(sql);
+export const NEWEST=['20261224161754_tables_display_evidence.sql','20261224163653_tables_merge_proof_15min.sql','20261224175909_pos_open_orders_closure_release.sql'].map(sql);
 export async function installCleaningFixture(db,{beforeCleaning,afterCleaning,latest=LATEST&&!beforeCleaning&&!afterCleaning}={}){
  await db.exec(PREREQUISITES);
  await db.exec(`create table public.users(id bigint primary key,role text,is_active boolean,app_login_enabled boolean);

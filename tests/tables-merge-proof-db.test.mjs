@@ -7,9 +7,9 @@ import { scope } from './helpers/tables-cleaning-fixture.mjs';
 import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 import { buildTableOverview } from '../lib/sales/table-overview.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
-import { DISPLAY, PROOF, ORDINARY, OCCUPIED, ago, board2242, claim, expire, having, idOf, putOrder, putReceipt, run, seal } from './helpers/tables-display-evidence-fixture.mjs';
+import { DISPLAY, PROOF, RELEASE, ORDINARY, OCCUPIED, ago, board2242, claim, expire, having, idOf, putOrder, putReceipt, run, seal } from './helpers/tables-display-evidence-fixture.mjs';
 
-const FULL = { after: [DISPLAY, PROOF] };
+const FULL = { after: [DISPLAY, PROOF, RELEASE] };
 const request = (n, token) => ({ requestId: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, ...token });
 const clearDay = db => db.exec('delete from pos_open_orders_private.orders;delete from pos_sales_receipts');
 async function mergedPair(f) {
@@ -284,12 +284,6 @@ test('a receipt of the merged order itself: locked at once under any table name,
   });
 });
 
-/** What the collector submits for the merged order after the cancellation. The existing commit rule
- * (commit_quarantine_v1, unchanged here) refuses to quarantine an order already closed by evidence. */
-const release = async (f, b) => {
-  assert.deepEqual(await b.tryCollect(), { status: 'failed', code: 'open_orders_vanished' }); assert.deepEqual(await keysOf(f), [null, null]);
-  await f.db.exec("update pos_open_orders_private.orders set closure_receipt_id=null,closure_merged_into_order_id=null,closure_evidence_hash=null,closure_confirmed_at=null,quarantined_at=clock_timestamp(),quarantine_reason='vanished_unconfirmed' where order_id='m-eight'");
-};
 test('merged payment canceled, tables reused: the new payment is cleaned or returned after 15 minutes, old records stay void', async () => {
   await run(FULL, async f => {
     const { db, day } = f, b = await board2242(db, day);
@@ -297,7 +291,7 @@ test('merged payment canceled, tables reused: the new payment is cleaned or retu
     await db.query('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=$1', [b.mergedReceipt]);
     const pick = async () => { const s = await f.states(); return [s['8'], s.BAR6, s['4'], s['7']]; };
     assert.deepEqual(await pick(), ['unknown', 'unknown', 'paid', 'paid']);
-    await release(f, b); await b.collect(); assert.deepEqual(await pick(), ['unknown', 'unknown', 'paid', 'paid'], 'after the next collection');
+    await b.collect(); assert.deepEqual(await pick(), ['unknown', 'unknown', 'paid', 'paid'], 'after the next collection');
     assert.deepEqual(await keysOf(f), [null, null]);
     const g8 = b.guest('g-eight', '8'), g6 = b.guest('g-six', 'BAR6'); await b.collect();
     let s = await pick(); assert.equal(s[1], 'occupied'); assert.ok(['occupied', 'unknown'].includes(s[0]), s[0]); assert.deepEqual(await keysOf(f), [null, null]);
@@ -321,7 +315,7 @@ test('merged payment canceled and reissued: locked without a new proof, a new ti
     await db.query('update pos_sales_receipts set is_canceled=true,payment_status=4,status_changed_at=clock_timestamp() where id=$1', [b.mergedReceipt]);
     await putReceipt(db, day, 700, 'm-six', 'BAR6, 8', { paidAgo: 1, amount: 200000, details: b.mergedDetails });
     assert.deepEqual(await keysOf(f), [null, null]);
-    await release(f, b); await b.collect(); // the POS no longer lists the menu of the paid order: the existing proof rule refuses
+    await b.collect(); // the POS no longer lists the menu of the paid order: the existing proof rule refuses
     assert.deepEqual(await keysOf(f), [null, null]); const s = await f.states(); assert.deepEqual([s['8'], s.BAR6, s['7']], ['unknown', 'unknown', 'paid']);
     // The closure as the collector writes it once the reissued bill is proven.
     await db.exec("update pos_open_orders_private.orders set quarantined_at=null,quarantine_reason=null,closure_receipt_id=700,closure_merged_into_order_id='m-six',closure_evidence_hash=md5('x'),closure_confirmed_at=clock_timestamp() where order_id='m-eight'");

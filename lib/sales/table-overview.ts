@@ -219,6 +219,14 @@ export function buildTableOverview(input: {
         }
       }
     } else if (active.length === 0 && lastTable) pendingTableByOrder.set(order.orderId, lastTable);
+    else if (active.length > 1 && lastTable && active.every(receipt => mergeTableTokens(receipt.tableName)?.every(uniqueName))
+      && active.some(receipt => mergeTableTokens(receipt.tableName)!.length > 1)) {
+      // A merged bill and another active one on the same order: every table they name is unknown, not the
+      // whole store. Ordinary orders keep the existing conflict rule (unlocated).
+      pendingTableByOrder.set(order.orderId, lastTable);
+      for (const name of [lastTable, ...active.map(receipt => receipt.tableName!)])
+        for (const part of mergeTableTokens(name) ?? [name]) locationConflicts.add(nameKey(part));
+    }
   }
   const reviewIds = new Set(kpi.detailWarnings?.map(review => review.orderId) ?? []);
   const projected = orders.filter(order => order.businessDate === businessDate && classifyOrderStatus(order.status) !== "canceled").map((order): TableOrder => {
@@ -275,13 +283,22 @@ export function buildTableOverview(input: {
   const unlinked = projected.filter(order => !assigned.has(order.id));
   const unlocatedOrder = unlinked.some(order => !convertedIds.has(order.id) && !revokedIds.has(order.id) && !mergedIds.has(order.id) && !linkedIds.has(order.id));
   const receiptTables = (receipt: TableReceipt) => locate(receipt.tableName, receipt.orderId) ?? [];
+  // Tables a canceled bill names, also after its members were released (no relation left to locate by):
+  // another order at one of them started before the bill and was not settled by an earlier payment.
+  const billTables = (receipt: TableReceipt) => {
+    const tokens = mergeTableTokens(receipt.tableName);
+    if (!tokens?.every(uniqueName)) return [];
+    const keys = tokens.map(nameKey), at = receipt.paidAt ? Date.parse(receipt.paidAt) : Infinity;
+    return tokens.length === 1 || projected.some(order => order.id !== receipt.orderId && locationKeys(order).some(key => keys.includes(key))
+      && Date.parse(order.startedAt) <= at && !(Date.parse(paidByOrder.get(order.id)?.paidAt ?? "") <= at)) ? keys : [];
+  };
   for (const id of revokedIds) {
     const canceled = receipts.filter(receipt => receipt.orderId === id);
     // The next collection releases or quarantines the members; the canceled bill still names the group.
-    if (!membersByTarget.has(id) && !canceled.some(receipt => receiptTables(receipt).length > 1)) continue;
+    if (!membersByTarget.has(id) && !canceled.some(receipt => billTables(receipt).length > 1)) continue;
     const at = Math.max(...canceled.map(receipt => receipt.paidAt ? Date.parse(receipt.paidAt) : NaN));
     // Only the group's own tables; the rest of the board keeps its state.
-    for (const key of [...canceled.flatMap(receiptTables), ...memberTablesOf(id), ...(locate(byId.get(id)?.lastTableName, id) ?? [])]) {
+    for (const key of [...canceled.flatMap(billTables), ...memberTablesOf(id), ...(locate(byId.get(id)?.lastTableName, id) ?? [])]) {
       const previous = canceledGroupAt.get(key);
       canceledGroupAt.set(key, Math.max(previous ?? -Infinity, Number.isFinite(at) ? at : Infinity));
     }

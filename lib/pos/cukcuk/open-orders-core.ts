@@ -1319,7 +1319,9 @@ export async function runOpenOrderSync(
           "orders_vanished_quarantined"), quarantinedCount: quarantined.length });
       } catch { /* Diagnostics never change the run outcome. */ }
     }
-    if (deps.onCommitted && committed.status === "committed" && committed.replay !== true && !quarantined.length) {
+    // The DB may also quarantine a carried merge whose receipt evidence ended (20261224175909_pos_open_orders_closure_release).
+    if (deps.onCommitted && committed.status === "committed" && committed.replay !== true && !quarantined.length
+      && !(Number(committed.quarantined) > 0)) {
       try { deps.onCommitted(runId); } catch { /* An observer cannot fail a committed collection. */ }
     }
     return committed;
