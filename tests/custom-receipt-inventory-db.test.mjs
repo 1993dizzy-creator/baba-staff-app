@@ -516,6 +516,9 @@ test('02B: snapshot uses unified history, attributes composite work by target, a
     }
     assert.deepEqual((await readWork(barScope)).entries.map(entry => entry.reasons), [['deduction'], ['deduction']]);
     await db.exec("update pos_sales_receipts set inventory_deduction_processing_error='stock_check_boundary_requires_review' where id=1");
+    // 11-A: held by the physical-count boundary with nothing short is reviewed in the receipt, another error stays.
+    assert.deepEqual((await readWork(barScope)).entries.map(entry => entry.reasons), [['deduction']]);
+    await db.exec("update pos_sales_receipts set inventory_deduction_processing_error='admin_edit_failed' where id=1");
     assert.deepEqual((await readWork(barScope)).entries[0].reasons, ['blocked']);
     await db.exec('update pos_sales_receipts set inventory_deduction_processing_error=null where id=1');
     // Sufficient stock alone leaves both paid receipts pending. A current applied workflow clears one.

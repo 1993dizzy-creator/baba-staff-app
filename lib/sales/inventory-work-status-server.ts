@@ -1,9 +1,11 @@
 import "server-only";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
+import { buildShortageNotification, shortageTargets } from "@/lib/notifications/pos-deduction-shortage";
 import { evaluateInventoryDeductionPreview, type InventoryDeductionPreviewData } from "@/lib/sales/inventory-deduction-preview";
 import {
   evaluateUnifiedInventoryDeductionPreview,
   normalizeInventoryWorkLines,
+  type UnifiedInventoryDeductionPreviewReceipt,
   type InventoryWorkDeductionRow,
   type InventoryWorkReceiptRow,
   type InventoryWorkWorkflowRow,
@@ -14,11 +16,17 @@ type PreviewData = Omit<InventoryDeductionPreviewData, "receipts" | "payments" |
 type SnapshotDeduction = InventoryWorkDeductionRow & InventoryDeductionPreviewData["appliedDeductions"][number];
 export type InventoryWorkSnapshot = PreviewData & {
   status: "ok";
-  receipts: (InventoryWorkReceiptRow & InventoryDeductionPreviewData["receipts"][number] & { receipt_work?: boolean })[];
+  receipts: (InventoryWorkReceiptRow & InventoryDeductionPreviewData["receipts"][number] & {
+    receipt_work?: boolean;
+    inventory_deduction_auto_eligible_at?: string | null;
+  })[];
   deductions: SnapshotDeduction[];
   workflows: InventoryWorkWorkflowRow[];
   reprocessHolds?: { receipt_id: number; receipt_content_fingerprint: string; error_message: string }[];
+  /** Shortages confirmed in the notification center, still valid there. Absent before migration 20261224150641. */
+  confirmedShortages?: ConfirmedShortage[];
 };
+type ConfirmedShortage = { receipt_id: number; facts: { itemCount?: number | null; items?: unknown }; body_ko: string | null };
 
 const dates = { businessDateFrom: "1970-01-01", businessDateTo: "2999-12-31" };
 const round = (value: number) => Number(value.toFixed(6));
@@ -31,11 +39,47 @@ function inventoryPart(value?: string | null) {
   return INVENTORY_PART_VALUES.find((part) => part === normalized) ?? null;
 }
 
+/**
+ * The present shortage is the confirmed one: the same short items and amounts the notification keeps as its facts, or,
+ * for a notification older than those facts, the very text that was confirmed. The cron does not write a changed
+ * amount into an open notification, so the confirmation alone does not prove it.
+ */
+function isConfirmedShortage(
+  confirmed: ConfirmedShortage | undefined, current: UnifiedInventoryDeductionPreviewReceipt, businessDate: string | null,
+) {
+  const items = current.stockShortageItems;
+  if (!confirmed?.facts || !items.length) return false;
+  if (Array.isArray(confirmed.facts.items)) {
+    const targets = shortageTargets(items, null).flatMap((item) => "name" in item && item.shortage != null ? [[item.id, item.shortage]] : []);
+    return confirmed.facts.itemCount === items.length && JSON.stringify(confirmed.facts.items) === JSON.stringify(targets.slice(0, 100));
+  }
+  return confirmed.body_ko !== null && confirmed.body_ko === buildShortageNotification({
+    receiptId: current.receiptId, businessDate, refNo: current.refNo, items,
+  }).bodyKo;
+}
+
+const MINUTE = 60_000;
+/** vercel.json: sales-deductions every 15 minutes 10:00-18:45 UTC, sales-deductions-final 20:05 UTC. */
+export function nextDeductionRun(after: number) {
+  for (let run = Math.floor(after / (5 * MINUTE)) * 5 * MINUTE + 5 * MINUTE; ; run += 5 * MINUTE) {
+    const at = new Date(run), hour = at.getUTCHours(), minute = at.getUTCMinutes();
+    if ((hour >= 10 && hour <= 18 && minute % 15 === 0) || (hour === 20 && minute === 5)) return run;
+  }
+}
+
+/** In the automatic queue, never tried, and its run is not overdue. Without the queue time nothing is assumed. */
+function isAwaitingAutomaticRun(receipt: InventoryWorkSnapshot["receipts"][number], now: number) {
+  const queuedAt = Date.parse(receipt.inventory_deduction_auto_eligible_at ?? "");
+  return Number.isFinite(queuedAt) && !receipt.inventory_deduction_pending_status &&
+    !receipt.inventory_deduction_last_checked_at && now < nextDeductionRun(queuedAt) + 20 * MINUTE;
+}
+
 export function evaluateInventoryWork(
   snapshot: InventoryWorkSnapshot,
   scope: { scope: "admin" } | { scope: "part"; part: string | null },
   // Same first gate as prepareAndApplyReprocessInventoryDeduction, without invoking the writer.
   reprocessEnabled = process.env.POS_REPROCESS_P1_ENABLED === "enabled",
+  now = Date.now(),
 ): InventoryWorkStatus {
   const raw = evaluateInventoryDeductionPreview(dates, {
     ...snapshot,
@@ -51,6 +95,7 @@ export function evaluateInventoryWork(
   const deductions = new Map(snapshot.deductions.map((d) => [d.id, d]));
   const inventory = new Map(snapshot.inventoryRows.map((i) => [i.id, i]));
   const recordedHolds = new Map((snapshot.reprocessHolds ?? []).map((row) => [row.receipt_id, row]));
+  const confirmedShortages = new Map((snapshot.confirmedShortages ?? []).map((row) => [row.receipt_id, row]));
   const receiptsWithLines = new Set(snapshot.lines.map((l) => l.receipt_id));
   const entries: (InventoryWorkEntry & { receiptId: number; refNo: string | null })[] = [];
   const actorPart = scope.scope === "part" ? inventoryPart(scope.part) : null;
@@ -119,6 +164,18 @@ export function evaluateInventoryWork(
       || (reprocess && (!reprocessEnabled || operation === "no_op" || (operation === "needs_check" && blocked) ||
         pending.includes("pos_reprocess_migration_required") ||
         Boolean(matchingHold && matchingHold !== "insufficient_stock_after_reversal")));
+    const noShortage = inputs.length > 0 && !quantityUnknown && inputs.every((item) => item.shortage === 0);
+    // Not work for the banner (the receipt, its review and its records stay as they are):
+    // - a first deduction the next automatic run makes;
+    if (operation === "initial_apply" && current.canExecute && noShortage && !receiptHold &&
+      isAwaitingAutomaticRun(receipt, now)) continue;
+    // - a first deduction held only by the physical-count boundary, reviewed in the receipt's deduction detail;
+    if (receipt.inventory_deduction_processing_error === "stock_check_boundary_requires_review" && noShortage &&
+      !receipt.inventory_deduction_processing_paused && !pending.includes("failed") && !reprocess && !rollback &&
+      !receipt.is_canceled && rawReceipt?.status === "ready") continue;
+    // - a hold for stock alone that an administrator confirmed in the notification center.
+    if (current.stockShortage && !receiptHold && !quantityUnknown && !reprocess &&
+      isConfirmedShortage(confirmedShortages.get(receipt.id), current, receipt.business_date)) continue;
     const execution = waiting ? "unconfirmed" : hardHold || quantityUnknown ||
       inputs.some((item) => item.shortage !== null && item.shortage > 0) ? "held" : "available";
     const baseReason: InventoryWorkReason = waiting ? "waiting" : rollback ? "rollback"

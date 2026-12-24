@@ -1,0 +1,247 @@
+// BABA-NOTIFICATION-11-A: the POS inventory work banner against the whole notification chain, with the three receipts of
+// 2026-12-17, 21 and 24 rebuilt from synthetic rows. Isolated PGlite only, never a production DB.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test, { after, before } from 'node:test';
+import ts from 'typescript';
+import { MASTER, OWNER, POS, call, manualCheckFixture, one, rows } from './helpers/manual-check-fixture.mjs';
+
+const read = file => readFileSync(file, 'utf8').replaceAll('\r', '');
+const MIGRATION = read('supabase/migrations/20261224150641_pos_inventory_work_confirmed_shortages.sql');
+const SNAPSHOT = read('supabase/migrations/20261221104744_optimize_pos_inventory_work_canceled_candidates.sql');
+const native = createRequire(import.meta.url), modules = new Map();
+function load(file) {
+  file = path.resolve(file);
+  if (modules.has(file)) return modules.get(file).exports;
+  const m = { exports: {} };
+  modules.set(file, m);
+  const source = ts.transpileModule(read(file), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText;
+  new Function('require', 'module', 'exports', source)(name => {
+    if (name === 'server-only') return {};
+    if (name === '@/lib/supabase/server') return { supabaseServer: { rpc: () => assert.fail('no read'), from: () => assert.fail('no read') } };
+    if (!/^(@\/|\.)/.test(name)) return native(name);
+    const target = name.startsWith('@/') ? name.slice(2) : path.resolve(path.dirname(file), name);
+    return load(target.endsWith('.ts') ? target : target + '.ts');
+  }, m, m.exports);
+  return m.exports;
+}
+const { evaluateInventoryWork, nextDeductionRun } = load('lib/sales/inventory-work-status-server.ts');
+const { buildShortageNotification, shortageTargets } = load('lib/notifications/pos-deduction-shortage.ts');
+
+const GIN = 9612, OTHER = 9613, BOUNDARY = 9532, SERO = 9675;
+const admin = { scope: 'admin' }, bar = { scope: 'part', part: 'bar' }, hall = { scope: 'part', part: 'hall' };
+const NOW = Date.parse('2026-12-24T14:27:00Z'); // Sero queued 14:25:20, deducted by the 14:30 run
+const ginItem = { inventoryItemId: 144, inventoryPart: 'bar', inventoryItemName: 'Sông Cái Floral Gin', inventoryUnit: 'Chai',
+  posItemNames: ['[Y3(Cốc)] Rượu sông cái floral gin'], requiredQuantity: 0.0714, currentQuantity: 0, shortageQuantity: 0.0714 };
+let f, db;
+
+const snapshot = () => call(db, 'pos_inventory_work_snapshot_v1');
+const work = async (scope = admin, now = NOW) => evaluateInventoryWork(await snapshot(), scope, false, now);
+const shown = async (id, now) => (await work(admin, now)).entries.find(entry => entry.receiptId === id);
+const receipt = (id, set) => db.exec(`update pos_sales_receipts set ${set} where id = ${id}`);
+const stock = (id, quantity) => db.exec(`update inventory set quantity = ${quantity} where id = ${id}`);
+const notify = (id, refNo, { itemised = true, items = [ginItem] } = {}) => {
+  const { typeCode, dedupeKey, severity, ...text } = buildShortageNotification({ receiptId: id, businessDate: '2026-12-21', refNo, items });
+  return call(db, 'notification_upsert_v2', typeCode, dedupeKey, { ...text, severity, ...(itemised ? { inventoryTargets: shortageTargets(items, 'BAR9') } : {}) }, null);
+};
+const confirm = async (id, actor = OWNER) => {
+  const target = (await f.list(actor)).find(item => item.typeCode === POS && item.subjectId === String(id));
+  assert.equal((await f.check(actor, target)).status, 'ok');
+  return target.id;
+};
+const stored = () => rows(db, `select to_jsonb(n) n,(select jsonb_agg(m order by revision) from notification_private.manual_checks m where m.notification_id=n.id) c
+  from notification_private.notifications n order by id`);
+
+before(async () => {
+  f = await manualCheckFixture();
+  db = f.db;
+  // The columns the snapshot reads.
+  await db.exec(`alter table pos_sales_receipts add column if not exists ref_id text,add column if not exists is_modified boolean default false,
+      add column inventory_deduction_processing_paused boolean default false,add column inventory_deduction_processing_error text,
+      add column inventory_deduction_reprocess_required boolean default false,add column inventory_deduction_pending_status text,
+      add column inventory_deduction_pending_fingerprint text,add column inventory_deduction_last_checked_at timestamptz,
+      add column inventory_deduction_auto_eligible_at timestamptz,add column inventory_deduction_shortage_detected_at timestamptz;
+    create table pos_sales_receipt_lines(id bigint primary key,receipt_id bigint,ref_detail_id text,parent_ref_detail_id text,sort_order int,item_id text,item_code text,
+      item_name text,unit_name text,quantity numeric,ref_detail_type int,inventory_item_type int,is_option boolean default false,is_excluded boolean default false,
+      is_canceled boolean default false,mapping_status text,ref_date timestamptz,synced_at timestamptz,updated_at timestamptz,raw_json jsonb);
+    create table pos_inventory_deductions(id bigint primary key,receipt_id bigint,invoice_ref_id text,receipt_line_id bigint,inventory_item_id bigint,mapping_id bigint,
+      recipe_id bigint,status text,operation_type text,applied_at timestamptz,updated_at timestamptz,inventory_log_id bigint,reversal_of_deduction_id bigint,
+      batch_receipt_id bigint,deduct_quantity_total numeric,deduct_quantity numeric);
+    create table pos_inventory_deduction_receipts(id bigint primary key,receipt_id bigint,status text,workflow_type text,receipt_content_fingerprint text,
+      error_message text,applied_at timestamptz,updated_at timestamptz,created_at timestamptz);
+    create table pos_products(id bigint primary key,source text default 'cukcuk',branch_id text,pos_item_id text,item_id text,item_code text,item_name text,item_name_vi text,
+      category_name text,unit_name text,is_active boolean default true,is_sold boolean default true,raw_json jsonb);
+    create table pos_item_mappings(id bigint primary key,pos_item_code text,pos_item_name text,pos_unit_name text,mapping_type text,inventory_item_id bigint,
+      quantity_multiplier numeric,is_active boolean default true,pos_product_id bigint,target_type text default 'product',pos_option_id text,pos_product_code_snapshot text,
+      pos_product_name_snapshot text,pos_option_name_snapshot text,mapping_version int default 1,last_reconciled_at timestamptz,updated_at timestamptz,updated_by text,
+      archived_at timestamptz,archived_by text,archive_reason text);
+    create table pos_item_mapping_recipes(id bigint,mapping_id bigint,inventory_item_id bigint,quantity_per_pos_unit numeric,is_active boolean,is_required boolean,version int);
+    create table inventory_keg_tracking_mappings(id bigint,inventory_item_id bigint,target_type text,pos_product_id bigint,quantity_per_pos_unit numeric,unit text,is_active boolean);
+    create table inventory_keg_sessions(id bigint,inventory_item_id bigint,started_at timestamptz,status text);
+    insert into inventory(id,quantity,item_name,item_name_vi,unit,part) values (144,0,'송까이 플로럴 진','Sông Cái Floral Gin','Chai','bar'),
+      (430,2,'조니워커 블루 750ml','Blue Label 750ml','Chai','bar'),(439,1,'야마자키 12','Yamayaki 12','Chai','bar'),(20,51,'새로','Sero','Chai','hall');
+    insert into pos_products(id,pos_item_id,item_id,item_code,item_name) select id,'p'||id,'p'||id,code,name from (values
+      (194,'Y3-1','gin'),(341,'P3','blue'),(233,'P18','yama'),(112,'N2','saero')) v(id,code,name);
+    insert into pos_item_mappings(id,mapping_type,inventory_item_id,quantity_multiplier,pos_product_id) values
+      (203,'direct',144,0.0714,194),(100,'direct',430,1,341),(116,'direct',439,1,233),(8,'direct',20,1,112);
+    insert into pos_sales_receipts(id,ref_no,business_date) values (${BOUNDARY},'2601008182','2026-12-17'),(${SERO},'2601008320','2026-12-24');
+    update pos_sales_receipts set source='cukcuk',ref_id='ref-'||id,payment_status=3,is_canceled=false,updated_at=now() where id in (${GIN},${OTHER},${BOUNDARY},${SERO});
+    insert into pos_sales_receipt_lines(id,receipt_id,ref_detail_id,sort_order,item_id,item_code,item_name,quantity,ref_detail_type,inventory_item_type,is_option) values
+      (41289,${GIN},'l1',1,null,null,'Bombay Sapphire Gin',1,2,6,true),
+      (41290,${GIN},'l2',2,'p194','Y3-1','[Y3(Cốc)] Rượu sông cái floral gin',1,1,5,false),
+      (41291,${OTHER},'l3',1,'p194','Y3-1','[Y3(Cốc)] Rượu sông cái floral gin',1,1,5,false),
+      (40985,${BOUNDARY},'l4',1,'p341','P3','[P3] rượu whisky j&w blue label',1,1,5,false),
+      (40988,${BOUNDARY},'l5',2,'p233','P18','[P18] rượu whisky Yamayaki 12',1,1,5,false),
+      (41552,${SERO},'l6',1,'p112','N2','[N2] Rượu Soju Saero / 새로',1,1,5,false);
+    grant usage on schema public to service_role; grant select on all tables in schema public to service_role;`);
+  await db.exec(SNAPSHOT);
+  await db.exec(`revoke all on function pos_inventory_work_snapshot_v1() from public,anon,authenticated; grant execute on function pos_inventory_work_snapshot_v1() to service_role;`);
+  for (const id of [GIN, OTHER]) await receipt(id, `inventory_deduction_auto_eligible_at=now()-interval '3 days',inventory_deduction_last_checked_at=now(),inventory_deduction_reprocess_required=true,
+    inventory_deduction_pending_status='needs_check:insufficient_stock:x',inventory_deduction_shortage_detected_at=now()-interval '3 days'`);
+  await receipt(BOUNDARY, `inventory_deduction_reprocess_required=true,inventory_deduction_pending_status='needs_check',inventory_deduction_last_checked_at='2026-12-18T12:30:27Z',
+    inventory_deduction_processing_error='stock_check_boundary_requires_review',inventory_deduction_shortage_detected_at='2026-12-17T15:00:50Z'`);
+  await receipt(SERO, `inventory_deduction_reprocess_required=true,inventory_deduction_auto_eligible_at='2026-12-24T14:25:20Z'`);
+});
+after(() => db?.close());
+
+test('the migration extends the production snapshot only, stays closed, and both versions of DB and app agree', async t => {
+  const meta = () => one(db, `select proowner,proacl::text,provolatile,prosecdef,proconfig,md5(pg_get_functiondef(oid)) h from pg_proc where oid='pos_inventory_work_snapshot_v1()'::regprocedure`);
+  const old = await meta(), oldSnapshot = await snapshot();
+  assert.equal(old.h, 'bf06b7b8b68c0c954e4421c2dfa6949b', 'the function read from production on 2026-12-24');
+  await notify(GIN, '2601008260', { itemised: false });
+  await confirm(GIN);
+  // New app, DB before the migration: nothing is assumed, so the confirmed and the queued receipts are still shown.
+  assert.deepEqual((await work()).entries.map(entry => entry.receiptId).sort(), [GIN, OTHER, SERO]);
+  await db.exec(MIGRATION);
+  const { h, ...now } = await meta(), { h: _, ...then } = old;
+  assert.notEqual(h, old.h);
+  assert.deepEqual(now, then);
+  const { confirmedShortages, ...rest } = await snapshot();
+  assert.deepEqual({ ...rest, receipts: rest.receipts.map(({ inventory_deduction_auto_eligible_at, ...r }) => r) }, oldSnapshot, 'all an older app reads is unchanged');
+  assert.deepEqual(confirmedShortages.map(row => Object.keys(row).sort()), [['body_ko', 'facts', 'receipt_id']]);
+  t.diagnostic(JSON.stringify({ bytesBefore: JSON.stringify(oldSnapshot).length, bytesAfter: JSON.stringify(await snapshot()).length }));
+  await assert.rejects(db.exec(MIGRATION), /already exists/);
+  await db.exec('rollback');
+  for (const role of ['anon', 'authenticated']) for (const fn of ['pos_inventory_work_snapshot_v1()', 'pos_inventory_confirmed_shortages_v1(array[1::bigint])']) {
+    await db.exec(`set role ${role}`);
+    await assert.rejects(db.query(`select ${fn}`), /permission denied/);
+    await db.exec('reset role');
+  }
+  await db.exec('set role service_role');
+  await assert.rejects(db.query('select * from notification_private.manual_checks'), /permission denied/);
+  await db.exec('reset role');
+});
+
+test('12/21: the shortage confirmed as text leaves the banner; the notification, its record and other receipts do not change', async () => {
+  const history = await stored();
+  assert.equal(history.find(row => row.n.subject_id === String(GIN)).c[0].body_ko, '영업일 2026-12-21 · 영수증 2601008260\nSông Cái Floral Gin: 필요 0.071 Chai / 현재 0 Chai (부족 0.071 Chai) · 상품 [Y3(Cốc)] Rượu sông cái flora…\n재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.', 'the very text confirmed in production');
+  assert.deepEqual(Object.keys(history.find(row => row.n.subject_id === String(GIN)).n.detail.facts), ['text'], 'as notification 6 in production');
+  const status = await work();
+  assert.deepEqual([status.count, status.entries.map(entry => entry.receiptId)], [1, [OTHER]], 'same item, day and amount, not confirmed');
+  const leader = await work(bar);
+  assert.equal(leader.count, 1);
+  assert.doesNotMatch(JSON.stringify(leader), /260100|receiptId|refNo|confirmed|body_ko/);
+  assert.equal((await work(hall)).count, 0);
+  assert.deepEqual(await stored(), history);
+});
+
+test('a confirmation covers exactly the confirmed shortage', async () => {
+  const cases = async label => {
+    const visible = async (why, change, undo, reason) => {
+      await change();
+      const entry = await shown(GIN);
+      assert.ok(entry, `${label}: ${why}`);
+      if (reason) assert.ok(entry.reasons.includes(reason), `${label}: ${why} ${entry.reasons}`);
+      await undo();
+      assert.equal(await shown(GIN), undefined, `${label}: back after ${why}`);
+    };
+    const set = (on, off) => [() => receipt(GIN, on), () => receipt(GIN, off)];
+    await visible('another amount', () => stock(144, 0.02), () => stock(144, 0), 'shortage');
+    await visible('unknown stock', () => stock(144, 'null'), () => stock(144, 0), 'quantityUnknown');
+    await visible('more sold', () => db.exec('update pos_sales_receipt_lines set quantity=2 where id=41290'), () => db.exec('update pos_sales_receipt_lines set quantity=1 where id=41290'), 'shortage');
+    await visible('another short item', async () => { await stock(430, 0); await db.exec(`insert into pos_sales_receipt_lines(id,receipt_id,ref_detail_id,sort_order,item_id,item_code,item_name,quantity,ref_detail_type,inventory_item_type) values (1,${GIN},'x',3,'p341','P3','blue',1,1,5)`); },
+      async () => { await stock(430, 2); await db.exec('delete from pos_sales_receipt_lines where id=1'); }, 'shortage');
+    await visible('edit in progress', ...set('inventory_deduction_processing_paused=true', 'inventory_deduction_processing_paused=false'), 'blocked');
+    await visible('failed edit', ...set("inventory_deduction_processing_error='admin_edit_failed'", 'inventory_deduction_processing_error=null'), 'blocked');
+    await visible('stock arrived but not deducted', () => stock(144, 5), () => stock(144, 0));
+    await visible('short again after the confirmation', ...set("inventory_deduction_shortage_detected_at=now()+interval '1 minute'", "inventory_deduction_shortage_detected_at=now()-interval '3 days'"), 'shortage');
+    await visible('no recorded hold', ...set('inventory_deduction_shortage_detected_at=null', "inventory_deduction_shortage_detected_at=now()-interval '3 days'"), 'shortage');
+  };
+  await cases('text');
+
+  // The occurrence ends: its confirmation ends with it. The next one needs its own.
+  const open = () => one(db, `select id,dedupe_key from notification_private.notifications where subject_id='${GIN}' and status='open'`);
+  const first = await open();
+  assert.equal((await call(db, 'notification_resolve_v1', first.id, POS, first.dedupe_key, 'deduction_applied', { receiptId: GIN })).status, 'resolved');
+  assert.ok(await shown(GIN), 'still short after the resolution');
+  await notify(GIN, '2601008260');
+  assert.ok(await shown(GIN), 'a new occurrence is not confirmed');
+  await confirm(GIN, MASTER);
+  assert.equal(await shown(GIN), undefined);
+  assert.deepEqual((await snapshot()).confirmedShortages[0].facts, { items: [[144, 0.071]], itemCount: 1 });
+  await cases('items');
+
+  // The notification itself changes: the center shows it unresolved again, so does the banner.
+  await notify(GIN, '2601008260', { items: [{ ...ginItem, shortageQuantity: 0.5 }] });
+  assert.ok((await f.list(OWNER)).some(item => item.subjectId === String(GIN)));
+  assert.ok(await shown(GIN));
+  await notify(GIN, '2601008260');
+  assert.equal(await shown(GIN), undefined);
+});
+
+test('12/17: a physical-count boundary with nothing short is not a banner item, anything unproven is', async () => {
+  const before = await one(db, `select to_jsonb(r) r from pos_sales_receipts r where id=${BOUNDARY}`);
+  assert.equal((await snapshot()).receipts.some(r => r.id === BOUNDARY), true, 'the source still reports it');
+  assert.equal(await shown(BOUNDARY), undefined);
+  for (const [change, undo, reason] of [
+    [() => stock(439, 0), () => stock(439, 1), 'shortage'],
+    [() => stock(439, 'null'), () => stock(439, 1), 'quantityUnknown'],
+    [() => receipt(BOUNDARY, 'inventory_deduction_processing_paused=true'), () => receipt(BOUNDARY, 'inventory_deduction_processing_paused=false'), 'blocked'],
+    [() => receipt(BOUNDARY, "inventory_deduction_processing_error='stale_admin_edit'"), () => receipt(BOUNDARY, "inventory_deduction_processing_error='stock_check_boundary_requires_review'"), 'blocked'],
+    [() => db.exec("update pos_item_mappings set mapping_type='unknown' where id=116"), () => db.exec("update pos_item_mappings set mapping_type='direct' where id=116"), 'blocked'],
+  ]) {
+    await change();
+    assert.ok((await shown(BOUNDARY))?.reasons.includes(reason), reason);
+    await undo();
+    assert.equal(await shown(BOUNDARY), undefined);
+  }
+  assert.deepEqual(await one(db, `select to_jsonb(r) r from pos_sales_receipts r where id=${BOUNDARY}`), before);
+  assert.equal((await rows(db, `select 1 from notification_private.notifications where subject_id='${BOUNDARY}'`)).length, 0);
+});
+
+test('12/24: a receipt waiting for its automatic run is not a banner item, a missed, tried, short or unknown one is', async () => {
+  assert.equal(await shown(SERO), undefined);
+  assert.equal((await work(hall)).count, 0);
+  assert.equal(await shown(SERO, Date.parse('2026-12-24T14:49:59Z')), undefined);
+  assert.deepEqual((await shown(SERO, Date.parse('2026-12-24T14:50:00Z'))).reasons, ['deduction'], 'the 14:30 run did not take it');
+  for (const [on, off] of [
+    ["inventory_deduction_pending_status='failed'", 'inventory_deduction_pending_status=null'],
+    ["inventory_deduction_pending_status='stale_preview:x'", 'inventory_deduction_pending_status=null'],
+    ['inventory_deduction_last_checked_at=now()', 'inventory_deduction_last_checked_at=null'],
+    ['inventory_deduction_auto_eligible_at=null', "inventory_deduction_auto_eligible_at='2026-12-24T14:25:20Z'"],
+    ['inventory_deduction_processing_paused=true', 'inventory_deduction_processing_paused=false'],
+    ["inventory_deduction_processing_error='x'", 'inventory_deduction_processing_error=null'],
+  ]) {
+    await receipt(SERO, on);
+    assert.ok(await shown(SERO), on);
+    await receipt(SERO, off);
+  }
+  for (const [quantity, reason] of [[0, 'shortage'], ['null', 'quantityUnknown']]) {
+    await stock(20, quantity);
+    assert.ok((await shown(SERO)).reasons.includes(reason));
+    await stock(20, 51);
+  }
+  assert.equal(await shown(SERO), undefined);
+});
+
+test('the expected run follows vercel.json', () => {
+  const crons = Object.fromEntries(JSON.parse(read('vercel.json')).crons.map(cron => [cron.path, cron.schedule]));
+  assert.equal(crons['/api/cron/sales-deductions'], '*/15 10-18 * * *');
+  assert.equal(crons['/api/cron/sales-deductions-final'], '5 20 * * *');
+  for (const [from, to] of [['2026-12-24T14:25:20Z', '2026-12-24T14:30:00Z'], ['2026-12-24T14:30:00Z', '2026-12-24T14:45:00Z'],
+    ['2026-12-24T18:45:00Z', '2026-12-24T20:05:00Z'], ['2026-12-24T20:05:00Z', '2026-12-25T10:00:00Z'], ['2026-12-25T02:00:00Z', '2026-12-25T10:00:00Z']]) {
+    assert.equal(new Date(nextDeductionRun(Date.parse(from))).toISOString(), to.replace('Z', '.000Z'));
+  }
+});

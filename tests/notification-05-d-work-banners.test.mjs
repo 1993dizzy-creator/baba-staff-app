@@ -112,7 +112,22 @@ const earlyLeave = { ...checkout, id: 502, work_date: "2026-12-01", rawEarlyLeav
   actualCheckOutAt: "2026-12-01T17:35:00Z", peerAverageCheckOutAt: "2026-12-01T17:55:00Z" };
 const clearReviews = { ok: true, unresolvedOpenRecords: [], earlyLeaveReviewRecords: [] };
 
-test("POS inventory renders receipt groups and verified shortages without extra reads on disclosure", options, async () => {
+const gin = { name: "Sông Cái Floral Gin", unit: "Chai", required: 0.0714, available: 0, shortage: 0.0714, restore: 0, reasons: ["shortage"] };
+const posEntries = [
+  { businessDate: "2026-12-21", receiptId: 9613, refNo: "2601008261", execution: "held", reasons: ["shortage"],
+    items: [{ ...gin, name: "Blue Label 750ml", required: 1, available: 2, shortage: 0, reasons: [] }, gin] },
+  { businessDate: "2026-12-20", receiptId: 9601, refNo: "2601008250", execution: "held", reasons: ["quantityUnknown", "blocked"],
+    items: [{ ...gin, name: "Yamayaki 12", required: 1, available: null, shortage: null, reasons: ["quantityUnknown", "blocked"] }] },
+];
+const posText = {
+  ko: { title: "POS 재고 확인 필요", unknown: "미확인", selected: "선택 영업일", days: [
+    "2026-12-21 · 영수증 1건Sông Cái Floral Gin 외 1개 · 재고 부족", "2026-12-20 · 영수증 1건Yamayaki 12 · 수량 미확인 / 차감 보류"] },
+  vi: { title: "Cần kiểm tra tồn kho POS", unknown: "Chưa xác minh", selected: "Ngày kinh doanh đã chọn", days: [
+    "2026-12-21 · 1 hóa đơnSông Cái Floral Gin và 1 mặt hàng khác · Thiếu hàng", "2026-12-20 · 1 hóa đơnYamayaki 12 · Chưa rõ số lượng / Tạm dừng trừ kho"] },
+};
+
+for (const [lang, width] of ["ko", "vi"].flatMap(lang => [320, 390, 1280].map(width => [lang, width])))
+test(`POS inventory renders receipt groups and verified shortages without extra reads on disclosure: ${lang} ${width}px`, options, async () => {
   const fixture = await maintenanceFixture("components/sales/PosInventoryWorkBanner.tsx", {}, {
     exportName: "PosInventoryWorkBanner", css,
   });
@@ -128,7 +143,9 @@ test("POS inventory renders receipt groups and verified shortages without extra 
   ];
   try {
     const { page } = fixture;
-    for (const [lang, width] of [["ko", 320], ["vi", 320], ["vi", 1280]]) {
+    {
+      // 17:37 in Vietnam, whatever zone the device is in.
+      await page.clock.setFixedTime(new Date("2026-12-24T10:37:27Z"));
       await page.setViewportSize({ width, height: 850 });
       await page.reload();
       await page.evaluate(lang => {
@@ -165,9 +182,31 @@ test("POS inventory renders receipt groups and verified shortages without extra 
       assert.equal((await banner.boundingBox()).height, collapsedHeight);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
       await toggle.click();
-      await banner.getByRole("button", { name: lang === "ko" ? "다시 조회" : "Tải lại", exact: true }).click();
+      const refresh = banner.getByRole("button", { name: lang === "ko" ? "다시 조회" : "Tải lại", exact: true });
+      await refresh.click();
+      // 11-A: a day without the selected business date, a real 0 beside a shortage and an unknown stock.
+      await answer(page, endpoint, { ok: true, status: { scope: "admin", count: 2, waitingCount: 0, entries: posEntries } });
+      await banner.getByText("Yamayaki 12").first().waitFor({ state: "attached" });
+      await verifyLayout(page, banner, `pos-11a-${lang}-${width}-days`);
+      for (const day of await days.all()) if (!await day.evaluate(node => node.parentElement.open)) await day.click({ position: { x: 5, y: 5 } });
+      await verifyLayout(page, banner, `pos-11a-${lang}-${width}-items`);
+      const t = posText[lang];
+      assert.ok((await banner.locator(".title").textContent()).startsWith(`${t.title} · 2`));
+      assert.deepEqual(await days.allTextContents(), t.days);
+      assert.equal(await banner.getByText(t.selected).count(), 0);
+      assert.deepEqual(await banner.locator("dd").allTextContents(),
+        ["1 Chai", "2 Chai", "0 Chai", "0.071 Chai", "0 Chai", "0.071 Chai", "1 Chai", t.unknown, t.unknown]);
+      const time = banner.locator("time");
+      assert.equal((await time.textContent()).trim(), "17:37 ICT");
+      assert.equal(await time.getAttribute("datetime"), "2026-12-24T10:37:27.000Z");
+      const button = await refresh.boundingBox(), area = await banner.locator(".details").boundingBox(), read = await time.boundingBox();
+      assert.ok(Math.abs(button.x + button.width - area.x - area.width) < 1 && read.x < button.x &&
+        read.y >= button.y && read.y + read.height <= button.y + button.height, "the refresh is at the right, beside the time");
+      await refresh.click();
       await answer(page, endpoint, {}, 503);
-      await page.locator('[data-work-banner="failure"]').waitFor();
+      const failure = page.locator('[data-work-banner="failure"]');
+      await failure.waitFor();
+      assert.equal((await failure.locator("time").textContent()).trim(), "24/12 17:37 ICT", "an earlier result is dated");
       assert.equal(await banner.isVisible(), true);
       await page.evaluate(() => {
         localStorage.setItem("baba_user", JSON.stringify({ id: 10, role: "owner" }));
@@ -177,7 +216,7 @@ test("POS inventory renders receipt groups and verified shortages without extra 
       await answer(page, endpoint, { ok: true, status: { scope: "admin", count: 0, waitingCount: 0, entries: [] } });
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal(await page.locator("[data-work-banner]").count(), 0);
-      assert.equal(await page.evaluate(() => window.qa.requests.length), 3);
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 4);
     }
   } finally {
     await fixture.close();
