@@ -79,7 +79,11 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
     const wide = ledger(15, 'a', 123456789000, 987654321000);
     Object.assign(wide.detail, { party: 'QA Công ty TNHH Thương mại Dịch vụ Hoàng Phương', account: { sheet: 'x', app: 'y' }, accountNames: { x: 'QA Tài khoản ngân hàng dài', y: 'QA 개인 보관금 계좌(Nguyễn)' } });
     Object.assign(wide.detail.facts.differences, { paymentStatus: { sheet: 'paid', app: 'partial' }, account: { sheet: 'x', app: 'y' }, businessDate: { sheet: '2026-12-22', app: '2026-12-23' } });
-    const items = [ledger(14, 'cho_personal_custody', 1374000, 1374400), ledger(13, 'store_cash', 6140000, 6182900), pos(6), many, wide];
+    // An account balance below zero, with its unexplained part.
+    const negative = ledger(16, 'store_cash', -6140000, -6182900, { bodyKo: '2026-12-23 · 매장 현금 · 차액 원인 미확인\n시트 -6,140,000₫ / APP -6,182,900₫ · 미확인 차액 +42,900₫',
+      bodyVi: '2026-12-23 · Tiền mặt · Chưa rõ nguyên nhân lệch\nSheet -6,140,000₫ / APP -6,182,900₫ · Lệch chưa rõ +42,900₫' });
+    Object.assign(negative.detail, { kind: 'account', area: null, facts: { kind: 'account', account: 'store_cash', residual: 42900 } });
+    const items = [ledger(14, 'cho_personal_custody', 1374000, 1374400), ledger(13, 'store_cash', 6140000, 6182900), pos(6), many, wide, negative];
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const t = notificationDetailText[lang], ko = lang === 'ko', at = `${lang} ${width}`;
       await open(page, { lang, width, items });
@@ -96,7 +100,14 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${at} overflow`);
       await page.screenshot({ path: `${shots}/${lang}-${width}-cards.png` });
       assert.ok(await page.locator('[data-notification-detail]').evaluateAll(n => n.every(x => x.scrollWidth <= x.clientWidth + 1)), `${at} card text`);
+      assert.equal(await detail(page, 16), ko ? '12/23 · 매장 현금 · 미확인 차액 +42,900₫\n시트 -6,140,000₫ / APP -6,182,900₫' : '23/12 · Tiền mặt · Lệch chưa rõ +42,900₫\nSheet -6,140,000₫ / APP -6,182,900₫');
+      assert.deepEqual(await cardOf(page, 16).locator('[data-emphasis]').evaluateAll(n => n.map(x => [x.innerText, getComputedStyle(x).color])), [['+42,900₫', RED]], at);
       const before = await requests(page);
+
+      await show(page, 16);
+      assert.deepEqual((await rows(page)).filter(r => r[2] === RED).map(r => r.slice(0, 2)), [['residual', '+42,900₫']]);
+      await page.screenshot({ path: `${shots}/${lang}-${width}-negative.png` });
+      await page.keyboard.press('Escape'); await gone(page);
 
       await show(page, 15);
       const all = Object.fromEntries((await rows(page)).map(r => [r[0], r[1]]));

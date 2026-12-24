@@ -326,6 +326,8 @@ scenario('SLIM: 8 areas and every difference, from the text and facts the DB its
     return Object.fromEntries(['ko', 'vi'].map(lang => {
       const card = notificationCardText(item, lang), view = notificationDetailView(item, lang);
       assert.ok(card.summarized && !/undefined|NaN|null/.test(card.detail + view.rows.map(x => x.value).join()), JSON.stringify([card, view]));
+      const figure = view.rows.find(x => x.key === 'gap' || x.key === 'residual');
+      if (card.emphasis) assert.deepEqual([figure?.value, figure?.red], [card.detail.slice(...card.emphasis), true], 'card and window state the same difference');
       return [lang, { card: card.detail, red: card.emphasis && card.detail.slice(...card.emphasis), rows: Object.fromEntries(view.rows.map(x => [x.key, x.value])) }];
     }));
   };
@@ -370,6 +372,19 @@ scenario('SLIM: 8 areas and every difference, from the text and facts the DB its
   const balance = await shown({ kind: 'account', area: null, sheet_account: null, compared: { account: 'cho_personal_custody', sheet: 1000, app: 5000, residual: -1500 } });
   assert.deepEqual([balance.ko.card, balance.ko.red, balance.vi.card], ['12/23 · 개인(Cho) · 미확인 차액 -1,500₫\n시트 1,000₫ / APP 5,000₫', '-1,500₫', '23/12 · Cho · Lệch chưa rõ -1,500₫\nSheet 1,000₫ / APP 5,000₫']);
   assert.deepEqual(balance.ko.rows, { date: '2026-12-23', account: '개인(Cho)', issue: '계좌 차액 원인 미확인', sheet: '1,000₫', app: '5,000₫', residual: '-1,500₫' });
+  // SLIM-FIX: the difference as the DB calculated and wrote it (numeric, three decimals), never calculated again here.
+  for (const [sheet, app, gap, sides] of [[1.0135, 7, '-5.987₫', '1.014₫ / 7₫'], [7, 1.0615, '+5.939₫', '7₫ / 1.062₫'], [2.0005, 1, '+1.001₫', '2.001₫ / 1₫'], [1, 2.0005, '-1.001₫', '1₫ / 2.001₫'], [0.3, 0.1, '+0.2₫', '0.3₫ / 0.1₫'], [1234567.5, 234567.25, '+1000000.25₫', '1234567.5₫ / 234567.25₫'],
+    [999999999999.999, 0.001, '+999999999999.998₫', '999999999999.999₫ / 0.001₫'], [1, 1000000000000, '-999,999,999,999₫', '1₫ / 1,000,000,000,000₫']]) {
+    const { ko, vi } = await shown({ compared: { ...same, amount: { sheet, app } } });
+    for (const x of [ko, vi]) assert.deepEqual([x.red, x.rows.gap, `${x.rows.sheet} / ${x.rows.app}`], [gap, gap, sides]);
+  }
+  // Negative and zero balances: the same two lines, the unexplained part in red and named so.
+  for (const [sheet, app, residual, line, red] of [[-1000, 5000, -1500, '시트 -1,000₫ / APP 5,000₫', '-1,500₫'], [5000, -1000, 6000, '시트 5,000₫ / APP -1,000₫', '+6,000₫'],
+    [-6140000, -6182900, 42900, '시트 -6,140,000₫ / APP -6,182,900₫', '+42,900₫'], [0, -0.5, 0.5, '시트 0₫ / APP -0.5₫', '+0.5₫'], [0, 0, -700, '시트 0₫ / APP 0₫', '-700₫']]) {
+    const { ko, vi } = await shown({ kind: 'account', area: null, sheet_account: null, compared: { account: 'store_cash', sheet, app, residual } });
+    assert.deepEqual([ko.card, vi.card], [`12/23 · 매장 현금 · 미확인 차액 ${red}\n${line}`, `23/12 · Tiền mặt · Lệch chưa rõ ${red}\n${line.replace('시트', 'Sheet')}`]);
+    for (const x of [ko, vi]) assert.deepEqual([x.red, x.rows.residual, x.rows.gap, `${x.rows.sheet} / APP ${x.rows.app}`], [red, red, undefined, line.slice(3)]);
+  }
   for (const [reason, line] of [['timeout', '실패 단계: 회계시트 조회 · 응답 시간 초과'], ['not_finished', '미완료 단계: 회계시트 정리']]) {
     const { ko } = await shown({ kind: 'check', area: null, sheet_account: null, compared: { step: 'sheet', reason } });
     assert.deepEqual([ko.card, ko.red, ko.rows], [`12/23 · 장부 검산 미완료\n${line}`, undefined, { date: '2026-12-23', issue: '장부 검산 미완료', content: line }]);

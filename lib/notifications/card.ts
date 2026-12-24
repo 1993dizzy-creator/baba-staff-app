@@ -98,9 +98,10 @@ const LEDGER_TEXT = {
   vi: { sheet: "Sheet", unknown: "chưa xác định", accountUnknown: "Chưa rõ tài khoản", check: "Chưa đối chiếu xong sổ", balance: " · Chưa rõ nguyên nhân lệch", purchase: "Nhập hàng",
     issue: (text: string) => text.replace(/^Doanh thu POS · Lệch số tiền$/, "Lệch doanh thu POS") },
 } as const;
+// An account balance may be below zero.
 const LEDGER_AMOUNTS = {
-  ko: /^시트 ([\d,.]+₫|미확인) \/ APP ([\d,.]+₫|미확인)(?: · (?:미확인 )?차액 ([+-][\d,.]+₫))?$/,
-  vi: /^Sheet ([\d,.]+₫|chưa xác định) \/ APP ([\d,.]+₫|chưa xác định)(?: · Lệch (?:chưa rõ )?([+-][\d,.]+₫))?$/,
+  ko: /^시트 (-?[\d,.]+₫|미확인) \/ APP (-?[\d,.]+₫|미확인)(?: · (?:미확인 )?차액 ([+-][\d,.]+₫))?$/,
+  vi: /^Sheet (-?[\d,.]+₫|chưa xác định) \/ APP (-?[\d,.]+₫|chưa xác định)(?: · Lệch (?:chưa rõ )?([+-][\d,.]+₫))?$/,
 };
 /** Vietnamese names as in the stored text (ledger_sheet_review_body); other accounts keep their own name. */
 const ACCOUNT_VI: Record<string, string> = { store_cash: "Tiền mặt", baba_corporate_bank: "TK công ty", card_clearing: "Thẻ chờ về",
@@ -126,7 +127,7 @@ type Row = NotificationDetailView["rows"][number];
 const won = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })}₫`;
 
 /** The problems of one event and their two sides; null when these facts are absent or hold anything unknown (the text is shown then). */
-function ledgerDifferences(detail: SheetDetail, lang: CardLang): { issue: string; rows: Row[] } | null {
+function ledgerDifferences(detail: SheetDetail, text: LedgerFacts["amounts"], lang: CardLang): { issue: string; rows: Row[] } | null {
   const found = detail.facts?.differences;
   const keys = found ? DIFFERENCES.filter((key) => key in found) : [];
   if (!found || !keys.length || keys.length !== Object.keys(found).length) return null;
@@ -159,11 +160,12 @@ function ledgerDifferences(detail: SheetDetail, lang: CardLang): { issue: string
     }
   }
   const money = (value: number | null | undefined) => (typeof value === "number" ? won(value) : LEDGER_TEXT[lang].unknown);
-  const figures: Row[] = amount ? [{ key: "sheet", value: money(amount.sheet) }, { key: "app", value: money(amount.app) }] : [];
-  if (amount && "amount" in found) {
-    const gap = missing ? null : Number(amount.sheet) - Number(amount.app);
-    figures.push({ key: "gap", value: gap === null ? LEDGER_TEXT[lang].unknown : `${gap > 0 ? "+" : "-"}${won(Math.abs(gap))}`, red: true });
-  }
+  const figures: Row[] = [];
+  if ("amount" in found) {
+    // The amounts and their difference as the DB calculated and wrote them, as on the card: never calculated here.
+    if (!text) return null;
+    figures.push({ key: "sheet", value: text.sheet }, { key: "app", value: text.app }, { key: "gap", value: text.gap ?? LEDGER_TEXT[lang].unknown, red: true });
+  } else if (amount) figures.push({ key: "sheet", value: money(amount.sheet) }, { key: "app", value: money(amount.app) });
   return { issue: issues.join(" · "), rows: [...figures, ...rows] };
 }
 
@@ -368,7 +370,7 @@ export function notificationDetailView(item: CardSource, lang: CardLang): Notifi
       } else if (facts.balance) rows.push({ key: "account", value: facts.balance });
       else if (facts.account !== null) rows.push({ key: "account", value: facts.account?.sheet ?? LEDGER_TEXT[lang].accountUnknown });
       if (facts.area) rows.push({ key: "area", value: facts.area });
-      const differences = facts.stored ? ledgerDifferences(facts.stored, lang) : null;
+      const differences = facts.stored ? ledgerDifferences(facts.stored, facts.amounts, lang) : null;
       if (differences) {
         if (facts.stored?.party) rows.push({ key: "party", value: facts.stored.party });
         rows.push({ key: "issue", value: differences.issue }, ...differences.rows);
