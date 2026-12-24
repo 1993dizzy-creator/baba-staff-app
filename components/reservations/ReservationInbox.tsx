@@ -52,10 +52,26 @@ export default function ReservationInbox({ t, lang, today, allowed, refreshKey, 
   if (!allowed) return <p className={styles.notice} role="status">{t.denied}</p>;
   const item = detail?.item;
   return <section>
-    <div className={styles.filters}><label>{t.businessDay}<input type="date" value={from} onChange={e => setFrom(e.target.value)} /></label>
-      <label>{t.date}<input type="date" value={to} onChange={e => setTo(e.target.value)} /></label><label>{t.status}<select value={status} onChange={e => setStatus(e.target.value)}>
-        <option value="">{t.allStatuses}</option>{inboxStatuses.map(s => <option key={s} value={s}>{t.inboxStates[s]}</option>)}</select></label>
-      <button disabled={loading || busy} onClick={() => void load()}>{t.refresh}</button></div>
+    <div className={styles.inboxFilters}>
+      <div className={styles.inboxDates} role="group" aria-label={t.inboxDateRange}>
+        <label>{t.inboxFrom}<input type="date" value={from} onChange={e => setFrom(e.target.value)} /></label>
+        <label>{t.inboxTo}<input type="date" value={to} onChange={e => setTo(e.target.value)} /></label>
+      </div>
+      <div className={styles.inboxFilterActions}>
+        <label>{t.status}
+          <select aria-label={t.status} value={status} onChange={e => setStatus(e.target.value)}>
+            <option value="">{t.allStatuses}</option>
+            {inboxStatuses.map(s => <option key={s} value={s}>{t.inboxStates[s]}</option>)}
+          </select>
+        </label>
+        <button className={styles.inboxRefresh} type="button" aria-label={t.refresh} title={t.refresh}
+          disabled={loading || busy} onClick={() => void load()}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 6.1a8 8 0 0 1 13.9 3.4M17.9 17.9a8 8 0 0 1-13.9-3.4" />
+          </svg>
+        </button>
+      </div>
+    </div>
     {error && !detail ? <p role="alert" className={styles.error}>{error}</p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
     {truncated ? <p role="status">{t.limited}</p> : null}
