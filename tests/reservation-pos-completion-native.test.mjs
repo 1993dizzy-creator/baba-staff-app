@@ -18,7 +18,8 @@ async function install(db) {
   for (const statement of ['create role postgres superuser nologin', users, original, hardening, PREREQUISITES]) await db.query(statement);
   await db.query(`
     alter table public.pos_sales_receipts add column ref_date timestamptz, add column final_amount numeric,
-      add column ref_id text, add column is_modified boolean, add column synced_at timestamptz, add column updated_at timestamptz;
+      add column ref_id text, add column is_modified boolean, add column synced_at timestamptz, add column updated_at timestamptz,
+      add column status_changed_at timestamptz, add column inventory_deduction_auto_eligible_at timestamptz;
     create table public.pos_sales_sync_runs(id bigint primary key, source text, branch_id text, business_date date,
       status text, source_complete boolean, error_message text, started_at timestamptz, finished_at timestamptz, request_params jsonb);
     create function public.store_business_date_for_timestamp_v1(p_at timestamptz) returns date language sql
@@ -83,11 +84,11 @@ function header(s, extra = {}) {
   return { id:20,ref_id:'receipt-a',ref_date:s.paidAt,final_amount:100,order_id:'order-a',table_name:table.name, ...extra };
 }
 
-async function receipt(db,s,tableName=table.name,orderId='order-a') {
+async function receipt(db,s,tableName=table.name,orderId='order-a',syncedAt=s.paidAt) {
   await db.query(`insert into public.pos_sales_receipts(id,source,branch_id,business_date,ref_id,ref_date,final_amount,
     total_amount,payment_status,is_canceled,raw_json,synced_at,updated_at)
-    values(20,'cukcuk',$1,$2,'receipt-a',$3,100,100,3,false,$4,$3,$3)`,
-  [branch,s.day,s.paidAt,{OrderId:orderId,TableName:tableName}]);
+    values(20,'cukcuk',$1,$2,'receipt-a',$3,100,100,3,false,$4,$5,$5)`,
+  [branch,s.day,s.paidAt,{OrderId:orderId,TableName:tableName},syncedAt]);
 }
 
 async function startSale(db,s,id,at) {
@@ -95,9 +96,9 @@ async function startSale(db,s,id,at) {
     values($1,'cukcuk',$2,$3,'running',$4,'{}')`,[id,branch,s.day,at]);
 }
 
-async function finishSale(db,s,id,at,observations=[header(s)],complete=true) {
+async function finishSale(db,s,id,at,observations=[header(s)],complete=true,observedAt=minutes(at,-0.25)) {
   await db.query(`update public.pos_sales_sync_runs set status='success',source_complete=$2,finished_at=$3,request_params=$4 where id=$1`,
-  [id,complete,at,{reservationReceiptObservations:observations,reservationReceiptObservedAt:minutes(at,-0.25)}]);
+  [id,complete,at,{reservationReceiptObservations:observations,reservationReceiptObservedAt:observedAt}]);
   return (await db.query('select request_params from public.pos_sales_sync_runs where id=$1',[id])).rows[0].request_params;
 }
 
@@ -114,6 +115,115 @@ async function clear(db) {
       pos_open_orders_private.orders, pos_open_orders_private.runs, pos_ingest_private.runs cascade;
     alter table reservation_private.reservation_events enable trigger reservation_events_no_truncate`);
 }
+
+test('reservation receipt timestamp compatibility with the production update trigger', { timeout:60_000 }, async t => {
+  const cluster = await startPushCluster('reservation-pos-timestamp', { bare:true });
+  const { admin:db } = cluster;
+  try {
+    await install(db);
+    await db.query(fix);
+    const writer = await cluster.connect(null);
+    await db.query(`
+      create function public.set_pos_sales_updated_at() returns trigger language plpgsql as $$
+      begin new.updated_at=now(); return new; end $$;
+      create trigger trg_pos_sales_receipts_updated_at before update on public.pos_sales_receipts
+      for each row execute function public.set_pos_sales_updated_at();
+
+      -- Resolve the same trigger's now() at deterministic fixture times for the 03:00 boundary.
+      create schema timestamp_fixture;
+      create function timestamp_fixture.now() returns timestamptz language sql stable as
+      $$ select current_setting('timestamp_fixture.clock')::timestamptz $$;
+    `);
+    for (const connection of [db,writer]) {
+      await connection.query("set search_path=timestamp_fixture,pg_catalog,public; set statement_timeout='4s'");
+    }
+    t.diagnostic((await db.query('select version()')).rows[0].version);
+    const clock = (client,at) => client.query("select set_config('timestamp_fixture.clock',$1,false)",[at]);
+    const markEligible = (client,observedAt) => client.query(
+      'update public.pos_sales_receipts set inventory_deduction_auto_eligible_at=$1 where id=20',[observedAt]);
+    const cutoff = '2026-12-21T03:00:00+07:00';
+    const regular = '2026-12-20T19:20:00+07:00';
+
+    for (const mode of ['new paid receipt', 'existing unpaid becomes paid', '03:00 final collection']) {
+      await t.test(mode, async () => {
+        await clear(db);
+        const final = mode === '03:00 final collection';
+        const s = await scenario(db,final?minutes(cutoff,-2):regular);
+        const observedAt = final?minutes(cutoff,1):minutes(regular,-4);
+        const markedAt = minutes(observedAt,0.5);
+        const finishedAt = minutes(observedAt,1);
+        await observeOrder(db,s,final?minutes(cutoff,-7):minutes(regular,-3),{paid:true});
+        await startSale(db,s,1,minutes(observedAt,-1));
+        if (mode==='new paid receipt') {
+          await receipt(db,s,table.name,'order-a',observedAt);
+        } else {
+          await receipt(db,s);
+          await clock(db,minutes(observedAt,-3));
+          await db.query('update public.pos_sales_receipts set payment_status=1 where id=20');
+          await clock(db,minutes(observedAt,0.25));
+          await db.query(`update public.pos_sales_receipts set payment_status=3,
+            status_changed_at=$1,synced_at=$1,updated_at=$1 where id=20`,[observedAt]);
+        }
+        await clock(db,markedAt);
+        await markEligible(db,observedAt);
+        const persisted=(await db.query('select updated_at,synced_at from public.pos_sales_receipts')).rows[0];
+        assert.equal(persisted.updated_at.toISOString(),markedAt);
+        assert.equal(persisted.synced_at.toISOString(),observedAt);
+        const proof=await finishSale(db,s,1,finishedAt,[header(s,{written_by_run:true})],true,observedAt);
+        assert.ok(proof.reservationReceiptVersions?.['20']);
+        assert.equal(await revalidate(db,s,final?minutes(cutoff,3):regular),1);
+        assert.equal((await status(db,s)).status,'completed');
+        assert.equal((await assignments(db,s))[0].system_released,true);
+      });
+    }
+
+    await t.test('a later generic stamp cannot substitute for the exact collection and payment generation', async () => {
+      for (const mode of ['retained', 'older sync', 'newer sync', 'later payment mutation', 'write after finish']) {
+        await clear(db);
+        const s=await scenario(db,regular);
+        const observedAt=minutes(regular,-4);
+        const finishedAt=minutes(regular,-2);
+        const storedSync=minutes(observedAt,mode==='older sync'?-1:mode==='newer sync'?0.5:0);
+        await receipt(db,s,table.name,'order-a',storedSync);
+        await observeOrder(db,s,minutes(regular,-3),{paid:true});
+        await startSale(db,s,1,minutes(regular,-5));
+        await clock(writer,minutes(finishedAt,mode==='write after finish'?0.5:-0.5));
+        if (mode==='later payment mutation') {
+          await writer.query('update public.pos_sales_receipts set status_changed_at=$1 where id=20',[minutes(observedAt,0.5)]);
+        } else {
+          await markEligible(writer,observedAt);
+        }
+        const proof=await finishSale(db,s,1,finishedAt,[header(s,{written_by_run:mode!=='retained'})],true,observedAt);
+        assert.equal(proof.reservationReceiptVersions,undefined,mode);
+        assert.equal(await revalidate(db,s),0,mode);
+      }
+    });
+
+    await t.test('receipt writes after capture defer under lock and invalidate the captured row version', async () => {
+      await clear(db);
+      const s=await scenario(db,regular);
+      const observedAt=minutes(regular,-4);
+      await receipt(db,s,table.name,'order-a',observedAt);
+      await observeOrder(db,s,minutes(regular,-3),{paid:true});
+      await startSale(db,s,1,minutes(regular,-5));
+      await clock(db,minutes(observedAt,0.5));
+      await markEligible(db,observedAt);
+      const proof=await finishSale(db,s,1,minutes(regular,-2),[header(s,{written_by_run:true})],true,observedAt);
+      assert.ok(proof.reservationReceiptVersions?.['20']);
+      await writer.query('begin');
+      await clock(writer,minutes(regular,-1));
+      await writer.query('update public.pos_sales_receipts set is_canceled=true where id=20');
+      assert.equal(await revalidate(db,s),0);
+      await writer.query('update public.pos_sales_receipts set is_canceled=false where id=20');
+      await writer.query('commit');
+      assert.equal(await revalidate(db,s),0);
+      assert.equal((await status(db,s)).status,'arrived');
+      assert.equal((await assignments(db,s))[0].active,true);
+    });
+  } finally {
+    await cluster.stop();
+  }
+});
 
 test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async t => {
   const cluster = await startPushCluster('reservation-pos-completion', { bare:true });

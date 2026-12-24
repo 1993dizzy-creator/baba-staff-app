@@ -842,7 +842,9 @@ export async function POST(req: Request) {
       errorMessage: failedDetails.length > 0 ? "INVOICE_DETAIL_SKIPPED" : null,
     });
     const finishStartedAt = Date.now();
-    const reservationReceiptObservations = sourceComplete && reservationPosEnabled()
+    const captureReservationEvidence = sourceComplete && reservationPosEnabled();
+    const runWrittenReceipts = captureReservationEvidence ? new Set(receiptSaveResult.changedReceiptIds) : null;
+    const reservationReceiptObservations = runWrittenReceipts
       ? receiptRows.flatMap(row => {
         const id = receiptSaveResult.receiptIdMap.get(row.ref_id);
         const orderId = row.raw_json.OrderId;
@@ -850,7 +852,8 @@ export async function POST(req: Request) {
         if (!id || row.payment_status !== 3 || row.is_canceled || !row.ref_date
           || typeof orderId !== "string" || !/^[a-z0-9_-]{1,64}$/i.test(orderId.trim())) return [];
         return [{ id, ref_id: row.ref_id, ref_date: row.ref_date, final_amount: row.final_amount,
-          order_id: orderId.trim().toLowerCase(), table_name: typeof tableName === "string" ? tableName : null }];
+          order_id: orderId.trim().toLowerCase(), table_name: typeof tableName === "string" ? tableName : null,
+          written_by_run: runWrittenReceipts.has(id) }];
       }) : [];
     await finishSyncRun({
       runId: syncRunId,

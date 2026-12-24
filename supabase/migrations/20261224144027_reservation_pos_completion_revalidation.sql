@@ -45,14 +45,19 @@ begin
   select jsonb_object_agg(q.id,q.row_version) into v_versions from (
     select r.id::text id,min(r.xmin::text) row_version
     from jsonb_to_recordset(v_observations) as o(id bigint, ref_id text,
-      ref_date timestamptz, final_amount numeric, order_id text, table_name text)
+      ref_date timestamptz, final_amount numeric, order_id text, table_name text, written_by_run boolean)
     join public.pos_sales_receipts r on r.id=o.id and r.ref_id=o.ref_id
     where r.source=new.source and r.branch_id=new.branch_id and r.business_date=new.business_date
       and r.ref_date=o.ref_date and r.final_amount=o.final_amount
       and r.payment_status=3 and r.is_canceled=false and r.is_modified is not true
       and lower(btrim(r.raw_json->>'OrderId'))=o.order_id
       and (r.raw_json->>'TableName') is not distinct from o.table_name
-      and r.updated_at<=v_observed_at and r.synced_at<=v_observed_at
+      and r.synced_at<=v_observed_at
+      -- The receipt update trigger also stamps inventory metadata writes. Allow
+      -- a later stamp only for this run's saved generation and payment state.
+      and (r.updated_at<=v_observed_at or (
+        o.written_by_run is true and r.synced_at=v_observed_at and r.updated_at<=new.finished_at
+        and (r.status_changed_at is null or r.status_changed_at<=v_observed_at)))
     group by r.id having count(*)=1
   ) q;
   if v_versions is not null then

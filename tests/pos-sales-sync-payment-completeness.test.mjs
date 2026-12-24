@@ -146,7 +146,9 @@ async function harness(invoices, options, work) {
           const id = receipts.get(row.ref_id)?.id ?? nextReceiptId++;
           receipts.set(row.ref_id, { ...row, id, revision: 1 }); receiptIdMap.set(row.ref_id, id);
         }
-        return { receiptIdMap, createdCount: rows.length, updatedCount: 0, statusChangedCount: 0, autoEligibleReceiptIds: [], timing: {} };
+        return { receiptIdMap, createdCount: rows.length, updatedCount: 0, statusChangedCount: 0,
+          changedReceiptIds: [...receiptIdMap.values()].filter(id => !options.retainedReceiptIds?.includes(id)),
+          autoEligibleReceiptIds: [], timing: {} };
       },
       saveLines: async () => ({ createdCount: 0, updatedCount: 0, staleExcludedCount: 0, statusChangedCount: 0, inventoryChangedReceiptIds: [], timing: {} }),
       markReceiptsInventoryDeductionEligible: async () => {},
@@ -205,8 +207,9 @@ async function harness(invoices, options, work) {
 test('reservation completion observes only a complete enabled sales run and excludes customer data', async () => {
   const paid = { ...invoice('paid'), OrderId:'ORDER-A', TableName:'BAR1', CustomerName:'private fixture customer' };
   const unpaid = { ...invoice('pending',500_000,2,null), OrderId:'ORDER-B' };
-  for (const options of [{ reservation:true }, {}, { reservation:true, countUnavailable:true }]) {
-    await harness([paid, unpaid], options, async h => {
+  const retained = { ...invoice('retained'), OrderId:'ORDER-C', TableName:'BAR2' };
+  for (const options of [{ reservation:true, retainedReceiptIds:[3] }, {}, { reservation:true, countUnavailable:true }]) {
+    await harness([paid, unpaid, retained], options, async h => {
       assert.equal((await h.sync()).status,200);
       const run = h.getRun();
       const bundle = run.request_params.reservationReceiptObservations;
@@ -216,7 +219,10 @@ test('reservation completion observes only a complete enabled sales run and excl
         return;
       }
       assert.equal(run.source_complete,true);
-      assert.deepEqual(bundle,[{id:1,ref_id:'paid',ref_date:paid.RefDate,final_amount:1_000_000,order_id:'order-a',table_name:'BAR1'}]);
+      assert.deepEqual(bundle,[
+        {id:1,ref_id:'paid',ref_date:paid.RefDate,final_amount:1_000_000,order_id:'order-a',table_name:'BAR1',written_by_run:true},
+        {id:3,ref_id:'retained',ref_date:retained.RefDate,final_amount:1_000_000,order_id:'order-c',table_name:'BAR2',written_by_run:false},
+      ]);
       assert.ok(run.request_params.reservationReceiptObservedAt);
       assert.doesNotMatch(JSON.stringify(run.request_params),/private fixture customer/);
     });
