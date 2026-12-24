@@ -1,0 +1,94 @@
+// BABA-TABLE-HOME-01-PARTIAL-FIX: production migration chain + synthetic facts for display evidence.
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import assert from 'node:assert/strict';
+import * as core from '../../lib/pos/cukcuk/open-orders-core.ts';
+import { BABA_TABLES } from '../../lib/sales/baba-table-catalog.ts';
+import { scope } from './tables-cleaning-fixture.mjs';
+
+export const sql = name => readFileSync(new URL(`../../supabase/migrations/${name}`, import.meta.url), 'utf8');
+/** Between automatic normal and the 40001 -> PT409 migration, in production order. */
+export const CHAIN = ['20261119080000_pos_open_orders_vanished_quarantine.sql', '20261119123459_tables_quarantine_successor_evidence.sql',
+  '20261119144531_pos_open_orders_last_verified_table.sql', '20261125123044_pos_open_orders_merge_links.sql',
+  '20261125134901_tables_merge_link_evidence.sql'].map(sql);
+export const DISPLAY = sql('20261224161754_tables_display_evidence.sql');
+export const branchId = scope.split(':')[1];
+export const idOf = name => BABA_TABLES.find(t => t.MapObjectName === name).MapObjectID;
+export const nameOf = id => BABA_TABLES.find(t => t.MapObjectID === id).MapObjectName;
+export const ago = minutes => new Date(Date.now() - minutes * 60_000).toISOString();
+
+/** A stored order row, as the collector leaves it. */
+export async function putOrder(db, day, id, { table = null, start = 60, status = 4, quarantined = null, closedBy = null, into = null, link = null } = {}) {
+  await db.query(`insert into pos_open_orders_private.orders(scope,business_date,order_id,order_no,status,status_class,order_date,total_amount,table_name,has_lines,run_id,observed_at,
+     closure_receipt_id,closure_merged_into_order_id,closure_confirmed_at,merge_target_order_id,merge_linked_at,merge_target_table)
+    values($1,$2,$3,$3,$4,$5,clock_timestamp()-make_interval(mins=>$6),100000,$7,false,'00000000-0000-4000-8000-000000000001',clock_timestamp()-interval '1 minute',
+     $8::bigint,$9::text,case when $8::bigint is null then null else clock_timestamp() end,$10::text,case when $10::text is null then null else clock_timestamp() end,case when $10::text is null then null else 'BAR6, 8' end)`,
+  [scope, day, id, status, status === 1 ? 'open' : status === 4 ? 'paid_candidate' : status === 5 ? 'canceled' : 'unknown', start, table, closedBy, into, link]);
+  if (quarantined !== null) await db.query(`update pos_open_orders_private.orders set quarantined_at=clock_timestamp(),quarantine_reason='vanished_unconfirmed' where order_id=$1`, [id]);
+}
+export async function putReceipt(db, day, id, orderId, table, { paidAgo = 20, status = 3, canceled = false, amount = 100000, details = [] } = {}) {
+  await db.query(`insert into pos_sales_receipts(id,source,branch_id,business_date,payment_status,is_canceled,total_amount,final_amount,ref_date,ref_no,raw_json)
+    values($1::bigint,'cukcuk',$2,$3,$4,$5,$6,$6,clock_timestamp()-make_interval(mins=>$7),$8,$9)`, [id, branchId, day, status, canceled, amount, paidAgo, String(id),
+    JSON.stringify({ OrderId: orderId, TableName: table, DiscountAmount: 0, PromotionAmount: 0, PromotionItemsAmount: 0, SAInvoiceDetails: details })]);
+}
+/** The real claim: a live `collecting` lease, no POS access. */
+export async function claim(db, day) {
+  const run = randomUUID(), owner = randomUUID();
+  await db.query('select public.pos_open_orders_claim($1,$2,$3,$4,$5,0)', [run, owner, scope, branchId, day]);
+  return { finish: () => db.query("update pos_open_orders_private.runs set status='failed',finished_at=clock_timestamp(),lease_until=clock_timestamp() where id=$1", [run]) };
+}
+
+// --- the real collector on a scripted transport (for the 2026-12-24 22:42 board) ---
+const FIELDS = { pos_open_orders_claim: ['p_run_id', 'p_owner_token', 'p_scope', 'p_branch_id', 'p_business_date'],
+  pos_open_orders_commit: ['p_run_id', 'p_owner_token', 'p_manifest', 'p_orders'], pos_open_orders_read: ['p_scope', 'p_business_date'],
+  pos_open_orders_fail: ['p_run_id', 'p_owner_token', 'p_code'] };
+async function rpc(db, name, args) {
+  const values = FIELDS[name].map(key => typeof args[key] === 'object' ? JSON.stringify(args[key]) : args[key]);
+  if (name === 'pos_open_orders_claim') values.push(0);
+  try { return (await db.query(`select public.${name}(${values.map((_, i) => '$' + (i + 1)).join(',')}) as result`, values)).rows[0].result; }
+  catch (error) { throw Error(core.openOrdersRpcErrorCode(error)); }
+}
+const line = id => ({ detailId: id + '-l', parentDetailId: null, additionId: null, itemId: 'item-' + id, itemName: 'Synthetic', unitName: null,
+  quantity: 1, price: 100000, amount: 100000, lineStatus: 1, isOption: false, isOrphanOption: false, isCanceled: false });
+const receiptRows = async (db, day) => (await db.query(`select id, branch_id, business_date::text bd, payment_status, is_canceled, total_amount, discount_amount,
+  raw_json r, ref_date from public.pos_sales_receipts where source='cukcuk' and business_date in ($1::date, $1::date + 1) order by id`, [day])).rows
+  .map(x => ({ orderId: x.r.OrderId ?? '', receiptId: Number(x.id), paymentStatus: x.payment_status, isCanceled: x.is_canceled, businessDate: x.bd, branchId: x.branch_id,
+    totalAmount: Number(x.total_amount), discountAmount: Number(x.discount_amount), headerDiscounts: [x.r.DiscountAmount, x.r.PromotionAmount, x.r.PromotionItemsAmount],
+    details: x.r.SAInvoiceDetails, tableName: x.r.TableName, refDate: x.ref_date ? new Date(x.ref_date).toISOString() : null }));
+
+export const ORDINARY = ['1', '4', '5', '6', '7', '12', '14', '17', '18', 'BAR1'], EXPIRED = ['5', '6'], OCCUPIED = ['2', '11', '13', '15', '16'];
+/** The 22:42 board with synthetic ids and amounts: 10 ordinary payments, "BAR6, 8" merged and paid
+ * between two runs, BAR9 with a second unpaid bill, BAR11 with a vanished and a Status 2 order. */
+export async function board2242(db, day) {
+  await db.exec('delete from pos_sales_receipts');
+  const row = (id, table, start, extra = {}) => ({ orderId: id, orderNo: id, status: 1, statusClass: 'open', orderDate: ago(start), businessDate: day,
+    tableName: table, totalAmount: 100000, lines: [line(id)], ...extra });
+  const open = OCCUPIED.map(t => row('o' + t, t, 50)), six = row('m-six', 'BAR6', 70), eight = row('m-eight', '8', 60);
+  const vanished = row('q-old', 'BAR11', 55), s2 = row('s2', 'BAR11', 80, { status: 2, statusClass: 'unknown' });
+  const paid = [...ORDINARY, 'BAR9'].map(t => row('p' + t.toLowerCase(), t, 75));
+  const p_run_id = randomUUID(), p_owner_token = randomUUID();
+  await rpc(db, 'pos_open_orders_claim', { p_run_id, p_owner_token, p_scope: scope, p_branch_id: branchId, p_business_date: day });
+  await rpc(db, 'pos_open_orders_commit', { p_run_id, p_owner_token, p_manifest: {}, p_orders: [...open, six, eight, vanished, s2, ...paid] });
+  const details = orders => orders.map(o => ({ RefDetailType: 1, ItemID: o.lines[0].itemId, ItemName: 'Synthetic', Quantity: 1, UnitPrice: 100000, Amount: 100000 }));
+  let id = 100;
+  for (const o of paid) await putReceipt(db, day, ++id, o.orderId, o.tableName, { paidAgo: 45, details: details([o]) });
+  await putReceipt(db, day, ++id, 's2', 'BAR9', { paidAgo: 50, status: 1, details: details([s2]) });
+  await putReceipt(db, day, ++id, 'm-six', 'BAR6, 8', { paidAgo: 45, amount: 200000, details: details([six, eight]) });
+  const header = (o, extra = {}) => ({ Id: o.orderId, No: o.orderNo, Date: o.orderDate, Status: o.status, TotalAmount: o.totalAmount, TableName: o.tableName, ...extra });
+  const listed = [...open, s2], rows = [...listed.map(o => header(o)), ...[...paid, { ...six, totalAmount: 200000 }].map(o => header(o, { Status: 4, TableName: null }))];
+  const transport = { login: async () => {}, sleep: async () => {}, send: async request => {
+    if (request.kind === 'page') return { status: 200, json: { Success: true, Total: rows.length, Data: rows } };
+    const known = listed.find(o => o.orderId === request.orderId);
+    return { status: 200, json: { Success: true, Data: known ? { ...header(known), OrderDetails: known.lines.map(l => ({ Id: l.detailId, ItemId: l.itemId,
+      ParentId: null, AdditionId: null, ItemName: l.itemName, Quantity: 1, Price: l.price, Amount: l.amount, Status: 1 })) }
+      : { Id: '00000000-0000-0000-0000-000000000000', Date: '0001-01-01T00:00:00', Status: 0, TotalAmount: 0, OrderDetails: [] } } };
+  } };
+  const collect = async () => {
+    const result = await core.runOpenOrderSync({ rpc: (n, a) => rpc(db, n, a), transport, uuid: randomUUID,
+      loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day) },
+    { scope, branchId, businessDate: day, windowFrom: new Date(`${day}T03:00:00+07:00`).toISOString(), cutoff: '03:00' });
+    assert.equal(result.status, 'committed', JSON.stringify(result));
+  };
+  await collect();
+  return { collect };
+}

@@ -12,11 +12,11 @@ import {evaluateOpenOrdersCronWindow} from '../../lib/pos/cukcuk/open-orders-cro
 import * as autoNormal from '../../lib/sales/table-auto-normal.ts';
 import {AUTO_NORMAL,STALE_NO_RETRY,enableAuto} from './tables-auto-normal-fixture.mjs';
 
-export async function cleaningServiceFixture({auto=false,staleNoRetry=true}={}){
+export async function cleaningServiceFixture({auto=false,staleNoRetry=true,chain=[],after=[]}={}){
  const db=new PGlite(),day=await installCleaningFixture(db);
  await db.exec('update table_operations_private.config set enabled=true');
  let activation=null;
- if(auto){await db.exec(AUTO_NORMAL);if(staleNoRetry)await db.exec(STALE_NO_RETRY);activation=await enableAuto(db);}
+ if(auto){await db.exec(AUTO_NORMAL);for(const m of chain)await db.exec(m);if(staleNoRetry)await db.exec(STALE_NO_RETRY);for(const m of after)await db.exec(m);activation=await enableAuto(db);}
  let failWrite=false,changeBeforeWrite=null,failRead=false,failReadAfterWrite=false;
  const adapter={rpc(name,args){return {abortSignal:async()=>{
   if(['tables_cleaning_context_v1','tables_auto_context_v1'].includes(name)&&failRead)return {data:null,error:{code:'offline'}};
