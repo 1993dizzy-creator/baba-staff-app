@@ -50,7 +50,8 @@ export async function runPosFinalWorkflow<T>(args:{date:string;cutoffAt:string;n
     try{return await deps.finalize(token,run,source,null,detail(null));}
     catch(error){
       const code=(error as {code?:string})?.code;
-      if(code!=='22023' && code!=='40001' && code!=='P0001') throw error;
+      // PT409: stale source or running sync. 40001 was its code before 20261224103932.
+      if(code!=='22023' && code!=='PT409' && code!=='40001' && code!=='P0001') throw error;
       return await deps.finalize(token,run,null,'source_invalid',detail('atomic_live_source_validation_failed'));
     }
   }finally{await deps.release(token);}

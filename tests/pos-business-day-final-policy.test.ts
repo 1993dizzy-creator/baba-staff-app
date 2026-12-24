@@ -41,16 +41,16 @@ test('final amounts distinguish unchanged, metadata-only, total and bucket-only 
   assert.equal(comparePosFinalAmounts(closed,current,'a','b').result,'financial_drift');
  assert.throws(()=>posSnapshotTotals({receiptTotal:10,totalsByBucket:{cash:9,transfer:0,card:0,other:0}}),/MISMATCH/);
 });
-for(const scenario of ['reuse','missing_retry_success','legacy_null_retry_success','retry_failed','source_invalid','busy','rpc_source_changed'])test('final workflow '+scenario,async()=>{
+for(const scenario of ['reuse','missing_retry_success','legacy_null_retry_success','retry_failed','source_invalid','busy','rpc_source_changed','rpc_source_changed_before_no_retry'])test('final workflow '+scenario,async()=>{
  let refreshes=0,released=0,reads=0;
  const result=await runPosFinalWorkflow({date,cutoffAt,now},{
   now:()=>now,claim:async()=>scenario==='busy'?null:'token',release:async()=>{released++;},
   latest:async()=>{reads++;if(scenario==='legacy_null_retry_success'&&reads===1)return {...run,source_complete:null};return scenario==='missing_retry_success'&&reads===1||scenario==='retry_failed'?null:run;},
   refresh:async()=>{refreshes++;if(scenario==='retry_failed')throw Error('network');return 100;},
   source:async()=>{if(scenario==='source_invalid')throw Error('payment mismatch');return source;},
-  finalize:async(token,r,s,failure,detail)=>{assert.equal(token,'token');assert.equal(detail.businessDate,date);assert.equal(detail.cutoffAt,cutoffAt);assert.ok('finalSync' in detail);assert.ok('retryFailureReason' in detail);if(scenario==='legacy_null_retry_success'){assert.equal(refreshes,1);assert.equal(r?.source_complete,true);assert.equal(detail.retryExecuted,true);}if(scenario==='rpc_source_changed'&&!failure)throw {code:'40001'};return {status:failure??'verified_unchanged'};},
+  finalize:async(token,r,s,failure,detail)=>{assert.equal(token,'token');assert.equal(detail.businessDate,date);assert.equal(detail.cutoffAt,cutoffAt);assert.ok('finalSync' in detail);assert.ok('retryFailureReason' in detail);if(scenario==='legacy_null_retry_success'){assert.equal(refreshes,1);assert.equal(r?.source_complete,true);assert.equal(detail.retryExecuted,true);}if(scenario==='rpc_source_changed'&&!failure)throw {code:'PT409'};if(scenario==='rpc_source_changed_before_no_retry'&&!failure)throw {code:'40001'};return {status:failure??'verified_unchanged'};},
  });
- assert.equal(result.status,scenario==='busy'?'in_progress':scenario==='retry_failed'?'sync_failed':['source_invalid','rpc_source_changed'].includes(scenario)?'source_invalid':'verified_unchanged');
+ assert.equal(result.status,scenario==='busy'?'in_progress':scenario==='retry_failed'?'sync_failed':['source_invalid','rpc_source_changed','rpc_source_changed_before_no_retry'].includes(scenario)?'source_invalid':'verified_unchanged');
  assert.equal(refreshes,['missing_retry_success','legacy_null_retry_success','retry_failed'].includes(scenario)?1:0);
  assert.equal(released,scenario==='busy'?0:1);
 });
