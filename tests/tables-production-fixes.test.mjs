@@ -100,7 +100,10 @@ test('SQL-backed stale/context/RPC and saved-but-reload-failed outcomes preserve
  try{
   const d=await f.getDetail(),body={requestId:'00000000-0000-4000-8000-000000000093',...d.cleaning.token};
   await assert.rejects(f.service.confirmTableCleaning(f.tableId,1,{...body,evidenceKey:'b'.repeat(32)}),e=>e.message==='CLEANING_STALE'&&e.stage==='evidence');
-  f.setFailWrite('40001');await assert.rejects(f.service.confirmTableCleaning(f.tableId,1,body),e=>e.message==='CLEANING_STALE'&&e.stage==='confirm_rpc');
+  // New code, the code before the no-retry migration, and a genuine serialization failure (not a stale decision).
+  for(const [error,expected] of [[{code:'PT409',message:'cleaning_stale'},'CLEANING_STALE'],[{code:'PT409',message:'cleaning_request_conflict'},'CLEANING_STALE'],
+   [{code:'40001',message:'cleaning_stale'},'CLEANING_STALE'],[{code:'40001',message:'could not serialize access due to concurrent update'},'CLEANING_UNAVAILABLE']]){
+   f.setFailWrite(error);await assert.rejects(f.service.confirmTableCleaning(f.tableId,1,body),e=>e.message===expected&&e.stage==='confirm_rpc');}
   f.setFailWrite(true);await assert.rejects(f.service.confirmTableCleaning(f.tableId,1,body),e=>e.message==='CLEANING_UNAVAILABLE'&&e.stage==='confirm_rpc');
   f.setFailRead(true);await assert.rejects(f.service.confirmTableCleaning(f.tableId,1,body),e=>e.stage==='context');f.setFailRead(false);f.setFailWrite(false);
   assert.equal((await f.db.query('select count(*)::int n from table_operations_private.cleaning_events')).rows[0].n,0);

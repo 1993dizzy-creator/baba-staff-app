@@ -10,17 +10,17 @@ import {babaTableCatalog} from '../../lib/sales/baba-table-catalog.ts';
 import {addStoreDays} from '../../lib/store-settings/business-time-core.ts';
 import {evaluateOpenOrdersCronWindow} from '../../lib/pos/cukcuk/open-orders-cron-policy.ts';
 import * as autoNormal from '../../lib/sales/table-auto-normal.ts';
-import {AUTO_NORMAL,enableAuto} from './tables-auto-normal-fixture.mjs';
+import {AUTO_NORMAL,STALE_NO_RETRY,enableAuto} from './tables-auto-normal-fixture.mjs';
 
-export async function cleaningServiceFixture({auto=false}={}){
+export async function cleaningServiceFixture({auto=false,staleNoRetry=true}={}){
  const db=new PGlite(),day=await installCleaningFixture(db);
  await db.exec('update table_operations_private.config set enabled=true');
  let activation=null;
- if(auto){await db.exec(AUTO_NORMAL);activation=await enableAuto(db);}
+ if(auto){await db.exec(AUTO_NORMAL);if(staleNoRetry)await db.exec(STALE_NO_RETRY);activation=await enableAuto(db);}
  let failWrite=false,changeBeforeWrite=null,failRead=false,failReadAfterWrite=false;
  const adapter={rpc(name,args){return {abortSignal:async()=>{
   if(['tables_cleaning_context_v1','tables_auto_context_v1'].includes(name)&&failRead)return {data:null,error:{code:'offline'}};
-  if(name==='tables_cleaning_confirm_v1'&&failWrite)return {data:null,error:{code:typeof failWrite==='string'?failWrite:'offline'}};
+  if(name==='tables_cleaning_confirm_v1'&&failWrite)return {data:null,error:typeof failWrite==='object'?failWrite:{code:'offline'}};
   if(name==='tables_cleaning_confirm_v1'&&changeBeforeWrite)await changeBeforeWrite(db);
   if(!['tables_cleaning_context_v1','tables_cleaning_confirm_v1','tables_auto_context_v1','tables_observe_payments_v1'].includes(name))throw Error('Unexpected RPC');
   const fields=Object.keys(args),values=Object.values(args).map(v=>typeof v==='object'?JSON.stringify(v):v);

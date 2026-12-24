@@ -13,7 +13,7 @@ import { buildTableOverview } from '../lib/sales/table-overview.ts';
 import { babaTableCatalog, BABA_TABLES } from '../lib/sales/baba-table-catalog.ts';
 import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 import { installCleaningFixture, context, confirm, addOrder, scope, tableId as BAR4 } from './helpers/tables-cleaning-fixture.mjs';
-import { AUTO_NORMAL, enableAuto, autoContext, observe } from './helpers/tables-auto-normal-fixture.mjs';
+import { AUTO_NORMAL, STALE_NO_RETRY, enableAuto, autoContext, observe } from './helpers/tables-auto-normal-fixture.mjs';
 
 const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
 const CHAIN = [AUTO_NORMAL, sql('20261119080000_pos_open_orders_vanished_quarantine.sql'),
@@ -27,7 +27,7 @@ const EMPTY_GUID = '00000000-0000-0000-0000-000000000000';
 
 async function setup({ evidence = true } = {}) {
   const db = new PGlite();
-  const day = await installCleaningFixture(db, { afterCleaning: async d => { for (const m of CHAIN) await d.exec(m); if (evidence) await d.exec(EVIDENCE); } });
+  const day = await installCleaningFixture(db, { afterCleaning: async d => { for (const m of CHAIN) await d.exec(m); if (evidence) await d.exec(EVIDENCE); await d.exec(STALE_NO_RETRY); } });
   await db.exec('update table_operations_private.config set enabled=true');
   return { db, day };
 }

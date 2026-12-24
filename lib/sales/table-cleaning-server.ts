@@ -9,7 +9,7 @@ import { validOrders } from "./table-overview-server";
 import { detailNumber, mergeSettled, type DetailReceiptRow, type TableDetail } from "./table-detail";
 import { projectReceiptOrderUsage } from "./table-paid-usage";
 import { autoNormalActivation, applyPaymentObservations, type PaymentObservation } from "./table-auto-normal";
-import { logTablesReadFailure, tablesReadBudget, tablesReadTimedOut, type TablesReadBudget } from "./table-read-diagnostics";
+import { logTablesReadFailure, tablesReadBudget, tablesReadTimedOut, tablesStaleRefusal, type TablesReadBudget } from "./table-read-diagnostics";
 
 export const cleaningFeatureEnabled = () => process.env.BABA_TABLE_CLEANING_ENABLED?.trim() === "true"
   && process.env.POS_OPEN_ORDERS_READ_ENABLED?.trim() === "true";
@@ -112,7 +112,7 @@ export async function confirmTableCleaning(tableId: string, actorId: number, req
     p_table: tableId, p_actor: actorId, p_request: request.requestId, p_receipt: key.receiptId, p_key: key.evidenceKey,
     p_snapshot: state.context.snapshot, p_receipts: state.context.receipts }).abortSignal(AbortSignal.timeout(15_000));
   } catch { throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc"); }
-  if (result.error) throw cleaningError(result.error.code === "40001" ? "CLEANING_STALE" : "CLEANING_UNAVAILABLE", "confirm_rpc");
+  if (result.error) throw cleaningError(tablesStaleRefusal(result.error) ? "CLEANING_STALE" : "CLEANING_UNAVAILABLE", "confirm_rpc");
   if (result.data?.saved !== true) throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc");
   // Never synthesize idle. A newly collected order can already take precedence here.
   try {

@@ -159,8 +159,8 @@ test('detail rechecks changed settings revision and a changed business day at 03
   }
 }));
 
-test('stale-day 40001 refreshes the configured revision rather than reusing rejected context',()=>flags({BABA_TABLE_CLEANING_ENABLED:'true'},async()=>{
-  const options={days:[day,'2026-11-14'],revisions:[7,8],answers:{tables_cleaning_context_v1:{data:null,error:{code:'40001'}}}};
+for(const code of ['40001','PT409'])test(`stale-day ${code} refreshes the configured revision rather than reusing rejected context`,()=>flags({BABA_TABLE_CLEANING_ENABLED:'true'},async()=>{
+  const options={days:[day,'2026-11-14'],revisions:[7,8],answers:{tables_cleaning_context_v1:{data:null,error:{code}}}};
   const a=runtime(true,options),b=runtime(false,options),old=await a.run(),next=await b.run();
   assert.deepEqual(next.value,old.value);assert.equal(next.value.businessDate,'2026-11-14');
   assert.equal(b.calls.filter(c=>c.name===settingsRpc).at(-1).args.p_business_date,'2026-11-14');
