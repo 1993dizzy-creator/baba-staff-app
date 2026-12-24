@@ -36,6 +36,7 @@ import {
 
 import { isSalesSyncSourceComplete, syncRunCompletionEvidence } from "@/lib/pos/cukcuk/sales-sync-completeness";
 import { loadPosBusinessDaySource } from "@/lib/ledger/pos-sales";
+import { reservationPosEnabled } from "@/lib/reservations/pos-reconciliation-server";
 
 export const runtime = "nodejs";
 
@@ -436,6 +437,7 @@ async function finishSyncRun(params: {
   runId: number;
   status: "success" | "failed";
   sourceComplete?: boolean;
+  requestParams?: JsonObject;
   receiptCount?: number;
   lineCount?: number;
   createdCount?: number;
@@ -448,6 +450,7 @@ async function finishSyncRun(params: {
     .update({
       status: params.status,
       ...syncRunCompletionEvidence(params.status, params.sourceComplete, params.errorMessage),
+      ...(params.requestParams ? { request_params: params.requestParams } : {}),
       finished_at: new Date().toISOString(),
       receipt_count: params.receiptCount ?? 0,
       line_count: params.lineCount ?? 0,
@@ -829,19 +832,33 @@ export async function POST(req: Request) {
         console.warn("[SALES_SYNC_CLOSE_SOURCE_INCOMPLETE]", { businessDate, syncRunId });
       }
     }
+    const sourceComplete = isSalesSyncSourceComplete({
+      status: "success",
+      limitReached,
+      skippedDetailCount: failedDetails.length,
+      paymentSnapshotUnavailableCount,
+      receiptPaymentSourceComplete,
+      partial: failedDetails.length > 0 || paymentSnapshotUnavailableCount > 0,
+      errorMessage: failedDetails.length > 0 ? "INVOICE_DETAIL_SKIPPED" : null,
+    });
     const finishStartedAt = Date.now();
+    const reservationReceiptObservations = sourceComplete && reservationPosEnabled()
+      ? receiptRows.flatMap(row => {
+        const id = receiptSaveResult.receiptIdMap.get(row.ref_id);
+        const orderId = row.raw_json.OrderId;
+        const tableName = row.raw_json.TableName;
+        if (!id || row.payment_status !== 3 || row.is_canceled || !row.ref_date
+          || typeof orderId !== "string" || !/^[a-z0-9_-]{1,64}$/i.test(orderId.trim())) return [];
+        return [{ id, ref_id: row.ref_id, ref_date: row.ref_date, final_amount: row.final_amount,
+          order_id: orderId.trim().toLowerCase(), table_name: typeof tableName === "string" ? tableName : null }];
+      }) : [];
     await finishSyncRun({
       runId: syncRunId,
       status: "success",
-      sourceComplete: isSalesSyncSourceComplete({
-        status: "success",
-        limitReached,
-        skippedDetailCount: failedDetails.length,
-        paymentSnapshotUnavailableCount,
-        receiptPaymentSourceComplete,
-        partial: failedDetails.length > 0 || paymentSnapshotUnavailableCount > 0,
-        errorMessage: failedDetails.length > 0 ? "INVOICE_DETAIL_SKIPPED" : null,
-      }),
+      sourceComplete,
+      requestParams: reservationReceiptObservations.length
+        ? { ...requestParams, reservationReceiptObservedAt: syncedAt, reservationReceiptObservations }
+        : undefined,
       receiptCount: receiptRows.length,
       lineCount: lineRows.length,
       createdCount:

@@ -132,6 +132,7 @@ test('existing sync entry point checks POS secret before dispatching the enabled
   '@/lib/pos/api-guard':{requirePosAdminSecret:()=>blocked?new Response(null,{status:401}):null},
   '@/lib/common/business-time':{},'@/lib/store-settings/business-time-adapter':{},'@/lib/store-settings/business-time-adapter-core':{},
   '@/lib/supabase/server':{},'@/lib/pos/cukcuk/sales-receipt-sync':{},'@/lib/pos/cukcuk/sales-sync-completeness':{},'@/lib/ledger/pos-sales':{},
+  '@/lib/reservations/pos-reconciliation-server':{},
   '@/lib/pos/cukcuk/reliable-ingestion-server':{handleReliableSalesSync:async(_req,resolve)=>{calls++;assert.equal(typeof resolve,'function');return Response.json({ok:true});}},
  });
  try{process.env.POS_CUKCUK_RELIABLE_INGESTION='enabled';assert.equal((await route.POST(new Request('http://localhost/sync',{method:'POST'}))).status,401);assert.equal(calls,0);

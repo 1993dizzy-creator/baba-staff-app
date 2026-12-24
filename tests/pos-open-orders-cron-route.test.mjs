@@ -382,14 +382,17 @@ test('reservation reconciliation uses one deferred RPC per successful collection
     process.env.RESERVATION_POS_AUTO_ENABLED = 'true';
     scheduleReservationArrival(ORDER_ID);
     scheduleReservationReceipts(new Response(), { ok: true, skipped: true, result: { syncRunId: 11 } }, 0);
+    scheduleReservationReceipts(new Response(), { ok: true, skipped: true, reason: 'already_running', lastSyncRunId: 12 }, 0);
+    scheduleReservationReceipts(new Response(), { ok: true, skipped: true, reason: 'recent_success', lastSyncRunId: 12 }, 0);
     scheduleReservationReceipts(new Response(null, { status: 500 }), { ok: true, result: { syncRunId: 11 } }, 0);
     scheduleReservationReceipts(new Response(), { ok: false, result: { syncRunId: 11 } }, 0);
     scheduleReservationReceipts(new Response(), { ok: true, result: { syncRunId: 11 } }, 0);
-    assert.equal(queue.length, 2);
+    assert.equal(queue.length, 3);
     assert.equal(calls.length, 0);
     for (const exec of queue) await exec();
     assert.deepEqual(calls, [
       ['reservation_pos_reconcile_v1', { p_scope: SCOPE, p_order_run: ORDER_ID, p_sales_run: null }],
+      ['reservation_pos_reconcile_v1', { p_scope: SCOPE, p_order_run: null, p_sales_run: 12 }],
       ['reservation_pos_reconcile_v1', { p_scope: SCOPE, p_order_run: null, p_sales_run: 11 }],
     ]);
     assert.deepEqual(logs, ['[RESERVATION_POS_RECONCILE_FAILED]']);

@@ -132,6 +132,7 @@ async function harness(invoices, options, work) {
       loadBusinessTimeSnapshotsForDates: async () => new Map([[businessDate, adapterCore.createFallbackBusinessTimeSnapshot(businessDate)]]),
     },
     '@/lib/pos/cukcuk/sales-sync-completeness': completeness, '@/lib/ledger/pos-sales': sourceApi,
+    '@/lib/reservations/pos-reconciliation-server': { reservationPosEnabled: () => options.reservation === true },
     '@/lib/pos/cukcuk/sales-receipt-sync': {
       ...receiptSync,
       buildReceiptRow(params) {
@@ -200,6 +201,27 @@ async function harness(invoices, options, work) {
     if (previousSecret === undefined) delete process.env.POS_ADMIN_SECRET; else process.env.POS_ADMIN_SECRET = previousSecret;
   }
 }
+
+test('reservation completion observes only a complete enabled sales run and excludes customer data', async () => {
+  const paid = { ...invoice('paid'), OrderId:'ORDER-A', TableName:'BAR1', CustomerName:'private fixture customer' };
+  const unpaid = { ...invoice('pending',500_000,2,null), OrderId:'ORDER-B' };
+  for (const options of [{ reservation:true }, {}, { reservation:true, countUnavailable:true }]) {
+    await harness([paid, unpaid], options, async h => {
+      assert.equal((await h.sync()).status,200);
+      const run = h.getRun();
+      const bundle = run.request_params.reservationReceiptObservations;
+      if (!options.reservation || options.countUnavailable) {
+        assert.equal(bundle,undefined);
+        if (options.countUnavailable) assert.equal(run.source_complete,false);
+        return;
+      }
+      assert.equal(run.source_complete,true);
+      assert.deepEqual(bundle,[{id:1,ref_id:'paid',ref_date:paid.RefDate,final_amount:1_000_000,order_id:'order-a',table_name:'BAR1'}]);
+      assert.ok(run.request_params.reservationReceiptObservedAt);
+      assert.doesNotMatch(JSON.stringify(run.request_params),/private fixture customer/);
+    });
+  }
+});
 
 for (const status of [null, 0, 1, 2, 4, 5]) test(`A: status ${status} without a snapshot does not block either close workflow`, async () => {
   await harness([invoice('paid'), invoice('non-sale', 500_000, status, null)], {}, async h => {

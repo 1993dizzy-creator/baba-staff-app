@@ -33,5 +33,7 @@ export function scheduleReservationArrival(runId: string) {
 export function scheduleReservationReceipts(response: Response, json: JsonObject | null, elapsedMs: number) {
   if (!reservationPosEnabled() || !response.ok) return;
   const sync = normalizeSyncResponse(json, elapsedMs);
-  if (sync.ok && !sync.skipped && sync.syncRunId && Number.isSafeInteger(sync.syncRunId)) schedule(null, sync.syncRunId);
+  if (!sync.ok) return;
+  const runId = sync.skipped ? (sync.reason === "recent_success" ? sync.lastSyncRunId : null) : sync.syncRunId;
+  if (runId && Number.isSafeInteger(runId) && runId > 0) schedule(null, runId);
 }
