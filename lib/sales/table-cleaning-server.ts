@@ -8,7 +8,7 @@ import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
 import { detailNumber, mergeSettled, type DetailReceiptRow, type TableDetail } from "./table-detail";
 import { projectReceiptOrderUsage } from "./table-paid-usage";
-import { autoNormalActivation, applyPaymentObservations, type PaymentObservation } from "./table-auto-normal";
+import { autoNormalActivation, applyPaymentObservations, tableDisplayEvidence, type PaymentObservation } from "./table-auto-normal";
 import { logTablesReadFailure, tablesReadBudget, tablesReadTimedOut, tablesStaleRefusal, type TablesReadBudget } from "./table-read-diagnostics";
 
 export const cleaningFeatureEnabled = () => process.env.BABA_TABLE_CLEANING_ENABLED?.trim() === "true"
@@ -17,7 +17,9 @@ type Key = { receiptId: number; evidenceKey: string; autoKey?: string };
 const cleaningError = (code: string, stage: string) => Object.assign(new Error(code), { stage });
 type Context = { enabled: true; snapshot: { sync: OpenOrderSyncState | null; orders: CollectedOrder[] };
   receipts: (DetailReceiptRow & { version: string })[]; keys: Record<string, Key>; cleanedTableIds: string[];
-  manualEnabled?: boolean; serverNow?: string; observations?: Record<string, PaymentObservation>; reviewTableIds?: string[] };
+  manualEnabled?: boolean; serverNow?: string; observations?: Record<string, PaymentObservation>; reviewTableIds?: string[];
+  /** Board evidence, parsed by tableDisplayEvidence. Absent before 20261224161754. */
+  display?: unknown };
 
 /** A failed context read: which stage, and whether it was a timeout (never retried by the same path). */
 export const cleaningReadError = (stage: "auto_context" | "cleaning_context", code: string) =>
@@ -66,20 +68,25 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
       paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled })),
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(context.receipts.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at, r.version])])) });
-  const overview = structuredClone(base);
+  const overview = structuredClone(base), display = tableDisplayEvidence(context);
   for (const table of overview.tables) if (cleaningFeatureEnabled() && context.manualEnabled !== false
-    && table.state === "paid" && context.cleanedTableIds.includes(table.id) && context.keys[table.id]) { table.state = "idle"; delete table.merge; }
-  if (activation && context.observations) applyPaymentObservations(overview, context.observations, context.keys, context.reviewTableIds);
+    && table.state === "paid" && display.cleanedTableIds.includes(table.id) && display.receipts[table.id]) { table.state = "idle"; delete table.merge; }
+  if (activation && context.observations) applyPaymentObservations(overview, display.observations, display.receipts, display.reviewTableIds);
   if (overview.summary.paid !== null) overview.summary.paid = overview.tables.filter(t => t.state === "paid").length;
-  return { scope, day, context, base, overview };
+  return { scope, day, context, base, overview, display };
 }
 
 export async function decorateCleaningDetail(detail: TableDetail) {
   const state = await readCleaningState();
   if (!state || state.day !== detail.businessDate) return detail;
   const table = state.overview.tables.find(t => t.id === detail.table.id)!;
+  // Execution key only. Display evidence alone never enables the button or creates a token.
   const key = state.context.keys[table.id];
   const enabled = cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
+  // A merge without a prior link that the DB gave no key (not proven for this table) needs review;
+  // while a collection runs every key is withheld, so that alone is not a merge problem.
+  const mergeReview = !detail.merges.every(mergeSettled)
+    || !key && !state.display.collecting && detail.merges.some(merge => !merge.linked);
   // Rebind display-only timing to the already-read atomic context. A newer
   // snapshot must not silently drop otherwise valid order/receipt duration.
   const current = detail.current.map(receipt => ({ ...receipt, orderUsage: projectReceiptOrderUsage({
@@ -92,11 +99,11 @@ export async function decorateCleaningDetail(detail: TableDetail) {
     collection: state.overview.collection,
     current, latest,
     paidUsage: usage && table.state === "paid" && state.overview.snapshotStatus === "ok"
-      && key?.receiptId === usage.receiptId && table.lastPaidAt === usage.referenceAt ? usage : null,
+      && state.display.receipts[table.id]?.receiptId === usage.receiptId && table.lastPaidAt === usage.referenceAt ? usage : null,
     timer: table.paymentObservation ? { enabled: true as const, firstVerifiedAt: table.paymentObservation.firstVerifiedAt,
       expiresAt: table.paymentObservation.expiresAt, expired: table.paymentObservation.expired } : detail.timer,
     cleaning: { enabled, reason: table.state === "occupied" ? "active_orders" as const : table.state === "unknown" ? "snapshot_unhealthy" as const
-      : !detail.merges.every(mergeSettled) ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
+      : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
       ...(enabled ? { token: { businessDate: state.day, ...key } } : {}) } };
 }
 

@@ -1,6 +1,6 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
-import { autoNormalActivation, type PaymentObservation } from "./table-auto-normal";
+import { autoNormalActivation, observationWindow, type PaymentObservation } from "./table-auto-normal";
 import { readCleaningState } from "./table-cleaning-server";
 
 /** The same auto context already holds this candidate's stored observation (current generation,
@@ -10,9 +10,8 @@ function alreadyObserved(observation: PaymentObservation | undefined, receiptId:
   if (!observation || typeof observation !== "object" || !Number.isSafeInteger(receiptId) || observation.receiptId !== receiptId
     || typeof observation.firstVerifiedAt !== "string" || typeof observation.expiresAt !== "string"
     || typeof observation.expired !== "boolean" || typeof serverNow !== "string") return false;
-  const start = Date.parse(observation.firstVerifiedAt), end = Date.parse(observation.expiresAt), now = Date.parse(serverNow);
-  return Number.isFinite(start) && Number.isFinite(now) && end - start === 30 * 60_000 && start <= now
-    && observation.expired === (now >= end);
+  const window = observationWindow(observation), now = Date.parse(serverNow);
+  return !!window && Number.isFinite(now) && window.start <= now && observation.expired === (now >= window.end);
 }
 
 /** Called with Next after() only after a successful central collection commit.

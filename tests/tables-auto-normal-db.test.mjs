@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PGlite} from '@electric-sql/pglite';
 import {installAutoFixture,enableAuto,autoContext,observe,tableId,scope} from './helpers/tables-auto-normal-fixture.mjs';
+import {LATEST} from './helpers/tables-cleaning-fixture.mjs';
 import {context,confirm,addOrder} from './helpers/tables-cleaning-fixture.mjs';
 import {applyPaymentObservations,autoNormalActivation} from '../lib/sales/table-auto-normal.ts';
 import {buildTableOverview} from '../lib/sales/table-overview.ts';
@@ -31,16 +32,17 @@ test('automatic payment observations use formal follow-up SQL with isolated PGli
   assert.equal((await observe(db,day,activation)).saved,0);
   assert.deepEqual((await autoContext(db,day,activation)).observations[tableId],first);
  });
- await t.test('29:59 / 30:00 / 30:01 exact DB predicate and server projection',async()=>{
+ const limit=LATEST?900:1800; // 15 minutes since 20261224163653
+ await t.test(limit/60+' minutes: one second before, exact and one second after, DB predicate and server projection',async()=>{
   // Same transaction_timestamp for deterministic boundaries, with no API clock injection.
-  for(const seconds of [1799,1800,1801]){
+  for(const seconds of [limit-1,limit,limit+1]){
    await db.exec('begin');
    try{
     await db.query("update table_operations_private.payment_observations set first_verified_at=statement_timestamp()-($1::text||' seconds')::interval",[seconds]);
     const ctx=await autoContext(db,day,activation),o=ctx.observations[tableId];
-    assert.equal(o.expired,seconds>=1800);
+    assert.equal(o.expired,seconds>=limit);
     const base=view(ctx,day);applyPaymentObservations(base,ctx.observations,ctx.keys);
-    assert.equal(base.tables.find(t=>t.id===tableId).state,seconds>=1800?'idle':'paid');
+    assert.equal(base.tables.find(t=>t.id===tableId).state,seconds>=limit?'idle':'paid');
    }finally{await db.exec('rollback');}
   }
  });

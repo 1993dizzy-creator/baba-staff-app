@@ -397,7 +397,8 @@ export default function TablesPage() {
       {neutralDetailFailure ? <span hidden data-code={detailError?.code} data-stage={detailError?.stage} data-status={detailError?.status} /> : null}
       {detail && !detailFresh && !detailWaiting ? <p role="status" className={detailFailed || presentation.paymentChanged ? styles.muted : styles.srOnly}>{detailFailed ? t.detailRefreshFailed : t.detailRefreshing}</p> : null}
       {cleaningFailure?.kind === "saved_refresh" ? <p role="status" className={styles.muted}>{t.cleanSavedRefresh}</p> : null}
-      {tile?.paymentObservation?.expired && snapshotStatus === "ok" ? <p className={styles.paymentSafety}>{t.automaticallyRetired}</p> : null}
+      {tile?.paymentObservation?.expired && snapshotStatus === "ok" ? <p className={styles.paymentSafety}>{t.automaticallyRetired.replace("{minutes}",
+        String((Date.parse(tile.paymentObservation.expiresAt) - Date.parse(tile.paymentObservation.firstVerifiedAt)) / 60_000))}</p> : null}
       {tile?.merge && snapshotStatus === "ok" ? <p className={styles.paymentSafety}>🔗 {mergeText(tile, snapshotStatus)} · {t.mergedTables}: {[tile.name, ...tile.merge.tables].join(", ")} · {t.mergeSafety}</p> : null}
       {tile ? <section className={styles.reservationStatus} aria-label={home.nextReservation}>
         {nextReservation ? <p><strong>{home.nextReservation}</strong> · <time dateTime={nextReservation.reservedAt}>{clock(nextReservation.reservedAt)}</time>
