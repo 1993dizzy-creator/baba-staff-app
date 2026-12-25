@@ -144,7 +144,9 @@ begin
     insert into reservation_private.pos_run_quarantine values(v_run.id,v_impact);
     return v_result || jsonb_build_object('reservationScopeReady',
       reservation_private.pos_scope_allows(v_impact,'{}','{}'));
-  exception when data_exception or lock_not_available then
+  exception when query_canceled or assert_failure or others then
+    -- OTHERS excludes cancellation and assertion failures. This subtransaction
+    -- rolls back the optional attestation only, including any partial insert.
     return v_result;
   end;
 end $$;
