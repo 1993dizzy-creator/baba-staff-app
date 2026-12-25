@@ -26,13 +26,14 @@ export async function GET() {
 // The only write path for new salary advances: payroll advance adjustment +
 // payroll_payment cash outflow + movement + audit, written atomically by
 // ledger_create_payroll_advance_payment_v1. requestId makes retries idempotent.
+// v2 stands in front of it and holds a payment that may already be recorded from the ledger sheet.
 export async function POST(request: Request) {
   const auth = await requireLedgerActor();
   if (auth.response || !auth.actor) return auth.response;
   const input = parsePayrollAdvanceInput(await request.json().catch(() => null));
   if (!input) return ledgerJson({ ok: false, code: "INVALID_BODY" }, 400);
   try {
-    const { data, error } = await supabaseServer.rpc("ledger_create_payroll_advance_payment_v1", {
+    const args = {
       p_request_id: input.requestId,
       p_user_id: input.userId,
       p_amount: input.amount,
@@ -40,7 +41,12 @@ export async function POST(request: Request) {
       p_from_account_id: input.fromAccountId,
       p_memo: input.memo,
       p_actor_user_id: auth.actor.id,
-    });
+    };
+    const separate = input.separateTransactionIds ?? [];
+    let { data, error } = await supabaseServer.rpc("ledger_create_payroll_advance_payment_v2", { ...args, p_separate_transaction_ids: separate });
+    // v2 and the sheet writer arrive in one migration: without v2 no sheet advance can exist to collide with.
+    if (error?.code === "PGRST202" && !separate.length)
+      ({ data, error } = await supabaseServer.rpc("ledger_create_payroll_advance_payment_v1", args));
     if (error) throw error;
     const result = data as { status?: string };
     // A replayed requestId returns the advance it already created.
