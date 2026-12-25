@@ -16,7 +16,7 @@ async function compare(db, api, months) {
     for (const e of snapshot.employees) for (const c of e.partTimeExtraWork) payroll.set(Number(c.attendanceRecordId), c);
   }
   const sql = (await db.query(`select r.id::int id, r.user_id::int uid, e.state, e.payload->>'bodyKo' body, e.occurred_at at,
-    notification_private.extra_work_minute_rate(r.user_id,r.work_date) rate from public.attendance_records r, lateral notification_private.extra_work_eval(r.id) e order by r.id`)).rows;
+    notification_private.extra_work_candidate(r.id)->>'minuteRateAmount' rate from public.attendance_records r, lateral notification_private.extra_work_eval(r.id) e order by r.id`)).rows;
   const different = [];
   for (const row of sql) {
     const c = payroll.get(row.id);

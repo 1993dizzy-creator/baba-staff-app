@@ -33,7 +33,8 @@ test('extra work decisions on real PostgreSQL', { timeout: 170_000 }, async t =>
     };
     const candidate = async id => {
       const r = (await one('select to_jsonb(r) x from public.attendance_records r where id=$1', [id])).x;
-      const rate = (await one('select notification_private.extra_work_minute_rate($1,$2::date) x', [r.user_id, r.work_date])).x;
+      // The whole hourly rate, divided here like the payroll calculation: a float8 read as text loses digits (extra_float_digits 0).
+      const rate = (await one('select round(notification_private.extra_work_minute_rate($1,$2::date)*60)::int x', [r.user_id, r.work_date])).x / 60;
       return calculatePartTimeExtraWork({ payType: 'hourly', attendanceRecordId: id, userId: r.user_id, businessDate: r.work_date, checkInAt: r.check_in_at, checkOutAt: r.check_out_at,
         contractId: r.user_id, contractRevision: 1, minuteRateAmount: rate, hourlyRateAmount: Math.round(rate * 60), scheduleId: r.user_id, scheduleRevision: 1, scheduleStartTime: '18:00', scheduleEndTime: '23:00',
         storeSettingId: 31, storeSettingRevision: 5, storeOpenTime: '16:00', storeCloseTime: '01:00' });

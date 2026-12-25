@@ -13,11 +13,13 @@ import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION 
 const read = file => readFileSync('supabase/migrations/' + file, 'utf8').replaceAll('\r', '');
 export const EXTRA_WORK_MIGRATION = read('20261224065000_payroll_extra_work_review_notification.sql');
 export const FIRST_ERROR_MIGRATION = read('20261224065500_notification_push_first_error.sql');
+export const PRECISION_MIGRATION = read('20261225111647_extra_work_candidate_rate_precision.sql');
 const firstMonth = read('20261114124930_new_fixed_employee_first_month_proration.sql');
 const settings = read('202607190001_create_store_settings_foundation.sql');
 const fn = name => settings.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\$\\$;`))[0];
 
-export async function extraWorkFixture({ Database, migrate = true } = {}) {
+/** precise: with the 11-B2-SAVE-FIX migration. The database runs with production's extra_float_digits (0). */
+export async function extraWorkFixture({ Database, migrate = true, precise = migrate } = {}) {
   const db = await refineFixture({ Database });
   await db.exec(LEDGER_SOURCE_TABLES.replaceAll('create table public.', 'create table if not exists public.'));
   await db.exec(RETIRE_PENDING_MIGRATION); await db.exec(SHEET_REVIEW_MIGRATION);
@@ -64,6 +66,9 @@ export async function extraWorkFixture({ Database, migrate = true } = {}) {
     '20260912075601_fix_extra_work_decision_rpc_after_schedule', '20261110134802_hourly_level_extra_work_rate']) await db.exec(read(`${name}.sql`));
   await db.exec('alter role service_role bypassrls; grant select on all tables in schema public to service_role; grant update on public.attendance_records to service_role');
   if (migrate) { await db.exec(EXTRA_WORK_MIGRATION); await db.exec(FIRST_ERROR_MIGRATION); }
+  if (precise) await db.exec(PRECISION_MIGRATION);
+  // The database default for every later connection, and this one.
+  await db.exec(`do $$ begin execute format('alter database %I set extra_float_digits = 0',current_database()); end $$; set extra_float_digits = 0`);
   return db;
 }
 
