@@ -111,13 +111,13 @@ test('nothing is saved when another administrator, the record, the contract or t
   const month = seen.month; const real = s.api.hooks;
   real.rpc = async name => { if (name !== 'payroll_admin_set_extra_work_decision_checked_v1') return null; real.rpc = null;
     real.actorId = MASTER; assert.equal((await s.api.post({ month, attendanceRecordId: r, decision: 'rejected', sourceHash: seen.sourceHash })).ok, true); real.actorId = OWNER; return null; };
-  assert.deepEqual([(await s.decide(seen)).code, (await s.decisions(r)).map(d => [d.decision, d.actor, d.active])], ['PAYROLL_EXTRA_WORK_STALE', [['rejected', MASTER, true]]]);
+  assert.deepEqual([await s.decide(seen).then(a => `${a.code} ${a.changed}`), (await s.decisions(r)).map(d => [d.decision, d.actor, d.active])], ['PAYROLL_EXTRA_WORK_STALE true', [['rejected', MASTER, true]]]);
 
   // The record is corrected between the check and the save: refused by the decision RPC itself.
   const r2 = await s.add(302, 45); await s.sync(r2); const seen2 = await s.card(r2);
   real.rpc = async name => { if (name !== 'payroll_admin_set_extra_work_decision_checked_v1') return null; real.rpc = null; await s.extend(r2, 5); return null; };
-  assert.equal((await s.decide(seen2)).http, 409); assert.deepEqual(await s.decisions(r2), []);
-  assert.equal((await s.decide(seen2)).http, 409, 'and by the source hash afterwards');
+  { const refused = await s.decide(seen2); assert.deepEqual([refused.http, refused.changed], [409, true], 'proven by the database'); } assert.deepEqual(await s.decisions(r2), []);
+  { const refused = await s.decide(seen2); assert.deepEqual([refused.http, refused.changed], [409, true], 'and by the source hash afterwards'); }
   // Contract changed under an open card.
   const seen3 = await s.card(r2); await s.db.exec('update public.payroll_contract_versions set revision=revision+1 where user_id=302');
   assert.equal((await s.decide(seen3)).http, 409); assert.deepEqual(await s.decisions(r2), []); assert.deepEqual(await s.state(r2), ['open']);
@@ -165,7 +165,10 @@ test('failed reads and lost answers never look like a success', async () => {
   s.api.hooks.failRead = null;
   const answer = code => { s.api.hooks.rpc = async name => name === 'payroll_admin_set_extra_work_decision_checked_v1' ? { data: null, error: { code, message: 'x' } } : null; };
   answer('PGRST202'); assert.equal((await s.decide(c)).http, 503, 'before the migration is applied');
-  answer('55P03'); assert.equal((await s.decide(c)).http, 409);
+  // 11-B2: rolled back, but nothing proves a changed record: a series must not go on after it.
+  for (const code of ['55P03', '40P01', '40001', '22023', '42501', '55000', '23505', '23514']) {
+    answer(code); const refused = await s.decide(c); assert.deepEqual([refused.http, refused.code, refused.changed], [409, 'PAYROLL_EXTRA_WORK_STALE', false], code);
+  }
   answer('57014'); assert.equal((await s.decide(c)).http, 500, 'unknown outcome is not reported as refused');
   s.api.hooks.rpc = null; assert.deepEqual(await s.decisions(r), []); assert.deepEqual(await s.state(r), ['open']);
   // Saved, but the notification synchronization failed: still a success; the next sweep resolves it.

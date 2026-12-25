@@ -14,7 +14,8 @@ import { isSafeInternalHref, type NotificationItem } from "@/lib/notifications/t
 import { attendanceReviewText } from "@/lib/text/notifications";
 
 type Lang = "ko" | "vi";
-type Loaded<T> = { userKey: string | null; at: number; reviews: T | null };
+/** `items`: the notifications this read was for. A later one about the same record is not covered by it. */
+type Loaded<T> = { userKey: string | null; at: number; reviews: T | null; items: ReadonlySet<number> };
 /** 10E: what differs between the direct decisions; the reading and saving rules below are the same for all. */
 export type ReviewSource<T> = {
   subject: (item: NotificationItem) => number | null;
@@ -53,15 +54,16 @@ export function useDirectReviews<T>(source: ReviewSource<T>, items: Notification
   const load = useCallback(async () => {
     const request = ++requestRef.current;
     const userKey = readCachedUserKey();
+    const asked = pendingRef.current;
     coveredRef.current = new Set(keyRef.current.split(","));
     readingRef.current = true;
     setLoading(true);
-    const reviews = await source.read(lang, pendingRef.current.flatMap((item) => source.subject(item) ?? []));
+    const reviews = await source.read(lang, asked.flatMap((item) => source.subject(item) ?? []));
     // A later read, another user or a closed screen owns the state now.
     if (request !== requestRef.current) return;
     readingRef.current = false;
     setLoading(false);
-    const next = { userKey, at: Date.now(), reviews: readCachedUserKey() === userKey ? reviews : null };
+    const next = { userKey, at: Date.now(), reviews: readCachedUserKey() === userKey ? reviews : null, items: new Set(asked.map((item) => item.id)) };
     loadedRef.current = next;
     setLoaded(next);
   }, [source, lang]);

@@ -293,7 +293,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         description: `${month} · ${vi ? "Lương trước khấu trừ vẫn được tính. Số thuế chưa xác định, không phải 0₫." : "공제 전 급여 산정은 정상입니다. 세액은 0원이 아니라 미확정입니다."}`,
         details: reviewDetails(reviewWork.accountingRows, reviewWork.commonTax) },
     ]} />
-    {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} month={month}
+    {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} userId={extraWorkTarget.userId} month={month}
       ids={extraWorkTarget.ids} request={requestWrite} isCurrent={currentView}
       onClose={({ savedIds, unsettled }) => { setExtraWorkTarget(null); if (savedIds.length > 0 || unsettled) void refresh(); }} />}
     <section style={styles.overviewSection} aria-busy={loading}>

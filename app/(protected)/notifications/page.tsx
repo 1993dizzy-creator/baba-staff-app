@@ -344,12 +344,16 @@ function NotificationHistory() {
     setSelected({ userKey: readCachedUserKey(), item });
   }
 
-  /** Saved cards leave at once; the window itself asks for the badge and the list (the server's own resolution). */
+  /**
+   * The notifications that were open when the window opened leave at once, never a later one about the same record.
+   * The window itself asks for the badge and the list (the server's own resolution).
+   */
   function closeExtraWork({ savedIds, unsettled }: ExtraWorkDialogResult) {
     setExtraWorkGroup(null);
-    const saved = new Set(savedIds);
-    extraWork.settle(items.filter((item) => saved.has(extraWorkSubject(item) ?? 0)).map((item) => item.id), unsettled);
+    extraWork.settle(savedIds.flatMap((id) => extraWorkGroup?.events.get(id) ?? []), unsettled);
   }
+  /** Its own notification is still open on the list as last read: otherwise it ended or cannot be confirmed. */
+  const extraWorkOpen = (id: number) => state === "ready" && items.some((item) => item.id === extraWorkGroup?.events.get(id) && extraWorkSubject(item) === id);
 
   /** The server recorded the confirmation: this card is handled now; the list and the badge are then read again. */
   function onConfirmed(id: number, check: NotificationItem["check"]) {
@@ -463,7 +467,7 @@ function NotificationHistory() {
         </button>
       ) : null}
 
-      {extraWorkGroup ? <ExtraWorkReviewDialog key={extraWorkGroup.key} lang={lang} name={extraWorkGroup.name} month={extraWorkGroup.month}
+      {extraWorkGroup ? <ExtraWorkReviewDialog key={extraWorkGroup.key} lang={lang} name={extraWorkGroup.name} userId={extraWorkGroup.userId} month={extraWorkGroup.month} isOpenEvent={extraWorkOpen}
         ids={extraWorkGroup.reviews.map((review) => review.attendanceRecordId)} initial={extraWorkGroup.reviews} onClose={closeExtraWork} /> : null}
       {selected ? <NotificationDetailDialog key={selected.item.id} lang={lang} tick={summary.tick} userKey={selected.userKey}
         item={reviewSubject(selected.item) !== null ? selected.item : items.find((item) => item.id === selected.item.id) ?? selected.item}

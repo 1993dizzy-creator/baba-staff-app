@@ -16,7 +16,8 @@ const EXTRA_WORK: ReviewSource<ExtraWorkReviews> = {
 };
 export const useExtraWorkReviews = (items: NotificationItem[], tick: number, lang: Lang) => useDirectReviews(EXTRA_WORK, items, tick, lang);
 
-export type ExtraWorkGroup = { key: string; month: string; name: string; reviews: ExtraWorkReview[] };
+/** `events`: the notification of each record when the employee was opened. A later one about the same record is another event. */
+export type ExtraWorkGroup = { key: string; userId: number; month: string; name: string; reviews: ExtraWorkReview[]; events: Map<number, number> };
 
 /**
  * BABA-NOTIFICATION-11-B2: the open extra-work notifications of one payroll month on screen, by employee. Only
@@ -28,7 +29,8 @@ export function ExtraWorkReviewPanel({ items, lang, more, state, onOpen }: {
   state: ReturnType<typeof useExtraWorkReviews>; onOpen: (group: ExtraWorkGroup) => void;
 }) {
   const t = extraWorkDialogText[lang];
-  const loaded = state.loaded?.userKey === readCachedUserKey() ? state.loaded.reviews : null;
+  const read = state.loaded?.userKey === readCachedUserKey() ? state.loaded : null;
+  const loaded = read?.reviews ?? null;
   const groups = new Map<string, ExtraWorkGroup>();
   const nothing: NotificationItem[] = [];
   const unread: NotificationItem[] = [];
@@ -37,13 +39,15 @@ export function ExtraWorkReviewPanel({ items, lang, more, state, onOpen }: {
     const subject = extraWorkSubject(item);
     if (subject === null || seen.has(subject) || state.savedIds.has(item.id)) continue;
     seen.add(subject);
-    // Not read (failed, or a notification that arrived after the read): never shown as "nothing to do".
-    if (!loaded?.asked.has(subject)) { unread.push(item); continue; }
+    // Not read (failed, or a notification that arrived after the read, also about a record read before): never shown
+    // with older values or as "nothing to do".
+    if (!read || !loaded || !loaded.asked.has(subject) || !read.items.has(item.id)) { unread.push(item); continue; }
     const review = loaded.reviews.get(subject);
     if (!review || (review.status !== "review_required" && review.status !== "stale")) { nothing.push(item); continue; }
     const key = `${review.userId}:${review.month}`;
-    const group = groups.get(key) ?? { key, month: review.month, name: review.name, reviews: [] };
+    const group: ExtraWorkGroup = groups.get(key) ?? { key, userId: review.userId, month: review.month, name: review.name, reviews: [], events: new Map() };
     group.reviews.push(review);
+    group.events.set(subject, item.id);
     groups.set(key, group);
   }
   const rows = [...groups.values()].map(({ key, name, reviews }) => {

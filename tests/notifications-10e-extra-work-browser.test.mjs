@@ -112,7 +112,7 @@ test('decide once with the seen values; success only after the answer; refusal, 
     await act(12, t.reject).click();
     assert.deepEqual((await urls(page, 'POST'))[1].expected, { decisionId: 7 });
     // Another administrator or a corrected record: the new values, a new choice.
-    await reply(page, API, { ok: false, code: 'PAYROLL_EXTRA_WORK_STALE' }, { method: 'POST', status: 409 });
+    await reply(page, API, { ok: false, code: 'PAYROLL_EXTRA_WORK_STALE', changed: true }, { method: 'POST', status: 409 });
     await reply(page, API, { ok: true, reviews: [review(11, { status: 'approved', decisionId: 8 }), review(12, { candidateMinutes: 55 })] });
     await row(page, 12).getByText(t.changed).waitFor();
     assert.ok((await row(page, 12).innerText()).includes('55분'));

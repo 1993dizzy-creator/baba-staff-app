@@ -13,8 +13,8 @@ const MAX_RECORDS = 100;
 
 export type { ExtraWorkReview };
 export type ExtraWorkRequest = (url: string, init: RequestInit) => Promise<Response>;
-/** `code`: the server's reason of a refusal, so a series can tell a changed record from a reason to stop. */
-export type ExtraWorkOutcome = Exclude<ReviewOutcome, { kind: "refused" }> | { kind: "refused"; message: string | null; code: string | null };
+/** `changed`: the server proved that the record or its decision is another one now; any other refusal is a reason to stop. */
+export type ExtraWorkOutcome = Exclude<ReviewOutcome, { kind: "refused" }> | { kind: "refused"; message: string | null; changed: boolean };
 /** `asked`: a card outside it was not read (unknown); a card inside it without a review has nothing left to decide. */
 export type ExtraWorkReviews = { asked: ReadonlySet<number>; reviews: Map<number, ExtraWorkReview> };
 
@@ -53,14 +53,14 @@ export async function decideExtraWork(review: ExtraWorkReview, decision: "approv
     const json = await response.json();
     if (response.ok && json?.ok === true) return { kind: "saved" };
     // These answers prove that nothing was saved; any other failure may have saved it.
-    const code = json?.ok === false && typeof json.code === "string" ? json.code : null;
-    switch (code) {
-      case "PAYROLL_EXTRA_WORK_STALE": return { kind: "refused", message: t.changed, code };
-      case "PAYROLL_EXTRA_WORK_UNAVAILABLE": return { kind: "refused", message: t.unavailable, code };
-      case "PAYROLL_EMPLOYEE_ALREADY_PAID": return { kind: "refused", message: t.paid, code };
-      case "FORBIDDEN": return { kind: "refused", message: t.forbidden, code };
+    switch (json?.ok === false ? json.code : null) {
+      case "PAYROLL_EXTRA_WORK_STALE": return json.changed === true
+        ? { kind: "refused", message: t.changed, changed: true } : { kind: "refused", message: t.unavailable, changed: false };
+      case "PAYROLL_EXTRA_WORK_UNAVAILABLE": return { kind: "refused", message: t.unavailable, changed: false };
+      case "PAYROLL_EMPLOYEE_ALREADY_PAID": return { kind: "refused", message: t.paid, changed: false };
+      case "FORBIDDEN": return { kind: "refused", message: t.forbidden, changed: false };
     }
-    return response.status >= 400 && response.status < 500 && json?.ok === false ? { kind: "refused", message: null, code } : { kind: "unknown" };
+    return response.status >= 400 && response.status < 500 && json?.ok === false ? { kind: "refused", message: null, changed: false } : { kind: "unknown" };
   } catch {
     return { kind: "unknown" };
   }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import LoadingState from "@/components/LoadingState";
 import PayrollModal from "@/components/payroll/PayrollModal";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
@@ -29,24 +29,34 @@ const byDate = (a: Row, b: Row) => a.review.businessDate.localeCompare(b.review.
  * Every decision goes through the existing checked writer with the values shown here (source hash and active
  * decision), one request at a time. Only "saved" and "changed" let the next one start: after a paid lock, a
  * refusal, a server failure or a lost answer nothing more is sent, and nothing is ever sent again by itself.
- * The payroll month and the notification list are read again by the caller once, when the window closes.
+ * Only a record of this employee and month, among the given ids and returned by the last completed read, is shown
+ * and can be sent. The payroll month and the notification list are read again by the caller once, on closing.
  */
-export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial = null, request, isCurrent, onClose }: {
-  lang: "ko" | "vi"; name: string; month: string; ids: readonly number[];
+export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, initial = null, request, isCurrent, isOpenEvent, onClose }: {
+  lang: "ko" | "vi"; name: string; userId: number; month: string; ids: readonly number[];
   /** Values already read by the caller; otherwise one read when the window opens. */
   initial?: readonly ExtraWorkReview[] | null;
   /** Sends one decision (the payroll page counts its month's writes here). */
   request?: ExtraWorkRequest;
   /** False once the caller shows another month or account: nothing more is sent. */
   isCurrent?: () => boolean;
+  /**
+   * Notification center: the notification this record was opened from is still open. One that ended (also by the
+   * decision made here) takes no further decision in this window; a new one is opened from the list.
+   */
+  isOpenEvent?: (attendanceRecordId: number) => boolean;
   onClose: (result: ExtraWorkDialogResult) => void;
 }) {
   const t = extraWorkDialogText[lang];
   const [asked] = useState(() => [...ids]);
+  const mine = useCallback((review: ExtraWorkReview | undefined): review is ExtraWorkReview =>
+    review !== undefined && review.userId === userId && review.month === month && asked.includes(review.attendanceRecordId), [asked, month, userId]);
   const [userKey] = useState(readCachedUserKey);
-  const [rows, setRows] = useState<Row[] | null>(() => initial ? initial.map((review) => toRow(review)).sort(byDate) : null);
+  const [rows, setRows] = useState<Row[] | null>(() => initial ? initial.filter(mine).map((review) => toRow(review)).sort(byDate) : null);
   const [reading, setReading] = useState(initial === null);
   const [readFailed, setReadFailed] = useState(false);
+  /** Records decided here from a notification: that notification is done, whatever the record becomes later. */
+  const [handled, setHandled] = useState<ReadonlySet<number>>(new Set());
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
   const [confirming, setConfirming] = useState<Decision | null>(null);
   const [outcomes, setOutcomes] = useState<ReadonlyMap<number, Outcome>>(new Map());
@@ -59,32 +69,37 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
   const savedIds = useRef(new Set<number>());
   const sent = useRef(false);
   const unsettled = useRef(false);
+  /** The last read completed. */
+  const confirmed = useRef(initial !== null);
   const isCurrentRef = useRef(isCurrent);
-  useEffect(() => { isCurrentRef.current = isCurrent; }, [isCurrent]);
+  const isOpenEventRef = useRef(isOpenEvent);
+  useEffect(() => { isCurrentRef.current = isCurrent; isOpenEventRef.current = isOpenEvent; }, [isCurrent, isOpenEvent]);
   const current = useCallback(() => alive.current && readCachedUserKey() === userKey && isCurrentRef.current?.() !== false, [userKey]);
 
   const load = useCallback(() => {
     const seq = ++readSeq.current;
+    confirmed.current = false;
     return readExtraWorkReviews(asked).then((result) => {
       if (seq !== readSeq.current || !current()) return;
       setReading(false);
       if (!result) { setReadFailed(true); return; }
+      confirmed.current = true;
       setSelected(new Set());
       setConfirming(null);
       // The caller still counts a record that needs no decision any more: it reads again when the window closes.
-      if (asked.some((id) => { const review = result.reviews.get(id); return !review || !undecided(toRow(review)); })) unsettled.current = true;
-      // A row already on screen keeps its place and its last values when the server no longer returns it.
+      if (asked.some((id) => { const review = result.reviews.get(id); return !mine(review) || !undecided(toRow(review)); })) unsettled.current = true;
+      // A row already on screen keeps its place and its last values when the record is no longer this employee's.
       setRows((previous) => {
         const known = new Map((previous ?? []).map((row) => [row.review.attendanceRecordId, row]));
         return asked.flatMap((id) => {
           const review = result.reviews.get(id);
-          if (review && review.month === month) return [toRow(review)];
+          if (mine(review)) return [toRow(review)];
           const old = known.get(id);
           return old ? [{ ...old, gone: old.decided === null }] : [];
         }).sort(byDate);
       });
     });
-  }, [asked, current, month]);
+  }, [asked, current, mine]);
   const read = async () => { setReading(true); setReadFailed(false); await load(); };
 
   const readAtOpen = useRef(initial === null);
@@ -111,15 +126,17 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
     let ended = false;
     for (const { review } of targets) {
       const id = review.attendanceRecordId;
-      if (ended || stop.current || !current()) { results.set(id, { kind: "skipped", text: null }); continue; }
+      const allowed = confirmed.current && mine(review) && isOpenEventRef.current?.(id) !== false;
+      if (ended || stop.current || !current() || !allowed) { results.set(id, { kind: "skipped", text: null }); continue; }
       sent.current = true;
       const outcome = await decideExtraWork(review, decision, lang, request);
       if (outcome.kind === "saved") {
         savedIds.current.add(id);
+        if (isOpenEvent && alive.current) setHandled((previous) => new Set(previous).add(id));
         results.set(id, { kind: "saved", text: null });
       } else {
         unsettled.current = true;
-        const changed = outcome.kind === "refused" && outcome.code === "PAYROLL_EXTRA_WORK_STALE";
+        const changed = outcome.kind === "refused" && outcome.changed;
         results.set(id, outcome.kind === "unknown" ? { kind: "unknown", text: t.unknown }
           : { kind: changed ? "review" : "failed", text: outcome.message ?? t.refused });
         ended = !changed;
@@ -146,8 +163,11 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
   }
 
   const close = () => { if (!busy.current) onClose({ savedIds: [...savedIds.current], unsettled: unsettled.current }); };
-  const open = useMemo(() => rows?.filter(undecided) ?? [], [rows]);
+  const eventOver = (id: number) => isOpenEvent !== undefined && (handled.has(id) || !isOpenEvent(id));
+  const open = rows?.filter((row) => undecided(row) && !eventOver(row.review.attendanceRecordId)) ?? [];
   const chosen = open.filter((row) => selected.has(row.review.attendanceRecordId));
+  // Nothing left of the selection (its notifications ended meanwhile): no question to answer.
+  const asking = chosen.length > 0 ? confirming : null;
   const locked = progress !== null || reading || readFailed;
   const stale = open.filter((row) => row.review.status === "stale").length;
   const schedule = ({ scheduleStartTime, scheduleEndTime, scheduledMinutes }: ExtraWorkReview) =>
@@ -165,12 +185,12 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
   const footer = progress ? <div style={styles.bar}>
     <span role="status" style={styles.totals}>{stopping ? t.stopping : t.progress(progress.done, progress.total)}</span>
     {progress.total > 1 ? <button type="button" style={styles.plain} disabled={stopping} onClick={() => { stop.current = true; setStopping(true); }}>{t.stop}</button> : null}
-  </div> : confirming ? <div data-extra-work-confirm style={styles.footer}>
-    <div role="alert" style={styles.totals}><div>{t.confirm[confirming](chosen.length)}</div>
+  </div> : asking ? <div data-extra-work-confirm style={styles.footer}>
+    <div role="alert" style={styles.totals}><div>{t.confirm[asking](chosen.length)}</div>
       <div style={styles.muted}>{name} · {month}</div><div>{totals}</div></div>
     <div style={styles.pair}>
       <button type="button" autoFocus style={{ ...styles.big, ...styles.plainTone }} onClick={() => setConfirming(null)}>{t.back}</button>
-      <button type="button" style={{ ...styles.big, ...tone(confirming, false) }} onClick={() => void run(chosen, confirming)}>{t.confirmRun[confirming]}</button>
+      <button type="button" style={{ ...styles.big, ...tone(asking, false) }} onClick={() => void run(chosen, asking)}>{t.confirmRun[asking]}</button>
     </div>
   </div> : open.length > 0 ? <div style={styles.footer}>
     <div style={styles.bar}>
@@ -210,8 +230,9 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
       const { review } = row;
       const id = review.attendanceRecordId;
       const outcome = outcomes.get(id);
-      const can = undecided(row);
-      const off = locked || confirming !== null;
+      const over = undecided(row) && eventOver(id);
+      const can = undecided(row) && !over;
+      const off = locked || asking !== null;
       const date = day(review.businessDate);
       const early = review.candidateMinutes > review.afterScheduleMinutes;
       const excluded = review.excludedBeforeOpenMinutes + review.excludedAfterCloseMinutes;
@@ -245,7 +266,7 @@ export default function ExtraWorkReviewDialog({ lang, name, month, ids, initial 
             const label = decision === "approved" ? t.approve : t.reject;
             return <button key={decision} type="button" aria-label={`${date} ${label}`} style={{ ...styles.small, ...tone(decision, off) }} disabled={off} onClick={() => void run([row], decision)}>{label}</button>;
           })}</div> : <strong style={{ ...styles.state, color: row.decided === "approved" ? "#166534" : row.decided === "rejected" ? "#991b1b" : "#64748b" }}>
-            {row.decided ? t.decided[row.decided] : row.gone ? t.gone : t.paid}</strong>}
+            {row.decided ? t.decided[row.decided] : over ? t.ended : row.gone ? t.gone : t.paid}</strong>}
         </div>
       </li>;
     })}</ul> : null}

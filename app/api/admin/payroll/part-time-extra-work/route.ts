@@ -44,6 +44,12 @@ const decisionArgs = (month: string, candidate: PartTimeExtraWorkCandidate, deci
 });
 
 /**
+ * Nothing was saved. `changed`: proven by the record, its source hash or its active decision, so a series may go on
+ * with the next record. False: only rolled back (lock timeout, deadlock, serialization, another refusal).
+ */
+const notSaved = (changed: boolean) => payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE", changed }, 409);
+
+/**
  * 10E: a decision made on a notification card. The card's source hash and its active decision (none, or the one
  * that went stale) must still be the current ones: compared here on a fresh calculation of that one employee,
  * then again by the database under the payroll locks. Any difference or failed read saves nothing.
@@ -54,7 +60,7 @@ async function decideFromCard(input: { month: string; attendanceRecordId: number
   let candidate: PartTimeExtraWorkCandidate | undefined;
   try {
     const [record] = await readExtraWorkRecords([attendanceRecordId]);
-    if (!record || record.month !== month) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    if (!record || record.month !== month) return notSaved(true);
     candidate = (await loadExtraWorkOfUsers(month, [record.userId]))
       .find((row) => Number(row.candidate.attendanceRecordId) === attendanceRecordId)?.candidate;
   } catch {
@@ -62,7 +68,7 @@ async function decideFromCard(input: { month: string; attendanceRecordId: number
   }
   if (!candidate || candidate.sourceHash !== input.sourceHash || (candidate.decision?.id ?? null) !== expectedDecisionId
     || (candidate.status !== "review_required" && candidate.status !== "stale")) {
-    return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    return notSaved(true);
   }
   const { data, error } = await supabaseServer.rpc("payroll_admin_set_extra_work_decision_checked_v1", {
     ...decisionArgs(month, candidate, input.decision, input.reason, input.actorId), p_expected_decision_id: expectedDecisionId,
@@ -71,11 +77,11 @@ async function decideFromCard(input: { month: string; attendanceRecordId: number
     if (error.message.includes("PAID")) return payrollJson({ ok: false, code: "PAYROLL_EMPLOYEE_ALREADY_PAID" }, 409);
     if (error.message.includes("FORBIDDEN")) return payrollJson({ ok: false, code: "FORBIDDEN" }, 403);
     if (FUNCTION_MISSING.has(error.code ?? "")) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_UNAVAILABLE" }, 503);
-    if (ROLLED_BACK.has(error.code ?? "")) return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+    if (ROLLED_BACK.has(error.code ?? "")) return notSaved(error.message.includes("PAYROLL_EXTRA_WORK_STALE_SOURCE"));
     // No proof either way (timeout, lost connection): the card says so and reads the current state.
     return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
   }
-  if (data?.status === "changed") return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_STALE" }, 409);
+  if (data?.status === "changed") return notSaved(true);
   if (data?.status !== "created") return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
   await syncWorkSubject(EXTRA_WORK_NOTIFICATION_TYPE, attendanceRecordId);
   scheduleWorkNotificationSweep({ group: "extraWork" });

@@ -52,7 +52,7 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
   await page.evaluate(({ lang, path, items, data, hold, readFails }) => {
     localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
     window.qa.lang = lang; window.qa.pathname = path; window.qa.query = 'month=2026-12'; window.qa.router.push = () => {};
-    const srv = window.srv = { records: data, items, log: [], active: 0, peak: 0, script: {}, readFails, held: [], hold, next: 900 };
+    const srv = window.srv = { records: data, items, denied: false, log: [], active: 0, peak: 0, script: {}, readFails, held: [], hold, next: 900 };
     const json = (body, status = 200) => Response.json(body, { status });
     const overview = (month) => ({ ok: true, month, future: false, monthClosed: false, paymentBatch: null, employees: month !== '2026-12' ? [] : [...new Set(srv.records.map((r) => r.userId))].map((userId) => {
       const own = srv.records.filter((r) => r.userId === userId);
@@ -65,11 +65,12 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
       srv.log.push({ url, method, body });
       if (url.startsWith('/api/admin/payroll/overview')) return json(overview(url.slice(-7)));
       if (url === '/api/notifications/summary') return json({ ok: true, available: true, unreadCount: 0, openCount: srv.items.length });
+      if (url.startsWith('/api/notifications?') && srv.denied) return json({ ok: false }, 403);
       if (url.startsWith('/api/notifications?')) return json({ ok: true, available: true, items: srv.items, nextBeforeId: null });
       if (method === 'GET') {
         if (srv.readFails > 0) { srv.readFails -= 1; return json({ ok: false }, 500); }
         const ids = new URL(url, location.origin).searchParams.get('attendanceIds').split(',').map(Number);
-        return json({ ok: true, reviews: srv.records.filter((r) => ids.includes(r.attendanceRecordId)) });
+        return json({ ok: true, reviews: srv.records.filter((r) => ids.includes(r.attendanceRecordId) || srv.extra === r.attendanceRecordId) });
       }
       srv.active += 1; srv.peak = Math.max(srv.peak, srv.active);
       try {
@@ -78,8 +79,11 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
         const script = srv.script[body.attendanceRecordId]; delete srv.script[body.attendanceRecordId];
         if (script === 'changed') Object.assign(record, { sourceHash: 'b'.repeat(64), candidateMinutes: 55 });
         if (script === 'paid') return json({ ok: false, code: 'PAYROLL_EMPLOYEE_ALREADY_PAID' }, 409);
+        // Lock timeout, deadlock or serialization: rolled back, but nothing proves another value.
+        if (script === 'locked') return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE', changed: false }, 409);
+        if (script === 'old server') return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE' }, 409);
         if (script === 'unavailable') return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_UNAVAILABLE' }, 503);
-        if (record.sourceHash !== body.sourceHash || record.decisionId !== body.expected.decisionId) return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE' }, 409);
+        if (record.sourceHash !== body.sourceHash || record.decisionId !== body.expected.decisionId) return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE', changed: true }, 409);
         Object.assign(record, { status: body.decision, previousDecision: body.decision, decisionId: srv.next++ });
         srv.items = srv.items.filter((item) => item.subjectId !== String(record.attendanceRecordId));
         if (script === 'lost') throw new TypeError('network');
@@ -217,6 +221,14 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     await row(page, 404).getByText(t.decided.approved).waitFor();
     assert.equal((await counts(page)).posts, 2);
 
+    // Rolled back without proof of a change: the series ends, nothing more is sent.
+    for (const script of ['locked', 'old server']) {
+      assert.equal(await all({ 404: script }), `${t.outcome.saved} 1 · ${t.outcome.failed} 1 · ${t.outcome.skipped} 4`, script);
+      await ready(404);
+      assert.ok((await row(page, 404).innerText()).includes(t.unavailable));
+      assert.equal((await counts(page)).posts, 2, script);
+    }
+
     // The read after it fails: nothing can be decided until it works.
     assert.equal(await all({ 405: 'unavailable' }, { readFails: 1 }), `${t.outcome.failed} 1 · ${t.outcome.skipped} 5`);
     await dialog(page).getByText(t.readAgain).waitFor();
@@ -320,11 +332,17 @@ test('notification center: a changed record and a failed read stay open; the win
     await page.evaluate(() => { window.srv.script[401] = 'changed'; });
     await button(page, '12.01 거절').click();
     assert.equal(await result(page), `${t.outcome.review} 1`);
-    // Resolved elsewhere meanwhile: the list is empty, the window and its result are still there.
-    await page.evaluate(() => { window.saved = window.srv.items; window.srv.items = []; document.querySelector('[data-refresh]').click(); });
+    // Resolved elsewhere meanwhile: the window and its result are still there, but nothing can be sent.
+    const refresh = () => page.evaluate(() => document.querySelector('[data-refresh]').click());
+    await page.evaluate(() => { window.saved = window.srv.items; window.srv.items = []; });
+    await refresh();
     await page.locator('[data-notification-id]').waitFor({ state: 'detached' });
     assert.equal(await dialog(page).count(), 1);
+    assert.ok((await row(page, 401).innerText()).includes(t.ended));
+    assert.equal(await dialog(page).getByRole('checkbox').count(), 0);
+    // The same notification is on the list again (a failed or partial read before).
     await page.evaluate(() => { window.srv.items = window.saved; });
+    await refresh();
     await button(page, '12.01 거절').click();
     await row(page, 401).getByText(t.decided.rejected).waitFor();
     await page.keyboard.press('Escape');
@@ -336,5 +354,117 @@ test('notification center: a changed record and a failed read stay open; the win
     assert.ok((await page.locator('[data-extra-work-review]').innerText()).includes('Sơn · 26-12-02'), 'the stored text stays readable');
     await page.getByRole('button', { name: t.retry, exact: true }).click();
     await page.locator('[data-extra-work-employees]').waitFor();
+  } finally { await fixture.close(); }
+});
+
+test('payroll: a record that moved to another employee or month, or was not asked for, is neither shown nor sent', options, async () => {
+  const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const move = (id, change) => page.evaluate(([id, change]) => Object.assign(window.srv.records.find((r) => r.attendanceRecordId === id), change), [id, change]);
+  const shown = () => page.locator('[data-extra-work-row]').evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.extraWorkRow)));
+  try {
+    await start(page, { data: [...records(4, 'Sơn', 4), ...records(5, 'Nhon', 1)] });
+    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: '추가근무 확인 필요' });
+    await banner.locator('.toggle').click();
+    // Between the month read and the window: one record is another employee's, one is in another month; the answer also holds a record nobody asked for.
+    await move(403, { userId: 5, name: 'Nhon' }); await move(402, { month: '2026-11' });
+    await page.evaluate(() => { window.srv.extra = 500; });
+    await banner.getByRole('button', { name: /^Sơn/ }).click();
+    await row(page, 401).waitFor();
+    assert.deepEqual(await shown(), [401, 400]);
+    assert.ok(!(await dialog(page).innerText()).includes('Nhon'));
+    await dialog(page).getByText(t.unread(2)).waitFor();
+    // While it is open: the next read says 400 is another employee's. Its row keeps the old values and takes no decision.
+    await page.evaluate(() => { window.srv.script[401] = 'changed'; });
+    await move(400, { userId: 5, name: 'Nhon', candidateMinutes: 99 });
+    await button(page, '12.03 승인').click();
+    await row(page, 400).getByText(t.gone).waitFor();
+    assert.ok((await row(page, 400).innerText()).includes('+45분'));
+    assert.equal(await row(page, 400).getByRole('button').count() + await row(page, 400).getByRole('checkbox').count(), 0);
+    await dialog(page).getByRole('checkbox', { name: t.selectAll }).check();
+    await button(page, t.approveSelected).click();
+    await button(page, t.confirmRun.approved).click();
+    await row(page, 401).getByText(t.decided.approved).waitFor();
+    assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body.attendanceRecordId), [401, 401]);
+    // The month is read again on closing, so the banner no longer counts the moved records for this employee.
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.srv.log.filter((r) => r.url.includes('/overview')).length === 2);
+  } finally { await fixture.close(); }
+});
+
+test('notification center: a new notification about a decided record is new work, never hidden or decided as the old one', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  // The attendance changes after the decision: the server opens another notification for the same record.
+  const recur = () => page.evaluate((item) => {
+    const record = window.srv.records.find((r) => r.attendanceRecordId === 401);
+    Object.assign(record, { status: 'stale', sourceHash: 'c'.repeat(64), candidateMinutes: 50 });
+    window.srv.items = [item, ...window.srv.items];
+  }, notification(records(4, 'Sơn', 2)[1], 2000));
+  const begin = async () => {
+    const data = records(4, 'Sơn', 2);
+    await start(page, { path: '/notifications', data, items: data.map((r, i) => notification(r, 1000 - i)) });
+    await page.locator('[data-extra-work-employees] button').click();
+    await button(page, '12.01 승인').click();
+    await row(page, 401).getByText(t.decided.approved).waitFor();
+    await recur();
+  };
+  const reopened = async () => {
+    await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1 · ${t.stale} 1`).waitFor();
+    await page.locator('[data-extra-work-employees] button:enabled').click();
+    assert.ok((await row(page, 401).innerText()).includes('+50분'), 'the current values, not those of the first decision');
+    await button(page, '12.01 거절').click();
+    await row(page, 401).getByText(t.decided.rejected).waitFor();
+    const last = (await log(page, API, 'POST')).at(-1).body;
+    assert.deepEqual([last.attendanceRecordId, last.sourceHash, last.expected.decisionId], [401, 'c'.repeat(64), 900]);
+  };
+  try {
+    // It arrives with the list read on closing.
+    await begin();
+    await page.keyboard.press('Escape');
+    await reopened();
+
+    // It arrives while the window is open, and the window reads the record again.
+    await begin();
+    await page.evaluate(() => document.querySelector('[data-refresh]').click());
+    await page.locator('[data-notification-id="2000"]').waitFor();
+    await page.evaluate(() => { window.srv.script[400] = 'changed'; });
+    await button(page, '12.02 승인').click();
+    await row(page, 401).getByText(t.ended).waitFor();
+    assert.equal(await row(page, 401).getByRole('button').count() + await row(page, 401).getByRole('checkbox').count(), 0);
+    await page.keyboard.press('Escape');
+    await reopened();
+  } finally { await fixture.close(); }
+});
+
+test('notification center: ended notifications and a lost permission stop a running series', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const begin = async () => {
+    const data = records(4, 'Sơn', 4);
+    await start(page, { path: '/notifications', data, items: data.map((r, i) => notification(r, 1000 - i)), hold: true });
+    await page.locator('[data-extra-work-employees] button').click();
+    await dialog(page).getByRole('checkbox', { name: t.selectAll }).check();
+    await button(page, t.approveSelected).click();
+    await button(page, t.confirmRun.approved).click();
+    await page.waitForFunction(() => window.srv.held.length === 1);
+  };
+  const refresh = () => page.evaluate(() => document.querySelector('[data-refresh]').click());
+  const release = () => page.evaluate(() => { window.srv.hold = false; window.srv.held.shift()(); });
+  try {
+    // Order: 403, 402, 401, 400. The notifications of 402 and 401 end while 403 is on its way.
+    await begin();
+    await page.evaluate(() => { window.srv.items = window.srv.items.filter((item) => !['401', '402'].includes(item.subjectId)); });
+    await refresh();
+    await page.waitForFunction(() => document.querySelector('[data-notification-detail]').textContent.includes('2건'));
+    await release();
+    assert.equal(await result(page), `${t.outcome.saved} 2 · ${t.outcome.skipped} 2`);
+    assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body.attendanceRecordId), [403, 400]);
+    assert.ok((await row(page, 402).innerText()).includes(t.ended));
+
+    await begin();
+    await page.evaluate(() => { window.srv.denied = true; });
+    await refresh();
+    await dialog(page).waitFor({ state: 'detached' });
+    await release();
+    await page.waitForTimeout(100);
+    assert.equal((await counts(page)).posts, 1, 'nothing more without permission');
   } finally { await fixture.close(); }
 });
