@@ -14,6 +14,7 @@ import ReservationInbox from "@/components/reservations/ReservationInbox";
 import { reservationRequest, ReservationRequestError, errorText } from "@/components/reservations/client";
 import styles from "@/components/reservations/reservations.module.css";
 import { useTablesReadContext } from "../TablesReadProvider";
+import tableStyles from "../tables.module.css";
 
 type Modal = { kind: "detail"; id: number; partial?: boolean; review?: ReservationTableReview } | { kind: "form"; existing?: Reservation };
 export default function ReservationsPage() {
@@ -31,15 +32,18 @@ function ReservationsContent() {
   const [status, setStatus] = useState("");
   const [data, setData] = useState<ReservationList | null>(null);
   const [modal, setModal] = useState<Modal | null>(null);
-  const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [settledKey, setSettledKey] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
   const request = useRef<AbortController | null>(null), lock = useRef(false);
   const calendarWindow = monthWindow(month);
+  const requestKey = `${tab}:${month}:${status}`;
+  const loading = settledKey !== requestKey;
   const unauthorized = useCallback(() => { setData(null); setModal(null); router.replace("/login"); }, [router]);
   const load = useCallback(async (force = true) => {
     if (scope === null) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError("");
+    setSettledKey(null); setError("");
     try {
       const range = tab === "schedule" ? monthWindow(month) : null;
       const query = range ? `?from=${range.from}&to=${range.to}&status=${status}` : "";
@@ -50,8 +54,8 @@ function ReservationsContent() {
       if (controller.signal.aborted) return;
       if (e instanceof ReservationRequestError && e.status === 401) unauthorized();
       else { setData(null); setModal(null); setError(errorText(e, t)); }
-    } finally { if (!controller.signal.aborted) setLoading(false); }
-  }, [tab, month, status, t, unauthorized, readReservations, scope]);
+    } finally { if (!controller.signal.aborted) setSettledKey(requestKey); }
+  }, [tab, month, status, requestKey, t, unauthorized, readReservations, scope]);
   useEffect(() => {
     void load(false); const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 60000);
     return () => { request.current?.abort(); clearInterval(timer); };
@@ -108,10 +112,12 @@ function ReservationsContent() {
       <p id="reservation-guest-count" className={styles.srOnly}>{t.activeGuests}</p>
     </> : null}
     {error ? <p role="alert" className={styles.error}>{error} <button disabled={loading} onClick={() => void load()}>{t.retry}</button></p> : null}
-    {loading ? <p role="status">{t.loading}</p> : null}
+    {loading && (tab !== "inbox" || !data) ? <div role="status" className={tableStyles.loadingCard}>
+      <span className={tableStyles.spinner} aria-hidden="true" /><span>{t.loading}</span>
+    </div> : null}
     {expiredToday && !loading && !error ? <p role="status">{tablesHomeText[lang].reservationsStale}</p> : null}
     {currentData?.truncated ? <p className={styles.notice}>{t.limited}</p> : null}
-    {tab === "inbox" && data ? <ReservationInbox key={lang} t={t} lang={lang} today={today} allowed={data.permissions.inbox} refreshKey={refreshKey}
+    {tab === "inbox" && data ? <ReservationInbox key={lang} t={t} lang={lang} today={today} allowed={data.permissions.inbox} refreshKey={refreshKey} parentLoading={loading}
       canRegister={data.permissions.manage} tables={data.tables} onSaved={saved} onReservation={select} onUnauthorized={unauthorized} /> : <>
       {tab === "schedule" ? <section className={styles.schedule}>
         <div className={styles.filters}><label>{t.date}<input type="month" value={month} onChange={e => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { setMonth(e.target.value); setDay(null); } }} /></label>
@@ -124,7 +130,7 @@ function ReservationsContent() {
           {calendarWindow.days.map(date => {
             const items = allItems.filter(r => r.businessDate === date);
             return <button key={date} className={styles.day} data-outside={!date.startsWith(month)} aria-pressed={day === date}
-              aria-label={`${date} · ${items.length} ${t.total}`} onClick={() => setDay(date)}><span>{Number(date.slice(8))}</span>
+              aria-label={currentData ? `${date} · ${items.length} ${t.total}` : date} onClick={() => setDay(date)}><span>{Number(date.slice(8))}</span>
               {items.length ? <strong>{items.length}</strong> : null}</button>;
           })}</div>{day ? <div className={styles.daySelection}><strong>{day} · {t.businessDay}</strong><button onClick={() => setDay(null)}>{t.clearDay}</button></div> : null}</> : null}
       </section> : null}

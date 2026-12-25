@@ -232,6 +232,73 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       }
       await page.close();
     });
+    await t.test('reservation tabs show one table spinner until their pending list is ready', async () => {
+      for (const lang of ['ko','vi']) {
+        const page=await session(lang,'leader',lang==='ko'?320:1280),copy=reservationText[lang];
+        const endpoint='/api/tables/reservations';
+        const model=await (await page.request.get(origin+endpoint)).json();
+        const spinner=page.getByRole('status').filter({hasText:copy.loading});
+        const noEmpty=async()=>{
+          assert.equal(await page.getByText(copy.todayEmpty,{exact:true}).count(),0);
+          assert.equal(await page.getByText(copy.empty,{exact:true}).count(),0);
+          assert.equal(await page.getByText(copy.inboxEmpty,{exact:false}).count(),0);
+        };
+        await page.getByRole('button',{name:copy.detail+' #'+sample.id,exact:true}).waitFor();
+        let releaseToday, releaseInbox, releaseSchedule;
+        const todayGate=new Promise(resolve=>{releaseToday=resolve;});
+        const inboxGate=new Promise(resolve=>{releaseInbox=resolve;});
+        const scheduleGate=new Promise(resolve=>{releaseSchedule=resolve;});
+        await page.route('**/api/tables/reservations**', async route=>{
+          const url=new URL(route.request().url());
+          if(url.pathname===endpoint+'/inbox') {
+            await inboxGate;
+            return route.fulfill({status:200,json:{ok:true,items:[],truncated:false}});
+          }
+          if(url.pathname!==endpoint) return route.continue();
+          if(url.searchParams.has('from')) await scheduleGate;
+          else await todayGate;
+          return route.fulfill({status:200,json:{...model,items:[]}});
+        });
+        try {
+          const todayRequest=page.waitForRequest(r=>new URL(r.url()).pathname===endpoint);
+          await page.getByRole('button',{name:copy.refresh,exact:true}).click();
+          await todayRequest;
+          await spinner.waitFor();
+          assert.equal(await spinner.count(),1);
+          await noEmpty();
+          const inboxRequest=page.waitForRequest(r=>new URL(r.url()).pathname===endpoint+'/inbox');
+          await page.getByRole('button',{name:copy.inbox,exact:true}).click();
+          await inboxRequest;
+          await spinner.waitFor();
+          assert.equal(await spinner.count(),1);
+          await noEmpty();
+          const todayResponse=page.waitForResponse(r=>new URL(r.url()).pathname===endpoint);
+          releaseToday();
+          await todayResponse;
+          await spinner.waitFor();
+          assert.equal(await spinner.count(),1);
+          assert.equal(await spinner.locator('[aria-hidden=true]').evaluate(el=>getComputedStyle(el).animationDuration),'0.8s');
+          await noEmpty();
+          releaseInbox();
+          await page.getByText(copy.inboxEmpty,{exact:true}).waitFor();
+          assert.equal(await spinner.count(),0);
+
+          const scheduleRequest=page.waitForRequest(r=>new URL(r.url()).searchParams.has('from'));
+          await page.getByRole('button',{name:copy.schedule,exact:true}).click();
+          await scheduleRequest;
+          await spinner.waitFor();
+          assert.equal(await spinner.count(),1);
+          await noEmpty();
+          await page.screenshot({path:path.join(work,`${lang}-schedule-loading.png`)});
+          releaseSchedule();
+          await page.getByText(copy.empty,{exact:true}).waitFor();
+          assert.equal(await spinner.count(),0);
+        } finally {
+          releaseToday();releaseInbox();releaseSchedule();
+          await page.close();
+        }
+      }
+    });
     await t.test('loading, empty list, recoverable error and calendar/list filters render in KO and VI',async()=>{
       for(const lang of ['ko','vi']) {
         const page=await session(lang);const copy=reservationText[lang];
