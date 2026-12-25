@@ -168,7 +168,9 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
     });
     await t.test('Inbox displays the original and editable draft together, then uses the same key on failed registration retry',async()=>{
       const page=await session();const copy=reservationText.ko;
+      const initialInbox=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/tables/reservations/inbox');
       await page.getByRole('button',{name:copy.inbox,exact:true}).click();
+      assert.equal(new URL((await initialInbox).url()).searchParams.get('status'),'received,linked,quarantined');
       await page.getByRole('button').filter({hasText:copy.inboxId+' #'+inbox.inboxId}).click();
       const detail=page.getByRole('dialog',{name:copy.inboxId});
       await detail.getByText(inboxText.replace('@Bot đặt BABA ',''),{exact:true}).waitFor();
@@ -216,6 +218,18 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       await page.getByRole('dialog').locator('[data-state="dismissed"]').getByText(copy.inboxStates.dismissed,{exact:true}).waitFor();
       assert.equal((await queryRows(db,'select review_note from reservation_private.inbox where id=$1',[quarantined.inboxId]))[0].review_note,
         'Synthetic dismissal note');
+      await page.getByRole('dialog').getByRole('button',{name:copy.close,exact:true}).click();
+      const inboxStatuses=['dismissed',''];
+      for(const status of inboxStatuses) {
+        await page.getByRole('button',{name:new RegExp(`^${copy.filter}:`)}).click();
+        const next=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/tables/reservations/inbox');
+        await page.getByRole('button',{name:copy.inboxStates[status],exact:true}).click();
+        const response=await next;
+        const expected=status?'dismissed':'received,linked,quarantined';
+        assert.equal(new URL(response.url()).searchParams.get('status'),expected);
+        const {items}=await response.json();
+        assert.equal(items.some(item=>item.id===quarantined.inboxId),status==='dismissed');
+      }
       await page.close();
     });
     await t.test('loading, empty list, recoverable error and calendar/list filters render in KO and VI',async()=>{
