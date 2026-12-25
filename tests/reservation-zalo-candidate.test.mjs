@@ -115,8 +115,8 @@ test('requires positive booking evidence and a complete unambiguous seat request
 });
 
 test('booking prohibitions suppress both automatic entry and editable new drafts', () => {
-  for (const phrase of ['Đừng đặt bàn', 'Không nhận đặt bàn', 'Không cần đặt bàn', 'Không được đặt chỗ',
-    '예약하지 마세요', '예약 금지', '예약 안 받아요', 'Do not book a table', 'No booking required']) {
+  for (const phrase of ['Đừng đặt bàn', 'Không nhận đặt bàn', 'Không nhận thêm khách đặt bàn', 'Không cần đặt bàn', 'Không được đặt chỗ',
+    '예약하지 마세요', '예약 금지', '예약 안 받아요', 'Do not book a table', 'No booking required', 'Not accepting reservations']) {
     const entry = received('Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng\n' + phrase);
     assert.deepEqual(zaloInboxCandidate(entry), { review: 'non_booking' }, phrase);
     assert.equal(analyzeZaloReservation(entry).ready, false, phrase);

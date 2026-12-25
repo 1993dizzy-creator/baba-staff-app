@@ -15,7 +15,7 @@ const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đ
 const multiple = /(?:두|둘|세|여러|[2-9])\s*(?:건|팀|개의?\s*예약)|(?:hai|ba|[2-9])\s*(?:lượt|nhóm|đơn|lịch|yêu cầu)\s*đặt|(?:예약|đặt bàn)\s*(?:#\s*)?[12]\s*[:.)](?!\d)/iu;
 const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])hoặc(?![\p{L}\p{N}]))/iu;
 const duplicate = /중복\s*(?:예약|접수)|다시\s*보냄|이미\s*등록|(?:đặt|gửi)\s*trùng|gửi\s*lại|đã\s*đặt/iu;
-const negatedBooking = /예약\s*(?:은\s*|을\s*)?(?:금지|불가|없|받지|하지\s*(?:마|않)|안\s*(?:해|함|받)|필요\s*없)|(?:안|못)\s*(?:받는|하는)\s*예약|(?<![\p{L}\p{N}])(?:(?:không|ko|k|đừng|chớ|cấm|ngừng|dừng|chưa)\s+(?:(?:cần|được|nhận|thể|muốn|cho|phải|tiếp\s+tục|giúp)\s+){0,3}(?:đặt|giữ)\s+(?:bàn|chỗ)|(?:do\s+not|don['’]t|please\s+don['’]t|never|cannot|can['’]t|no\s+need\s+to)\s+(?:book|reserve)|no\s+(?:table\s+)?(?:bookings?|reservations?)\b)/iu;
+const negatedBooking = /예약\s*(?:은\s*|을\s*)?(?:금지|불가|없|받지|하지\s*(?:마|않)|안\s*(?:해|함|받)|필요\s*없)|(?:안|못)\s*(?:받는|하는)\s*예약|(?<![\p{L}\p{N}])(?:(?:không|ko|k|đừng|chớ|cấm|ngừng|dừng|chưa)\s+(?:(?:cần|được|nhận|thể|muốn|cho|phải|có|thêm|khách|tiếp\s+tục|giúp)\s+){0,4}(?:đặt|giữ)\s+(?:bàn|chỗ)|(?:do\s+not|don['’]t|never|cannot|can['’]t|no\s+need\s+to)\s+(?:book|reserve)|(?:no\s+(?:more\s+)?|not\s+accepting\s+)(?:table\s+)?(?:bookings?|reservations?)\b)/iu;
 
 function dateKey(year: string, month: string, day: string): string | null {
   const date = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
