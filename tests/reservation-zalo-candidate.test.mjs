@@ -104,6 +104,9 @@ test('requires positive booking evidence and a complete unambiguous seat request
   for (const shorthand of ['BAR1-12', 'BAR3-1', 'BAR1, 1, 3', 'BAR1, 2', 'BAR1-3 hoặc BAR5']) {
     assert.equal(analyzeZaloReservation(received(valid + '\n' + shorthand)).ready, false, shorthand);
   }
+  for (const choice of ['BAR1 or BAR3', 'BAR1~BAR3']) {
+    assert.equal(analyzeZaloReservation(received(valid.replace('3ng','2ng')+'\n'+choice)).ready, false, choice);
+  }
   assert.equal(analyzeZaloReservation(received(valid + '\nb14')).ready, true);
   assert.deepEqual(analyzeZaloReservation(received(valid + '\nBàn: 14')).tables.tableNames, ['14']);
   assert.equal(analyzeZaloReservation(received(valid.replace('3ng', 'tầm 3ng'))).ready, false);

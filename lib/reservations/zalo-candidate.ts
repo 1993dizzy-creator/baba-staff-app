@@ -13,7 +13,7 @@ export function visibleZaloMessage(text: string): string {
 const cancel = /취소|(?<![\p{L}\p{N}])(?:hủy|huỷ|cancel|cancelled|canceled)(?![\p{L}\p{N}])/iu;
 const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đổi|dời|hoãn|sửa|thay đổi|lùi\s+(?:xuống|sang|lại|giờ)|reschedule)(?![\p{L}\p{N}])/iu;
 const multiple = /(?:두|둘|세|여러|[2-9])\s*(?:건|팀|개의?\s*예약)|(?:hai|ba|[2-9])\s*(?:lượt|nhóm|đơn|lịch|yêu cầu)\s*đặt|(?:예약|đặt bàn)\s*(?:#\s*)?[12]\s*[:.)](?!\d)/iu;
-const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])hoặc(?![\p{L}\p{N}]))/iu;
+const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])(?:hoặc|or)(?![\p{L}\p{N}]))/iu;
 const duplicate = /중복\s*(?:예약|접수)|다시\s*보냄|이미\s*등록|(?:đặt|gửi)\s*trùng|gửi\s*lại|đã\s*đặt/iu;
 const negatedBooking = /예약\s*(?:은\s*|을\s*)?(?:금지|불가|없|받지|하지\s*(?:마|않)|안\s*(?:해|함|받)|필요\s*없)|(?:안|못)\s*(?:받는|하는)\s*예약|(?<![\p{L}\p{N}])(?:(?:không|ko|k|đừng|chớ|cấm|ngừng|dừng|chưa)\s+(?:(?:cần|được|nhận|thể|muốn|cho|phải|có|thêm|khách|tiếp\s+tục|giúp)\s+){0,4}(?:đặt|giữ)\s+(?:bàn|chỗ)|(?:do\s+not|don['’]t|never|cannot|can['’]t|no\s+need\s+to)\s+(?:book|reserve)|(?:no\s+(?:more\s+)?|not\s+accepting\s+)(?:table\s+)?(?:bookings?|reservations?)\b)/iu;
 
@@ -154,7 +154,7 @@ function tableRequest(text: string) {
   const withoutHints = rest.replace(tableHint, "");
   const bar = tableNames.some(n => n.startsWith("BAR"))
     || /(?<![\p{L}\p{N}])(?:quầy\s+bar|ghế\s+bar|chỗ\s+bar|bar\s+seats?|bar)(?![\p{L}\p{N}])|바\s*좌석/iu.test(withoutHints);
-  const abbreviatedList = hints.some(h => /^[ \t]*(?:(?:[-~–/,;+]|và|đến|and)[ \t]*\d(?!\d*[:h])|[-~–][ \t]*BAR\b)|^[ \t]+\d+(?![\p{L}\d:])/iu
+  const abbreviatedList = hints.some(h => /^[ \t]*(?:(?:[-~–/,;+]|và|đến|and)[ \t]*\d(?!\d*[:h])|[-~–][ \t]*BAR[ \t]*\d)|^[ \t]+\d+(?![\p{L}\d:])/iu
     .test(rest.slice(h.index + h[0].length)));
   const unsafe = names.some(n => !reservationTables.some(t => t.name === n))
     || (bar && names.some(n => !n.startsWith("BAR")))
