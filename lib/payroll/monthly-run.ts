@@ -227,7 +227,15 @@ function calculateEmployee(user:PayrollSnapshotUserRow,records:AttendanceRow[],i
   return{userId:user.id,employeeName:employeeName(user),contractSnapshot:contracts,attendanceSnapshot:{month:input.month,engineVersion:PAYROLL_RUN_ENGINE_VERSION,days},insuranceSnapshot,recognizedWorkdays,recognizedMinutes,lateMinutes,earlyLeaveMinutes,overtimeCandidateMinutes,partTimeExtraWork,items,reviews:deduped};
 }
 
-export async function loadPayrollMonthSnapshot(month:string,options?:{calculationEndDate?:string|null;userId?:number;userIds?:readonly number[];attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>;settingTimelineRead?:PayrollStoreSettingTimelineRead;earlyLeaveContextsRead?:EarlyLeaveReviewContextsRead}){
+/** Valid settings for a calculation of extra work only: they decide insurance and penalty items, never extra work. */
+const EXTRA_WORK_ONLY_SETTINGS={employee_insurance_rate_bp:0,employer_insurance_rate_bp:0,director_insurance_enabled:false,director_insurance_user_id:null,director_insurance_base_amount:0,director_insurance_rate_bp:0,director_employee_insurance_rate_bp:0,late_major_threshold_minutes:30,late_minor_penalty_minutes:30,late_major_penalty_rate_bp:5000,unauthorized_absence_penalty_days:0,updated_at:null};
+
+/**
+ * extraWorkOnly (11-B2-PERF-FIX, with userIds): the same calculation without the reads that cannot change extra work
+ * (late normalizations, holidays, insurance, payroll settings). Only `partTimeExtraWork` and the measured minutes of
+ * a day are payroll values then; items, reviews, insurance and totals of such a snapshot are not.
+ */
+export async function loadPayrollMonthSnapshot(month:string,options?:{extraWorkOnly?:boolean;calculationEndDate?:string|null;userId?:number;userIds?:readonly number[];attendancePromise?:Promise<{data:AttendanceRow[]|null;error:unknown}>;settingTimelineRead?:PayrollStoreSettingTimelineRead;earlyLeaveContextsRead?:EarlyLeaveReviewContextsRead}){
   const monthDates=payrollMonthDates(month);const start=monthDates[0];const calculationEndDate=options&&"calculationEndDate" in options?options.calculationEndDate:(await resolvePayrollOverviewPeriod(month)).calculationEndDate;const dates=calculationEndDate?monthDates.filter(date=>date<=calculationEndDate):[];const dayBeforeMonth=new Date(`${start}T00:00:00Z`);dayBeforeMonth.setUTCDate(dayBeforeMonth.getUTCDate()-1);const attendanceEnd=dates.at(-1)??dayBeforeMonth.toISOString().slice(0,10);const nextMonth=new Date(`${start}T00:00:00Z`);nextMonth.setUTCMonth(nextMonth.getUTCMonth()+1);const endExclusive=nextMonth.toISOString().slice(0,10);const lastDate=dates.at(-1)??null;
   const userQuery=supabaseServer.from("users").select("id,name,full_name,username,is_active,role,part,position,birth_date,hire_date,termination_date,is_system_account,payroll_eligible_override,level_program_enabled,level_base_date_override,level_base_mode").order("id");
   const attendanceQuery=supabaseServer.from("attendance_records").select("id,user_id,status,work_date,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,note,approval_status,updated_at").gte("work_date",start).lte("work_date",attendanceEnd);
@@ -239,7 +247,9 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
   // userIds (10E, notification cards): the same reads for a few employees; their attendance goes in as the shared read below.
   if(targetUserIds&&!options?.attendancePromise)options={...options,attendancePromise:Promise.resolve(attendanceQuery.in("user_id",targetUserIds))};
   const decisionQuery=supabaseServer.from("payroll_part_time_extra_work_decisions").select("id,attendance_record_id,decision,source_hash,decision_reason,decided_by,decided_at").eq("payroll_month",start).is("cancelled_at",null);
-  const holidayPremiumPromise=lastDate?loadPayrollHolidayPremiumPoliciesForMonth(month):Promise.resolve([]);
+  const extraWorkOnly=options?.extraWorkOnly===true&&targetUserIds!==undefined;const noRows=Promise.resolve({data:[],error:null});
+  const earlyFirstMonthPolicies=extraWorkOnly?loadFirstMonthPolicies([...targetUserIds!]):null;earlyFirstMonthPolicies?.catch(()=>undefined);
+  const holidayPremiumPromise=lastDate&&!extraWorkOnly?loadPayrollHolidayPremiumPoliciesForMonth(month):Promise.resolve([]);
   const[userResult,attendanceResult,overrideResult,contractResult,scheduleResult,settingTimelineResult,holidayPremiumPolicies,decisionResult,insuranceResult,payrollSettingsResult,levelProgramResult,earlyLeaveContexts]=await Promise.all([
     targetUserIds?userQuery.in("id",targetUserIds):targetUserId===undefined?userQuery:userQuery.eq("id",targetUserId),
     // When the caller (overview-server.ts) already started an identical
@@ -250,7 +260,7 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
     // still filtered here) whenever no shared promise is supplied, e.g.
     // calculationEndDate===null or any other caller.
     options?.attendancePromise??(targetUserId===undefined?attendanceQuery:attendanceQuery.eq("user_id",targetUserId)),
-    supabaseServer.from("attendance_record_manual_overrides").select("attendance_record_id").eq("override_metric","late").eq("override_action","normalize").is("revoked_at",null),
+    extraWorkOnly?noRows:supabaseServer.from("attendance_record_manual_overrides").select("attendance_record_id").eq("override_metric","late").eq("override_action","normalize").is("revoked_at",null),
     targetUserIds?contractQuery.in("user_id",targetUserIds):targetUserId===undefined?contractQuery:contractQuery.eq("user_id",targetUserId),
     targetUserIds?scheduleQuery.in("user_id",targetUserIds):targetUserId===undefined?scheduleQuery:scheduleQuery.eq("user_id",targetUserId),
     // 계산 대상 날짜마다 store_get_settings_overview_v1을 반복 호출하던 것을, active
@@ -267,8 +277,8 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
       : Promise.resolve({data:[],error:null}),
     holidayPremiumPromise,
     targetUserIds?decisionQuery.in("user_id",targetUserIds):targetUserId===undefined?decisionQuery:decisionQuery.eq("user_id",targetUserId),
-    targetUserIds?insuranceQuery.in("user_id",targetUserIds):targetUserId===undefined?insuranceQuery:insuranceQuery.eq("user_id",targetUserId),
-    supabaseServer.from("payroll_settings").select("employee_insurance_rate_bp,employer_insurance_rate_bp,director_insurance_enabled,director_insurance_user_id,director_insurance_base_amount,director_insurance_rate_bp,director_employee_insurance_rate_bp,late_major_threshold_minutes,late_minor_penalty_minutes,late_major_penalty_rate_bp,unauthorized_absence_penalty_days,updated_at").eq("id",1).single(),
+    extraWorkOnly?noRows:targetUserIds?insuranceQuery.in("user_id",targetUserIds):targetUserId===undefined?insuranceQuery:insuranceQuery.eq("user_id",targetUserId),
+    extraWorkOnly?Promise.resolve({data:EXTRA_WORK_ONLY_SETTINGS,error:null}):supabaseServer.from("payroll_settings").select("employee_insurance_rate_bp,employer_insurance_rate_bp,director_insurance_enabled,director_insurance_user_id,director_insurance_base_amount,director_insurance_rate_bp,director_employee_insurance_rate_bp,late_major_threshold_minutes,late_minor_penalty_minutes,late_major_penalty_rate_bp,unauthorized_absence_penalty_days,updated_at").eq("id",1).single(),
     targetUserIds?levelProgramQuery.in("user_id",targetUserIds):targetUserId===undefined?levelProgramQuery:levelProgramQuery.eq("user_id",targetUserId),
     loadEarlyLeaveReviewContexts(start,attendanceEnd,targetUserId,options?.earlyLeaveContextsRead),
   ]);
@@ -283,7 +293,7 @@ export async function loadPayrollMonthSnapshot(month:string,options?:{calculatio
   const penaltySettings:PayrollPenaltySettings={lateMajorThresholdMinutes:Number(payrollSettingsResult.data.late_major_threshold_minutes),lateMinorPenaltyMinutes:Number(payrollSettingsResult.data.late_minor_penalty_minutes),lateMajorPenaltyRateBp:Number(payrollSettingsResult.data.late_major_penalty_rate_bp),unauthorizedAbsencePenaltyDays:Number(payrollSettingsResult.data.unauthorized_absence_penalty_days)};
   const insuranceVersionsByUser=new Map<number,PayrollInsuranceSettingVersion[]>();for(const row of insuranceResult.data??[]){const version:PayrollInsuranceSettingVersion={id:Number(row.id),userId:Number(row.user_id),isEnrolled:Boolean(row.is_enrolled),insuranceBaseAmount:Number(row.insurance_base_amount),effectiveMonth:String(row.effective_month),revision:Number(row.revision),createdBy:Number(row.created_by),createdAt:String(row.created_at),note:row.note?String(row.note):null};const list=insuranceVersionsByUser.get(version.userId)??[];list.push(version);insuranceVersionsByUser.set(version.userId,list);}
   const levelProgramsByDate=selectEmployeeLevelProgramVersionsForDates(levelProgramResult.data??[],[...new Set([start,...dates])]);const levelPrograms=levelProgramsByDate.get(start)??new Map<number,EmployeeLevelProgramVersion>();const users=((userResult.data??[]) as PayrollSnapshotUserRow[]).map(user=>{const version=levelPrograms.get(Number(user.id));return version?{...user,...levelUserFieldsFromVersion(version),levelProgramVersion:version}:user;});
-  const firstMonthPolicies=await loadFirstMonthPolicies(users.map(user=>Number(user.id)));
+  const firstMonthPolicies=await (earlyFirstMonthPolicies??loadFirstMonthPolicies(users.map(user=>Number(user.id))));
   const input:BatchInput={firstMonthPolicies,levelProgramsByDate,month,dates,users,earlyLeaveContexts,attendance:(attendanceResult.data??[]) as AttendanceRow[],lateNormalizedRecordIds:new Set((overrideResult.data??[]).map(row=>Number(row.attendance_record_id))),contracts:(contractResult.data??[]).map(row=>mapContract(row as Record<string,unknown>)),schedules:(scheduleResult.data??[]).map(row=>mapSchedule(row as Record<string,unknown>)),settingsByDate,extraWorkSettingsByDate,holidayPremiumByDate,decisionsByAttendanceId,insuranceVersionsByUser,insuranceGlobal,penaltySettings};
   const directorInsuranceAmount=calculateDirectorInsurance(insuranceGlobal);const insuranceSettingsSnapshot={employeeRateBp:insuranceGlobal.employeeRateBp,employerRateBp:insuranceGlobal.employerRateBp,director:{enabled:insuranceGlobal.directorEnabled,userId:insuranceGlobal.directorUserId,baseAmount:insuranceGlobal.directorBaseAmount,rateBp:insuranceGlobal.directorRateBp,employeeRateBp:insuranceGlobal.directorEmployeeRateBp,companyPaidInsuranceTaxableAmount:calculateDirectorEmployeeInsurance(insuranceGlobal),calculatedAmount:directorInsuranceAmount,settingsUpdatedAt:insuranceGlobal.settingsUpdatedAt}};
   return{employees:calculatePayrollBatch(input),context:{users:input.users,contracts:input.contracts,attendance:input.attendance},sourceSnapshot:{engineVersion:PAYROLL_RUN_ENGINE_VERSION,calculatedAt:new Date().toISOString(),calculationEndDate,attendanceRecordIds:input.attendance.map(row=>row.id),contractRevisions:[...new Set(input.contracts.map(row=>row.revision))],scheduleRevisions:[...new Set(input.schedules.map(row=>row.revision))],levelProgramVersions:[...levelPrograms.entries()].map(([userId,version])=>({userId,...version})),storeSettingRevisions:[...new Set([...settingsByDate.values()].map(value=>value.revision).filter(value=>value!==null))],insuranceSettings:insuranceSettingsSnapshot,penaltySettings:{...penaltySettings,capturedAt:new Date().toISOString()}}};

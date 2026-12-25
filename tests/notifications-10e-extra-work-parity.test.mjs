@@ -14,9 +14,18 @@ async function compare(db, api, months) {
     const period = await api.monthly.resolvePayrollOverviewPeriod(month);
     const snapshot = await api.monthly.loadPayrollMonthSnapshot(month, { calculationEndDate: period.calculationEndDate });
     for (const e of snapshot.employees) for (const c of e.partTimeExtraWork) payroll.set(Number(c.attendanceRecordId), c);
+    // 11-B2-PERF-FIX: without the reads that cannot change extra work, the same candidates (minutes, amounts, hashes, decisions).
+    const work = s => s.employees.map(e => [e.userId, e.partTimeExtraWork]);
+    const userIds = (await db.query('select id::int id from public.users')).rows.map(r => r.id);
+    assert.deepEqual(work(await api.monthly.loadPayrollMonthSnapshot(month, { calculationEndDate: period.calculationEndDate, userIds, extraWorkOnly: true })), work(snapshot), month);
   }
   const sql = (await db.query(`select r.id::int id, r.user_id::int uid, e.state, e.payload->>'bodyKo' body, e.occurred_at at,
     notification_private.extra_work_candidate(r.id)->>'minuteRateAmount' rate from public.attendance_records r, lateral notification_private.extra_work_eval(r.id) e order by r.id`)).rows;
+  // The decision of one record is made on that record's own reads: the same candidate, or none.
+  for (const { id } of sql.filter((_, i) => i % Math.ceil(sql.length / 60) === 0)) {
+    const month = (await db.query(`select to_char(work_date,'YYYY-MM') m from public.attendance_records where id=$1`, [id])).rows[0].m;
+    assert.deepEqual(await api.reviews.loadExtraWorkOfRecord(month, id), payroll.get(id) ?? null, `record ${id}`);
+  }
   const different = [];
   for (const row of sql) {
     const c = payroll.get(row.id);

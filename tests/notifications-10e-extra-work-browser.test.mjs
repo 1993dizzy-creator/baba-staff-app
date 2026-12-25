@@ -135,8 +135,10 @@ test('decide once with the seen values; success only after the answer; refusal, 
       await reply(page, API, body, { method: 'POST', ...answer });
       await reply(page, API, { ok: true, reviews: [review(11)] });
       await row(page, 11).getByText(message).waitFor();
+      // No proof either way: locked until a later read settles it. A proven refusal can be decided again.
+      assert.equal(await page.locator('[data-extra-work-unconfirmed]').count(), message === t.unknown ? 1 : 0);
       assert.deepEqual([await page.getByText(t.decided.approved).count(), await row(page, 11).getByRole('checkbox').count(),
-        await page.locator('[data-notification-id="1"]').getAttribute('data-status')], [0, 1, 'open']);
+        await page.locator('[data-notification-id="1"]').getAttribute('data-status')], [0, message === t.unknown ? 0 : 1, 'open']);
     }
     await open(page, { items: [card(1, 11)] });
     await reply(page, API, { ok: false }, { status: 500 });

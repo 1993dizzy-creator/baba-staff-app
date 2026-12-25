@@ -78,13 +78,14 @@ const EMBED = {
     'store_business_hours',(select coalesce(jsonb_agg(to_jsonb(h)),'[]') from public.store_business_hours h where h.setting_version_id=t.id))`,
 };
 
-/** The PostgREST reads and RPC calls the payroll code makes. hooks.queries records every one of them. */
+/** The PostgREST reads and RPC calls the payroll code makes. hooks.queries records every one; hooks.delay(name) may hold one back. */
 export function client(db, hooks) {
   const from = table => {
     const where = [], args = [], orders = []; let range = '';
     const arg = value => { args.push(value); return `$${args.length}`; };
     const run = async single => {
       hooks.queries.push(table);
+      await hooks.delay?.(table);
       if (hooks.failRead?.has(table)) return { data: null, error: { code: '57014', message: 'timeout' } };
       const data = (await db.query(`select to_jsonb(t) ${EMBED[table] ?? ''} r from public.${ident(table)} t${where.length ? ` where ${where.join(' and ')}` : ''}${
         orders.length ? ` order by ${orders.join(',')}` : ''}${range}`, args)).rows.map(row => row.r);
@@ -109,6 +110,7 @@ export function client(db, hooks) {
   const rpc = (name, params) => {
     hooks.queries.push(`rpc:${name}`);
     const result = (async () => {
+      await hooks.delay?.(`rpc:${name}`);
       const override = await hooks.rpc?.(name, params); if (override) return override;
       if (name === 'attendance_early_leave_contexts_v1') return { data: [], error: null };
       const keys = Object.keys(params);
@@ -149,11 +151,11 @@ export function payrollApi(db) {
   const hooks = { queries: [], role: 'owner', actorId: 2, sweeps: 0, rpc: null, failRead: null };
   const supabaseServer = client(db, hooks);
   const stubs = new Map([
-    ['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) }, after: () => { hooks.sweeps += 1; } }],
+    ['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) }, after: run => { hooks.sweeps += 1; hooks.after?.push(run); } }],
     ['@/lib/supabase/server', { supabaseServer }],
     ['./push/server.ts', { dispatchPushDeliveries: async () => {}, PUSH_LIMITS: { roundWorstMs: 22000 } }],
     ['@/lib/auth/server-auth', { getAuthenticatedActor: async () => ({ ok: true, actor: { id: hooks.actorId, role: hooks.role } }) }],
-    ['@/lib/store-settings/holidays-server', { loadPayrollHolidayPremiumPoliciesForMonth: async () => [] }],
+    ['@/lib/store-settings/holidays-server', { loadPayrollHolidayPremiumPoliciesForMonth: async () => { hooks.queries.push('store_holidays'); await hooks.delay?.('store_holidays'); return hooks.holidays ?? []; } }],
   ]);
   // The whole payroll overview (tax, bonus, payments) is not under test: its extra work is this same snapshot.
   stubs.set('@/lib/payroll/overview-server', { loadPayrollOverview: async month => ({ employees: (await monthly.loadPayrollMonthSnapshot(month,
@@ -161,10 +163,11 @@ export function payrollApi(db) {
   const cache = new Map();
   const route = load('app/api/admin/payroll/part-time-extra-work/route.ts', stubs, cache);
   const monthly = load('lib/payroll/monthly-run.ts', stubs, cache);
+  const reviews = load('lib/payroll/extra-work-review-server.ts', stubs, cache);
   const url = 'http://localhost/api/admin/payroll/part-time-extra-work';
   const answer = async response => ({ http: response.status, ...(await response.json()) });
   return {
-    hooks, supabaseServer, monthly, route,
+    hooks, supabaseServer, monthly, reviews, route,
     get: async query => answer(await route.GET(new Request(`${url}?${query}`))),
     post: async body => answer(await route.POST(new Request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))),
     cancel: async body => answer(await route.DELETE(new Request(url, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }))),

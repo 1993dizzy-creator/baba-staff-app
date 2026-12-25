@@ -1,11 +1,12 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
-import { loadPayrollMonthSnapshot, resolvePayrollOverviewPeriod } from "@/lib/payroll/monthly-run";
+import { loadPayrollMonthSnapshot, resolvePayrollOverviewPeriod, type AttendanceRow } from "@/lib/payroll/monthly-run";
 import type { PartTimeExtraWorkCandidate } from "@/lib/payroll/part-time-extra-work";
 
 // BABA-NOTIFICATION-10E: extra work of the records behind the notification cards. The payroll calculation itself
 // (loadPayrollMonthSnapshot) limited to the employees concerned: one set of reads per payroll month whatever
 // the number of cards, without the tax, bonus and adjustment reads of the whole payroll overview.
+// 11-B2-PERF-FIX: also without the reads of the month snapshot that cannot change extra work (extraWorkOnly).
 
 export type ExtraWorkReview = {
   attendanceRecordId: number; userId: number; name: string; month: string; businessDate: string;
@@ -20,12 +21,15 @@ export type ExtraWorkReview = {
 export type ExtraWorkReviewSource = { name: string; candidate: PartTimeExtraWorkCandidate; actualMinutes: number | null; scheduledMinutes: number | null };
 
 /** Current candidates of these employees in one payroll month (completed business days only, like the payroll screen). */
-export async function loadExtraWorkOfUsers(month: string, userIds: readonly number[]): Promise<ExtraWorkReviewSource[]> {
-  const period = await resolvePayrollOverviewPeriod(month);
+async function loadExtraWorkOfUsers(month: string, userIds: readonly number[],
+  known?: { period: Awaited<ReturnType<typeof resolvePayrollOverviewPeriod>>; attendance: AttendanceRow[] }): Promise<ExtraWorkReviewSource[]> {
+  const period = known?.period ?? await resolvePayrollOverviewPeriod(month);
   if (!period.calculationEndDate || userIds.length === 0) return [];
   const snapshot = await loadPayrollMonthSnapshot(month, {
     calculationEndDate: period.calculationEndDate,
     userIds,
+    extraWorkOnly: true,
+    ...(known ? { attendancePromise: Promise.resolve({ data: known.attendance, error: null }) } : null),
     // The early-leave decision changes deductions, never extra work: its month-wide read is not needed here.
     earlyLeaveContextsRead: { start: `${month}-01`, end: period.calculationEndDate, userId: undefined, promise: Promise.resolve(new Map()) },
   });
@@ -38,8 +42,27 @@ export async function loadExtraWorkOfUsers(month: string, userIds: readonly numb
   });
 }
 
+/**
+ * The current extra work of one record for its decision, or null: nothing to decide (gone, another payroll month, no
+ * extra work now). The record is read once, whole, next to the business date; its employee comes from it, never
+ * from the request. The database checks every one of these values again under its locks before it saves.
+ */
+export async function loadExtraWorkOfRecord(month: string, id: number): Promise<PartTimeExtraWorkCandidate | null> {
+  const [record, period] = await Promise.all([
+    supabaseServer.from("attendance_records")
+      .select("id,user_id,status,work_date,check_in_at,check_out_at,late_minutes,early_leave_minutes,work_minutes,note,approval_status,updated_at")
+      .eq("id", id).maybeSingle(),
+    resolvePayrollOverviewPeriod(month),
+  ]);
+  if (record.error) throw new Error("EXTRA_WORK_RECORD_READ_FAILED");
+  const row = record.data as AttendanceRow | null;
+  if (!row || String(row.work_date).slice(0, 7) !== month) return null;
+  const sources = await loadExtraWorkOfUsers(month, [Number(row.user_id)], { period, attendance: [row] });
+  return sources.find(({ candidate }) => Number(candidate.attendanceRecordId) === id)?.candidate ?? null;
+}
+
 /** The record's own employee and date: never taken from the request. */
-export async function readExtraWorkRecords(ids: readonly number[]) {
+async function readExtraWorkRecords(ids: readonly number[]) {
   const { data, error } = await supabaseServer.from("attendance_records").select("id,user_id,work_date").in("id", [...ids]);
   if (error) throw new Error("EXTRA_WORK_RECORD_READ_FAILED");
   return (data ?? []).map((row) => ({ id: Number(row.id), userId: Number(row.user_id), month: String(row.work_date).slice(0, 7) }));

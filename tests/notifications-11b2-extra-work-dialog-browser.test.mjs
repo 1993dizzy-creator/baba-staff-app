@@ -77,6 +77,8 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
         await new Promise((resolve) => (srv.hold ? srv.held.push(resolve) : setTimeout(resolve, 2)));
         const record = srv.records.find((r) => r.attendanceRecordId === body.attendanceRecordId);
         const script = srv.script[body.attendanceRecordId]; delete srv.script[body.attendanceRecordId];
+        // The window gives up first; the server saves it later (srv.late) or, with its own limit, never.
+        if (script === 'late' || script === 'never') { if (script === 'late') srv.late = () => Object.assign(record, { status: body.decision, decisionId: srv.next++ }); throw new DOMException('timeout', 'TimeoutError'); }
         if (script === 'changed') Object.assign(record, { sourceHash: 'b'.repeat(64), candidateMinutes: 55 });
         if (script === 'paid') return json({ ok: false, code: 'PAYROLL_EMPLOYEE_ALREADY_PAID' }, 409);
         // Lock timeout, deadlock or serialization: rolled back, but nothing proves another value.
@@ -204,6 +206,7 @@ test('payroll: 1, 3, 20 and 25 records are decided one after another, with one m
       const posts = await log(page, API, 'POST');
       assert.equal(posts.length, n);
       assert.equal(new Set(posts.map(({ body }) => body.attendanceRecordId)).size, n, 'no record twice');
+      assert.deepEqual(posts.map(({ body }) => body.more ?? false), Array.from({ length: n }, (_, i) => i < n - 1), 'only the last one ends the series');
       assert.ok(posts.every(({ body }) => body.decision === decision && body.sourceHash === HASH && body.expected.decisionId === null && body.month === '2026-12'));
       assert.equal(await page.evaluate(() => window.srv.peak), 1, 'one request at a time');
       assert.equal(await page.getByText(t.decided[decision], { exact: true }).count(), n);
@@ -248,8 +251,10 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     assert.equal((await log(page, API, 'POST')).at(-1).body.sourceHash, 'b'.repeat(64));
 
     // The answer is lost after the server saved it: the read shows the decision, nothing is sent again.
-    assert.equal(await all({ 404: 'lost' }), `${t.outcome.saved} 1 · ${t.outcome.unknown} 1 · ${t.outcome.skipped} 4`);
+    await all({ 404: 'lost' });
     await row(page, 404).getByText(t.decided.approved).waitFor();
+    assert.equal(await result(page), `${t.outcome.saved} 2 · ${t.outcome.skipped} 4`, 'the read tells that it was saved');
+    assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body.more), [true, true]);
     assert.equal((await counts(page)).posts, 2);
 
     // Rolled back without proof of a change: the series ends, nothing more is sent.
@@ -268,6 +273,59 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     await button(page, t.retry).click();
     await ready(405);
     assert.equal((await counts(page)).posts, 1);
+  } finally { await fixture.close(); }
+});
+
+for (const lang of ['ko', 'vi']) test(`payroll ${lang}: a decision without an answer stays locked until a read settles it, also in a new window`, options, async () => {
+  const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText[lang];
+  const begin = async (script) => {
+    await start(page, { lang, width: 320, data: records(4, 'Sơn', 4) }); await openBanner(page, lang, /^Sơn/);
+    await page.evaluate((script) => { window.srv.script = script; const real = Date.now; window.ahead = 0; Date.now = () => real() + window.ahead; }, script);
+    await dialog(page).getByRole('checkbox', { name: t.selectAll }).check();
+    await button(page, t.approveSelected).click(); await button(page, t.confirmRun.approved).click();
+    await page.locator('[data-extra-work-unconfirmed]').waitFor();
+  };
+  const locked = async () => {
+    assert.equal(await row(page, 402).getByRole('checkbox').count(), 0);
+    assert.equal(await page.locator('[data-extra-work-unconfirmed] span').innerText(), t.unconfirmed(1));
+    assert.equal(await dialog(page).getByText(t.allDone, { exact: true }).count(), 0);
+  };
+  const again = async () => { const reads = (await counts(page)).reads; await button(page, t.retry).click();
+    await page.waitForFunction((n) => window.srv.log.filter((r) => r.method === 'GET' && r.url.includes('attendanceIds=')).length > n, reads); await page.waitForTimeout(50); };
+  try {
+    // By date: 403 saved, 402 no answer, 401 and 400 not sent.
+    await begin({ 402: 'late' });
+    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.unknown} 1 · ${t.outcome.skipped} 2`);
+    await locked(); await shot(page, `unconfirmed-${lang}-320`); assert.deepEqual(await fits(page), { page: true, wide: [] });
+    for (const id of [401, 400]) assert.equal(await checkbox(page, id).isEnabled(), true, 'the others are free');
+    await again(); await locked();
+    await page.waitForTimeout(300); assert.deepEqual([(await counts(page)).posts, (await counts(page)).reads], [2, 3], 'nothing by itself');
+    // Closed and opened again: still locked. Select-all does not take it.
+    await dialog(page).getByRole('button', { name: t.close }).last().click(); await dialog(page).waitFor({ state: 'detached' });
+    await page.waitForFunction(() => window.srv.log.filter((r) => r.url.startsWith('/api/admin/payroll/overview')).length === 2);
+    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '추가근무 확인 필요' : 'Cần kiểm tra làm thêm giờ' });
+    if (!(await banner.getByRole('button', { name: /^Sơn/ }).count())) await banner.locator('.toggle').click();
+    await banner.getByRole('button', { name: /^Sơn/ }).click(); await page.locator('[data-extra-work-unconfirmed]').waitFor();
+    await locked(); assert.ok((await row(page, 402).innerText()).includes(t.unconfirmedRow));
+    await dialog(page).getByRole('checkbox', { name: t.selectAll }).check(); assert.ok((await page.locator('[data-extra-work-totals]').innerText()).includes(t.selected(2)));
+    // The server saves it after all: the next read shows it.
+    await page.evaluate(() => window.srv.late()); await again();
+    await row(page, 402).getByText(t.decided.approved).waitFor(); assert.equal(await page.locator('[data-extra-work-unconfirmed]').count(), 0);
+    assert.equal((await counts(page)).posts, 2);
+
+    // Late, seen in the same window: counted as saved.
+    await begin({ 402: 'late' }); await page.evaluate(() => window.srv.late()); await again();
+    await row(page, 402).getByText(t.decided.approved).waitFor();
+    assert.equal(await result(page), `${t.outcome.saved} 2 · ${t.outcome.skipped} 2`);
+
+    // Never saved: free again only for a read that began a minute later, and told so.
+    await begin({ 402: 'never' });
+    await page.evaluate(() => { window.ahead = 50_000; }); await again(); await locked();
+    await page.evaluate(() => { window.ahead = 61_000; }); await again();
+    await checkbox(page, 402).waitFor(); assert.ok((await row(page, 402).innerText()).includes(t.notSaved));
+    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.failed} 1 · ${t.outcome.skipped} 2`);
+    await decide(page, 402, 'rejected', lang); await row(page, 402).getByText(t.decided.rejected).waitFor();
+    assert.equal((await counts(page)).posts, 3);
   } finally { await fixture.close(); }
 });
 

@@ -25,7 +25,7 @@ function api(options={}) {
     '@/lib/payroll/overview-server':{loadPayrollOverview:async()=>({employees:[{partTimeExtraWork:options.noCandidate?[]:[candidate]}]})},
     '@/lib/payroll/server':{requirePayrollActor:async()=>options.forbidden?{response:Response.json({code:'FORBIDDEN'},{status:403})}:{actor:{id:1}},payrollJson:(body,status=200)=>Response.json(body,{status})},
     '@/lib/payroll/paid-extra-work':{},
-    '@/lib/payroll/extra-work-review-server':{loadExtraWorkOfUsers:cardOnly,loadExtraWorkReviews:cardOnly,readExtraWorkRecords:cardOnly},
+    '@/lib/payroll/extra-work-review-server':{loadExtraWorkOfRecord:cardOnly,loadExtraWorkReviews:cardOnly},
     '@/lib/notifications/types':compile('lib/notifications/types.ts',{}),
     '@/lib/notifications/work':{syncWorkSubject:cardOnly,scheduleWorkNotificationSweep:run=>{sweeps.push({run,after:calls.length});}},
   });

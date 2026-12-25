@@ -6,7 +6,7 @@ import PayrollModal from "@/components/payroll/PayrollModal";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
 import { formatVietnamTime } from "@/lib/common/business-time";
 import { readCachedUserKey, refreshNotificationSummary } from "@/lib/notifications/client";
-import { decideExtraWork, readExtraWorkReviews, type ExtraWorkRequest, type ExtraWorkReview } from "@/lib/notifications/extra-work-review";
+import { decideExtraWork, isUnconfirmed, readExtraWorkReviews, type ExtraWorkRequest, type ExtraWorkReview } from "@/lib/notifications/extra-work-review";
 import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 
@@ -29,6 +29,7 @@ const byDate = (a: Row, b: Row) => a.review.businessDate.localeCompare(b.review.
  * Every decision goes through the existing checked writer with the values shown here (source hash and active
  * decision), one request at a time. Only "saved" and "changed" let the next one start: after a paid lock, a
  * refusal, a server failure or a lost answer nothing more is sent, and nothing is ever sent again by itself.
+ * After a lost answer the record stays locked here until a read settles whether it was saved (isUnconfirmed).
  * Only a record of this employee and month, among the given ids and returned by the last completed read, is shown
  * and can be sent. The payroll month and the notification list are read again by the caller once, on closing.
  */
@@ -70,12 +71,15 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
   const readSeq = useRef(0);
   const savedIds = useRef(new Set<number>());
   const sent = useRef(false);
+  /** Decisions whose answer was lost, until a read tells what became of them. */
+  const lost = useRef(new Map<number, { decision: Decision; sourceHash: string }>());
   const unsettled = useRef(false);
   /** The last read completed. */
   const confirmed = useRef(initial !== null);
   const isCurrentRef = useRef(isCurrent);
   const isOpenEventRef = useRef(isOpenEvent);
-  useEffect(() => { isCurrentRef.current = isCurrent; isOpenEventRef.current = isOpenEvent; }, [isCurrent, isOpenEvent]);
+  const textRef = useRef(t);
+  useEffect(() => { isCurrentRef.current = isCurrent; isOpenEventRef.current = isOpenEvent; textRef.current = t; }, [isCurrent, isOpenEvent, t]);
   const current = useCallback(() => alive.current && readCachedUserKey() === userKey && isCurrentRef.current?.() !== false, [userKey]);
 
   const load = useCallback(() => {
@@ -90,6 +94,20 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
       setConfirming(null);
       // The caller still counts a record that needs no decision any more: it reads again when the window closes.
       if (asked.some((id) => { const review = result.reviews.get(id); return !mine(review) || !undecided(toRow(review)); })) unsettled.current = true;
+      // What became of the decisions without an answer: in force, replaced, still open, or (settled by this read) not saved.
+      const found = new Map<number, Outcome>();
+      for (const [id, { decision, sourceHash }] of lost.current) {
+        const review = result.reviews.get(id);
+        if (!mine(review) || isUnconfirmed(review)) continue;
+        lost.current.delete(id);
+        const { decided } = toRow(review);
+        if (decided === decision) { found.set(id, { kind: "saved", text: null }); savedIds.current.add(id); }
+        else found.set(id, decided || review.sourceHash !== sourceHash ? { kind: "review", text: textRef.current.changed } : { kind: "failed", text: textRef.current.notSaved });
+      }
+      if (found.size > 0) {
+        setOutcomes((previous) => new Map([...previous, ...found]));
+        if (isOpenEventRef.current) setHandled((previous) => new Set([...previous, ...[...found].flatMap(([id, { kind }]) => (kind === "saved" ? [id] : []))]));
+      }
       // A row already on screen keeps its place and its last values when the record is no longer this employee's.
       setRows((previous) => {
         const known = new Map((previous ?? []).map((row) => [row.review.attendanceRecordId, row]));
@@ -126,18 +144,19 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
     setProgress({ done: 0, total: targets.length });
     const results = new Map<number, Outcome>();
     let ended = false;
-    for (const { review } of targets) {
+    for (const [index, { review }] of targets.entries()) {
       const id = review.attendanceRecordId;
       const allowed = confirmed.current && mine(review) && isOpenEventRef.current?.(id) !== false;
       if (ended || stop.current || !current() || !allowed) { results.set(id, { kind: "skipped", text: null }); continue; }
       sent.current = true;
-      const outcome = await decideExtraWork(review, decision, lang, request);
+      const outcome = await decideExtraWork(review, decision, lang, request, index < targets.length - 1);
       if (outcome.kind === "saved") {
         savedIds.current.add(id);
         if (isOpenEvent && alive.current) setHandled((previous) => new Set(previous).add(id));
         results.set(id, { kind: "saved", text: null });
       } else {
         unsettled.current = true;
+        if (outcome.kind === "unknown") lost.current.set(id, { decision, sourceHash: review.sourceHash });
         const changed = outcome.kind === "refused" && outcome.changed;
         results.set(id, outcome.kind === "unknown" ? { kind: "unknown", text: t.unknown }
           : { kind: changed ? "review" : "failed", text: outcome.message ?? t.refused });
@@ -166,7 +185,9 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
 
   const close = () => { if (!busy.current) onClose({ savedIds: [...savedIds.current], unsettled: unsettled.current }); };
   const eventOver = (id: number) => isOpenEvent !== undefined && (handled.has(id) || !isOpenEvent(id));
-  const open = rows?.filter((row) => undecided(row) && !eventOver(row.review.attendanceRecordId)) ?? [];
+  const waiting = (row: Row) => undecided(row) && isUnconfirmed(row.review);
+  const open = rows?.filter((row) => undecided(row) && !waiting(row) && !eventOver(row.review.attendanceRecordId)) ?? [];
+  const unconfirmed = progress ? 0 : rows?.filter(waiting).length ?? 0;
   const chosen = open.filter((row) => selected.has(row.review.attendanceRecordId));
   // Nothing left of the selection (its notifications ended meanwhile): no question to answer.
   const asking = chosen.length > 0 ? confirming : null;
@@ -229,8 +250,9 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
       {outcomes.size > 0 && counts.some(({ kind }) => kind === "skipped") ? <span>{t.skippedNote}</span> : null}
     </div> : null}
     {readFailed ? <div role="alert" style={{ ...styles.result, ...styles.failed }}><span>{rows ? t.readAgain : t.loadFailed}</span>{retry}</div> : null}
+    {unconfirmed > 0 && !reading && !readFailed ? <div role="alert" data-extra-work-unconfirmed style={{ ...styles.result, ...styles.failed }}><span>{t.unconfirmed(unconfirmed)}</span>{retry}</div> : null}
     {reading ? <LoadingState label={t.loading} variant={rows ? "more" : "panel"} /> : null}
-    {rows && !reading && !readFailed && open.length === 0 && progress === null ? <p style={styles.note}>{rows.some((row) => row.review.paid) ? t.paid : t.allDone}</p> : null}
+    {rows && !reading && !readFailed && open.length === 0 && unconfirmed === 0 && progress === null ? <p style={styles.note}>{rows.some((row) => row.review.paid) ? t.paid : t.allDone}</p> : null}
     {missing > 0 && !reading ? <p style={styles.note}>{t.unread(missing)}</p> : null}
     {rows && rows.length > 0 ? <div style={styles.table}>
       <div aria-hidden="true" style={styles.legend}>{t.legend}</div>
@@ -239,7 +261,7 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
         const id = review.attendanceRecordId;
         const outcome = outcomes.get(id);
         const over = undecided(row) && eventOver(id);
-        const can = undecided(row) && !over;
+        const can = undecided(row) && !over && !waiting(row);
         const off = locked || asking !== null;
         const date = day(review.businessDate);
         const early = review.candidateMinutes > review.afterScheduleMinutes;
@@ -254,7 +276,7 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
         ].filter((line): line is string => Boolean(line));
         const shown = expanded.has(id) && details.length > 0;
         // Why this row takes no decision, and what happened to it: always visible, never only in the details.
-        const state = can || row.decided ? null : over ? t.ended : row.gone ? t.gone : t.paid;
+        const state = can || row.decided ? null : waiting(row) ? (outcome ? null : t.unconfirmedRow) : over ? t.ended : row.gone ? t.gone : t.paid;
         const values = <>
           <span style={styles.left}>
             <span style={styles.line}><strong>{date}</strong><span>{formatVietnamTime(review.checkInAt)}–{formatVietnamTime(review.checkOutAt)}</span>
