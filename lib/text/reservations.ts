@@ -24,7 +24,7 @@ const ko = {
   received: "수신 시각", messageAt: "메시지 시각", sender: "발신자", quarantine: "격리 사유", deliveries: "수신 횟수",
   mismatch: "내용 변경 감지", reprocess: "다시 검토", reprocessCount: "재검토 횟수", dismiss: "무시 처리", reviewNote: "검토 메모",
   candidate: "예약 후보 등록", linked: "연결 예약", inboxEmpty: "수신 메시지가 없습니다", inboxId: "수신 메시지",
-  inboxDateRange: "조회 기간", inboxFrom: "시작일", inboxTo: "종료일",
+  inboxDateRange: "조회 기간", inboxFrom: "시작일", inboxTo: "종료일", inboxApplyRange: "조회",
   inboxCandidate: "예약 정보", inboxCandidateMissing: "확인할 수 없는 항목은 비워 두었습니다. 원본을 확인해 입력해 주세요.",
   inboxCandidateVerify: "등록하기 전에 원본과 예약 정보를 확인해 주세요.", inboxOptions: "추가 정보 및 테이블 배정",
   inboxReviews: {
@@ -69,7 +69,7 @@ const vi: typeof ko = {
   received: "Thời gian nhận", messageAt: "Thời gian tin nhắn", sender: "Người gửi", quarantine: "Lý do cách ly", deliveries: "Số lần nhận",
   mismatch: "Phát hiện nội dung thay đổi", reprocess: "Kiểm tra lại", reprocessCount: "Số lần kiểm tra lại", dismiss: "Bỏ qua", reviewNote: "Ghi chú xử lý",
   candidate: "Tạo đề xuất đặt bàn", linked: "Đặt bàn liên kết", inboxEmpty: "Chưa có tin nhắn", inboxId: "Tin nhắn",
-  inboxDateRange: "Khoảng ngày", inboxFrom: "Từ ngày", inboxTo: "Đến ngày",
+  inboxDateRange: "Khoảng ngày", inboxFrom: "Từ ngày", inboxTo: "Đến ngày", inboxApplyRange: "Áp dụng",
   inboxCandidate: "Thông tin đặt bàn", inboxCandidateMissing: "Các mục chưa rõ được để trống. Vui lòng xem tin nhắn gốc và điền thông tin.",
   inboxCandidateVerify: "Kiểm tra tin nhắn gốc và thông tin đặt bàn trước khi lưu.", inboxOptions: "Thông tin thêm và phân bàn",
   inboxReviews: {

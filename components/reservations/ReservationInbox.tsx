@@ -1,6 +1,6 @@
 "use client";
 import Image from "next/image";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { InboxItem, InboxDetail, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import { inboxStatuses } from "@/lib/reservations/types";
 import { visibleZaloMessage, zaloInboxCandidate } from "@/lib/reservations/zalo-candidate";
@@ -14,17 +14,43 @@ import styles from "./reservations.module.css";
 const inboxSources = { zalo: { label: "Zalo", icon: "/icons/zalo.svg", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
 const source = inboxSources.zalo;
 
+function inboxDateLabel(from: string, to: string, today: string, lang: "ko" | "vi") {
+  const showYear = [from, to].some(date => date.slice(0, 4) !== today.slice(0, 4));
+  const format = new Intl.DateTimeFormat(lang === "ko" ? "ko-KR" : "vi-VN", {
+    timeZone: "UTC", month: "2-digit", day: "2-digit", ...(showYear ? { year: "numeric" } : {}),
+  });
+  const label = (date: string) => {
+    const day = new Date(`${date}T00:00:00Z`);
+    return Number.isNaN(day.getTime()) ? date : format.format(day);
+  };
+  return from === to ? label(from) : `${label(from)} – ${label(to)}`;
+}
+
 export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
   t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean;
   tables: ReservationTable[]; onSaved: (id: number, partial: boolean, review?: ReservationTableReview) => void;
   refreshKey: number; onReservation: (id: number) => void; onUnauthorized: () => void;
 }) {
-  const [from, setFrom] = useState(today), [to, setTo] = useState(today), [status, setStatus] = useState("received");
+  const [{ from, to }, setRange] = useState({ from: today, to: today });
+  const [draftRange, setDraftRange] = useState<{ from: string; to: string } | null>(null);
+  const [status, setStatus] = useState<InboxItem["status"] | "">("received");
   const [items, setItems] = useState<InboxItem[]>([]), [detail, setDetail] = useState<InboxDetail | null>(null);
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [note, setNote] = useState(""), [dismissing, setDismissing] = useState(false), [truncated, setTruncated] = useState(false);
   const request = useRef<AbortController | null>(null), detailRequest = useRef<AbortController | null>(null), lock = useRef(false);
   const messageButton = useRef<HTMLButtonElement | null>(null);
+  const dateButton = useRef<HTMLButtonElement>(null);
+  const dateControl = useRef<HTMLDivElement>(null);
+  const datePanelId = useId();
+  const datePanelOpen = draftRange !== null;
+  useEffect(() => {
+    if (!datePanelOpen) return;
+    function dismissOnOutsidePointer(event: PointerEvent) {
+      if (event.target instanceof Node && !dateControl.current?.contains(event.target)) setDraftRange(null);
+    }
+    document.addEventListener("pointerdown", dismissOnOutsidePointer);
+    return () => document.removeEventListener("pointerdown", dismissOnOutsidePointer);
+  }, [datePanelOpen]);
   const load = useCallback(async () => {
     if (!allowed) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -63,33 +89,62 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const candidate = item && canRegister ? source.candidate(item) : null;
   const original = item?.piiPurged ? t.purged : source.displayText(item?.originalText ?? "");
   const canReview = item && !item.piiPurged && ["received", "quarantined"].includes(item.status);
-  const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={39} height={14} unoptimized />;
+  const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={24} height={24} unoptimized />;
+  const statusLabel = status ? t.inboxStates[status] : t.allStatuses;
+  function closeDatePanel() { setDraftRange(null); dateButton.current?.focus(); }
   function closeDetail() { setDetail(null); setError(""); }
   return <section>
     <div className={styles.inboxFilters}>
-      <div className={styles.inboxDates} role="group" aria-label={t.inboxDateRange}>
-        <label>{t.inboxFrom}<input type="date" value={from} onChange={e => setFrom(e.target.value)} /></label>
-        <label>{t.inboxTo}<input type="date" value={to} onChange={e => setTo(e.target.value)} /></label>
+      <div className={styles.inboxRange} ref={dateControl}
+        onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setDraftRange(null); }}
+        onKeyDown={event => {
+          if (draftRange && event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeDatePanel(); }
+        }}>
+        <button ref={dateButton} className={styles.inboxControl} type="button"
+          aria-label={`${t.inboxDateRange}: ${from === to ? from : `${from} – ${to}`}`}
+          aria-expanded={datePanelOpen} aria-controls={datePanelOpen ? datePanelId : undefined}
+          onClick={() => setDraftRange(draftRange ? null : { from, to })}>
+          <span className={styles.inboxControlFace}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 10h18" />
+            </svg>
+            {inboxDateLabel(from, to, today, lang)}
+          </span>
+        </button>
+        {draftRange ? <form id={datePanelId} className={styles.inboxDatePanel} aria-label={t.inboxDateRange}
+          onSubmit={event => { event.preventDefault(); setRange(draftRange); closeDatePanel(); }}>
+          <label>{t.inboxFrom}<input type="date" required value={draftRange.from}
+            onChange={event => setDraftRange({ ...draftRange, from: event.target.value })} /></label>
+          <label>{t.inboxTo}<input type="date" required min={draftRange.from} value={draftRange.to}
+            onChange={event => setDraftRange({ ...draftRange, to: event.target.value })} /></label>
+          <button className={styles.primary} type="submit">{t.inboxApplyRange}</button>
+        </form> : null}
       </div>
-      <div className={styles.inboxFilterActions}>
-        <label>{t.status}
-          <select aria-label={t.status} value={status} onChange={e => setStatus(e.target.value)}>
-            <option value="">{t.allStatuses}</option>
-            {inboxStatuses.map(s => <option key={s} value={s}>{t.inboxStates[s]}</option>)}
-          </select>
-        </label>
-        <button className={styles.inboxRefresh} type="button" aria-label={t.refresh} title={t.refresh}
-          disabled={loading || busy} onClick={() => void load()}>
+      <div className={`${styles.inboxControl} ${styles.inboxStatus}`} data-filtered={status !== "received"}>
+        <span className={styles.inboxControlFace}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 6h16l-6 7v5l-4 2v-7z" />
+          </svg>
+        </span>
+        <select aria-label={t.status} title={`${t.status}: ${statusLabel}`} value={status}
+          onChange={event => setStatus(event.target.value as InboxItem["status"] | "")}>
+          <option value="">{t.allStatuses}</option>
+          {inboxStatuses.map(s => <option key={s} value={s}>{t.inboxStates[s]}</option>)}
+        </select>
+      </div>
+      <button className={styles.inboxControl} type="button" aria-label={t.refresh} title={t.refresh}
+        disabled={loading || busy} onClick={() => void load()}>
+        <span className={styles.inboxControlFace}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 6.1a8 8 0 0 1 13.9 3.4M17.9 17.9a8 8 0 0 1-13.9-3.4" />
           </svg>
-        </button>
-      </div>
+        </span>
+      </button>
     </div>
     {error && !detail ? <p role="alert" className={styles.error}>{error}</p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
     {truncated ? <p role="status">{t.limited}</p> : null}
-    {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}</p> : null}
+    {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}{status ? ` · ${statusLabel}` : ""}</p> : null}
     <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
       onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
       <span className={styles.inboxCardTitle}>{sourceIcon}<strong>{t.inboxId} #{i.id}</strong></span>
