@@ -1,5 +1,5 @@
 import { normalizeReservationCandidate, type ReservationCandidate } from "./candidate.ts";
-import { isDateKey, visitParts } from "./policy.ts";
+import { isDateKey, reservationTables, visitParts } from "./policy.ts";
 import type { InboxItem } from "./types.ts";
 
 type Review = "change" | "multiple" | "duplicate" | "unavailable";
@@ -10,7 +10,8 @@ export function visibleZaloMessage(text: string): string {
   return text.replace(/(^|[^\p{L}\p{N}_.@+-])@(?:Bot[ \t]+)?đ(?:ặ|ă\u0323|a\u0323\u0306|a\u0306\u0323)t[ \t]+BABA(?![\p{L}\p{M}\p{N}_])[ \t]*/giu, "$1");
 }
 
-const change = /취소|변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:hủy|huỷ|đổi|dời|hoãn|sửa|thay đổi|cancel|reschedule)(?![\p{L}\p{N}])/iu;
+const cancel = /취소|(?<![\p{L}\p{N}])(?:hủy|huỷ|cancel|cancelled|canceled)(?![\p{L}\p{N}])/iu;
+const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đổi|dời|hoãn|sửa|thay đổi|lùi\s+xuống|reschedule)(?![\p{L}\p{N}])/iu;
 const multiple = /(?:두|둘|세|여러|[2-9])\s*(?:건|팀|개의?\s*예약)|(?:hai|ba|[2-9])\s*(?:lượt|nhóm|đơn|lịch|yêu cầu)\s*đặt|(?:예약|đặt bàn)\s*(?:#\s*)?[12]\s*[:.)](?!\d)/iu;
 const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])hoặc(?![\p{L}\p{N}]))/iu;
 const duplicate = /중복\s*(?:예약|접수)|다시\s*보냄|이미\s*등록|(?:đặt|gửi)\s*trùng|gửi\s*lại|đã\s*đặt/iu;
@@ -57,9 +58,9 @@ function visitTimes(text: string): (string | null)[] {
   if (/\d{1,2}\s*(?:[-~–]|부터|đến)\s*\d{1,2}\s*(?:시|h|giờ)(?![\p{L}])/iu.test(text)) return [null];
   const times: (string | null)[] = [];
   // Consume a period together with its time so the same literal cannot be read twice.
-  const pattern = /(?<![\d:/])(?:(오전|오후|저녁)[ \t]*)?(\d{1,2})(?::(\d{2})(?![\d:])|[ \t]*시(?:[ \t]*(?:(\d{1,2})[ \t]*분|(반)))?|[ \t]*h(\d{2}(?!\d))?(?![\p{L}\p{N}])|[ \t]*giờ(?![\p{L}])(?:[ \t]*(?:(\d{1,2})[ \t]*phút|(rưỡi)))?)(?:[ \t]*(오전|오후|저녁|sáng|chiều|tối|trưa|am|pm)(?![\p{L}]))?/giu;
+  const pattern = /(?<![\d:/])(?:(오전|오후|저녁)[ \t]*)?(\d{1,2})(?::(\d{2})(?![\d:])|[ \t]*시(?:[ \t]*(?:(\d{1,2})[ \t]*분|(반)))?|[ \t]*h(\d{2}(?!\d))?(?![\p{L}\p{N}])|[ \t]*giờ(?![\p{L}])(?:[ \t]*(?:(\d{1,2})[ \t]*phút|(rưỡi)))?|[ \t]+(rưỡi)(?=[ \t]+(?:sáng|chiều|tối|trưa)(?!\p{L})))(?:[ \t]*(오전|오후|저녁|sáng|chiều|tối|trưa|am|pm)(?![\p{L}]))?/giu;
   for (const m of text.matchAll(pattern)) {
-    const [, before, hour, clockMinute, koreanMinute, koreanHalf, compactMinute, vietnameseMinute, vietnameseHalf, after] = m;
+    const [, before, hour, clockMinute, koreanMinute, koreanHalf, compactMinute, vietnameseMinute, vietnameseHalf, shortHalf, after] = m;
     const prefix = text.slice(0, m.index);
     const suffix = text.slice(m.index + m[0].length);
     if (/(?<![\p{L}\p{N}])(?:약|대략|khoảng|tầm)[ \t]*$/iu.test(prefix) || /^[ \t]*(?:쯤|경|정도)/u.test(suffix)) {
@@ -71,7 +72,7 @@ function visitTimes(text: string): (string | null)[] {
       times.push(null);
       continue;
     }
-    const minute = clockMinute ?? koreanMinute ?? compactMinute ?? vietnameseMinute ?? (koreanHalf || vietnameseHalf ? "30" : "00");
+    const minute = clockMinute ?? koreanMinute ?? compactMinute ?? vietnameseMinute ?? (koreanHalf || vietnameseHalf || shortHalf ? "30" : "00");
     times.push(timeKey(hour, minute, before ?? after));
   }
   return times;
@@ -79,11 +80,12 @@ function visitTimes(text: string): (string | null)[] {
 
 function customerNames(text: string): (string | null)[] {
   const names: (string | null)[] = [];
-  const label = /(?:^|[\s,;|])(?:예약자(?:명|[ \t]*이름)?|고객[ \t]*이름|성함|이름|họ và tên|họ tên|tên(?:[ \t]+(?:khách(?:[ \t]+hàng)?|người[ \t]+đặt)(?=[ \t]*[:：-]))?|người[ \t]+đặt)(?:([ \t]*[:：-][ \t]*)|[ \t]+)([^\n,;|]+)/giu;
+  const label = /(?:^|[\s,;|])(?:예약자(?:명|[ \t]*이름)?|고객[ \t]*이름|성함|이름|họ và tên|họ tên|tên(?:[ \t]+(?:khách(?:[ \t]+hàng)?|người[ \t]+đặt)(?=[ \t]*[:：-]))?|người[ \t]+đặt|(?:guest[ \t]+)?name(?=[ \t]*[:：-]))(?:([ \t]*[:：-][ \t]*)|[ \t]+)([^\n,;|]+)/giu;
   for (const m of text.matchAll(label)) {
     if (!m[1] && /^khách(?:\s|$)/iu.test(m[2])) { names.push(null); continue; }
     const name = m[2].split(/[ \t]+(?:(?:방문|날짜|일시|시간|인원|예약자|내일|오늘|모레|vào|lúc|ngày|giờ|số|tên|đặt|xin|hôm)(?![\p{L}\p{N}])|\d)/iu)[0]
-      .trim().replace(/^["“]|["”]$/g, "").replace(/님$/, "");
+      .trim().replace(/^["“]|["”]$/g, "").replace(/님$/, "")
+      .replace(/^(?:a|c)[ \t]+(?=\p{Lu})/u, "");
     names.push(name);
   }
   for (const m of text.matchAll(/(?:^|[\n,;])\s*([\p{L}\p{M}]{2,20})\s*(?:님\s*)?이름으로/gu)) {
@@ -94,11 +96,11 @@ function customerNames(text: string): (string | null)[] {
 }
 
 function partySizes(text: string): number[] {
-  const people = /\d{1,3}[ \t]*(?:[-~–]|에서|đến)[ \t]*\d{1,3}[ \t]*(?:명|người|khách|pax)(?![\p{L}\p{N}])/iu;
+  const people = /\d{1,3}[ \t]*(?:[-~–/]|에서|đến)[ \t]*\d{1,3}[ \t]*(?:명|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/iu;
   if (people.test(text)) return [];
-  const sizes = [...text.matchAll(/(?<![\d.,-])(\d{1,3})[ \t]*(?:명|người|khách|pax)(?![\p{L}\p{N}])/giu)]
+  const sizes = [...text.matchAll(/(?<![\d.,-])(\d{1,3})[ \t]*(?:명|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/giu)]
     .map(m => Number(m[1]));
-  for (const m of text.matchAll(/(?:인원|số\s*(?:người|khách))\s*[:：]\s*(\d{1,3})(?![\d.,-])/giu)) sizes.push(Number(m[1]));
+  for (const m of text.matchAll(/(?:인원|số\s*(?:người|khách)|party(?:\s+size)?)\s*[:：]\s*(\d{1,3})(?![\d.,-])/giu)) sizes.push(Number(m[1]));
   return sizes;
 }
 
@@ -109,7 +111,7 @@ export function zaloInboxCandidate(item: InboxItem): InboxCandidate {
   const text = visibleZaloMessage(item.messageText).normalize().trim();
   if (!text) return { review: "unavailable" };
   if (item.deliveryCount > 1 || item.payloadMismatchCount || duplicate.test(text)) return { review: "duplicate" };
-  if (change.test(text)) return { review: "change" };
+  if (change.test(text) || cancel.test(text)) return { review: "change" };
   if (multiple.test(text) || alternative.test(text)) return { review: "multiple" };
 
   const nameMatches = customerNames(text);
@@ -124,4 +126,50 @@ export function zaloInboxCandidate(item: InboxItem): InboxCandidate {
   return { fields: normalizeReservationCandidate({
     customerName: names[0], visitDate: dates[0], visitTime: times[0], partySize: sizes[0],
   }) };
+}
+
+const tableHint = /(?<![\p{L}\p{N}])(?:BAR\s*\d+|b\s*\d+|(?:bàn|table|테이블)\s*(?:số|#)?\s*\d+)(?![\p{L}\p{N}])/giu;
+
+function tableRequest(text: string) {
+  const hints = [...text.matchAll(tableHint)];
+  const names = hints.map(m => {
+    const number = m[0].match(/\d+$/)?.[0] ?? "";
+    return /^bar/i.test(m[0]) ? "BAR" + number : number;
+  });
+  const tableNames = [...new Set(names)];
+  const withoutHints = text.replace(tableHint, "");
+  const bar = tableNames.some(n => n.startsWith("BAR"))
+    || /(?<![\p{L}\p{N}])(?:quầy\s+bar|ghế\s+bar|chỗ\s+bar|bar\s+seats?|bar)(?![\p{L}\p{N}])|바\s*좌석/iu.test(withoutHints);
+  const abbreviatedList = hints.some(h => /^\s*(?:[-~–/,;+]|và|đến|and)\s*\d(?!\d*[:h])/iu
+    .test(text.slice(h.index + h[0].length)));
+  const unsafe = names.some(n => !reservationTables.some(t => t.name === n))
+    || (bar && names.some(n => !n.startsWith("BAR")))
+    || names.length !== tableNames.length || (!bar && tableNames.length > 1)
+    // An abbreviated list such as BAR1-3 or BAR1, 2 has unproven seats.
+    || abbreviatedList;
+  return { bar, tableNames, unsafe };
+}
+
+export function analyzeZaloReservation(item: InboxItem) {
+  const candidate = zaloInboxCandidate(item);
+  const text = visibleZaloMessage(item.messageText ?? "").normalize().trim();
+  const tables = tableRequest(text);
+  const inquiry = /\?|예약\s*(?:가능|문의)|자리\s*있|(?:còn|có)\s+(?:bàn|chỗ)|(?:được|dc|đc)\s+(?:không|ko|k)\b|(?:can|could)\s+(?:we|i)\s+(?:book|reserve)/iu;
+  const explicit = /(?<![\p{L}\p{N}])(?:đặt\s+(?:bàn|chỗ)|(?:book|reserve)\s+(?:a\s+)?table)(?![\p{L}\p{N}])|신규\s*예약|예약\s*(?:접수|등록|부탁|해주세요)/iu;
+  const form = /(?:^|\n)\s*(?:tên(?:\s+khách)?|họ\s+(?:và\s+)?tên|guest\s+name|name|예약자(?:명)?|고객\s*이름)\s*[:：]/iu;
+  const schedule = /(?:^|\n)\s*(?:ngày|giờ|date|time|방문일|날짜|방문시간|시간)[^:\n]{0,24}[:：]/iu;
+  const size = /(?:^|\n)\s*(?:số\s+(?:người|khách)|party(?:\s+size)?|인원)\s*[:：]/iu;
+  if ("review" in candidate) {
+    const intent = candidate.review === "change" && cancel.test(text) ? "cancel" : candidate.review;
+    return { intent, tables, candidate, ready: false } as const;
+  }
+  if (inquiry.test(text)) return { intent: "inquiry", tables, candidate, ready: false } as const;
+  if (!explicit.test(text) && !(form.test(text) && schedule.test(text) && size.test(text))) {
+    return { intent: "general", tables, candidate, ready: false } as const;
+  }
+  const f = candidate.fields;
+  const unsupportedDate = /(?<![\d/.-])\d{1,2}([/.-])\d{1,2}(?!\d|[/.-]\d)/u.test(text);
+  const ready = !tables.unsafe && !unsupportedDate && !!(f.customerName && f.visitDate && f.visitTime && f.partySize)
+    && (!tables.bar || !tables.tableNames.length || tables.tableNames.length === f.partySize);
+  return { intent: "new", tables, candidate, ready } as const;
 }

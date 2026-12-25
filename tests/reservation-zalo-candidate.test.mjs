@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { getBusinessDate } from '../lib/common/business-time.ts';
 import { normalizeReservationCandidate } from '../lib/reservations/candidate.ts';
 import { localVisit } from '../lib/reservations/policy.ts';
-import { visibleZaloMessage, zaloInboxCandidate } from '../lib/reservations/zalo-candidate.ts';
+import { analyzeZaloReservation, visibleZaloMessage, zaloInboxCandidate } from '../lib/reservations/zalo-candidate.ts';
 
 const received = (messageText, extra = {}) => ({
   id: 7, status: 'received', piiPurged: false, reservationIds: [],
@@ -84,4 +84,23 @@ test('structured source data can use the same candidate fields without a Zalo me
     { customerName: 'Structured Fixture', visitDate: '2026-12-25', visitTime: '18:10', partySize: 7 });
   assert.deepEqual(normalizeReservationCandidate({ visitDate: '2026-02-29', partySize: 0 }),
     { customerName: null, visitDate: null, visitTime: null, partySize: null });
+});
+test('recognizes explicit Vietnamese shorthand while leaving ambiguous time blank', () => {
+  assert.deepEqual(zaloInboxCandidate(received('Tên: a Mẫu Sen\n25/12/2026\n5 rưỡi chiều\n2ng')),
+    fields('Mẫu Sen', '2026-12-25', '17:30', 2));
+  assert.deepEqual(zaloInboxCandidate(received('25/12 7h30 2 ng')), fields(null, null, null, 2));
+  assert.equal(zaloInboxCandidate(received('7h30 2-4ng')).fields.partySize, null);
+});
+
+test('requires positive booking evidence and a complete unambiguous seat request for automation', () => {
+  const valid = 'Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng';
+  assert.deepEqual(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).tables.tableNames, ['BAR1', 'BAR2', 'BAR3']);
+  assert.equal(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).ready, true);
+  assert.equal(analyzeZaloReservation(received(valid + '\nBAR1-3')).ready, false);
+  assert.equal(analyzeZaloReservation(received(valid + '\nb14')).ready, true);
+  assert.equal(analyzeZaloReservation(received(valid.replace('2026-12-25', '25/12'))).ready, false);
+  assert.equal(analyzeZaloReservation(received(valid + '\nlùi xuống 20h')).intent, 'change');
+  assert.equal(analyzeZaloReservation(received(valid + '\nhủy')).intent, 'cancel');
+  assert.equal(analyzeZaloReservation(received(valid + '\ncòn bàn không')).intent, 'inquiry');
+  assert.equal(analyzeZaloReservation(received(valid.replace('Đặt bàn\n', ''))).intent, 'general');
 });
