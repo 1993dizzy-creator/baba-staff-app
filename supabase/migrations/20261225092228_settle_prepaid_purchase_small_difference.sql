@@ -1,6 +1,6 @@
 -- BABA-DOT-01E-F-9-B. An Liên (ledger party 27) fruit, paid in full at purchase: the amount in the
 -- ledger sheet is what was paid, and a shortfall under 10,000 VND is settled without cash.
--- Additive only: four new functions, no table, trigger, existing function or row is changed.
+-- Additive only: six new functions and one insert trigger. No table, existing function or row is changed.
 -- The cash part is the existing ledger_pay_payables_v1; the noncash part is the existing
 -- 'payable_small_difference_writeoff' ledger_correction contract read by lib/ledger/payables.ts.
 begin;
@@ -18,6 +18,35 @@ create function public.ledger_purchase_difference_payload_v1(
     'paymentTransactionId', p_payment_transaction_id, 'basis', p_basis, 'sheetReference', btrim(p_sheet_reference),
     'sheetSourceKey', btrim(p_sheet_source_key), 'paymentConfirmed', p_payment_confirmed);
 $$;
+
+-- One sheet entry, whatever business date the key carries: file, tab and entry id of the existing
+-- sheet-entry:<file>:<tab>:<business date>:<entry id> key. Null for every other kind of source key.
+create function public.ledger_sheet_source_id_v1(p_source_key text) returns text
+language sql immutable set search_path = pg_catalog as $$
+  select m[1] || ':' || m[2] || ':' || lower(m[3])
+  from regexp_match(btrim(p_source_key), '^sheet-entry:([^:]+):([^:]+):[^:]*:([^:]+)$') m;
+$$;
+
+-- The other direction: a manual entry cannot book a sheet entry that a settlement already used.
+-- unique_violation is what ledger_create_manual_transaction_v1 already answers as duplicate_source.
+create function public.ledger_sheet_source_guard_v1() returns trigger
+language plpgsql security definer set search_path = pg_catalog, public as $$
+declare
+  v_source_id text := public.ledger_sheet_source_id_v1(new.source_key);
+begin
+  if v_source_id is null then return new; end if;
+  perform pg_advisory_xact_lock(hashtextextended('ledger-sheet-source:' || v_source_id, 0));
+  if exists (select 1 from public.ledger_transactions t where t.source_type = 'ledger_correction'
+      and t.source_snapshot->>'sheetSourceId' = v_source_id) then
+    raise exception using errcode = 'unique_violation', message = 'LEDGER_SHEET_SOURCE_USED';
+  end if;
+  return new;
+end $$;
+
+-- Named to run before the other insert guards: both paths take the source lock before any month lock.
+create trigger ledger_a_sheet_source_guard before insert on public.ledger_transactions
+  for each row when (new.source_type = 'manual' and new.source_key like 'sheet-entry:%')
+  execute function public.ledger_sheet_source_guard_v1();
 
 -- What one request really is, from the ledger rows and not from its recorded result:
 --   not_recorded  no trace of the key: never committed (or still running behind the request lock)
@@ -112,7 +141,7 @@ declare
   v_difference numeric(16,3) := p_original_amount - p_paid_amount;
   v_ids bigint[]; v_covered bigint[]; v_target bigint; v_target_amount numeric; v_allocations jsonb;
   v_row record; v_snapshot jsonb; v_writeoff_id bigint;
-  v_memo text; v_state text; v_source text[];
+  v_memo text; v_state text; v_source text[]; v_source_id text := public.ledger_sheet_source_id_v1(p_sheet_source_key);
   v_cell text := substring(upper(regexp_replace(p_sheet_reference, '[[:space:]$]', '', 'g')) from '^[^!]+!([A-Z]{1,3}[1-9][0-9]{0,5})$');
 begin
   select lower(role::text) into v_role from public.users
@@ -154,7 +183,8 @@ begin
   end if;
   if v_state <> 'not_recorded' then return jsonb_build_object('status', 'settlement_evidence_mismatch'); end if;
 
-  -- The month close lock of ledger_close_month_v1, then the party lock shared with ordinary payments.
+  -- The sheet source lock shared with manual entries, the month close lock of ledger_close_month_v1, then the party lock shared with ordinary payments.
+  perform pg_advisory_xact_lock(hashtextextended('ledger-sheet-source:' || v_source_id, 0));
   perform pg_advisory_xact_lock(hashtext('ledger_month_close'), hashtext(v_month::text));
   perform pg_advisory_xact_lock(hashtextextended('ledger-payable-party:' || p_party_id::text, 0));
   insert into public.ledger_payable_payment_requests(request_id, actor_user_id, request_payload)
@@ -200,13 +230,13 @@ begin
       and t.source_snapshot->>'adjustmentType' = 'payable_small_difference_writeoff');
 
     -- The same entry id or the same cell of that file and tab already settled something, whatever date or
-    -- request id is given now; or the entry is already booked as a manual entry. Read under the party lock.
+    -- request id is given now; or the entry is booked as a manual entry. Read under the source and party locks.
     v_status := 'sheet_source_used';
     exit checks when exists (select 1 from public.ledger_transactions t where t.party_id = p_party_id and t.source_type = 'ledger_correction'
-        and t.source_snapshot->>'sheetFileId' = v_source[1] and t.source_snapshot->>'sheetTabId' = v_source[2]
-        and (t.source_snapshot->>'sheetEntryId' = v_source[4] or t.source_snapshot->>'sheetCell' = v_cell))
-      or exists (select 1 from public.ledger_transactions t where t.source_type = 'manual' and t.source_key = btrim(p_sheet_source_key)
-        and t.status <> 'cancelled');
+        and (t.source_snapshot->>'sheetSourceId' = v_source_id or (t.source_snapshot->>'sheetFileId' = v_source[1]
+          and t.source_snapshot->>'sheetTabId' = v_source[2] and t.source_snapshot->>'sheetCell' = v_cell)))
+      or exists (select 1 from public.ledger_transactions t where t.source_type = 'manual' and t.status <> 'cancelled'
+        and t.source_key like 'sheet-entry:%' and public.ledger_sheet_source_id_v1(t.source_key) = v_source_id);
 
     -- Lock the day's payables in id order (the order ledger_pay_payables_v1 uses), then read them.
     perform 1 from public.ledger_payables p where p.party_id = p_party_id and p.expense_transaction_id in (
@@ -295,7 +325,7 @@ begin
       'nonCash', true, 'cashMovementAmount', 0, 'payableId', v_row.id, 'originalTransactionId', v_row.expense_transaction_id,
       'originalAmount', v_row.original_amount, 'writeoffAmount', v_row.original_amount - v_row.paid, 'actualPaidAmount', v_row.paid,
       'paymentTransactionId', v_payment_id, 'settlementBasis', p_basis, 'sheetReference', btrim(p_sheet_reference),
-      'sheetSourceKey', btrim(p_sheet_source_key), 'sheetFileId', v_source[1], 'sheetTabId', v_source[2], 'sheetFiscalYear', extract(year from p_business_date)::int,
+      'sheetSourceKey', btrim(p_sheet_source_key), 'sheetSourceId', v_source_id, 'sheetFileId', v_source[1], 'sheetTabId', v_source[2], 'sheetFiscalYear', extract(year from p_business_date)::int,
       'sheetEntryId', v_source[4], 'sheetCell', v_cell, 'paymentConfirmed', true, 'paymentConfirmedBy', p_actor_user_id,
       'settlementRequestId', p_request_id, 'settlementOriginalAmount', p_original_amount,
       'settlementPaidAmount', p_paid_amount, 'settlementDifference', v_difference);
@@ -360,6 +390,8 @@ end $$;
 
 revoke all on function public.ledger_purchase_difference_payload_v1(bigint,date,bigint[],numeric,numeric,bigint,timestamptz,bigint,text,text,text,boolean)
   from public, anon, authenticated, service_role;
+revoke all on function public.ledger_sheet_source_id_v1(text) from public, anon, authenticated, service_role;
+revoke all on function public.ledger_sheet_source_guard_v1() from public, anon, authenticated, service_role;
 revoke all on function public.ledger_purchase_difference_state_v1(uuid) from public, anon, authenticated, service_role;
 revoke all on function public.ledger_settle_purchase_difference_v1(uuid,bigint,date,bigint[],numeric,numeric,bigint,timestamptz,bigint,text,text,text,boolean,bigint)
   from public, anon, authenticated;
