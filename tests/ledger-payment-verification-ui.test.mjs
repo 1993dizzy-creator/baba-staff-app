@@ -45,6 +45,9 @@ function load(states, updates = []) {
       sendPayablePayment: async (body, onPaid) => { const response = await fetch('/api/admin/ledger/payables/pay', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); if(!response.ok) throw Error('PAYMENT_FAILED'); await onPaid(); },
     },
     '@/components/ledger/PayablePaymentRecovery': { __esModule:true, default:()=>null },
+    '@/lib/ledger/purchase-difference-settlement': createRequire(import.meta.url)('../lib/ledger/purchase-difference-settlement.ts'),
+    '@/lib/ledger/purchase-difference-client': { pendingDifferenceSettlement: () => null },
+    './PurchaseDifferenceSettlement': { __esModule: true, default: () => null },
     '@/lib/ledger/supplier-prepayments': createRequire(import.meta.url)('../lib/ledger/supplier-prepayments.ts'),
   })[name], mod, mod.exports);
   return { component: mod.exports.default };

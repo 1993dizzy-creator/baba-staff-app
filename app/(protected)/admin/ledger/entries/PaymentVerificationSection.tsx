@@ -14,6 +14,9 @@ import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-message
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
 import PurchaseSettlementDetails from "@/components/ledger/PurchaseSettlementDetails";
 import type { PurchaseSettlement } from "@/lib/ledger/payables";
+import { differenceSettlementTarget, type DifferenceSettlementTarget } from "@/lib/ledger/purchase-difference-settlement";
+import { pendingDifferenceSettlement } from "@/lib/ledger/purchase-difference-client";
+import PurchaseDifferenceSettlement from "./PurchaseDifferenceSettlement";
 import { planPrepaymentApplication, totalUnusedPrepayment, type UnusedPrepayment } from "@/lib/ledger/supplier-prepayments";
 
 // Pseudo account: settle from the party's unused 선결제 (allocations only, no new outflow).
@@ -72,6 +75,11 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   const [review, setReview] = useState<{ requestId: string; body: PayablePaymentBody } | null>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const [reconciliationParties, setReconciliationParties] = useState<number[]>([]);
+  // F-9-B final settlement: target null = only an earlier request with an unknown outcome.
+  const [settlement, setSettlement] = useState<{ target: DifferenceSettlementTarget | null; supplierName: string } | null>(null);
+  const [settlementPending, setSettlementPending] = useState(false);
+  const refreshSettlementPending = () => { try { setSettlementPending(!!pendingDifferenceSettlement()); } catch { setSettlementPending(false); } };
+  useEffect(() => { if (canPay) refreshSettlementPending(); }, [canPay]);
   useEffect(() => {
     if (!canPay) return;
     const refresh = () => {
@@ -159,7 +167,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   const recoveryParties = [...new Set([...group.items.map(item => item.partyId), ...reconciliationParties])];
   const title = suppliedGroup ? (vi ? "Khác · Chưa xác minh thanh toán" : "기타 · 결제 미확인")
     : (vi ? "Yêu cầu thanh toán cần đối soát" : "결과 확인이 필요한 결제 요청");
-  const footer = <div className={styles.detailFooter}>{selected ? <>
+  const footer = <div className={styles.detailFooter}>{settlement ? <button type="button" onClick={() => { setSettlement(null); refreshSettlementPending(); }} style={{ ...secondaryButtonStyle, width: "100%" }}>{vi ? "Quay lại" : "목록으로"}</button> : selected ? <>
         <button type="button" disabled={!canSubmit} onClick={() => void submit()} style={{ ...primaryButtonStyle, width: "100%" }}>{busy ? (vi ? "Đang ghi…" : "기록 중…")
           : fixedMode ? (vi ? "Xác nhận và thanh toán" : "확인한 내용으로 결제")
             : (vi ? "Xác nhận thanh toán" : "결제 확정")}</button>
@@ -167,14 +175,16 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
       </> : <button type="button" onClick={() => setOpen(false)} style={{ ...secondaryButtonStyle, width: "100%" }}>{vi ? "Đóng" : "닫기"}</button>}</div>;
   const content = (<div className={styles.payableSheetBody}>
         <p className={styles.verificationNotice} role="note">{vi ? "Số tiền này không được tính vào công nợ cuối tháng. Hãy ghi nhận sau khi đã xác nhận thanh toán thực tế." : "이 금액은 월말 미납에 포함되지 않습니다. 실제 지급 여부를 확인한 뒤 기록하세요."}</p>
-        <div className={styles.payableDetailHeader}><strong>🧾 {title}</strong><span>{vi ? "Còn lại" : "남은 금액"} <b>{money(group.amount)}</b></span></div>
+        {settlement ? null : <div className={styles.payableDetailHeader}><strong>🧾 {title}</strong><span>{vi ? "Còn lại" : "남은 금액"} <b>{money(group.amount)}</b></span></div>}
         <p className={styles.payableReadOnlyHint} role="note">{canPay
           ? (vi ? "Chỉ ghi khi đã xác nhận thanh toán thực tế." : "실제 지급을 확인한 건만 기록하세요.")
           : (vi ? "Chỉ xem. Không thể ghi thanh toán cho tháng trước." : "조회만 가능합니다. 과거월은 결제를 기록할 수 없습니다.")}</p>
         {error ? <p className={styles.error} role="alert">{prepaymentMessage(error, vi) ?? payablePaymentErrorMessage(error,vi)}</p> : null}
         {error === "IDEMPOTENCY_KEY_REQUIRED" ? <PayablePaymentRefreshButton vi={vi}/> : null}
         {canPay ? recoveryParties.map(partyId => <PayablePaymentRecovery key={partyId} partyId={partyId} vi={vi} accounts={accounts} onConfirmed={async requirePayables => { await onPaid(requirePayables); setSelected(null); }} />) : null}
-        {selected ? <div className={styles.verificationForm}>
+        {canPay && settlementPending && !settlement && !selected ? <button type="button" onClick={() => setSettlement({ target: null, supplierName: "" })} style={secondaryButtonStyle}>{vi ? "Kiểm tra yêu cầu quyết toán chưa rõ kết quả" : "결과 미확인 최종 정산 요청 확인"}</button> : null}
+        {settlement ? <PurchaseDifferenceSettlement target={settlement.target} supplierName={settlement.supplierName} accounts={accounts} vi={vi} onPaid={onPaid} />
+        : selected ? <div className={styles.verificationForm}>
           {single ? <div className={styles.detailSummary}>
             <div className={styles.detailTop}><strong>{itemName(single)}</strong><span className={styles.detailStatus}>{vi ? "Thanh toán riêng" : "개별 결제"}</span></div>
             <span className={styles.detailMeta}>{shortDate(single.businessDate)} · {single.supplierName} · {vi ? "Còn lại" : "남은 금액"} {money(single.remainingAmount)}</span>
@@ -249,6 +259,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
               const dateOpen = expanded.has(key);
               // 일괄 결제 only when 2+ unresolved items remain on this date (and never in a past month).
               const bulkable = canPay && (planVerificationDatePayment(dateGroup.items)?.allocations.length ?? 0) >= 2;
+              const settlementTarget = canPay ? differenceSettlementTarget(dateGroup.items) : null;
               return <div key={key} role="group" className={styles.verificationDate} aria-label={shortDate(dateGroup.businessDate)}>
                 {/* Toggle and 일괄 결제 are sibling buttons, so a bulk tap never toggles the date. */}
                 <div className={styles.verificationDateHeader}>
@@ -258,6 +269,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
                   </button>
                   {bulkable ? <button type="button" className={`${styles.itemAction} ${styles.verificationBulkAction}`} onClick={() => start({ bulk: true, partyId: partyGroup.partyId, supplierName: partyGroup.name, businessDate: dateGroup.businessDate, items: dateGroup.items })}>{vi ? "Thanh toán gộp" : "일괄 결제"}</button> : null}
                 </div>
+                {settlementTarget ? <button type="button" className={styles.itemAction} onClick={() => { setError(""); setSettlement({ target: settlementTarget, supplierName: partyGroup.name }); }}>{vi ? "Quyết toán cuối (lệch dưới 10.000 ₫)" : "최종 정산 (차액 10.000 ₫ 미만)"}</button> : null}
                 {/* One row: name (ellipsis) | remaining | 개별 결제 */}
                 {dateOpen ? dateGroup.items.map((item) => <article key={item.payableId} className={styles.verificationItem}>
                   <strong className={styles.verificationName}>{itemName(item)}</strong><strong className={styles.verificationItemAmount} aria-label={vi ? "Còn lại" : "남은 금액"}>{money(item.remainingAmount)}</strong>
@@ -269,9 +281,9 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
           </section>)}
         </div>}
       </div>);
-  const sheet = <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={title} closeLabel={vi ? "Đóng" : "닫기"} saving={busy} onClose={() => { setSelected(null); setOpen(false); }}
+  const sheet = <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={title} closeLabel={vi ? "Đóng" : "닫기"} saving={busy} onClose={() => { setSelected(null); setSettlement(null); setOpen(false); refreshSettlementPending(); }}
       footer={footer}>{content}</BarSheet>;
-  if (!suppliedGroup && !(canPay && reconciliationParties.length)) return null;
+  if (!suppliedGroup && !(canPay && (reconciliationParties.length || settlementPending || settlement))) return null;
   return <>
     {/* Same markup/classes as a party row in .payableParties */}
     {suppliedGroup ? <button type="button" onClick={() => { setOpen(true); if (canPay) void loadPrepayments(); }}>
