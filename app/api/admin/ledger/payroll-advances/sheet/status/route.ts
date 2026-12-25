@@ -1,5 +1,5 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
-import { sheetPayrollAdvanceRpcArgs } from "@/lib/ledger/sheet-payroll-advance";
+import { sheetAdvanceRecord, sheetPayrollAdvanceRpcArgs } from "@/lib/ledger/sheet-payroll-advance";
 import { supabaseServer } from "@/lib/supabase/server";
 
 // Read-only outcome of one sheet advance request, after an unknown answer.
@@ -10,7 +10,7 @@ export async function POST(request: Request) {
   if (typeof args === "string") return ledgerJson({ ok: false, code: args }, 400);
   const { data, error } = await supabaseServer.rpc("ledger_sheet_payroll_advance_status_v1", args);
   const result = data as { status?: string; resendable?: boolean; transactionId?: number; payrollAdjustmentId?: number } | null;
-  if (error || !result?.status) {
+  if (error || !result?.status || (["completed", "cancelled"].includes(result.status) && !sheetAdvanceRecord(result))) {
     console.error("[LEDGER_SHEET_PAYROLL_ADVANCE_STATUS_FAILED]", { code: error?.code });
     return ledgerJson({ ok: false, code: "SHEET_ADVANCE_STATUS_UNAVAILABLE" }, 503);
   }

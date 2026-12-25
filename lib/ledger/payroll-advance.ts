@@ -12,9 +12,11 @@ export type PayrollAdvanceInput = {
   occurredAt: string;
   fromAccountId: number;
   memo: string | null;
+  // Advances recorded from the ledger sheet that the actor checked to be different payments.
+  separateTransactionIds?: number[];
 };
 
-const ALLOWED_KEYS = new Set(["requestId", "userId", "amount", "occurredAt", "fromAccountId", "memo"]);
+const ALLOWED_KEYS = new Set(["requestId", "userId", "amount", "occurredAt", "fromAccountId", "memo", "separateTransactionIds"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OCCURRED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -36,7 +38,9 @@ export function parsePayrollAdvanceInput(body: unknown): PayrollAdvanceInput | n
   if (record.memo !== undefined && record.memo !== null && typeof record.memo !== "string") return null;
   const memo = typeof record.memo === "string" ? record.memo.trim().slice(0, 500) || null : null;
   if (!requestId || !userId || !fromAccountId || !occurredAt || !Number.isSafeInteger(amount) || amount < 1) return null;
-  return { requestId, userId, amount, occurredAt, fromAccountId, memo };
+  const separate = record.separateTransactionIds;
+  if (separate !== undefined && (!Array.isArray(separate) || separate.length > 50 || !separate.every(id => Number.isSafeInteger(id) && id > 0))) return null;
+  return { requestId, userId, amount, occurredAt, fromAccountId, memo, ...(separate !== undefined && { separateTransactionIds: separate as number[] }) };
 }
 
 // Source keys written by ledger_create_payroll_advance_payment_v1. Historical
@@ -55,6 +59,7 @@ export function isLedgerPayrollAdvanceSourceKey(sourceKey: string | null | undef
 
 export function payrollAdvanceErrorStatus(status: string) {
   if (status === "forbidden") return 403;
+  if (["possible_duplicate", "partial_record_found", "advance_cancelled", "evidence_mismatch"].includes(status)) return 409;
   if (status === "request_conflict" || status === "payroll_locked" || status === "month_closed") return 409;
   if (status === "employee_not_found") return 404;
   return 400;

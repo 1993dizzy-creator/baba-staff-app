@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { database } from './helpers/inventory-ledger-fixture.mjs';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
+import { sheetMonthError } from '../lib/ledger/sheet-payroll-advance.ts';
 
 const read = name => readFileSync(`supabase/migrations/${name}`, 'utf8').replaceAll('\r\n', '\n');
 const cut = (text, from, to, extra = 0) => { const a = text.indexOf(from), b = text.indexOf(to, a); assert.ok(a >= 0 && b > a, from); return text.slice(a, b + extra); };
@@ -12,6 +13,14 @@ const NEW = '20261225104851_record_sheet_payroll_advance.sql';
 const RECORD = 'ledger_record_sheet_payroll_advance_v1', STATUS = 'ledger_sheet_payroll_advance_status_v1';
 const TABLES = ['ledger_transactions', 'ledger_movements', 'payroll_monthly_adjustments', 'ledger_audit_logs', 'ledger_payables', 'ledger_payable_allocations'];
 const FILE = 'fixture-ledger-file-2026';
+// [sheet name, tab id, expected answer for 2026-12]
+const DATED = '20261201', PLAIN = '1234567';
+const MONTH_CASES = [
+  ...['12월', ' 12 월 ', "'12월'", 'T12', 't.12', 'Tháng 12', 'THANG 12', '2026-12', '2026.12', '12/2026', '202612', '20261201', '2026년 12월', '26년 12월', '장부 12월', '2026-12-24'].flatMap(name => [[name, DATED, null], [name, PLAIN, null]]),
+  ...['11월', 'T11', 'Tháng 1', '2026-11', '2025-12', '2025년 12월', '25년12월', '11/2026', '202601', '1월'].flatMap(name => [[name, DATED, 'mismatch'], [name, PLAIN, 'mismatch']]),
+  ...['11월 12월', '11~12월', '11월-12월', '13월', '0월', 'T13', '2025/2026 12월', '121월'].flatMap(name => [[name, DATED, 'unclear'], [name, PLAIN, 'unclear']]),
+  ['장부', DATED, null], ['장부', PLAIN, 'unclear'], ['Sheet', PLAIN, 'unclear'], ['2026', PLAIN, 'unclear'],
+];
 
 test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESERVATION_PG_BIN }, async t => {
   const cluster = await startPushCluster('f9c', { bare: true });
@@ -22,6 +31,11 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
     await database(Adapter);
     await db.query(read('202608210004_add_ledger_payable_payments.sql'));
     await db.query(read('20261018105936_add_payable_payment_idempotency_v2.sql'));
+    const month = read('202608210008_add_ledger_month_close_corrections.sql');
+    const guard = cut(month, 'create or replace function public.ledger_payable_allocation_month_guard_v1', 'create or replace function public.ledger_card_reconciliation_m');
+    const triggered = (await db.query("select 1 from pg_trigger where tgname='ledger_payable_allocations_month_guard'")).rows.length;
+    await db.query(triggered ? guard.slice(0, guard.indexOf('create trigger')) : guard);
+    await db.query(read('20261106120000_add_supplier_prepayments.sql'));
     const manualSql = read('20261031070537_meal_adjustment_original_business_date.sql');
     await db.query(cut(manualSql, 'create or replace function public.ledger_create_manual_transaction_v1(', '\ncommit;'));
     // Payroll: the real tables, paid-month trigger, month lock and confirmation table.
@@ -45,7 +59,7 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
     const before = await objects();
     await db.query(read(NEW));
     const after = await objects();
-    assert.equal(after.length, before.length + 7, 'six functions and one trigger');
+    assert.equal(after.length, before.length + 10, 'nine functions and one trigger');
     for (const row of before) assert.deepEqual(after.find(x => x.name === row.name), row, 'existing objects unchanged');
 
     await db.query(`update users set name='u'||id, username='u'||id;
@@ -53,8 +67,9 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
         (5,'master',true,true,'master','Master','master'),(24,'staff',true,true,'Cô thêm','Nguyễn Thị Thêm','them'),
         (30,'staff',true,true,'giang','Trần Văn Giang','giang1'),(33,'staff',true,true,'giang','Lê Thị Giang','giang2'),
         (40,'staff',false,false,'nghi','Đã Nghỉ','nghi'),(41,'owner',true,true,'chu','Chủ Quán','chu');
-      insert into users(id,role,is_active,app_login_enabled,name,username) select n,'staff',true,true,'nv'||n,'nv'||n from generate_series(100,160) n;
+      insert into users(id,role,is_active,app_login_enabled,name,username) select n,'staff',true,true,'nv'||n,'nv'||n from generate_series(100,260) n;
       insert into ledger_month_closures(month,status) values('2026-11-01','closed');
+      insert into ledger_parties(id,name,type) values(27,'An Liên','supplier') on conflict (id) do nothing;
       insert into ledger_categories(id,name,kind) values(34,'F9C','expense') on conflict (id) do update set kind='expense',is_active=true;`);
 
     const rows = async (sql, args = []) => (await db.query(sql, args)).rows;
@@ -73,6 +88,8 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
       [b.key, b.user, b.name, b.amount, b.at, b.account, b.month, b.sheet, b.source, b.confirmed, b.separate, b.memo, b.actor])).rows[0].r;
     const record = (b, client) => call(RECORD, b, client), status = (b, client) => call(STATUS, b, client);
     const ordinary = async (b, client = db) => (await client.query('select ledger_create_payroll_advance_payment_v1($1,$2,$3,$4,$5,$6,$7) as r', [b.key, b.user, b.amount, b.at, b.account, b.memo, b.actor])).rows[0].r;
+    const plain = async (b, separate = [], client = db) => (await client.query('select ledger_create_payroll_advance_payment_v2($1,$2,$3,$4,$5,$6,$7,$8) as r', [b.key, b.user, b.amount, b.at, b.account, b.memo, b.actor, separate])).rows[0].r;
+    const plainRefused = async (b, expected, separate) => { const s = await snapshot(), r = await plain(b, separate); assert.equal(r.status, expected, JSON.stringify(r)); assert.deepEqual(await snapshot(), s, `${expected} writes nothing`); return r; };
     const cancel = async id => (await one("select ledger_cancel_payroll_advance_payment_v1($1,'fixture',2) as r", [id])).r;
     const snapshot = async () => { const all = {}; for (const table of TABLES) all[table] = await rows(`select * from ${table} order by id`); return all; };
     const refused = async (b, expected) => { const s = await snapshot(), r = await record(b); assert.equal(r.status, expected, JSON.stringify(r)); assert.deepEqual(await snapshot(), s, `${expected} writes nothing`); return r; };
@@ -235,7 +252,7 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
         [{ source: `sheet-entry:${FILE}:20261101:2026-12-20:expense-ung-luong-zz` }, 'sheet_source_mismatch'], [{ month: '2026-11-01' }, 'payroll_month_mismatch'],
       ]) await refused(base(user, change), expected);
       assert.equal((await record(base(30, { name: 'Trần Văn Giang' }))).status, 'created', 'the full name settles a shared display name');
-      const future = new Date(Date.now() + 40 * 86400000).toISOString().slice(0, 10); await refused(base(user, { date: future }), 'business_date_mismatch');
+      const future = new Date(Date.now() + 40 * 86400000).toISOString().slice(0, 10); await refused(base(user, { date: future, sheet: `${Number(future.slice(5, 7))}월!G1` }), 'business_date_mismatch');
     });
 
     await t.test('03:00 business day, month end, month close, paid and confirmed payroll', async () => {
@@ -278,13 +295,166 @@ test('F-9-C sheet advance on native PostgreSQL', { skip: !process.env.BABA_RESER
       const s = await snapshot(); await assert.rejects(record(base(nextEmployee())), /SHEET_PAYROLL_ADVANCE_NOT_PROVEN/); await db.query('drop trigger f9c_shift on ledger_movements'); assert.deepEqual(await snapshot(), s);
     });
 
+    await t.test('FIX-01: the ordinary form and the sheet path protect each other in both orders', async () => {
+      const user = nextEmployee(), sheet = base(user), first = await record(sheet); assert.equal(first.status, 'created');
+      const again = base(user, { date: '2026-12-22' });
+      const held = await plainRefused(again, 'possible_duplicate');
+      assert.deepEqual(held.candidates, [{ transactionId: first.transactionId, payrollAdjustmentId: first.payrollAdjustmentId }]);
+      await plainRefused(again, 'possible_duplicate', [999999]);
+      // Another amount, month or employee is not a candidate.
+      for (const other of [base(user, { amount: 1400000 }), base(user, { date: '2026-10-06' }), base(nextEmployee())]) assert.equal((await plain(other)).status, 'created');
+      // Named as a different payment: recorded, with the names kept in an audit.
+      const second = await plain(again, [first.transactionId]); assert.equal(second.status, 'created');
+      assert.deepEqual((await one("select after_snapshot->'separateTransactionIds' v from ledger_audit_logs where entity_id=$1 and action='payroll_advance_confirmed_separate'", [second.transactionId])).v, [Number(first.transactionId)]);
+      assert.equal((await plain(again)).status, 'duplicate'); assert.equal((await status(sheet)).status, 'completed');
+      // Two ordinary advances are treated as before.
+      const usual = nextEmployee(); for (let i = 0; i < 2; i++) assert.equal((await plain(base(usual))).status, 'created');
+      // Ordinary first, then the sheet: held in the other direction as well.
+      const reverse = nextEmployee(), old = await plain(base(reverse)); await refused(base(reverse), 'possible_duplicate');
+      assert.equal((await record(base(reverse, { separate: [old.transactionId] }))).status, 'created');
+      // A cancelled sheet advance no longer blocks a payment that a person enters.
+      const gone = nextEmployee(), g = base(gone), made = await record(g); await cancel(made.transactionId);
+      await plainRefused(g, 'advance_cancelled'); assert.equal((await plain(base(gone))).status, 'created');
+      // The ordinary refusals of v1 come through unchanged.
+      for (const [change, expected] of [[{ actor: 1 }, 'forbidden'], [{ key: 'x' }, 'invalid_request_id'], [{ amount: 0 }, 'invalid_amount'], [{ at: null }, 'invalid_date'], [{ user: 9999 }, 'employee_not_found'],
+        [{ account: 999 }, 'invalid_accounts'], [{ user: 41 }, 'employee_not_payroll_eligible'], [{ at: '2026-11-03T12:00:00+07:00' }, 'month_closed']]) await plainRefused({ ...base(gone), ...change }, expected);
+      // The same key on the ordinary form: done only while the ledger proves it.
+      const same = base(nextEmployee()), r = await record(same); assert.deepEqual([(await plain(same)).status, (await plain(same)).transactionId], ['duplicate', r.transactionId]);
+      await plainRefused({ ...same, amount: 5 }, 'request_conflict');
+      for (const sql of [`delete from ledger_movements where transaction_id=${r.transactionId}`, `delete from ledger_audit_logs where entity_id=${r.transactionId}`, `update ledger_movements set amount=amount-1 where transaction_id=${r.transactionId}`,
+        `update payroll_monthly_adjustments set amount=amount+1 where id=${r.payrollAdjustmentId}`, `delete from payroll_monthly_adjustments where id=${r.payrollAdjustmentId}`,
+        `delete from payroll_monthly_adjustments where id=${r.payrollAdjustmentId};delete from ledger_movements where transaction_id=${r.transactionId};delete from ledger_transactions where id=${r.transactionId}`])
+        await damaged(sql, async () => { await plainRefused(same, 'evidence_mismatch'); await plainRefused(base(same.user), 'partial_record_found', [r.transactionId]); });
+    });
+
+    await t.test('FIX-01: both paths at the same moment record one advance', async () => {
+      const x = await cluster.connect('service_role'), y = await cluster.connect('service_role'); const wins = { sheet: 0, ordinary: 0 };
+      for (let i = 0; i < 16; i++) {
+        const user = nextEmployee(), s = base(user), o = base(user);
+        const runs = [() => record(s, x), () => plain(o, [], y)], replies = await Promise.all((i % 2 ? runs : runs.reverse()).map(run => run()));
+        assert.deepEqual(replies.map(r => r.status).sort(), ['created', 'possible_duplicate']); assert.deepEqual(await count(user), { a: 1, t: 1 });
+        wins[(await status(s)).status === 'completed' ? 'sheet' : 'ordinary']++;
+      }
+      // Fixed orders: the second path waits for the first one's commit and then sees it.
+      for (const sheetFirst of [true, false]) {
+        const user = nextEmployee(), s = base(user), o = base(user); await x.query('begin');
+        assert.equal((await (sheetFirst ? record(s, x) : plain(o, [], x))).status, 'created');
+        const second = sheetFirst ? plain(o, [], y) : record(s, y); await new Promise(resolve => setTimeout(resolve, 200)); await x.query('commit');
+        assert.equal((await second).status, 'possible_duplicate'); assert.deepEqual(await count(user), { a: 1, t: 1 });
+      }
+      // The same key on both paths at once is one advance.
+      const key = base(nextEmployee()), replies = await Promise.all([record(key, x), plain(key, [], y)]);
+      assert.equal(replies.filter(r => r.status === 'created').length, 1); assert.deepEqual(await count(key.user), { a: 1, t: 1 });
+      t.diagnostic(`ordinary race winners ${JSON.stringify(wins)}`);
+    });
+
+    await t.test('FIX-01: every damaged piece of evidence is held, and nothing is written', async () => {
+      const b = base(nextEmployee()), r = await record(b), c = base(nextEmployee()), cr = await record(c); await cancel(cr.transactionId);
+      const audit = (id, action, change) => `update ledger_audit_logs set ${change} where entity_id=${id} and action='${action}'`;
+      const set = (column, path, value) => `${column}=jsonb_set(${column},'{${path}}','${value}')`;
+      const created = change => audit(r.transactionId, 'payroll_advance_payment_created', change), sheet = change => audit(r.transactionId, 'payroll_advance_sheet_source_recorded', change);
+      const tx = change => `update ledger_transactions set ${change} where id=${r.transactionId}`, adj = change => `update payroll_monthly_adjustments set ${change} where id=${r.payrollAdjustmentId}`;
+      const active = [
+        ...['sheetFileId', 'sheetTabId', 'sheetCell', 'sheetEntryId', 'sheetSourceId', 'sheetFiscalYear', 'paymentConfirmedBy'].flatMap(key => [tx(set('source_snapshot', key, '"9"')), tx(`source_snapshot=source_snapshot-'${key}'`), sheet(set('after_snapshot', key, '"9"'))]),
+        ...['sheetReference', 'sheetSourceKey', 'employeeName', 'userId', 'fromAccountId', 'payrollMonth', 'paymentConfirmed'].flatMap(key => [tx(set('source_snapshot', `sheetRequest,${key}`, '"9"')), sheet(set('after_snapshot', `sheetRequest,${key}`, '"9"'))]),
+        ...['userId', 'employee', 'paymentKind', 'payrollMonth', 'payrollAdjustmentId', 'requestId'].map(key => tx(set('source_snapshot', key, '"9"'))),
+        ...['requestId', 'transactionId', 'payrollAdjustmentId'].map(key => sheet(set('after_snapshot', key, '9'))), sheet("reason='x'"), sheet('actor_user_id=5'), sheet("entity_id=1"),
+        ...['id', 'amount', 'business_date', 'source_key', 'operation_id', 'status', 'created_by', 'category_id', 'payrollAdjustment,id', 'payrollAdjustment,user_id', 'payrollAdjustment,amount', 'payrollAdjustment,payroll_month', 'payrollAdjustment,source_key',
+          'source_snapshot,employee', 'source_snapshot,userId'].map(key => created(set('after_snapshot', key, '9'))), created("after_snapshot=jsonb_set(after_snapshot,'{occurred_at}','\"2026-12-20T01:00:00Z\"')"), created('actor_user_id=5'), created('entity_id=1'), created("after_snapshot='{}'"),
+        `insert into ledger_audit_logs(actor_user_id,action,entity_type,entity_id,after_snapshot) select actor_user_id,action,entity_type,entity_id,after_snapshot from ledger_audit_logs where entity_id=${r.transactionId}`,
+        tx('confirmed_by=5'), tx('created_by=5'), tx("source_key=source_key||'x'"), tx('operation_id=gen_random_uuid()'), tx("economic_effect_sign=-1"), tx("type='transfer'"),
+        adj('created_by=5'), adj("kind='penalty',category='late'"), adj("source_key=null"), adj("business_date='2026-12-21'"),
+      ];
+      const rev = `(select id from ledger_transactions where correction_of_id=${cr.transactionId})`;
+      const cancelled = [
+        `delete from ledger_movements where transaction_id=${rev}`, `update ledger_movements set fund_account_id=2 where transaction_id=${rev}`, `update ledger_movements set amount=amount-1 where transaction_id=${rev}`,
+        `update ledger_transactions set amount=amount+1 where id=${rev}`, `update ledger_transactions set status='cancelled' where id=${rev}`, `update ledger_transactions set source_key='x' where id=${rev}`, `update ledger_transactions set created_by=5 where id=${rev}`,
+        ...['originalTransactionId', 'payrollAdjustmentId', 'requestId', 'userId', 'paymentKind', 'cancelReason'].map(key => `update ledger_transactions set ${set('source_snapshot', key, '"9"')} where id=${rev}`),
+        `delete from ledger_audit_logs where entity_id=${cr.transactionId} and action='payroll_advance_payment_cancelled'`,
+        ...['reversalTransactionId', 'restoredFundAccountId', 'restoredAmount', 'payrollAdjustment,id', 'payrollAdjustment,cancelled_by', 'payrollAdjustment,cancelled_at'].map(key => audit(cr.transactionId, 'payroll_advance_payment_cancelled', set('after_snapshot', key, '9'))),
+        audit(cr.transactionId, 'payroll_advance_payment_cancelled', set('before_snapshot', 'transaction,amount', '9')), audit(cr.transactionId, 'payroll_advance_payment_cancelled', set('before_snapshot', 'transaction,source_snapshot,sheetCell', '9')),
+        audit(cr.transactionId, 'payroll_advance_payment_cancelled', "reason='x'"), audit(cr.transactionId, 'payroll_advance_payment_cancelled', 'actor_user_id=5'),
+        `update payroll_monthly_adjustments set cancelled_at=null,cancelled_by=null,cancellation_reason=null where id=${cr.payrollAdjustmentId}`, `update payroll_monthly_adjustments set cancellation_reason='x' where id=${cr.payrollAdjustmentId}`,
+      ];
+      assert.equal((await status(b)).status, 'completed'); assert.equal((await status(c)).status, 'cancelled');
+      for (const [request, list] of [[b, active], [c, cancelled]]) for (const sql of list) await damaged(sql, async () => {
+        const s = await snapshot();
+        assert.deepEqual(await status(request), { status: 'unconfirmed', resendable: false }, sql);
+        assert.ok(['evidence_mismatch', 'request_conflict'].includes((await record(request)).status), sql); assert.equal((await plain(request)).status, 'evidence_mismatch', sql);
+        assert.deepEqual(await snapshot(), s);
+      });
+      // Only one audit is left of the whole request: still not "never recorded", and its sheet entry stays used.
+      for (const keep of ['payroll_advance_payment_created', 'payroll_advance_sheet_source_recorded']) await damaged(
+        `delete from ledger_audit_logs where entity_id=${r.transactionId} and action<>'${keep}';delete from payroll_monthly_adjustments where id=${r.payrollAdjustmentId};delete from ledger_movements where transaction_id=${r.transactionId};delete from ledger_transactions where id=${r.transactionId}`, async () => {
+          const s = await snapshot(); assert.deepEqual(await status(b), { status: 'unconfirmed', resendable: false }); assert.equal((await record(b)).status, 'evidence_mismatch'); assert.equal((await plain(b)).status, 'evidence_mismatch');
+          if (keep === 'payroll_advance_sheet_source_recorded') { assert.equal((await record({ ...b, key: randomUUID() })).status, 'sheet_source_used'); assert.equal((await plain(base(b.user))).status, 'partial_record_found'); }
+          assert.deepEqual(await snapshot(), s);
+        });
+      t.diagnostic(`damage cases ${active.length} active, ${cancelled.length} cancelled, 2 audit-only`);
+    });
+
+    await t.test('FIX-01: the real F-9-B settlement and an advance never share a sheet entry or a cell', async () => {
+      let day = 0; const nextDay = () => `2026-10-${String(++day).padStart(2, '0')}`;
+      const purchase = async date => {
+        const tx = await one(`insert into ledger_transactions(operation_id,type,occurred_at,business_date,recognition_month,amount,category_id,party_id,status,source_type,source_key,source_snapshot,source_fingerprint,source_synced_at,created_by,confirmed_by)
+          values(gen_random_uuid(),'expense',$1::date+time '05:00',$1::date,'2026-10-01',351000,34,27,'confirmed','inventory_purchase_candidate',$2,'{"paymentVerification":"pending"}','fp',now(),2,2) returning id`, [date, randomUUID()]);
+        return Number((await one("insert into ledger_payables(expense_transaction_id,party_id,original_amount,status) values($1,27,351000,'unpaid') returning id", [tx.id])).id);
+      };
+      const settle = async (date, payable, b, client = db) => (await client.query('select ledger_settle_purchase_difference_v1($1,27,$2,$3,351000,350000,1,$4,null,$5,$6,$7,true,2) as r',
+        [randomUUID(), date, [payable], `${date}T12:00:00+07:00`, 'prepaid', b.sheet, b.source])).rows[0].r;
+      const october = (date, extra = {}) => { const b = base(nextEmployee(), { date }); return { ...b, sheet: b.sheet.replace('12월', '10월'), ...extra }; };
+      const usedError = { code: '23505', message: 'LEDGER_SHEET_SOURCE_USED' };
+      const settledNothing = async payable => assert.deepEqual(await one('select (select status from ledger_payables where id=$1) s, (select count(*)::int from ledger_payable_allocations where payable_id=$1) n', [payable]), { s: 'unpaid', n: 0 });
+      // Advance first: the same entry id on another day, or another entry id in the same cell.
+      const a = october(nextDay()); assert.equal((await record(a)).status, 'created');
+      for (const twin of [date => ({ sheet: '10월!G9001', source: a.source.replace(a.at.slice(0, 10), date) }), date => ({ sheet: a.sheet, source: sourceOf(date, 'expense-an-lien-other') }), date => ({ sheet: ` 10월!$G$${a.sheet.split('!G')[1]}`, source: sourceOf(date, 'expense-an-lien-third') })]) {
+        const date = nextDay(), payable = await purchase(date), s = await snapshot(), requests = await one('select count(*)::int n from ledger_payable_payment_requests');
+        await assert.rejects(settle(date, payable, twin(date)), usedError); assert.deepEqual(await snapshot(), s, 'payment, writeoff, movement and audit are all rolled back');
+        assert.deepEqual(await one('select count(*)::int n from ledger_payable_payment_requests'), requests); await settledNothing(payable);
+        // The refusal is about the source only: with its own entry the same purchase settles as before.
+        assert.equal((await settle(date, payable, october(date))).status, 'settled');
+      }
+      // Settlement first.
+      const date = nextDay(), own = october(date); assert.equal((await settle(date, await purchase(date), own)).status, 'settled');
+      const later = nextDay(); await refused(october(date, { source: own.source }), 'sheet_source_used'); await refused(october(later, { source: own.source.replace(date, later) }), 'sheet_source_used'); await refused(october(later, { sheet: own.sheet }), 'sheet_source_used');
+      // At the same moment, by entry id and by cell only: exactly one of the two is recorded, without a deadlock.
+      const x = await cluster.connect('service_role'), y = await cluster.connect('service_role'); const wins = { advance: 0, settlement: 0 };
+      for (let i = 0; i < 14; i++) {
+        const when = nextDay(), payable = await purchase(when), b = october(when), other = { sheet: b.sheet, source: i % 2 ? sourceOf(when, `expense-an-lien-${word()}`) : b.source };
+        const advanceFirst = i % 4 < 2, held = i >= 10;
+        let results;
+        if (held) {
+          await x.query('begin'); assert.ok(['created', 'settled'].includes((await (advanceFirst ? record(b, x) : settle(when, payable, other, x))).status));
+          const second = (advanceFirst ? settle(when, payable, other, y) : record(b, y)).catch(error => error); await new Promise(resolve => setTimeout(resolve, 150)); await x.query('commit');
+          results = advanceFirst ? [{ status: 'created' }, await second] : [await second, { status: 'settled' }];
+        } else results = await Promise.all([record(b, x).catch(error => error), settle(when, payable, other, y).catch(error => error)]);
+        const [advance, settlement] = results, won = advance.status === 'created';
+        if (won) { assert.equal(settlement.message, 'LEDGER_SHEET_SOURCE_USED'); await settledNothing(payable); } else { assert.equal(settlement.status, 'settled'); assert.equal(advance.status, 'sheet_source_used'); assert.deepEqual(await count(b.user), { a: 0, t: 0 }); }
+        wins[won ? 'advance' : 'settlement']++;
+      }
+      t.diagnostic(`settlement race winners ${JSON.stringify(wins)}`);
+    });
+
+    await t.test('FIX-01: the account on the payment day and the month in the sheet reference', async () => {
+      const user = nextEmployee();
+      await db.query("insert into ledger_fund_accounts(id,code,type,display_name,is_active,active_from,active_to,is_business_fund) values(900,'f9c_new','bank','x',true,'2026-12-15',null,true),(901,'f9c_old','bank','x',true,'2026-08-01','2026-12-10',true)");
+      await refused(base(user, { account: 900, date: '2026-12-14', at: '2026-12-15T02:59:59+07:00' }), 'invalid_accounts'); await refused(base(user, { account: 901, date: '2026-12-11', at: '2026-12-11T03:00:00+07:00' }), 'invalid_accounts');
+      assert.equal((await record(base(user, { account: 900, date: '2026-12-15', at: '2026-12-15T03:00:00+07:00' }))).status, 'created'); assert.equal((await record(base(user, { account: 901, date: '2026-12-10', at: '2026-12-11T02:59:59+07:00' }))).status, 'created');
+      await refused(base(user, { sheet: '11월!G1' }), 'sheet_source_mismatch'); await refused(base(user, { sheet: '11~12월!G1' }), 'sheet_source_unclear');
+      // Database and APP answer alike for every notation.
+      for (const [name, tab, expected] of MONTH_CASES) {
+        const inDatabase = (await one('select ledger_sheet_month_check_v1($1,$2,$3) v', [`${name}!G1`, tab, '2026-12-01'])).v;
+        assert.equal(inDatabase, expected, `${name} ${tab}`); assert.equal(sheetMonthError(`${name}!G1`, tab, '2026-12-01'), expected && `SHEET_SOURCE_${expected.toUpperCase()}`, `${name} ${tab}`);
+      }
+    });
+
     await t.test('the existing advance and cancel paths keep working; only service_role may execute', async () => {
       const b = base(nextEmployee()), r = await ordinary(b); assert.equal(r.status, 'created'); assert.equal((await ordinary(b)).status, 'duplicate');
       const cash0 = await cash(); assert.equal((await cancel(r.transactionId)).status, 'cancelled'); assert.equal(await cash() - cash0, 1500000);
       const granted = await rows(`select p.proname n, r.rolname r from pg_proc p cross join (values('anon'),('authenticated'),('service_role')) r(rolname)
-        where p.proname in ('${RECORD}','${STATUS}','ledger_sheet_payroll_advance_payload_v1','ledger_payroll_advance_pair_v1','ledger_sheet_payroll_advance_state_v1','ledger_sheet_advance_guard_v1')
+        where p.proname in ('${RECORD}','${STATUS}','ledger_create_payroll_advance_payment_v2','ledger_sheet_month_check_v1','ledger_sheet_payroll_advance_evidence_v1','ledger_sheet_payroll_advance_payload_v1','ledger_payroll_advance_pair_v1','ledger_sheet_payroll_advance_state_v1','ledger_sheet_advance_guard_v1')
           and has_function_privilege(r.rolname, p.oid, 'execute') order by 1`);
-      assert.deepEqual(granted, [{ n: RECORD, r: 'service_role' }, { n: STATUS, r: 'service_role' }]);
+      assert.deepEqual(granted, [{ n: 'ledger_create_payroll_advance_payment_v2', r: 'service_role' }, { n: RECORD, r: 'service_role' }, { n: STATUS, r: 'service_role' }]);
       const client = await cluster.connect('service_role'); assert.equal((await record(base(nextEmployee()), client)).status, 'created');
     });
   } finally { await cluster.stop(); }

@@ -68,3 +68,62 @@ test('sheet advance form: KO/VI, narrow and wide, look-alike, lost answer', { sk
     }
   } finally { await fixture.close(); }
 });
+
+// FIX-01: the real entries page. The ordinary form shows a sheet advance that may be the same payment, and an
+// unknown sheet request cannot be entered again through the ordinary form.
+const pageStubs = {
+  ...Object.fromEntries(['./MonthCloseSheet', './PartnerSelect', './ManualDisplayEditor', './CancelledManualTransactions', './ManualDisplayHistory', './RevenueReclassification',
+    './PaymentVerificationSection', '@/components/ledger/InventoryProjectionResolution', '@/components/ledger/InventoryPurchaseCaseSummary', '@/components/ledger/InventoryPurchaseCaseDetails',
+    '@/components/ledger/PurchaseSettlementDetails', '@/components/ledger/ReserveEntryHistoryList', '@/components/ledger/PayablePaymentRecovery', '@/components/inventory/InventoryLoadingCard'].map(key => [key, 'module.exports=()=>null;'])),
+  ...stubs, './SettlementPeriodSummary.module.css': cssModule, './card-settlements.module.css': cssModule,
+  '@/components/Container': 'module.exports=({children})=>children;', '@/components/ledger/InventoryWorkBanner': 'exports.InventoryWorkBanner=()=>null;',
+};
+
+test('ordinary advance form: look-alike sheet advance and an unknown sheet request', { skip: !process.env.PLAYWRIGHT_MODULE_PATH }, async () => {
+  const fixture = await maintenanceFixture('app/(protected)/admin/ledger/entries/page.tsx', pageStubs, { css }), { page } = fixture;
+  const ordinary = '/api/admin/ledger/payroll-advances', month = '2026-12';
+  const answer = async (url, json, status = 200, method = 'GET') => {
+    await page.waitForFunction(({ url, method }) => window.qa.requests.some(r => r.url === url && !r.done && (r.init?.method ?? 'GET') === method), { url, method });
+    return page.evaluate(({ url, json, status, method }) => { const r = window.qa.requests.find(r => r.url === url && !r.done && (r.init?.method ?? 'GET') === method); r.done = true; r.resolve(Response.json(json, { status })); return r.init?.body ? JSON.parse(r.init.body) : null; }, { url, json, status, method });
+  };
+  const writes = () => page.evaluate(() => window.qa.requests.filter(r => r.init?.method === 'POST').map(r => r.url));
+  const open = async (vi, pending = null) => {
+    await page.setViewportSize({ width: vi ? 390 : 320, height: 900 }); await page.reload(); await page.clock.setFixedTime(new Date('2026-12-24T05:00:00Z'));
+    await page.evaluate(({ lang, month, pending }) => {
+      window.qa.lang = lang; window.qa.pathname = '/admin/ledger/entries'; window.qa.query = 'month=' + month; window.qa.router.push = window.qa.router.replace;
+      localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'owner' })); sessionStorage.clear(); if (pending) sessionStorage.setItem('ledger-sheet-advance:2', JSON.stringify(pending));
+      window.fetch = window.qa.fetch; window.mount();
+    }, { lang: vi ? 'vi' : 'ko', month, pending });
+    await answer(`/api/admin/ledger?month=${month}&scope=entries`, { month, fundsView: { month, mode: 'live', asOf: '2026-12-24', businessDateExclusive: null },
+      summary: { receivedIncome: 0, otherIncome: 0, actualCashOutflow: 0, displayedExpense: 0, cardGrossSales: 0, monthlySettledGross: 0, cardSettlementDifference: 0 },
+      accounts: [{ id: 1, code: 'store_cash', type: 'cash', display_name: 'CASH', is_active: true, is_business_fund: true, balance: 0 }], categories: [], partners: [], entries: [] });
+    await answer(`/api/admin/ledger/month-close?month=${month}&mode=status`, { month, state: 'open' }); await answer(`/api/admin/ledger/investments?month=${month}&mode=summary`, { month, configured: false });
+    await page.getByRole('button', { name: vi ? /Thêm/ : /추가/ }).first().click(); const dialog = page.getByRole('dialog');
+    await dialog.locator('[data-manual-field=expense-category]').selectOption('__payroll_advance__'); await answer(ordinary, { ok: true, employees: [{ userId: 24, name: 'Cô thêm', part: 'kitchen' }] });
+    await dialog.locator('[data-manual-field=employee] option[value="24"]').waitFor({ state: 'attached' }); await dialog.locator('[data-manual-field=employee]').selectOption('24'); await dialog.locator('[data-manual-field=amount]').fill('1500000');
+    await dialog.locator('[data-manual-field=expense-account]').selectOption('1');
+    return { dialog, save: dialog.locator('button[form=manual-ledger-entry]') };
+  };
+  try {
+    for (const vi of [false, true]) {
+      const { dialog, save } = await open(vi); const separate = dialog.getByTestId('advance-separate').getByRole('checkbox');
+      await save.click(); const refusal = { ok: false, code: 'POSSIBLE_DUPLICATE', result: { status: 'possible_duplicate', candidates: [{ transactionId: 7001, payrollAdjustmentId: 90 }] } };
+      const first = await answer(ordinary, refusal, 409, 'POST'); assert.equal('separateTransactionIds' in first, false);
+      await separate.waitFor(); assert.ok((await dialog.getByTestId('advance-separate').innerText()).includes('#7001')); assert.ok(!(await dialog.innerText()).includes('POSSIBLE_DUPLICATE'), 'a sentence, not a code');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (process.env.F9C_SCREENSHOTS) await page.screenshot({ path: `${process.env.F9C_SCREENSHOTS}/ordinary-${vi ? 'vi' : 'ko'}.png` });
+      // Without the confirmation the same request goes out unnamed; an edit drops the confirmation.
+      await separate.check(); await dialog.locator('[data-manual-field=amount]').fill('1600000'); assert.equal(await dialog.getByTestId('advance-separate').count(), 0);
+      await dialog.locator('[data-manual-field=amount]').fill('1500000'); await separate.waitFor(); if (!await separate.isChecked()) await separate.check();
+      await save.click(); const second = await answer(ordinary, { ok: false, code: 'MONTH_CLOSED' }, 409, 'POST'); assert.deepEqual(second.separateTransactionIds, [7001]); assert.equal(second.requestId, first.requestId);
+
+      // An unknown sheet request: only the lookup is offered, and submitting the form by any means sends nothing.
+      const held = { requestId: 'f418a078-c318-4a55-aea4-f0775c8f9d13', userId: 24, employeeName: 'Cô thêm', amount: 1500000, occurredAt: '2026-12-24T12:00:00+07:00', fromAccountId: 1, payrollMonth: '2026-12-01', sheetReference: '12월!G394', sheetSourceKey: source, paymentConfirmed: true, separateTransactionIds: [], memo: null };
+      const blocked = await open(vi, held); await blocked.dialog.getByTestId('sheet-advance-pending').waitFor(); assert.equal(await blocked.save.count(), 0, 'no ordinary save button');
+      await page.evaluate(() => document.getElementById('manual-ledger-entry').requestSubmit()); await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50))); assert.deepEqual(await writes(), []);
+      // The request appears only after the form was opened (another component state): the submit itself refuses.
+      const late = await open(vi); await page.evaluate(held => sessionStorage.setItem('ledger-sheet-advance:2', JSON.stringify(held)), held);
+      await late.save.click(); await late.dialog.getByText(vi ? /chưa rõ kết quả/ : /결과를 확인하지 못한 시트 원천/).waitFor(); assert.deepEqual(await writes(), []);
+    }
+  } finally { await fixture.close(); }
+});

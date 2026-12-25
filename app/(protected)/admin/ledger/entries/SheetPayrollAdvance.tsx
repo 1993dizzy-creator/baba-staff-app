@@ -5,16 +5,16 @@ import { BarField, keepingInputStyle, primaryButtonStyle, secondaryButtonStyle }
 import { getBusinessDate, payablePaymentOccurredAt } from "@/lib/common/business-time";
 import { normalizePayableRequestId } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
-import { sheetAdvanceDateError, type SheetAdvanceCandidate, type SheetPayrollAdvanceBody } from "@/lib/ledger/sheet-payroll-advance";
+import { sheetAdvanceDateError, type SheetAdvanceCandidate, type SheetAdvanceRecord, type SheetPayrollAdvanceBody } from "@/lib/ledger/sheet-payroll-advance";
 import {
-  checkSheetAdvance, pendingSheetAdvance, resendSheetAdvance, SheetAdvanceError, sendSheetAdvance, type SheetAdvanceRecord,
+  checkSheetAdvance, pendingSheetAdvance, resendSheetAdvance, SheetAdvanceError, sendSheetAdvance,
 } from "@/lib/ledger/sheet-payroll-advance-client";
 import styles from "./entries.module.css";
 
 const money = (amount: number) => `${new Intl.NumberFormat("vi-VN").format(amount)} ₫`;
 const messages: Record<string, [string, string]> = {
   CONFIRMATION_REQUIRED: ["지급 완료 확인이 필요합니다.", "Cần xác nhận đã chi."],
-  SHEET_SOURCE_UNCLEAR: ["시트 원천을 확정할 수 없어 보류합니다. 행 번호가 아닌 고정 원천 ID와 셀 위치(예: 12월!G394)를 입력하세요.", "Chưa xác định được nguồn. Nhập mã nguồn cố định (không dùng số dòng) và vị trí ô (ví dụ 12월!G394)."],
+  SHEET_SOURCE_UNCLEAR: ["시트 원천을 확정할 수 없어 보류합니다. 행 번호가 아닌 고정 원천 ID와 월이 드러나는 셀 위치(예: 12월!G394)를 입력하세요.", "Chưa xác định được nguồn. Nhập mã nguồn cố định (không dùng số dòng) và vị trí ô (ví dụ 12월!G394)."],
   SHEET_SOURCE_MISMATCH: ["시트 원천의 날짜 또는 월 탭이 지급 영업일과 다릅니다.", "Ngày hoặc tab tháng của nguồn khác với ngày chi."],
   SHEET_SOURCE_USED: ["이미 다른 기록에 사용된 시트 원천입니다. 별도 확인이 필요합니다.", "Nguồn trong bảng tính này đã được dùng. Cần kiểm tra riêng."],
   PAYROLL_MONTH_MISMATCH: ["귀속월이 지급 영업일의 월과 다릅니다.", "Tháng lương khác với tháng của ngày chi."],
@@ -33,9 +33,12 @@ const messages: Record<string, [string, string]> = {
   ADVANCE_CANCELLED: ["이 요청의 가불은 등록 후 취소되었습니다. 다시 등록하지 않습니다.", "Khoản ứng của yêu cầu này đã bị hủy. Không ghi lại."],
   EVIDENCE_MISMATCH: ["이 요청의 기록이 실제 장부와 일치하지 않습니다. 다시 보내지 말고 관리자에게 확인하세요.", "Bản ghi của yêu cầu không khớp với sổ. Không gửi lại, hãy liên hệ quản trị viên."],
   REQUEST_CONFLICT: ["이 요청 ID는 다른 내용에 사용되었습니다.", "Mã yêu cầu này đã dùng cho nội dung khác."],
+  SHEET_ADVANCE_INCOMPLETE: ["등록 번호를 확인하지 못했습니다. 다시 등록하지 말고 상태를 조회하세요.", "Chưa nhận được số bút toán. Không ghi lại, hãy tra cứu trạng thái."],
+  SHEET_ADVANCE_PENDING: ["결과를 확인하지 못한 시트 원천 가불이 있습니다. 먼저 상태를 조회하세요.", "Có khoản ứng theo nguồn chưa rõ kết quả. Hãy tra cứu trước."],
   SHEET_ADVANCE_NOT_AVAILABLE: ["시트 원천 가불 등록이 아직 적용되지 않았습니다. 기록된 내용은 없습니다.", "Chức năng này chưa được áp dụng. Chưa có gì được ghi."],
 };
-const message = (code: string, vi: boolean) => messages[code]?.[vi ? 1 : 0] ?? payablePaymentErrorMessage(code, vi);
+export const sheetAdvanceKnows = (code: string) => code in messages;
+export const sheetAdvanceMessage = (code: string, vi: boolean) => messages[code]?.[vi ? 1 : 0] ?? payablePaymentErrorMessage(code, vi);
 
 // F-9-C: the 👥 advance form plus the evidence that it is one exact entry of the ledger sheet.
 export default function SheetPayrollAdvance({ draft, vi, disabled, onActive, onBusy, onRecorded }: {
@@ -90,13 +93,13 @@ export default function SheetPayrollAdvance({ draft, vi, disabled, onActive, onB
     if (result.status === "unconfirmed") setResendable(result.resendable === true);
   });
 
-  const alert = error ? <p className={styles.error} role="alert">{message(error, vi)}</p> : null;
+  const alert = error ? <p className={styles.error} role="alert">{sheetAdvanceMessage(error, vi)}</p> : null;
   if (pending) return <section className={styles.manualFull} data-testid="sheet-advance-pending">
     {alert}
     <p className={styles.manualNotice} role="status">{vi ? "Chưa rõ kết quả của khoản ứng này. Hãy tra cứu trước." : "결과를 확인하지 못한 가불 요청입니다. 먼저 상태를 조회하세요."}
       <br /><span style={{ overflowWrap: "anywhere" }}>#{pending.userId} {pending.employeeName} · {money(pending.amount)} · {pending.sheetReference} · UUID {pending.requestId}</span></p>
     <button type="button" disabled={busy} style={{ ...primaryButtonStyle, width: "100%" }} onClick={() => void check(pending)}>{vi ? "Tra cứu trạng thái" : "가불 상태 조회"}</button>
-    {resendable === false ? <p className={styles.error} role="alert">{message("EVIDENCE_MISMATCH", vi)}</p> : null}
+    {resendable === false ? <p className={styles.error} role="alert">{sheetAdvanceMessage("EVIDENCE_MISMATCH", vi)}</p> : null}
     {/* Offered only when the server has no trace of this key; asked again before sending. */}
     {resendable ? <button type="button" disabled={busy} style={{ ...secondaryButtonStyle, width: "100%", marginTop: 8 }} onClick={() => { setResendable(null); void check(pending, true); }}>{vi ? "Gửi lại cùng yêu cầu" : "같은 요청 다시 보내기"}</button> : null}
   </section>;
@@ -112,10 +115,10 @@ export default function SheetPayrollAdvance({ draft, vi, disabled, onActive, onB
         : "장부 시트에는 지급이 있지만 APP에 없는 가불만 등록하세요. 시각을 모르면 비워 두면 12:00:00으로 기록됩니다."}</p>
       {field(vi ? "Tên ghi trong bảng tính" : "시트에 적힌 직원 이름", name, setName, "NGUYEN VAN A", 200)}
       {field(vi ? "Vị trí trong bảng tính" : "시트 위치", sheetReference, setSheetReference, "12월!G394", 200)}
-      {field(vi ? "Mã nguồn cố định" : "시트 원천 ID", sheetSourceKey, setSheetSourceKey, `sheet-entry:<file>:<tab>:${businessDate || "YYYY-MM-DD"}:<stable-id>`, 240, sourceError ? message(sourceError, vi) : undefined)}
+      {field(vi ? "Mã nguồn cố định" : "시트 원천 ID", sheetSourceKey, setSheetSourceKey, `sheet-entry:<file>:<tab>:${businessDate || "YYYY-MM-DD"}:<stable-id>`, 240, sourceError ? sheetAdvanceMessage(sourceError, vi) : undefined)}
       <details>
         <summary>{vi ? "Mã yêu cầu đối soát" : "검산용 요청 ID"}</summary>
-        <BarField label="UUID" required compact help={!requestId ? message("INVALID_REQUEST_ID", vi) : undefined}>{({ id, describedBy }) => <input id={id} value={requestIdInput} aria-describedby={describedBy} aria-invalid={!requestId} autoComplete="off" spellCheck={false} disabled={busy} onChange={event => setRequestIdInput(event.target.value)} style={keepingInputStyle} />}</BarField>
+        <BarField label="UUID" required compact help={!requestId ? sheetAdvanceMessage("INVALID_REQUEST_ID", vi) : undefined}>{({ id, describedBy }) => <input id={id} value={requestIdInput} aria-describedby={describedBy} aria-invalid={!requestId} autoComplete="off" spellCheck={false} disabled={busy} onChange={event => setRequestIdInput(event.target.value)} style={keepingInputStyle} />}</BarField>
       </details>
       {facts ? <p className={styles.manualNotice} data-testid="sheet-advance-review">#{facts.userId} {draft.employee} · <b>{money(facts.amount)}</b>
         <br />{vi ? "Ngày kinh doanh" : "영업일"} {businessDate} · {vi ? "Trừ lương tháng" : "공제 월"} {facts.payrollMonth.slice(0, 7)}</p> : null}
@@ -129,4 +132,10 @@ export default function SheetPayrollAdvance({ draft, vi, disabled, onActive, onB
         {busy ? (vi ? "Đang ghi…" : "기록 중…") : (vi ? "Ghi khoản ứng theo nguồn" : "시트 원천 가불 등록")}</button>
     </div> : alert}
   </section>;
+}
+
+// The ordinary form: names the sheet advances that may be this payment.
+export function SeparateAdvanceCheck({ ids, checked, disabled, vi, onChange }: { ids: number[]; checked: boolean; disabled: boolean; vi: boolean; onChange: (checked: boolean) => void }) {
+  return <label className={styles.manualFull} data-testid="advance-separate" style={{ fontSize: 13, lineHeight: 1.5 }}><input type="checkbox" checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} />{" "}
+    {vi ? "Đã đối chiếu: khoản này khác với" : "대조 결과 기존 가불과 다른 지급입니다:"} {ids.map(id => `#${id}`).join(", ")}</label>;
 }

@@ -1,5 +1,5 @@
 import { ledgerJson, requireLedgerActor } from "@/lib/ledger/server";
-import { sheetPayrollAdvanceRpcArgs } from "@/lib/ledger/sheet-payroll-advance";
+import { sheetAdvanceRecord, sheetPayrollAdvanceRpcArgs } from "@/lib/ledger/sheet-payroll-advance";
 import { supabaseServer } from "@/lib/supabase/server";
 
 // F-9-C: records an advance found in the ledger sheet, once per sheet entry.
@@ -17,6 +17,7 @@ export async function POST(request: Request) {
   }
   const result = data as { status?: string; candidates?: unknown } | null, status = result?.status;
   if (!status) return ledgerJson({ ok: false, code: "SHEET_ADVANCE_FAILED" }, 500);
+  if ((status === "created" || status === "duplicate") && !sheetAdvanceRecord(result)) return ledgerJson({ ok: false, code: "SHEET_ADVANCE_INCOMPLETE" }, 500);
   if (status === "created") return ledgerJson({ ok: true, result }, 201);
   if (status === "duplicate") return ledgerJson({ ok: true, replayed: true, result });
   return ledgerJson({ ok: false, refused: true, code: status.toUpperCase(), candidates: result.candidates }, status === "forbidden" ? 403 : 409);

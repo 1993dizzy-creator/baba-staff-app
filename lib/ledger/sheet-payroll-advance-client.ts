@@ -1,9 +1,8 @@
 // One pending sheet advance per user in this tab. An uncertain outcome survives a reload and is resolved by
 // the read-only status route, or sent again when that route finds no trace of the key.
-import type { SheetAdvanceCandidate, SheetPayrollAdvanceBody } from "./sheet-payroll-advance.ts";
+import { sheetAdvanceRecord, type SheetAdvanceCandidate, type SheetAdvanceRecord, type SheetPayrollAdvanceBody } from "./sheet-payroll-advance.ts";
 
 const path = "/api/admin/ledger/payroll-advances/sheet";
-export type SheetAdvanceRecord = { transactionId: number; payrollAdjustmentId: number };
 type Outcome = { status: "completed" | "cancelled" | "unconfirmed"; resendable?: boolean };
 export class SheetAdvanceError extends Error {
   candidates: SheetAdvanceCandidate[];
@@ -41,7 +40,9 @@ async function send(request: SheetPayrollAdvanceBody, onConfirmed: (record: Shee
       if (neverSent.has(code) ? !resend : result.refused === true && !uncertain.has(code)) sessionStorage.removeItem(key);
       throw new SheetAdvanceError(code, Array.isArray(result.candidates) ? result.candidates : []);
     }
-    try { await onConfirmed(result.result); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); }
+    const record = sheetAdvanceRecord(result.result);
+    if (!record) throw new Error("SHEET_ADVANCE_INCOMPLETE"); // stays pending: ask the status route
+    try { await onConfirmed(record); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); }
     sessionStorage.removeItem(key);
   } finally { sending = false; }
 }
@@ -53,7 +54,9 @@ export async function checkSheetAdvance(request: SheetPayrollAdvanceBody, onConf
   const result = await response?.json().catch(() => null);
   if (!response?.ok || !result?.ok) throw new Error("PAYMENT_STATUS_UNAVAILABLE");
   if (result.status !== "completed" && result.status !== "cancelled") return { status: "unconfirmed", resendable: result.resendable === true };
-  if (result.status === "completed") { try { await onConfirmed(result); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); } }
+  const record = sheetAdvanceRecord(result);
+  if (!record) throw new Error("PAYMENT_STATUS_UNAVAILABLE");
+  if (result.status === "completed") { try { await onConfirmed(record); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); } }
   if (sessionStorage.getItem(key) === JSON.stringify(request)) sessionStorage.removeItem(key);
   return { status: result.status };
 }

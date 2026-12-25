@@ -104,7 +104,7 @@ import { groupPayablesForDisplay, groupPaymentsByDate } from "@/lib/ledger/payab
 import { getBusinessDate } from "@/lib/common/business-time";
 import { groupPayrollAdvanceEmployees, type PayrollAdvanceEmployee } from "@/lib/ledger/payroll-advance";
 import { pendingSheetAdvance } from "@/lib/ledger/sheet-payroll-advance-client";
-import SheetPayrollAdvance from "./SheetPayrollAdvance";
+import SheetPayrollAdvance, { SeparateAdvanceCheck, sheetAdvanceKnows, sheetAdvanceMessage } from "./SheetPayrollAdvance";
 import { adminUsersText } from "@/lib/text/admin-users";
 
 type Account = {
@@ -2519,6 +2519,10 @@ function ManualEntrySheet({
   const [sheetAdvanceActive, setSheetAdvanceActive] = useState(false);
   const [sheetAdvancePending] = useState(() => { try { return pendingSheetAdvance() !== null; } catch { return false; } });
   const sheetAdvance = payrollAdvance && sheetAdvanceActive;
+  // Sheet advances the server found to be possibly this payment; valid only for exactly these facts.
+  const advanceFacts = JSON.stringify([employeeId, amount, occurredDate, occurredTime, fromAccountId]);
+  const [advanceLookAlike, setAdvanceLookAlike] = useState<{ of: string; ids: number[]; separate: boolean } | null>(null);
+  const lookAlike = payrollAdvance && !sheetAdvance && advanceLookAlike?.of === advanceFacts ? advanceLookAlike : null;
   // 💸 선결제 is saved as an unallocated supplier payment (one outflow, no expense yet);
   // the receipt is linked later from 🧾 기타 · 결제 미확인 without a second outflow.
   const supplierPrepayment = type === "expense" && isSupplierPrepaymentManualAction(categoryId);
@@ -2649,6 +2653,8 @@ function ManualEntrySheet({
         throw new Error(vi ? "Tình hình vốn góp của tháng này chưa được thiết lập." : "선택월 투자금 현황이 설정되지 않았습니다.");
       }
       const isInvestmentAdjustment = type === "balance_adjustment" && adjustmentType === "investment";
+      // An unknown sheet advance is looked up first, never entered again here.
+      if (payrollAdvance && pendingSheetAdvance()) throw new Error(sheetAdvanceMessage("SHEET_ADVANCE_PENDING", vi));
       if (payrollAdvance && !employeeId) throw new Error(vi ? "Hãy chọn nhân viên." : "직원을 선택하세요.");
       if (payrollAdvance && !fromAccountId) throw new Error(vi ? "Hãy chọn tài khoản chi." : "출금 계정을 선택하세요.");
       if (supplierPrepayment && !selectedPartner?.ledgerPartyId) throw new Error(vi ? "Hãy chọn đối tác đã liên kết sổ sách." : "장부에 연결된 거래처를 선택하세요.");
@@ -2731,6 +2737,7 @@ function ManualEntrySheet({
             occurredAt: `${occurredDate}T${occurredTime}:00+07:00`,
             fromAccountId: Number(fromAccountId),
             memo: memo || null,
+            ...(lookAlike?.separate && { separateTransactionIds: lookAlike.ids }),
           } : isInvestmentAdjustment ? {
             participantId: Number(participantId),
             action: investmentAction,
@@ -2750,6 +2757,11 @@ function ManualEntrySheet({
         }),
         body = await response.json();
       checkFixedRequest?.();
+      if (payrollAdvance && !response.ok && sheetAdvanceKnows(body.code)) {
+        if (body.code === "POSSIBLE_DUPLICATE") setAdvanceLookAlike({ of: advanceFacts, separate: false,
+          ids: (body.result?.candidates ?? []).flatMap((row: { transactionId: number | null }) => row.transactionId ?? []) });
+        throw new Error(sheetAdvanceMessage(body.code, vi));
+      }
       if (!response.ok) throw new Error(body.code === "AUTOMATIC_MEAL_REQUIRES_ADJUSTMENT"
         ? (vi ? "Hãy sửa giao dịch tiền ăn tự động của ngày này." : "해당 날짜의 자동식대 거래에서 수정하세요.") : body.code);
       if (fixedRequest && fixedSession) {
@@ -3116,6 +3128,7 @@ function ManualEntrySheet({
           </div>
         </div>
         )}
+        {lookAlike ? <SeparateAdvanceCheck ids={lookAlike.ids} checked={lookAlike.separate} disabled={saving} vi={vi} onChange={separate => setAdvanceLookAlike({ ...lookAlike, separate })} /> : null}
         {payrollAdvance || sheetAdvancePending ? <SheetPayrollAdvance vi={vi} disabled={saving} onActive={setSheetAdvanceActive} onBusy={setSaving}
           draft={payrollAdvance ? { userId: Number(employeeId) || null, employee: employees?.find(row => String(row.userId) === employeeId)?.name ?? "",
             amount: parseLedgerAmount(amount), accountId: Number(fromAccountId) || null, date: occurredDate, time: occurredTime, memo } : null}
