@@ -103,6 +103,8 @@ import { planPartialPayablePayment } from "@/lib/ledger/partial-payable-payment"
 import { groupPayablesForDisplay, groupPaymentsByDate } from "@/lib/ledger/payable-display-groups";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { groupPayrollAdvanceEmployees, type PayrollAdvanceEmployee } from "@/lib/ledger/payroll-advance";
+import { pendingSheetAdvance } from "@/lib/ledger/sheet-payroll-advance-client";
+import SheetPayrollAdvance from "./SheetPayrollAdvance";
 import { adminUsersText } from "@/lib/text/admin-users";
 
 type Account = {
@@ -2513,6 +2515,10 @@ function ManualEntrySheet({
   // 👥 가불 looks like an expense category but is saved as a payroll advance
   // (payroll_payment + payroll adjustment), never as a P&L expense.
   const payrollAdvance = type === "expense" && isPayrollAdvanceManualAction(categoryId);
+  // An advance identified by its ledger sheet entry has its own form, request and recovery.
+  const [sheetAdvanceActive, setSheetAdvanceActive] = useState(false);
+  const [sheetAdvancePending] = useState(() => { try { return pendingSheetAdvance() !== null; } catch { return false; } });
+  const sheetAdvance = payrollAdvance && sheetAdvanceActive;
   // 💸 선결제 is saved as an unallocated supplier payment (one outflow, no expense yet);
   // the receipt is linked later from 🧾 기타 · 결제 미확인 without a second outflow.
   const supplierPrepayment = type === "expense" && isSupplierPrepaymentManualAction(categoryId);
@@ -2626,7 +2632,7 @@ function ManualEntrySheet({
   }, [setSaving]);
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (submitInFlightRef.current || saving || !manualSheetMountedRef.current || incomeChooser || pending) return;
+    if (submitInFlightRef.current || saving || !manualSheetMountedRef.current || incomeChooser || pending || sheetAdvance) return;
     if (cardDeposit) { void cardDraft.submit(); return; }
     submitInFlightRef.current = true;
     setSaving(true);
@@ -2788,7 +2794,7 @@ function ManualEntrySheet({
       saving={saving}
       onClose={onClose}
       returnFocusRef={returnFocusRef}
-      footer={
+      footer={sheetAdvance ? null :
         <button
           form="manual-ledger-entry"
           disabled={saving || Boolean(pending) || incomeChooser || (cardDeposit && !cardDraft.canSubmit)}
@@ -3110,6 +3116,10 @@ function ManualEntrySheet({
           </div>
         </div>
         )}
+        {payrollAdvance || sheetAdvancePending ? <SheetPayrollAdvance vi={vi} disabled={saving} onActive={setSheetAdvanceActive} onBusy={setSaving}
+          draft={payrollAdvance ? { userId: Number(employeeId) || null, employee: employees?.find(row => String(row.userId) === employeeId)?.name ?? "",
+            amount: parseLedgerAmount(amount), accountId: Number(fromAccountId) || null, date: occurredDate, time: occurredTime, memo } : null}
+          onRecorded={record => onSaved(`👥 ${vi ? "Bút toán" : "전표"} #${record.transactionId} · ${vi ? "Điều chỉnh lương" : "급여조정"} #${record.payrollAdjustmentId}`)} /> : null}
         {(fixedEligible || pending) ? <section className={styles.manualFull}>
           {!pending ? <BarField label={vi ? "Mã nguồn đối chiếu (tùy chọn)" : "검산 고정 sourceKey (선택)"} compact>
             {({ id }) => <input id={id} data-manual-field="source-key" maxLength={240} value={sourceKey}
