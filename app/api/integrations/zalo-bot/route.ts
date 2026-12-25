@@ -8,11 +8,12 @@ export const runtime = "nodejs";
 // (fail-closed when unset) and logs safe metadata only. No reply is ever sent.
 // ZALO_BOT_WEBHOOK_MODE unset/"observe": verified PoC behavior, nothing stored.
 // ZALO_BOT_WEBHOOK_MODE="persist": stores the delivery in the reservation inbox before ACKing
-// (requires the reservation inbox migration and a non-empty group allowlist). It never creates
-// or confirms a reservation.
+// (requires the reservation inbox migration and a non-empty group allowlist).
+// ZALO_RESERVATION_AUTO_REGISTER_FROM is an optional UTC activation instant for new deliveries.
 // The DB client is loaded lazily so observe mode keeps working without DB configuration.
 const persistToInbox = createZaloInboxPersist(
   async () => (await import("@/lib/supabase/server")).supabaseServer as unknown as InboxRpcClient,
+  () => process.env.ZALO_RESERVATION_AUTO_REGISTER_FROM,
 );
 
 export async function POST(req: Request) {
