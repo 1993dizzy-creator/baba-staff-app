@@ -96,7 +96,14 @@ test('requires positive booking evidence and a complete unambiguous seat request
   const valid = 'Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng';
   assert.deepEqual(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).tables.tableNames, ['BAR1', 'BAR2', 'BAR3']);
   assert.equal(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).ready, true);
-  assert.equal(analyzeZaloReservation(received(valid + '\nBAR1-3')).ready, false);
+  for (const shorthand of ['BAR1-3', 'BAR 1, 2, 3', 'BAR1/2/3', 'BAR1, BAR2, 3']) {
+    const request = analyzeZaloReservation(received(valid + '\n' + shorthand));
+    assert.deepEqual(request.tables.tableNames, ['BAR1','BAR2','BAR3']);
+    assert.equal(request.ready, true, shorthand);
+  }
+  for (const shorthand of ['BAR1-12', 'BAR3-1', 'BAR1, 1, 3', 'BAR1, 2', 'BAR1-3 hoặc BAR5']) {
+    assert.equal(analyzeZaloReservation(received(valid + '\n' + shorthand)).ready, false, shorthand);
+  }
   assert.equal(analyzeZaloReservation(received(valid + '\nb14')).ready, true);
   assert.deepEqual(analyzeZaloReservation(received(valid + '\nBàn: 14')).tables.tableNames, ['14']);
   assert.equal(analyzeZaloReservation(received(valid.replace('3ng', 'tầm 3ng'))).ready, false);
@@ -105,4 +112,13 @@ test('requires positive booking evidence and a complete unambiguous seat request
   assert.equal(analyzeZaloReservation(received(valid + '\nhủy')).intent, 'cancel');
   assert.equal(analyzeZaloReservation(received(valid + '\ncòn bàn không')).intent, 'inquiry');
   assert.equal(analyzeZaloReservation(received(valid.replace('Đặt bàn\n', ''))).intent, 'general');
+});
+
+test('booking prohibitions suppress both automatic entry and editable new drafts', () => {
+  for (const phrase of ['Đừng đặt bàn', 'Không nhận đặt bàn', 'Không cần đặt bàn', 'Không được đặt chỗ',
+    '예약하지 마세요', '예약 금지', '예약 안 받아요', 'Do not book a table', 'No booking required']) {
+    const entry = received('Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng\n' + phrase);
+    assert.deepEqual(zaloInboxCandidate(entry), { review: 'non_booking' }, phrase);
+    assert.equal(analyzeZaloReservation(entry).ready, false, phrase);
+  }
 });

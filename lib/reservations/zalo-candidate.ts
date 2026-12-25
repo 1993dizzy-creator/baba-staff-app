@@ -2,7 +2,7 @@ import { normalizeReservationCandidate, type ReservationCandidate } from "./cand
 import { isDateKey, reservationTables, visitParts } from "./policy.ts";
 import type { InboxItem } from "./types.ts";
 
-type Review = "change" | "multiple" | "duplicate" | "unavailable";
+type Review = "change" | "multiple" | "duplicate" | "non_booking" | "unavailable";
 export type InboxCandidate = { fields: ReservationCandidate } | { review: Review };
 
 export function visibleZaloMessage(text: string): string {
@@ -15,6 +15,7 @@ const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đ
 const multiple = /(?:두|둘|세|여러|[2-9])\s*(?:건|팀|개의?\s*예약)|(?:hai|ba|[2-9])\s*(?:lượt|nhóm|đơn|lịch|yêu cầu)\s*đặt|(?:예약|đặt bàn)\s*(?:#\s*)?[12]\s*[:.)](?!\d)/iu;
 const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])hoặc(?![\p{L}\p{N}]))/iu;
 const duplicate = /중복\s*(?:예약|접수)|다시\s*보냄|이미\s*등록|(?:đặt|gửi)\s*trùng|gửi\s*lại|đã\s*đặt/iu;
+const negatedBooking = /예약\s*(?:은\s*|을\s*)?(?:금지|불가|없|받지|하지\s*(?:마|않)|안\s*(?:해|함|받)|필요\s*없)|(?:안|못)\s*(?:받는|하는)\s*예약|(?<![\p{L}\p{N}])(?:(?:không|ko|k|đừng|chớ|cấm|ngừng|dừng|chưa)\s+(?:(?:cần|được|nhận|thể|muốn|cho|phải|tiếp\s+tục|giúp)\s+){0,3}(?:đặt|giữ)\s+(?:bàn|chỗ)|(?:do\s+not|don['’]t|please\s+don['’]t|never|cannot|can['’]t|no\s+need\s+to)\s+(?:book|reserve)|no\s+(?:table\s+)?(?:bookings?|reservations?)\b)/iu;
 
 function dateKey(year: string, month: string, day: string): string | null {
   const date = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
@@ -111,6 +112,7 @@ export function zaloInboxCandidate(item: InboxItem): InboxCandidate {
   const text = visibleZaloMessage(item.messageText).normalize().trim();
   if (!text) return { review: "unavailable" };
   if (item.deliveryCount > 1 || item.payloadMismatchCount || duplicate.test(text)) return { review: "duplicate" };
+  if (negatedBooking.test(text)) return { review: "non_booking" };
   if (change.test(text) || cancel.test(text)) return { review: "change" };
   if (multiple.test(text) || alternative.test(text)) return { review: "multiple" };
 
@@ -128,32 +130,43 @@ export function zaloInboxCandidate(item: InboxItem): InboxCandidate {
   }) };
 }
 
-const tableHint = /(?<![\p{L}\p{N}])(?:BAR\s*[:#]?\s*\d+|b\s*\d+|(?:bàn|table|테이블)\s*(?:số|#|[:：])?\s*\d+)(?![\p{L}\p{N}])/giu;
+const tableHint = /(?<![\p{L}\p{N}])(?:BAR[ \t]*[:#]?[ \t]*\d+|b[ \t]*\d+|(?:bàn|table|테이블)[ \t]*(?:số|#|[:：])?[ \t]*\d+)(?![\p{L}\p{N}])/giu;
 
 function tableRequest(text: string) {
-  const hints = [...text.matchAll(tableHint)];
-  const names = hints.map(m => {
+  const shorthand: string[] = [];
+  const rest = text.replace(/(?<![\p{L}\p{N}])BAR[ \t]*[:#]?[ \t]*(\d{1,2})(?:(?:[ \t]*([-–])[ \t]*(?:BAR[ \t]*)?(\d{1,2}))|((?:[ \t]*[,/+][ \t]*(?:BAR[ \t]*)?\d{1,2})+))[ \t]*[.!]?[ \t]*$/gimu,
+    (_whole, first: string, range: string | undefined, last: string | undefined, list: string | undefined) => {
+      if (range) {
+        const n = Number(first), end = Number(last);
+        if (n < 1 || n >= end || end > 11) shorthand.push("BAR?");
+        else for (let seat = n; seat <= end; seat++) shorthand.push("BAR" + seat);
+      } else {
+        shorthand.push("BAR" + first, ...[...(list ?? "").matchAll(/\d+/g)].map(seat => "BAR" + seat[0]));
+      }
+      return "";
+    });
+  const hints = [...rest.matchAll(tableHint)];
+  const names = [...shorthand, ...hints.map(m => {
     const number = m[0].match(/\d+$/)?.[0] ?? "";
     return /^bar/i.test(m[0]) ? "BAR" + number : number;
-  });
+  })];
   const tableNames = [...new Set(names)];
-  const withoutHints = text.replace(tableHint, "");
+  const withoutHints = rest.replace(tableHint, "");
   const bar = tableNames.some(n => n.startsWith("BAR"))
     || /(?<![\p{L}\p{N}])(?:quầy\s+bar|ghế\s+bar|chỗ\s+bar|bar\s+seats?|bar)(?![\p{L}\p{N}])|바\s*좌석/iu.test(withoutHints);
-  const abbreviatedList = hints.some(h => /^\s*(?:[-~–/,;+]|và|đến|and)\s*\d(?!\d*[:h])/iu
-    .test(text.slice(h.index + h[0].length)));
+  const abbreviatedList = hints.some(h => /^[ \t]*(?:(?:[-~–/,;+]|và|đến|and)[ \t]*\d(?!\d*[:h])|[-~–][ \t]*BAR\b)|^[ \t]+\d+(?![\p{L}\d:])/iu
+    .test(rest.slice(h.index + h[0].length)));
   const unsafe = names.some(n => !reservationTables.some(t => t.name === n))
     || (bar && names.some(n => !n.startsWith("BAR")))
     || names.length !== tableNames.length || (!bar && tableNames.length > 1)
-    // An abbreviated list such as BAR1-3 or BAR1, 2 has unproven seats.
     || abbreviatedList;
-  return { bar, tableNames, unsafe };
+  return { tables: { bar, tableNames, unsafe }, dateText: rest };
 }
 
 export function analyzeZaloReservation(item: InboxItem) {
   const candidate = zaloInboxCandidate(item);
   const text = visibleZaloMessage(item.messageText ?? "").normalize().trim();
-  const tables = tableRequest(text);
+  const { tables, dateText } = tableRequest(text);
   const inquiry = /\?|예약\s*(?:가능|문의)|자리\s*있|(?:còn|có)\s+(?:bàn|chỗ)|(?:được|dc|đc)\s+(?:không|ko|k)\b|(?:can|could)\s+(?:we|i)\s+(?:book|reserve)/iu;
   const explicit = /(?<![\p{L}\p{N}])(?:đặt\s+(?:bàn|chỗ)|(?:book|reserve)\s+(?:a\s+)?table)(?![\p{L}\p{N}])|신규\s*예약|예약\s*(?:접수|등록|부탁|해주세요)/iu;
   const form = /(?:^|\n)\s*(?:tên(?:\s+khách)?|họ\s+(?:và\s+)?tên|guest\s+name|name|예약자(?:명)?|고객\s*이름)\s*[:：]/iu;
@@ -168,7 +181,7 @@ export function analyzeZaloReservation(item: InboxItem) {
     return { intent: "general", tables, candidate, ready: false } as const;
   }
   const f = candidate.fields;
-  const unsupportedDate = /(?<![\d/.-])\d{1,2}([/.-])\d{1,2}(?!\d|[/.-]\d)/u.test(text);
+  const unsupportedDate = /(?<![\d/.-])\d{1,2}([/.-])\d{1,2}(?!\d|[/.-]\d)/u.test(dateText);
   const uncertain = /미정|예정인원|확인\s*중|아마|(?<!\p{L})(?:(?:chưa\s+chốt|chưa\s+xác\s+nhận|có\s+thể|dự\s+kiến|tentative|maybe)(?!\p{L})|(?:khoảng|tầm)\s*\d)/iu;
   const ready = !tables.unsafe && !unsupportedDate && !uncertain.test(text) && !!(f.customerName && f.visitDate && f.visitTime && f.partySize)
     && (!tables.bar || !tables.tableNames.length || tables.tableNames.length === f.partySize);
