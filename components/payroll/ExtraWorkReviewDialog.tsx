@@ -25,7 +25,7 @@ const byDate = (a: Row, b: Row) => a.review.businessDate.localeCompare(b.review.
   || a.review.attendanceRecordId - b.review.attendanceRecordId;
 
 /**
- * BABA-NOTIFICATION-11-B2: one employee's extra work of one payroll month, decided one by one or for a selection.
+ * BABA-NOTIFICATION-11-B2: one employee's extra work of one payroll month, decided for the selected days (one or more).
  * Every decision goes through the existing checked writer with the values shown here (source hash and active
  * decision), one request at a time. Only "saved" and "changed" let the next one start: after a paid lock, a
  * refusal, a server failure or a lost answer nothing more is sent, and nothing is ever sent again by itself.
@@ -58,6 +58,8 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
   /** Records decided here from a notification: that notification is done, whatever the record becomes later. */
   const [handled, setHandled] = useState<ReadonlySet<number>>(new Set());
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
+  /** Rows with their details open: display only, apart from the selection. */
+  const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const [confirming, setConfirming] = useState<Decision | null>(null);
   const [outcomes, setOutcomes] = useState<ReadonlyMap<number, Outcome>>(new Map());
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
@@ -179,7 +181,9 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
   const missing = rows && !readFailed ? asked.length - rows.length : 0;
   const day = (value: string) => { const [, m, d] = value.split("-"); return lang === "vi" ? `${d}/${m}` : `${m}.${d}`; };
   const tone = (decision: Decision, off: boolean): CSSProperties => ({ ...(decision === "approved" ? styles.approve : styles.reject), opacity: off ? 0.5 : 1, cursor: off ? "not-allowed" : "pointer" });
-  const toggle = (id: number) => setSelected((previous) => { const next = new Set(previous); if (!next.delete(id)) next.add(id); return next; });
+  const flip = (id: number) => (previous: ReadonlySet<number>) => { const next = new Set(previous); if (!next.delete(id)) next.add(id); return next; };
+  const toggle = (id: number) => setSelected(flip(id));
+  const expand = (id: number) => setExpanded(flip(id));
   const retry = <button type="button" style={styles.plain} disabled={reading} onClick={() => void read()}>{t.retry}</button>;
 
   const footer = progress ? <div style={styles.bar}>
@@ -212,12 +216,14 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
   });
 
   return <PayrollModal title={t.title(name)} closeLabel={t.close} onClose={close} footer={footer}>
-    <dl data-extra-work-summary style={styles.summary}>
-      <div style={styles.fact}><dt style={styles.muted}>{t.month}</dt><dd style={styles.value}>{month}</dd></div>
-      {schedules.size > 0 ? <div style={styles.fact}><dt style={styles.muted}>{t.contractTime}</dt><dd style={styles.value}>{schedules.size === 1 ? [...schedules][0] : t.contractVaries}</dd></div> : null}
-      {rows ? <div style={styles.fact}><dt style={styles.muted}>{t.pending}</dt><dd style={styles.value}>{t.count(open.length - stale)}</dd></div> : null}
-      {stale > 0 ? <div style={styles.fact}><dt style={styles.muted}>{t.stale}</dt><dd style={{ ...styles.value, color: "#b45309" }}>{t.count(stale)}</dd></div> : null}
-    </dl>
+    <div data-extra-work-summary style={styles.summary}>
+      <div style={styles.facts}>
+        <span>{t.month} <strong>{month}</strong></span>
+        {rows ? <span>{t.pending} <strong>{t.count(open.length - stale)}</strong></span> : null}
+        {stale > 0 ? <span style={{ color: "#b45309" }}>{t.stale} <strong>{t.count(stale)}</strong></span> : null}
+      </div>
+      {schedules.size > 0 ? <div>{t.contractTime} <strong>{schedules.size === 1 ? [...schedules][0] : t.contractVaries}</strong></div> : null}
+    </div>
     {counts.length > 0 && !progress ? <div role="status" data-extra-work-result style={styles.result}>
       <strong>{counts.map(({ kind, count }) => `${t.outcome[kind]} ${count}`).join(" · ")}</strong>
       {outcomes.size > 0 && counts.some(({ kind }) => kind === "skipped") ? <span>{t.skippedNote}</span> : null}
@@ -226,77 +232,82 @@ export default function ExtraWorkReviewDialog({ lang, name, userId, month, ids, 
     {reading ? <LoadingState label={t.loading} variant={rows ? "more" : "panel"} /> : null}
     {rows && !reading && !readFailed && open.length === 0 && progress === null ? <p style={styles.note}>{rows.some((row) => row.review.paid) ? t.paid : t.allDone}</p> : null}
     {missing > 0 && !reading ? <p style={styles.note}>{t.unread(missing)}</p> : null}
-    {rows && rows.length > 0 ? <ul style={styles.list}>{rows.map((row) => {
-      const { review } = row;
-      const id = review.attendanceRecordId;
-      const outcome = outcomes.get(id);
-      const over = undecided(row) && eventOver(id);
-      const can = undecided(row) && !over;
-      const off = locked || asking !== null;
-      const date = day(review.businessDate);
-      const early = review.candidateMinutes > review.afterScheduleMinutes;
-      const excluded = review.excludedBeforeOpenMinutes + review.excludedAfterCloseMinutes;
-      const basis = [
-        review.beforeScheduleMinutes > 0 && `${early ? t.before : t.beforeExcluded} ${t.duration(review.beforeScheduleMinutes)}`,
-        review.afterScheduleMinutes > 0 && `${t.after} ${t.duration(review.afterScheduleMinutes)}`,
-        excluded > 0 && `${t.excluded} ${t.duration(excluded)}`,
-      ].filter(Boolean).join(" · ");
-      return <li key={id} data-extra-work-row={id} data-outcome={outcome?.kind} style={{ ...styles.row, ...(can ? null : styles.rowDone) }}>
-        <div style={styles.top}>
-          {can ? <label style={styles.check}><input type="checkbox" style={styles.checkbox} aria-label={t.select(date)} disabled={off} checked={selected.has(id)} onChange={() => toggle(id)} /></label> : null}
-          <div style={styles.left}>
-            <span><strong>{date}</strong>{review.status === "stale" && can ? <span style={styles.badge}>{t.stale}</span> : null}</span>
-            <span style={styles.time}>{formatVietnamTime(review.checkInAt)}–{formatVietnamTime(review.checkOutAt)}</span>
+    {rows && rows.length > 0 ? <div style={styles.table}>
+      <div aria-hidden="true" style={styles.legend}>{t.legend}</div>
+      <ul style={styles.list}>{rows.map((row) => {
+        const { review } = row;
+        const id = review.attendanceRecordId;
+        const outcome = outcomes.get(id);
+        const over = undecided(row) && eventOver(id);
+        const can = undecided(row) && !over;
+        const off = locked || asking !== null;
+        const date = day(review.businessDate);
+        const early = review.candidateMinutes > review.afterScheduleMinutes;
+        const excluded = review.excludedBeforeOpenMinutes + review.excludedAfterCloseMinutes;
+        // Only values of the read already made; opening them asks the server nothing.
+        const details = [
+          review.beforeScheduleMinutes > 0 && `${early ? t.before : t.beforeExcluded} ${t.duration(review.beforeScheduleMinutes)}`,
+          review.afterScheduleMinutes > 0 && `${t.after} ${t.duration(review.afterScheduleMinutes)}`,
+          excluded > 0 && `${t.excluded} ${t.duration(excluded)}`,
+          schedules.size > 1 && `${t.contractRow} ${schedule(review)}`,
+          review.status === "stale" && can && review.previousDecision && t.previous[review.previousDecision],
+        ].filter((line): line is string => Boolean(line));
+        const shown = expanded.has(id) && details.length > 0;
+        // Why this row takes no decision, and what happened to it: always visible, never only in the details.
+        const state = can || row.decided ? null : over ? t.ended : row.gone ? t.gone : t.paid;
+        const values = <>
+          <span style={styles.left}>
+            <span style={styles.line}><strong>{date}</strong><span>{formatVietnamTime(review.checkInAt)}–{formatVietnamTime(review.checkOutAt)}</span>
+              {review.status === "stale" && can ? <span style={styles.badge}>{t.stale}</span> : null}
+              {row.decided ? <strong style={{ fontSize: 13, color: row.decided === "approved" ? "#166534" : "#991b1b" }}>{t.decided[row.decided]}</strong> : null}</span>
             {review.actualMinutes === null ? null : <span style={styles.muted}>{t.actual} {t.duration(review.actualMinutes)}</span>}
-          </div>
-          <div style={styles.right}>
+          </span>
+          <span style={styles.right}>
             <strong style={styles.extra}>+{t.duration(review.candidateMinutes)}</strong>
-            <span style={styles.muted}>{t.expected}</span>
-            <strong style={styles.time}>{formatVnd(review.candidateAmount)}</strong>
+            <span><span style={styles.hidden}>{t.expected} </span>{formatVnd(review.candidateAmount)}</span>
+          </span>
+        </>;
+        return <li key={id} data-extra-work-row={id} data-outcome={outcome?.kind} style={styles.row}>
+          <div style={styles.top}>
+            {can ? <label style={{ ...styles.main, cursor: off ? "default" : "pointer" }}>
+              <input type="checkbox" style={styles.checkbox} aria-label={t.select(date)} disabled={off} checked={selected.has(id)} onChange={() => toggle(id)} />{values}</label>
+              : <div style={{ ...styles.main, color: "#64748b" }}><span style={styles.checkbox} />{values}</div>}
+            {details.length > 0 ? <button type="button" style={styles.more} aria-label={t.details(date)} aria-expanded={shown} aria-controls={`extra-work-detail-${id}`} onClick={() => expand(id)}>
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={shown ? { transform: "rotate(180deg)" } : undefined}><path d="M3.5 6 8 10.5 12.5 6" /></svg>
+            </button> : <span style={styles.more} />}
           </div>
-        </div>
-        <div style={styles.bottom}>
-          <div style={styles.basis}>
-            {schedules.size > 1 ? <span data-extra-work-contract>{t.contractRow} {schedule(review)}</span> : null}
-            {basis ? <span>{basis}</span> : null}
-            {review.status === "stale" && can && review.previousDecision ? <span>{t.previous[review.previousDecision]}</span> : null}
-            {outcome && outcome.kind !== "saved" ? <span style={{ color: outcome.kind === "skipped" ? "#475569" : "#b91c1c", fontWeight: 700 }}>{t.outcome[outcome.kind]}{outcome.text ? ` · ${outcome.text}` : ""}</span> : null}
-          </div>
-          {can ? <div style={styles.actions}>{(["approved", "rejected"] as const).map((decision) => {
-            const label = decision === "approved" ? t.approve : t.reject;
-            return <button key={decision} type="button" aria-label={`${date} ${label}`} style={{ ...styles.small, ...tone(decision, off) }} disabled={off} onClick={() => void run([row], decision)}>{label}</button>;
-          })}</div> : <strong style={{ ...styles.state, color: row.decided === "approved" ? "#166534" : row.decided === "rejected" ? "#991b1b" : "#64748b" }}>
-            {row.decided ? t.decided[row.decided] : over ? t.ended : row.gone ? t.gone : t.paid}</strong>}
-        </div>
-      </li>;
-    })}</ul> : null}
+          {state ? <div style={styles.state}>{state}</div> : null}
+          {outcome && outcome.kind !== "saved" ? <div style={{ ...styles.state, color: outcome.kind === "skipped" ? "#475569" : "#b91c1c" }}>{t.outcome[outcome.kind]}{outcome.text ? ` · ${outcome.text}` : ""}</div> : null}
+          {shown ? <div id={`extra-work-detail-${id}`} data-extra-work-detail style={styles.detail}>{details.map((line) => <span key={line}>{line}</span>)}</div> : null}
+        </li>;
+      })}</ul>
+    </div> : null}
   </PayrollModal>;
 }
 
 const styles = {
-  summary: { margin: 0, display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "6px 12px" },
-  fact: { minWidth: 0 },
+  summary: { display: "grid", gap: 2, fontSize: 13, color: "#475569", lineHeight: 1.45, fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" },
+  facts: { display: "flex", flexWrap: "wrap", columnGap: 12 },
   muted: { fontSize: 12, fontWeight: 500, color: "#64748b", lineHeight: 1.35 },
-  value: { margin: 0, fontSize: 14, fontWeight: 700, color: "#111827", lineHeight: 1.35, fontVariantNumeric: "tabular-nums", overflowWrap: "anywhere" },
   result: { display: "grid", gap: 4, padding: "8px 10px", border: "1px solid #cbd5e1", borderRadius: 10, background: "#f8fafc", color: "#111827", fontSize: 13, lineHeight: 1.4 },
   failed: { gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", borderColor: "#fecaca", background: "#fef2f2", color: "#b91c1c" },
   note: { margin: 0, fontSize: 13, color: "#64748b", lineHeight: 1.4 },
-  list: { listStyle: "none", margin: 0, padding: 0, minWidth: 0, display: "grid", gap: 6 },
-  row: { minWidth: 0, display: "grid", gap: 5, padding: "8px 10px", border: "1px solid #e2e8f0", borderRadius: 10, background: "#fff", overflowWrap: "anywhere" },
-  rowDone: { background: "#f8fafc" },
-  top: { display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0 },
-  check: { flex: "none", display: "grid", placeItems: "center", width: 32, height: 40, marginLeft: -6, cursor: "pointer" },
-  checkbox: { width: 20, height: 20, margin: 0, accentColor: "#111827" },
+  table: { minWidth: 0 },
+  legend: { paddingRight: 36, paddingBottom: 4, fontSize: 11, color: "#64748b", lineHeight: 1.35, textAlign: "right" },
+  list: { listStyle: "none", margin: 0, padding: 0, minWidth: 0, borderBottom: "1px solid #e5e7eb" },
+  row: { minWidth: 0, padding: "4px 0", borderTop: "1px solid #e5e7eb", overflowWrap: "anywhere" },
+  top: { display: "flex", alignItems: "center", minWidth: 0 },
+  main: { flex: 1, minWidth: 0, minHeight: 44, display: "flex", alignItems: "center", gap: 10, fontVariantNumeric: "tabular-nums" },
+  checkbox: { flex: "none", width: 20, height: 20, margin: 0, accentColor: "#111827" },
   left: { flex: 1, minWidth: 0, display: "grid", gap: 1, fontSize: 14, lineHeight: 1.35 },
-  right: { flex: "none", maxWidth: "48%", display: "grid", gap: 1, fontSize: 14, lineHeight: 1.35, textAlign: "right" },
-  time: { fontVariantNumeric: "tabular-nums" },
-  extra: { color: "#1d4ed8", fontVariantNumeric: "tabular-nums" },
-  badge: { marginLeft: 6, padding: "1px 6px", border: "1px solid #fed7aa", borderRadius: 999, background: "#fff7ed", color: "#9a3412", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" },
-  bottom: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 8, minWidth: 0 },
-  basis: { flex: "1 1 120px", minWidth: 0, display: "grid", gap: 1, fontSize: 12, color: "#64748b", lineHeight: 1.35 },
-  actions: { flex: "none", display: "flex", gap: 6 },
-  small: { minHeight: 36, padding: "4px 12px", borderRadius: 8, fontSize: 13, fontWeight: 750 },
-  state: { flex: "0 1 auto", minWidth: 0, fontSize: 13, textAlign: "right" },
+  line: { display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: 7 },
+  right: { position: "relative", flex: "none", maxWidth: "45%", display: "grid", gap: 1, fontSize: 14, lineHeight: 1.35, textAlign: "right" },
+  extra: { color: "#1d4ed8" },
+  hidden: { position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)", whiteSpace: "nowrap" },
+  badge: { padding: "1px 6px", border: "1px solid #fed7aa", borderRadius: 999, background: "#fff7ed", color: "#9a3412", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap" },
+  more: { flex: "none", width: 36, height: 44, padding: 0, display: "grid", placeItems: "center", border: 0, background: "none", color: "#64748b", cursor: "pointer" },
+  state: { padding: "0 0 4px 30px", fontSize: 12, fontWeight: 700, color: "#64748b", lineHeight: 1.4 },
+  detail: { margin: "0 0 4px 30px", padding: "6px 10px", display: "grid", gap: 2, borderRadius: 8, background: "#f8fafc", fontSize: 12, color: "#475569", lineHeight: 1.4 },
   footer: { display: "grid", gap: 8 },
   bar: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, minWidth: 0 },
   selectAll: { flex: "none", minHeight: 32, display: "flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700 },

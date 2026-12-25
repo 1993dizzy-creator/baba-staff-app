@@ -49,6 +49,14 @@ const urls = (page, method = 'GET') => page.evaluate(([part, method]) => window.
 // 11-B2: the cards of one month are one card with the employees; the decision is made in the shared window.
 const panel = (page) => page.locator('[data-extra-work-review]');
 const row = (page, subject) => page.locator(`[data-extra-work-row="${subject}"]`);
+const press = (page, name) => page.getByRole('dialog').getByRole('button', { name, exact: true });
+/** 11-B2-UI: one day is selected, then confirmed. Returns the last button, not pressed yet. */
+const choose = async (page, subject, decision) => {
+  const t = extraWorkReviewText.ko;
+  await row(page, subject).getByRole('checkbox').check();
+  await press(page, decision === 'approved' ? t.approveSelected : t.rejectSelected).click();
+  return press(page, t.confirmRun[decision]);
+};
 const openWindow = async (page) => { await panel(page).getByRole('button', { name: /^QA · / }).click(); await page.locator('[data-extra-work-row]').first().waitFor(); };
 const detail = (page, id) => page.locator(`[data-notification-id="${id}"] [data-notification-detail]`).innerText();
 
@@ -77,13 +85,14 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
       await page.screenshot({ path: `${shots}/${lang}-${width}-list.png`, fullPage: true });
       await openWindow(page);
       const text = `${await page.locator('[data-extra-work-summary]').innerText()} ${await row(page, 11).innerText()}`.replaceAll('.', ',');
-      for (const part of [t.actual, '18:00–00:45', t.duration(405), t.contractTime, '18:00–00:00', t.duration(360), t.duration(45), t.expected, '26,250', t.approve, t.reject]) {
+      for (const part of [t.actual, '18:00–00:45', t.duration(405), t.contractTime, '18:00–00:00', t.duration(360), t.duration(45), t.expected, '26,250']) {
         assert.ok(text.includes(part), `${lang} ${part}: ${text}`);
       }
+      await row(page, 12).getByRole('button').click();
       assert.ok((await row(page, 12).innerText()).includes(t.previous.approved));
-      assert.equal(await row(page, 13).getByRole('button').count() + await row(page, 13).getByRole('checkbox').count(), 0, 'paid: no decision');
+      assert.equal(await row(page, 13).getByRole('checkbox').count(), 0, 'paid: no decision');
       assert.ok((await row(page, 13).innerText()).includes(t.paid));
-      const [left, right] = await row(page, 11).getByRole('button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+      const [left, right] = await page.getByRole('dialog').getByRole('button', { name: new RegExp(`^(${extraWorkReviewText[lang].approveSelected}|${extraWorkReviewText[lang].rejectSelected})$`) }).evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
       for (const key of ['height', 'top']) assert.ok(Math.abs(left[key] - right[key]) < 0.5, `${lang} ${width} ${key}`);
       assert.ok(left.height >= 36);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${lang} ${width} overflow`);
@@ -102,14 +111,13 @@ test('decide once with the seen values; success only after the answer; refusal, 
   try {
     await open(page, { items: [card(1, 11), card(2, 12)], reviews: [review(11), review(12, { status: 'stale', decisionId: 7, previousDecision: 'rejected' })] });
     await openWindow(page);
-    const act = (subject, name) => row(page, subject).getByRole('button', { name: new RegExp(`${name}$`) });
-    await act(11, t.approve).evaluate(n => { n.click(); n.click(); });
+    await (await choose(page, 11, 'approved')).evaluate(n => { n.click(); n.click(); });
     assert.deepEqual(await urls(page, 'POST'), [{ month: '2026-12', attendanceRecordId: 11, decision: 'approved', sourceHash: 'a'.repeat(64), expected: { decisionId: null } }]);
-    assert.equal(await act(12, t.reject).isDisabled(), true);
+    assert.equal(await row(page, 12).getByRole('checkbox').isDisabled(), true);
     assert.equal(await page.getByText(t.decided.approved).count(), 0);
     await reply(page, API, { ok: true, decision: {} }, { method: 'POST' });
     await row(page, 11).getByText(t.decided.approved).waitFor();
-    await act(12, t.reject).click();
+    await (await choose(page, 12, 'rejected')).click();
     assert.deepEqual((await urls(page, 'POST'))[1].expected, { decisionId: 7 });
     // Another administrator or a corrected record: the new values, a new choice.
     await reply(page, API, { ok: false, code: 'PAYROLL_EXTRA_WORK_STALE', changed: true }, { method: 'POST', status: 409 });
@@ -123,12 +131,12 @@ test('decide once with the seen values; success only after the answer; refusal, 
       [{ ok: false, code: 'FORBIDDEN' }, { status: 403 }, t.forbidden]]) {
       await open(page, { items: [card(1, 11)], reviews: [review(11)] });
       await openWindow(page);
-      await act(11, t.approve).click();
+      await (await choose(page, 11, 'approved')).click();
       await reply(page, API, body, { method: 'POST', ...answer });
       await reply(page, API, { ok: true, reviews: [review(11)] });
       await row(page, 11).getByText(message).waitFor();
-      assert.deepEqual([await page.getByText(t.decided.approved).count(), await row(page, 11).getByRole('button').count(),
-        await page.locator('[data-notification-id="1"]').getAttribute('data-status')], [0, 2, 'open']);
+      assert.deepEqual([await page.getByText(t.decided.approved).count(), await row(page, 11).getByRole('checkbox').count(),
+        await page.locator('[data-notification-id="1"]').getAttribute('data-status')], [0, 1, 'open']);
     }
     await open(page, { items: [card(1, 11)] });
     await reply(page, API, { ok: false }, { status: 500 });

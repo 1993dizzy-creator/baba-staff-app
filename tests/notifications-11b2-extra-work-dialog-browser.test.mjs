@@ -99,6 +99,21 @@ const counts = async (page) => ({ overview: (await log(page, '/api/admin/payroll
 const dialog = (page) => page.getByRole('dialog');
 const row = (page, id) => page.locator(`[data-extra-work-row="${id}"]`);
 const button = (page, name) => dialog(page).getByRole('button', { name, exact: true });
+const checkbox = (page, id) => row(page, id).getByRole('checkbox');
+/** 11-B2-UI: a single day is selected and confirmed like any other selection. */
+async function decide(page, id, decision, lang = 'ko') {
+  const t = extraWorkDialogText[lang];
+  await checkbox(page, id).check();
+  await button(page, decision === 'approved' ? t.approveSelected : t.rejectSelected).click();
+  await button(page, t.confirmRun[decision]).click();
+}
+/** The details of one day, opened and closed again. */
+async function detail(page, id) {
+  const toggle = row(page, id).locator('button[aria-expanded]');
+  await toggle.click(); const text = await row(page, id).locator('[data-extra-work-detail]').innerText(); await toggle.click();
+  assert.equal(await row(page, id).locator('[data-extra-work-detail]').count(), 0);
+  return text;
+}
 const result = async (page) => { await page.locator('[data-extra-work-result]').waitFor(); return page.locator('[data-extra-work-result] strong').innerText(); };
 async function openBanner(page, lang, name) {
   const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '추가근무 확인 필요' : 'Cần kiểm tra làm thêm giờ' });
@@ -134,6 +149,12 @@ for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: two co
       const summary = await page.locator('[data-extra-work-summary]').innerText();
       for (const part of ['2026-12', `18:00–00:00 (${t.duration(360)})`, t.count(25)]) assert.ok(summary.includes(part), summary);
       assert.ok(!summary.includes(t.stale));
+      // 11-B2-UI: a day is two lines (three for Vietnamese at 320 px), its only button opens the details.
+      const heights = await page.locator('[data-extra-work-row]').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().height));
+      assert.ok(Math.max(...heights) <= (lang === 'vi' && width === 320 ? 64 : 56), `${lang} ${width} ${Math.max(...heights)}`);
+      assert.equal(await row(page, 424).getByRole('button').count(), 1);
+      const touch = await row(page, 424).locator('label, button').evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().height));
+      assert.ok(touch.every((height) => height >= 44), String(touch));
       const text = await row(page, 424).innerText();
       for (const part of ['18:00–00:45', t.duration(405), `+${t.duration(45)}`, '26,250 ₫']) assert.ok(text.includes(part), text);
       assert.equal(await dialog(page).getByRole('checkbox', { checked: true }).count(), 0, 'nothing selected');
@@ -153,7 +174,17 @@ for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: two co
       assert.deepEqual(await counts(page), { overview: 1, reads: 1, posts: 0, list: 0, summary: 0 });
       await banner.getByRole('button', { name: /^Thành/ }).click();
       await row(page, 300).waitFor();
-      assert.ok((await row(page, 300).innerText()).includes(t.previous.approved));
+      const re = id => row(page, id).innerText();
+      // Selected or not, opening the details changes neither the selection nor the requests.
+      assert.ok((await re(300)).includes(t.stale) && !(await re(301)).includes(t.stale));
+      const seen = await counts(page);
+      await checkbox(page, 301).check();
+      assert.ok((await detail(page, 300)).includes(t.previous.approved));
+      assert.ok((await detail(page, 301)).includes(`${t.after} ${t.duration(45)}`));
+      assert.deepEqual([await checkbox(page, 300).isChecked(), await checkbox(page, 301).isChecked()], [false, true]);
+      assert.deepEqual(await counts(page), seen);
+      await row(page, 300).locator('button[aria-expanded]').click();
+      assert.deepEqual(await fits(page), { page: true, wide: [] });
       assert.ok((await page.locator('[data-extra-work-summary]').innerText()).includes(t.stale));
       await shot(page, `after-window-mixed-${lang}-${width}`);
     }
@@ -212,7 +243,7 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     assert.equal(await dialog(page).getByRole('checkbox', { checked: true }).count(), 0, 'a new choice is needed');
     await shot(page, 'after-result-partial-ko-390');
     // The changed record can be decided again, with its new hash.
-    await button(page, '12.02 승인').click();
+    await decide(page, 404, 'approved');
     await row(page, 404).getByText(t.decided.approved).waitFor();
     assert.equal((await log(page, API, 'POST')).at(-1).body.sourceHash, 'b'.repeat(64));
 
@@ -232,7 +263,7 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     // The read after it fails: nothing can be decided until it works.
     assert.equal(await all({ 405: 'unavailable' }, { readFails: 1 }), `${t.outcome.failed} 1 · ${t.outcome.skipped} 5`);
     await dialog(page).getByText(t.readAgain).waitFor();
-    assert.equal(await button(page, '12.01 승인').isDisabled(), true);
+    assert.equal(await checkbox(page, 405).isDisabled(), true);
     assert.equal(await dialog(page).getByRole('checkbox', { name: t.selectAll }).isDisabled(), true);
     await button(page, t.retry).click();
     await ready(405);
@@ -256,8 +287,8 @@ test('payroll: stop, a month change and another account end the series; the cont
   try {
     await begin();
     assert.ok((await page.locator('[data-extra-work-summary]').innerText()).includes(t.contractVaries));
-    assert.ok((await row(page, 403).innerText()).includes(`${t.contractRow} 17:00–23:00`) && (await row(page, 400).innerText()).includes(`${t.contractRow} 18:00–00:00`));
-    assert.ok((await row(page, 403).innerText()).includes(`${t.beforeExcluded} 20분`));
+    assert.ok((await detail(page, 403)).includes(`${t.contractRow} 17:00–23:00`) && (await detail(page, 400)).includes(`${t.contractRow} 18:00–00:00`));
+    assert.ok((await detail(page, 403)).includes(`${t.beforeExcluded} 20분`));
     await page.keyboard.press('Escape');
     assert.equal(await dialog(page).count(), 1, 'stays open while a decision is on its way');
     await button(page, t.stop).click();
@@ -330,7 +361,7 @@ test('notification center: a changed record and a failed read stay open; the win
     await start(page, { path: '/notifications', data, items });
     await page.locator('[data-extra-work-employees] button').click();
     await page.evaluate(() => { window.srv.script[401] = 'changed'; });
-    await button(page, '12.01 거절').click();
+    await decide(page, 401, 'rejected');
     assert.equal(await result(page), `${t.outcome.review} 1`);
     // Resolved elsewhere meanwhile: the window and its result are still there, but nothing can be sent.
     const refresh = () => page.evaluate(() => document.querySelector('[data-refresh]').click());
@@ -343,7 +374,7 @@ test('notification center: a changed record and a failed read stay open; the win
     // The same notification is on the list again (a failed or partial read before).
     await page.evaluate(() => { window.srv.items = window.saved; });
     await refresh();
-    await button(page, '12.01 거절').click();
+    await decide(page, 401, 'rejected');
     await row(page, 401).getByText(t.decided.rejected).waitFor();
     await page.keyboard.press('Escape');
     await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1`).waitFor();
@@ -376,10 +407,10 @@ test('payroll: a record that moved to another employee or month, or was not aske
     // While it is open: the next read says 400 is another employee's. Its row keeps the old values and takes no decision.
     await page.evaluate(() => { window.srv.script[401] = 'changed'; });
     await move(400, { userId: 5, name: 'Nhon', candidateMinutes: 99 });
-    await button(page, '12.03 승인').click();
+    await decide(page, 401, 'approved');
     await row(page, 400).getByText(t.gone).waitFor();
     assert.ok((await row(page, 400).innerText()).includes('+45분'));
-    assert.equal(await row(page, 400).getByRole('button').count() + await row(page, 400).getByRole('checkbox').count(), 0);
+    assert.equal(await checkbox(page, 400).count(), 0);
     await dialog(page).getByRole('checkbox', { name: t.selectAll }).check();
     await button(page, t.approveSelected).click();
     await button(page, t.confirmRun.approved).click();
@@ -403,7 +434,7 @@ test('notification center: a new notification about a decided record is new work
     const data = records(4, 'Sơn', 2);
     await start(page, { path: '/notifications', data, items: data.map((r, i) => notification(r, 1000 - i)) });
     await page.locator('[data-extra-work-employees] button').click();
-    await button(page, '12.01 승인').click();
+    await decide(page, 401, 'approved');
     await row(page, 401).getByText(t.decided.approved).waitFor();
     await recur();
   };
@@ -411,7 +442,7 @@ test('notification center: a new notification about a decided record is new work
     await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1 · ${t.stale} 1`).waitFor();
     await page.locator('[data-extra-work-employees] button:enabled').click();
     assert.ok((await row(page, 401).innerText()).includes('+50분'), 'the current values, not those of the first decision');
-    await button(page, '12.01 거절').click();
+    await decide(page, 401, 'rejected');
     await row(page, 401).getByText(t.decided.rejected).waitFor();
     const last = (await log(page, API, 'POST')).at(-1).body;
     assert.deepEqual([last.attendanceRecordId, last.sourceHash, last.expected.decisionId], [401, 'c'.repeat(64), 900]);
@@ -427,9 +458,9 @@ test('notification center: a new notification about a decided record is new work
     await page.evaluate(() => document.querySelector('[data-refresh]').click());
     await page.locator('[data-notification-id="2000"]').waitFor();
     await page.evaluate(() => { window.srv.script[400] = 'changed'; });
-    await button(page, '12.02 승인').click();
+    await decide(page, 400, 'approved');
     await row(page, 401).getByText(t.ended).waitFor();
-    assert.equal(await row(page, 401).getByRole('button').count() + await row(page, 401).getByRole('checkbox').count(), 0);
+    assert.equal(await checkbox(page, 401).count(), 0);
     await page.keyboard.press('Escape');
     await reopened();
   } finally { await fixture.close(); }
