@@ -4,6 +4,8 @@ import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, ty
 import type { PayrollTaxBurdenMode, PayrollTaxInsuranceDeductionMode, PayrollTaxMode, PayrollTaxSettingVersion } from "@/lib/payroll/tax";
 import EmployeeSettingCard from "@/components/payroll/EmployeeSettingCard";
 import { BenefitChoice, BenefitField, BenefitModalActions, BenefitStatusLine, m } from "@/components/payroll/BenefitModalParts";
+import StandardTaxFields from "@/components/payroll/StandardTaxFields";
+import { EMPTY_STANDARD_TAX_DRAFT, saveStandardTax, standardTaxErrorMessage, standardTaxRequest } from "@/lib/payroll/standard-tax";
 import { pickTax, resolveSettingsSummaryReference, type SettingHistoryState } from "@/lib/payroll/settings-summary";
 import { formValuesChanged, useReportDirty } from "@/components/payroll/useReportDirty";
 import { useGuardedSubmit } from "@/components/payroll/useGuardedSubmit";
@@ -65,6 +67,9 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
+  // 프로필이 한 번도 없던 직원만: 표준 자격 확인으로 첫 프로필 등록(신규 등록 화면과 같은 저장 경로).
+  const [standardOn, setStandardOn] = useState(false);
+  const [standardDraft, setStandardDraft] = useState(EMPTY_STANDARD_TAX_DRAFT);
 
   const resetForm = useCallback((setting: PayrollTaxSettingVersion | null) => {
     const baseline = taxFormBaseline(setting, employeeName);
@@ -76,6 +81,8 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
     setAccountingName(baseline.accountingName);
     setEffectiveMonth(baseline.effectiveMonth);
     setNote(baseline.note);
+    setStandardOn(false);
+    setStandardDraft(EMPTY_STANDARD_TAX_DRAFT);
     setError("");
   }, [employeeName]);
 
@@ -125,12 +132,27 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
     onFormFinish?.("cancelled");
   }
 
+  async function saveStandard() {
+    const request = standardTaxRequest(standardDraft);
+    if (!request) return;
+    setSaving(true);
+    setError("");
+    const { saved, code } = await saveStandardTax(userId, request);
+    if (saved) await load();
+    if (!mounted.current) return;
+    setSaving(false);
+    if (!saved) { setError(standardTaxErrorMessage(vi ? "vi" : "ko", code)); return; }
+    setFormOpen(false);
+    onFormFinish?.("saved");
+  }
+
   // 같은 저장 요청이 두 번 나가지 않게 한다(더블 클릭·Enter 연타는 saving 상태가 반영되기 전에 들어올 수 있다).
   const submit = useGuardedSubmit(saveForm);
 
   async function saveForm(event: FormEvent) {
     event.preventDefault();
     if (saving) return;
+    if (modal && standardOn) return saveStandard();
     // 모달: 현재 값과 같으면 저장하지 않는다(저장 버튼도 비활성).
     if (modal && !formValuesChanged({ taxMode, dependentCount, burdenMode, insuranceMode, manualInsurance, accountingName, effectiveMonth, note }, taxFormBaseline(current, employeeName))) return;
     setSaving(true);
@@ -196,7 +218,8 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
     const offLabel = vi ? "Không áp dụng" : "미적용";
     const applied = pick.applied;
     const changed = formValuesChanged({ taxMode, dependentCount, burdenMode, insuranceMode, manualInsurance, accountingName, effectiveMonth, note }, taxFormBaseline(current, employeeName));
-    const hint = formOpen && !changed ? (vi ? "Không có thay đổi để lưu." : "변경된 내용이 없습니다.") : null;
+    const canSave = standardOn ? standardTaxRequest(standardDraft) !== null : changed;
+    const hint = standardOn ? (canSave ? null : vi ? "Hãy xác nhận và nhập đủ các mục." : "모든 항목을 확인·입력해주세요.") : formOpen && !changed ? (vi ? "Không có thay đổi để lưu." : "변경된 내용이 없습니다.") : null;
     return <EmployeeSettingCard title={vi ? "Thuế TNCN nhân viên" : "직원 TNCN"} applied={loaded ? current !== null && current.taxMode !== "not_applicable" : null} vi={vi} defaultOpen={Boolean(formRequest)} bare>
       {!loaded ? <p style={m.muted}>{vi ? "Đang tải…" : "불러오는 중…"}</p> : null}
       {/* 조회 실패면 폼이 열리지 않는다: 실패만 알리고 상태를 미적용으로 표시하지 않는다. */}
@@ -217,15 +240,22 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
         }}
       /> : null}
       {formOpen ? <form id={formId} style={m.form} onSubmit={submit}>
+        {history.length === 0 ? <>
+          <BenefitChoice tone="neutral" label={vi ? "Cách đăng ký TNCN" : "TNCN 등록 방법"} value={standardOn} onChange={(next) => { setStandardOn(next); setTaxMode(next ? "resident_progressive" : "not_applicable"); }} onLabel={vi ? "Xác nhận tiêu chuẩn" : "표준 자격 확인"} offLabel={vi ? "Nhập trực tiếp" : "직접 입력"} />
+          {standardOn ? <><StandardTaxFields draft={standardDraft} onChange={setStandardDraft} vi={vi} allowEnrolled />
+            <p style={m.muted}>{vi ? "Áp dụng từ tháng của hợp đồng lương đầu tiên." : "첫 급여계약의 적용월부터 적용됩니다."}</p></> : null}
+        </> : null}
+        {standardOn ? null : <>
         <BenefitChoice label={vi ? "Áp dụng TNCN" : "TNCN 적용 여부"} value={taxMode === "resident_progressive"} onChange={(next) => setTaxMode(next ? "resident_progressive" : "not_applicable")} onLabel={onLabel} offLabel={offLabel} />
         {taxMode === "resident_progressive" ? residentFields : null}
         <BenefitField label={vi ? "Tháng bắt đầu áp dụng" : "적용 시작월"}><input style={m.input} type="month" required value={effectiveMonth} onChange={(event) => setEffectiveMonth(event.target.value)} /></BenefitField>
         <BenefitField label={vi ? "Ghi chú / lý do thay đổi" : "메모 / 변경 사유"}><textarea style={m.textarea} required value={note} onChange={(event) => setNote(event.target.value)} /></BenefitField>
+        </>}
       </form> : null}
       {error ? <p role="alert" style={m.error}>{error}</p> : null}
       <details style={m.details}><summary style={m.summary}>{vi ? "Thông tin tham khảo" : "참고 정보"}</summary><p style={m.muted}>{help}</p></details>
       <details style={m.details}><summary style={m.summary}>{historyLabel}</summary>{historyItems}</details>
-      <BenefitModalActions target={actionsTarget} formId={formId} vi={vi} saving={saving} canSave={formOpen && changed} hint={hint} onCancel={cancelForm} />
+      <BenefitModalActions target={actionsTarget} formId={formId} vi={vi} saving={saving} canSave={formOpen && canSave} hint={hint} onCancel={cancelForm} />
     </EmployeeSettingCard>;
   }
 

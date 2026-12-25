@@ -18,6 +18,9 @@ import { BenefitChoice } from "@/components/payroll/BenefitModalParts";
 import { useLeaveGuard } from "@/components/payroll/payrollUnsaved";
 import { currencyAmount, formatIntegerInput, integerInputDigits } from "@/lib/payroll/contract-form";
 import { payrollContractErrorMessage } from "@/lib/payroll/contract-errors";
+import StandardTaxFields from "@/components/payroll/StandardTaxFields";
+import { EMPTY_STANDARD_TAX_DRAFT, matchesStandardTax, standardTaxErrorMessage, standardTaxRequest, type StandardTaxDraft, type StandardTaxRequest } from "@/lib/payroll/standard-tax";
+import type { PayrollTaxSettingVersion } from "@/lib/payroll/tax";
 import { calendarProration } from "@/lib/payroll/first-month-proration";
 import {
   attendanceTrackingForPayKind,
@@ -57,6 +60,9 @@ type FormState = {
   pay_amount: string;
   meal_enabled: boolean;
   bonus_enabled: boolean;
+  // TNCN 표준 자격: 관리자가 확인한 경우에만 첫 세무 프로필을 만든다(기본은 "나중에 확인" = 미확정).
+  tax_confirmed: boolean;
+  tax_draft: StandardTaxDraft;
 };
 
 const roleOptions = EDITABLE_EMPLOYEE_ROLE_VALUES;
@@ -81,13 +87,15 @@ const initialForm: FormState = {
   pay_amount: "",
   meal_enabled: false,
   bonus_enabled: false,
+  tax_confirmed: false,
+  tax_draft: EMPTY_STANDARD_TAX_DRAFT,
 };
 
 type AdminUsersPageText = (typeof adminUsersText)[keyof typeof adminUsersText];
 
-// ── 생성 후 단계별 설정(급여계약 → 식대 → 개근 보너스). 단일 트랜잭션은 Migration 없이 불가능하므로
+// ── 생성 후 단계별 설정(급여계약 → 식대 → 개근 보너스 → TNCN 표준 프로필). 단일 트랜잭션은 Migration 없이 불가능하므로
 // 기존 API를 순서대로 부르고, 각 단계는 "이미 저장됐는지"를 먼저 확인해 재시도·응답 유실에도 중복 저장하지 않는다.
-type StepKey = "contract" | "meal" | "bonus";
+type StepKey = "contract" | "meal" | "bonus" | "tax";
 type StepStatus = "pending" | "running" | "done" | "failed";
 type SetupState = {
   userId: string;
@@ -97,12 +105,14 @@ type SetupState = {
   contract: NewEmployeeContractRequest | null;
   meal: { effectiveFrom: string } | null;
   bonus: { effectiveMonth: string } | null;
+  // null(또는 이전 화면에서 저장된 상태의 undefined) = 세무 정보 미확정. 직원 등록 완료와 구분해 표시한다.
+  tax?: { request: StandardTaxRequest; effectiveMonth: string } | null;
   status: Partial<Record<StepKey, StepStatus>>;
   errors: Partial<Record<StepKey, string>>;
   proration: { amount: number; days: number; total: number } | null;
 };
 const SETUP_KEY = "baba:admin-users:create-setup";
-const STEP_ORDER: StepKey[] = ["contract", "meal", "bonus"];
+const STEP_ORDER: StepKey[] = ["contract", "meal", "bonus", "tax"];
 
 function readStoredSetup(): SetupState | null {
   try {
@@ -125,7 +135,7 @@ function storeSetup(setup: SetupState | null) {
 }
 
 function plannedSteps(setup: SetupState) {
-  return STEP_ORDER.filter((key) => setup[key] !== null);
+  return STEP_ORDER.filter((key) => setup[key] != null);
 }
 
 function setupComplete(setup: SetupState) {
@@ -223,6 +233,18 @@ async function runStep(key: StepKey, setup: SetupState, lang: "ko" | "vi", text:
       failureMessage: (data) => data?.code === "ATTENDANCE_BONUS_REQUIRES_ATTENDANCE_TRACKING" ? text.createBenefitFixedOff : text.createStepFailedGeneric,
     });
   }
+  if (key === "tax" && setup.tax) {
+    const { request, effectiveMonth } = setup.tax;
+    // 첫 계약이 저장된 뒤에만 등록한다(적용월은 서버가 저장된 계약에서 정한다).
+    if (setup.status.contract !== "done") return { ok: false, message: standardTaxErrorMessage(lang, "STANDARD_TAX_CONTRACT_REQUIRED") };
+    return ensureStep<PayrollTaxSettingVersion>({
+      read: () => readHistory(`/api/admin/payroll/tax-settings?userId=${userId}`),
+      matches: (version) => matchesStandardTax(version, request, effectiveMonth),
+      write: () => fetch("/api/admin/payroll/tax-settings", json({ userId, standard: request })),
+      conflictMessage: standardTaxErrorMessage(lang, "STANDARD_TAX_PROFILE_EXISTS"),
+      failureMessage: (data) => standardTaxErrorMessage(lang, data?.code),
+    });
+  }
   return { ok: true };
 }
 
@@ -283,16 +305,19 @@ function createPayload(form: FormState, lang: string) {
 
 function planSetup(form: FormState, userId: string | null): SetupState {
   const name = form.name.trim();
-  const base = { userId: userId ?? "", name, contract: null, meal: null, bonus: null, status: {}, errors: {}, proration: null };
+  const base = { userId: userId ?? "", name, contract: null, meal: null, bonus: null, tax: null, status: {}, errors: {}, proration: null };
   if (!userId) return { ...base, mode: "noId" };
   if (form.role === "owner") return { ...base, mode: "owner" };
   const amount = Number(form.pay_amount);
   const monthly = form.pay_kind === "monthly";
   const proration = form.pay_kind === "fixed" ? calendarProration(amount, form.hire_date) : null;
+  const contract = newEmployeeContractRequest({ kind: form.pay_kind, unit: form.pay_unit, amount, hireDate: form.hire_date });
+  const tax = form.tax_confirmed ? standardTaxRequest(form.tax_draft) : null;
   const setup: SetupState = {
     ...base,
     mode: "payroll",
-    contract: newEmployeeContractRequest({ kind: form.pay_kind, unit: form.pay_unit, amount, hireDate: form.hire_date }),
+    contract,
+    tax: tax ? { request: tax, effectiveMonth: contract.effectiveFrom.slice(0, 7) } : null,
     // 고정급(근태 미사용)은 식대·개근 보너스를 저장하지 않는다(화면 값과 무관하게 요청에서 제외).
     meal: monthly && form.meal_enabled ? { effectiveFrom: newEmployeeMealEffectiveFrom(form.hire_date) } : null,
     bonus: monthly && form.bonus_enabled ? { effectiveMonth: newEmployeeBonusEffectiveMonth(form.hire_date, vietnamCurrentMonth()) } : null,
@@ -471,6 +496,10 @@ export default function AdminUserCreatePage() {
       setMessage(text.createAmountRequired);
       return;
     }
+    if (applies && form.tax_confirmed && !standardTaxRequest(form.tax_draft)) {
+      setMessage(standardTaxErrorMessage(lang, "STANDARD_TAX_NOT_CONFIRMED"));
+      return;
+    }
 
     submitting.current = true;
     setIsSaving(true);
@@ -551,7 +580,7 @@ export default function AdminUserCreatePage() {
 
   if (setup) {
     const complete = setupComplete(setup);
-    const stepLabel: Record<StepKey, string> = { contract: text.createStepContract, meal: text.benefitMeal, bonus: text.benefitBonus };
+    const stepLabel: Record<StepKey, string> = { contract: text.createStepContract, meal: text.benefitMeal, bonus: text.benefitBonus, tax: text.createStepTax };
     const statusLabel = (status: StepStatus | undefined) => status === "done" ? text.createStepDone : status === "failed" ? text.createStepFailed : status === "running" ? text.createStepRunning : text.createStepPending;
     const incompletePayroll = setup.mode === "payroll" && !complete;
     return (
@@ -570,9 +599,11 @@ export default function AdminUserCreatePage() {
               <li style={styles.stepRow}><span>{text.createStepEmployee}</span><b style={styles.stepDone}>{text.createStepDone}</b></li>
               {plannedSteps(setup).map((key) => <li key={key} style={styles.stepRow}>
                 <span>{stepLabel[key]}</span>
-                <b style={setup.status[key] === "done" ? styles.stepDone : setup.status[key] === "failed" ? styles.stepFailed : styles.stepPending}>{statusLabel(setup.status[key])}</b>
+                <b style={setup.status[key] === "done" ? styles.stepDone : setup.status[key] === "failed" ? styles.stepFailed : styles.stepPending}>{key === "tax" && setup.status.tax === "failed" ? text.createTaxUnset : statusLabel(setup.status[key])}</b>
                 {setup.errors[key] ? <span role="alert" style={styles.stepError}>{setup.errors[key]}</span> : null}
               </li>)}
+              {setup.tax ? null : <li style={styles.stepRow}><span>{text.createStepTax}</span><b style={styles.stepUnset}>{text.createTaxUnset}</b>
+                <span style={styles.stepNote}>{text.createTaxUnsetHelp}</span></li>}
             </ul> : null}
             {incompletePayroll ? <p style={styles.modalHint}>{text.createSetupIncompleteHelp}</p> : null}
             {setup.mode === "payroll" && setup.contract?.firstMonthProration && setup.proration && setup.status.contract === "done" ? <p style={styles.prorationNotice}>
@@ -762,6 +793,23 @@ export default function AdminUserCreatePage() {
               {!monthlyPay ? <span style={styles.helpText}>{text.createBenefitFixedOff}</span> : null}
               <span style={styles.helpText}>{text.createPayrollNote}</span>
             </div> : null}
+
+            {/* 🧾 TNCN: 급여 형태·국적·이름으로 추정하지 않는다. 확인하지 않으면 미확정으로 남는다(0₫·면세 아님). */}
+            {applies ? <div style={styles.subsection}>
+              <SubsectionTitle emoji="🧾">{text.createTaxTitle}</SubsectionTitle>
+              <BenefitChoice
+                tone="neutral"
+                label={text.createTaxTitle}
+                value={form.tax_confirmed}
+                onLabel={text.createTaxConfirm}
+                offLabel={text.createTaxLater}
+                onChange={(value) => update("tax_confirmed", value)}
+              />
+              {form.tax_confirmed
+                ? <StandardTaxFields draft={form.tax_draft} onChange={(draft) => update("tax_draft", draft)} vi={vi} allowEnrolled={false} />
+                : <span style={styles.helpText}>{text.createTaxUnsetHelp}</span>}
+              {form.tax_confirmed && contractPreview ? <span style={styles.helpText}>{text.createTaxFrom.replace("{month}", contractPreview.effectiveFrom.slice(0, 7))}</span> : null}
+            </div> : null}
           </Section>
 
           {/* ③ 앱 접근 */}
@@ -882,6 +930,8 @@ const styles = {
   stepRow: { display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: "2px 8px", padding: "6px 8px", borderRadius: 8, background: "#fff", fontSize: 12, fontWeight: 700, color: "#111827" },
   stepDone: { color: "#15803d", fontSize: 12 },
   stepFailed: { color: "#b91c1c", fontSize: 12 },
+  stepUnset: { color: "#92400e", fontSize: 12 },
+  stepNote: { flexBasis: "100%", fontSize: 11, fontWeight: 700, color: "#92400e", lineHeight: 1.5, overflowWrap: "anywhere" },
   stepPending: { color: "#6b7280", fontSize: 12 },
   stepError: { flexBasis: "100%", fontSize: 11, fontWeight: 700, color: "#b91c1c", overflowWrap: "anywhere" },
   // 주요 버튼은 직원 상세 저장 버튼과 같은 색(ui.button)에 터치 영역 44px 이상.

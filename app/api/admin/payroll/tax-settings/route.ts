@@ -2,6 +2,8 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { payrollJson, requirePayrollActor } from "@/lib/payroll/server";
 import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { mapTaxSettingRow, TAX_SETTING_FIELDS } from "@/lib/payroll/tax-server";
+import { parseStandardTaxRequest } from "@/lib/payroll/standard-tax";
+import { createStandardTaxSetting } from "@/lib/payroll/standard-tax-server";
 import { selectEmployeeTaxSetting, type PayrollTaxBurdenMode, type PayrollTaxInsuranceDeductionMode, type PayrollTaxMode } from "@/lib/payroll/tax";
 
 export const dynamic = "force-dynamic";
@@ -32,6 +34,15 @@ export async function POST(request: Request) {
   if (auth.response || !auth.actor) return auth.response;
   const body = await request.json().catch(() => null) as Record<string, unknown> | null;
   const userId = validId(body?.userId);
+  // Standard first profile: explicit confirmations only, never a new revision of an existing profile.
+  if (body && "standard" in body) {
+    const standard = parseStandardTaxRequest(body.standard);
+    if (!userId || !standard) return payrollJson({ ok: false, code: "STANDARD_TAX_NOT_CONFIRMED" }, 400);
+    const result = await createStandardTaxSetting(auth.actor.id, userId, standard);
+    return result.ok
+      ? payrollJson({ ok: true, setting: result.setting, created: result.created }, result.created ? 201 : 200)
+      : payrollJson({ ok: false, code: result.code }, result.status);
+  }
   const effectiveMonth = String(body?.effectiveMonth ?? "");
   const taxMode = String(body?.taxMode ?? "") as PayrollTaxMode;
   const dependentCount = Number(body?.dependentCount);
