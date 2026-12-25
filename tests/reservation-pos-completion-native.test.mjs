@@ -9,7 +9,10 @@ import { hardening, input, original, users } from './helpers/reservation-hardeni
 
 const sql = name => readFileSync(`supabase/migrations/${name}.sql`, 'utf8');
 const fix = sql('20261224144027_reservation_pos_completion_revalidation');
+const partialScope = sql('20261225081902_reservation_pos_partial_scope');
 const [table, moved] = reservationTables;
+const bar11 = reservationTables.find(t => t.name === 'BAR11');
+const four = reservationTables.find(t => t.name === '4');
 const branch = 'branch-fixture';
 const scope = `${'a'.repeat(64)}:${branch}`;
 const minutes = (at, delta) => new Date(+new Date(at) + delta * 60_000).toISOString();
@@ -39,35 +42,41 @@ async function install(db) {
     sql('20261224133143_reservation_duration_and_overlap_review'),
     sql('20261224133508_reservation_pos_reconciliation'),
   ]) await db.query(statement);
-  for (const t of [table, moved]) await db.query('insert into table_operations_private.catalog values ($1,$2,$3)', [t.id,t.name,branch]);
+  for (const t of [table, moved, bar11, four]) await db.query('insert into table_operations_private.catalog values ($1,$2,$3)', [t.id,t.name,branch]);
 }
 
-async function run(db, day, finished, { freshOrder, status = 'committed' } = {}) {
+async function run(db, day, finished, { freshOrder, status = 'committed', baseline } = {}) {
   const id = randomUUID();
-  const manifest = { mode:'full', quarantinedCount:0, reservationNewOrders:freshOrder ? [freshOrder] : [] };
+  const manifest = { mode:'full', quarantinedCount:0, reservationNewOrders:freshOrder ? [freshOrder] : [],
+    reservationBaselineFinishedAt:baseline };
   await db.query(`insert into pos_open_orders_private.runs(id,scope,branch_id,business_date,owner_token,status,
     started_at,lease_until,finished_at,manifest) values($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)`,
   [id,scope,branch,day,randomUUID(),status,minutes(finished,-2),finished,manifest]);
+  if ((await db.query("select to_regclass('reservation_private.pos_run_quarantine') as ledger")).rows[0].ledger) {
+    await db.query("insert into reservation_private.pos_run_quarantine values ($1,'[]')",[id]);
+  }
   return id;
 }
 
-async function scenario(db, now) {
+async function scenario(db, now, { arrive = true, assignedTable = table } = {}) {
   const { business_date:day } = (await db.query('select reservation_private.business_date($1)::text as business_date', [now])).rows[0];
   const reservedAt = minutes(now, -15);
   const orderAt = minutes(now, -14);
   const snapshotAt = minutes(now, -11);
   const paidAt = minutes(now, -8);
   const res = (await rpc(db,'reservation_create_v1',[4,JSON.stringify(input({ reservedAt }))])).reservation;
-  const assigned = (await rpc(db,'reservation_link_table_v1',[4,res.id,res.version,table.id])).reservation;
+  const assigned = (await rpc(db,'reservation_link_table_v1',[4,res.id,res.version,assignedTable.id])).reservation;
   await rpc(db,'reservation_transition_v1',[4,res.id,assigned.version,'confirmed',null]);
   await db.query('update reservation_private.reservations set confirmed_at=$2 where id=$1',[res.id,minutes(now,-30)]);
   await db.query('update reservation_private.reservation_table_links set linked_at=$2 where reservation_id=$1',[res.id,minutes(now,-30)]);
-  await run(db,day,minutes(now,-16));
-  const order = { orderId:'order-a',orderDate:orderAt,tableName:table.name };
-  const orderRun = await run(db,day,snapshotAt,{freshOrder:order});
+  if (!arrive) return { id:res.id, day, orderAt, paidAt, now };
+  const baseline = minutes(now,-16);
+  await run(db,day,baseline);
+  const order = { orderId:'order-a',orderDate:orderAt,tableName:assignedTable.name };
+  const orderRun = await run(db,day,snapshotAt,{freshOrder:order,baseline});
   await db.query(`insert into pos_open_orders_private.orders(scope,business_date,order_id,status,status_class,order_date,
     table_name,total_amount,has_lines,run_id,observed_at) values($1,$2,'order-a',1,'open',$3,$4,100,true,$5,$6)`,
-  [scope,day,orderAt,table.name,orderRun,snapshotAt]);
+  [scope,day,orderAt,assignedTable.name,orderRun,snapshotAt]);
   assert.equal((await db.query('select reservation_private.pos_arrive(r) n from pos_open_orders_private.runs r where id=$1',[orderRun])).rows[0].n,1);
   return { id:res.id, day, orderAt, orderRun, paidAt, now };
 }
@@ -114,6 +123,32 @@ async function clear(db) {
     truncate reservation_private.reservations, public.pos_sales_receipts, public.pos_sales_sync_runs,
       pos_open_orders_private.orders, pos_open_orders_private.runs, pos_ingest_private.runs cascade;
     alter table reservation_private.reservation_events enable trigger reservation_events_no_truncate`);
+}
+
+// Only the fixture clock is moved to replay the protected previous business-day boundary.
+// All quarantine decisions and attestations below are made by the public commit RPC.
+async function collect(db, service, day, finished, orders, extra = {}) {
+  const id = randomUUID(), owner = randomUUID();
+  await db.query(`insert into pos_open_orders_private.runs(id,scope,branch_id,business_date,owner_token,status,started_at,lease_until)
+    values($1,$2,$3,$4,$5,'collecting',$6,clock_timestamp()+interval '3 minutes')`,
+  [id,scope,branch,day,owner,minutes(finished,-2)]);
+  const manifest = {mode:'full',reservationScopeVersion:1,quarantinedCount:orders.filter(o=>o.quarantineReason).length,...extra};
+  const result = await rpc(service,'pos_open_orders_commit',[id,owner,JSON.stringify(manifest),JSON.stringify(orders)]);
+  await db.query('update pos_open_orders_private.runs set finished_at=$2 where id=$1',[id,finished]);
+  return {id,owner,result,manifest};
+}
+
+const openOrder = (s,orderId,tableName,orderDate=s.orderAt) => ({orderId,tableName,orderDate,businessDate:s.day,
+  status:1,statusClass:'open',totalAmount:100,lines:[]});
+const quarantine = order => ({...order,quarantineReason:'vanished_unconfirmed'});
+const arriveFrom = async (db,id) => (await db.query(
+  'select reservation_private.pos_arrive(r) n from pos_open_orders_private.runs r where id=$1',[id])).rows[0].n;
+
+async function receiptForQuarantine(db,s,tableName) {
+  await db.query(`insert into public.pos_sales_receipts(id,source,branch_id,business_date,ref_id,ref_date,final_amount,
+    total_amount,payment_status,is_canceled,raw_json,synced_at,updated_at)
+    values(21,'cukcuk',$1,$2,'unconfirmed-receipt',$3,100,100,4,true,$4,$3,$3)`,
+  [branch,s.day,s.paidAt,{OrderId:'vanished',TableName:tableName}]);
 }
 
 test('reservation receipt timestamp compatibility with the production update trigger', { timeout:60_000 }, async t => {
@@ -237,6 +272,7 @@ test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async 
     const daytime = '2026-12-20T19:20:00+07:00';
     const legacy = await scenario(db,daytime);
     await db.query(fix);
+    await db.query(partialScope);
 
     await t.test('pre-migration POS links are not inferred from their current assignment', async () => {
       await receipt(db,legacy);
@@ -398,7 +434,12 @@ test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async 
       const cutoff='2026-12-21T03:00:00+07:00';
       const s=await scenario(db,minutes(cutoff,-2));
       await receipt(db,s);
-      await observeOrder(db,s,minutes(cutoff,-7),{paid:true});
+      const order=openOrder(s,'order-a',table.name);
+      const vanished=openOrder(s,'vanished',bar11.name,minutes(cutoff,-25));
+      await collect(db,service,s.day,minutes(cutoff,-11),[order,vanished]);
+      const finalOrders=await collect(db,service,s.day,minutes(cutoff,-7),
+        [{...order,status:4,statusClass:'paid_candidate',tableName:null,lines:null},quarantine(vanished)]);
+      assert.equal(finalOrders.result.reservationScopeReady,true);
       await startSale(db,s,1,minutes(cutoff,-2));
       await finishSale(db,s,1,minutes(cutoff,-0.5));
       assert.equal(await revalidate(db,s,minutes(cutoff,1)),0,'pre-cutoff finish cannot serve as final evidence');
@@ -412,6 +453,75 @@ test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async 
       assert.equal(await revalidate(db,s,minutes(cutoff,14*60)),1,'next existing collection can recheck exact prior final proof');
       assert.equal((await status(db,s)).status,'completed');
     });
+
+    await t.test('BAR11 holds only its own arrival; independent arrival is audited once', async () => {
+      await clear(db);
+      const normal=await scenario(db,daytime,{arrive:false});
+      const held=await scenario(db,daytime,{arrive:false,assignedTable:bar11});
+      const vanished=openOrder(normal,'vanished',bar11.name,minutes(daytime,-25));
+      const baseline=minutes(daytime,-16);
+      await collect(db,service,normal.day,baseline,[vanished]);
+      const fresh=[openOrder(normal,'order-a',table.name),openOrder(held,'order-b',bar11.name)];
+      const next=await collect(db,service,normal.day,minutes(daytime,-11),[quarantine(vanished),...fresh],
+        {reservationBaselineFinishedAt:baseline,reservationNewOrders:fresh});
+      assert.equal(next.result.reservationScopeReady,true);
+      await writer.query('begin');
+      await writer.query('select id from reservation_private.reservations where id=$1 for update',[normal.id]);
+      try { assert.equal(await arriveFrom(db,next.id),0); } finally { await writer.query('rollback'); }
+      const retry=await collect(db,service,normal.day,minutes(daytime,-6),[quarantine(vanished),...fresh]);
+      assert.equal(await arriveFrom(db,retry.id),1);
+      assert.equal(await arriveFrom(db,retry.id),0);
+      assert.equal((await status(db,normal)).status,'arrived');
+      assert.equal((await status(db,held)).status,'confirmed');
+      assert.equal((await db.query("select count(*)::int n from reservation_private.reservation_events where event_type='pos_linked'")).rows[0].n,1);
+      assert.equal((await rpc(service,'pos_open_orders_commit',
+        [next.id,next.owner,JSON.stringify(next.manifest),JSON.stringify([quarantine(vanished),...fresh])])).replay,true);
+    });
+
+    await t.test('independent table 4 completes and releases once with BAR11 quarantined', async () => {
+      await clear(db);
+      const s=await scenario(db,daytime,{assignedTable:four});
+      const order=openOrder(s,'order-a',four.name);
+      const vanished=openOrder(s,'vanished',bar11.name,minutes(daytime,-25));
+      await collect(db,service,s.day,minutes(daytime,-6),[order,vanished]);
+      const paid={...order,status:4,statusClass:'paid_candidate',tableName:null,lines:null};
+      const next=await collect(db,service,s.day,minutes(daytime,-3),[paid,quarantine(vanished)]);
+      assert.equal(next.result.reservationScopeReady,true);
+      await receipt(db,s,four.name);
+      await startSale(db,s,1,minutes(daytime,-9));
+      await finishSale(db,s,1,minutes(daytime,-2),[header(s,{table_name:four.name})]);
+      // Receipt facts can change after the order commit. A linked table addition holds completion.
+      await receiptForQuarantine(db,s,`${bar11.name}, ${four.name}`);
+      assert.equal(await revalidate(db,s),0);
+      await db.query('delete from public.pos_sales_receipts where id=21');
+      assert.equal(await revalidate(db,s),1);
+      assert.equal(await revalidate(db,s),0);
+      assert.equal((await status(db,s)).status,'completed');
+      assert.deepEqual((await assignments(db,s)).map(a=>[a.active,a.system_released]),[[false,true]]);
+    });
+
+    for (const mode of ['unknown location', 'unknown relation', 'unsupported history', 'baseline affects candidate', 'wrong baseline', 'failed baseline']) {
+      await t.test(`arrival holds with ${mode}`, async () => {
+        await clear(db);
+        const s=await scenario(db,daytime,{arrive:false});
+        const vanished=openOrder(s,'vanished',mode==='unknown location' ? null : bar11.name,minutes(daytime,-25));
+        const candidate=openOrder(s,'order-a',table.name);
+        const baseline=minutes(daytime,-16);
+        const prior = await collect(db,service,s.day,minutes(daytime,-20),[vanished]);
+        if (mode==='unknown relation') await receiptForQuarantine(db,s,'UNMAPPED');
+        if (mode==='baseline affects candidate') await receiptForQuarantine(db,s,`${bar11.name}, ${table.name}`);
+        const first = await collect(db,service,s.day,baseline,[quarantine(vanished)]);
+        if (mode==='baseline affects candidate') await db.query('delete from public.pos_sales_receipts where id=21');
+        if (mode==='unsupported history') await db.query('delete from reservation_private.pos_run_quarantine where run_id=any($1::uuid[])',[[prior.id,first.id]]);
+        if (mode==='failed baseline') await run(db,s.day,minutes(daytime,-14),{status:'failed'});
+        const orders = mode==='baseline affects candidate' ? [vanished,candidate] : [quarantine(vanished),candidate];
+        const current=await collect(db,service,s.day,minutes(daytime,-11),orders,
+          {reservationBaselineFinishedAt:mode==='wrong baseline' ? minutes(daytime,-17) : baseline,reservationNewOrders:[candidate]});
+        if (['unknown location','unknown relation','unsupported history'].includes(mode)) assert.equal(current.result.reservationScopeReady,false);
+        assert.equal(await arriveFrom(db,current.id),0);
+        assert.equal((await status(db,s)).status,'confirmed');
+      });
+    }
   } finally {
     await cluster.stop();
   }

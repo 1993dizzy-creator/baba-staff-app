@@ -72,7 +72,7 @@ export const receiptRows = async (db, day) => (await db.query(`select id, branch
 export const ORDINARY = ['1', '4', '5', '6', '7', '12', '14', '17', '18', 'BAR1'], EXPIRED = ['5', '6'], OCCUPIED = ['2', '11', '13', '15', '16'];
 /** The 22:42 board with synthetic ids and amounts: 10 ordinary payments, "BAR6, 8" merged and paid
  * between two runs, BAR9 with a second unpaid bill, BAR11 with a vanished and a Status 2 order. */
-export async function board2242(db, day) {
+export async function board2242(db, day, observer) {
   await db.exec('delete from pos_sales_receipts');
   const row = (id, table, start, extra = {}) => ({ orderId: id, orderNo: id, status: 1, statusClass: 'open', orderDate: ago(start), businessDate: day,
     tableName: table, totalAmount: 100000, lines: [line(id)], ...extra });
@@ -98,7 +98,7 @@ export async function board2242(db, day) {
   } };
   const tryCollect = async (deps = {}) => {
     const result = await core.runOpenOrderSync({ rpc: (n, a) => rpc(db, n, a), transport, uuid: randomUUID,
-      loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day), ...deps },
+      loadReceiptEvidence: () => receiptRows(db, day), loadMergeReceiptEvidence: () => receiptRows(db, day), onCommitted: observer, ...deps },
     { scope, branchId, businessDate: day, windowFrom: new Date(`${day}T03:00:00+07:00`).toISOString(), cutoff: '03:00' });
     return result;
   };

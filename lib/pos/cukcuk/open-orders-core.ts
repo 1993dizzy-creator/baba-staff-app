@@ -1297,13 +1297,20 @@ export async function runOpenOrderSync(
       }, checkpoint))
       : manifestWithChanges;
     let commitManifest: Record<string, unknown> = retryEnabled ? { ...observedManifest, mergeRetryVersion: 1 } : observedManifest;
-    if (deps.onCommitted && !quarantined.length && Array.isArray(previous.orders)) {
+    const scopedReservationEvidence = Boolean(deps.onCommitted) && previous.reservationScopeVersion === 1;
+    const baselineSync = previous.sync as { lastSuccessAt?: unknown } | null | undefined;
+    if (scopedReservationEvidence) {
+      commitManifest = { ...commitManifest, reservationScopeVersion: 1 };
+    }
+    if (deps.onCommitted && (scopedReservationEvidence || !quarantined.length) && Array.isArray(previous.orders)) {
       try {
         const known = new Set(previousOrders.map(order => order.orderId));
         const fresh = orders.filter(order => order.businessDate === input.businessDate && order.statusClass === "open"
           && !order.quarantineReason && !order.mergeTargetOrderId && !known.has(order.orderId));
         if (fresh.length > 0 && fresh.length <= 200) {
-          commitManifest = { ...commitManifest, reservationNewOrders: fresh.map(({ orderId, orderDate, tableName }) => ({ orderId, orderDate, tableName })) };
+          commitManifest = { ...commitManifest,
+            ...(scopedReservationEvidence ? { reservationBaselineFinishedAt: baselineSync?.lastSuccessAt } : {}),
+            reservationNewOrders: fresh.map(({ orderId, orderDate, tableName }) => ({ orderId, orderDate, tableName })) };
         }
       } catch { /* Optional evidence never fails collection. */ }
     }
@@ -1319,9 +1326,10 @@ export async function runOpenOrderSync(
           "orders_vanished_quarantined"), quarantinedCount: quarantined.length });
       } catch { /* Diagnostics never change the run outcome. */ }
     }
-    // The DB may also quarantine a carried merge whose receipt evidence ended (20261224175909_pos_open_orders_closure_release).
-    if (deps.onCommitted && committed.status === "committed" && committed.replay !== true && !quarantined.length
-      && !(Number(committed.quarantined) > 0)) {
+    // For upgraded DBs, only the commit can attest the final quarantine scope.
+    const reservationCanObserve = scopedReservationEvidence ? committed.reservationScopeReady === true
+      : !quarantined.length && !(Number(committed.quarantined) > 0);
+    if (deps.onCommitted && committed.status === "committed" && committed.replay !== true && reservationCanObserve) {
       try { deps.onCommitted(runId); } catch { /* An observer cannot fail a committed collection. */ }
     }
     return committed;
