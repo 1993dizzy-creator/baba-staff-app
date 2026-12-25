@@ -1,9 +1,10 @@
 "use client";
 import Image from "next/image";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { getBusinessDate } from "@/lib/common/business-time";
 import type { InboxItem, InboxDetail, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
-import { inboxStatuses } from "@/lib/reservations/types";
 import { visibleZaloMessage, zaloInboxCandidate } from "@/lib/reservations/zalo-candidate";
+import { addStoreDays } from "@/lib/store-settings/business-time-core";
 import type { ReservationCopy } from "@/lib/text/reservations";
 import ReservationDialog from "./ReservationDialog";
 import { ReservationEditor } from "./ReservationForm";
@@ -13,6 +14,8 @@ import styles from "./reservations.module.css";
 // The existing inbox DTO contains Zalo records only. Select a different adapter when another source ships.
 const inboxSources = { zalo: { label: "Zalo", icon: "/icons/zalo.svg", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
 const source = inboxSources.zalo;
+const inboxFilters = ["", "received", "linked", "dismissed", "quarantined"] as const satisfies readonly (InboxItem["status"] | "")[];
+const inboxPeriods = [1, 7, 30] as const;
 
 function inboxDateLabel(from: string, to: string, today: string, lang: "ko" | "vi") {
   const showYear = [from, to].some(date => date.slice(0, 4) !== today.slice(0, 4));
@@ -33,6 +36,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
 }) {
   const [{ from, to }, setRange] = useState({ from: today, to: today });
   const [draftRange, setDraftRange] = useState<{ from: string; to: string } | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [status, setStatus] = useState<InboxItem["status"] | "">("received");
   const [items, setItems] = useState<InboxItem[]>([]), [detail, setDetail] = useState<InboxDetail | null>(null);
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
@@ -40,17 +44,22 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const request = useRef<AbortController | null>(null), detailRequest = useRef<AbortController | null>(null), lock = useRef(false);
   const messageButton = useRef<HTMLButtonElement | null>(null);
   const dateButton = useRef<HTMLButtonElement>(null);
-  const dateControl = useRef<HTMLDivElement>(null);
-  const datePanelId = useId();
+  const filterButton = useRef<HTMLButtonElement>(null);
+  const controls = useRef<HTMLDivElement>(null);
+  const panelId = useId();
   const datePanelOpen = draftRange !== null;
+  const panelOpen = datePanelOpen || filterOpen;
   useEffect(() => {
-    if (!datePanelOpen) return;
+    if (!panelOpen) return;
     function dismissOnOutsidePointer(event: PointerEvent) {
-      if (event.target instanceof Node && !dateControl.current?.contains(event.target)) setDraftRange(null);
+      if (event.target instanceof Node && !controls.current?.contains(event.target)) {
+        setDraftRange(null);
+        setFilterOpen(false);
+      }
     }
     document.addEventListener("pointerdown", dismissOnOutsidePointer);
     return () => document.removeEventListener("pointerdown", dismissOnOutsidePointer);
-  }, [datePanelOpen]);
+  }, [panelOpen]);
   const load = useCallback(async () => {
     if (!allowed) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -90,56 +99,77 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const original = item?.piiPurged ? t.purged : source.displayText(item?.originalText ?? "");
   const canReview = item && !item.piiPurged && ["received", "quarantined"].includes(item.status);
   const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={24} height={24} unoptimized />;
-  const statusLabel = status ? t.inboxStates[status] : t.allStatuses;
+  const statusLabel = t.inboxStates[status];
+  const businessDay = getBusinessDate();
+  function applyRange(next: { from: string; to: string }) {
+    setRange(current => current.from === next.from && current.to === next.to ? current : next);
+  }
+  function closePanels() { setDraftRange(null); setFilterOpen(false); }
   function closeDatePanel() { setDraftRange(null); dateButton.current?.focus(); }
   function closeDetail() { setDetail(null); setError(""); }
   return <section>
-    <div className={styles.inboxFilters}>
-      <div className={styles.inboxRange} ref={dateControl}
-        onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setDraftRange(null); }}
-        onKeyDown={event => {
-          if (draftRange && event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeDatePanel(); }
-        }}>
-        <button ref={dateButton} className={styles.inboxControl} type="button"
-          aria-label={`${t.inboxDateRange}: ${from === to ? from : `${from} – ${to}`}`}
-          aria-expanded={datePanelOpen} aria-controls={datePanelOpen ? datePanelId : undefined}
-          onClick={() => setDraftRange(draftRange ? null : { from, to })}>
-          <span className={styles.inboxControlFace}>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-              <rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 10h18" />
-            </svg>
-            {inboxDateLabel(from, to, today, lang)}
-          </span>
-        </button>
-        {draftRange ? <form id={datePanelId} className={styles.inboxDatePanel} aria-label={t.inboxDateRange}
-          onSubmit={event => { event.preventDefault(); setRange(draftRange); closeDatePanel(); }}>
-          <label>{t.inboxFrom}<input type="date" required value={draftRange.from}
-            onChange={event => setDraftRange({ ...draftRange, from: event.target.value })} /></label>
-          <label>{t.inboxTo}<input type="date" required min={draftRange.from} value={draftRange.to}
-            onChange={event => setDraftRange({ ...draftRange, to: event.target.value })} /></label>
-          <button className={styles.primary} type="submit">{t.inboxApplyRange}</button>
-        </form> : null}
-      </div>
-      <div className={`${styles.inboxControl} ${styles.inboxStatus}`} data-filtered={status !== "received"}>
+    <div className={styles.inboxFilters} ref={controls}
+      onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closePanels(); }}
+      onKeyDown={event => {
+        if (!panelOpen || event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        (filterOpen ? filterButton : dateButton).current?.focus();
+        closePanels();
+      }}>
+      <button ref={filterButton} className={styles.inboxControl} type="button" aria-label={`${t.filter}: ${statusLabel}`}
+        title={`${t.filter}: ${statusLabel}`} aria-expanded={filterOpen} aria-controls={filterOpen ? `${panelId}-status` : undefined}
+        onClick={() => { setDraftRange(null); setFilterOpen(!filterOpen); }}>
         <span className={styles.inboxControlFace}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M4 6h16l-6 7v5l-4 2v-7z" />
           </svg>
         </span>
-        <select aria-label={t.status} title={`${t.status}: ${statusLabel}`} value={status}
-          onChange={event => setStatus(event.target.value as InboxItem["status"] | "")}>
-          <option value="">{t.allStatuses}</option>
-          {inboxStatuses.map(s => <option key={s} value={s}>{t.inboxStates[s]}</option>)}
-        </select>
-      </div>
+      </button>
+      {filterOpen ? <div id={`${panelId}-status`} className={styles.inboxStatusPanel} role="group" aria-label={t.filter}>
+        {inboxFilters.map(value => <button key={value} type="button" aria-pressed={status === value}
+          aria-label={t.inboxStates[value]} aria-describedby={`${panelId}-${value || "all"}`}
+          onClick={() => { setStatus(value); setFilterOpen(false); filterButton.current?.focus(); }}>
+          <strong>{t.inboxStates[value]}</strong>
+          <small id={`${panelId}-${value || "all"}`}>{t.inboxStateDescriptions[value]}</small>
+        </button>)}
+      </div> : null}
       <button className={styles.inboxControl} type="button" aria-label={t.refresh} title={t.refresh}
-        disabled={loading || busy} onClick={() => void load()}>
+        disabled={loading || busy} onClick={() => { closePanels(); void load(); }}>
         <span className={styles.inboxControlFace}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 6.1a8 8 0 0 1 13.9 3.4M17.9 17.9a8 8 0 0 1-13.9-3.4" />
           </svg>
         </span>
       </button>
+      <button ref={dateButton} className={styles.inboxControl} type="button"
+        aria-label={`${t.inboxDateRange}: ${from === to ? from : `${from} – ${to}`}`}
+        title={`${t.inboxDateRange}: ${inboxDateLabel(from, to, businessDay, lang)}`}
+        aria-expanded={datePanelOpen} aria-controls={datePanelOpen ? `${panelId}-dates` : undefined}
+        onClick={() => { setFilterOpen(false); setDraftRange(draftRange ? null : { from, to }); }}>
+        <span className={styles.inboxControlFace}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+            <rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 10h18" />
+          </svg>
+          <span className={styles.inboxRangeLabel}>{inboxDateLabel(from, to, businessDay, lang)}</span>
+        </span>
+      </button>
+      {draftRange ? <form id={`${panelId}-dates`} className={styles.inboxDatePanel} aria-label={t.inboxDateRange}
+        onSubmit={event => { event.preventDefault(); applyRange(draftRange); closeDatePanel(); }}>
+        <label>{t.inboxFrom}<input type="date" required value={draftRange.from}
+          onChange={event => setDraftRange({ ...draftRange, from: event.target.value })} /></label>
+        <label>{t.inboxTo}<input type="date" required min={draftRange.from} value={draftRange.to}
+          onChange={event => setDraftRange({ ...draftRange, to: event.target.value })} /></label>
+        <button className={styles.primary} type="submit">{t.inboxApplyRange}</button>
+      </form> : null}
+      <div className={styles.inboxPeriods} role="group" aria-label={t.inboxDateRange}>
+        {inboxPeriods.map(days => <button key={days} className={styles.inboxControl} type="button"
+          aria-pressed={to === businessDay && from === addStoreDays(businessDay, 1 - days)}
+          onClick={() => {
+            const end = getBusinessDate();
+            closePanels();
+            applyRange({ from: addStoreDays(end, 1 - days), to: end });
+          }}><span className={styles.inboxControlFace}>{t.inboxPeriods[days]}</span></button>)}
+      </div>
     </div>
     {error && !detail ? <p role="alert" className={styles.error}>{error}</p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
