@@ -1,5 +1,5 @@
 // One pending settlement per user in this tab; an uncertain outcome survives a reload and is
-// resolved by the read-only status route or by resending the same key and body.
+// resolved by the read-only status route, or resent when that route finds no trace of the key.
 import { pendingPayablePayment } from "./payable-payment-client.ts";
 import { DIFFERENCE_SETTLEMENT_PARTY_ID, type DifferenceSettlementBody } from "./purchase-difference-settlement.ts";
 
@@ -18,10 +18,14 @@ const post = (url: string, body: DifferenceSettlementRequest) => fetch(url, {
   method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
 });
 
+// Answers that do not prove the request recorded nothing.
+const uncertain = new Set(["FORBIDDEN", "IDEMPOTENCY_STATE_INVALID", "SETTLEMENT_EVIDENCE_MISMATCH"]);
+// Refused before any lookup: proof only for a request that was never sent before.
+const neverSent = new Set(["INVALID_BODY", "CONFIRMATION_REQUIRED", "SHEET_SOURCE_UNCLEAR", "SHEET_SOURCE_MISMATCH", "SETTLEMENT_NOT_AVAILABLE", "IDEMPOTENCY_CONFLICT"]);
 let sending = false;
-export async function sendDifferenceSettlement(request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>) {
-  const key = storageKey(), pending = pendingDifferenceSettlement(), stored = JSON.stringify(request);
-  if (sending || (pending && JSON.stringify(pending) !== stored) || pendingPayablePayment(request.partyId)) throw new Error("PAYMENT_REQUEST_PENDING");
+async function send(request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>, resend: boolean) {
+  const key = storageKey(), stored = JSON.stringify(request);
+  if (sending || (resend ? sessionStorage.getItem(key) !== stored : pendingDifferenceSettlement()) || pendingPayablePayment(request.partyId)) throw new Error("PAYMENT_REQUEST_PENDING");
   sending = true;
   try {
     sessionStorage.setItem(key, stored); // Storage failure prevents sending.
@@ -29,23 +33,32 @@ export async function sendDifferenceSettlement(request: DifferenceSettlementRequ
     const result = await response.json();
     if (!response.ok || !result.ok) {
       const code = String(result.code || "SETTLEMENT_FAILED");
-      // These answers prove this key and body recorded nothing. Anything else stays pending.
-      if (code === "INVALID_BODY" || code === "SETTLEMENT_NOT_AVAILABLE"
-        || (result.refused === true && !["FORBIDDEN", "IDEMPOTENCY_STATE_INVALID"].includes(code))) sessionStorage.removeItem(key);
+      if (neverSent.has(code) ? !resend : result.refused === true && !uncertain.has(code)) sessionStorage.removeItem(key);
       throw new Error(code);
     }
     try { await onConfirmed(); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); }
     sessionStorage.removeItem(key);
   } finally { sending = false; }
 }
+export const sendDifferenceSettlement = (request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>) => send(request, onConfirmed, false);
 
-export async function checkDifferenceSettlement(request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>): Promise<{ status: "completed" | "unconfirmed" | "rejected"; reason?: string }> {
+type Outcome = { status: "completed" | "unconfirmed" | "rejected"; reason?: string; resendable?: boolean };
+export async function checkDifferenceSettlement(request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>): Promise<Outcome> {
   const key = storageKey();
   const response = await post(`${path}/status`, request).catch(() => null);
   const result = await response?.json().catch(() => null);
   if (!response?.ok || !result?.ok) throw new Error("PAYMENT_STATUS_UNAVAILABLE");
-  if (result.status !== "completed" && result.status !== "rejected") return { status: "unconfirmed" };
+  if (result.status !== "completed" && result.status !== "rejected") return { status: "unconfirmed", resendable: result.resendable === true };
   if (result.status === "completed") { try { await onConfirmed(); } catch { throw new Error("PAYMENT_REFRESH_FAILED"); } }
   if (sessionStorage.getItem(key) === JSON.stringify(request)) sessionStorage.removeItem(key);
   return { status: result.status, reason: result.reason };
+}
+
+// Sends the pending request again only if the server, asked now, has no trace of its key.
+export async function resendDifferenceSettlement(request: DifferenceSettlementRequest, onConfirmed: () => Promise<void>): Promise<Outcome> {
+  const outcome = await checkDifferenceSettlement(request, onConfirmed);
+  if (outcome.status !== "unconfirmed") return outcome;
+  if (!outcome.resendable) throw new Error("SETTLEMENT_EVIDENCE_MISMATCH");
+  await send(request, onConfirmed, true);
+  return { status: "completed" };
 }

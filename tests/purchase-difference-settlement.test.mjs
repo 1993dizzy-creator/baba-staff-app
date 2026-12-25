@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import * as policy from '../lib/ledger/purchase-difference-settlement.ts';
-import { checkDifferenceSettlement, pendingDifferenceSettlement, sendDifferenceSettlement } from '../lib/ledger/purchase-difference-client.ts';
+import { checkDifferenceSettlement, pendingDifferenceSettlement, resendDifferenceSettlement, sendDifferenceSettlement } from '../lib/ledger/purchase-difference-client.ts';
 
 const item = (payableId, remainingAmount, payments = [], extra = {}) => ({ payableId, partyId: 27, businessDate: '2026-12-24', remainingAmount, purchaseSettlement: { payments }, ...extra });
 const paid = transactionId => ({ transactionId, businessDate: '2026-12-24', amount: 1 });
-const request = { requestId: 'f418a078-c318-4a55-aea4-f0775c8f9d13', partyId: 27, businessDate: '2026-12-24', payableIds: [1, 2], originalAmount: 351000, paidAmount: 350000, fundAccountId: 1, occurredAt: '2026-12-24T12:00:00+07:00', paymentTransactionId: null, basis: 'prepaid', sheetReference: '12월!G385' };
+const request = { requestId: 'f418a078-c318-4a55-aea4-f0775c8f9d13', partyId: 27, businessDate: '2026-12-24', payableIds: [1, 2], originalAmount: 351000, paidAmount: 350000, fundAccountId: 1, occurredAt: '2026-12-24T12:00:00+07:00', paymentTransactionId: null, basis: 'prepaid', sheetReference: '12월!G385',
+  sheetSourceKey: 'sheet-entry:fixture-ledger-file-2026:20261201:2026-12-24:expense-an-lien-fruit', paymentConfirmed: true };
 
 test('screen target and plan follow the policy', () => {
   const target = policy.differenceSettlementTarget([item(1, 80000), item(2, 271000), item(3, 0)]);
@@ -41,7 +42,17 @@ test('API: strict body, actor from the session, refusal and failure codes', asyn
     const ok = route(settlePath, { rpc: () => ({ data: { status: 'settled' }, error: null }) });
     assert.equal((await ok.post(request))[0], 201); assert.equal(ok.calls[0][1].p_actor_user_id, 2); assert.equal(ok.sweeps.length, 1);
     for (const bad of [{ ...request, actor: 1 }, { ...request, requestId: 'x' }, { ...request, occurredAt: null }, { ...request, paymentTransactionId: 5 }, { ...request, basis: 'credit' }, { ...request, sheetReference: ' ' }, { ...request, payableIds: [] }, { ...request, paidAmount: '350000' }, null]) assert.equal((await ok.post(bad))[0], 400);
-    assert.equal(ok.calls.length, 1);
+    const source = request.sheetSourceKey;
+    for (const [change, code] of [[{ paymentConfirmed: false }, 'CONFIRMATION_REQUIRED'], [{ paymentConfirmed: undefined }, 'CONFIRMATION_REQUIRED'], [{ paymentConfirmed: 'true' }, 'CONFIRMATION_REQUIRED'], [{ sheetSourceKey: undefined }, 'INVALID_BODY'],
+      [{ sheetSourceKey: source.replace('expense-an-lien-fruit', 'row-385') }, 'SHEET_SOURCE_UNCLEAR'], [{ sheetReference: '12월' }, 'SHEET_SOURCE_UNCLEAR'],
+      [{ sheetSourceKey: source.replace('12-24', '12-23') }, 'SHEET_SOURCE_MISMATCH'], [{ sheetSourceKey: source.replace('20261201', '20251201') }, 'SHEET_SOURCE_MISMATCH']])
+      assert.deepEqual(await ok.post({ ...request, ...change }), [400, { ok: false, code }]);
+    assert.equal(ok.calls.length, 1); assert.equal(ok.calls[0][1].p_payment_confirmed, true); assert.equal(ok.calls[0][1].p_sheet_source_key, source);
+    const replay = route(settlePath, { rpc: () => ({ data: { status: 'settled', replayed: true }, error: null }) });
+    assert.equal((await replay.post(request))[0], 201); assert.equal(replay.sweeps.length, 0, 'a replay starts no notification sweep');
+    const damaged = route(settlePath, { rpc: () => ({ data: { status: 'settlement_evidence_mismatch' }, error: null }) });
+    assert.deepEqual(await damaged.post(request), [409, { ok: false, refused: true, code: 'SETTLEMENT_EVIDENCE_MISMATCH' }]); assert.equal(damaged.sweeps.length, 0);
+    for (const resendable of [true, false]) assert.deepEqual((await route(statusPath, { rpc: () => ({ data: { status: 'unconfirmed', resendable }, error: null }) }).post(request))[1], { ok: true, status: 'unconfirmed', resendable });
     const denied = route(settlePath, { actor: null, rpc: () => assert.fail() }); assert.equal((await denied.post(request))[0], 403);
     const refused = route(settlePath, { rpc: () => ({ data: { status: 'month_closed' }, error: null }) });
     assert.deepEqual(await refused.post(request), [409, { ok: false, refused: true, code: 'MONTH_CLOSED' }]); assert.equal(refused.sweeps.length, 0);
@@ -52,11 +63,30 @@ test('API: strict body, actor from the session, refusal and failure codes', asyn
   } finally { console.error = quiet; }
 });
 
+test('client: a pending request is sent again only after the server finds no trace of it', async () => {
+  const memory = () => { const data = new Map(); return { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }; };
+  globalThis.localStorage = memory(); localStorage.setItem('baba_user', JSON.stringify({ id: 2 }));
+  const script = answers => { const urls = []; globalThis.fetch = async (url, init) => { urls.push(String(url).endsWith('/status') ? 'status' : 'settle'); assert.deepEqual(JSON.parse(init.body), request); const [json, status = 200] = answers.shift(); return Response.json(json, { status }); }; return urls; };
+  const lost = async () => { globalThis.sessionStorage = memory(); script([[{ ok: false }, 504]]); await assert.rejects(sendDifferenceSettlement(request, async () => {})); };
+  const absent = [{ ok: true, status: 'unconfirmed', resendable: true }];
+  await lost(); let urls = script([[{ ok: true, status: 'unconfirmed', resendable: false }]]);
+  await assert.rejects(resendDifferenceSettlement(request, async () => {}), /SETTLEMENT_EVIDENCE_MISMATCH/); assert.deepEqual(urls, ['status']); assert.deepEqual(pendingDifferenceSettlement(), request);
+  await assert.rejects(sendDifferenceSettlement(request, async () => {}), /PAYMENT_REQUEST_PENDING/, 'a plain send cannot skip the status read');
+  urls = script([[{ ok: true, status: 'completed' }]]); assert.equal((await resendDifferenceSettlement(request, async () => {})).status, 'completed'); assert.deepEqual(urls, ['status']); assert.equal(pendingDifferenceSettlement(), null);
+  for (const code of ['CONFIRMATION_REQUIRED', 'SETTLEMENT_NOT_AVAILABLE', 'IDEMPOTENCY_CONFLICT', 'SETTLEMENT_EVIDENCE_MISMATCH']) {
+    await lost(); script([absent, [{ ok: false, refused: true, code }, 409]]);
+    await assert.rejects(resendDifferenceSettlement(request, async () => {}), new RegExp(code)); assert.deepEqual(pendingDifferenceSettlement(), request, code);
+  }
+  await lost(); urls = script([absent, [{ ok: true, result: {} }, 201]]);
+  assert.equal((await resendDifferenceSettlement(request, async () => {})).status, 'completed'); assert.deepEqual(urls, ['status', 'settle']); assert.equal(pendingDifferenceSettlement(), null);
+});
+
 test('client: an unknown outcome keeps the exact request; proof clears it', async () => {
   const memory = () => { const data = new Map(); return { getItem: k => data.get(k) ?? null, setItem: (k, v) => data.set(k, v), removeItem: k => data.delete(k) }; };
   globalThis.localStorage = memory(); localStorage.setItem('baba_user', JSON.stringify({ id: 2 }));
   const reset = () => { globalThis.sessionStorage = memory(); }, answer = (json, status = 200) => { globalThis.fetch = async () => Response.json(json, { status }); };
-  for (const [json, status] of [[{ ok: false, code: 'SETTLEMENT_FAILED' }, 500], [{ ok: false, code: 'X' }, 504], [{ ok: false, refused: true, code: 'FORBIDDEN' }, 403]]) {
+  for (const [json, status] of [[{ ok: false, code: 'SETTLEMENT_FAILED' }, 500], [{ ok: false, code: 'X' }, 504], [{ ok: false, refused: true, code: 'FORBIDDEN' }, 403],
+    [{ ok: false, refused: true, code: 'SETTLEMENT_EVIDENCE_MISMATCH' }, 409], [{ ok: false, refused: true, code: 'IDEMPOTENCY_STATE_INVALID' }, 409]]) {
     reset(); answer(json, status); await assert.rejects(sendDifferenceSettlement(request, async () => {})); assert.deepEqual(pendingDifferenceSettlement(), request);
   }
   await assert.rejects(sendDifferenceSettlement({ ...request, paidAmount: 349999 }, async () => {}), /PAYMENT_REQUEST_PENDING/);

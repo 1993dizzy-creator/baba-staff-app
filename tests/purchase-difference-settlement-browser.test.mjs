@@ -9,6 +9,7 @@ const cssModule = 'module.exports=new Proxy({}, {get:(_,key)=>key==="__esModule"
 const stubs = { './entries.module.css': cssModule, './KeepingUi.module.css': cssModule, './PurchaseSettlementDetails.module.css': cssModule,
   '@/components/bar/keeping/KeepingUi': 'module.exports=require("../components/bar/keeping/KeepingUi");' };
 const api = '/api/admin/ledger/payables/settle-difference';
+const sourceKey = 'sheet-entry:fixture-ledger-file-2026:20261201:2026-12-24:expense-an-lien-fruit';
 const item = (payableId, partyId, amount, payments = []) => ({ payableId, partyId, businessDate: '2026-12-24', itemName: `품목${payableId}`, itemNameVi: null, supplierName: partyId === 27 ? 'An Liên' : 'Chợ', quantity: 1, unitPrice: amount,
   amount, paidAmount: 0, remainingAmount: amount, appPaymentStatus: 'unconfirmed', paymentDate: null,
   purchaseSettlement: { originalAmount: amount, adjustmentAmount: 0, effectiveAmount: amount, cashPaidAmount: 0, remainingAmount: amount, status: 'unpaid', adjustments: [], payments } });
@@ -40,6 +41,7 @@ test('final settlement: KO/VI, narrow and wide, lost answer, existing payment', 
     await dialog.locator('input[inputmode=decimal]').fill(String(paid));
     await dialog.locator('select').nth(0).selectOption('1'); await dialog.locator('select').nth(1).selectOption('prepaid');
     await dialog.locator('input[placeholder="12월!G385"]').fill('12월!G385');
+    await dialog.locator('input[placeholder^="sheet-entry:"]').fill(sourceKey);
   };
   try {
     for (const lang of ['ko', 'vi']) {
@@ -54,15 +56,22 @@ test('final settlement: KO/VI, narrow and wide, lost answer, existing payment', 
       await dialog.locator('input[type=checkbox]').check(); assert.equal(await submit.isEnabled(), true);
       await dialog.locator('input[inputmode=decimal]').fill('349500'); assert.equal(await submit.isEnabled(), false, 'an edit clears the confirmation');
       await dialog.locator('input[inputmode=decimal]').fill('350000'); await dialog.locator('input[type=checkbox]').check();
+      const source = dialog.locator('input[placeholder^="sheet-entry:"]');
+      await source.fill(sourceKey.replace('expense-an-lien-fruit', 'row-385')); assert.equal(await dialog.getByRole('alert').count(), 1); assert.equal(await submit.isEnabled(), false, 'a row number is not a source');
+      await source.fill(sourceKey); assert.equal(await submit.isEnabled(), false); await dialog.locator('input[type=checkbox]').check();
       await fits();
       if (process.env.F9B_SCREENSHOTS) { mkdirSync(process.env.F9B_SCREENSHOTS, { recursive: true }); await page.screenshot({ path: `${process.env.F9B_SCREENSHOTS}/form-${lang}.png` }); }
       await submit.dblclick(); assert.equal(await posts(), 1, 'one request');
       // The answer is lost after the commit; the exact request survives a reload.
       const sent = await answer(api, { ok: false, code: 'GATEWAY' }, 504);
-      assert.deepEqual({ ...sent, requestId: null }, { requestId: null, partyId: 27, businessDate: '2026-12-24', payableIds: [1, 2, 3, 4], originalAmount: 351000, paidAmount: 350000, fundAccountId: 1, occurredAt: '2026-12-24T12:00:00+07:00', paymentTransactionId: null, basis: 'prepaid', sheetReference: '12월!G385' });
+      assert.deepEqual({ ...sent, requestId: null }, { requestId: null, partyId: 27, businessDate: '2026-12-24', payableIds: [1, 2, 3, 4], originalAmount: 351000, paidAmount: 350000, fundAccountId: 1, occurredAt: '2026-12-24T12:00:00+07:00', paymentTransactionId: null, basis: 'prepaid', sheetReference: '12월!G385', sheetSourceKey: sourceKey, paymentConfirmed: true });
       await start(lang, []); // everything else is gone from the list; the request is still reachable
       await page.locator('#root button').first().click(); await dialog.getByRole('button', { name: vi ? /chưa rõ kết quả/ : /결과 미확인 최종 정산/ }).click();
-      await dialog.getByRole('button', { name: vi ? 'Tra cứu trạng thái' : '정산 상태 조회' }).click();
+      const lookup = dialog.getByRole('button', { name: vi ? 'Tra cứu trạng thái' : '정산 상태 조회' }), again = dialog.getByRole('button', { name: vi ? 'Gửi lại cùng yêu cầu' : '같은 요청 다시 보내기' });
+      await lookup.click(); await answer(api + '/status', { ok: true, status: 'unconfirmed', resendable: false }); await dialog.getByRole('alert').waitFor();
+      assert.equal(await again.count(), 0, 'damaged evidence is never sent again'); assert.equal(await page.evaluate(() => Object.keys(sessionStorage).length), 1); await fits();
+      await lookup.click(); await answer(api + '/status', { ok: true, status: 'unconfirmed', resendable: true }); await again.waitFor();
+      await lookup.click();
       assert.deepEqual(await answer(api + '/status', { ok: true, status: 'completed' }), sent); assert.equal(await posts(), 0, 'recovery does not send it again');
       await dialog.getByText(vi ? 'Đã trả đủ' : '완납', { exact: false }).waitFor(); assert.equal(await page.evaluate(() => window.refreshed), 1); await fits();
       if (process.env.F9B_SCREENSHOTS) await page.screenshot({ path: `${process.env.F9B_SCREENSHOTS}/done-${lang}.png` });

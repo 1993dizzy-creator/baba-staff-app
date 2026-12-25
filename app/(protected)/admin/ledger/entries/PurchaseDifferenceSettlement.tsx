@@ -6,9 +6,9 @@ import { payablePaymentOccurredAt } from "@/lib/common/business-time";
 import { normalizePayableRequestId } from "@/lib/ledger/payable-payment-client";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
 import {
-  checkDifferenceSettlement, pendingDifferenceSettlement, sendDifferenceSettlement, type DifferenceSettlementRequest,
+  checkDifferenceSettlement, pendingDifferenceSettlement, resendDifferenceSettlement, sendDifferenceSettlement, type DifferenceSettlementRequest,
 } from "@/lib/ledger/purchase-difference-client";
-import { planDifferenceSettlement, type DifferenceSettlementTarget, type SettlementBasis } from "@/lib/ledger/purchase-difference-settlement";
+import { planDifferenceSettlement, sheetSourceError, type DifferenceSettlementTarget, type SettlementBasis } from "@/lib/ledger/purchase-difference-settlement";
 import styles from "./entries.module.css";
 
 const money = (amount: number) => `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(amount)} ₫`;
@@ -28,6 +28,11 @@ const messages: Record<string, [string, string]> = {
   PARTY_NOT_ELIGIBLE: ["이 거래처에는 적용할 수 없습니다.", "Không áp dụng cho đối tác này."],
   ORIGINAL_AMOUNT_MISMATCH: ["원입고금액이 일치하지 않습니다. 새로고침 후 다시 확인하세요.", "Tiền nhập gốc không khớp. Hãy tải lại."],
   DIFFERENCE_EXCEEDS_RECEIPT: ["차액이 입고 건 금액보다 커서 처리할 수 없습니다.", "Chênh lệch lớn hơn giá trị phiếu nhập."],
+  CONFIRMATION_REQUIRED: ["지급 완료 확인이 필요합니다.", "Cần xác nhận đã trả đủ."],
+  SHEET_SOURCE_UNCLEAR: ["시트 원천을 확정할 수 없어 보류합니다. 행 번호가 아닌 고정 원천 ID와 셀 위치(예: 12월!G385)를 입력하세요.", "Chưa xác định được nguồn trong bảng tính. Nhập mã nguồn cố định (không dùng số dòng) và vị trí ô (ví dụ 12월!G385)."],
+  SHEET_SOURCE_MISMATCH: ["시트 원천의 날짜 또는 월 탭이 정산할 영업일과 다릅니다.", "Ngày hoặc tab tháng của nguồn khác với ngày quyết toán."],
+  SHEET_SOURCE_USED: ["이미 다른 기록에 사용된 시트 원천입니다. 별도 확인이 필요합니다.", "Nguồn trong bảng tính này đã được dùng. Cần kiểm tra riêng."],
+  SETTLEMENT_EVIDENCE_MISMATCH: ["이 요청의 기록이 실제 장부와 일치하지 않습니다. 다시 보내지 말고 관리자에게 확인하세요.", "Bản ghi của yêu cầu không khớp với sổ. Không gửi lại, hãy liên hệ quản trị viên."],
   SETTLEMENT_NOT_AVAILABLE: ["소액 차액 정산이 아직 적용되지 않았습니다. 기록된 내용은 없습니다.", "Chức năng quyết toán chênh lệch chưa được áp dụng. Chưa ghi gì."],
 };
 const message = (code: string, vi: boolean) => messages[code]?.[vi ? 1 : 0] ?? payablePaymentErrorMessage(code, vi);
@@ -50,12 +55,13 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
   const [accountId, setAccountId] = useState("");
   const [basis, setBasis] = useState<SettlementBasis | "">("");
   const [sheetReference, setSheetReference] = useState("");
+  const [sheetSourceKey, setSheetSourceKey] = useState("");
   const [requestIdInput, setRequestIdInput] = useState(() => crypto.randomUUID() as string);
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState<DifferenceSettlementRequest | null>(null);
-  const [checked, setChecked] = useState(false);
+  const [resendable, setResendable] = useState<boolean | null>(null);
   const [done, setDone] = useState<DifferenceSettlementRequest | null>(null);
   const readPending = () => { try { setPending(pendingDifferenceSettlement()); } catch { setError("PAYMENT_SESSION_REQUIRED"); } };
   useEffect(readPending, []);
@@ -63,11 +69,12 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
   const plan = target && paid ? planDifferenceSettlement(target, Number(paid)) : null;
   const ready = plan?.error === null ? plan : null;
   const requestId = normalizePayableRequestId(requestIdInput);
-  const request: DifferenceSettlementRequest | null = target && ready && accountId && basis && sheetReference.trim() && requestId ? {
+  const sourceError = target && sheetReference.trim() && sheetSourceKey.trim() ? sheetSourceError(sheetSourceKey, sheetReference, target.businessDate) : null;
+  const request: Omit<DifferenceSettlementRequest, "paymentConfirmed"> | null = target && ready && accountId && basis && sheetReference.trim() && sheetSourceKey.trim() && !sourceError && requestId ? {
     requestId, partyId: target.partyId, businessDate: target.businessDate, payableIds: target.payableIds,
     originalAmount: ready.originalAmount, paidAmount: ready.paidAmount, fundAccountId: Number(accountId),
     occurredAt: target.paymentTransactionId === null ? payablePaymentOccurredAt(target.businessDate, "") : null,
-    paymentTransactionId: target.paymentTransactionId, basis, sheetReference: sheetReference.trim(),
+    paymentTransactionId: target.paymentTransactionId, basis, sheetReference: sheetReference.trim(), sheetSourceKey: sheetSourceKey.trim(),
   } : null;
   // Any change to what will be sent needs a new confirmation.
   const edit = <T,>(set: (value: T) => void) => (value: T) => { set(value); setConfirmed(false); setError(""); };
@@ -81,11 +88,11 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
   const send = (body: DifferenceSettlementRequest) => run(async () => {
     await sendDifferenceSettlement(body, () => onPaid(true)); setDone(body);
   });
-  const check = (body: DifferenceSettlementRequest) => run(async () => {
-    const result = await checkDifferenceSettlement(body, () => onPaid(true));
+  const check = (body: DifferenceSettlementRequest, resend = false) => run(async () => {
+    const result = await (resend ? resendDifferenceSettlement : checkDifferenceSettlement)(body, () => onPaid(true));
     if (result.status === "completed") setDone(body);
     else if (result.status === "rejected") throw new Error(result.reason || "SETTLEMENT_FAILED");
-    else setChecked(true);
+    else setResendable(result.resendable === true);
   });
 
   const alert = error ? <p className={styles.error} role="alert">{message(error, vi)}</p> : null;
@@ -99,8 +106,9 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
     <p style={{ overflowWrap: "anywhere" }}>{pending.businessDate} · {pending.sheetReference} · UUID {pending.requestId}</p>
     <Summary original={pending.originalAmount} paid={pending.paidAmount} difference={pending.originalAmount - pending.paidAmount} vi={vi} done={false} />
     <button type="button" disabled={busy} style={primaryButtonStyle} onClick={() => void check(pending)}>{vi ? "Tra cứu trạng thái" : "정산 상태 조회"}</button>
-    {/* Same key and same body: the server records it at most once. */}
-    {checked ? <button type="button" disabled={busy} style={secondaryButtonStyle} onClick={() => void send(pending)}>{vi ? "Gửi lại cùng yêu cầu" : "같은 요청 다시 보내기"}</button> : null}
+    {resendable === false ? <p className={styles.error} role="alert">{message("SETTLEMENT_EVIDENCE_MISMATCH", vi)}</p> : null}
+    {/* Offered only when the server has no trace of this key; asked again before sending. */}
+    {resendable ? <button type="button" disabled={busy} style={secondaryButtonStyle} onClick={() => { setResendable(null); void check(pending, true); }}>{vi ? "Gửi lại cùng yêu cầu" : "같은 요청 다시 보내기"}</button> : null}
   </div>;
   if (!target) return alert;
   return <div className={styles.verificationForm}>
@@ -125,6 +133,7 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
       <option value="same_day_final">{vi ? "Trả hết trong ngày" : "당일 최종 결제"}</option>
     </select>}</BarField>
     <BarField label={vi ? "Vị trí trong bảng tính" : "시트 위치"} required compact>{({ id }) => <input id={id} value={sheetReference} maxLength={200} placeholder="12월!G385" disabled={busy} onChange={event => edit(setSheetReference)(event.target.value)} style={keepingInputStyle} />}</BarField>
+    <BarField label={vi ? "Mã nguồn cố định" : "시트 원천 ID"} required compact error={sourceError ? message(sourceError, vi) : undefined}>{({ id, describedBy }) => <input id={id} value={sheetSourceKey} maxLength={240} aria-describedby={describedBy} aria-invalid={!!sourceError} autoComplete="off" spellCheck={false} placeholder={`sheet-entry:<file>:<tab>:${target.businessDate}:<stable-id>`} disabled={busy} onChange={event => edit(setSheetSourceKey)(event.target.value)} style={keepingInputStyle} />}</BarField>
     <details>
       <summary>{vi ? "Mã yêu cầu đối soát" : "검산용 요청 ID"}</summary>
       <BarField label="UUID" required compact help={!requestId ? message("INVALID_REQUEST_ID", vi) : undefined}>{({ id, describedBy }) => <input id={id} value={requestIdInput} aria-describedby={describedBy} aria-invalid={!requestId} autoComplete="off" spellCheck={false} disabled={busy} onChange={event => edit(setRequestIdInput)(event.target.value)} style={keepingInputStyle} />}</BarField>
@@ -132,6 +141,6 @@ export default function PurchaseDifferenceSettlement({ target, supplierName, acc
     {ready ? <Summary original={ready.originalAmount} paid={ready.paidAmount} difference={ready.difference} vi={vi} done={false} />
       : plan?.error ? <p className={styles.error} role="alert">{message(plan.error, vi)}</p> : null}
     <label style={{ fontSize: 13, lineHeight: 1.5 }}><input type="checkbox" checked={confirmed} disabled={busy || !request} onChange={event => setConfirmed(event.target.checked)} /> {vi ? "Đã xác nhận trong bảng tính: giao dịch này đã trả đủ, không còn nợ." : "시트에서 이 거래의 지급이 끝났고 남은 채무가 없음을 확인했습니다."}</label>
-    <button type="button" disabled={busy || !request || !confirmed} style={{ ...primaryButtonStyle, width: "100%" }} onClick={() => { if (request) void send(request); }}>{busy ? (vi ? "Đang ghi…" : "기록 중…") : (vi ? "Xác nhận quyết toán" : "최종 정산 확정")}</button>
+    <button type="button" disabled={busy || !request || !confirmed} style={{ ...primaryButtonStyle, width: "100%" }} onClick={() => { if (request && confirmed) void send({ ...request, paymentConfirmed: confirmed }); }}>{busy ? (vi ? "Đang ghi…" : "기록 중…") : (vi ? "Xác nhận quyết toán" : "최종 정산 확정")}</button>
   </div>;
 }

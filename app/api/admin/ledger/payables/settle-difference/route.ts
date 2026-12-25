@@ -9,7 +9,7 @@ export async function POST(request: Request) {
   const auth = await requireLedgerActor();
   if (auth.response || !auth.actor) return auth.response;
   const args = differenceSettlementRpcArgs(await request.json().catch(() => null), auth.actor.id);
-  if (!args) return ledgerJson({ ok: false, code: "INVALID_BODY" }, 400);
+  if (typeof args === "string") return ledgerJson({ ok: false, code: args }, 400);
   const { data, error } = await supabaseServer.rpc("ledger_settle_purchase_difference_v1", args);
   if (error) {
     console.error("[LEDGER_DIFFERENCE_SETTLEMENT_FAILED]", { code: error.code });
@@ -17,9 +17,10 @@ export async function POST(request: Request) {
     if (error.code === "PGRST202") return ledgerJson({ ok: false, code: "SETTLEMENT_NOT_AVAILABLE" }, 503);
     return ledgerJson({ ok: false, code: "SETTLEMENT_FAILED" }, 500);
   }
-  const status = (data as { status?: string } | null)?.status;
+  const result = data as { status?: string; replayed?: boolean } | null, status = result?.status;
   if (!status) return ledgerJson({ ok: false, code: "SETTLEMENT_FAILED" }, 500);
   if (status !== "settled") return ledgerJson({ ok: false, refused: true, code: status.toUpperCase() }, status === "forbidden" ? 403 : 409);
-  scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [args.p_party_id] }, startedAt });
+  // A repeated request recorded nothing new, so there is nothing new to notify.
+  if (!result.replayed) scheduleWorkNotificationSweep({ group: "payable", targets: { kind: "payable_party", ids: [args.p_party_id] }, startedAt });
   return ledgerJson({ ok: true, result: data }, 201);
 }

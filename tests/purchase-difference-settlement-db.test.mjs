@@ -29,7 +29,7 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
     const before = await functions();
     await db.query(read('20261225092228_settle_prepaid_purchase_small_difference.sql'));
     const after = await functions();
-    assert.equal(after.length, before.length + 3, 'three new functions');
+    assert.equal(after.length, before.length + 4, 'four new functions');
     for (const row of before) assert.deepEqual(after.find(x => x.name === row.name), row, 'existing functions unchanged');
     await db.query(`insert into ledger_parties(id,name,type) values(27,'An Liên','supplier'),(28,'An Liên','supplier');
       insert into ledger_categories(id,name,kind) values(34,'F9B 과일','expense') on conflict (id) do update set kind='expense',is_active=true;
@@ -40,16 +40,21 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
     let day = 0;
     // A fresh purchase day per case, from December 1.
     const nextDay = () => `2026-12-${String(++day).padStart(2, '0')}`;
+    let october = 0; const octoberDay = () => `2026-10-${String(++october).padStart(2, '0')}`; // open in this fixture
     async function receipt(date, amount, { party = 27, category = 34, snapshot = { paymentVerification: 'pending' }, due = null } = {}) {
       const tx = await one(`insert into ledger_transactions(operation_id,type,occurred_at,business_date,recognition_month,amount,category_id,party_id,status,source_type,source_key,source_snapshot,source_fingerprint,source_synced_at,created_by,confirmed_by)
         values(gen_random_uuid(),'expense',$1::date+time '05:00',$1::date,date_trunc('month',$1::date)::date,$2,$3,$4,'confirmed','inventory_purchase_candidate',$5,$6,'fp',now(),2,2) returning id`,
         [date, amount, category, party, 'candidate:' + randomUUID(), snapshot]);
       return Number((await one("insert into ledger_payables(expense_transaction_id,party_id,original_amount,status,due_date) values($1,$2,$3,'unpaid',$4) returning id", [tx.id, party, amount, due])).id);
     }
+    // Every request names its own sheet entry (a word, never a row number) and its own cell.
+    const FILE = 'fixture-ledger-file-2026';
+    let entry = 0; const word = () => [...String(++entry)].map(n => 'abcdefghij'[n]).join('');
+    const sourceOf = b => 'source' in b ? b.source : `sheet-entry:${FILE}:${b.date.slice(0, 7).replace('-', '')}01:${b.date}:expense-an-lien-${b.word}`;
     const base = (date, payableIds, originalAmount, paidAmount, extra = {}) => ({ key: randomUUID(), party: 27, date, payableIds, originalAmount, paidAmount,
-      account: 1, at: `${date}T12:00:00+07:00`, payment: null, basis: 'prepaid', sheet: '12월!G385', actor: 2, ...extra });
-    const args = b => [b.key, b.party, b.date, b.payableIds, b.originalAmount, b.paidAmount, b.account, b.at, b.payment, b.basis, b.sheet, b.actor];
-    const call = async (name, b, client = db) => (await client.query(`select ${name}($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) as r`, args(b))).rows[0].r;
+      account: 1, at: `${date}T12:00:00+07:00`, payment: null, basis: 'prepaid', word: word(), sheet: `12월!G${1000 + entry}`, confirmed: true, actor: 2, ...extra });
+    const args = b => [b.key, b.party, b.date, b.payableIds, b.originalAmount, b.paidAmount, b.account, b.at, b.payment, b.basis, b.sheet, sourceOf(b), b.confirmed, b.actor];
+    const call = async (name, b, client = db) => (await client.query(`select ${name}($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) as r`, args(b))).rows[0].r;
     const settle = (b, client) => call(NAME, b, client), status = (b, client) => call(STATUS, b, client);
     const pay = async (ids, amounts, date, client = db) => (await client.query('select ledger_pay_payables_v2($1,27,1,$2,$3,$4::jsonb,$5,2) as r',
       [randomUUID(), `${date}T12:00:00+07:00`, amounts.reduce((a, b) => a + b, 0), JSON.stringify(ids.map((payableId, i) => ({ payableId, allocatedAmount: amounts[i] }))), 'ordinary'])).rows[0].r;
@@ -64,14 +69,20 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
       const date = nextDay(), ids = []; for (const amount of [80000, 69000, 42000, 160000]) ids.push(await receipt(date, amount));
       const cash0 = await cash(), originals = await rows('select id,original_amount from ledger_payables where id=any($1) order by id', [ids]);
       const b = base(date, ids, 351000, 350000), r = await settle(b);
-      assert.equal(r.status, 'settled'); assert.equal(r.differenceAmount, 1000); assert.equal(r.remainingAmount, 0); assert.equal(r.writeoffs.length, 1);
+      assert.equal(r.status, 'settled'); assert.equal(r.differenceAmount, 1000); assert.equal(r.remainingAmount, 0);
+      const cut = r.payables.filter(x => x.writeoffAmount > 0); assert.equal(r.payables.length, 4); assert.equal(cut.length, 1);
       assert.equal(await cash() - cash0, -350000, 'only the real payment leaves the account');
       assert.deepEqual(await paidState(ids), ['paid', 'paid', 'paid', 'paid']);
       assert.deepEqual(await rows('select id,original_amount from ledger_payables where id=any($1) order by id', [ids]), originals);
-      const w = await one('select * from ledger_transactions where id=$1', [r.writeoffs[0].transactionId]);
+      const w = await one('select * from ledger_transactions where id=$1', [cut[0].writeoffTransactionId]);
       // Same row shape as the approved #6520.
       assert.deepEqual([w.type, w.source_type, w.source_key, w.economic_effect_sign, Number(w.amount), Number(w.category_id)], ['expense', 'ledger_correction', `payable-small-diff:2026-12:${ids[3]}`, -1, 1000, 34]);
       assert.equal((await rows('select 1 from ledger_movements where transaction_id=$1', [w.id])).length, 0);
+      // The confirmation and the sheet evidence are kept in the request, the writeoff and its audit.
+      const audit = await one("select after_snapshot from ledger_audit_logs where entity_id=$1 and action='payable_small_difference_settled'", [w.id]);
+      const stored = await one('select request_payload from ledger_payable_payment_requests where request_id=$1', [b.key]);
+      for (const kept of [w.source_snapshot, audit.after_snapshot, stored.request_payload]) assert.deepEqual([kept.paymentConfirmed, kept.sheetSourceKey, kept.sheetReference], [true, sourceOf(b), b.sheet]);
+      assert.deepEqual([w.source_snapshot.paymentConfirmedBy, w.source_snapshot.sheetFileId, w.source_snapshot.sheetTabId, w.source_snapshot.sheetFiscalYear], [2, FILE, '20261201', 2026]);
       assert.equal((await rows("select 1 from ledger_audit_logs where entity_id = any($1) and action in ('payable_payment_created','payable_small_difference_settled')", [[w.id, r.paymentTransactionId]])).length, 2);
 
       const allocations = await allocationsOf(ids);
@@ -86,19 +97,92 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
         return { id: p.expense.id, amount: Number(p.original_amount), economicEffectSign: 1, sourceType: 'inventory_purchase_candidate', correctionOfId: null, payableStatus: 'paid', allocatedAmount: x.cashPaidAmount, corrections: x.adjustments.map(a => ({ amount: -a.amount, economicEffectSign: -1 })) }; });
       assert.equal(computePaidExpenseTotal(roots), 350000, 'recognized expense equals the cash paid');
 
-      const s0 = await snapshot(); assert.deepEqual(await settle(b), r); assert.deepEqual(await snapshot(), s0, 'replay writes nothing');
+      const s0 = await snapshot(); assert.deepEqual(await settle(b), { ...r, replayed: true }); assert.deepEqual(await snapshot(), s0, 'replay writes nothing');
       assert.equal((await status(b)).status, 'completed');
       await db.query("insert into users values(5,'master',true,true) on conflict do nothing");
-      for (const change of [{ paidAmount: 349000 }, { account: 2 }, { sheet: '12월!G386' }, { basis: 'same_day_final' }, { payableIds: ids.slice(1) }, { actor: 5 }]) {
+      for (const change of [{ paidAmount: 349000 }, { account: 2 }, { sheet: '12월!G386' }, { word: 'other' }, { basis: 'same_day_final' }, { payableIds: ids.slice(1) }, { actor: 5 }]) {
         assert.equal((await settle({ ...b, ...change })).status, 'idempotency_conflict'); assert.equal((await status({ ...b, ...change })).status, 'unconfirmed');
       }
       await refused({ ...b, key: randomUUID() }, 'already_settled');
       assert.equal((await pay([ids[3]], [1000], date)).status, 'invalid_allocation', 'ordinary payment cannot pay it again');
       // A later receipt the same day cannot use the allowance a second time.
       const late = await receipt(date, 50000); await refused(base(date, [late], 50000, 49000), 'already_settled');
-      // Tampered evidence is never reported as completed.
-      await db.query('begin'); await db.query('update ledger_movements set amount=amount-1 where transaction_id=$1', [r.paymentTransactionId]);
-      const tampered = await status(b); await db.query('rollback'); assert.equal(tampered.status, 'unconfirmed');
+    });
+
+    await t.test('the explicit payment confirmation is required by the database', async () => {
+      const date = octoberDay(), id = await receipt(date, 100000), b = base(date, [id], 100000, 99000);
+      for (const confirmed of [false, null]) { await refused({ ...b, confirmed }, 'confirmation_required'); assert.equal((await rows('select 1 from ledger_payable_payment_requests where request_id=$1', [b.key])).length, 0); }
+      assert.equal((await settle(b)).status, 'settled');
+    });
+
+    await t.test('one sheet source settles once, whatever request id or business day is given', async () => {
+      const date = octoberDay(), b = base(date, [await receipt(date, 100000)], 100000, 99000); assert.equal((await settle(b)).status, 'settled');
+      const later = octoberDay(), id = await receipt(later, 100000), ok = base(later, [id], 100000, 99000), again = extra => ({ ...ok, key: randomUUID(), ...extra });
+      const key = (entryId, tab = '20261001', file = FILE) => `sheet-entry:${file}:${tab}:${later}:${entryId}`;
+      await refused(again({ word: b.word }), 'sheet_source_used'); // the same entry, now on another row and day
+      for (const sheet of [b.sheet, b.sheet.toLowerCase(), `'10월'! $G$${b.sheet.split('G')[1]}`]) await refused(again({ sheet }), 'sheet_source_used');
+      await refused(again({ source: sourceOf(b) }), 'sheet_source_mismatch'); // the key names another day
+      for (const tab of ['20261201', '20251001']) await refused(again({ source: key('expense-an-lien-new', tab) }), 'sheet_source_mismatch');
+      for (const entryId of ['row-385', 'expense-g385', 'expense-row385', '12345678', 'Fruit-Lien', 'abc']) await refused(again({ source: key(entryId) }), 'sheet_source_unclear');
+      for (const extra of [{ source: 'sheet2026:G385' }, { source: key('expense-an-lien-new', '20261001', 'short') }, { sheet: '10월' }, { sheet: 'G385' }, { sheet: '10월!G385:G386' }]) await refused(again(extra), 'sheet_source_unclear');
+      for (const source of [null, ' ']) await refused(again({ source }), 'invalid_input');
+      // Already booked by the fixed manual entry path under the same identity.
+      const booked = again({ word: 'booked' });
+      await db.query(`insert into ledger_transactions(operation_id,type,occurred_at,business_date,recognition_month,amount,category_id,status,source_type,source_key,created_by,confirmed_by)
+        values(gen_random_uuid(),'expense',$1::date+time '05:00',$1::date,'2026-10-01',1,34,'confirmed','manual',$2,2,2)`, [later, sourceOf(booked)]);
+      await refused(booked, 'sheet_source_used');
+      assert.equal((await settle(ok)).status, 'settled', 'another entry of the same tab');
+      // The same source for two days at the same time: exactly one settles.
+      const shared = word(), clients = [await cluster.connect('service_role'), await cluster.connect('service_role')], requests = [];
+      for (const d of [octoberDay(), octoberDay()]) requests.push(base(d, [await receipt(d, 100000)], 100000, 99000, { word: shared }));
+      const results = await Promise.all(requests.map((x, i) => settle(x, clients[i])));
+      assert.deepEqual(results.map(x => x.status).sort(), ['settled', 'sheet_source_used']);
+    });
+
+    await t.test('a repeated request is completed only while every piece of ledger evidence agrees', async () => {
+      for (const existing of [false, true]) {
+        const date = octoberDay(), a = await receipt(date, 60000), c = await receipt(date, 100000); let b = base(date, [a, c], 160000, 159000);
+        if (existing) { const p = await pay([a, c], [60000, 99000], date); b = base(date, [c], 160000, 159000, { payment: p.paymentTransactionId, at: null }); }
+        const r = await settle(b); assert.equal(r.status, 'settled'); assert.equal((await status(b)).status, 'completed');
+        const payment = r.paymentTransactionId, off = r.payables.find(x => x.payableId === c).writeoffTransactionId;
+        const damage = {
+          'payment amount': `update ledger_transactions set amount=amount-1 where id=${payment}`,
+          'payment cancelled': `update ledger_transactions set status='cancelled' where id=${payment}`,
+          'cash movement amount': `update ledger_movements set amount=amount-1 where transaction_id=${payment}`,
+          'cash movement account': `update ledger_movements set fund_account_id=2 where transaction_id=${payment}`,
+          'cash movement missing': `delete from ledger_movements where transaction_id=${payment}`,
+          'payment audit missing': `delete from ledger_audit_logs where entity_id=${payment} and action='payable_payment_created'`,
+          'writeoff amount': `update ledger_transactions set amount=amount+1 where id=${off}`,
+          'writeoff cancelled': `update ledger_transactions set status='cancelled' where id=${off}`,
+          'writeoff source': `update ledger_transactions set source_snapshot=source_snapshot||'{"sheetSourceKey":"x"}' where id=${off}`,
+          'writeoff moved cash': `insert into ledger_movements(transaction_id,fund_account_id,amount) values(${off},1,-1000)`,
+          'writeoff audit missing': `delete from ledger_audit_logs where entity_id=${off} and action='payable_small_difference_settled'`,
+          'writeoff allocation missing': `delete from ledger_payable_allocations where payment_transaction_id=${off}`,
+          'allocation of the settled receipt': `update ledger_payable_allocations set allocated_amount=allocated_amount-1 where payment_transaction_id=${payment} and payable_id=${c}`,
+          'allocation of the other receipt': `update ledger_payable_allocations set allocated_amount=allocated_amount-1 where payment_transaction_id=${payment} and payable_id=${a}`,
+          'other receipt allocation missing': `delete from ledger_payable_allocations where payment_transaction_id=${payment} and payable_id=${a}`,
+          'other receipt status': `update ledger_payables set status='partially_paid' where id=${a}`,
+          'other receipt amount': `update ledger_payables set original_amount=original_amount+1 where id=${a}`,
+          'recorded result': `update ledger_payable_payment_requests set result=result-'payables' where request_id='${b.key}'`,
+          'recorded result unreadable': `update ledger_payable_payment_requests set result=result||'{"paymentTransactionId":"x"}' where request_id='${b.key}'`,
+          'request missing': `delete from ledger_payable_payment_requests where request_id='${b.key}'`,
+        };
+        for (const [name, sql] of Object.entries(damage)) {
+          await db.query('begin');
+          try {
+            await db.query('set local session_replication_role=replica'); assert.equal((await db.query(sql)).rowCount, 1, name); await db.query('set local session_replication_role=origin');
+            const s = await snapshot();
+            assert.deepEqual(await status(b), { status: 'unconfirmed', resendable: false }, name);
+            assert.equal((await settle(b)).status, 'settlement_evidence_mismatch', name);
+            assert.deepEqual(await snapshot(), s, `${name}: nothing written`);
+          } finally { await db.query('rollback'); }
+        }
+        assert.equal((await settle(b)).replayed, true); assert.equal((await status(b)).status, 'completed');
+      }
+      // The status read works in a read-only transaction and tells an unknown key apart.
+      const date = octoberDay(), b = base(date, [await receipt(date, 100000)], 100000, 99000); await settle(b);
+      await db.query('begin read only'); const known = await status(b), unknown = await status({ ...b, key: randomUUID() }); await db.query('rollback');
+      assert.equal(known.status, 'completed'); assert.deepEqual(unknown, { status: 'unconfirmed', resendable: true });
     });
 
     await t.test('existing payment (#6515 shape): only the difference is recorded', async () => {
@@ -160,7 +244,7 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
       const date = nextDay(), id = await receipt(date, 100000), b = base(date, [id], 100000, 99000), s = await snapshot();
       await db.query(`create function f9b_fail() returns trigger language plpgsql as $$begin raise exception 'boom';end$$;
         create trigger f9b_fail before insert on ledger_audit_logs for each row when (new.action='payable_small_difference_settled') execute function f9b_fail()`);
-      await assert.rejects(settle(b), /boom/); assert.deepEqual(await snapshot(), s); assert.equal((await status(b)).status, 'unconfirmed');
+      await assert.rejects(settle(b), /boom/); assert.deepEqual(await snapshot(), s); assert.deepEqual(await status(b), { status: 'unconfirmed', resendable: true });
       await db.query('drop trigger f9b_fail on ledger_audit_logs; drop function f9b_fail()');
       assert.equal((await settle(b)).status, 'settled');
     });
@@ -169,7 +253,8 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
       const clients = []; for (let i = 0; i < 8; i++) clients.push(await cluster.connect('service_role'));
       const count = async id => one("select count(*) filter (where t.type='payable_payment')::int as payments, count(*) filter (where t.type='expense')::int as writeoffs, sum(a.allocated_amount)::int as total from ledger_payable_allocations a join ledger_transactions t on t.id=a.payment_transaction_id where a.payable_id=$1", [id]);
       let date = nextDay(), id = await receipt(date, 100000), b = base(date, [id], 100000, 99000);
-      let results = await Promise.all(clients.map(c => settle(b, c))); assert.equal(results[0].status, 'settled'); for (const r of results) assert.deepEqual(r, results[0]);
+      let results = await Promise.all(clients.map(c => settle(b, c))); const first = results.filter(r => !r.replayed); assert.equal(first.length, 1); assert.equal(first[0].status, 'settled');
+      for (const r of results) if (r !== first[0]) assert.deepEqual(r, { ...first[0], replayed: true });
       assert.deepEqual(await count(id), { payments: 1, writeoffs: 1, total: 100000 });
       date = nextDay(); id = await receipt(date, 100000);
       results = await Promise.all(clients.map(c => settle(base(date, [id], 100000, 99000), c)));
@@ -187,9 +272,9 @@ test('F-9-B settlement on native PostgreSQL', { skip: !process.env.BABA_RESERVAT
       assert.ok(day < 25, 'fixture days stay in the past');
     });
 
-    await t.test('only service_role may execute; the payload helper is internal', async () => {
-      const rights = await rows(`select p.proname, r.role, has_function_privilege(r.role, p.oid, 'execute') as ok from pg_proc p, unnest(array['anon','authenticated','service_role']) r(role) where p.proname in ('${NAME}','${STATUS}','ledger_purchase_difference_payload_v1')`);
-      assert.equal(rights.length, 9); for (const r of rights) assert.equal(r.ok, r.role === 'service_role' && r.proname !== 'ledger_purchase_difference_payload_v1', `${r.proname} ${r.role}`);
+    await t.test('only service_role may execute; the helpers are internal', async () => {
+      const rights = await rows(`select p.proname, r.role, has_function_privilege(r.role, p.oid, 'execute') as ok from pg_proc p, unnest(array['anon','authenticated','service_role']) r(role) where p.proname in ('${NAME}','${STATUS}','ledger_purchase_difference_payload_v1','ledger_purchase_difference_state_v1')`);
+      assert.equal(rights.length, 12); for (const r of rights) assert.equal(r.ok, r.role === 'service_role' && [NAME, STATUS].includes(r.proname), `${r.proname} ${r.role}`);
     });
   } finally { await cluster.stop(); }
 });
