@@ -14,7 +14,9 @@ import { reservationText } from '../lib/text/reservations.ts';
 import { reservationTables } from '../lib/reservations/policy.ts';
 
 test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, create/edit/confirm, conflict and Inbox', {timeout:180000}, async t=>{
-  const root=process.cwd();const work=path.resolve('.local/reservation-phase2');const preview=path.join(work,'preview');
+  const autoOnly=process.env.BABA_RESERVATION_BROWSER_AUTO_ONLY==='1';
+  const root=process.cwd();const work=path.resolve(autoOnly ? '.local/baba-zalo-reservation-01-auto-reservation/browser' : '.local/reservation-phase2');
+  const preview=path.join(work,'preview');
   const put=(file,text)=>{const target=path.join(preview,file);mkdirSync(path.dirname(target),{recursive:true});writeFileSync(target,text);};
   mkdirSync(path.join(work,'tmp'),{recursive:true});
   put('package.json',JSON.stringify({name:'baba-reservation-offline-check',private:true,version:'1.0.0'}));
@@ -88,7 +90,8 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
     closeSync(serverLog);
     const origin=`http://127.0.0.1:${port}`;
     for(let n=0;n<100;n++) {try{if((await fetch(origin+'/login')).ok)break;}catch{}await new Promise(resolve=>setTimeout(resolve,50));}
-    const {chromium}=await import(pathToFileURL(path.resolve('.local/browser-qa/node_modules/playwright/index.mjs')).href);
+    const {chromium}=await import(pathToFileURL(path.resolve(process.env.BABA_RESERVATION_PLAYWRIGHT
+      ?? '.local/browser-qa/node_modules/playwright/index.mjs')).href);
     browser=await chromium.launch({channel:'chrome',headless:true,env:{...env}});
     const errors=[];
     async function session(lang='ko',role='leader',width=390) {
@@ -109,6 +112,55 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
     async function fit(page,label) {
       assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),label+' page overflow');
       assert.ok(await page.evaluate(()=>[...document.querySelectorAll('dialog[open]')].every(d=>d.scrollWidth<=d.clientWidth+1)),label+' modal overflow');
+    }
+    if(autoOnly) {
+      await t.test('KO/VI at 320/390/1280 show BAR group and replace seats through the signed route', async()=>{
+        const old=await session('ko','leader',320);
+        await old.getByText('SYNTHETIC PRIVATE CUSTOMER',{exact:true}).click();
+        await old.getByRole('dialog').getByText(reservationText.ko.noTable,{exact:true}).first().waitFor();
+        assert.equal(await old.getByRole('button',{name:reservationText.ko.changeTables,exact:true}).count(),0);
+        await old.close();
+
+        // POS execution is certified separately on native PostgreSQL. Supply its schema for the UI fixture.
+        await db.exec("alter table reservation_private.reservations alter column updated_by drop not null, add constraint reservations_update_actor check(updated_by is not null or status in ('arrived','completed')); create table reservation_private.pos_links(reservation_id bigint, removed_at timestamptz);");
+        for(const name of ['20261224133143_reservation_duration_and_overlap_review','20261225164439_reservation_auto_registration','20261225164607_reservation_replace_tables'])
+          await db.exec(readFileSync('supabase/migrations/'+name+'.sql','utf8'));
+        const sent=new Date(Date.now()-1000).toISOString();
+        const reservedAt=new Date(Date.now()+5*60_000).toISOString();
+        const ingested=await rpc(db,'reservation_zalo_ingest_auto_v1',[json({
+          status:'received',chat_type:'GROUP',chat_id:'offline-group',message_id:'phase-c-bar',
+          event_name:'message.text.received',message_text:'synthetic',payload_sha256:'c'.repeat(64),raw_payload:{},message_at:sent,
+        }),json({customerName:'Synthetic Phase C BAR',reservedAt,partySize:3,tableNames:['BAR1','BAR2','BAR3'],bar:true}),sent]);
+        assert.equal(ingested.status,'stored');
+        const group=(await queryRows(db,"select id from reservation_private.reservations where customer_name='Synthetic Phase C BAR'"))[0];
+        for(const lang of ['ko','vi'])for(const width of [320,390,1280]) {
+          const page=await session(lang,'leader',width); const copy=reservationText[lang];
+          await page.getByText('Synthetic Phase C BAR',{exact:true}).click();
+          const dialog=page.getByRole('dialog');
+          await dialog.getByRole('button',{name:copy.changeTables,exact:true}).click();
+          const picks=dialog.getByRole('combobox',{name:copy.targetTable,exact:true});
+          assert.equal(await picks.count(),3);
+          for(const select of await picks.all()) {
+            assert.equal(await select.locator('option').filter({hasText:/^3$/}).count(),0);
+            assert.equal(await select.locator('option').filter({hasText:/^BAR3$/}).count()>0 || (await picks.allTextContents()).join(' ').includes('BAR3'),true);
+          }
+          await dialog.getByText(copy.autoAssigned,{exact:true}).first().waitFor();
+          await fit(page,lang+width+' BAR replacement');
+          await page.screenshot({path:path.join(work,lang+'-'+width+'-replace.png'),fullPage:true});
+          if(lang==='vi'&&width===1280) {
+            await picks.first().selectOption({label:'BAR7'});
+            await dialog.getByRole('button',{name:copy.save,exact:true}).click();
+            await dialog.getByRole('button',{name:copy.changeTables,exact:true}).waitFor();
+            const row=(await queryRows(db,'select reservation_private.reservation_json($1,true) r',[group.id]))[0].r;
+            assert.equal(row.tables.length,3);
+            assert.ok(row.tables.some(table=>table.tableId===reservationTables.find(t=>t.name==='BAR7').id));
+          }
+          await page.close();
+        }
+        assert.ok(rpcLog.includes('reservation_replace_tables_v1'));
+        assert.deepEqual(errors,[]);
+      });
+      return;
     }
     await t.test('KO/VI at 320/390/430/1280: actual BABA navigation, loading completion, calendar and mobile/desktop detail sheets',async()=>{
       for(const lang of ['ko','vi'])for(const width of [320,390,430,1280]) {
