@@ -5,7 +5,7 @@ import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { attendanceStubs, maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
 import { adminUsersText } from '../lib/text/admin-users.ts';
-import { standardTaxErrorMessage } from '../lib/payroll/standard-tax.ts';
+import { standardTaxErrorMessage, standardTaxSameMessage } from '../lib/payroll/standard-tax.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const shots = process.env.BABA_11B3A_SHOTS;
@@ -30,27 +30,31 @@ async function start(page, { lang = 'ko', width = 390, script = {}, tax = [], st
     window.qa.lang = lang; window.qa.pathname = '/admin/users/create'; window.qa.router.push = (to) => { window.srv.pushed = to; };
     const srv = window.srv = { log: [], users: [], contracts: [], tax, script, finished: null };
     const json = (body, status = 200) => Response.json(body, { status });
+    if (props) srv.contracts.push({ effectiveFrom: '2026-12-20' });
     window.fetch = async (url, init) => {
       const method = init?.method ?? 'GET', body = init?.body ? JSON.parse(init.body) : null;
       srv.log.push(`${method} ${url.split('?')[0]}`); srv.last = body;
       await new Promise((resolve) => setTimeout(resolve, 2));
       if (url === '/api/admin/users/create') { srv.users.push(body); return json({ ok: true, user: { id: 77 } }); }
       if (url.startsWith('/api/admin/payroll/contracts')) {
-        if (method === 'GET') return json({ ok: true, history: srv.contracts });
+        if (method === 'GET') return json({ ok: true, history: srv.contracts, user: { id: 77 } });
         if (srv.script.contract === 'fail') return json({ ok: false, code: 'PAYROLL_CONTRACT_CREATE_FAILED' }, 500);
         srv.contracts.push({ id: 1, ...body }); return json({ ok: true, contract: body }, 201);
       }
-      if (url.startsWith(TAX) && method === 'GET') return json({ ok: true, history: srv.tax, current: srv.tax[0] ?? null });
+      if (url.startsWith(TAX) && method === 'GET') return json({ ok: true, history: srv.tax, current: srv.tax[0] ?? null, employee: { id: 77 } });
       if (url === TAX) {
         const mode = srv.script.tax; if (mode !== 'down') delete srv.script.tax;
         if (mode === 'down') throw new TypeError('network');
         if (mode === 'paid') return json({ ok: false, code: 'PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE' }, 409);
+        if (mode === 'forbidden') return json({ ok: false, code: 'FORBIDDEN' }, 403);
         if (mode === 'unavailable') return json({ ok: false, code: 'STANDARD_TAX_UNAVAILABLE' }, 503);
         if (srv.tax.length) return json({ ok: false, code: 'STANDARD_TAX_PROFILE_EXISTS' }, 409);
         const s = body.standard;
         srv.tax.push({ id: 1, revision: 1, userId: 77, effectiveMonth: '2026-12-01', taxMode: 'resident_progressive', dependentCount: s.dependentCount, burdenMode: 'employee_deducted', accountingName: s.accountingName, insuranceDeductionMode: 'payroll',
-          note: `표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 ${s.insurance === 'enrolled' ? '가입' : '현재 미가입'} · 부양가족 ${s.dependentCount}명` });
-        if (mode === 'lost') throw new TypeError('network');
+          note: `표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 ${s.insurance === 'enrolled' ? '가입' : '미가입'}(적용월 기준) · 부양가족 ${s.dependentCount}명` });
+        // somebody saves a manual version before the page can look
+        if (mode === 'superseded') srv.tax.unshift({ ...srv.tax[0], id: 2, revision: 2, dependentCount: 2, note: 'manual' });
+        if (mode === 'lost' || mode === 'superseded') throw new TypeError('network');
         return json({ ok: true, created: true, setting: srv.tax[0] }, 201);
       }
       throw new Error('unexpected ' + url);
@@ -139,6 +143,7 @@ test('create page: failures keep the employee, never look complete, and a retry 
   try {
     // saved, answer lost: the read after it finds the profile
     await submit({ tax: 'lost' }); await complete.waitFor();
+    await page.getByText(standardTaxSameMessage('ko')).waitFor();
     assert.deepEqual([count((await srv(page)).log, `POST ${TAX}`), (await srv(page)).tax.length], [1, 1]);
     // no connection: unknown → not complete, kept for a retry, no second employee or contract
     await submit({ tax: 'down' }); await alert.waitFor();
@@ -153,6 +158,13 @@ test('create page: failures keep the employee, never look complete, and a retry 
     // the server refuses
     await submit({ tax: 'paid' }); await alert.waitFor();
     assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE'));
+    await submit({ tax: 'forbidden' }); await alert.waitFor();
+    assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'STANDARD_TAX_REFUSED'));
+    // the first profile is there, but a manual version followed: not complete, also not on a retry
+    await submit({ tax: 'superseded' }); await alert.waitFor();
+    assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'STANDARD_TAX_CHANGED'));
+    await retry.click(); await alert.waitFor();
+    assert.deepEqual([await alert.innerText(), await complete.count(), (await srv(page)).tax.length, count((await srv(page)).log, `POST ${TAX}`)], [standardTaxErrorMessage('ko', 'STANDARD_TAX_CHANGED'), 0, 2, 1]);
     // the DB does not have the function yet: employee and contract are registered, TNCN stays unset and says so
     await submit({ tax: 'unavailable' }); await alert.waitFor();
     assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'STANDARD_TAX_UNAVAILABLE'));
@@ -193,8 +205,13 @@ test('detail TNCN card: only an employee without any profile gets the standard c
       assert.equal((await srv(page)).dirty, true);
       await noOverflow(page, `card ${lang} ${width}`); await shot(page, `detail-standard-${lang}-${width}`);
       await save.dblclick();
-      await page.waitForFunction(() => window.srv.finished === 'saved');
+      // the same setting is stored: said as such, the window stays open and shows it
+      await page.getByText(standardTaxSameMessage(lang)).waitFor();
+      await noOverflow(page, `card same ${lang} ${width}`); await shot(page, `detail-same-${lang}-${width}`);
       const s = await srv(page);
+      assert.equal(s.finished, null);
+      await page.getByRole('button', { name: lang === 'vi' ? 'Hủy' : '취소', exact: true }).click();
+      await page.waitForFunction(() => window.srv.finished === 'saved');
       assert.deepEqual([count(s.log, `POST ${TAX}`), s.tax.length, s.dirty], [1, 1, false]);
     }
     // not saved: an error, never "saved"
@@ -203,6 +220,19 @@ test('detail TNCN card: only an employee without any profile gets the standard c
     await page.getByRole('button', { name: '저장', exact: true }).click();
     assert.equal(await page.getByRole('alert').innerText(), standardTaxErrorMessage('ko', null));
     assert.equal((await srv(page)).finished, null);
+    // refused, or followed by a manual version: never "saved"
+    for (const [tax, code] of [['forbidden', 'STANDARD_TAX_REFUSED'], ['paid', 'PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE'], ['superseded', 'STANDARD_TAX_CHANGED']]) {
+      await start(page, { props, script: { tax } });
+      await page.getByRole('radio', { name: '표준 자격 확인' }).click(); await confirmTax(page, label.ko);
+      await page.getByRole('button', { name: '저장', exact: true }).click();
+      await page.getByText(standardTaxErrorMessage('ko', code)).waitFor();
+      assert.equal((await srv(page)).finished, null);
+    }
+    // the server confirms this request: the window closes
+    await start(page, { props });
+    await page.getByRole('radio', { name: '표준 자격 확인' }).click(); await confirmTax(page, label.ko);
+    await page.getByRole('button', { name: '저장', exact: true }).click();
+    await page.waitForFunction(() => window.srv.finished === 'saved');
     // an existing (here: future, manual) profile hides the standard choice
     await start(page, { props, tax: [{ id: 9, revision: 1, effectiveMonth: '2027-06-01', taxMode: 'resident_progressive', dependentCount: 0, burdenMode: 'employee_deducted', accountingName: 'A', insuranceDeductionMode: 'none', manualInsuranceDeductionAmount: 0, note: 'manual' }] });
     await page.getByRole('radio', { name: '적용', exact: true }).waitFor();

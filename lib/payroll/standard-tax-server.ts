@@ -38,6 +38,7 @@ export async function createStandardTaxSetting(actorId: number, userId: number, 
   if (error) {
     if (error.code === "PGRST202" || error.code === "42883") return { ok: false, status: 503, code: "STANDARD_TAX_UNAVAILABLE" };
     if (error.code === "42501") return { ok: false, status: 403, code: "FORBIDDEN" };
+    if (error.code === "22023") return { ok: false, status: 400, code: "STANDARD_TAX_NOT_CONFIRMED" };
     if (error.message.includes("PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE")) return { ok: false, status: 409, code: "PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE" };
     return { ok: false, status: 500, code: "STANDARD_TAX_SAVE_FAILED" };
   }

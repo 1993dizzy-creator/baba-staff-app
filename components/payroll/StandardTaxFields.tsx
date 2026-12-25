@@ -16,10 +16,10 @@ export default function StandardTaxFields({ draft, onChange, vi, allowEnrolled }
     {check("resident", vi ? "Đã xác nhận là cá nhân cư trú thuế tại Việt Nam" : "베트남 세무상 거주자임을 확인했습니다")}
     {check("contractTerm", vi ? "Đã xác nhận hợp đồng lao động từ 3 tháng trở lên" : "근로계약 기간이 3개월 이상임을 확인했습니다")}
     {check("employeeBears", vi ? "Đã xác nhận nhân viên tự chịu thuế TNCN" : "TNCN은 직원 부담임을 확인했습니다")}
-    <label style={s.field}><span>{vi ? "Tình trạng bảo hiểm" : "보험 상태"}</span>
+    <label style={s.field}><span>{vi ? "Tình trạng bảo hiểm (tại tháng bắt đầu hợp đồng lương đầu tiên)" : "보험 상태 (첫 급여계약 적용월 기준)"}</span>
       <select style={s.input} value={draft.insurance} onChange={(event) => onChange({ ...draft, insurance: event.target.value as StandardTaxDraft["insurance"] })}>
         <option value="">{vi ? "Hãy chọn" : "선택하세요"}</option>
-        <option value="not_enrolled">{vi ? "Đã xác nhận hiện chưa tham gia" : "현재 미가입 확인"}</option>
+        <option value="not_enrolled">{vi ? "Đã xác nhận chưa tham gia" : "미가입 확인"}</option>
         {allowEnrolled ? <option value="enrolled">{vi ? "Đã tham gia (đã lưu cài đặt bảo hiểm)" : "가입 (보험 설정 등록됨)"}</option> : null}
       </select>
     </label>

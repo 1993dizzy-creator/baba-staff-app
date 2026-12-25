@@ -49,8 +49,8 @@ begin
     or v_name is null or length(v_name) not between 1 and 200 then
     raise exception 'STANDARD_TAX_NOT_CONFIRMED' using errcode = '22023';
   end if;
-  v_note := format('표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 %s · 부양가족 %s명',
-    case when p_insurance_enrolled then '가입' else '현재 미가입' end, p_dependent_count);
+  v_note := format('표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 %s(적용월 기준) · 부양가족 %s명',
+    case when p_insurance_enrolled then '가입' else '미가입' end, p_dependent_count);
 
   -- The month gates need the contract month before the contract itself can be locked.
   select date_trunc('month', min(effective_from))::date into v_locked_month
@@ -68,12 +68,14 @@ begin
   if not found then return jsonb_build_object('status', 'user_not_found'); end if;
   perform pg_advisory_xact_lock(82119, p_user_id::integer);
 
-  -- Any version counts: manual, future or not_applicable. Only this very request sent
-  -- again (lost answer, double click) gets its stored profile back.
+  -- Any version counts: manual, future or not_applicable. Only a single profile equal in
+  -- every value and in its month is given back: it says that this setting is stored, not
+  -- which request stored it.
   select count(*) into v_profile_count from public.payroll_tax_setting_versions where user_id = p_user_id;
   if v_profile_count > 0 then
     select * into v_profile from public.payroll_tax_setting_versions where user_id = p_user_id order by revision limit 1;
     if v_profile_count = 1 and v_profile.revision = 1
+      and v_profile.effective_month = v_locked_month
       and v_profile.tax_mode = 'resident_progressive' and v_profile.burden_mode = 'employee_deducted'
       and v_profile.insurance_deduction_mode = 'payroll' and v_profile.dependent_count = p_dependent_count
       and v_profile.accounting_name = v_name and v_profile.note is not distinct from v_note then
@@ -101,8 +103,11 @@ begin
     return jsonb_build_object('status', 'contract_changed');
   end if;
 
+  -- The version in force in the profile's first month, chosen as payroll chooses it: a
+  -- planned enrollment or cancellation does not count. No version in force agrees only
+  -- with an explicit "not enrolled"; an unanswered question was refused above.
   select is_enrolled into v_enrolled from public.payroll_insurance_setting_versions
-    where user_id = p_user_id order by effective_month desc, revision desc limit 1;
+    where user_id = p_user_id and effective_month <= v_locked_month order by effective_month desc, revision desc limit 1;
   if coalesce(v_enrolled, false) <> p_insurance_enrolled then
     return jsonb_build_object('status', 'insurance_mismatch');
   end if;

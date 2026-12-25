@@ -52,39 +52,90 @@ export function standardTaxRequest(draft: StandardTaxDraft): StandardTaxRequest 
 
 /** 감사용 메모: 관리자가 무엇을 확인하고 등록했는지 프로필 이력에 남긴다. */
 export function standardTaxNote(request: StandardTaxRequest) {
-  return `표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 ${request.insurance === "enrolled" ? "가입" : "현재 미가입"} · 부양가족 ${request.dependentCount}명`;
+  return `표준 자격 확인 등록: 세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 ${request.insurance === "enrolled" ? "가입" : "미가입"}(적용월 기준) · 부양가족 ${request.dependentCount}명`;
 }
 
-/** 저장된 버전이 이 요청으로 만든 프로필인지(재시도·응답 유실 때 다시 저장하지 않기 위한 비교). */
-export function matchesStandardTax(
-  version: Pick<PayrollTaxSettingVersion, "revision" | "effectiveMonth" | "taxMode" | "dependentCount" | "burdenMode" | "accountingName" | "insuranceDeductionMode" | "note">,
-  request: StandardTaxRequest,
-  effectiveMonth?: string,
-) {
-  return version.revision === 1 && version.taxMode === "resident_progressive" && version.dependentCount === request.dependentCount
-    && version.burdenMode === "employee_deducted" && version.accountingName === request.accountingName
-    && version.insuranceDeductionMode === "payroll" && version.note === standardTaxNote(request)
-    && (effectiveMonth === undefined || version.effectiveMonth.slice(0, 7) === effectiveMonth);
+/** 저장된 첫 버전의 값이 이 확인 내용과 같은지. 누가·어느 요청으로 저장했는지는 알 수 없다. */
+function sameValues(version: PayrollTaxSettingVersion, userId: number, request: StandardTaxRequest) {
+  return version.userId === userId && version.revision === 1 && version.taxMode === "resident_progressive"
+    && version.dependentCount === request.dependentCount && version.burdenMode === "employee_deducted"
+    && version.accountingName === request.accountingName && version.insuranceDeductionMode === "payroll"
+    && version.note === standardTaxNote(request);
 }
 
-/** 직원 상세의 저장: 거절·응답 유실이면 실제 이력을 다시 읽어 저장된 것만 저장으로 본다(자동 재전송 없음). */
-export async function saveStandardTax(userId: number, request: StandardTaxRequest): Promise<{ saved: boolean; code: unknown }> {
-  let code: unknown = null;
+/**
+ * 전체 이력으로 판단한다. "same"은 그 프로필 하나만 있고 적용월까지 같을 때뿐이다.
+ * 같은 프로필 뒤에 다른 버전이 추가됐거나 적용월이 다르면 현재 설정이 이 내용이라고 볼 수 없다("changed").
+ */
+export function compareStandardTaxHistory(history: PayrollTaxSettingVersion[], userId: number, request: StandardTaxRequest, effectiveMonth: string): "none" | "same" | "changed" | "other" {
+  if (history.length === 0) return "none";
+  if (!history.some((version) => sameValues(version, userId, request))) return "other";
+  return history.length === 1 && history[0].effectiveMonth.slice(0, 7) === effectiveMonth ? "same" : "changed";
+}
+
+/**
+ * created: 이 요청으로 저장됐다고 서버가 답했다.
+ * same: 같은 설정이 저장돼 있음을 확인했다(이 요청이 저장했다고 단정하지 않는다).
+ * failed: 저장을 확인하지 못했거나 거절됐다.
+ */
+export type StandardTaxResult = { result: "created" | "same" } | { result: "failed"; code: string | null };
+
+async function readHistory<T>(url: string, userId: number, owner: "employee" | "user"): Promise<T[]> {
+  const response = await fetch(url, { cache: "no-store" });
+  const data = await response.json();
+  if (!response.ok || data?.ok !== true || !Array.isArray(data.history) || Number(data[owner]?.id) !== userId) throw new Error("READ_FAILED");
+  return data.history;
+}
+
+/** 저장된 상태를 읽어 판단한다. 읽지 못했거나 아직 아무것도 없으면 null(결과를 모름). */
+async function storedResult(userId: number, request: StandardTaxRequest, effectiveMonth?: string): Promise<StandardTaxResult | null> {
+  const [history, contracts] = await Promise.all([
+    readHistory<PayrollTaxSettingVersion>(`/api/admin/payroll/tax-settings?userId=${userId}`, userId, "employee"),
+    // 적용월은 첫 계약월이다. 화면이 모르는 경우(직원 상세)에만 계약을 함께 읽는다.
+    effectiveMonth ? null : readHistory<{ effectiveFrom: string }>(`/api/admin/payroll/contracts?userId=${userId}`, userId, "user"),
+  ]);
+  const month = effectiveMonth ?? contracts?.map((contract) => contract.effectiveFrom.slice(0, 7)).sort()[0] ?? "";
+  const stored = compareStandardTaxHistory(history, userId, request, month);
+  if (stored === "none") return null;
+  return stored === "same" ? { result: "same" } : { result: "failed", code: stored === "changed" ? "STANDARD_TAX_CHANGED" : "STANDARD_TAX_PROFILE_EXISTS" };
+}
+
+/**
+ * 직원 생성·직원 상세 공용 저장. 요청은 한 번만 보내며 자동 재전송하지 않는다.
+ * 서버가 명시적으로 거절하면 그대로 실패다(이력에서 같은 값을 찾아 성공으로 바꾸지 않는다).
+ * 응답 유실·5xx처럼 결과를 모를 때만 저장된 상태를 읽어 확인한다.
+ */
+export async function saveStandardTax(userId: number, request: StandardTaxRequest, options: { effectiveMonth?: string; checkFirst?: boolean } = {}): Promise<StandardTaxResult> {
+  const { effectiveMonth, checkFirst } = options;
+  if (checkFirst) {
+    try {
+      const stored = await storedResult(userId, request, effectiveMonth);
+      if (stored) return stored;
+    } catch {
+      return { result: "failed", code: null };
+    }
+  }
   try {
     const response = await fetch("/api/admin/payroll/tax-settings", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId, standard: request }),
     });
     const data = await response.json().catch(() => null);
-    if (response.ok && data?.ok === true) return { saved: true, code: null };
-    code = data?.code;
+    if (response.ok && data?.ok === true && typeof data.created === "boolean") return { result: data.created ? "created" : "same" };
+    const code = typeof data?.code === "string" ? data.code : null;
+    // 408은 처리 여부를 알 수 없다. 503 UNAVAILABLE은 함수가 없어 저장하지 않았다는 명시적인 답이다.
+    if ((response.status >= 400 && response.status < 500 && response.status !== 408) || code === "STANDARD_TAX_UNAVAILABLE") {
+      return { result: "failed", code: code && Object.hasOwn(MESSAGES, code) ? code : "STANDARD_TAX_REFUSED" };
+    }
   } catch { /* 응답 유실: 아래에서 확인한다. */ }
   try {
-    const response = await fetch(`/api/admin/payroll/tax-settings?userId=${userId}`, { cache: "no-store" });
-    const data = await response.json();
-    return { saved: response.ok && Array.isArray(data.history) && data.history.some((item: PayrollTaxSettingVersion) => matchesStandardTax(item, request)), code };
+    return await storedResult(userId, request, effectiveMonth) ?? { result: "failed", code: null };
   } catch {
-    return { saved: false, code };
+    return { result: "failed", code: null };
   }
+}
+
+export function standardTaxSameMessage(lang: "ko" | "vi") {
+  return lang === "vi" ? "Đã xác nhận có sẵn cài đặt TNCN giống hệt đang được lưu." : "같은 내용의 TNCN 설정이 저장되어 있음을 확인했습니다.";
 }
 
 const MESSAGES: Record<string, { ko: string; vi: string }> = {
@@ -105,12 +156,24 @@ const MESSAGES: Record<string, { ko: string; vi: string }> = {
     vi: "Chức năng tự đăng ký TNCN chưa sẵn sàng nên chưa đăng ký (chưa xác định). Có thể nhập trực tiếp trong mục TNCN của nhân viên.",
   },
   STANDARD_TAX_INSURANCE_MISMATCH: {
-    ko: "확인한 보험 상태가 등록된 보험 설정과 다릅니다. 보험 설정을 먼저 확인해주세요.",
-    vi: "Tình trạng bảo hiểm đã xác nhận khác với cài đặt bảo hiểm đã lưu. Vui lòng kiểm tra bảo hiểm trước.",
+    ko: "확인한 보험 상태가 첫 급여계약 적용월의 보험 설정과 다릅니다. 보험 설정을 먼저 확인해주세요.",
+    vi: "Tình trạng bảo hiểm đã xác nhận khác với cài đặt bảo hiểm của tháng bắt đầu hợp đồng lương đầu tiên. Vui lòng kiểm tra bảo hiểm trước.",
   },
   STANDARD_TAX_PROFILE_EXISTS: {
     ko: "이미 다른 TNCN 설정이 있어 저장하지 않았습니다. 직원 상세에서 확인해주세요.",
     vi: "Đã có cài đặt TNCN khác nên không lưu. Vui lòng kiểm tra trong thông tin nhân viên.",
+  },
+  STANDARD_TAX_CHANGED: {
+    ko: "저장된 TNCN 설정의 적용월이 다르거나 이후 다른 설정이 추가되어 완료로 처리하지 않았습니다. 직원 상세에서 현재 설정을 확인해주세요.",
+    vi: "Cài đặt TNCN đã lưu có tháng áp dụng khác hoặc đã có cài đặt khác được thêm sau đó nên chưa coi là hoàn tất. Vui lòng kiểm tra cài đặt hiện tại trong thông tin nhân viên.",
+  },
+  STANDARD_TAX_CONTRACT_CHANGED: {
+    ko: "저장하는 동안 급여계약이 바뀌어 TNCN을 등록하지 않았습니다. 계약을 확인한 뒤 다시 시도해주세요.",
+    vi: "Hợp đồng lương đã thay đổi trong lúc lưu nên chưa đăng ký TNCN. Vui lòng kiểm tra hợp đồng rồi thử lại.",
+  },
+  STANDARD_TAX_REFUSED: {
+    ko: "서버가 요청을 거절하여 TNCN을 등록하지 않았습니다. 로그인 상태와 권한을 확인해주세요.",
+    vi: "Máy chủ đã từ chối yêu cầu nên chưa đăng ký TNCN. Vui lòng kiểm tra đăng nhập và quyền hạn.",
   },
   PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE: {
     ko: "이미 지급 또는 회계 확정된 급여월이 있어 TNCN을 등록하지 않았습니다.",

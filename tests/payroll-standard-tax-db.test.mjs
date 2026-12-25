@@ -9,6 +9,7 @@ import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { load } from './helpers/extra-work-notification-fixture.mjs';
 import { definition } from './helpers/payroll-batch-safety-fixture.mjs';
 import { standardTaxNote } from '../lib/payroll/standard-tax.ts';
+import { selectInsuranceSetting } from '../lib/payroll/insurance.ts';
 import { calculateEmployeePit } from '../lib/payroll/tax.ts';
 
 pg.types.setTypeParser(1082, (value) => value);
@@ -126,7 +127,7 @@ test('confirmed new employee: the first profile starts in the contract month and
   calls = [];
   const saved = await standard(id);
   assert.deepEqual([saved.status, saved.created, saved.setting.effectiveMonth, saved.setting.revision, saved.setting.createdBy], [201, true, '2026-12-01', 1, 1]);
-  assert.match(saved.setting.note, /세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 현재 미가입 · 부양가족 0명/);
+  assert.match(saved.setting.note, /세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 미가입\(적용월 기준\) · 부양가족 0명/);
   assert.equal(saved.setting.note, standardTaxNote(confirmed), 'the DB writes the note the screens compare with');
   assert.deepEqual(calls, ['rpc payroll_create_standard_tax_setting_v1']);
   const twin = await employee();
@@ -187,10 +188,29 @@ test('leavers, rehires, changed contracts, owners and employees without a contra
 test('the insurance answer must agree with the stored insurance setting', async () => {
   const id = await employee();
   assert.equal((await standard(id, { insurance: 'enrolled' })).code, 'STANDARD_TAX_INSURANCE_MISMATCH');
-  await admin.query("insert into public.payroll_insurance_setting_versions(user_id,is_enrolled,effective_month,revision) values($1,true,'2027-01-01',1)", [id]);
-  assert.equal((await standard(id)).code, 'STANDARD_TAX_INSURANCE_MISMATCH');
+  // no setting is stored: only an explicit "not enrolled" passes, an open question never does
+  for (const insurance of [undefined, null, '']) assert.equal((await standard(id, { insurance })).code, 'STANDARD_TAX_NOT_CONFIRMED');
   assert.equal((await rows(id)).length, 0);
-  assert.equal((await standard(id, { insurance: 'enrolled' })).setting.insuranceDeductionMode, 'payroll');
+  assert.equal((await standard(id)).status, 201);
+  // [stored versions as enrolled/month/revision, the state in the contract month 2026-12]
+  for (const [versions, enrolled] of [
+    [[[true, '2027-01-01', 1]], false],
+    [[[false, '2026-12-01', 1], [true, '2027-01-01', 2]], false],
+    [[[true, '2026-12-01', 1], [false, '2027-01-01', 2]], true],
+    [[[true, '2026-11-01', 1], [false, '2027-01-01', 2]], true],
+    [[[true, '2026-12-01', 1], [false, '2026-12-01', 2]], false],
+    [[[false, '2026-12-01', 1], [true, '2026-12-01', 2]], true],
+    // a later revision of an earlier month does not replace the version of this month
+    [[[true, '2026-12-01', 1], [false, '2026-11-01', 2]], true],
+  ]) {
+    const user = await employee(), answers = { true: 'enrolled', false: 'not_enrolled' }, label = JSON.stringify(versions);
+    for (const [on, month, revision] of versions) await admin.query('insert into public.payroll_insurance_setting_versions(user_id,is_enrolled,effective_month,revision) values($1,$2,$3,$4)', [user, on, month, revision]);
+    // the same choice as payroll makes
+    assert.equal(selectInsuranceSetting(versions.map(([isEnrolled, effectiveMonth, revision]) => ({ isEnrolled, effectiveMonth, revision })), '2026-12')?.isEnrolled ?? false, enrolled, label);
+    assert.equal((await standard(user, { insurance: answers[!enrolled] })).code, 'STANDARD_TAX_INSURANCE_MISMATCH', label);
+    assert.equal((await rows(user)).length, 0);
+    assert.equal((await standard(user, { insurance: answers[enrolled] })).setting.insuranceDeductionMode, 'payroll', label);
+  }
 });
 
 test('retries, double requests and a lost answer keep one version', async () => {
@@ -199,6 +219,11 @@ test('retries, double requests and a lost answer keep one version', async () => 
   assert.deepEqual(answers.map((a) => a.status).sort(), [200, 200, 200, 200, 200, 201]);
   assert.equal((await rows(id)).length, 1);
   assert.equal((await standard(id, { dependentCount: 1 })).code, 'STANDARD_TAX_PROFILE_EXISTS');
+  // equal values in another month are not this setting; nor is it any more once a manual version follows
+  const moved = await employee(); await admin.query("insert into public.payroll_tax_setting_versions(user_id,effective_month,tax_mode,dependent_count,burden_mode,accounting_name,insurance_deduction_mode,manual_insurance_deduction_amount,revision,created_by,note) values($1,'2026-11-01','resident_progressive',0,'employee_deducted',$2,'payroll',0,1,1,$3)", [moved, confirmed.accountingName, standardTaxNote(confirmed)]);
+  assert.equal((await standard(moved)).code, 'STANDARD_TAX_PROFILE_EXISTS');
+  await manual(id); assert.equal((await standard(id)).code, 'STANDARD_TAX_PROFILE_EXISTS');
+  assert.equal((await rows(id)).length, 2);
   const lost = await employee(); failNext = 'lost';
   assert.deepEqual([(await standard(lost)).code], ['STANDARD_TAX_SAVE_FAILED']);
   const again = await standard(lost);

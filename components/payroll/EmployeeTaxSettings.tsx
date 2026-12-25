@@ -5,7 +5,7 @@ import type { PayrollTaxBurdenMode, PayrollTaxInsuranceDeductionMode, PayrollTax
 import EmployeeSettingCard from "@/components/payroll/EmployeeSettingCard";
 import { BenefitChoice, BenefitField, BenefitModalActions, BenefitStatusLine, m } from "@/components/payroll/BenefitModalParts";
 import StandardTaxFields from "@/components/payroll/StandardTaxFields";
-import { EMPTY_STANDARD_TAX_DRAFT, saveStandardTax, standardTaxErrorMessage, standardTaxRequest } from "@/lib/payroll/standard-tax";
+import { EMPTY_STANDARD_TAX_DRAFT, saveStandardTax, standardTaxErrorMessage, standardTaxRequest, standardTaxSameMessage } from "@/lib/payroll/standard-tax";
 import { pickTax, resolveSettingsSummaryReference, type SettingHistoryState } from "@/lib/payroll/settings-summary";
 import { formValuesChanged, useReportDirty } from "@/components/payroll/useReportDirty";
 import { useGuardedSubmit } from "@/components/payroll/useGuardedSubmit";
@@ -70,6 +70,8 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
   // 프로필이 한 번도 없던 직원만: 표준 자격 확인으로 첫 프로필 등록(신규 등록 화면과 같은 저장 경로).
   const [standardOn, setStandardOn] = useState(false);
   const [standardDraft, setStandardDraft] = useState(EMPTY_STANDARD_TAX_DRAFT);
+  // 이번 요청의 저장이 아니라 같은 설정이 저장돼 있음을 확인한 경우: 닫지 않고 알린다.
+  const [sameConfirmed, setSameConfirmed] = useState(false);
 
   const resetForm = useCallback((setting: PayrollTaxSettingVersion | null) => {
     const baseline = taxFormBaseline(setting, employeeName);
@@ -119,6 +121,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
     setCurrent(null);
     setLoaded(false);
     setFormOpen(false);
+    setSameConfirmed(false);
     resetForm(null);
     void load(controller.signal);
     return () => { mounted.current = false; controller.abort(); };
@@ -129,7 +132,8 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
   function cancelForm() {
     setFormOpen(false);
     resetForm(current);
-    onFormFinish?.("cancelled");
+    // 같은 설정을 확인한 뒤 닫으면 바깥 화면도 저장된 설정을 다시 읽는다.
+    if (sameConfirmed) onFormFinish?.("saved"); else onFormFinish?.("cancelled");
   }
 
   async function saveStandard() {
@@ -137,11 +141,12 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
     if (!request) return;
     setSaving(true);
     setError("");
-    const { saved, code } = await saveStandardTax(userId, request);
-    if (saved) await load();
+    const saved = await saveStandardTax(userId, request);
+    if (saved.result !== "failed") await load();
     if (!mounted.current) return;
     setSaving(false);
-    if (!saved) { setError(standardTaxErrorMessage(vi ? "vi" : "ko", code)); return; }
+    if (saved.result === "failed") { setError(standardTaxErrorMessage(vi ? "vi" : "ko", saved.code)); return; }
+    if (saved.result === "same") { setSameConfirmed(true); return; }
     setFormOpen(false);
     onFormFinish?.("saved");
   }
@@ -239,6 +244,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
           scheduled: pick.scheduled ? { on: pick.scheduled.taxMode === "resident_progressive", from: pick.scheduled.effectiveMonth.slice(0, 7) } : null,
         }}
       /> : null}
+      {sameConfirmed ? <p role="status" style={m.notice}>{standardTaxSameMessage(vi ? "vi" : "ko")}</p> : null}
       {formOpen ? <form id={formId} style={m.form} onSubmit={submit}>
         {history.length === 0 ? <>
           <BenefitChoice tone="neutral" label={vi ? "Cách đăng ký TNCN" : "TNCN 등록 방법"} value={standardOn} onChange={(next) => { setStandardOn(next); setTaxMode(next ? "resident_progressive" : "not_applicable"); }} onLabel={vi ? "Xác nhận tiêu chuẩn" : "표준 자격 확인"} offLabel={vi ? "Nhập trực tiếp" : "직접 입력"} />

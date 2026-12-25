@@ -19,8 +19,7 @@ import { useLeaveGuard } from "@/components/payroll/payrollUnsaved";
 import { currencyAmount, formatIntegerInput, integerInputDigits } from "@/lib/payroll/contract-form";
 import { payrollContractErrorMessage } from "@/lib/payroll/contract-errors";
 import StandardTaxFields from "@/components/payroll/StandardTaxFields";
-import { EMPTY_STANDARD_TAX_DRAFT, matchesStandardTax, standardTaxErrorMessage, standardTaxRequest, type StandardTaxDraft, type StandardTaxRequest } from "@/lib/payroll/standard-tax";
-import type { PayrollTaxSettingVersion } from "@/lib/payroll/tax";
+import { EMPTY_STANDARD_TAX_DRAFT, saveStandardTax, standardTaxErrorMessage, standardTaxRequest, standardTaxSameMessage, type StandardTaxDraft, type StandardTaxRequest } from "@/lib/payroll/standard-tax";
 import { calendarProration } from "@/lib/payroll/first-month-proration";
 import {
   attendanceTrackingForPayKind,
@@ -109,6 +108,7 @@ type SetupState = {
   tax?: { request: StandardTaxRequest; effectiveMonth: string } | null;
   status: Partial<Record<StepKey, StepStatus>>;
   errors: Partial<Record<StepKey, string>>;
+  notes?: Partial<Record<StepKey, string>>;
   proration: { amount: number; days: number; total: number } | null;
 };
 const SETUP_KEY = "baba:admin-users:create-setup";
@@ -154,7 +154,7 @@ function vietnamCurrentMonth() {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7);
 }
 
-type StepResult = { ok: true } | { ok: false; message: string };
+type StepResult = { ok: true; note?: string } | { ok: false; message: string };
 
 /** 저장 전·실패 후 모두 같은 조회로 확인한다: 같은 값이 있으면 완료, 다른 값이 있으면 충돌(덮어쓰지 않음). */
 async function ensureStep<T>(input: {
@@ -237,13 +237,9 @@ async function runStep(key: StepKey, setup: SetupState, lang: "ko" | "vi", text:
     const { request, effectiveMonth } = setup.tax;
     // 첫 계약이 저장된 뒤에만 등록한다(적용월은 서버가 저장된 계약에서 정한다).
     if (setup.status.contract !== "done") return { ok: false, message: standardTaxErrorMessage(lang, "STANDARD_TAX_CONTRACT_REQUIRED") };
-    return ensureStep<PayrollTaxSettingVersion>({
-      read: () => readHistory(`/api/admin/payroll/tax-settings?userId=${userId}`),
-      matches: (version) => matchesStandardTax(version, request, effectiveMonth),
-      write: () => fetch("/api/admin/payroll/tax-settings", json({ userId, standard: request })),
-      conflictMessage: standardTaxErrorMessage(lang, "STANDARD_TAX_PROFILE_EXISTS"),
-      failureMessage: (data) => standardTaxErrorMessage(lang, data?.code),
-    });
+    const saved = await saveStandardTax(userId, request, { effectiveMonth, checkFirst: true });
+    if (saved.result === "failed") return { ok: false, message: standardTaxErrorMessage(lang, saved.code) };
+    return { ok: true, note: saved.result === "same" ? standardTaxSameMessage(lang) : undefined };
   }
   return { ok: true };
 }
@@ -457,6 +453,7 @@ export default function AdminUserCreatePage() {
         ...current,
         status: { ...current.status, [key]: result.ok ? "done" : "failed" },
         errors: { ...current.errors, [key]: result.ok ? undefined : result.message },
+        notes: { ...current.notes, [key]: result.ok ? result.note : undefined },
       };
       setSetup(current);
       storeSetup(current);
@@ -601,6 +598,7 @@ export default function AdminUserCreatePage() {
                 <span>{stepLabel[key]}</span>
                 <b style={setup.status[key] === "done" ? styles.stepDone : setup.status[key] === "failed" ? styles.stepFailed : styles.stepPending}>{key === "tax" && setup.status.tax === "failed" ? text.createTaxUnset : statusLabel(setup.status[key])}</b>
                 {setup.errors[key] ? <span role="alert" style={styles.stepError}>{setup.errors[key]}</span> : null}
+                {setup.notes?.[key] ? <span role="status" style={styles.stepNote}>{setup.notes[key]}</span> : null}
               </li>)}
               {setup.tax ? null : <li style={styles.stepRow}><span>{text.createStepTax}</span><b style={styles.stepUnset}>{text.createTaxUnset}</b>
                 <span style={styles.stepNote}>{text.createTaxUnsetHelp}</span></li>}
