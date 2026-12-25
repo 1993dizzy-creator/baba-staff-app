@@ -73,7 +73,8 @@ test('final settlement: KO/VI, narrow and wide, lost answer, existing payment', 
       await lookup.click(); await answer(api + '/status', { ok: true, status: 'unconfirmed', resendable: true }); await again.waitFor();
       await lookup.click();
       assert.deepEqual(await answer(api + '/status', { ok: true, status: 'completed' }), sent); assert.equal(await posts(), 0, 'recovery does not send it again');
-      await dialog.getByText(vi ? 'Đã trả đủ' : '완납', { exact: false }).waitFor(); assert.equal(await page.evaluate(() => window.refreshed), 1); await fits();
+      // Only the finished screen has this title; "완납" is also part of the pending screen's "완납 예정".
+      await dialog.getByText(vi ? 'Đã quyết toán' : '정산을 완료했습니다', { exact: false }).waitFor(); assert.equal(await page.evaluate(() => window.refreshed), 1); await fits();
       if (process.env.F9B_SCREENSHOTS) await page.screenshot({ path: `${process.env.F9B_SCREENSHOTS}/done-${lang}.png` });
       assert.equal(await page.evaluate(() => Object.keys(sessionStorage).length), 0);
 
