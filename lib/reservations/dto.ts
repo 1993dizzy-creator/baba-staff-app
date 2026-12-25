@@ -18,11 +18,14 @@ export function reservationDto(value: unknown, p: ReservationPermissions, detail
     || !number(r.partySize) || !text(r.reservedAt) || !text(r.businessDate)
     || !Number.isFinite(Date.parse(String(r.reservedAt)))) throw Error("bad_rpc_result");
   const out: Reservation = {
+    ...(r.registrationMode === "automatic" || r.registrationMode === "manual" ? { registrationMode: r.registrationMode } : {}),
     id: r.id as number, status: r.status as Reservation["status"], partySize: r.partySize as number,
     reservedAt: r.reservedAt as string, businessDate: r.businessDate as string, version: r.version as number,
     durationMinutes: number(r.durationMinutes) ?? 120, confirmedBy: number(r.confirmedBy), confirmedAt: text(r.confirmedAt),
     piiPurged: r.piiPurged === true, tables: array(r.tables).flatMap(v => {
-      const t = record(v); return number(t.linkId) && isTableId(t.tableId) ? [{ linkId: t.linkId as number, tableId: t.tableId }] : [];
+      const t = record(v); return number(t.linkId) && isTableId(t.tableId) ? [{
+        linkId: t.linkId as number, tableId: t.tableId, ...(t.automatic === true ? { automatic: true } : {}),
+      }] : [];
     }),
   };
   if (p.manage) {
@@ -42,7 +45,10 @@ const safeChanges = (v: unknown) => {
   }
   for (const k of ["hasReason", "hasContact", "payloadMismatch"]) if (typeof r[k] === "boolean") out[k] = r[k];
   if (typeof r.confirmedAt === "string" && Number.isFinite(Date.parse(r.confirmedAt))) out.confirmedAt = r.confirmedAt;
-  if (r.systemActor === "reservation_pos") out.systemActor = r.systemActor;
+  if (r.systemActor === "reservation_pos" || r.systemActor === "reservation_auto") out.systemActor = r.systemActor;
+  for (const key of ["previousTableIds", "tableIds"]) {
+    if (Array.isArray(r[key]) && r[key].length <= 26 && r[key].every(isTableId)) out[key] = r[key];
+  }
   if (typeof r.orderId === "string" && /^[a-z0-9_-]{1,64}$/.test(r.orderId)) out.orderId = r.orderId;
   if (number(r.receiptId) !== null) out.receiptId = r.receiptId;
   const fields = array(r.fields).filter(v => ["customerName", "customerContact", "note", "partySize", "reservedAt", "durationMinutes"].includes(String(v)));

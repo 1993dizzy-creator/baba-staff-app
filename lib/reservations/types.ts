@@ -9,9 +9,10 @@ export type ReservationTableReview = {
   conflicts: { reservationId: number; status: ReservationStatus; from: string; to: string }[];
 };
 export type Reservation = {
+  registrationMode?: "automatic" | "manual";
   id: number; status: ReservationStatus; partySize: number; reservedAt: string; businessDate: string;
   durationMinutes: number; version: number; confirmedBy: number | null; confirmedAt: string | null;
-  piiPurged: boolean; tables: { linkId: number; tableId: string }[];
+  piiPurged: boolean; tables: { linkId: number; tableId: string; automatic?: boolean }[];
   customerName?: string; customerContact?: string | null; contactMasked?: boolean;
   note?: string | null; cancelReason?: string | null;
 };

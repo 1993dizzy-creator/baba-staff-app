@@ -5,7 +5,7 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { buildZaloInboxPlan, parseAllowedGroupIds } from "@/lib/zalo/webhook-poc";
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
-import { defaultReservationDurationMinutes, permissions, reservationTables, isId, isVersion, isTableId, isDateKey, dateRange } from "./policy.ts";
+import { defaultReservationDurationMinutes, permissions, reservationTables, isId, isVersion, isReservableTableId, isDateKey, dateRange } from "./policy.ts";
 import { record, reservationDto, detailDto, inboxDto } from "./dto.ts";
 import { inboxStatuses, reservationStatuses } from "./types.ts";
 
@@ -181,13 +181,19 @@ export async function reservationsApi(req: Request, context: ReservationContext 
           || typeof raw.reason !== "string" || raw.reason.length > 500) return invalid();
         data = await call("reservation_transition_v1", { ...common, p_to_status: raw.toStatus, p_reason: raw.reason });
       } else if (action === "assign") {
-        if (raw.posAction !== undefined) {
+        if (raw.replaceTableIds !== undefined) {
+          const ids = raw.replaceTableIds;
+          if (raw.posAction !== undefined || raw.tableId !== undefined || raw.reviewToken !== undefined
+            || !Array.isArray(ids) || !ids.length || ids.length > 26
+            || !ids.every(isReservableTableId) || new Set(ids).size !== ids.length) return invalid();
+          data = await call("reservation_replace_tables_v1", { ...common, p_table_ids: ids });
+        } else if (raw.posAction !== undefined) {
           const orderId = typeof raw.orderId === "string" ? raw.orderId.trim().toLowerCase() : null;
           if (raw.tableId !== undefined || raw.reviewToken !== undefined || (raw.posAction !== "link" && raw.posAction !== "unlink")
             || (raw.posAction === "link" && (!orderId || !/^[a-z0-9_-]{1,64}$/.test(orderId)))) return invalid();
           data = await call("reservation_pos_link_v1", { ...common, p_scope: openOrdersScope(),
             p_action: raw.posAction, p_order_id: raw.posAction === "link" ? orderId : null });
-        } else if (!isTableId(raw.tableId)) return invalid();
+        } else if (!isReservableTableId(raw.tableId)) return invalid();
         else if (raw.reviewToken !== undefined) {
           if (typeof raw.reviewToken !== "string" || !/^[a-f0-9]{64}$/.test(raw.reviewToken)) return invalid();
           data = await call("reservation_link_table_review_v1", { ...common, p_table_id: raw.tableId, p_review_token: raw.reviewToken });

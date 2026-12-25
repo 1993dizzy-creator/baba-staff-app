@@ -522,6 +522,112 @@ test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async 
         assert.equal((await status(db,s)).status,'confirmed');
       });
     }
+
+    const tableId = name => reservationTables.find(t => t.name === name).id;
+    const officeHistory = (await rpc(service,'reservation_create_v1',[4,JSON.stringify(input())])).reservation;
+    const legacyOffice = (await rpc(service,'reservation_link_table_v1',[4,officeHistory.id,officeHistory.version,tableId('3')])).reservation;
+    await db.query(sql('20261225164439_reservation_auto_registration'));
+    await db.query(sql('20261225164607_reservation_replace_tables'));
+    assert.equal((await assignments(db,legacyOffice))[0].table_id,tableId('3'));
+    const activation = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const candidate = (customerName, partySize, tableNames, bar) => ({customerName, reservedAt:future, partySize, tableNames, bar});
+    const delivery = id => ({status:'received', chat_id:'offline', message_id:id, event_name:'message.text.received',
+      chat_type:'GROUP', message_text:'synthetic', raw_payload:{}, payload_sha256:'a'.repeat(64),
+      message_at:new Date().toISOString()});
+    const auto = (client, entry, c, from=activation) => rpc(client,'reservation_zalo_ingest_auto_v1',
+      [JSON.stringify(entry), JSON.stringify(c), from]);
+    const get = async inbox => (await db.query('select reservation_private.reservation_json(id,true) as r from reservation_private.reservations where source_inbox_id=$1',[inbox])).rows[0]?.r;
+    const replace = (who,r,names) => rpc(service,'reservation_replace_tables_v1',[who,r.id,r.version,names.map(tableId)]);
+    const names = row => row.tables.map(t => reservationTables.find(v=>v.id===t.tableId).name).sort();
+
+    await t.test('automatic registration, concurrent replay, cutoff and atomic BAR / office assignment', async () => {
+      await clear(db);
+      const other = await cluster.connect('service_role');
+      const entry = delivery('bar-group');
+      const [first, second] = await Promise.all([
+        auto(service,entry,candidate('Synthetic BAR group',3,['BAR1','BAR2','BAR3'],true)),
+        auto(other,entry,candidate('Synthetic BAR group',3,['BAR1','BAR2','BAR3'],true)),
+      ]);
+      assert.deepEqual([first.status,second.status].sort(),['duplicate','stored']);
+      assert.equal(first.inboxId,second.inboxId);
+      const group = await get(first.inboxId);
+      assert.deepEqual(names(group),['BAR1','BAR2','BAR3']);
+      assert.deepEqual([group.status,group.registrationMode,group.confirmedBy],['confirmed','automatic',null]);
+      assert.ok(group.confirmedAt);
+      const unassigned = await auto(service,delivery('bar-blocked'),candidate('Synthetic blocked BAR',3,['BAR2','BAR4','BAR5'],true));
+      assert.deepEqual([(await get(unassigned.inboxId)).status,names(await get(unassigned.inboxId))],['pending',[]]);
+      const next = await auto(service,delivery('bar-contiguous'),candidate('Synthetic contiguous BAR',3,[],true));
+      assert.deepEqual(names(await get(next.inboxId)),['BAR4','BAR5','BAR6']);
+      const ordinary = await auto(service,delivery('ordinary'),candidate('Synthetic ordinary',2,[],false));
+      assert.deepEqual(names(await get(ordinary.inboxId)),['1']);
+      const office = await auto(service,delivery('office'),candidate('Synthetic office',2,['3'],false));
+      assert.deepEqual(names(await get(office.inboxId)),[]);
+      const similar = candidate('Synthetic concurrent visit',2,[],false);
+      const [sameVisit, competing] = await Promise.all([
+        auto(service,delivery('other-message'),similar),
+        auto(other,delivery('competing-message'),similar),
+      ]);
+      assert.deepEqual([await get(sameVisit.inboxId),await get(competing.inboxId)].filter(Boolean).map(names),[['2']]);
+      const off = await auto(service,delivery('off'),candidate('Synthetic off',2,[],false),null);
+      const old = await auto(service,{...delivery('old'),message_at:minutes(activation,-1)},candidate('Synthetic old',2,[],false));
+      assert.equal(await get(off.inboxId),undefined);
+      assert.equal(await get(old.inboxId),undefined);
+      await assert.rejects(()=>rpc(service,'reservation_link_table_v1',[4,group.id,group.version,tableId('3')]),{code:'23514'});
+      const denied = await cluster.connect('authenticated');
+      await assert.rejects(()=>auto(denied,delivery('denied'),candidate('Synthetic denied',2,[],false)),{code:'42501'});
+
+      assert.equal((await replace(5,group,['BAR7','BAR8','BAR9'])).status,'forbidden');
+      assert.equal((await replace(4,group,['BAR4','BAR8','BAR9'])).status,'table_conflict');
+      assert.equal((await replace(4,group,['BAR7','BAR8','3'])).status,'invalid_input');
+      assert.deepEqual(names(await get(first.inboxId)),['BAR1','BAR2','BAR3']);
+      await db.query("create function reservation_private.fixture_reject_link() returns trigger language plpgsql as $$ begin raise exception 'fixture' using errcode='23514'; end $$; create trigger fixture_reject_link before insert on reservation_private.reservation_table_links for each row execute function reservation_private.fixture_reject_link()");
+      try {
+        await assert.rejects(()=>replace(4,group,['BAR7','BAR8','BAR9']),{code:'23514'});
+        assert.deepEqual((await get(first.inboxId)).tables,group.tables);
+      } finally {
+        await db.query('drop trigger fixture_reject_link on reservation_private.reservation_table_links; drop function reservation_private.fixture_reject_link()');
+      }
+      assert.equal((await replace(4,group,['BAR1','BAR8','BAR9'])).status,'ok');
+      assert.equal((await replace(4,group,['BAR7','BAR8','BAR9'])).status,'version_conflict');
+      const changed = await get(first.inboxId);
+      assert.deepEqual(names(changed),['BAR1','BAR8','BAR9']);
+      assert.equal(changed.tables.find(t=>t.tableId===tableId('BAR1')).linkId,group.tables.find(t=>t.tableId===tableId('BAR1')).linkId);
+      assert.equal((await rpc(service,'reservation_release_table_v1',[4,changed.id,changed.version,changed.tables[0].linkId,''])).status,'invalid_transition');
+      const events = (await db.query("select event_type,actor_user_id::int actor,changes from reservation_private.reservation_events where reservation_id=$1 order by id",[group.id])).rows;
+      assert.deepEqual(events.map(e=>[e.event_type,e.actor]),[['reservation_auto_created',null],['reservation_auto_assigned',null],['tables_replaced',4]]);
+      assert.equal(events.at(-1).changes.tableIds.length,3);
+    });
+
+    await t.test('an automation error preserves the inbox and later fresh delivery recovers', async () => {
+      await clear(db);
+      await db.query("create function reservation_private.fixture_fail() returns trigger language plpgsql as $$ begin raise exception 'fixture'; end $$; create trigger fixture_fail before insert on reservation_private.reservations for each row execute function reservation_private.fixture_fail()");
+      const failed = await auto(service,delivery('failed'),candidate('Synthetic failure',2,[],false));
+      assert.equal(failed.status,'stored');
+      assert.equal(await get(failed.inboxId),undefined);
+      assert.equal((await db.query('select status from reservation_private.inbox where id=$1',[failed.inboxId])).rows[0].status,'received');
+      await db.query('drop trigger fixture_fail on reservation_private.reservations; drop function reservation_private.fixture_fail()');
+      assert.equal((await auto(service,delivery('failed'),candidate('Synthetic failure',2,[],false))).status,'duplicate');
+      const next = await auto(service,delivery('recovered'),candidate('Synthetic recovery',2,[],false));
+      assert.equal((await get(next.inboxId)).status,'confirmed');
+    });
+
+    await t.test('a valid receipt for one BAR seat preserves all active seats and rejects POS-linked replacement', async () => {
+      await clear(db);
+      const s = await scenario(db,daytime);
+      for (const name of ['BAR2','BAR3']) {
+        const current = await status(db,s);
+        assert.equal((await rpc(service,'reservation_link_table_v1',[4,s.id,current.version,tableId(name)])).status,'ok');
+      }
+      assert.equal((await replace(4,{id:s.id,...await status(db,s)},['BAR5','BAR6','BAR7','BAR8'])).status,'pos_order_conflict');
+      await receipt(db,s);
+      await observeOrder(db,s,minutes(daytime,-3),{paid:true});
+      await startSale(db,s,1,minutes(daytime,-9));
+      await finishSale(db,s,1,minutes(daytime,-2));
+      assert.equal(await revalidate(db,s),0);
+      assert.equal((await status(db,s)).status,'arrived');
+      assert.deepEqual((await assignments(db,s)).map(a=>[a.active,a.system_released]),[[true,false],[true,false],[true,false]]);
+    });
   } finally {
     await cluster.stop();
   }
