@@ -45,6 +45,7 @@ async function start(page, { lang = 'ko', width = 390, script = {}, tax = [], st
         const mode = srv.script.tax; if (mode !== 'down') delete srv.script.tax;
         if (mode === 'down') throw new TypeError('network');
         if (mode === 'paid') return json({ ok: false, code: 'PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE' }, 409);
+        if (mode === 'unavailable') return json({ ok: false, code: 'STANDARD_TAX_UNAVAILABLE' }, 503);
         if (srv.tax.length) return json({ ok: false, code: 'STANDARD_TAX_PROFILE_EXISTS' }, 409);
         const s = body.standard;
         srv.tax.push({ id: 1, revision: 1, userId: 77, effectiveMonth: '2026-12-01', taxMode: 'resident_progressive', dependentCount: s.dependentCount, burdenMode: 'employee_deducted', accountingName: s.accountingName, insuranceDeductionMode: 'payroll',
@@ -152,6 +153,11 @@ test('create page: failures keep the employee, never look complete, and a retry 
     // the server refuses
     await submit({ tax: 'paid' }); await alert.waitFor();
     assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE'));
+    // the DB does not have the function yet: employee and contract are registered, TNCN stays unset and says so
+    await submit({ tax: 'unavailable' }); await alert.waitFor();
+    assert.equal(await alert.innerText(), standardTaxErrorMessage('ko', 'STANDARD_TAX_UNAVAILABLE'));
+    s = await srv(page);
+    assert.deepEqual([s.stored.status.contract, s.stored.status.tax, s.tax.length, await complete.count()], ['done', 'failed', 0, 0]);
     // the contract failed: no tax request at all
     await submit({ contract: 'fail' }); await page.getByText(standardTaxErrorMessage('ko', 'STANDARD_TAX_CONTRACT_REQUIRED')).waitFor();
     assert.deepEqual((await srv(page)).log.filter((item) => item.includes(TAX)), []);

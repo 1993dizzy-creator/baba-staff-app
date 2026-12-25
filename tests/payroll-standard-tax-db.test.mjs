@@ -1,14 +1,18 @@
 // BABA-NOTIFICATION-11-B3-A: the real tax-settings route against a throwaway local PostgreSQL with the real tax
-// migration (constraints, paid lock, version RPC, grants). Synthetic staff only; never a production DB.
+// migration (constraints, paid lock, version RPC, grants) and the real first-profile migration. Synthetic staff only; never
+// a production DB. The real contract, accounting, payment and rehire writers are in payroll-standard-tax-concurrency.test.mjs.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import pg from 'pg';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { load } from './helpers/extra-work-notification-fixture.mjs';
+import { definition } from './helpers/payroll-batch-safety-fixture.mjs';
+import { standardTaxNote } from '../lib/payroll/standard-tax.ts';
 import { calculateEmployeePit } from '../lib/payroll/tax.ts';
 
 pg.types.setTypeParser(1082, (value) => value);
+const FIRST_PROFILE = readFileSync('supabase/migrations/20261225171624_payroll_standard_tax_first_profile.sql', 'utf8');
 let cluster, admin, pool = [], actor = { id: 1, role: 'owner' }, calls = [], failNext = null, POST, GET;
 
 // PostgREST-like client: every request is its own transaction on its own service_role connection.
@@ -36,7 +40,6 @@ function from(table) {
         : `select ${fields} from public.${table}${where.length ? ' where ' + where.join(' and ') : ''}${order.length ? ' order by ' + order : ''}${limit}`,
       row ? Object.values(row) : params)
         .then((result) => one && result.data ? { ...result, data: result.data[0] ?? null } : result)
-        .then((result) => { if (row && failNext === 'lost') { failNext = null; return { data: null, error: { message: 'connection lost', code: '' } }; } return result; })
         .then(resolve, reject);
     },
   };
@@ -46,6 +49,7 @@ const rpc = async (name, args) => {
   calls.push(`rpc ${name}`);
   const keys = Object.keys(args);
   const { data, error } = await run(`select public.${name}(${keys.map((key, i) => `${key} => $${i + 1}`)}) r`, Object.values(args));
+  if (failNext === 'lost') { failNext = null; return { data: null, error: { message: 'connection lost', code: '' } }; }
   return { data: data?.[0].r ?? null, error };
 };
 
@@ -62,8 +66,9 @@ before(async () => {
       director_insurance_amount bigint not null default 0, updated_at timestamptz not null default now());
     create table public.payroll_employee_payments(payroll_batch_id bigint not null, user_id bigint not null, payment_status text not null, calculation_snapshot jsonb,
       actual_paid_amount bigint, employee_insurance_amount bigint, employer_insurance_amount bigint);
-    create function public.payroll_assert_actor_v2(p_actor_user_id bigint) returns void language plpgsql as $$
-      begin if not exists(select 1 from public.users where id=p_actor_user_id and role in ('owner','master')) then raise exception 'FORBIDDEN'; end if; end $$;
+    create table public.employee_level_audit_logs(id bigint generated always as identity primary key, user_id bigint, action text);
+    ${definition('202607270002_create_payroll_runs.sql', 'payroll_assert_actor_v2')}
+    ${definition('20261114132205_payroll_selected_employee_payment_safety.sql', 'payroll_lock_months_v1')}
     create function public.payroll_pay_employee_v1(date,jsonb,bigint,jsonb,text,bigint,bigint,text,date,bigint,text,jsonb,bigint) returns jsonb language sql as $$ select '{}'::jsonb $$;
     create function public.payroll_cancel_employee_payment_v1(bigint,bigint,text,bigint) returns jsonb language sql as $$ select '{}'::jsonb $$;
     grant select on all tables in schema public to service_role;
@@ -79,6 +84,25 @@ before(async () => {
   }))));
 });
 after(async () => { await cluster?.stop(); });
+
+// The new app on a DB without the migration: nothing is written, the rest of the route is untouched. Runs first.
+test('before the migration: the standard request is refused as unavailable while reads and manual saves work', async () => {
+  const id = await employee();
+  const refused = await standard(id);
+  assert.deepEqual([refused.status, refused.code, (await rows(id)).length], [503, 'STANDARD_TAX_UNAVAILABLE', 0]);
+  assert.equal((await (await GET(new Request(`http://local.test/api?userId=${id}`))).json()).ok, true);
+  assert.equal((await manual(id)).setting.revision, 1);
+  const shape = async () => (await admin.query(`select p.oid::regprocedure::text name, md5(p.prosrc) body, p.proacl::text acl from pg_proc p where pronamespace='public'::regnamespace
+    union all select conrelid::regclass || conname, pg_get_constraintdef(oid), null from pg_constraint where connamespace='public'::regnamespace
+    union all select relname, relacl::text, relrowsecurity::text from pg_class where relnamespace='public'::regnamespace
+    union all select tgname, pg_get_triggerdef(oid), null from pg_trigger where not tgisinternal order by 1`)).rows;
+  const old = await shape(), saved = await rows(id);
+  await admin.query(FIRST_PROFILE);
+  const added = (await shape()).filter((item) => !old.some((before) => JSON.stringify(before) === JSON.stringify(item)));
+  assert.equal((await shape()).length, old.length + 1);
+  assert.deepEqual(added.map((item) => [item.name.split('(')[0], item.acl]), [['payroll_create_standard_tax_setting_v1', '{baba_test=X/baba_test,service_role=X/baba_test}']]);
+  assert.deepEqual(await rows(id), saved);
+});
 
 const confirmed = { residentConfirmed: true, contractTermConfirmed: true, employeeBearsConfirmed: true, insurance: 'not_enrolled', dependentCount: 0, accountingName: 'Nguyễn Văn Kiểm Thử' };
 const send = async (body) => { const r = await POST(new Request('http://local.test/api', { method: 'POST', body: JSON.stringify(body) })); return { status: r.status, ...(await r.json()) }; };
@@ -103,7 +127,8 @@ test('confirmed new employee: the first profile starts in the contract month and
   const saved = await standard(id);
   assert.deepEqual([saved.status, saved.created, saved.setting.effectiveMonth, saved.setting.revision, saved.setting.createdBy], [201, true, '2026-12-01', 1, 1]);
   assert.match(saved.setting.note, /세무 거주자 · 근로계약 3개월 이상 · 세금 직원 부담 · 보험 현재 미가입 · 부양가족 0명/);
-  assert.deepEqual(calls, ['select users', 'select payroll_contract_versions', 'select payroll_insurance_setting_versions', 'select payroll_accounting_confirmations', 'insert payroll_tax_setting_versions']);
+  assert.equal(saved.setting.note, standardTaxNote(confirmed), 'the DB writes the note the screens compare with');
+  assert.deepEqual(calls, ['rpc payroll_create_standard_tax_setting_v1']);
   const twin = await employee();
   const byHand = await manual(twin, { dependentCount: 0, burdenMode: 'employee_deducted', accountingName: confirmed.accountingName, insuranceDeductionMode: 'payroll' });
   for (const pay of [0, 8_000_000, 15_500_000, 15_500_010, 30_000_000, 120_000_000]) {
@@ -148,10 +173,12 @@ test('leavers, rehires, changed contracts, owners and employees without a contra
     [{ active: false, left: '2026-12-22' }], [{ left: '2027-01-31' }], [{ role: 'owner' }], [{ role: 'master' }], [{ hire: null }],
     [{ hire: '2026-12-28' }], // rehired in the contract month: the stored contract belongs to the earlier employment
     [{ hire: '2027-01-05', contracts: [['fixed_monthly', '2026-12-01', null]] }],
+    [{ rehired: true, contracts: [['fixed_monthly', '2026-12-01', null]] }],
     [{ system: true }, 'USER_NOT_FOUND'],
   ];
   for (const [setup, code = 'STANDARD_TAX_MANUAL_REQUIRED'] of cases) {
     const id = await employee(setup);
+    if (setup.rehired) await admin.query("insert into public.employee_level_audit_logs(user_id,action) values($1,'level_reset_on_rehire')", [id]);
     assert.equal((await standard(id)).code, code, JSON.stringify(setup));
     assert.equal((await rows(id)).length, 0);
   }
@@ -194,7 +221,7 @@ test('a manual save and the automatic one at the same time: the manual values al
   // automatic first (uncommitted): the manual save waits, then becomes the next version as today
   const second = await employee();
   await writer.query('begin');
-  await writer.query("insert into public.payroll_tax_setting_versions(user_id,effective_month,tax_mode,dependent_count,burden_mode,accounting_name,insurance_deduction_mode,revision,created_by) values($1,'2026-12-01','resident_progressive',0,'employee_deducted','Auto','payroll',1,1)", [second]);
+  await writer.query("select public.payroll_create_standard_tax_setting_v1($1,true,true,true,false,0,'Auto',1)", [second]);
   const byHand = manual(second); await waiting(); await writer.query('commit');
   assert.equal((await byHand).setting.revision, 2);
   assert.deepEqual((await rows(second)).map((r) => r.accounting_name), ['Auto', 'Manual']);
@@ -209,8 +236,20 @@ test('permissions: only owner/master, the actor comes from the session, and stor
   actor = { id: 1, role: 'owner' };
   const saved = await standard(id, { effectiveMonth: '2020-01', taxMode: 'not_applicable' }, { actorUserId: 9, createdBy: 9, effectiveMonth: '2020-01', revision: 7 });
   assert.deepEqual([saved.setting.createdBy, saved.setting.effectiveMonth, saved.setting.taxMode, saved.setting.revision], [1, '2026-12-01', 'resident_progressive', 1]);
+  const rpcSql = "select public.payroll_create_standard_tax_setting_v1($1,true,true,true,false,0,'A',$2)";
+  // the DB checks the actor again: a forged or inactive actor is refused inside the function
+  await admin.query("insert into public.users(id,username,role,is_active) values(8,'off','owner',false),(9,'staff','staff',true),(10,'master','master',true)");
+  const other = await employee();
+  for (const forged of [8, 9, 12345, null]) assert.equal((await run(rpcSql, [other, forged])).error.code, '42501');
+  for (const args of ['null,true,true,false,0', 'true,false,true,false,0', 'true,true,null,false,0', 'true,true,true,null,0', 'true,true,true,false,null', 'true,true,true,false,1001']) {
+    assert.match((await run(`select public.payroll_create_standard_tax_setting_v1(${other},${args},'A',1)`)).error.message, /STANDARD_TAX_NOT_CONFIRMED/);
+  }
+  for (const name of ["' '", 'null', "repeat('a',201)"]) assert.match((await run(`select public.payroll_create_standard_tax_setting_v1(${other},true,true,true,false,0,${name},1)`)).error.message, /STANDARD_TAX_NOT_CONFIRMED/);
+  assert.equal((await rows(other)).length, 0);
+  assert.equal((await run(rpcSql, [other, 10])).data[0].payroll_create_standard_tax_setting_v1.status, 'created');
   for (const role of ['anon', 'authenticated']) {
     const client = await cluster.connect(role);
+    await assert.rejects(client.query(rpcSql, [id, 1]), /permission denied for function/);
     await assert.rejects(client.query("insert into public.payroll_tax_setting_versions(user_id,effective_month,tax_mode,revision,created_by) values($1,'2026-12-01','not_applicable',9,1)", [id]), /permission denied/);
   }
   for (const sql of ['update public.payroll_tax_setting_versions set dependent_count=9', 'delete from public.payroll_tax_setting_versions']) {
@@ -227,7 +266,10 @@ test('paid or accounting-confirmed months refuse the profile and keep payments a
   for (const id of [paid, confirmedId]) {
     assert.deepEqual([(await standard(id)).code, (await rows(id)).length], ['PAYROLL_TAX_SETTING_LOCKED_FOR_PAID_EMPLOYEE', 0]);
   }
+  // a request that was saved before the month was paid is still reported as saved
   assert.equal((await standard(revoked)).status, 201);
+  await admin.query("insert into public.payroll_employee_payments values(5,$1,'paid','{}',1,0,0)", [revoked]); before.push(...(await admin.query('select * from public.payroll_employee_payments where user_id=$1', [revoked])).rows);
+  assert.deepEqual([(await standard(revoked)).created, (await rows(revoked)).length], [false, 1]);
   assert.deepEqual((await admin.query('select * from public.payroll_employee_payments')).rows, before);
 });
 

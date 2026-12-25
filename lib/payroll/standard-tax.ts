@@ -100,6 +100,10 @@ const MESSAGES: Record<string, { ko: string; vi: string }> = {
     ko: "퇴사·재입사·계약 변경 이력이 있거나 표준 대상이 아니어서 자동 등록하지 않았습니다. TNCN 설정에서 직접 확인해주세요.",
     vi: "Có lịch sử nghỉ việc, vào làm lại, đổi hợp đồng hoặc không thuộc diện tiêu chuẩn nên không tự đăng ký. Vui lòng kiểm tra trực tiếp trong cài đặt TNCN.",
   },
+  STANDARD_TAX_UNAVAILABLE: {
+    ko: "TNCN 자동 등록 기능이 아직 준비되지 않아 등록하지 않았습니다(미확정). 직원 상세의 TNCN에서 직접 입력할 수 있습니다.",
+    vi: "Chức năng tự đăng ký TNCN chưa sẵn sàng nên chưa đăng ký (chưa xác định). Có thể nhập trực tiếp trong mục TNCN của nhân viên.",
+  },
   STANDARD_TAX_INSURANCE_MISMATCH: {
     ko: "확인한 보험 상태가 등록된 보험 설정과 다릅니다. 보험 설정을 먼저 확인해주세요.",
     vi: "Tình trạng bảo hiểm đã xác nhận khác với cài đặt bảo hiểm đã lưu. Vui lòng kiểm tra bảo hiểm trước.",
