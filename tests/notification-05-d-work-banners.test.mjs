@@ -454,7 +454,7 @@ test("attendance groups unique server reviews across months and drops stale or p
   }
 });
 
-test("payroll banner filters paid and resolved candidates, opens the review card, and rejects older months", options, async () => {
+test("payroll banner filters paid and resolved candidates, opens the shared review window, and rejects older months", options, async () => {
   const fixture = await maintenanceFixture("app/(protected)/admin/payroll/page.tsx", {
     ...stubs,
     "@/components/employee/EmployeeNameWithLevel": "exports.EmployeeLevelDisabledBadgeScope=({children})=>children;",
@@ -496,7 +496,14 @@ test("payroll banner filters paid and resolved candidates, opens the review card
       assert.equal(await banner.getByText("Paid Employee").count(), 0);
       await verifyLayout(page, banner, `extra-work-${lang}-${width}`);
       await banner.getByRole("button", { name: /Fixture Employee/ }).click();
-      await page.waitForFunction(() => document.activeElement?.id === "payroll-extra-work-41");
+      // 11-B2: the window reads this employee's records only. Both are settled meanwhile, so the month is read once more on closing.
+      const extraWork = "/api/admin/payroll/part-time-extra-work?attendanceIds=1,2";
+      await page.getByRole("dialog").waitFor();
+      await answer(page, extraWork, { ok: true, reviews: [] });
+      await page.getByRole("dialog").getByText(lang === "ko" ? /^2건은/ : /^2 mục/).waitFor();
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      await answer(page, endpoint + month, overview);
       const review = page.locator('[data-work-banner="pending"]').filter({
         hasText: lang === "ko" ? "급여 검토 필요" : "Cần kiểm tra lương",
       });
@@ -514,10 +521,10 @@ test("payroll banner filters paid and resolved candidates, opens the review card
       assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 1);
       assert.equal(await review.getByText("Paid Employee").count(), 0);
       await verifyLayout(page, review, `payroll-review-${lang}-${width}`);
-      assert.equal(await page.evaluate(() => window.qa.requests.length), 1);
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 3);
       const next = page.getByRole("button", { name: lang === "ko" ? "다음 달" : "Tháng sau" });
       await next.click();
-      await page.waitForFunction(() => window.qa.requests.length === 2);
+      await page.waitForFunction(() => window.qa.requests.length === 4);
       await next.click();
       await answer(page, endpoint + "2027-02", { ...overview, month: "2027-02", employees: [] });
       await answer(page, endpoint + "2027-01", { ...overview, month: "2027-01" });

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
-import { extraWorkReviewText } from '../lib/text/notifications.ts';
+import { extraWorkDialogText as extraWorkReviewText } from '../lib/text/extra-work-review.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const API = '/api/admin/payroll/part-time-extra-work';
@@ -46,7 +46,10 @@ async function open(page, { lang = 'ko', width = 390, items, reviews }) {
 }
 const urls = (page, method = 'GET') => page.evaluate(([part, method]) => window.qa.requests.filter(r => r.url.includes(part) && (r.init?.method ?? 'GET') === method)
   .map(r => (method === 'GET' ? r.url : JSON.parse(r.init.body))), [API, method]);
-const panel = (page, id) => page.locator(`[data-notification-id="${id}"] [data-extra-work-review]`);
+// 11-B2: the cards of one month are one card with the employees; the decision is made in the shared window.
+const panel = (page) => page.locator('[data-extra-work-review]');
+const row = (page, subject) => page.locator(`[data-extra-work-row="${subject}"]`);
+const openWindow = async (page) => { await panel(page).getByRole('button', { name: /^QA · / }).click(); await page.locator('[data-extra-work-row]').first().waitFor(); };
 const detail = (page, id) => page.locator(`[data-notification-id="${id}"] [data-notification-detail]`).innerText();
 
 test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflow, one read for all cards', options, async () => {
@@ -64,21 +67,25 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
       const t = extraWorkReviewText[lang];
       await open(page, { lang, width, items: [card(1, 11), card(2, 12), card(3, 13), card(4, 14, { status: 'resolved' }), pos(5)],
         reviews: [review(11), review(12, { status: 'stale', decisionId: 7, previousDecision: 'approved', candidateMinutes: 90, candidateAmount: 1052500 }), review(13, { paid: true })] });
-      await panel(page, 2).getByRole('button').first().waitFor();
-      const text = (await panel(page, 1).innerText()).replaceAll('.', ',');
-      for (const part of [t.actual, '18:00–00:45', t.duration(405), t.contract, '18:00–00:00', t.duration(360), t.candidate, t.duration(45), t.amount, '26,250', t.approve, t.reject]) {
-        assert.ok(text.includes(part), `${lang} ${part}: ${text}`);
-      }
-      assert.ok((await panel(page, 2).innerText()).includes(t.previous.approved));
-      assert.equal(await panel(page, 3).getByRole('button').count(), 0, 'paid: no decision');
-      assert.ok((await panel(page, 3).innerText()).includes(t.paid));
+      await panel(page).getByRole('button', { name: `QA · ${t.pending} 2 · ${t.stale} 1`, exact: true }).waitFor();
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(), lang === 'ko' ? '급여 - 추가근무 검토' : 'Lương - Duyệt làm thêm giờ');
-      assert.equal(await detail(page, 1), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22' : 'Nguyễn Thị Thanh Hằng · 22/12/2026');
+      assert.equal(await detail(page, 1), lang === 'ko' ? '2026-12 · 3건' : '2026-12 · 3 mục');
+      assert.deepEqual([await page.locator('[data-notification-id="2"]').count(), await page.locator('[data-notification-id="4"]').count()], [0, 1], 'resolved cards stay apart');
+      assert.equal(await detail(page, 4), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22 · 45분' : 'Nguyễn Thị Thanh Hằng · 22/12/2026 · 45 phút');
       assert.equal(await detail(page, 5), lang === 'ko' ? '영업일 26-12-22\nBia Tiger · 4 lon 부족 · 외 1개'
         : 'Ngày KD 22/12/2026\nBia Tiger · thiếu 4 lon · và 1 mặt hàng khác');
-      const [left, right] = await panel(page, 1).getByRole('button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
-      for (const key of ['width', 'height', 'top']) assert.ok(Math.abs(left[key] - right[key]) < 0.5, `${lang} ${width} ${key}`);
-      assert.ok(left.height >= 44);
+      await page.screenshot({ path: `${shots}/${lang}-${width}-list.png`, fullPage: true });
+      await openWindow(page);
+      const text = `${await page.locator('[data-extra-work-summary]').innerText()} ${await row(page, 11).innerText()}`.replaceAll('.', ',');
+      for (const part of [t.actual, '18:00–00:45', t.duration(405), t.contractTime, '18:00–00:00', t.duration(360), t.duration(45), t.expected, '26,250', t.approve, t.reject]) {
+        assert.ok(text.includes(part), `${lang} ${part}: ${text}`);
+      }
+      assert.ok((await row(page, 12).innerText()).includes(t.previous.approved));
+      assert.equal(await row(page, 13).getByRole('button').count() + await row(page, 13).getByRole('checkbox').count(), 0, 'paid: no decision');
+      assert.ok((await row(page, 13).innerText()).includes(t.paid));
+      const [left, right] = await row(page, 11).getByRole('button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+      for (const key of ['height', 'top']) assert.ok(Math.abs(left[key] - right[key]) < 0.5, `${lang} ${width} ${key}`);
+      assert.ok(left.height >= 36);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${lang} ${width} overflow`);
       assert.deepEqual(await urls(page), [`${API}?attendanceIds=11,12,13`]);
       await page.screenshot({ path: `${shots}/${lang}-${width}.png`, fullPage: true });
@@ -94,40 +101,42 @@ test('decide once with the seen values; success only after the answer; refusal, 
   const { page } = fixture; const t = extraWorkReviewText.ko;
   try {
     await open(page, { items: [card(1, 11), card(2, 12)], reviews: [review(11), review(12, { status: 'stale', decisionId: 7, previousDecision: 'rejected' })] });
-    await panel(page, 1).getByRole('button', { name: t.approve }).evaluate(n => { n.click(); n.click(); });
+    await openWindow(page);
+    const act = (subject, name) => row(page, subject).getByRole('button', { name: new RegExp(`${name}$`) });
+    await act(11, t.approve).evaluate(n => { n.click(); n.click(); });
     assert.deepEqual(await urls(page, 'POST'), [{ month: '2026-12', attendanceRecordId: 11, decision: 'approved', sourceHash: 'a'.repeat(64), expected: { decisionId: null } }]);
-    assert.equal(await panel(page, 2).getByRole('button', { name: t.reject }).isDisabled(), true);
-    assert.equal(await page.getByText(t.saved).count(), 0);
+    assert.equal(await act(12, t.reject).isDisabled(), true);
+    assert.equal(await page.getByText(t.decided.approved).count(), 0);
     await reply(page, API, { ok: true, decision: {} }, { method: 'POST' });
-    await page.getByText(t.saved).waitFor();
-    await reply(page, API, { ok: true, reviews: [review(12, { status: 'stale', decisionId: 7, previousDecision: 'rejected' })] });
-    await panel(page, 2).getByRole('button', { name: t.reject }).click();
+    await row(page, 11).getByText(t.decided.approved).waitFor();
+    await act(12, t.reject).click();
     assert.deepEqual((await urls(page, 'POST'))[1].expected, { decisionId: 7 });
     // Another administrator or a corrected record: the new values, a new choice.
     await reply(page, API, { ok: false, code: 'PAYROLL_EXTRA_WORK_STALE' }, { method: 'POST', status: 409 });
-    await reply(page, API, { ok: true, reviews: [review(12, { candidateMinutes: 55 })] });
-    await panel(page, 2).getByText(t.changed).waitFor();
-    assert.ok((await panel(page, 2).innerText()).includes('55분'));
+    await reply(page, API, { ok: true, reviews: [review(11, { status: 'approved', decisionId: 8 }), review(12, { candidateMinutes: 55 })] });
+    await row(page, 12).getByText(t.changed).waitFor();
+    assert.ok((await row(page, 12).innerText()).includes('55분'));
     assert.equal((await urls(page, 'POST')).length, 2, 'no automatic second decision');
 
     for (const [body, answer, message] of [[null, { fail: true }, t.unknown], [{ ok: false, code: 'PAYROLL_EXTRA_WORK_DECISION_FAILED' }, { status: 500 }, t.unknown],
       [{ ok: false, code: 'PAYROLL_EXTRA_WORK_UNAVAILABLE' }, { status: 503 }, t.unavailable], [{ ok: false, code: 'PAYROLL_EMPLOYEE_ALREADY_PAID' }, { status: 409 }, t.paid],
       [{ ok: false, code: 'FORBIDDEN' }, { status: 403 }, t.forbidden]]) {
       await open(page, { items: [card(1, 11)], reviews: [review(11)] });
-      await panel(page, 1).getByRole('button', { name: t.approve }).click();
+      await openWindow(page);
+      await act(11, t.approve).click();
       await reply(page, API, body, { method: 'POST', ...answer });
       await reply(page, API, { ok: true, reviews: [review(11)] });
-      await panel(page, 1).getByText(message).waitFor();
-      assert.deepEqual([await page.getByText(t.saved).count(), await panel(page, 1).getByRole('button').count(),
+      await row(page, 11).getByText(message).waitFor();
+      assert.deepEqual([await page.getByText(t.decided.approved).count(), await row(page, 11).getByRole('button').count(),
         await page.locator('[data-notification-id="1"]').getAttribute('data-status')], [0, 2, 'open']);
     }
     await open(page, { items: [card(1, 11)] });
     await reply(page, API, { ok: false }, { status: 500 });
-    await panel(page, 1).getByText(t.loadFailed).waitFor();
-    assert.equal(await panel(page, 1).getByRole('button', { name: t.approve }).count(), 0);
-    await panel(page, 1).getByRole('button', { name: t.retry }).click();
+    await panel(page).getByText(t.loadFailed).waitFor();
+    assert.equal(await panel(page).getByRole('button', { name: /^QA/ }).count(), 0);
+    await panel(page).getByRole('button', { name: t.retry }).click();
     await reply(page, API, { ok: true, reviews: [] });
-    await panel(page, 1).getByText(t.nothing).waitFor();
-    assert.equal(await panel(page, 1).getByRole('button').count(), 0);
+    await panel(page).getByText(t.nothing).waitFor();
+    assert.equal(await panel(page).getByRole('button').count(), 0);
   } finally { await fixture.close(); }
 });

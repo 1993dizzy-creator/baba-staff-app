@@ -6,7 +6,9 @@ import Link from "next/link";
 import Container from "@/components/Container";
 import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import LoadingState from "@/components/LoadingState";
-import { CompensationCard, CombinedPartTotal, payrollExtraWorkAnchorId, payrollReviewAnchorId } from "@/components/payroll/CompensationCard";
+import { CompensationCard, CombinedPartTotal, payrollReviewAnchorId } from "@/components/payroll/CompensationCard";
+import { ExtraWorkEmployeeList } from "@/components/payroll/ExtraWorkEmployeeList";
+import ExtraWorkReviewDialog from "@/components/payroll/ExtraWorkReviewDialog";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
@@ -19,6 +21,7 @@ import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import { sortPayrollEmployeesByHeaderAmount } from "@/lib/payroll/payroll-page-display";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
 import type { PayrollOverviewProjectedSummary } from "@/lib/payroll/overview-projection";
+import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { payrollCostTableText, payrollOverviewText } from "@/lib/text/payroll-overview";
 import { attendanceText } from "@/lib/text";
 import { PayrollDashboardFilters, PayrollDashboardSummary } from "@/components/payroll/PayrollDashboardSummary";
@@ -166,15 +169,17 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     });
     return () => cancelAnimationFrame(frame);
   }, [workTarget, view, currentView, monthWrites, overviewUnreliable]);
-  function openEmployeeWork(userId: number, kind: "review" | "extraWork") {
+  // 11-B2: the window keeps the records it was opened with; its own writes make the page's month data old meanwhile.
+  const [extraWorkTarget, setExtraWorkTarget] = useState<{ view: typeof view; userId: number; name: string; ids: number[] } | null>(null);
+  function openEmployeeReview(userId: number) {
     if (!currentView() || overviewUnreliable) return;
     const employee = overview.employees.find(row => row.userId === userId);
     if (!employee) return;
-    if (kind === "extraWork" || !matchesPayrollDashboardFilter(employee, filter)) setFilter("all");
+    if (!matchesPayrollDashboardFilter(employee, filter)) setFilter("all");
     setExpandedParts(parts => new Set([...parts, getPartKey(employee.part)]));
     setExpandedUserId(employee.userId);
     setWorkTarget({
-      id: kind === "review" ? payrollReviewAnchorId(userId) : payrollExtraWorkAnchorId(userId),
+      id: payrollReviewAnchorId(userId),
       view,
       request: requestSeqRef.current,
       revision: monthWrites().revision,
@@ -194,14 +199,18 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       }
       if (candidates.size === 0) return [];
       const stale = [...candidates.values()].filter(status => status === "stale").length;
-      return [{ employee, pending: candidates.size - stale, stale }];
+      return [{ employee, ids: [...candidates.keys()], pending: candidates.size - stale, stale }];
     });
   }, [overview, overviewUnreliable]);
   const extraWorkPending = extraWorkReviews.reduce((total, row) => total + row.pending, 0);
   const extraWorkStale = extraWorkReviews.reduce((total, row) => total + row.stale, 0);
-  const extraWorkSummary = (pending: number, stale: number) => vi
-    ? `Chưa duyệt ${pending} · Cần duyệt lại ${stale}`
-    : `미검토 ${pending}건 · 재검토 ${stale}건`;
+  const extraWorkCounts = extraWorkDialogText[lang];
+  const extraWorkSummary = [[extraWorkCounts.pending, extraWorkPending] as const, [extraWorkCounts.stale, extraWorkStale] as const]
+    .filter(([, count]) => count > 0).map(([label, count]) => vi ? `${label} ${count}` : `${label} ${count}건`).join(" · ");
+  function openExtraWork(key: string) {
+    const row = extraWorkReviews.find(({ employee }) => String(employee.userId) === key);
+    if (row && currentView()) setExtraWorkTarget({ view, userId: row.employee.userId, name: row.employee.name, ids: row.ids });
+  }
   const reviewTitle = vi ? "Cần kiểm tra lương" : "급여 검토 필요";
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
   const reviewPeople = (count: number) => vi ? `${count} người` : `${count}명`;
@@ -230,7 +239,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
             </li>;
           })}</ul>}
           <div data-work-detail="actions">
-            <button type="button" aria-label={`${employee.name} · ${reviewCardLabel}`} onClick={() => openEmployeeWork(employee.userId, "review")}>
+            <button type="button" aria-label={`${employee.name} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>
               {reviewCardLabel}
             </button>
           </div>
@@ -270,15 +279,9 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       extraWorkReviews.length > 0 && { id: "extra-work", kind: "pending",
         title: vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요",
         count: extraWorkPending + extraWorkStale,
-        description: `${month} · ${extraWorkSummary(extraWorkPending, extraWorkStale)}`,
-        details: <ul data-work-detail="list">{extraWorkReviews.map(({ employee, pending, stale }) =>
-          <li key={employee.userId} data-work-detail="actions">
-            <button type="button" aria-label={`${employee.name} · ${extraWorkSummary(pending, stale)} →`}
-              onClick={() => openEmployeeWork(employee.userId, "extraWork")}>
-              <span data-work-detail="heading"><strong>{employee.name}</strong><span data-work-detail="meta">{extraWorkSummary(pending, stale)} →</span></span>
-            </button>
-          </li>
-        )}</ul>,
+        description: `${month} · ${extraWorkSummary}`,
+        details: <ExtraWorkEmployeeList lang={l} onOpen={openExtraWork}
+          rows={extraWorkReviews.map(({ employee, pending, stale }) => ({ key: String(employee.userId), name: employee.name, pending, stale }))} />,
       },
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
@@ -290,6 +293,9 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         description: `${month} · ${vi ? "Lương trước khấu trừ vẫn được tính. Số thuế chưa xác định, không phải 0₫." : "공제 전 급여 산정은 정상입니다. 세액은 0원이 아니라 미확정입니다."}`,
         details: reviewDetails(reviewWork.accountingRows, reviewWork.commonTax) },
     ]} />
+    {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} month={month}
+      ids={extraWorkTarget.ids} request={requestWrite} isCurrent={currentView}
+      onClose={({ savedIds, unsettled }) => { setExtraWorkTarget(null); if (savedIds.length > 0 || unsettled) void refresh(); }} />}
     <section style={styles.overviewSection} aria-busy={loading}>
       {workFreshness === "refresh" && !loading && !error && <div role="status" style={styles.refreshing}>
         {vi ? "Cần tải lại dữ liệu để kiểm tra lương." : "급여 검토 업무를 확인하려면 최신 자료를 다시 조회해 주세요."}{" "}

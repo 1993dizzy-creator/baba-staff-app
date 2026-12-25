@@ -112,7 +112,12 @@ export function useDirectReviews<T>(source: ReviewSource<T>, items: Notification
   }, [source, lang, load]);
 
   const reload = useCallback(() => { if (keyRef.current && !busyRef.current) void load(); }, [load]);
-  return { loaded, loading, busyId, message, savedIds, run, reload };
+  /** 11-B2: decisions saved in a window of their own. `reread`: some of them were refused or not confirmed. */
+  const settle = useCallback((itemIds: readonly number[], reread: boolean) => {
+    if (itemIds.length) setSavedIds((current) => new Set([...current, ...itemIds]));
+    if (reread) reload();
+  }, [reload]);
+  return { loaded, loading, busyId, message, savedIds, run, reload, settle };
 }
 
 export function AttendanceReviewPanel({ item, lang, state }: {

@@ -12,6 +12,9 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RECORDS = 100;
 
 export type { ExtraWorkReview };
+export type ExtraWorkRequest = (url: string, init: RequestInit) => Promise<Response>;
+/** `code`: the server's reason of a refusal, so a series can tell a changed record from a reason to stop. */
+export type ExtraWorkOutcome = Exclude<ReviewOutcome, { kind: "refused" }> | { kind: "refused"; message: string | null; code: string | null };
 /** `asked`: a card outside it was not read (unknown); a card inside it without a review has nothing left to decide. */
 export type ExtraWorkReviews = { asked: ReadonlySet<number>; reviews: Map<number, ExtraWorkReview> };
 
@@ -38,10 +41,11 @@ export async function readExtraWorkReviews(subjects: number[]): Promise<ExtraWor
 }
 
 /** The hash and the active decision shown on the card go along: the server refuses when either has changed. */
-export async function decideExtraWork(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi"): Promise<ReviewOutcome> {
+export async function decideExtraWork(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi",
+  request: ExtraWorkRequest = attendanceFetch): Promise<ExtraWorkOutcome> {
   const t = extraWorkReviewText[lang];
   try {
-    const response = await attendanceFetch(API, {
+    const response = await request(API, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       body: JSON.stringify({ month: review.month, attendanceRecordId: review.attendanceRecordId, decision,
         sourceHash: review.sourceHash, expected: { decisionId: review.decisionId } }),
@@ -49,13 +53,14 @@ export async function decideExtraWork(review: ExtraWorkReview, decision: "approv
     const json = await response.json();
     if (response.ok && json?.ok === true) return { kind: "saved" };
     // These answers prove that nothing was saved; any other failure may have saved it.
-    switch (json?.ok === false ? json.code : null) {
-      case "PAYROLL_EXTRA_WORK_STALE": return { kind: "refused", message: t.changed };
-      case "PAYROLL_EXTRA_WORK_UNAVAILABLE": return { kind: "refused", message: t.unavailable };
-      case "PAYROLL_EMPLOYEE_ALREADY_PAID": return { kind: "refused", message: t.paid };
-      case "FORBIDDEN": return { kind: "refused", message: t.forbidden };
+    const code = json?.ok === false && typeof json.code === "string" ? json.code : null;
+    switch (code) {
+      case "PAYROLL_EXTRA_WORK_STALE": return { kind: "refused", message: t.changed, code };
+      case "PAYROLL_EXTRA_WORK_UNAVAILABLE": return { kind: "refused", message: t.unavailable, code };
+      case "PAYROLL_EMPLOYEE_ALREADY_PAID": return { kind: "refused", message: t.paid, code };
+      case "FORBIDDEN": return { kind: "refused", message: t.forbidden, code };
     }
-    return response.status >= 400 && response.status < 500 && json?.ok === false ? { kind: "refused", message: null } : { kind: "unknown" };
+    return response.status >= 400 && response.status < 500 && json?.ok === false ? { kind: "refused", message: null, code } : { kind: "unknown" };
   } catch {
     return { kind: "unknown" };
   }

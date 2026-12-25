@@ -1,18 +1,20 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
 import { NotificationDetailDialog } from "@/components/notifications/NotificationDetailDialog";
-import { ExtraWorkReviewPanel, useExtraWorkReviews } from "@/components/notifications/ExtraWorkReviewPanel";
+import { ExtraWorkReviewPanel, useExtraWorkReviews, type ExtraWorkGroup } from "@/components/notifications/ExtraWorkReviewPanel";
+import ExtraWorkReviewDialog, { type ExtraWorkDialogResult } from "@/components/payroll/ExtraWorkReviewDialog";
 import PushWorkIcon from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
 import { notificationDetailText, notificationHubText, notificationText } from "@/lib/text/notifications";
+import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { notificationCardText } from "@/lib/notifications/card";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
@@ -171,8 +173,15 @@ function NotificationHistory() {
   const summary = useSyncExternalStore(subscribeNotificationSummary, getNotificationSummary, getServerNotificationSummary);
 
   const [selected, setSelected] = useState<{ userKey: string | null; item: NotificationItem } | null>(null);
+  const [extraWorkGroup, setExtraWorkGroup] = useState<ExtraWorkGroup | null>(null);
   const [notice, setNotice] = useState("");
   const extraWork = useExtraWorkReviews(items, summary.tick, lang);
+  // 11-B2: the open extra-work notifications of one payroll month (their link) share one card, at the newest one's place.
+  const extraWorkGroups = useMemo(() => {
+    const groups = new Map<string, NotificationItem[]>();
+    for (const item of items) if (extraWorkSubject(item) !== null) groups.set(item.href ?? "", [...(groups.get(item.href ?? "") ?? []), item]);
+    return groups;
+  }, [items]);
 
   useEffect(() => {
     mounted.current = true;
@@ -194,6 +203,7 @@ function NotificationHistory() {
   /** Denied (logged out / permission changed): never keep showing earlier notifications. */
   const deny = useCallback(() => {
     setSelected(null);
+    setExtraWorkGroup(null);
     setItems([]);
     setNextBeforeId(null);
     setRefreshing(false);
@@ -257,14 +267,14 @@ function NotificationHistory() {
   useEffect(() => {
     if (summary.tick === lastTickRef.current) return;
     lastTickRef.current = summary.tick;
-    if (summary.userKey !== userKeyRef.current) { setSelected(null); setItems([]); void loadFirst(filter); return; }
+    if (summary.userKey !== userKeyRef.current) { setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); return; }
     void reloadLoaded(filter);
   }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded]);
 
   useEffect(() => {
     // Another user on this device: never show the previous user's list.
     const onUser = () => {
-      if (readCachedUserKey() !== userKeyRef.current) { setSelected(null); setItems([]); void loadFirst(filter); }
+      if (readCachedUserKey() !== userKeyRef.current) { setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); }
     };
     window.addEventListener("baba_user_updated", onUser);
     window.addEventListener("storage", onUser);
@@ -334,6 +344,13 @@ function NotificationHistory() {
     setSelected({ userKey: readCachedUserKey(), item });
   }
 
+  /** Saved cards leave at once; the window itself asks for the badge and the list (the server's own resolution). */
+  function closeExtraWork({ savedIds, unsettled }: ExtraWorkDialogResult) {
+    setExtraWorkGroup(null);
+    const saved = new Set(savedIds);
+    extraWork.settle(items.filter((item) => saved.has(extraWorkSubject(item) ?? 0)).map((item) => item.id), unsettled);
+  }
+
   /** The server recorded the confirmation: this card is handled now; the list and the badge are then read again. */
   function onConfirmed(id: number, check: NotificationItem["check"]) {
     setSelected(null);
@@ -398,12 +415,15 @@ function NotificationHistory() {
             const detail = opensDetail(item);
             const canOpen = detail || isSafeInternalHref(item.href);
             const resolved = item.status === "resolved";
-            const extraWorkCard = extraWorkSubject(item) !== null;
+            const extraWorkItems = extraWorkSubject(item) !== null ? extraWorkGroups.get(item.href ?? "") : undefined;
+            if (extraWorkItems && extraWorkItems[0].id !== item.id) return null;
+            const month = extraWorkItems ? /[?&]month=(\d{4}-\d{2})(?:&|$)/.exec(item.href ?? "")?.[1] : undefined;
+            const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].count(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
-              <li key={item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
-                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkCard ? styles.cardDirect : null), ...(detail ? styles.cardDetail : null) }}
+              <li key={extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
+                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(detail ? styles.cardDetail : null) }}
                 onClick={detail ? (event) => { if (!(event.target as Element).closest("button")) openDetail(item); } : undefined}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
@@ -418,9 +438,9 @@ function NotificationHistory() {
                     </div>
                     <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
                   </div>
-                  {card.detail ? <div data-notification-detail style={styles.detail}>{card.emphasis
+                  {summaryLine ? <div data-notification-detail style={styles.detail}>{card.emphasis && card.detail
                     ? <>{card.detail.slice(0, card.emphasis[0])}<strong data-emphasis style={styles.emphasis}>{card.detail.slice(...card.emphasis)}</strong>{card.detail.slice(card.emphasis[1])}</>
-                    : card.detail}</div> : null}
+                    : summaryLine}</div> : null}
                 </div>
                 {canOpen ? (
                   <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail ? card.label : title}`}
@@ -430,7 +450,7 @@ function NotificationHistory() {
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
-                {extraWorkCard ? <ExtraWorkReviewPanel item={item} lang={lang} state={extraWork} /> : null}
+                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} lang={lang} more={nextBeforeId !== null} state={extraWork} onOpen={setExtraWorkGroup} /> : null}
               </li>
             );
           })}
@@ -443,6 +463,8 @@ function NotificationHistory() {
         </button>
       ) : null}
 
+      {extraWorkGroup ? <ExtraWorkReviewDialog key={extraWorkGroup.key} lang={lang} name={extraWorkGroup.name} month={extraWorkGroup.month}
+        ids={extraWorkGroup.reviews.map((review) => review.attendanceRecordId)} initial={extraWorkGroup.reviews} onClose={closeExtraWork} /> : null}
       {selected ? <NotificationDetailDialog key={selected.item.id} lang={lang} tick={summary.tick} userKey={selected.userKey}
         item={reviewSubject(selected.item) !== null ? selected.item : items.find((item) => item.id === selected.item.id) ?? selected.item}
         onClose={() => setSelected(null)} onConfirmed={onConfirmed} /> : null}

@@ -296,3 +296,41 @@ test('a database without the migration: attendance alerts keep their sweep', asy
   assert.equal((await work.sweepWorkNotifications({ deadlineMs: Date.now() + 40_000, force: true, types: [TYPE] })).status, 'unavailable');
   assert.equal(asked.length, 3, 'nothing is asked for the missing type alone');
 });
+
+test('11-B2: twenty records of one employee, decided one after another with the values of one read', async () => {
+  const s = await setup();
+  // The contract hours change half way: each day keeps the hours in force on that day.
+  const change = await s.before(9);
+  await s.db.query('update public.employee_work_schedule_versions set effective_to=$1 where user_id=301', [change]);
+  await s.db.query(`insert into public.employee_work_schedule_versions(id,user_id,start_time,end_time,effective_from) values(9301,301,'18:00','22:30',$1)`, [change]);
+  const ids = [];
+  for (let n = 0; n < 20; n += 1) ids.push(await s.add(301, 45, await s.before(n)));
+  const noticed = []; for (const id of ids) if ((await s.sync(id)).status === 'created') noticed.push(id);
+  assert.ok(noticed.length > 0);
+  s.api.hooks.queries.length = 0;
+  const { reviews } = await s.api.get(`attendanceIds=${ids.join(',')}`);
+  const months = new Set(reviews.map(r => r.month)).size;
+  assert.equal(reviews.length, 20);
+  assert.equal(s.api.hooks.queries.filter(q => q === 'payroll_contract_versions').length, months, 'one calculation per month, not per record');
+  for (const r of reviews) {
+    const later = r.businessDate >= change;
+    assert.deepEqual([r.scheduleEndTime, r.scheduledMinutes, r.actualMinutes, r.candidateMinutes], later ? ['22:30', 270, 345, 75] : ['23:00', 300, 345, 45]);
+    assert.deepEqual([r.beforeScheduleMinutes, r.afterScheduleMinutes, r.excludedBeforeOpenMinutes, r.excludedAfterCloseMinutes], [0, r.candidateMinutes, 0, 0]);
+  }
+  // Another administrator takes one of them meanwhile: only that one is refused, the values of the others stay valid.
+  s.api.hooks.actorId = MASTER; assert.equal((await s.decide(reviews[7], 'rejected')).ok, true); s.api.hooks.actorId = OWNER;
+  const answers = [];
+  const perDecision = new Set();
+  for (const review of reviews) {
+    s.api.hooks.queries.length = 0;
+    answers.push((await s.decide(review)).http);
+    if (answers.at(-1) === 200) perDecision.add(s.api.hooks.queries.length);
+  }
+  assert.deepEqual(answers, reviews.map((_, i) => (i === 7 ? 409 : 200)));
+  assert.equal(perDecision.size, 1, 'the cost of a decision does not grow with the series');
+  for (const [i, r] of reviews.entries()) {
+    const saved = await s.decisions(r.attendanceRecordId);
+    assert.deepEqual(saved.map(d => [d.decision, d.minutes, d.amount, d.actor, d.active]), [[i === 7 ? 'rejected' : 'approved', r.candidateMinutes, r.candidateAmount, i === 7 ? MASTER : OWNER, true]]);
+  }
+  for (const id of noticed) assert.deepEqual(await s.state(id), ['resolved']);
+});

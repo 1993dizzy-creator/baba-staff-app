@@ -12,6 +12,8 @@ export type ExtraWorkReview = {
   checkInAt: string; checkOutAt: string; actualMinutes: number | null;
   scheduleStartTime: string; scheduleEndTime: string; scheduledMinutes: number | null;
   candidateMinutes: number; candidateAmount: number;
+  /** 11-B2: the calculation's own parts of those minutes, for display only. */
+  beforeScheduleMinutes: number; afterScheduleMinutes: number; excludedBeforeOpenMinutes: number; excludedAfterCloseMinutes: number;
   status: PartTimeExtraWorkCandidate["status"]; sourceHash: string;
   decisionId: number | null; previousDecision: "approved" | "rejected" | null; paid: boolean;
 };
@@ -68,6 +70,8 @@ export async function loadExtraWorkReviews(ids: readonly number[]): Promise<Extr
         checkInAt: candidate.checkInAt, checkOutAt: candidate.checkOutAt, actualMinutes,
         scheduleStartTime: candidate.scheduleStartTime, scheduleEndTime: candidate.scheduleEndTime, scheduledMinutes,
         candidateMinutes: candidate.candidateMinutes, candidateAmount: candidate.candidateAmount,
+        beforeScheduleMinutes: candidate.beforeScheduleMinutes, afterScheduleMinutes: candidate.afterScheduleMinutes,
+        excludedBeforeOpenMinutes: candidate.excludedBeforeOpenMinutes, excludedAfterCloseMinutes: candidate.excludedAfterCloseMinutes,
         status: candidate.status, sourceHash: candidate.sourceHash,
         decisionId: candidate.decision?.id ?? null, previousDecision: candidate.decision?.decision ?? null, paid: paid.has(candidate.userId),
       });
