@@ -125,3 +125,17 @@ test('booking prohibitions suppress both automatic entry and editable new drafts
     assert.equal(analyzeZaloReservation(entry).ready, false, phrase);
   }
 });
+
+test('FIX-02 recognizes a separate typed party count after a shorthand BAR list', () => {
+  const message = suffix => received('Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n' + suffix);
+  for (const shape of ['BAR 1,2,3 3인', 'BAR 1,2,3 3ng', 'BAR 1/2/3 3 ng', 'BAR1–3 3명']) {
+    const {tables, candidate, ready} = analyzeZaloReservation(message(shape));
+    assert.deepEqual(tables.tableNames, ['BAR1','BAR2','BAR3'], shape);
+    assert.equal(candidate.fields.partySize, 3, shape);
+    assert.equal(ready, true, shape);
+  }
+  for (const shape of ['BAR 1,2,3 2인', 'BAR 1,2,3 4ng', 'BAR 1,2,3 3', 'BAR 1,2,3ng',
+    'BAR 1,2,3 3-4ng', 'BAR 1,2,3 3인분', 'BAR 1,2,3 3ng\n4명', 'BAR 1,2,2 3ng', 'BAR 1,2,3 3ng hoặc BAR5']) {
+    assert.equal(analyzeZaloReservation(message(shape)).ready, false, shape);
+  }
+});

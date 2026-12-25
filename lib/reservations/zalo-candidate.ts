@@ -97,9 +97,9 @@ function customerNames(text: string): (string | null)[] {
 }
 
 function partySizes(text: string): number[] {
-  const people = /\d{1,3}[ \t]*(?:[-~–/]|에서|đến)[ \t]*\d{1,3}[ \t]*(?:명|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/iu;
+  const people = /\d{1,3}[ \t]*(?:[-~–/]|에서|đến)[ \t]*\d{1,3}[ \t]*(?:명|인|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/iu;
   if (people.test(text)) return [];
-  const sizes = [...text.matchAll(/(?<![\d.,-])(\d{1,3})[ \t]*(?:명|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/giu)]
+  const sizes = [...text.matchAll(/(?<![\d.,-])(\d{1,3})[ \t]*(?:명|인|người|ng|khách|pax|people|guests)(?![\p{L}\p{N}])/giu)]
     .map(m => Number(m[1]));
   for (const m of text.matchAll(/(?:인원|số\s*(?:người|khách)|party(?:\s+size)?)\s*[:：]\s*(\d{1,3})(?![\d.,-])/giu)) sizes.push(Number(m[1]));
   return sizes;
@@ -134,8 +134,10 @@ const tableHint = /(?<![\p{L}\p{N}])(?:BAR[ \t]*[:#]?[ \t]*\d+|b[ \t]*\d+|(?:bà
 
 function tableRequest(text: string) {
   const shorthand: string[] = [];
-  const rest = text.replace(/(?<![\p{L}\p{N}])BAR[ \t]*[:#]?[ \t]*(\d{1,2})(?:(?:[ \t]*([-–])[ \t]*(?:BAR[ \t]*)?(\d{1,2}))|((?:[ \t]*[,/+][ \t]*(?:BAR[ \t]*)?\d{1,2})+))[ \t]*[.!]?[ \t]*$/gimu,
-    (_whole, first: string, range: string | undefined, last: string | undefined, list: string | undefined) => {
+  // A count following the list needs a separator and a person unit. Keep it
+  // in the message text so it is never interpreted as another seat.
+  const rest = text.replace(/(?<![\p{L}\p{N}])BAR[ \t]*[:#]?[ \t]*(\d{1,2})(?:(?:[ \t]*([-–])[ \t]*(?:BAR[ \t]*)?(\d{1,2}))|((?:[ \t]*[,/+][ \t]*(?:BAR[ \t]*)?\d{1,2})+))([ \t]+\d{1,3}[ \t]*(?:명|인|người|ng|khách|pax|people|guests))?[ \t]*[.!]?[ \t]*$/gimu,
+    (_whole, first: string, range: string | undefined, last: string | undefined, list: string | undefined, party: string | undefined) => {
       if (range) {
         const n = Number(first), end = Number(last);
         if (n < 1 || n >= end || end > 11) shorthand.push("BAR?");
@@ -143,7 +145,7 @@ function tableRequest(text: string) {
       } else {
         shorthand.push("BAR" + first, ...[...(list ?? "").matchAll(/\d+/g)].map(seat => "BAR" + seat[0]));
       }
-      return "";
+      return party ?? "";
     });
   const hints = [...rest.matchAll(tableHint)];
   const names = [...shorthand, ...hints.map(m => {

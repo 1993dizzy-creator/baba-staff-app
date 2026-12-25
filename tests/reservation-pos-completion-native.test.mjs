@@ -758,6 +758,55 @@ test('reservation POS completion on real PostgreSQL', { timeout:60_000 }, async 
       assert.equal((await rpc(service,'reservation_link_table_v1',[4,arrived.id,arrived.version,tableId('5')])).status,'invalid_transition');
       assert.equal((await rpc(service,'reservation_release_table_v1',[4,arrived.id,arrived.version,arrived.tables[0].linkId,''])).status,'invalid_transition');
     });
+
+    await db.query(sql('20261225174328_reservation_auto_table_capacity'));
+    await t.test('FIX-02 automatic capacity, office exclusion, no sharing and manual overrides', async () => {
+      await clear(db);
+      const booking = async (id, party, tables = [], bar = false, at = future) => {
+        const inbox = await autoScoped(service,delivery('fix02-'+id),{...candidate('Synthetic '+id,party,tables,bar),reservedAt:at});
+        assert.equal(inbox.status,'stored');
+        const booked = await get(inbox.inboxId);
+        assert.ok(booked, id);
+        assert.equal(booked.partySize,party);
+        return booked;
+      };
+
+      const larger = await booking('large-general',5);
+      assert.equal(larger.registrationMode,'automatic');
+      assert.equal(larger.status,'pending');
+      assert.deepEqual(names(larger),[]);
+      const explicitLarger = await booking('large-explicit',5,['7']);
+      assert.equal(explicitLarger.status,'pending');
+      assert.deepEqual(names(explicitLarger),[]);
+      assert.deepEqual(names(await booking('unassigned-single',1)),['BAR1']);
+      assert.deepEqual(names(await booking('explicit-office-bar',1,['BAR3'],true)),['BAR3']);
+      assert.deepEqual(names(await booking('single-explicit-general',1,['8'])),['8']);
+      assert.deepEqual(names(await booking('first-general',2)),['1']);
+      assert.deepEqual(names(await booking('full-general',4)),['2']);
+      assert.deepEqual(names(await booking('skip-office',3)),['4']);
+      assert.deepEqual(names(await booking('occupied-explicit',2,['1'])),[]);
+      assert.deepEqual(names(await booking('office-explicit',2,['3'])),[]);
+      assert.deepEqual(names(await booking('mismatched-bar',2,['BAR2'],true)),[]);
+
+      const groupAt=minutes(future,180);
+      const seats=['BAR1','BAR2','BAR3','BAR4','BAR5'];
+      const group=await booking('five-explicit-bar',5,seats,true,groupAt);
+      assert.equal(group.status,'confirmed');
+      assert.deepEqual(names(group),seats);
+      assert.equal(group.tables.every(t=>t.automatic),true);
+      const deniedShare=await booking('same-seat',1,['BAR3'],true,groupAt);
+      assert.equal(deniedShare.status,'pending');
+      assert.deepEqual(names(deniedShare),[]);
+
+      const manual=await rpc(service,'reservation_link_table_v1',[4,larger.id,larger.version,tableId('7')]);
+      assert.equal(manual.status,'ok');
+      assert.equal(manual.reservation.partySize,5);
+      assert.deepEqual(names(manual.reservation),['7']);
+      const changed=await replace(4,manual.reservation,['11']);
+      assert.equal(changed.status,'ok');
+      assert.equal(changed.reservation.partySize,5);
+      assert.deepEqual(names(changed.reservation),['11']);
+    });
   } finally {
     await cluster.stop();
   }
