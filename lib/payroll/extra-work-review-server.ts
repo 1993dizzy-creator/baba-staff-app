@@ -16,7 +16,9 @@ export type ExtraWorkReview = {
   /** 11-B2: the calculation's own parts of those minutes, for display only. */
   beforeScheduleMinutes: number; afterScheduleMinutes: number; excludedBeforeOpenMinutes: number; excludedAfterCloseMinutes: number;
   status: PartTimeExtraWorkCandidate["status"]; sourceHash: string;
-  decisionId: number | null; previousDecision: "approved" | "rejected" | null; paid: boolean;
+  decisionId: number | null; previousDecision: "approved" | "rejected" | null;
+  /** The active decision was made by the account that asks; null without one. */
+  decidedByMe: boolean | null; paid: boolean;
 };
 export type ExtraWorkReviewSource = { name: string; candidate: PartTimeExtraWorkCandidate; actualMinutes: number | null; scheduledMinutes: number | null };
 
@@ -77,7 +79,7 @@ async function paidUserIds(month: string, userIds: readonly number[]) {
 }
 
 /** All requested records in one answer; a record without current extra work is simply not in it. */
-export async function loadExtraWorkReviews(ids: readonly number[]): Promise<ExtraWorkReview[]> {
+export async function loadExtraWorkReviews(ids: readonly number[], actorId: number): Promise<ExtraWorkReview[]> {
   const records = await readExtraWorkRecords(ids);
   const wanted = new Set(records.map((record) => record.id));
   const months = new Map<string, Set<number>>();
@@ -96,7 +98,8 @@ export async function loadExtraWorkReviews(ids: readonly number[]): Promise<Extr
         beforeScheduleMinutes: candidate.beforeScheduleMinutes, afterScheduleMinutes: candidate.afterScheduleMinutes,
         excludedBeforeOpenMinutes: candidate.excludedBeforeOpenMinutes, excludedAfterCloseMinutes: candidate.excludedAfterCloseMinutes,
         status: candidate.status, sourceHash: candidate.sourceHash,
-        decisionId: candidate.decision?.id ?? null, previousDecision: candidate.decision?.decision ?? null, paid: paid.has(candidate.userId),
+        decisionId: candidate.decision?.id ?? null, previousDecision: candidate.decision?.decision ?? null,
+        decidedByMe: candidate.decision ? candidate.decision.decidedBy === actorId : null, paid: paid.has(candidate.userId),
       });
     }
   }

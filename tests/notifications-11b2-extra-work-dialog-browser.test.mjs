@@ -42,7 +42,7 @@ const records = (userId, name, n) => Array.from({ length: n }, (_, i) => {
   return { attendanceRecordId: userId * 100 + i, userId, name, month: '2026-12', businessDate: `2026-12-${day}`,
     checkInAt: `2026-12-${day}T11:00:00Z`, checkOutAt: `2026-12-${day}T17:45:00Z`, actualMinutes: 405, scheduleStartTime: '18:00', scheduleEndTime: '00:00',
     scheduledMinutes: 360, candidateMinutes: 45, candidateAmount: 26250, beforeScheduleMinutes: 0, afterScheduleMinutes: 45, excludedBeforeOpenMinutes: 0,
-    excludedAfterCloseMinutes: 0, status: 'review_required', sourceHash: HASH, decisionId: null, previousDecision: null, paid: false };
+    excludedAfterCloseMinutes: 0, status: 'review_required', sourceHash: HASH, decisionId: null, previousDecision: null, decidedByMe: null, paid: false };
 });
 const stale = (record, previousDecision = 'approved') => Object.assign(record, { status: 'stale', decisionId: 7, previousDecision });
 
@@ -78,7 +78,7 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
         const record = srv.records.find((r) => r.attendanceRecordId === body.attendanceRecordId);
         const script = srv.script[body.attendanceRecordId]; delete srv.script[body.attendanceRecordId];
         // The window gives up first; the server saves it later (srv.late) or, with its own limit, never.
-        if (script === 'late' || script === 'never') { if (script === 'late') srv.late = () => Object.assign(record, { status: body.decision, decisionId: srv.next++ }); throw new DOMException('timeout', 'TimeoutError'); }
+        if (script === 'late' || script === 'never') { if (script === 'late') srv.late = () => Object.assign(record, { status: body.decision, decisionId: srv.next++, decidedByMe: true }); throw new DOMException('timeout', 'TimeoutError'); }
         if (script === 'changed') Object.assign(record, { sourceHash: 'b'.repeat(64), candidateMinutes: 55 });
         if (script === 'paid') return json({ ok: false, code: 'PAYROLL_EMPLOYEE_ALREADY_PAID' }, 409);
         // Lock timeout, deadlock or serialization: rolled back, but nothing proves another value.
@@ -86,7 +86,7 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
         if (script === 'old server') return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE' }, 409);
         if (script === 'unavailable') return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_UNAVAILABLE' }, 503);
         if (record.sourceHash !== body.sourceHash || record.decisionId !== body.expected.decisionId) return json({ ok: false, code: 'PAYROLL_EXTRA_WORK_STALE', changed: true }, 409);
-        Object.assign(record, { status: body.decision, previousDecision: body.decision, decisionId: srv.next++ });
+        Object.assign(record, { status: body.decision, previousDecision: body.decision, decisionId: srv.next++, decidedByMe: true });
         srv.items = srv.items.filter((item) => item.subjectId !== String(record.attendanceRecordId));
         if (script === 'lost') throw new TypeError('network');
         return json({ ok: true });
@@ -206,7 +206,7 @@ test('payroll: 1, 3, 20 and 25 records are decided one after another, with one m
       const posts = await log(page, API, 'POST');
       assert.equal(posts.length, n);
       assert.equal(new Set(posts.map(({ body }) => body.attendanceRecordId)).size, n, 'no record twice');
-      assert.deepEqual(posts.map(({ body }) => body.more ?? false), Array.from({ length: n }, (_, i) => i < n - 1), 'only the last one ends the series');
+      assert.ok(posts.every(({ body }) => !('more' in body)));
       assert.ok(posts.every(({ body }) => body.decision === decision && body.sourceHash === HASH && body.expected.decisionId === null && body.month === '2026-12'));
       assert.equal(await page.evaluate(() => window.srv.peak), 1, 'one request at a time');
       assert.equal(await page.getByText(t.decided[decision], { exact: true }).count(), n);
@@ -253,8 +253,8 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
     // The answer is lost after the server saved it: the read shows the decision, nothing is sent again.
     await all({ 404: 'lost' });
     await row(page, 404).getByText(t.decided.approved).waitFor();
-    assert.equal(await result(page), `${t.outcome.saved} 2 · ${t.outcome.skipped} 4`, 'the read tells that it was saved');
-    assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body.more), [true, true]);
+    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.recorded} 1 · ${t.outcome.skipped} 4`, 'in force, but not counted as a success of the request');
+    assert.ok((await row(page, 404).innerText()).includes(t.recorded));
     assert.equal((await counts(page)).posts, 2);
 
     // Rolled back without proof of a change: the series ends, nothing more is sent.
@@ -276,11 +276,11 @@ test('payroll: changed, paid, unavailable and lost answers are told apart, stop 
   } finally { await fixture.close(); }
 });
 
-for (const lang of ['ko', 'vi']) test(`payroll ${lang}: a decision without an answer stays locked until a read settles it, also in a new window`, options, async () => {
+for (const lang of ['ko', 'vi']) test(`payroll ${lang}: a decision without an answer is never settled by time alone, also in a new window`, options, async () => {
   const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText[lang];
   const begin = async (script) => {
     await start(page, { lang, width: 320, data: records(4, 'Sơn', 4) }); await openBanner(page, lang, /^Sơn/);
-    await page.evaluate((script) => { window.srv.script = script; const real = Date.now; window.ahead = 0; Date.now = () => real() + window.ahead; }, script);
+    await page.evaluate((script) => { window.srv.script = script; const real = performance.now.bind(performance); window.ahead = 0; performance.now = () => real() + window.ahead; }, script);
     await dialog(page).getByRole('checkbox', { name: t.selectAll }).check();
     await button(page, t.approveSelected).click(); await button(page, t.confirmRun.approved).click();
     await page.locator('[data-extra-work-unconfirmed]').waitFor();
@@ -313,19 +313,30 @@ for (const lang of ['ko', 'vi']) test(`payroll ${lang}: a decision without an an
     await row(page, 402).getByText(t.decided.approved).waitFor(); assert.equal(await page.locator('[data-extra-work-unconfirmed]').count(), 0);
     assert.equal((await counts(page)).posts, 2);
 
-    // Late, seen in the same window: counted as saved.
+    // Late, seen in the same window: told, not counted as a success.
     await begin({ 402: 'late' }); await page.evaluate(() => window.srv.late()); await again();
     await row(page, 402).getByText(t.decided.approved).waitFor();
-    assert.equal(await result(page), `${t.outcome.saved} 2 · ${t.outcome.skipped} 2`);
+    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.recorded} 1 · ${t.outcome.skipped} 2`);
 
-    // Never saved: free again only for a read that began a minute later, and told so.
-    await begin({ 402: 'never' });
+    // Another administrator (same or opposite decision), a changed source: never a success of this request.
+    for (const [change, text] of [[{ status: 'approved', decisionId: 77, decidedByMe: false }, t.decidedByOther], [{ status: 'rejected', decisionId: 77, decidedByMe: false }, t.decidedByOther],
+      [{ status: 'rejected', decisionId: 77, decidedByMe: true }, t.lostChanged], [{ status: 'approved', decisionId: 77, decidedByMe: true, sourceHash: 'c'.repeat(64) }, t.lostChanged]]) {
+      await begin({ 402: 'never' });
+      await page.evaluate((change) => Object.assign(window.srv.records.find((r) => r.attendanceRecordId === 402), change), change); await again();
+      await row(page, 402).getByText(text).waitFor(); assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.review} 1 · ${t.outcome.skipped} 2`);
+    }
+
+    // Still undecided a minute later: may be chosen again, but nobody claims that it was not saved.
+    await begin({ 402: 'late' });
     await page.evaluate(() => { window.ahead = 50_000; }); await again(); await locked();
     await page.evaluate(() => { window.ahead = 61_000; }); await again();
-    await checkbox(page, 402).waitFor(); assert.ok((await row(page, 402).innerText()).includes(t.notSaved));
-    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.failed} 1 · ${t.outcome.skipped} 2`);
-    await decide(page, 402, 'rejected', lang); await row(page, 402).getByText(t.decided.rejected).waitFor();
-    assert.equal((await counts(page)).posts, 3);
+    await checkbox(page, 402).waitFor(); assert.equal(await page.locator('[data-extra-work-reopened]').innerText(), t.reopened(1));
+    assert.equal(await result(page), `${t.outcome.saved} 1 · ${t.outcome.unknown} 1 · ${t.outcome.skipped} 2`);
+    await shot(page, `reopened-${lang}-320`); assert.deepEqual(await fits(page), { page: true, wide: [] });
+    // It is saved only now, after that read: the new decision is refused, and the first one is shown.
+    await page.evaluate(() => window.srv.late()); await decide(page, 402, 'rejected', lang); await row(page, 402).getByText(t.changed).waitFor();
+    await row(page, 402).getByText(t.decided.approved).waitFor();
+    assert.equal(await result(page), `${t.outcome.review} 1`); assert.equal((await counts(page)).posts, 3);
   } finally { await fixture.close(); }
 });
 

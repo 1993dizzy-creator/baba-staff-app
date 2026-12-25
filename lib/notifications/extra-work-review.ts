@@ -4,6 +4,7 @@ import { attendanceFetch } from "@/lib/auth/client-session";
 import type { ExtraWorkReview } from "@/lib/payroll/extra-work-review-server";
 import { extraWorkReviewText } from "@/lib/text/notifications";
 import type { ReviewOutcome } from "./attendance-review";
+import { readCachedUserKey } from "./client";
 import { EXTRA_WORK_NOTIFICATION_TYPE, type NotificationItem } from "./types";
 
 const API = "/api/admin/payroll/part-time-extra-work";
@@ -19,27 +20,65 @@ export type ExtraWorkOutcome = Exclude<ReviewOutcome, { kind: "refused" }> | { k
 export type ExtraWorkReviews = { asked: ReadonlySet<number>; reviews: Map<number, ExtraWorkReview> };
 
 /**
- * 11-B2-PERF-FIX: decisions whose answer was lost. The server may still save one after a read that shows the record as
- * undecided, so that read proves nothing. Such a record takes no further decision until a read shows another state, or
- * one that began this long after the decision was sent still shows the same: the server starts no save later than 10 s
- * after the request, and a database statement ends after 8 s. Nothing is read or sent for it by itself.
+ * 11-B2-PERF-FIX: decisions whose answer was lost. No read can prove that such a decision was NOT saved: it may still
+ * be saved after that read, or was saved and cancelled before it. So the record stays "unconfirmed" for as long as it
+ * is read with the values that were sent. It is locked at first; a read that began this long after the decision was
+ * sent lets the administrator choose again. That is only safe because the checked writer compares the active decision
+ * and the source under its locks: of two such decisions the second is refused. Nothing is read or sent by itself.
  */
-const UNCONFIRMED_MS = 60_000;
-const unconfirmed = new Map<number, { sourceHash: string; decisionId: number | null; sentAt: number }>();
+const LOCK_MS = 60_000;
+export type LostDecision = {
+  readonly userKey: string | null; readonly userId: number; readonly month: string; readonly decision: "approved" | "rejected";
+  readonly sourceHash: string; readonly decisionId: number | null; readonly sentAt: number;
+  /** Place of the loss, then of the last read used for it, in the order they began. */
+  order: number;
+  /** May be chosen again. */ free: boolean;
+  /** A read showed another decision than the one seen when it was sent. */ over: boolean;
+};
+const lost = new Map<number, LostDecision>();
+let order = 0;
+/** Not the wall clock: a corrected device time must not shorten the lock. */
+const now = () => performance.now();
 
-/** The answer about this record, with these values, was lost and no read has settled it yet. */
-export function isUnconfirmed(review: ExtraWorkReview): boolean {
-  const sent = unconfirmed.get(review.attendanceRecordId);
-  return sent !== undefined && sent.sourceHash === review.sourceHash && sent.decisionId === review.decisionId;
+/** The last decision of this account about the record that got no answer. */
+export function lostDecision(attendanceRecordId: number): LostDecision | null {
+  const sent = lost.get(attendanceRecordId);
+  return sent && sent.userKey === readCachedUserKey() ? sent : null;
 }
 
-function settleUnconfirmed(asked: readonly number[], reviews: ReadonlyMap<number, ExtraWorkReview>, readAt: number) {
+/**
+ * What a read says about a decision without an answer. `open`: the values it was sent with, no proof either way.
+ * `recorded`: a new decision of this same account, equal to it, on the same source. Even that may be one made in another
+ * window (a decision carries no mark of its request), so it is never counted as the success of the request.
+ * `other`: another decision, another administrator, a cancelled one or another source.
+ */
+export function lostVerdict(sent: LostDecision, review: ExtraWorkReview): "open" | "recorded" | "other" {
+  if (review.userId !== sent.userId || review.month !== sent.month || review.sourceHash !== sent.sourceHash) return "other";
+  if (review.decisionId === sent.decisionId) return "open";
+  return review.status === sent.decision && review.decidedByMe === true ? "recorded" : "other";
+}
+
+/** `locked`: no decision about it for now. `free`: may be chosen again, still without knowing about the first one. */
+export function unconfirmedState(review: ExtraWorkReview): "locked" | "free" | null {
+  const sent = lostDecision(review.attendanceRecordId);
+  if (!sent || sent.over || lostVerdict(sent, review) !== "open") return null;
+  return sent.free ? "free" : "locked";
+}
+
+/** False: a read that began later already showed another decision, so these values are old ones. */
+function applyRead(asked: readonly number[], reviews: ReadonlyMap<number, ExtraWorkReview>, readOrder: number, readAt: number): boolean {
+  let usable = true;
   for (const id of asked) {
-    const sent = unconfirmed.get(id);
+    const sent = lostDecision(id);
     if (!sent) continue;
+    if (readOrder < sent.order) { if (sent.over) usable = false; continue; }
+    sent.order = readOrder;
     const review = reviews.get(id);
-    if (!review || !isUnconfirmed(review) || readAt - sent.sentAt >= UNCONFIRMED_MS) unconfirmed.delete(id);
+    if (!review) continue;
+    if (review.decisionId !== sent.decisionId) sent.over = true;
+    else if (lostVerdict(sent, review) === "open" && readAt - sent.sentAt >= LOCK_MS) sent.free = true;
   }
+  return usable;
 }
 
 /** The attendance record of an unresolved extra-work card, or null when the card has no direct action. */
@@ -53,40 +92,44 @@ export function extraWorkSubject(item: Pick<NotificationItem, "typeCode" | "stat
 export async function readExtraWorkReviews(subjects: number[]): Promise<ExtraWorkReviews | null> {
   const ids = [...new Set(subjects)].slice(0, MAX_RECORDS);
   if (!ids.length) return { asked: new Set(), reviews: new Map() };
-  const readAt = Date.now();
+  const readAt = now();
+  const readOrder = ++order;
+  const userKey = readCachedUserKey();
   try {
     const response = await attendanceFetch(`${API}?attendanceIds=${ids.join(",")}`,
       { cache: "no-store", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     const json = await response.json();
     if (!response.ok || json?.ok !== true || !Array.isArray(json.reviews)) return null;
     const reviews = new Map((json.reviews as ExtraWorkReview[]).map((review) => [review.attendanceRecordId, review]));
-    settleUnconfirmed(ids, reviews, readAt);
+    // Answers of another account, or older than what is already known, are not shown and settle nothing.
+    if (readCachedUserKey() !== userKey || !applyRead(ids, reviews, readOrder, readAt)) return null;
     return { asked: new Set(ids), reviews };
   } catch {
     return null;
   }
 }
 
-/**
- * The hash and the active decision shown on the card go along: the server refuses when either has changed.
- * `more`: the next decision of the same series follows at once (the server then sweeps other notifications once, at the end).
- */
+/** The hash and the active decision shown on the card go along: the server refuses when either has changed. */
 export async function decideExtraWork(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi",
-  request?: ExtraWorkRequest, more = false): Promise<ExtraWorkOutcome> {
-  const sentAt = Date.now();
-  const outcome = await sendDecision(review, decision, lang, request, more);
-  if (outcome.kind === "unknown") unconfirmed.set(review.attendanceRecordId, { sourceHash: review.sourceHash, decisionId: review.decisionId, sentAt });
+  request?: ExtraWorkRequest): Promise<ExtraWorkOutcome> {
+  const { attendanceRecordId, userId, month, sourceHash, decisionId } = review;
+  const userKey = readCachedUserKey();
+  const sentAt = now();
+  const outcome = await sendDecision(review, decision, lang, request);
+  if (outcome.kind === "unknown") {
+    lost.set(attendanceRecordId, { userKey, userId, month, decision, sourceHash, decisionId, sentAt, order: ++order, free: false, over: false });
+  } else if (outcome.kind === "saved") lost.delete(attendanceRecordId);
   return outcome;
 }
 
 async function sendDecision(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi",
-  request: ExtraWorkRequest = attendanceFetch, more: boolean): Promise<ExtraWorkOutcome> {
+  request: ExtraWorkRequest = attendanceFetch): Promise<ExtraWorkOutcome> {
   const t = extraWorkReviewText[lang];
   try {
     const response = await request(API, {
       method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       body: JSON.stringify({ month: review.month, attendanceRecordId: review.attendanceRecordId, decision,
-        sourceHash: review.sourceHash, expected: { decisionId: review.decisionId }, ...(more ? { more } : null) }),
+        sourceHash: review.sourceHash, expected: { decisionId: review.decisionId } }),
     });
     const json = await response.json();
     if (response.ok && json?.ok === true) return { kind: "saved" };

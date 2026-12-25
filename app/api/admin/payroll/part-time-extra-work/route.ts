@@ -21,7 +21,8 @@ const ROLLED_BACK = new Set(["22023", "42501", "55000", "55P03", "40P01", "40001
 /**
  * 11-B2-PERF-FIX: a decision whose reads took longer than this is not started any more. The window waits 20 s for the
  * answer and one database statement ends after 8 s: without this limit a slow request saves long after the window
- * gave up, while the record is shown as undecided.
+ * gave up. It makes a late save rare, never impossible (time before this function runs is not in it), so the window
+ * does not conclude from the time alone that nothing was saved.
  */
 const WRITE_START_LIMIT_MS = 10_000;
 const FUNCTION_MISSING = new Set(["PGRST202", "42883"]);
@@ -59,11 +60,9 @@ const notSaved = (changed: boolean) => payrollJson({ ok: false, code: "PAYROLL_E
  * 10E: a decision made on a notification card. The card's source hash and its active decision (none, or the one
  * that went stale) must still be the current ones: compared here on a fresh calculation of that one record,
  * then again by the database under the payroll locks. Any difference or failed read saves nothing.
- * `more`: another decision of the same series follows at once. The record's own notification is settled here every
- * time; the sweep of the whole group (other records) then runs once, after the last one.
  */
 async function decideFromCard(input: { month: string; attendanceRecordId: number; decision: string; sourceHash: string;
-  reason: string | null; expectedDecisionId: number | null; actorId: number; more: boolean; startedAt: number }) {
+  reason: string | null; expectedDecisionId: number | null; actorId: number; startedAt: number }) {
   const { month, attendanceRecordId, expectedDecisionId } = input;
   let candidate: PartTimeExtraWorkCandidate | null;
   try {
@@ -89,8 +88,8 @@ async function decideFromCard(input: { month: string; attendanceRecordId: number
   }
   if (data?.status === "changed") return notSaved(true);
   if (data?.status !== "created") return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_DECISION_FAILED" }, 500);
-  const settled = await syncWorkSubject(EXTRA_WORK_NOTIFICATION_TYPE, attendanceRecordId);
-  if (!settled || !input.more) scheduleWorkNotificationSweep({ group: "extraWork" });
+  await syncWorkSubject(EXTRA_WORK_NOTIFICATION_TYPE, attendanceRecordId);
+  scheduleWorkNotificationSweep({ group: "extraWork" });
   return payrollJson({ ok: true, decision: data });
 }
 
@@ -107,7 +106,7 @@ async function paidPaymentsByUser(month: string) {
 
 export async function GET(request: Request) {
   const auth = await requirePayrollActor();
-  if (auth.response) return auth.response;
+  if (auth.response || !auth.actor) return auth.response;
   const url = new URL(request.url);
   const rawIds = url.searchParams.get("attendanceIds");
   if (rawIds !== null) {
@@ -117,7 +116,7 @@ export async function GET(request: Request) {
       return payrollJson({ ok: false, code: "INVALID_EXTRA_WORK_QUERY" }, 400);
     }
     try {
-      return payrollJson({ ok: true, reviews: await loadExtraWorkReviews(ids.map(Number)) });
+      return payrollJson({ ok: true, reviews: await loadExtraWorkReviews(ids.map(Number), auth.actor.id) });
     } catch {
       return payrollJson({ ok: false, code: "PAYROLL_EXTRA_WORK_READ_FAILED" }, 500);
     }
@@ -168,7 +167,7 @@ export async function POST(request: Request) {
       return payrollJson({ ok: false, code: "INVALID_EXTRA_WORK_DECISION" }, 400);
     }
     return decideFromCard({ month, attendanceRecordId, decision, sourceHash, reason: decisionReason,
-      expectedDecisionId: expected.decisionId as number | null, actorId: auth.actor.id, more: body.more === true, startedAt });
+      expectedDecisionId: expected.decisionId as number | null, actorId: auth.actor.id, startedAt });
   }
   try {
     const overview = await loadPayrollOverview(month);

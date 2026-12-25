@@ -1,5 +1,5 @@
 // BABA-NOTIFICATION-11-B2-PERF-FIX: what one extra-work decision reads, that its result is the payroll result, that a
-// slow request saves nothing late, and that a series sweeps the other notifications once. The real route, loaders and
+// slow request saves nothing late, and that every saved decision keeps its own sweep. The real route, loaders and
 // SQL functions on isolated PGlite; synthetic staff only.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -55,36 +55,40 @@ test('insurance, penalties, holidays and normalized lateness never change extra 
   assert.equal(await s.api.reviews.loadExtraWorkOfRecord('2026-11', 9999), null, 'no such record');
 });
 
-test('25 decisions: eleven calls each, one record read, one sweep; saved values are the payroll values', async () => {
+test('25 decisions: eleven calls each, one record read, its own sweep; saved values are the payroll values', async () => {
   const s = await setup(); const ids = []; for (let d = 1; d <= 25; d += 1) ids.push(await s.add(302, d, 30 + d));
   for (const id of ids) await s.sync(id);
   assert.equal(await s.open(), 25);
   const before = (await s.full()).flatMap(e => e.partTimeExtraWork);
-  const list = await s.cards(ids); s.api.hooks.sweeps = 0;
+  const list = await s.cards(ids); s.api.hooks.sweeps = 0; s.api.hooks.after = [];
   for (const [i, c] of list.entries()) {
     s.api.hooks.queries.length = 0; s.api.hooks.rowsRead = 0;
-    assert.equal((await s.decide(c, i % 5 ? 'approved' : 'rejected', i < 24 ? { more: true } : {})).ok, true);
+    assert.equal((await s.decide(c, i % 5 ? 'approved' : 'rejected')).ok, true);
     assert.deepEqual([...s.api.hooks.queries].sort(), PER_DECISION);
     assert.ok(s.api.hooks.rowsRead < 40, `rows do not grow with the month (${s.api.hooks.rowsRead})`);
-    assert.equal(s.api.hooks.sweeps, i < 24 ? 0 : 1, 'the group once, after the last one');
+    assert.equal(s.api.hooks.sweeps, i + 1, 'the group after every one');
     assert.equal(await s.open(), 24 - i, 'the own notification every time');
+    for (const run of s.api.hooks.after.splice(0)) await run();
+    assert.deepEqual(s.api.hooks.queries.slice(PER_DECISION.length), ['rpc:notification_work_candidates_v1', 'rpc:notification_work_release_v1']);
   }
   assert.deepEqual((await s.saved()).map(({ id, minutes, amount, hash }) => [id, minutes, amount, hash]), before.map(c => [c.attendanceRecordId, c.candidateMinutes, c.candidateAmount, c.sourceHash]));
   assert.ok((await s.full()).flatMap(e => e.partTimeExtraWork).every(c => c.status === 'approved' || c.status === 'rejected'));
 });
 
-test('the group sweep is never left out when the own notification was not settled, or for any other request', async () => {
+test('the group sweep follows every saved decision: own notification settled or not, series stopped, last one refused', async () => {
   const s = await setup(); const list = await s.cards([await s.add(301, 1), await s.add(301, 2), await s.add(301, 3), await s.add(301, 4)]);
   s.api.hooks.sweeps = 0; s.api.hooks.after = [];
   /** The work after the answer, as the platform runs it. */
   const follow = async () => { for (const run of s.api.hooks.after.splice(0)) await run(); };
   for (const [i, answer] of [{ data: { status: 'busy' }, error: null }, { data: null, error: { code: '57014', message: 'timeout' } }].entries()) {
     s.api.hooks.rpc = async name => (name === 'notification_work_sync_v1' ? answer : null);
-    assert.equal((await s.decide(list[i], 'approved', { more: true })).ok, true); s.api.hooks.rpc = null;
+    assert.equal((await s.decide(list[i], 'approved')).ok, true); s.api.hooks.rpc = null;
     assert.equal(s.api.hooks.sweeps, i + 1); await follow();
   }
   assert.equal((await s.decide(list[2])).ok, true); assert.equal(s.api.hooks.sweeps, 3); await follow();
-  assert.equal((await s.decide(list[3], 'approved', { more: 'yes' })).ok, true); assert.equal(s.api.hooks.sweeps, 4);
+  // A series that ends without its last decision (stopped before it, or refused): the saved ones have been swept.
+  assert.equal((await s.decide({ ...list[3], sourceHash: 'f'.repeat(64) })).http, 409); assert.equal(s.api.hooks.sweeps, 3);
+  assert.equal((await s.decide(list[3], 'approved', { more: true })).ok, true, 'a page of the previous version'); assert.equal(s.api.hooks.sweeps, 4);
 });
 
 test('slow reads: a decision is not started after 10 s, and nothing is saved behind the back of the window', async () => {
