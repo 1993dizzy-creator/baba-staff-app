@@ -15,7 +15,9 @@ import { reservationTables } from '../lib/reservations/policy.ts';
 
 test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, create/edit/confirm, conflict and Inbox', {timeout:180000}, async t=>{
   const autoOnly=process.env.BABA_RESERVATION_BROWSER_AUTO_ONLY==='1';
-  const root=process.cwd();const work=path.resolve(autoOnly ? '.local/baba-zalo-reservation-01-auto-reservation/browser' : '.local/reservation-phase2');
+  const fix01=process.env.BABA_RESERVATION_BROWSER_FIX01==='1';
+  const autoEvidence = fix01 ? 'fix01-browser' : 'browser';
+  const root=process.cwd();const work=path.resolve(autoOnly ? '.local/baba-zalo-reservation-01-auto-reservation/'+autoEvidence : '.local/reservation-phase2');
   const preview=path.join(work,'preview');
   const put=(file,text)=>{const target=path.join(preview,file);mkdirSync(path.dirname(target),{recursive:true});writeFileSync(target,text);};
   mkdirSync(path.join(work,'tmp'),{recursive:true});
@@ -133,6 +135,10 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         }),json({customerName:'Synthetic Phase C BAR',reservedAt,partySize:3,tableNames:['BAR1','BAR2','BAR3'],bar:true}),sent]);
         assert.equal(ingested.status,'stored');
         const group=(await queryRows(db,"select id from reservation_private.reservations where customer_name='Synthetic Phase C BAR'"))[0];
+        if (fix01) {
+          await db.exec('create schema pos_open_orders_private; create table pos_open_orders_private.runs(id uuid primary key); create table pos_open_orders_private.orders(order_id text); create table public.pos_sales_sync_runs(id bigint primary key); create table public.pos_sales_receipts(id bigint primary key);');
+          await db.exec(readFileSync('supabase/migrations/20261225171554_reservation_auto_safety_fix.sql','utf8'));
+        }
         for(const lang of ['ko','vi'])for(const width of [320,390,1280]) {
           const page=await session(lang,'leader',width); const copy=reservationText[lang];
           await page.getByText('Synthetic Phase C BAR',{exact:true}).click();
@@ -149,15 +155,22 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
           await page.screenshot({path:path.join(work,lang+'-'+width+'-replace.png'),fullPage:true});
           if(lang==='vi'&&width===1280) {
             await picks.first().selectOption({label:'BAR7'});
+            if(fix01) {
+              await dialog.getByRole('spinbutton',{name:copy.party,exact:true}).fill('4');
+              assert.equal(await dialog.getByRole('button',{name:copy.save,exact:true}).isDisabled(),true);
+              await dialog.getByRole('button',{name:copy.addSeat,exact:true}).click();
+              await picks.last().selectOption({label:'BAR8'});
+            }
             await dialog.getByRole('button',{name:copy.save,exact:true}).click();
             await dialog.getByRole('button',{name:copy.changeTables,exact:true}).waitFor();
             const row=(await queryRows(db,'select reservation_private.reservation_json($1,true) r',[group.id]))[0].r;
-            assert.equal(row.tables.length,3);
+            assert.equal(row.tables.length,fix01?4:3);
+            assert.equal(row.partySize,fix01?4:3);
             assert.ok(row.tables.some(table=>table.tableId===reservationTables.find(t=>t.name==='BAR7').id));
           }
           await page.close();
         }
-        assert.ok(rpcLog.includes('reservation_replace_tables_v1'));
+        assert.ok(rpcLog.includes(fix01?'reservation_replace_tables_party_v1':'reservation_replace_tables_v1'));
         assert.deepEqual(errors,[]);
       });
       return;

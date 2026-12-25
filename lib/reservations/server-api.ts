@@ -85,7 +85,8 @@ async function call(fn: string, args: Record<string, unknown>) {
   if (!["ok", "duplicate"].includes(String(result.status))) {
     const code = String(result.status);
     const status = ({ forbidden: 403, not_found: 404, invalid_input: 400, reason_required: 400, invalid_source: 400,
-      version_conflict: 409, table_conflict: 409, source_conflict: 409, invalid_transition: 409, pos_order_conflict: 409 } as Record<string, number>)[code];
+      version_conflict: 409, table_conflict: 409, source_conflict: 409, invalid_transition: 409, pos_order_conflict: 409,
+      bar_plan_required: 409 } as Record<string, number>)[code];
     const meta: Record<string, unknown> = {};
     for (const key of ["currentVersion", "conflictReservationId", "reservationId"]) if (isId(result[key])) meta[key] = result[key];
     if (code === "table_conflict" && typeof result.reviewToken === "string" && /^[a-f0-9]{64}$/.test(result.reviewToken)
@@ -183,17 +184,21 @@ export async function reservationsApi(req: Request, context: ReservationContext 
       } else if (action === "assign") {
         if (raw.replaceTableIds !== undefined) {
           const ids = raw.replaceTableIds;
+          const party = raw.replacePartySize;
           if (raw.posAction !== undefined || raw.tableId !== undefined || raw.reviewToken !== undefined
             || !Array.isArray(ids) || !ids.length || ids.length > 26
             || !ids.every(isReservableTableId) || new Set(ids).size !== ids.length) return invalid();
-          data = await call("reservation_replace_tables_v1", { ...common, p_table_ids: ids });
+          if (party !== undefined && (typeof party !== "number" || !Number.isInteger(party) || party < 1 || party > 200)) return invalid();
+          data = party === undefined
+            ? await call("reservation_replace_tables_v1", { ...common, p_table_ids: ids })
+            : await call("reservation_replace_tables_party_v1", { ...common, p_table_ids: ids, p_party_size: party });
         } else if (raw.posAction !== undefined) {
           const orderId = typeof raw.orderId === "string" ? raw.orderId.trim().toLowerCase() : null;
-          if (raw.tableId !== undefined || raw.reviewToken !== undefined || (raw.posAction !== "link" && raw.posAction !== "unlink")
+          if (raw.tableId !== undefined || raw.reviewToken !== undefined || raw.replacePartySize !== undefined || (raw.posAction !== "link" && raw.posAction !== "unlink")
             || (raw.posAction === "link" && (!orderId || !/^[a-z0-9_-]{1,64}$/.test(orderId)))) return invalid();
           data = await call("reservation_pos_link_v1", { ...common, p_scope: openOrdersScope(),
             p_action: raw.posAction, p_order_id: raw.posAction === "link" ? orderId : null });
-        } else if (!isReservableTableId(raw.tableId)) return invalid();
+        } else if (raw.replacePartySize !== undefined || !isReservableTableId(raw.tableId)) return invalid();
         else if (raw.reviewToken !== undefined) {
           if (typeof raw.reviewToken !== "string" || !/^[a-f0-9]{64}$/.test(raw.reviewToken)) return invalid();
           data = await call("reservation_link_table_review_v1", { ...common, p_table_id: raw.tableId, p_review_token: raw.reviewToken });

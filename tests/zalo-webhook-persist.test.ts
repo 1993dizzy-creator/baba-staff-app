@@ -278,6 +278,7 @@ test("automatic registration starts at the explicit cutoff and falls back with t
     called.push(name);
     if (name === ZALO_AUTO_INGEST_RPC) {
       assert.deepEqual((args.p_candidate as { tableNames: string[] }).tableNames, ["BAR1","BAR2","BAR3"]);
+      assert.equal(args.p_pos_scope,"synthetic-pos-scope");
       return { data:null, error:{code:"PGRST202"} };
     }
     return { data:{status:"stored",inboxId:1}, error:null };
@@ -286,6 +287,6 @@ test("automatic registration starts at the explicit cutoff and falls back with t
   await createZaloInboxPersist(client, () => "2026-02-30T00:00:00Z")(entry);
   await createZaloInboxPersist(client, () => cutoff)({ ...entry, message_at:new Date(now-120_000).toISOString() });
   await createZaloInboxPersist(client, () => cutoff)({ ...entry, raw_payload:{message:{reply_to_message_id:"earlier"}} });
-  await createZaloInboxPersist(client, () => cutoff)(entry);
+  await createZaloInboxPersist(client, () => cutoff, () => "synthetic-pos-scope")(entry);
   assert.deepEqual(called,[INBOX_INGEST_RPC,INBOX_INGEST_RPC,INBOX_INGEST_RPC,INBOX_INGEST_RPC,ZALO_AUTO_INGEST_RPC,INBOX_INGEST_RPC]);
 });

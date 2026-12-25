@@ -1,5 +1,6 @@
 import { handleZaloWebhook } from "@/lib/zalo/webhook-poc";
 import { createZaloInboxPersist, type InboxRpcClient } from "@/lib/reservations/zalo-inbox-store";
+import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -14,6 +15,7 @@ export const runtime = "nodejs";
 const persistToInbox = createZaloInboxPersist(
   async () => (await import("@/lib/supabase/server")).supabaseServer as unknown as InboxRpcClient,
   () => process.env.ZALO_RESERVATION_AUTO_REGISTER_FROM,
+  openOrdersScope,
 );
 
 export async function POST(req: Request) {

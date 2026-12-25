@@ -17,7 +17,7 @@ export type InboxRpcClient = {
 };
 
 export const INBOX_INGEST_RPC = "reservation_inbox_ingest_v1";
-export const ZALO_AUTO_INGEST_RPC = "reservation_zalo_ingest_auto_v1";
+export const ZALO_AUTO_INGEST_RPC = "reservation_zalo_ingest_auto_v2";
 
 function automaticCandidate(entry: ZaloInboxEntry, autoFrom: string | undefined) {
   if (entry.status !== "received" || !entry.message_at || !autoFrom
@@ -40,7 +40,8 @@ function automaticCandidate(entry: ZaloInboxEntry, autoFrom: string | undefined)
   return { customerName, reservedAt, partySize, tableNames, bar: bar || (!tableNames.length && partySize === 1) };
 }
 
-export function createZaloInboxPersist(getClient: () => Promise<InboxRpcClient>, autoFrom?: () => string | undefined): ZaloInboxPersist {
+export function createZaloInboxPersist(getClient: () => Promise<InboxRpcClient>, autoFrom?: () => string | undefined,
+  posScope?: () => string): ZaloInboxPersist {
   return async (entry: ZaloInboxEntry): Promise<ZaloInboxPersistResult> => {
     let client: InboxRpcClient;
     try {
@@ -52,8 +53,12 @@ export function createZaloInboxPersist(getClient: () => Promise<InboxRpcClient>,
     try {
       const activation = autoFrom?.();
       const candidate = automaticCandidate(entry, activation);
+      let scope: string | null = null;
+      if (candidate && posScope) {
+        try { scope = posScope(); } catch { /* A missing scope leaves near-term visits unassigned. */ }
+      }
       response = candidate
-        ? await client.rpc(ZALO_AUTO_INGEST_RPC, { p_entry: entry, p_candidate: candidate, p_auto_from: activation })
+        ? await client.rpc(ZALO_AUTO_INGEST_RPC, { p_entry: entry, p_candidate: candidate, p_auto_from: activation, p_pos_scope: scope })
         : await client.rpc(INBOX_INGEST_RPC, { p_entry: entry });
       if (candidate && ["PGRST202", "42883"].includes(response.error?.code ?? "")) {
         response = await client.rpc(INBOX_INGEST_RPC, { p_entry: entry });
