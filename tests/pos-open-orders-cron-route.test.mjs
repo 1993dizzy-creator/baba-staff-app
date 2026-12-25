@@ -37,15 +37,15 @@ const vn = (local) => new Date(`${local.length === 16 ? local + ':00' : local}+0
 const storeBusinessDate = (now) => { const t = new Date(now.getTime() + 7 * 3600_000 - 3 * 3600_000); return t.toISOString().slice(0, 10); };
 
 function harness({ at, enabled = 'true', secret = SECRET, claim = 'collecting', rpcError = {}, login, cukcuk, adapterError,
-  previous = [], receipts = [], auto = false, scheduleError = false, reservation = false } = {}) {
+  previous = [], receipts = [], auto = false, scheduleError = false, reservation = false, readFields = {}, commitFields = {} } = {}) {
   const calls = [];
   const meta = {};
   const rpc = async (name, args) => {
     calls.push(`rpc:${name}`);
     if (rpcError[name]) return { data: null, error: rpcError[name] };
     if (name === 'pos_open_orders_claim') { meta.claimArgs = args; return { data: { status: claim }, error: null }; }
-    if (name === 'pos_open_orders_read') return { data: { recoveryContractVersion: 2, sync: null, orders: previous }, error: null };
-    if (name === 'pos_open_orders_commit') { meta.orders = args.p_orders; meta.manifest = args.p_manifest; return { data: { status: 'committed', runId: args.p_run_id, orders: args.p_orders.length, lines: args.p_orders.reduce((s, o) => s + (o.lines?.length ?? 0), 0) }, error: null }; }
+    if (name === 'pos_open_orders_read') return { data: { recoveryContractVersion: 2, sync: null, orders: previous, ...readFields }, error: null };
+    if (name === 'pos_open_orders_commit') { meta.orders = args.p_orders; meta.manifest = args.p_manifest; return { data: { status: 'committed', runId: args.p_run_id, orders: args.p_orders.length, lines: args.p_orders.reduce((s, o) => s + (o.lines?.length ?? 0), 0), ...commitFields }, error: null }; }
     if (name === 'pos_open_orders_fail') { meta.failCode = args.p_code; return { data: { status: 'failed', code: args.p_code }, error: null }; }
     throw Error('unexpected rpc ' + name);
   };
@@ -357,6 +357,20 @@ test('reservation integration keeps provider calls and synchronous DB calls iden
   const failed = harness({ cukcuk, reservation: true, rpcError: { pos_open_orders_commit: { message: 'failed' } } });
   assert.equal((await failed.run()).body.outcome, 'failed');
   assert.ok(!failed.calls.includes('reservation:scheduled'));
+});
+
+test('reservation OFF adds no work; ON uses the committed scope when the DB supports it', async () => {
+  for (const [reservation, version, receiptScope, replay, schedules] of [
+    [false, 1, true, false, false], [true, 1, true, false, true], [true, 1, false, false, false],
+    [true, 1, true, true, false], [true, undefined, true, false, false],
+  ]) {
+    const h = harness({ reservation, readFields: { reservationScopeVersion:version },
+      commitFields: { quarantined:1, reservationScopeReady:receiptScope, replay } });
+    assert.equal((await h.run()).body.outcome,'committed');
+    assert.equal(h.meta.manifest.reservationScopeVersion,reservation && version===1 ? 1 : undefined);
+    assert.equal(h.calls.includes('reservation:scheduled'),schedules);
+    assert.equal(h.calls.filter(x=>x.startsWith('rpc:')).length,3);
+  }
 });
 
 test('reservation reconciliation uses one deferred RPC per successful collection and isolates RPC errors', async t => {
