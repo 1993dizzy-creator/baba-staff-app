@@ -14,19 +14,27 @@ import styles from "./reservations.module.css";
 // The existing inbox DTO contains Zalo records only. Select a different adapter when another source ships.
 const inboxSources = { zalo: { label: "Zalo", icon: "/icons/zalo.svg", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
 const source = inboxSources.zalo;
-const inboxFilters = ["", "received", "linked", "dismissed", "quarantined"] as const satisfies readonly (InboxItem["status"] | "")[];
+const inboxFilters = ["", "received", "linked", "quarantined", "dismissed"] as const satisfies readonly (InboxItem["status"] | "")[];
+const activeInboxStatuses = ["received", "linked", "quarantined"] as const satisfies readonly InboxItem["status"][];
+const inboxFilterPaths = {
+  "": "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01",
+  received: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 7v5l3 2",
+  linked: "M8 3v4M16 3v4M3 10h18M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM9 15l2 2 4-4",
+  quarantined: "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 7v6m0 4h.01",
+  dismissed: "M4 4h16a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm1 5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4",
+};
 const inboxPeriods = [1, 7, 30] as const;
 
-function inboxDateLabel(from: string, to: string, today: string, lang: "ko" | "vi") {
+function inboxDateLabels(from: string, to: string, today: string, lang: "ko" | "vi") {
   const showYear = [from, to].some(date => date.slice(0, 4) !== today.slice(0, 4));
   const format = new Intl.DateTimeFormat(lang === "ko" ? "ko-KR" : "vi-VN", {
     timeZone: "UTC", month: "2-digit", day: "2-digit", ...(showYear ? { year: "numeric" } : {}),
   });
   const label = (date: string) => {
     const day = new Date(`${date}T00:00:00Z`);
-    return Number.isNaN(day.getTime()) ? date : format.format(day);
+    return Number.isNaN(day.getTime()) ? date : format.format(day).replace(/\s/g, "").replace(/\.$/, "");
   };
-  return from === to ? label(from) : `${label(from)} – ${label(to)}`;
+  return { start: label(from), end: from === to ? null : label(to) };
 }
 
 export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
@@ -37,7 +45,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const [{ from, to }, setRange] = useState({ from: today, to: today });
   const [draftRange, setDraftRange] = useState<{ from: string; to: string } | null>(null);
   const [filterOpen, setFilterOpen] = useState(false);
-  const [status, setStatus] = useState<InboxItem["status"] | "">("received");
+  const [status, setStatus] = useState<InboxItem["status"] | "">("");
   const [items, setItems] = useState<InboxItem[]>([]), [detail, setDetail] = useState<InboxDetail | null>(null);
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [note, setNote] = useState(""), [dismissing, setDismissing] = useState(false), [truncated, setTruncated] = useState(false);
@@ -65,7 +73,8 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
     setLoading(true); setError(""); setItems([]);
     try {
-      const result = await reservationRequest<{ items: InboxItem[]; truncated: boolean }>(`/inbox?from=${from}&to=${to}&status=${status}`, { signal: controller.signal });
+      const queryStatus = status || activeInboxStatuses.join(",");
+      const result = await reservationRequest<{ items: InboxItem[]; truncated: boolean }>(`/inbox?from=${from}&to=${to}&status=${queryStatus}`, { signal: controller.signal });
       if (!controller.signal.aborted) { setItems(result.items); setTruncated(result.truncated); }
     } catch (e) {
       if (controller.signal.aborted) return;
@@ -101,6 +110,8 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={24} height={24} unoptimized />;
   const statusLabel = t.inboxStates[status];
   const businessDay = getBusinessDate();
+  const dates = inboxDateLabels(from, to, businessDay, lang);
+  const dateLabel = dates.end ? `${dates.start} – ${dates.end}` : dates.start;
   function applyRange(next: { from: string; to: string }) {
     setRange(current => current.from === next.from && current.to === next.to ? current : next);
   }
@@ -126,12 +137,17 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
         </span>
       </button>
       {filterOpen ? <div id={`${panelId}-status`} className={styles.inboxStatusPanel} role="group" aria-label={t.filter}>
-        {inboxFilters.map(value => <button key={value} type="button" aria-pressed={status === value}
-          aria-label={t.inboxStates[value]} aria-describedby={`${panelId}-${value || "all"}`}
-          onClick={() => { setStatus(value); setFilterOpen(false); filterButton.current?.focus(); }}>
-          <strong>{t.inboxStates[value]}</strong>
-          <small id={`${panelId}-${value || "all"}`}>{t.inboxStateDescriptions[value]}</small>
-        </button>)}
+        {inboxFilters.map(value => <div className={value === "dismissed" ? styles.inboxExcludedFilter : undefined} key={value}>
+          <button type="button" aria-pressed={status === value} aria-label={t.inboxStates[value]}
+            aria-describedby={`${panelId}-${value || "all"}`}
+            onClick={() => { setStatus(value); setFilterOpen(false); filterButton.current?.focus(); }}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d={inboxFilterPaths[value]} />
+            </svg>
+            <span><strong>{t.inboxStates[value]}</strong>
+              <small id={`${panelId}-${value || "all"}`}>{t.inboxStateDescriptions[value]}</small></span>
+          </button>
+        </div>)}
       </div> : null}
       <button className={styles.inboxControl} type="button" aria-label={t.refresh} title={t.refresh}
         disabled={loading || busy} onClick={() => { closePanels(); void load(); }}>
@@ -143,14 +159,16 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
       </button>
       <button ref={dateButton} className={styles.inboxControl} type="button"
         aria-label={`${t.inboxDateRange}: ${from === to ? from : `${from} – ${to}`}`}
-        title={`${t.inboxDateRange}: ${inboxDateLabel(from, to, businessDay, lang)}`}
+        title={`${t.inboxDateRange}: ${dateLabel}`}
         aria-expanded={datePanelOpen} aria-controls={datePanelOpen ? `${panelId}-dates` : undefined}
         onClick={() => { setFilterOpen(false); setDraftRange(draftRange ? null : { from, to }); }}>
         <span className={styles.inboxControlFace}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
             <rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 10h18" />
           </svg>
-          <span className={styles.inboxRangeLabel}>{inboxDateLabel(from, to, businessDay, lang)}</span>
+          <span className={styles.inboxRangeLabel}>
+            <span>{dates.start}</span>{dates.end ? <><wbr /><span>–{dates.end}</span></> : null}
+          </span>
         </span>
       </button>
       {draftRange ? <form id={`${panelId}-dates`} className={styles.inboxDatePanel} aria-label={t.inboxDateRange}
@@ -168,7 +186,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
             const end = getBusinessDate();
             closePanels();
             applyRange({ from: addStoreDays(end, 1 - days), to: end });
-          }}><span className={styles.inboxControlFace}>{t.inboxPeriods[days]}</span></button>)}
+          }}><span className={styles.inboxControlFace}>{days}D</span></button>)}
       </div>
     </div>
     {error && !detail ? <p role="alert" className={styles.error}>{error}</p> : null}

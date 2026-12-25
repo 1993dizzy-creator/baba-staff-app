@@ -217,6 +217,43 @@ test('Inbox review, candidate linking and duplicate policy; reprocess trusts ser
     if(oldAllowed===undefined)delete process.env.ZALO_BOT_WEBHOOK_POC_ALLOWED_GROUP_IDS;else process.env.ZALO_BOT_WEBHOOK_POC_ALLOWED_GROUP_IDS=oldAllowed;}
 });
 
+test('Inbox status subset excludes dismissed rows before the 500-item limit', async () => {
+  const old = process.env.BABA_SESSION_SECRET;
+  process.env.BABA_SESSION_SECRET = 'offline-phase-two-session-secret-32-characters';
+  const db = await fixture();
+  try {
+    const h = harness(db);
+    login(h, 4, 'leader');
+    await db.exec(`
+      insert into reservation_private.inbox(dedupe_key, status, business_date, payload_sha256,
+        chat_type, event_name, group_fp, message_fp, quarantine_reason)
+      values ('fixture-received','received','2026-12-25',repeat('a',64),'GROUP','message.text.received',repeat('a',16),repeat('b',16),null),
+        ('fixture-linked','linked','2026-12-25',repeat('b',64),'GROUP','message.text.received',repeat('a',16),repeat('c',16),null),
+        ('fixture-review','quarantined','2026-12-25',repeat('c',64),null,null,null,null,'other_event');
+      insert into reservation_private.inbox(dedupe_key, status, business_date, payload_sha256)
+        select 'fixture-dismissed-' || n, 'dismissed', '2026-12-25', repeat('d',64) from generate_series(1,501) n;
+    `);
+    const dates = '?from=2026-12-25&to=2026-12-25';
+    const active = await h.request('inboxList', { query: dates + '&status=received,linked,quarantined' });
+    assert.equal(active.response.status, 200);
+    assert.deepEqual(active.body.items.map(item => item.status), ['quarantined', 'linked', 'received']);
+    assert.equal(active.body.truncated, false);
+    assert.deepEqual(h.calls.map(([name,args]) => [name,args.p_statuses,args.p_limit]), [
+      ['reservation_inbox_list_v1', ['received','linked','quarantined'], 500],
+    ]);
+    const dismissed = await h.request('inboxList', { query: dates + '&status=dismissed' });
+    assert.equal(dismissed.response.status, 200);
+    assert.equal(dismissed.body.items.length, 500);
+    assert.ok(dismissed.body.items.every(item => item.status === 'dismissed'));
+    assert.equal(dismissed.body.truncated, true);
+    assert.equal(h.calls.length, 2);
+  } finally {
+    await db.close();
+    if (old === undefined) delete process.env.BABA_SESSION_SECRET;
+    else process.env.BABA_SESSION_SECRET = old;
+  }
+});
+
 test('RPC failures never return database messages, raw payloads or unknown fields',async()=>{
   const old=process.env.BABA_SESSION_SECRET;process.env.BABA_SESSION_SECRET='offline-phase-two-session-secret-32-characters';const db=await fixture();
   try {

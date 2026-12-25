@@ -25,7 +25,6 @@ const ko = {
   mismatch: "내용 변경 감지", reprocess: "다시 검토", reprocessCount: "재검토 횟수", dismiss: "제외 처리", reviewNote: "검토 메모",
   candidate: "예약 후보 등록", linked: "연결 예약", inboxEmpty: "수신 메시지가 없습니다", inboxId: "수신 메시지",
   inboxDateRange: "조회 기간", inboxFrom: "시작일", inboxTo: "종료일", inboxApplyRange: "조회",
-  inboxPeriods: { 1: "1일", 7: "7일", 30: "30일" },
   inboxCandidate: "예약 정보", inboxCandidateMissing: "확인할 수 없는 항목은 비워 두었습니다. 원본을 확인해 입력해 주세요.",
   inboxCandidateVerify: "등록하기 전에 원본과 예약 정보를 확인해 주세요.", inboxOptions: "추가 정보 및 테이블 배정",
   inboxReviews: {
@@ -38,7 +37,7 @@ const ko = {
   limited: "조회 한도에 도달했습니다. 날짜 범위를 줄여 주세요.", privateHint: "개인정보는 권한에 따라 표시됩니다", filter: "필터",
   states: { pending: "확인 대기", confirmed: "확정", arrived: "도착", completed: "이용 완료", cancelled: "취소", no_show: "노쇼" },
   inboxStates: { "": "전체 메시지", received: "처리 대기", quarantined: "수신 검토", linked: "예약 등록됨", dismissed: "제외 처리" },
-  inboxStateDescriptions: { "": "모든 수신 메시지", received: "아직 처리하지 않은 메시지", linked: "APP에 등록된 예약 메시지",
+  inboxStateDescriptions: { "": "제외 처리한 메시지를 뺀 모든 수신 메시지", received: "아직 처리하지 않은 메시지", linked: "APP에 등록된 예약 메시지",
     dismissed: "예약 처리 대상에서 제외된 메시지", quarantined: "형식 또는 내용의 별도 확인이 필요한 메시지" },
   events: { reservation_created: "예약 등록", reservation_updated: "예약 수정", status_changed: "상태 변경", table_linked: "테이블 배정",
     table_released: "배정 해제", contact_viewed: "연락처 열람", pii_purged: "개인정보 삭제", pos_linked: "POS 주문 연결", pos_unlinked: "POS 주문 연결 해제" },
@@ -73,7 +72,6 @@ const vi: typeof ko = {
   mismatch: "Phát hiện nội dung thay đổi", reprocess: "Kiểm tra lại", reprocessCount: "Số lần kiểm tra lại", dismiss: "Loại khỏi xử lý", reviewNote: "Ghi chú xử lý",
   candidate: "Tạo đề xuất đặt bàn", linked: "Đặt bàn liên kết", inboxEmpty: "Chưa có tin nhắn", inboxId: "Tin nhắn",
   inboxDateRange: "Khoảng ngày", inboxFrom: "Từ ngày", inboxTo: "Đến ngày", inboxApplyRange: "Xem",
-  inboxPeriods: { 1: "1 ngày", 7: "7 ngày", 30: "30 ngày" },
   inboxCandidate: "Thông tin đặt bàn", inboxCandidateMissing: "Các mục chưa rõ được để trống. Vui lòng xem tin nhắn gốc và điền thông tin.",
   inboxCandidateVerify: "Kiểm tra tin nhắn gốc và thông tin đặt bàn trước khi lưu.", inboxOptions: "Thông tin thêm và phân bàn",
   inboxReviews: {
@@ -86,7 +84,7 @@ const vi: typeof ko = {
   limited: "Đã đạt giới hạn truy vấn. Vui lòng thu hẹp khoảng ngày.", privateHint: "Thông tin cá nhân được hiển thị theo quyền truy cập", filter: "Bộ lọc",
   states: { pending: "Chờ xác nhận", confirmed: "Đã xác nhận", arrived: "Đã đến", completed: "Hoàn tất", cancelled: "Đã hủy", no_show: "Không đến" },
   inboxStates: { "": "Tất cả tin nhắn", received: "Chờ xử lý", quarantined: "Cần xem xét", linked: "Đã tạo đặt bàn", dismissed: "Đã loại khỏi xử lý" },
-  inboxStateDescriptions: { "": "Tất cả tin nhắn đã nhận", received: "Tin nhắn chưa được xử lý", linked: "Tin nhắn đã được tạo đặt bàn trong ứng dụng",
+  inboxStateDescriptions: { "": "Tất cả tin nhắn đã nhận, trừ tin đã loại khỏi xử lý", received: "Tin nhắn chưa được xử lý", linked: "Tin nhắn đã được tạo đặt bàn trong ứng dụng",
     dismissed: "Tin nhắn được loại khỏi quy trình đặt bàn", quarantined: "Tin nhắn cần kiểm tra định dạng hoặc nội dung" },
   events: { reservation_created: "Tạo đặt bàn", reservation_updated: "Sửa đặt bàn", status_changed: "Đổi trạng thái", table_linked: "Phân bàn",
     table_released: "Bỏ phân bàn", contact_viewed: "Xem thông tin liên hệ", pii_purged: "Xóa thông tin cá nhân", pos_linked: "Liên kết đơn POS", pos_unlinked: "Bỏ liên kết đơn POS" },
