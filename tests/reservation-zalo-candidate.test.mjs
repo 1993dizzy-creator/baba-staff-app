@@ -98,6 +98,8 @@ test('requires positive booking evidence and a complete unambiguous seat request
   assert.equal(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).ready, true);
   assert.equal(analyzeZaloReservation(received(valid + '\nBAR1-3')).ready, false);
   assert.equal(analyzeZaloReservation(received(valid + '\nb14')).ready, true);
+  assert.deepEqual(analyzeZaloReservation(received(valid + '\nBàn: 14')).tables.tableNames, ['14']);
+  assert.equal(analyzeZaloReservation(received(valid.replace('3ng', 'tầm 3ng'))).ready, false);
   assert.equal(analyzeZaloReservation(received(valid.replace('2026-12-25', '25/12'))).ready, false);
   assert.equal(analyzeZaloReservation(received(valid + '\nlùi xuống 20h')).intent, 'change');
   assert.equal(analyzeZaloReservation(received(valid + '\nhủy')).intent, 'cancel');

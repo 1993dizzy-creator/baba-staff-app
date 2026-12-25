@@ -11,7 +11,7 @@ export function visibleZaloMessage(text: string): string {
 }
 
 const cancel = /취소|(?<![\p{L}\p{N}])(?:hủy|huỷ|cancel|cancelled|canceled)(?![\p{L}\p{N}])/iu;
-const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đổi|dời|hoãn|sửa|thay đổi|lùi\s+xuống|reschedule)(?![\p{L}\p{N}])/iu;
+const change = /변경|수정|바꿔|바꾸|미뤄|연기|(?<![\p{L}\p{N}])(?:đổi|dời|hoãn|sửa|thay đổi|lùi\s+(?:xuống|sang|lại|giờ)|reschedule)(?![\p{L}\p{N}])/iu;
 const multiple = /(?:두|둘|세|여러|[2-9])\s*(?:건|팀|개의?\s*예약)|(?:hai|ba|[2-9])\s*(?:lượt|nhóm|đơn|lịch|yêu cầu)\s*đặt|(?:예약|đặt bàn)\s*(?:#\s*)?[12]\s*[:.)](?!\d)/iu;
 const alternative = /(?:또는|혹은|아니면|중\s*하나|(?<![\p{L}\p{N}])hoặc(?![\p{L}\p{N}]))/iu;
 const duplicate = /중복\s*(?:예약|접수)|다시\s*보냄|이미\s*등록|(?:đặt|gửi)\s*trùng|gửi\s*lại|đã\s*đặt/iu;
@@ -128,7 +128,7 @@ export function zaloInboxCandidate(item: InboxItem): InboxCandidate {
   }) };
 }
 
-const tableHint = /(?<![\p{L}\p{N}])(?:BAR\s*\d+|b\s*\d+|(?:bàn|table|테이블)\s*(?:số|#)?\s*\d+)(?![\p{L}\p{N}])/giu;
+const tableHint = /(?<![\p{L}\p{N}])(?:BAR\s*[:#]?\s*\d+|b\s*\d+|(?:bàn|table|테이블)\s*(?:số|#|[:：])?\s*\d+)(?![\p{L}\p{N}])/giu;
 
 function tableRequest(text: string) {
   const hints = [...text.matchAll(tableHint)];
@@ -169,7 +169,8 @@ export function analyzeZaloReservation(item: InboxItem) {
   }
   const f = candidate.fields;
   const unsupportedDate = /(?<![\d/.-])\d{1,2}([/.-])\d{1,2}(?!\d|[/.-]\d)/u.test(text);
-  const ready = !tables.unsafe && !unsupportedDate && !!(f.customerName && f.visitDate && f.visitTime && f.partySize)
+  const uncertain = /미정|예정인원|확인\s*중|아마|(?<!\p{L})(?:(?:chưa\s+chốt|chưa\s+xác\s+nhận|có\s+thể|dự\s+kiến|tentative|maybe)(?!\p{L})|(?:khoảng|tầm)\s*\d)/iu;
+  const ready = !tables.unsafe && !unsupportedDate && !uncertain.test(text) && !!(f.customerName && f.visitDate && f.visitTime && f.partySize)
     && (!tables.bar || !tables.tableNames.length || tables.tableNames.length === f.partySize);
   return { intent: "new", tables, candidate, ready } as const;
 }
