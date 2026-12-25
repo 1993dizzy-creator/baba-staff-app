@@ -10,6 +10,7 @@ import ReservationDialog from "./ReservationDialog";
 import { ReservationEditor } from "./ReservationForm";
 import { errorText, reservationRequest, ReservationRequestError, stamp } from "./client";
 import styles from "./reservations.module.css";
+import tableStyles from "@/app/(protected)/tables/tables.module.css";
 
 // The existing inbox DTO contains Zalo records only. Select a different adapter when another source ships.
 const inboxSources = { zalo: { label: "Zalo", icon: "/icons/zalo.svg", candidate: zaloInboxCandidate, displayText: visibleZaloMessage } };
@@ -37,8 +38,8 @@ function inboxDateLabels(from: string, to: string, today: string, lang: "ko" | "
   return { start: label(from), end: from === to ? null : label(to) };
 }
 
-export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, onSaved, onReservation, onUnauthorized }: {
-  t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean;
+export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, parentLoading, onSaved, onReservation, onUnauthorized }: {
+  t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean; parentLoading: boolean;
   tables: ReservationTable[]; onSaved: (id: number, partial: boolean, review?: ReservationTableReview) => void;
   refreshKey: number; onReservation: (id: number) => void; onUnauthorized: () => void;
 }) {
@@ -47,7 +48,8 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const [filterOpen, setFilterOpen] = useState(false);
   const [status, setStatus] = useState<InboxItem["status"] | "">("");
   const [items, setItems] = useState<InboxItem[]>([]), [detail, setDetail] = useState<InboxDetail | null>(null);
-  const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [settledKey, setSettledKey] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [note, setNote] = useState(""), [dismissing, setDismissing] = useState(false), [truncated, setTruncated] = useState(false);
   const request = useRef<AbortController | null>(null), detailRequest = useRef<AbortController | null>(null), lock = useRef(false);
   const messageButton = useRef<HTMLButtonElement | null>(null);
@@ -57,6 +59,9 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const panelId = useId();
   const datePanelOpen = draftRange !== null;
   const panelOpen = datePanelOpen || filterOpen;
+  const requestKey = `${from}:${to}:${status}:${refreshKey}`;
+  const loading = settledKey !== requestKey;
+  const inboxLoading = parentLoading || loading;
   useEffect(() => {
     if (!panelOpen) return;
     function dismissOnOutsidePointer(event: PointerEvent) {
@@ -71,7 +76,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   const load = useCallback(async () => {
     if (!allowed) return;
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
-    setLoading(true); setError(""); setItems([]);
+    setSettledKey(null); setError(""); setItems([]);
     try {
       const queryStatus = status || activeInboxStatuses.join(",");
       const result = await reservationRequest<{ items: InboxItem[]; truncated: boolean }>(`/inbox?from=${from}&to=${to}&status=${queryStatus}`, { signal: controller.signal });
@@ -79,9 +84,9 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized(); else setError(errorText(e, t));
-    } finally { if (!controller.signal.aborted) setLoading(false); }
-  }, [allowed, from, to, status, t, onUnauthorized]);
-  useEffect(() => { void load(); return () => request.current?.abort(); }, [load, refreshKey]);
+    } finally { if (!controller.signal.aborted) setSettledKey(requestKey); }
+  }, [allowed, from, to, status, requestKey, t, onUnauthorized]);
+  useEffect(() => { void load(); return () => request.current?.abort(); }, [load]);
   useEffect(() => () => detailRequest.current?.abort(), []);
   async function open(id: number) {
     detailRequest.current?.abort(); const controller = new AbortController(); detailRequest.current = controller;
@@ -190,15 +195,18 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
       </div>
     </div>
     {error && !detail ? <p role="alert" className={styles.error}>{error}</p> : null}
-    {loading ? <p role="status">{t.loading}</p> : null}
-    {truncated ? <p role="status">{t.limited}</p> : null}
-    {!loading && !items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}{status ? ` · ${statusLabel}` : ""}</p> : null}
-    <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
-      onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
-      <span className={styles.inboxCardTitle}>{sourceIcon}<strong>{t.inboxId} #{i.id}</strong></span>
-      <span className={styles.inboxCardMeta}><span>{stamp(i.receivedAt, lang)}</span>
-        <span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span></span>
-      {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
+    {inboxLoading ? <div role="status" className={tableStyles.loadingCard}>
+      <span className={tableStyles.spinner} aria-hidden="true" /><span>{t.loading}</span>
+    </div> : <>
+      {truncated ? <p role="status">{t.limited}</p> : null}
+      {!items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}{status ? ` · ${statusLabel}` : ""}</p> : null}
+      <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
+        onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
+        <span className={styles.inboxCardTitle}>{sourceIcon}<strong>{t.inboxId} #{i.id}</strong></span>
+        <span className={styles.inboxCardMeta}><span>{stamp(i.receivedAt, lang)}</span>
+          <span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span></span>
+        {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
+    </>}
     {item && detail ? <ReservationDialog title={t.inboxId} closeLabel={t.close} busy={busy} onClose={closeDetail} returnFocus={messageButton}
       inboxHeader={{ icon: sourceIcon, status: <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span> }}>
       {error ? <p role="alert" className={styles.error}>{error}</p> : null}
