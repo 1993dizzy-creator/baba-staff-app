@@ -203,7 +203,8 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         join reservation_private.reservations r on r.id=l.reservation_id
         where r.source_inbox_id=$1 and l.released_at is null`,[inbox.inboxId]))[0].table_id,tableId);
       await page.getByRole('dialog').getByRole('button',{name:copy.close,exact:true}).click();
-      await page.locator('select').selectOption('quarantined');
+      await page.getByRole('button',{name:new RegExp(`^${copy.filter}:`)}).click();
+      await page.getByRole('button',{name:copy.inboxStates.quarantined,exact:true}).click();
       await page.getByRole('button').filter({hasText:copy.inboxId+' #'+quarantined.inboxId}).click();
       await page.getByRole('dialog').getByText(JSON.stringify({unknownShape:'SYNTHETIC QUARANTINED ORIGINAL'}),{exact:true}).waitFor();
       await page.getByRole('dialog').getByRole('button',{name:copy.reprocess,exact:true}).click();
@@ -212,7 +213,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       await page.getByRole('dialog').getByRole('button',{name:copy.dismiss,exact:true}).click();
       await page.getByRole('dialog').getByLabel(copy.reviewNote,{exact:true}).fill('Synthetic dismissal note');
       await page.getByRole('dialog').getByRole('button',{name:copy.dismiss,exact:true}).click();
-      await page.getByRole('dialog').getByText(copy.inboxStates.dismissed,{exact:true}).waitFor();
+      await page.getByRole('dialog').locator('[data-state="dismissed"]').getByText(copy.inboxStates.dismissed,{exact:true}).waitFor();
       assert.equal((await queryRows(db,'select review_note from reservation_private.inbox where id=$1',[quarantined.inboxId]))[0].review_note,
         'Synthetic dismissal note');
       await page.close();
