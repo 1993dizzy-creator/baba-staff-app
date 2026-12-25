@@ -30,20 +30,24 @@ const LOCK_MS = 60_000;
 export type LostDecision = {
   readonly userKey: string | null; readonly userId: number; readonly month: string; readonly decision: "approved" | "rejected";
   readonly sourceHash: string; readonly decisionId: number | null; readonly sentAt: number;
-  /** Place of the loss, then of the last read used for it, in the order they began. */
-  order: number;
+  /** Places in the one order of all requests and reads: when it was sent, and when its answer was lost. */
+  readonly sentOrder: number; readonly lostOrder: number;
   /** May be chosen again. */ free: boolean;
   /** A read showed another decision than the one seen when it was sent. */ over: boolean;
 };
-const lost = new Map<number, LostDecision>();
+/** All of these belong to one account and one record: an answer never touches the state of another account. */
+const recordKey = (userKey: string | null, attendanceRecordId: number) => `${userKey}:${attendanceRecordId}`;
+const lost = new Map<string, LostDecision>();
+/** The last decision known to be saved (its sentOrder), and the last read in use (its place). */
+const saved = new Map<string, number>();
+const applied = new Map<string, number>();
 let order = 0;
 /** Not the wall clock: a corrected device time must not shorten the lock. */
 const now = () => performance.now();
 
 /** The last decision of this account about the record that got no answer. */
 export function lostDecision(attendanceRecordId: number): LostDecision | null {
-  const sent = lost.get(attendanceRecordId);
-  return sent && sent.userKey === readCachedUserKey() ? sent : null;
+  return lost.get(recordKey(readCachedUserKey(), attendanceRecordId)) ?? null;
 }
 
 /**
@@ -65,20 +69,20 @@ export function unconfirmedState(review: ExtraWorkReview): "locked" | "free" | n
   return sent.free ? "free" : "locked";
 }
 
-/** False: a read that began later already showed another decision, so these values are old ones. */
-function applyRead(asked: readonly number[], reviews: ReadonlyMap<number, ExtraWorkReview>, readOrder: number, readAt: number): boolean {
-  let usable = true;
-  for (const id of asked) {
-    const sent = lostDecision(id);
-    if (!sent) continue;
-    if (readOrder < sent.order) { if (sent.over) usable = false; continue; }
-    sent.order = readOrder;
-    const review = reviews.get(id);
-    if (!review) continue;
+/** False: the answer to a later read of one of these records is already in use, so this whole one is old and changes nothing. */
+function applyRead(userKey: string | null, asked: readonly number[], reviews: ReadonlyMap<number, ExtraWorkReview>, readOrder: number, readAt: number): boolean {
+  const keys = asked.map((id) => recordKey(userKey, id));
+  if (keys.some((key) => (applied.get(key) ?? 0) > readOrder)) return false;
+  for (const [index, key] of keys.entries()) {
+    applied.set(key, readOrder);
+    const sent = lost.get(key);
+    const review = reviews.get(asked[index]);
+    // A read that began before the answer was lost says nothing about it.
+    if (!sent || !review || readOrder < sent.lostOrder) continue;
     if (review.decisionId !== sent.decisionId) sent.over = true;
     else if (lostVerdict(sent, review) === "open" && readAt - sent.sentAt >= LOCK_MS) sent.free = true;
   }
-  return usable;
+  return true;
 }
 
 /** The attendance record of an unresolved extra-work card, or null when the card has no direct action. */
@@ -102,7 +106,7 @@ export async function readExtraWorkReviews(subjects: number[]): Promise<ExtraWor
     if (!response.ok || json?.ok !== true || !Array.isArray(json.reviews)) return null;
     const reviews = new Map((json.reviews as ExtraWorkReview[]).map((review) => [review.attendanceRecordId, review]));
     // Answers of another account, or older than what is already known, are not shown and settle nothing.
-    if (readCachedUserKey() !== userKey || !applyRead(ids, reviews, readOrder, readAt)) return null;
+    if (readCachedUserKey() !== userKey || !applyRead(userKey, ids, reviews, readOrder, readAt)) return null;
     return { asked: new Set(ids), reviews };
   } catch {
     return null;
@@ -114,11 +118,18 @@ export async function decideExtraWork(review: ExtraWorkReview, decision: "approv
   request?: ExtraWorkRequest): Promise<ExtraWorkOutcome> {
   const { attendanceRecordId, userId, month, sourceHash, decisionId } = review;
   const userKey = readCachedUserKey();
+  const key = recordKey(userKey, attendanceRecordId);
   const sentAt = now();
+  const sentOrder = ++order;
   const outcome = await sendDecision(review, decision, lang, request);
-  if (outcome.kind === "unknown") {
-    lost.set(attendanceRecordId, { userKey, userId, month, decision, sourceHash, decisionId, sentAt, order: ++order, free: false, over: false });
-  } else if (outcome.kind === "saved") lost.delete(attendanceRecordId);
+  // The answer of an earlier request, arriving late, leaves what a later one of this account recorded as it is.
+  const later = (lost.get(key)?.sentOrder ?? 0) > sentOrder;
+  if (outcome.kind === "unknown" && !later && (saved.get(key) ?? 0) < sentOrder) {
+    lost.set(key, { userKey, userId, month, decision, sourceHash, decisionId, sentAt, sentOrder, lostOrder: ++order, free: false, over: false });
+  } else if (outcome.kind === "saved") {
+    saved.set(key, Math.max(saved.get(key) ?? 0, sentOrder));
+    if (!later) lost.delete(key);
+  }
   return outcome;
 }
 
