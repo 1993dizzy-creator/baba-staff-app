@@ -8,6 +8,7 @@ import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
 import { getCustomReceiptTaxRate, normalizeCustomItemName } from "@/lib/sales/custom-receipt-line";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
@@ -3874,10 +3875,7 @@ function ReceiptList({
 }) {
   if (isLoading) {
     return (
-      <EmptyState
-        title={text.loading}
-        text={text.detailLoading}
-      />
+      <LoadingState label={text.loading} />
     );
   }
 

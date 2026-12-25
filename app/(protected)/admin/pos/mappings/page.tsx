@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import Link from "next/link";
+import LoadingState from "@/components/LoadingState";
 import {
   useCallback,
   useEffect,
@@ -3179,7 +3180,7 @@ export default function AdminPosMappingsPage() {
         </div>
 
         {loading ? (
-          <div className={styles.emptyState}>{pageText.loadingList}</div>
+          <LoadingState label={pageText.loadingList} variant="page" />
         ) : visibleItems.length === 0 ? (
           <div className={styles.emptyState}>{pageText.emptyList}</div>
         ) : (

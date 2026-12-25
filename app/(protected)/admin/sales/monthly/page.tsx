@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { PosInventoryWorkBanner } from "@/components/sales/PosInventoryWorkBanner";
 import { useLanguage } from "@/lib/language-context";
@@ -514,6 +515,9 @@ export default function SalesMonthlyPage() {
   const averageDailyFinalAmount =
     salesDays.length > 0 ? totalDailyFinalAmount / salesDays.length : 0;
   const hasError = Boolean(errorMessage);
+  // First entry and month moves show one spinner. A re-read of the shown month (after a
+  // category save) keeps the page mounted so the menu list keeps its filter.
+  const pageLoading = !currentUserLoaded || (isLoading && monthlyData?.month !== month);
 
   const summaryCards = useMemo(
     () => [
@@ -560,12 +564,6 @@ export default function SalesMonthlyPage() {
       {currentUserLoaded ? <SubNav tabs={tabs} /> : null}
 
       <div style={sectionStyle}>
-        {!currentUserLoaded ? (
-          <section style={noticeCardStyle}>
-            <span style={noticeTitleStyle}>{monthlyText.loading}</span>
-          </section>
-        ) : null}
-
         {currentUserLoaded ? (
         <section style={noticeCardStyle}>
           <div style={noticeHeaderStyle}>
@@ -600,7 +598,7 @@ export default function SalesMonthlyPage() {
         </section>
         ) : null}
 
-        {!isLeader && currentUserLoaded ? (
+        {!isLeader && !pageLoading ? (
         <section style={summaryGridStyle}>
           {summaryCards.map((card) => (
             <SummaryCard
@@ -613,7 +611,7 @@ export default function SalesMonthlyPage() {
         </section>
         ) : null}
 
-        {!isLeader && currentUserLoaded ? (
+        {!isLeader && !pageLoading ? (
         <section style={cardStyle}>
           <div style={sectionHeaderStyle}>
             <h2 style={sectionTitleStyle}>
@@ -646,7 +644,7 @@ export default function SalesMonthlyPage() {
         </section>
         ) : null}
 
-        {!isLeader && currentUserLoaded ? (
+        {!isLeader && !pageLoading ? (
         <section style={cardStyle}>
           <div style={sectionHeaderStyle}>
             <h2 style={sectionTitleStyle}>
@@ -668,7 +666,7 @@ export default function SalesMonthlyPage() {
         </section>
         ) : null}
 
-        {!isLeader && currentUserLoaded ? (
+        {!isLeader && !pageLoading ? (
         <div style={detailTabListStyle}>
           <button
             type="button"
@@ -698,7 +696,7 @@ export default function SalesMonthlyPage() {
         ) : null}
 
         {currentUserLoaded && isLeader ? <PosInventoryWorkBanner lang={lang} mode="part" /> : null}
-        {currentUserLoaded && isLeader ? (
+        {pageLoading ? <LoadingState label={monthlyText.loading} variant="page" /> : currentUserLoaded && isLeader ? (
           <section style={cardStyle}>
             <div style={sectionHeaderStyle}>
               <h2 style={sectionTitleStyle}>

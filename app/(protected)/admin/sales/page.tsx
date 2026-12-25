@@ -9,6 +9,7 @@ import OpenOrdersPanel from "@/components/sales/OpenOrdersPanel";
 import type { OpenOrderKpi } from "@/lib/pos/cukcuk/open-orders-core";
 import { buildDailySalesKpi } from "@/lib/sales/daily-kpi";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
@@ -457,22 +458,18 @@ export default function SalesPage() {
   const summaryCards = [
     {
       label: withEmoji(SALES_UI_EMOJIS.totalSales, dailyText.totalSales),
-      value: isLoading
-        ? dailyText.loading
-        : hasError
-          ? dailyText.error
-          : formatVnd(kpi?.amount),
+      value: hasError
+        ? dailyText.error
+        : formatVnd(kpi?.amount),
       meta: compactKpi
         ? compactMeta(paidMeta(summary?.totalSales, formatVnd), kpi?.mode === "unavailable" ? paidBaseMeta : "")
         : paidBaseMeta,
     },
     {
       label: withEmoji(SALES_UI_EMOJIS.receipts, dailyText.receipts),
-      value: isLoading
-        ? dailyText.loading
-        : hasError
-          ? dailyText.error
-          : `${formatNumber(kpi?.receiptCount)}${dailyText.receiptCountSuffix}`,
+      value: hasError
+        ? dailyText.error
+        : `${formatNumber(kpi?.receiptCount)}${dailyText.receiptCountSuffix}`,
       meta: compactKpi
         ? compactMeta(paidMeta(summary?.paidReceiptCount,
           (value) => `${formatNumber(value)}${dailyText.receiptCountSuffix}`), kpi?.mode === "unavailable" ? paidBaseMeta : "")
@@ -480,11 +477,9 @@ export default function SalesPage() {
     },
     {
       label: withEmoji(SALES_UI_EMOJIS.soldItems, dailyText.soldItems),
-      value: isLoading
-        ? dailyText.loading
-        : hasError
-          ? dailyText.error
-          : `${formatNumber(kpi?.menuLineCount)}${dailyText.itemCountSuffix}`,
+      value: hasError
+        ? dailyText.error
+        : `${formatNumber(kpi?.menuLineCount)}${dailyText.itemCountSuffix}`,
       meta: compactKpi
         ? compactMeta(paidMeta(summary?.salesLineCount,
           (value) => `${formatNumber(value)}${dailyText.itemCountSuffix}`), kpi?.menuNeedsReview ? dailyText.menuCountUnavailable : kpi?.mode === "unavailable" ? paidBaseMeta : "")
@@ -495,13 +490,11 @@ export default function SalesPage() {
         SALES_UI_EMOJIS.averageReceiptAmount,
         dailyText.averageReceiptAmount
       ),
-      value: isLoading
-        ? dailyText.loading
-        : hasError
-          ? dailyText.error
-          : kpi?.averageAmount === null
-            ? dailyText.currentAverageUnavailable
-            : formatVnd(kpi?.averageAmount),
+      value: hasError
+        ? dailyText.error
+        : kpi?.averageAmount === null
+          ? dailyText.currentAverageUnavailable
+          : formatVnd(kpi?.averageAmount),
       meta: includesOpen
         ? (kpi?.mode === "complete" ? ((kpi.openOrders?.open?.orderCount ?? 0) > 0 ? dailyText.compactProvisional : "") : dailyText.compactPartial)
         : kpi?.mode === "unavailable" ? dailyText.overallScaleUnavailable : dailyText.paidReceiptBase,
@@ -579,132 +572,132 @@ export default function SalesPage() {
         </section>
 
         <PosInventoryWorkBanner lang={lang} mode="admin" businessDate={businessDate} refreshKey={closeRefreshKey} />
-        <section style={summaryGridStyle}>
-          {summaryCards.map((card) => (
-            <SummaryCard
-              key={card.label}
-              label={card.label}
-              value={card.value}
-              meta={card.meta}
-            />
-          ))}
-        </section>
+        {/* One spinner for the date's figures; the date controls and the work banner stay. */}
+        {isLoading ? <LoadingState label={dailyText.loading} variant="page" /> : (
+          <>
+            <section style={summaryGridStyle}>
+              {summaryCards.map((card) => (
+                <SummaryCard
+                  key={card.label}
+                  label={card.label}
+                  value={card.value}
+                  meta={card.meta}
+                />
+              ))}
+            </section>
 
-        {!isLoading && !hasError ? (
-          <OpenOrdersPanel data={kpi?.openOrders} text={dailyText} active={Boolean(kpi && kpi.mode !== "paid")} />
-        ) : null}
+            {!hasError ? (
+              <OpenOrdersPanel data={kpi?.openOrders} text={dailyText} active={Boolean(kpi && kpi.mode !== "paid")} />
+            ) : null}
 
-        {!isLoading && !hasError && paymentReconciliation?.status === "mismatch" ? (
-          <section role="alert" style={warningCardStyle}>
-            <strong>{dailyText.paymentMismatchWarning}</strong>
-            <span>
-              {dailyText.mismatchReceiptLabel} {formatNumber(paymentReconciliation.mismatchReceiptCount)}
-              {dailyText.receiptCountSuffix} · {dailyText.receiptTotalLabel}{" "}
-              {formatVnd(paymentReconciliation.receiptTotal)} · {dailyText.paymentTotal}{" "}
-              {formatVnd(paymentReconciliation.paymentTotal)} · {dailyText.differenceLabel}{" "}
-              {formatSignedVnd(paymentReconciliation.delta)}
-            </span>
-          </section>
-        ) : null}
+            {!hasError && paymentReconciliation?.status === "mismatch" ? (
+              <section role="alert" style={warningCardStyle}>
+                <strong>{dailyText.paymentMismatchWarning}</strong>
+                <span>
+                  {dailyText.mismatchReceiptLabel} {formatNumber(paymentReconciliation.mismatchReceiptCount)}
+                  {dailyText.receiptCountSuffix} · {dailyText.receiptTotalLabel}{" "}
+                  {formatVnd(paymentReconciliation.receiptTotal)} · {dailyText.paymentTotal}{" "}
+                  {formatVnd(paymentReconciliation.paymentTotal)} · {dailyText.differenceLabel}{" "}
+                  {formatSignedVnd(paymentReconciliation.delta)}
+                </span>
+              </section>
+            ) : null}
 
-        {!isLoading && !hasError && closeCheck?.status === "mismatch" ? (
-          <section role="alert" style={warningCardStyle}>
-            <strong>{dailyText.closeMismatchWarning}</strong>
-            <span>
-              {dailyText.closedTotalLabel} {formatVnd(closeCheck.closedTotal ?? 0)} ·{" "}
-              {dailyText.currentPaymentTotalLabel} {formatVnd(closeCheck.currentTotal)} ·{" "}
-              {dailyText.differenceLabel} {formatSignedVnd(closeCheck.delta)}
-            </span>
-            <span>{dailyText.closeMismatchHint}</span>
-          </section>
-        ) : null}
+            {!hasError && closeCheck?.status === "mismatch" ? (
+              <section role="alert" style={warningCardStyle}>
+                <strong>{dailyText.closeMismatchWarning}</strong>
+                <span>
+                  {dailyText.closedTotalLabel} {formatVnd(closeCheck.closedTotal ?? 0)} ·{" "}
+                  {dailyText.currentPaymentTotalLabel} {formatVnd(closeCheck.currentTotal)} ·{" "}
+                  {dailyText.differenceLabel} {formatSignedVnd(closeCheck.delta)}
+                </span>
+                <span>{dailyText.closeMismatchHint}</span>
+              </section>
+            ) : null}
 
-        {!isLoading && !hasError && closeCheck?.status === "snapshot_invalid" ? (
-          <section role="alert" style={warningCardStyle}>
-            <strong>{dailyText.closeSnapshotInvalid}</strong>
-          </section>
-        ) : null}
+            {!hasError && closeCheck?.status === "snapshot_invalid" ? (
+              <section role="alert" style={warningCardStyle}>
+                <strong>{dailyText.closeSnapshotInvalid}</strong>
+              </section>
+            ) : null}
 
-        <section style={cardStyle}>
-          <div style={sectionHeaderStyle}>
-            <h2 style={sectionTitleStyle}>
-              {withEmoji(SALES_UI_EMOJIS.paymentSummary, dailyText.paymentSummary)}
-            </h2>
-            <span style={sectionMetaStyle}>{dailyText.paymentBase}</span>
-          </div>
+            <section style={cardStyle}>
+              <div style={sectionHeaderStyle}>
+                <h2 style={sectionTitleStyle}>
+                  {withEmoji(SALES_UI_EMOJIS.paymentSummary, dailyText.paymentSummary)}
+                </h2>
+                <span style={sectionMetaStyle}>{dailyText.paymentBase}</span>
+              </div>
 
-          <div style={paymentMethodGridStyle}>
-            {paymentRows.map((row) => (
-              <div key={row.label} style={paymentMethodStyle}>
-                <span style={paymentMethodLabelStyle}>{row.label}</span>
-                <strong style={paymentMethodValueStyle}>
-                  {isLoading ? dailyText.loading : hasError ? dailyText.error : row.value}
+              <div style={paymentMethodGridStyle}>
+                {paymentRows.map((row) => (
+                  <div key={row.label} style={paymentMethodStyle}>
+                    <span style={paymentMethodLabelStyle}>{row.label}</span>
+                    <strong style={paymentMethodValueStyle}>
+                      {hasError ? dailyText.error : row.value}
+                    </strong>
+                  </div>
+                ))}
+              </div>
+
+              <div style={paymentTotalStyle}>
+                <span style={paymentTotalLabelStyle}>{dailyText.paymentTotal}</span>
+                <strong style={paymentTotalValueStyle}>
+                  {hasError
+                    ? dailyText.error
+                    : formatVnd(paymentSummary?.paymentTotalAmount)}
                 </strong>
               </div>
-            ))}
-          </div>
+            </section>
 
-          <div style={paymentTotalStyle}>
-            <span style={paymentTotalLabelStyle}>{dailyText.paymentTotal}</span>
-            <strong style={paymentTotalValueStyle}>
-              {isLoading
-                ? dailyText.loading
-                : hasError
-                  ? dailyText.error
-                  : formatVnd(paymentSummary?.paymentTotalAmount)}
-            </strong>
-          </div>
-        </section>
+            <section style={cardStyle}>
+              <div style={sectionHeaderStyle}>
+                <h2 style={sectionTitleStyle}>
+                  {withEmoji(SALES_UI_EMOJIS.taxSummary, dailyText.taxSummary)}
+                </h2>
+                <span style={sectionMetaStyle}>
+                  {dailyText.totalTax} {formatVnd(taxSummary?.totalTaxAmount)}
+                </span>
+              </div>
 
-        <section style={cardStyle}>
-          <div style={sectionHeaderStyle}>
-            <h2 style={sectionTitleStyle}>
-              {withEmoji(SALES_UI_EMOJIS.taxSummary, dailyText.taxSummary)}
-            </h2>
-            <span style={sectionMetaStyle}>
-              {dailyText.totalTax} {isLoading ? "-" : formatVnd(taxSummary?.totalTaxAmount)}
-            </span>
-          </div>
+              <TaxSummaryList
+                hasError={hasError}
+                text={dailyText}
+                taxByRate={taxSummary?.taxByRate || []}
+                taxSavingAmount={taxSummary?.taxSavingAmount || 0}
+                amountDifferenceAmount={taxSummary?.amountDifferenceAmount || 0}
+              />
+            </section>
 
-          <TaxSummaryList
-            isLoading={isLoading}
-            hasError={hasError}
-            text={dailyText}
-            taxByRate={taxSummary?.taxByRate || []}
-            taxSavingAmount={taxSummary?.taxSavingAmount || 0}
-            amountDifferenceAmount={taxSummary?.amountDifferenceAmount || 0}
-          />
-        </section>
+            <section style={cardStyle}>
+              <div style={sectionHeaderStyle}>
+                <h2 style={sectionTitleStyle}>
+                  {withEmoji(SALES_UI_EMOJIS.hourlySales, dailyText.hourlySales)}
+                </h2>
+                <span style={sectionMetaStyle}>{dailyText.businessDayBase}</span>
+              </div>
 
-        <section style={cardStyle}>
-          <div style={sectionHeaderStyle}>
-            <h2 style={sectionTitleStyle}>
-              {withEmoji(SALES_UI_EMOJIS.hourlySales, dailyText.hourlySales)}
-            </h2>
-            <span style={sectionMetaStyle}>{dailyText.businessDayBase}</span>
-          </div>
+              <HourlySalesList
+                hourlySales={salesData?.hourlySales || []}
+                text={dailyText}
+              />
+            </section>
 
-          <HourlySalesList
-            isLoading={isLoading}
-            hourlySales={salesData?.hourlySales || []}
-            text={dailyText}
-          />
-        </section>
+            <section style={cardStyle}>
+              <div style={sectionHeaderStyle}>
+                <h2 style={sectionTitleStyle}>
+                  {withEmoji(SALES_UI_EMOJIS.topItems, dailyText.topItems)}
+                </h2>
+                <span style={sectionMetaStyle}>{dailyText.soldItemBase}</span>
+              </div>
 
-        <section style={cardStyle}>
-          <div style={sectionHeaderStyle}>
-            <h2 style={sectionTitleStyle}>
-              {withEmoji(SALES_UI_EMOJIS.topItems, dailyText.topItems)}
-            </h2>
-            <span style={sectionMetaStyle}>{dailyText.soldItemBase}</span>
-          </div>
-
-          <TopItemsList
-            isLoading={isLoading}
-            text={dailyText}
-            topItems={salesData?.topItems || []}
-          />
-        </section>
+              <TopItemsList
+                text={dailyText}
+                topItems={salesData?.topItems || []}
+              />
+            </section>
+          </>
+        )}
       </div>
     </Container>
   );
@@ -729,24 +722,18 @@ function SummaryCard({
 }
 
 function TaxSummaryList({
-  isLoading,
   hasError,
   text,
   taxByRate,
   taxSavingAmount,
   amountDifferenceAmount,
 }: {
-  isLoading: boolean;
   hasError: boolean;
   text: SalesDailyViewText;
   taxByRate: NonNullable<SalesTodayResponse["taxSummary"]>["taxByRate"];
   taxSavingAmount: number;
   amountDifferenceAmount: number;
 }) {
-  if (isLoading) {
-    return <EmptyState title={text.loading} text={text.taxDataLoading} />;
-  }
-
   if (hasError) {
     return <EmptyState title={text.error} text={text.taxDataLoadFailed} />;
   }
@@ -789,18 +776,12 @@ function TaxSummaryList({
 }
 
 function HourlySalesList({
-  isLoading,
   text,
   hourlySales,
 }: {
-  isLoading: boolean;
   text: SalesDailyViewText;
   hourlySales: NonNullable<SalesTodayResponse["hourlySales"]>;
 }) {
-  if (isLoading) {
-    return <EmptyState title={text.loading} text={text.hourlyDataLoading} />;
-  }
-
   if (hourlySales.length === 0) {
     return <EmptyState title={text.noData} text={text.noHourlySalesData} />;
   }
@@ -832,18 +813,12 @@ function HourlySalesList({
 }
 
 function TopItemsList({
-  isLoading,
   text,
   topItems,
 }: {
-  isLoading: boolean;
   text: SalesDailyViewText;
   topItems: NonNullable<SalesTodayResponse["topItems"]>;
 }) {
-  if (isLoading) {
-    return <EmptyState title={text.loading} text={text.topItemsLoading} />;
-  }
-
   if (topItems.length === 0) {
     return <EmptyState title={text.noData} text={text.noTopItemsData} />;
   }

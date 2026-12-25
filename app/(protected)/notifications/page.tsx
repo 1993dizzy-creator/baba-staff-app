@@ -4,6 +4,7 @@ import { Suspense, useCallback, useEffect, useRef, useState, useSyncExternalStor
 import type { CSSProperties, MouseEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
 import { NotificationDetailDialog } from "@/components/notifications/NotificationDetailDialog";
 import { ExtraWorkReviewPanel, useExtraWorkReviews } from "@/components/notifications/ExtraWorkReviewPanel";
@@ -378,7 +379,7 @@ function NotificationHistory() {
       {notice ? <p role="status" style={styles.notice}>{notice}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
 
-      {state === "loading" ? <p style={styles.status}>{t.loading}</p> : null}
+      {state === "loading" ? <LoadingState label={t.loading} variant="page" /> : null}
       {state === "unavailable" ? <p style={styles.status}>{t.notInstalled}</p> : null}
       {state === "denied" ? <p role="alert" style={styles.status}>{t.denied}</p> : null}
       {state === "error" ? (

@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import LoadingState from "@/components/LoadingState";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { KeepingListCard, KeepingSkeleton } from "@/components/bar/keeping/KeepingBasics";
+import { KeepingListCard } from "@/components/bar/keeping/KeepingBasics";
 import { primaryButtonStyle, secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
 import { WorkBannerGroup, type WorkBannerItem } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -217,7 +218,6 @@ function KeepingList({ scope }: { scope: string | null }) {
     workItems.push({ id: "loading", kind: "info", title: et.loading, announce: "status" });
   }
 
-  const initialLoading = !initialized && waiting;
   const empty = initialized && !waiting && !failure && items.length === 0;
   const detailSuffix = useMemo(() => queryKey ? `?from=${encodeURIComponent(`/bar/keeping?${queryKey}`)}` : "", [queryKey]);
   const hasFilter = Boolean(urlSearch || zone || expiry);
@@ -255,7 +255,7 @@ function KeepingList({ scope }: { scope: string | null }) {
       {failure?.kind === "forbidden" && <State role="alert" message={rt.listForbidden} />}
       {failure?.kind === "failed" && <State role="alert" message={failure.cursor ? (lang === "vi" ? "Không thể tải thêm danh sách giữ rượu. Danh sách hiện tại được giữ nguyên." : "추가 키핑을 불러오지 못했습니다. 기존 목록은 유지됩니다.") : rt.listFailed} action={<button disabled={more} onClick={() => void load(failure.cursor)} style={secondaryButtonStyle}>{t.retry}</button>} />}
         <div aria-busy={waiting} style={{ display: "grid", gap: 8 }}>
-          {initialLoading ? [0, 1, 2, 3].map((index) => <KeepingSkeleton key={index} />) : waiting ? <div role="status" aria-live="polite" style={{ minHeight: 150, display: "grid", placeItems: "center", color: "#6b7280", fontSize: 12, fontWeight: 700 }}><span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><span aria-hidden="true" style={{ width: 16, height: 16, border: "2px solid #d1d5db", borderTopColor: "#374151", borderRadius: "50%", animation: "bar-keeping-spin .8s linear infinite" }} />{t.loading}</span><style>{`@keyframes bar-keeping-spin{to{transform:rotate(360deg)}}`}</style></div> : items.map((item) => <KeepingListCard key={item.id} item={item} lang={lang} href={`/bar/keeping/${item.id}${detailSuffix}`} />)}
+          {waiting ? <LoadingState label={t.loading} variant="page" /> : items.map((item) => <KeepingListCard key={item.id} item={item} lang={lang} href={`/bar/keeping/${item.id}${detailSuffix}`} />)}
         </div>
       {empty ? <State message={hasFilter ? t.noResults : status === "active" ? t.noActive : t.noClosed} action={hasFilter ? <button onClick={() => { setSearch(""); replace({ q: null, zone: null, expiry: null }); }} style={secondaryButtonStyle}>{t.reset}</button> : undefined} /> : null}
       {next && !waiting && !failure ? <button disabled={more} onClick={() => void load(next)} style={{ ...secondaryButtonStyle, width: "100%", marginTop: 10 }}>{more ? t.loading : t.loadMore}</button> : null}

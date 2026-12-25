@@ -69,7 +69,3 @@ function shortDate(value: string, lang: "ko" | "vi") {
   const day = parts.find((part) => part.type === "day")?.value ?? "";
   return lang === "vi" ? `${day}/${month}` : `${month}.${day}.`;
 }
-
-export function KeepingSkeleton() {
-  return <div aria-hidden style={{ minHeight: 102, padding: 11, border: "1px solid #e5e7eb", borderRadius: 16, display: "flex", gap: 11 }}><div style={{ width: 64, height: 78, borderRadius: 10, background: "#e5e7eb" }} /><div style={{ flex: 1, display: "grid", gap: 8, alignContent: "center" }}>{["60%", "85%", "48%"].map((width) => <div key={width} style={{ height: 11, width, borderRadius: 6, background: "#e5e7eb" }} />)}</div></div>;
-}

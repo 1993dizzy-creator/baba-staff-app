@@ -550,21 +550,6 @@
   font-weight: 750;
 }
 
-.skeleton {
-  height: 180px;
-  margin-top: 8px;
-  border-radius: 13px;
-  background: linear-gradient(90deg, #f3f4f6 25%, #fafafa 50%, #f3f4f6 75%);
-  background-size: 200% 100%;
-  animation: pulse 1.4s infinite;
-}
-
-@keyframes pulse {
-  to {
-    background-position: -200% 0;
-  }
-}
-
 @media (max-width: 390px) {
 
   .breakdownHeader {

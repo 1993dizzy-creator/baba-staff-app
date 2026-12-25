@@ -3,6 +3,7 @@
 import { Suspense, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { useLanguage } from "@/lib/language-context";
 import { notificationText } from "@/lib/text/notifications";
 import { isSafeInternalHref } from "@/lib/notifications/types";
@@ -35,7 +36,7 @@ function OpenNotification() {
     return () => controller.abort();
   }, [id, router]);
 
-  return <Container><p style={{ padding: "28px 0", textAlign: "center", color: "#6b7280", fontSize: 14 }}>{t.loading}</p></Container>;
+  return <Container><LoadingState label={t.loading} variant="page" /></Container>;
 }
 
 export default function NotificationOpenPage() {

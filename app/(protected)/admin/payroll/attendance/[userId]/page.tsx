@@ -7,6 +7,7 @@ import { compareAttendanceStaff } from "@/lib/attendance/staff-sort";
 import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
 import { getAdjacentStaffId, getStaffDetailUrl, getStaffSwipeDirection, SWIPE_INTERACTIVE_SELECTOR, type StaffDirection } from "@/lib/attendance/staff-navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { useLanguage } from "@/lib/language-context";
 import { ui } from "@/lib/styles/ui";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
@@ -583,7 +584,7 @@ export default function AttendanceUserDetailPage() {
                     </button>
                 </div>
             ) : isLoading || loadedScope !== scope ? (
-                <div style={emptyStyle}>{c.loading}</div>
+                <LoadingState label={c.loading} variant="page" />
             ) : (
                 <>
                     <Calendar

@@ -5,6 +5,7 @@ import { fenceAdminWorkWrite } from "@/lib/auth/admin-work-history";
 import type { CSSProperties } from "react";
 import ChevronIcon from "@/components/ChevronIcon";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import NotificationSettingsTab from "@/components/notifications/NotificationSettingsTab";
@@ -464,7 +465,7 @@ export default function StoreSettingsPage() {
   if (!data && !error) {
     return (
       <Container>
-        <p style={styles.status}>{t.loading}</p>
+        <LoadingState label={t.loading} variant="page" />
       </Container>
     );
   }
@@ -1234,7 +1235,7 @@ function ScopedHolidaysTab(props: { lang: "ko" | "vi"; scope: string; accountId:
 
         {error ? <p role="alert" style={styles.error}>{error}</p> : null}
         {loading ? (
-          <p style={styles.holidayLoading}>{t.loading}</p>
+          <LoadingState label={t.loading} />
         ) : !data ? (
           <p role={selected?.status === "unavailable" ? "alert" : "status"} style={styles.muted}>
             <span>{targetWrite?.pending ? t.operationPolicySaving
@@ -2502,7 +2503,6 @@ const styles: Record<string, CSSProperties> = {
     border: "1px dashed #d1d5db",
     textAlign: "center",
   },
-  holidayLoading: { margin: 0, padding: "16px 0", textAlign: "center", color: "#6b7280", fontSize: 12.5 },
   holidayBanners: { display: "grid", gap: 8, marginBottom: 12 },
   holidayReviewDetails: { display: "grid", gap: 8, overflowWrap: "anywhere" },
   holidayPayTarget: {

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import KeepingDetail from "@/components/bar/keeping/KeepingDetail";
-import { KeepingSkeleton } from "@/components/bar/keeping/KeepingBasics";
+import LoadingState from "@/components/LoadingState";
 import type { BarKeeping, KeepingCapabilities } from "@/lib/bar/keeping-types";
 import { fetchBarApi, handleBarApiUnauthorized } from "@/lib/bar/client-auth";
 import { safeKeepingReturnPath } from "@/lib/bar/keeping";
@@ -27,7 +27,7 @@ export default function KeepingDetailPage() {
   }, [params.id, t.error]);
   useEffect(() => { void load(); }, [load]);
   const back = safeKeepingReturnPath(search.get("from"));
-  if (loading) return <div style={{ paddingTop: 2 }}><KeepingSkeleton /></div>;
+  if (loading) return <LoadingState label={t.loading} variant="page" />;
   if (error || !item || !capabilities) return <section role="alert" style={{ ...ui.card, padding: 18, color: "#b91c1c" }}>{error || t.error}<button onClick={() => void load()} style={{ marginLeft: 8 }}>{t.retry}</button></section>;
   return <KeepingDetail item={item} capabilities={capabilities} lang={lang} back={back} onRefresh={load} />;
 }

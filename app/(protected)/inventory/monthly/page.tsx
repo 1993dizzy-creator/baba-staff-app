@@ -7,6 +7,7 @@ import {
 } from "@/lib/inventory/monthly-summary-bars";
 import { usePathname } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { ui } from "@/lib/styles/ui";
 import { useLanguage } from "@/lib/language-context";
@@ -975,18 +976,7 @@ export default function InventoryMonthlyPage() {
       )}
 
       {loading && !data ? (
-        <div
-          style={{
-            ...ui.card,
-            padding: 24,
-            marginBottom: 12,
-            textAlign: "center",
-            color: "#6b7280",
-            fontSize: 13,
-          }}
-        >
-          {c.loading}
-        </div>
+        <LoadingState label={c.loading} variant="page" />
       ) : data ? (
         <>
           <section style={{ ...ui.card, padding: 12, marginBottom: 16 }}>

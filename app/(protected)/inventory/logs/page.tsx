@@ -5,6 +5,7 @@ import { useLanguage } from "@/lib/language-context";
 import { PART_META } from "@/lib/common/parts";
 import { commonText, inventoryText } from "@/lib/text";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { ui } from "@/lib/styles/ui";
 import { getUser } from "@/lib/supabase/auth";
 import InventoryLogGroupCard from "@/components/InventoryLogGroupCard";
@@ -615,7 +616,7 @@ export default function InventoryLogsPage() {
                 }}
             >
                 <div aria-live="polite">
-                    {busy && !history.error && <p role="status">{labels.loading}</p>}
+                    {busy && !history.error && <LoadingState label={labels.loading} variant={displayGroups.length ? "more" : "panel"} />}
                     {history.error && <p role="alert">{labels.failed}</p>}
                     <button type="button" style={ui.subButton} disabled={history.loading} onClick={() => void historyClient.refresh(query, true)}>
                         {history.error ? labels.retry : labels.refresh}

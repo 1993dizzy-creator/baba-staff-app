@@ -37,6 +37,8 @@ export function renderDailySales(data, { lang = 'ko', live = true, loading = fal
     'next/navigation': { usePathname: () => '/admin/sales', useRouter: () => ({}),
       useSearchParams: () => new URLSearchParams({ businessDate: data.businessDate }) },
     '@/components/sales/PosBusinessDayClosePanel': { __esModule: true, default: () => null },
+    '@/components/sales/PosInventoryWorkBanner': { PosInventoryWorkBanner: () => null },
+    '@/components/LoadingState': { __esModule: true, default: ({ label }) => jsxRuntime.jsx('p', { children: label }) },
     '@/components/sales/OpenOrdersPanel': notice,
     '@/lib/sales/daily-kpi': { buildDailySalesKpi },
     '@/components/Container': container, '@/components/SubNav': nav,

@@ -3,10 +3,14 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { CSSProperties, ReactNode } from "react";
+import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
+import { useLanguage } from "@/lib/language-context";
 import { canAccessAdmin, getUser } from "@/lib/supabase/auth";
 
 export default function AdminLayout({ children }: { children: ReactNode }) {
   const router = useRouter();
+  const { lang } = useLanguage();
   const [checked, setChecked] = useState(false);
   const [allowed, setAllowed] = useState(false);
 
@@ -36,9 +40,9 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
 
   if (!checked) {
     return (
-      <main style={styles.centerPage}>
-        <div style={styles.loadingCard}>관리자 권한 확인 중...</div>
-      </main>
+      <Container noPaddingTop>
+        <LoadingState label={lang === "vi" ? "Đang kiểm tra quyền quản trị..." : "관리자 권한 확인 중..."} variant="page" />
+      </Container>
     );
   }
 

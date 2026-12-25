@@ -7,6 +7,7 @@ import { calculateCombinedSalary, type CompensationContract } from "@/lib/payrol
 import type { buildEmployeeLevelHistory } from "@/lib/employee-level/history";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import SubNav from "@/components/SubNav";
 import { PART_VALUES, getPartKey, getPartMeta } from "@/lib/common/parts";
 import {
@@ -1748,7 +1749,7 @@ function AdminUsersContent() {
           <button type="button" disabled={isLoading} onClick={() => setQueryAttempt(current => current + 1)} style={ui.subButton}>{text.retry}</button>
         </div>
       ) : null}
-      {isLoading ? <p style={styles.notice}>{text.loading}</p> : null}
+      {isLoading ? <LoadingState label={text.loading} variant={hasLoadedUsers ? "more" : "page"} /> : null}
       {!isLoading && hasLoadedUsers && !queryError && users.length === 0 ? (
         <p style={styles.notice}>{text.noUsers}</p>
       ) : null}

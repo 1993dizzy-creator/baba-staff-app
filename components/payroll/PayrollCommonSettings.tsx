@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import LoadingState from "@/components/LoadingState";
 import {
   calculateInsuranceAmount,
   percentToBasisPoints,
@@ -270,7 +271,7 @@ export default function PayrollCommonSettings({ vi }: { vi: boolean }) {
   }
 
   if (loading) {
-    return <section style={s.card}>{vi ? "Đang tải cài đặt chung…" : "공통 설정을 불러오는 중입니다…"}</section>;
+    return <LoadingState label={vi ? "Đang tải cài đặt chung…" : "공통 설정을 불러오는 중입니다…"} variant="page" />;
   }
   if (!draft || !snapshot || !bonusDraft || !bonusSnapshot) {
     return <section role="alert" style={{ ...s.card, ...s.error }}>{errorText}<button type="button" style={s.retryButton} onClick={retryInitialLoad}>{vi ? "Tải lại" : "다시 조회"}</button></section>;

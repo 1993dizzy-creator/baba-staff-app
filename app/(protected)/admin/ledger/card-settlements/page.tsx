@@ -2,6 +2,7 @@
 import { Suspense, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { BarSheet } from "@/components/bar/keeping/KeepingUi";
 import { ledgerMonthHref, selectedLedgerMonth } from "@/lib/ledger/month-query";
 import { getBusinessDate } from "@/lib/common/business-time";
@@ -281,11 +282,11 @@ function CardSettlementsContent() {
         <p className={styles.hint}>{t.source} {money(Number(drilldown.sourceAmount??0))} · {t.ledger} {money(Number(drilldown.ledgerAmount??0))}</p>
         {((drilldown.payments as Array<Record<string,unknown>>)||[]).map((payment,i)=><p className={styles.hint} key={String(payment.paymentId??i)}>{String(payment.refNo??"-")} · {String(payment.refDate??"-")} · {String(payment.paymentMethod??"-")} · {money(Number(payment.paymentAmount??0))}</p>)}
       </BarSheet>:null}
-    </>:<p className={styles.empty}>{t.loading}</p>}
+    </>:readFailure?.month===month&&readFailure.data?<p role="alert" className={styles.empty}>{t.readFailed}</p>:<LoadingState label={t.loadingPage} variant="page"/>}
   </main></Container>;
 }
 export default function CardSettlementsPage() {
   const {lang}=useLanguage();
-  return <Suspense fallback={<Container><main>{cardText[lang].loadingPage}</main></Container>}><CardSettlementsContent/></Suspense>;
+  return <Suspense fallback={<Container noPaddingTop><LoadingState label={cardText[lang].loadingPage} variant="page"/></Container>}><CardSettlementsContent/></Suspense>;
 }
 function Card({title,value}:{title:string;value:string}) {return <article className={styles.miniCard}><span>{title}</span><strong>{value}</strong></article>;}

@@ -18,6 +18,7 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
       exports.useSearchParams=()=>{const [query,setQuery]=React.useState(window.qa.query);window.qa.setQuery=setQuery;return React.useMemo(()=>new URLSearchParams(query),[query]);};`,
     '@/lib/language-context': 'exports.useLanguage=()=>({lang:window.qa.lang});',
     './WorkBanner.module.css': 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
+    './LoadingState.module.css': 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
     '@/lib/styles/ui': 'exports.ui={};',
     '@/components/bar/keeping/KeepingBasics': `const React=require('react');exports.KeepingSkeleton=()=>null;
       exports.KeepingListCard=({item})=>React.createElement('div',{'data-item':item.id},item.id);`,

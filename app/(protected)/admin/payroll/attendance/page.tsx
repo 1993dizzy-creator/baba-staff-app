@@ -5,6 +5,7 @@ import type { CSSProperties } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import Container from "@/components/Container";
+import LoadingState from "@/components/LoadingState";
 import { useLanguage } from "@/lib/language-context";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
 import { useWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -596,7 +597,8 @@ function AttendanceOverview() {
                 <button type="button" disabled={processingRecordId !== null} onClick={() => void fetchUnresolvedOpenRecords()}>{lang === "vi" ? "Thử lại" : "다시 조회"}</button>
             </div>}
 
-            {reviewLoading && <div role="status" style={emptyStyle}>{c.loading}</div>}
+            {/* One spinner for both reads: the month area shows it while the month loads, this slot only when the review read is the last one. */}
+            {reviewLoading && !isLoading && <LoadingState label={c.loading} variant="more" />}
             {showReviewBanner && <WorkBanner
                 lang={lang} kind="pending"
                 title={lang === "vi" ? "Cần kiểm tra chấm công" : "근태 확인 필요"}
@@ -753,7 +755,7 @@ function AttendanceOverview() {
                         <button type="button" disabled={isLoading || processingRecordId !== null} onClick={() => void fetchMonthlyOverview()}>{lang === "vi" ? "Thử lại" : "다시 조회"}</button>
                     </div>
                 ) : isLoading ? (
-                    <div style={emptyStyle}>{c.loading}</div>
+                    <LoadingState label={c.loading} variant="page" />
                 ) : groupedSummaries.length === 0 ? (
                     <div style={emptyStyle}>{c.noData}</div>
                 ) : (

@@ -7,6 +7,7 @@ import Link from "next/link";
 import { useLanguage } from "@/lib/language-context";
 import { layoutText } from "@/lib/text/layout";
 import BottomNav from "@/components/BottomNav";
+import LoadingState from "@/components/LoadingState";
 import UserSessionRefresher from "@/components/UserSessionRefresher";
 import NotificationBell from "@/components/notifications/NotificationBell";
 import PushDeviceSync from "@/components/notifications/PushDeviceSync";
@@ -113,7 +114,7 @@ function ProtectedLayoutContent({
 
 
   if (!isReady || !checked) {
-    return <main style={{ padding: 40 }}>{t.checking}</main>;
+    return <main style={{ padding: 40 }}><LoadingState label={t.checking} variant="page" /></main>;
   }
 
   return (

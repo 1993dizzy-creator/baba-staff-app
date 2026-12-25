@@ -2,6 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type MouseEventHandler, type ReactNode, type RefObject } from "react";
 import Link from "next/link";
+import LoadingState from "@/components/LoadingState";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import DashboardDetailRow from "@/components/ledger/DashboardDetailRow";
 import { buildDashboardDetailEmoji } from "@/lib/ledger/dashboard-detail-emoji";
@@ -462,7 +463,7 @@ function LedgerDashboardContent() {
     </section>
 
     {error ? <section role="alert" className={`${styles.statusCard} ${styles.error}`}>{copy.error}</section> : null}
-    {loading && !report ? <div className={styles.skeleton} aria-label={copy.loading} /> : null}
+    {loading && !report ? <LoadingState label={copy.loading} variant="page" /> : null}
     {report && operatingResult && dashboardState?.month === month ? <DashboardReport
       key={month}
       copy={copy}
@@ -1415,5 +1416,6 @@ function AccrualLine({ label, value, sub = false, strong = false, tone }: { labe
 }
 
 export default function LedgerDashboardPage() {
-  return <Suspense fallback={<main className={styles.page}><div className={styles.skeleton} /></main>}><LedgerDashboardContent /></Suspense>;
+  const { lang } = useLanguage();
+  return <Suspense fallback={<main className={styles.page}><LoadingState label={text[lang].loading} variant="page" /></main>}><LedgerDashboardContent /></Suspense>;
 }
