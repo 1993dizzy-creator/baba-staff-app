@@ -7,8 +7,8 @@
  *  - "persist" (reservation Phase 1): every authenticated delivery from an allowlisted group
  *    (plus malformed / non-text / private deliveries, quarantined) is stored in the reservation
  *    inbox BEFORE the 200 ACK. A storage failure answers 503 so the delivery is not ACKed.
- *    The webhook never creates or confirms a reservation. Persist mode refuses to run (503)
- *    without a non-empty group allowlist.
+ *    The adapter owns the storage transaction. Persist mode refuses to run (503) without
+ *    a non-empty group allowlist.
  * No Bot API call is made and no reply is sent in either mode. Logs carry only safe metadata:
  * never the message text, sender id/name, phone numbers, Bot Token or webhook secret.
  *
@@ -202,6 +202,14 @@ function unwrap(payload: unknown): JsonRecord | null {
   const root = asRecord(payload);
   if (!root) return null;
   return typeof root.event_name === "string" ? root : asRecord(root.result) ?? root;
+}
+
+export function hasZaloMessageReference(payload: unknown): boolean {
+  const event = unwrap(payload);
+  const message = asRecord(event?.message);
+  return [event, message].some(value => Object.entries(value ?? {}).some(([key, reference]) =>
+    /^(?:reply(?:_to)?|quote[ds]?|forward(?:ed)?|reference)(?:_|$)/i.test(key)
+    && reference != null && reference !== false && reference !== ""));
 }
 
 export type ZaloInboxPlan =

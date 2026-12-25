@@ -43,7 +43,7 @@ export function ReservationEditor({ t, tables, today, existing, inbox, onClose, 
     <label>{t.area}<select aria-label={t.area} value={area} onChange={e => { setArea(e.target.value); setTable(""); }}>
       <option value="">{t.allAreas}</option><option value="bar">{t.bar}</option><option value="floor1">{t.floor1}</option><option value="floor2">{t.floor2}</option></select></label>
     <label>{t.table}<select aria-label={t.table} value={table} onChange={e => setTable(e.target.value)}><option value="">{t.noTable}</option>
-      {tables.filter(v => !area || v.area === area).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}</select></label>
+      {tables.filter(v => v.name !== "3" && (!area || v.area === area)).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}</select></label>
   </div> : null;
   const noteField = <label>{t.note}<textarea value={note} onChange={e => setNote(e.target.value)} maxLength={1000} rows={3} /></label>;
   return <form className={styles.form} onSubmit={async event => {

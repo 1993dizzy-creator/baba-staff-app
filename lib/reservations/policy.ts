@@ -11,6 +11,8 @@ export function permissions(role: string): ReservationPermissions {
 export const isId = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 export const isVersion = (v: unknown): v is number => isId(v) && v < 2147483647;
 export const isTableId = (v: unknown): v is string => typeof v === "string" && reservationTables.some(t => t.id === v);
+export const isReservableTableId = (v: unknown): v is string =>
+  typeof v === "string" && reservationTables.some(t => t.id === v && t.name !== "3");
 export function isDateKey(v: unknown): v is string {
   return typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && v.slice(0, 4) >= "0001" && Number.isFinite(Date.parse(v + "T12:00:00Z"))
     && new Date(v + "T12:00:00Z").toISOString().slice(0, 10) === v;

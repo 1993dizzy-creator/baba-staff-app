@@ -13,7 +13,7 @@ import {
   type ZaloInboxPersistResult,
   type ZaloWebhookEnv,
 } from "../lib/zalo/webhook-poc.ts";
-import { createZaloInboxPersist } from "../lib/reservations/zalo-inbox-store.ts";
+import { createZaloInboxPersist, INBOX_INGEST_RPC, ZALO_AUTO_INGEST_RPC } from "../lib/reservations/zalo-inbox-store.ts";
 
 // Test-only placeholders; not real credentials or customer data.
 const SECRET = "test-webhook-secret-0123456789";
@@ -258,4 +258,38 @@ test("persist adapter maps RPC answers and hides DB error details", async () => 
   assert.equal(await codeOf(new Error("network down")), "rpc_unreachable");
   const failingClient = createZaloInboxPersist(async () => { throw new Error("Missing env"); });
   await assert.rejects(failingClient(plan.entry), (e: unknown) => e instanceof ZaloInboxPersistError && e.code === "client_unavailable");
+});
+test("FIX-02 forwards a counted BAR shorthand only when eligible and falls back with the migration missing", async () => {
+  const now = Date.now();
+  const cutoff = new Date(now - 60_000).toISOString();
+  const messageAt = new Date(now - 10_000).toISOString();
+  const visitDate = new Date(now + 86_400_000).toISOString().slice(0,10);
+  const text = "Đặt bàn\nTên: Mẫu Sen\n" + visitDate + " 19h30\nBAR 1,2,3 3ng";
+  const payload = event({ message_id:"auto-test", text });
+  payload.message.date = Date.parse(messageAt);
+  const plan = buildZaloInboxPlan(payload, "a".repeat(64), [fingerprint(GROUP_ID)!]);
+  assert.equal(plan.action === "store" && plan.entry.status, "received");
+  if (plan.action !== "store") return;
+  const entry = plan.entry;
+  const called: string[] = [];
+  const client = async () => ({ rpc: async (name: string, args: Record<string, unknown>) => {
+    called.push(name);
+    if (name === ZALO_AUTO_INGEST_RPC) {
+      const candidate = args.p_candidate as { tableNames: string[]; partySize: number; bar: boolean };
+      assert.deepEqual(candidate.tableNames, ["BAR1","BAR2","BAR3"]);
+      assert.equal(candidate.partySize, 3);
+      assert.equal(candidate.bar, true);
+      assert.equal(args.p_pos_scope,"synthetic-pos-scope");
+      return { data:null, error:{code:"PGRST202"} };
+    }
+    return { data:{status:"stored",inboxId:1}, error:null };
+  } });
+  await createZaloInboxPersist(client)(entry);
+  await createZaloInboxPersist(client, () => "2026-02-30T00:00:00Z")(entry);
+  await createZaloInboxPersist(client, () => cutoff)({ ...entry, message_at:new Date(now-120_000).toISOString() });
+  await createZaloInboxPersist(client, () => cutoff)({ ...entry, raw_payload:{message:{reply_to_message_id:"earlier"}} });
+  const persist = createZaloInboxPersist(client, () => cutoff, () => "synthetic-pos-scope");
+  await persist({ ...entry, message_text: text.replace("3ng", "2ng") });
+  await persist(entry);
+  assert.deepEqual(called,[INBOX_INGEST_RPC,INBOX_INGEST_RPC,INBOX_INGEST_RPC,INBOX_INGEST_RPC,INBOX_INGEST_RPC,ZALO_AUTO_INGEST_RPC,INBOX_INGEST_RPC]);
 });

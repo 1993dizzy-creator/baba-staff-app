@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { getBusinessDate } from '../lib/common/business-time.ts';
 import { normalizeReservationCandidate } from '../lib/reservations/candidate.ts';
 import { localVisit } from '../lib/reservations/policy.ts';
-import { visibleZaloMessage, zaloInboxCandidate } from '../lib/reservations/zalo-candidate.ts';
+import { analyzeZaloReservation, visibleZaloMessage, zaloInboxCandidate } from '../lib/reservations/zalo-candidate.ts';
 
 const received = (messageText, extra = {}) => ({
   id: 7, status: 'received', piiPurged: false, reservationIds: [],
@@ -84,4 +84,58 @@ test('structured source data can use the same candidate fields without a Zalo me
     { customerName: 'Structured Fixture', visitDate: '2026-12-25', visitTime: '18:10', partySize: 7 });
   assert.deepEqual(normalizeReservationCandidate({ visitDate: '2026-02-29', partySize: 0 }),
     { customerName: null, visitDate: null, visitTime: null, partySize: null });
+});
+test('recognizes explicit Vietnamese shorthand while leaving ambiguous time blank', () => {
+  assert.deepEqual(zaloInboxCandidate(received('Tên: a Mẫu Sen\n25/12/2026\n5 rưỡi chiều\n2ng')),
+    fields('Mẫu Sen', '2026-12-25', '17:30', 2));
+  assert.deepEqual(zaloInboxCandidate(received('25/12 7h30 2 ng')), fields(null, null, null, 2));
+  assert.equal(zaloInboxCandidate(received('7h30 2-4ng')).fields.partySize, null);
+});
+
+test('requires positive booking evidence and a complete unambiguous seat request for automation', () => {
+  const valid = 'Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng';
+  assert.deepEqual(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).tables.tableNames, ['BAR1', 'BAR2', 'BAR3']);
+  assert.equal(analyzeZaloReservation(received(valid + '\nBAR1, BAR2, BAR3')).ready, true);
+  for (const shorthand of ['BAR1-3', 'BAR 1, 2, 3', 'BAR1/2/3', 'BAR1, BAR2, 3']) {
+    const request = analyzeZaloReservation(received(valid + '\n' + shorthand));
+    assert.deepEqual(request.tables.tableNames, ['BAR1','BAR2','BAR3']);
+    assert.equal(request.ready, true, shorthand);
+  }
+  for (const shorthand of ['BAR1-12', 'BAR3-1', 'BAR1, 1, 3', 'BAR1, 2', 'BAR1-3 hoặc BAR5']) {
+    assert.equal(analyzeZaloReservation(received(valid + '\n' + shorthand)).ready, false, shorthand);
+  }
+  for (const choice of ['BAR1 or BAR3', 'BAR1~BAR3']) {
+    assert.equal(analyzeZaloReservation(received(valid.replace('3ng','2ng')+'\n'+choice)).ready, false, choice);
+  }
+  assert.equal(analyzeZaloReservation(received(valid + '\nb14')).ready, true);
+  assert.deepEqual(analyzeZaloReservation(received(valid + '\nBàn: 14')).tables.tableNames, ['14']);
+  assert.equal(analyzeZaloReservation(received(valid.replace('3ng', 'tầm 3ng'))).ready, false);
+  assert.equal(analyzeZaloReservation(received(valid.replace('2026-12-25', '25/12'))).ready, false);
+  assert.equal(analyzeZaloReservation(received(valid + '\nlùi xuống 20h')).intent, 'change');
+  assert.equal(analyzeZaloReservation(received(valid + '\nhủy')).intent, 'cancel');
+  assert.equal(analyzeZaloReservation(received(valid + '\ncòn bàn không')).intent, 'inquiry');
+  assert.equal(analyzeZaloReservation(received(valid.replace('Đặt bàn\n', ''))).intent, 'general');
+});
+
+test('booking prohibitions suppress both automatic entry and editable new drafts', () => {
+  for (const phrase of ['Đừng đặt bàn', 'Không nhận đặt bàn', 'Không nhận thêm khách đặt bàn', 'Không cần đặt bàn', 'Không được đặt chỗ',
+    '예약하지 마세요', '예약 금지', '예약 안 받아요', 'Do not book a table', 'No booking required', 'Not accepting reservations']) {
+    const entry = received('Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n3ng\n' + phrase);
+    assert.deepEqual(zaloInboxCandidate(entry), { review: 'non_booking' }, phrase);
+    assert.equal(analyzeZaloReservation(entry).ready, false, phrase);
+  }
+});
+
+test('FIX-02 recognizes a separate typed party count after a shorthand BAR list', () => {
+  const message = suffix => received('Đặt bàn\nTên: Mẫu Sen\n2026-12-25 19h30\n' + suffix);
+  for (const shape of ['BAR 1,2,3 3인', 'BAR 1,2,3 3ng', 'BAR 1/2/3 3 ng', 'BAR1–3 3명']) {
+    const {tables, candidate, ready} = analyzeZaloReservation(message(shape));
+    assert.deepEqual(tables.tableNames, ['BAR1','BAR2','BAR3'], shape);
+    assert.equal(candidate.fields.partySize, 3, shape);
+    assert.equal(ready, true, shape);
+  }
+  for (const shape of ['BAR 1,2,3 2인', 'BAR 1,2,3 4ng', 'BAR 1,2,3 3', 'BAR 1,2,3ng',
+    'BAR 1,2,3 3-4ng', 'BAR 1,2,3 3인분', 'BAR 1,2,3 3ng\n4명', 'BAR 1,2,2 3ng', 'BAR 1,2,3 3ng hoặc BAR5']) {
+    assert.equal(analyzeZaloReservation(message(shape)).ready, false, shape);
+  }
 });
