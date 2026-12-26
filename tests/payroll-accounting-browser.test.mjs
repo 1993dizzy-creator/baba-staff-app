@@ -30,7 +30,7 @@ const employee = (status, extra = {}) => ({
   recognizedMinutes: 60, recognizedWorkdays: 1, unresolvedAttendanceCount: 0, insuranceEnrolled: true,
   adjustments: [], automaticIncentives: [], automaticPenalties: [], partTimeExtraWork: [], calculationStatus: 'calculable', payment: null, batchId: null, batchStatus: null, warningCodes: [], calculationHash: 'qa-hash',
   accounting: ['unavailable', 'unknown'].includes(status) ? { status, sourceHash: null, app: null, confirmation: null }
-    : { status, sourceHash: 'a'.repeat(64), app, confirmation: status === 'confirmed' ? confirmation : null }, ...extra,
+    : { status, sourceHash: 'a'.repeat(64), app, confirmation: status === 'confirmed' ? confirmation : null, version: status === 'confirmed' ? '5:active' : 'none' }, ...extra,
 });
 const body = (employees, accountingState = 'available') => ({ ok: true, month, future: false, monthClosed: true, employees, paymentBatch: null, accountingState });
 
@@ -228,7 +228,7 @@ for (const [lang, t] of Object.entries({
     match: 'Khớp', missing: 'Chưa nhập', malformed: 'Chỉ nhập chữ số', undetermined: 'APP chưa xác định · không so sánh được', check: 'Kiểm tra kết quả đã gửi', notFound: /chưa thể kết luận là chưa lưu/, earlierStored: /Yêu cầu gửi trước đã được lưu/, storage: /Không dùng được bộ nhớ trình duyệt/, damaged: /bị hỏng/, damagedConfirm: 'Tôi đã tự kiểm tra trạng thái xác nhận', pendingShort: /Cần kiểm tra kết quả lưu$/, saved: 'Lần xác nhận kế toán đã gửi đã được lưu.', cleared: /số tiền và căn cứ duyệt nhập ở ngoại lệ đã được xóa/, stale: /Số lương APP hoặc trạng thái xác nhận kế toán đã thay đổi sau khi so sánh/, recompare: 'Đã kiểm tra lại với số mới', separate: /Lương trước khấu trừ 9,000,000 ₫ · Tạm ứng 500,000 ₫/, residual: /các khoản đã chốt, tạm ứng \+1 ₫/ },
 })) {
   const known = { ...app, employeePitAmount: 0, companyPitAmount: 0, netAmount: 8400000 };
-  const withApp = value => ({ ...employee('unconfirmed'), accounting: { status: 'unconfirmed', sourceHash: 'a'.repeat(64), app: value, confirmation: null } });
+  const withApp = value => ({ ...employee('unconfirmed'), accounting: { status: 'unconfirmed', sourceHash: 'a'.repeat(64), app: value, confirmation: null, version: 'none' } });
   const open = async ({ page, request, reply }, value) => {
     await request(0, overviewUrl);
     await reply(0, body([withApp(value)]));
@@ -338,6 +338,25 @@ for (const [lang, t] of Object.entries({
       const second = await request(3, endpoint, 'POST');
       assert.notEqual(second.requestId, first.requestId);
       assert.deepEqual([second.employees[0].comparedApp, second.employees[0].differenceReason], [changed, '']);
+
+      // The database is not ready for this version: nothing is stored, the entry stays, and it can be sent again.
+      await reply(3, { ok: false, code: 'PAYROLL_ACCOUNTING_UNAVAILABLE' }, 409);
+      await request(4, overviewUrl);
+      await reply(4, body([withApp(changed)]));
+      await dialog.getByText(lang === 'ko' ? /지금은 회계 확정을 저장할 수 없어/ : /Hiện không thể lưu xác nhận kế toán/).waitFor();
+      assert.deepEqual(await values(), ['100000', '215000', '0', '0', '8400000']);
+      await save.click();
+      assert.deepEqual((await request(5, endpoint, 'POST')).confirmationBases, ['41:none']);
+      await reply(5, { ok: false, code: 'PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED' }, 409);
+      await request(6, overviewUrl);
+      // Confirmed and revoked by someone else meanwhile: still "unconfirmed", but it must be looked at again.
+      const revoked = withApp(changed); revoked.accounting.version = '9:revoked';
+      await reply(6, body([revoked]));
+      await dialog.getByText(t.stale).waitFor();
+      assert.equal(await save.isDisabled(), true);
+      await dialog.getByRole('button', { name: t.recompare }).click();
+      await save.click();
+      assert.deepEqual((await request(7, endpoint, 'POST')).confirmationBases, ['41:9:revoked']);
     });
   });
 
@@ -427,7 +446,7 @@ for (const [lang, t] of Object.entries({
       await save.click();
       assert.equal((await request(index, endpoint, 'POST')).requestId, first.requestId);
       // The first one was stored after all: nothing is replaced, and the form must be compared again.
-      const now = { ...withApp(changed), accounting: { ...withApp(changed).accounting, status: 'confirmed', confirmation } };
+      const now = { ...withApp(changed), accounting: { ...withApp(changed).accounting, status: 'confirmed', confirmation, version: '5:active' } };
       await answer({ ok: false, code: 'PAYROLL_ACCOUNTING_REQUEST_CONFLICT' }, 409, [now]);
       await dialog.getByText(t.earlierStored).waitFor();
       await dialog.getByText(t.stale).waitFor();
@@ -436,7 +455,7 @@ for (const [lang, t] of Object.entries({
       await save.click();
       const third = await request(index, endpoint, 'POST');
       assert.notEqual(third.requestId, first.requestId);
-      assert.deepEqual(third.confirmationBases, ['41:5:confirmed']);
+      assert.deepEqual(third.confirmationBases, ['41:5:active']);
     });
   });
 

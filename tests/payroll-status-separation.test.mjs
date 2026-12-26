@@ -73,7 +73,7 @@ test('tax review is a warning for the accounting hand-over', () => {
 test('confirmation states: missing table, read failure, unconfirmed, confirmed, changed source, cancelled and paid', () => {
   const employee = build(), source = raw(), hash = payrollAccountingSourceHash(employee, source);
   const stored = { id: 9, netAmount: 7000000, employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 1000000, companyPitAmount: 0, sourceHash: hash, paid: false, ended: false };
-  const view = (row, state = 'available') => resolvePayrollAccounting(employee, source, { state, byUser: new Map(row ? [[1, { ...stored, ...row }]] : []) });
+  const view = (row, state = 'available') => resolvePayrollAccounting(employee, source, { state, versions: new Map(), byUser: new Map(row ? [[1, { ...stored, ...row }]] : []) });
   for (const [result, status, block, net] of [
     [view(null, 'unavailable'), 'unavailable', 'tax', employee.amounts.netPayoutAmount], [view(null, 'unknown'), 'unknown', 'unknown', employee.amounts.netPayoutAmount],
     [view(null), 'unconfirmed', 'unconfirmed', employee.amounts.netPayoutAmount], [view({}), 'confirmed', null, 7000000],

@@ -58,6 +58,8 @@ export type PayrollAccountingView = {
   app: PayrollAppExpectedAmounts | null;
   /** status가 confirmed일 때만 지급에 쓴다. recheck이면 이전 확정값(참고용)이다. */
   confirmation: PayrollAccountingConfirmation | null;
+  /** 해제까지 포함한 최신 확정 이력 "ID:상태". 이력이 없으면 none. 확정 뒤 해제된 상태와 처음부터 미확정인 상태를 구분한다. */
+  version?: string;
   recheckReason?: PayrollAccountingRecheck;
 };
 
@@ -99,24 +101,26 @@ export function payrollAccountingStatusLabel(status: PayrollAccountingStatus | "
 export function supersededByAccountingDocument<T extends AccountingEmployee & { userId: number }>(
   employees: readonly T[], source: { id: string; version: string; fingerprint: string }, chosen: ReadonlySet<number>,
 ) {
+  return employees.filter(employee => !chosen.has(employee.userId) && fromOtherVersion(confirmedPayrollAccounting(employee.accounting), source));
+}
+type DocumentSource = { id: string; version: string; fingerprint: string };
+/** 같은 회계 원본의 다른 버전을 근거로 한 명세서 확정인지. */
+export function fromOtherVersion(confirmation: Pick<PayrollAccountingConfirmation, "basis" | "sourceId" | "sourceVersion" | "sourceFingerprint"> | null, source: DocumentSource) {
   const key = (value: string | null) => (value ?? "").trim().toLowerCase();
-  if (!key(source.id) || !(key(source.version) || key(source.fingerprint))) return [];
-  return employees.filter(employee => {
-    const confirmed = confirmedPayrollAccounting(employee.accounting);
-    return confirmed?.basis === "statement" && !chosen.has(employee.userId) && key(confirmed.sourceId) === key(source.id)
-      && (key(confirmed.sourceVersion) !== key(source.version) || key(confirmed.sourceFingerprint) !== key(source.fingerprint));
-  });
+  return confirmation?.basis === "statement" && Boolean(key(source.id)) && Boolean(key(source.version) || key(source.fingerprint))
+    && key(confirmation.sourceId) === key(source.id)
+    && (key(confirmation.sourceVersion) !== key(source.version) || key(confirmation.sourceFingerprint) !== key(source.fingerprint));
 }
 
-/** 비교할 때 본 직원의 회계확정 상태. 저장 시점의 상태와 다르면 그 사이 다른 확정·해제가 있었다는 뜻이다. */
-export function payrollAccountingBase(userId: number, view: PayrollAccountingView | null | undefined) {
-  return view?.confirmation ? [userId, view.confirmation.id, view.status, ...(view.recheckReason ? [view.recheckReason] : [])].join(":") : `${userId}:none`;
-}
-/** 이 저장이 대체하거나 재확인으로 돌려보낼 확정의 목록. 화면이 본 것과 서버의 지금 상태가 같아야 저장한다. */
+/** 비교할 때 본 직원의 회계확정 이력 상태. DB가 월 잠금 안에서 같은 값인지 다시 확인한다. */
+export const payrollAccountingBase = (userId: number, view: PayrollAccountingView | null | undefined) => `${userId}:${view?.version ?? "none"}`;
+/** 이 저장이 대체하거나 재확인으로 돌려보낼 확정의 목록. 화면이 본 것과 저장 시점의 상태가 같아야 저장한다. */
 export function payrollAccountingBases<T extends AccountingEmployee & { userId: number }>(
-  unpaid: readonly T[], source: { id: string; version: string; fingerprint: string }, chosen: ReadonlyMap<number, string>,
+  employees: readonly T[], source: DocumentSource, chosen: ReadonlyMap<number, string>,
 ) {
-  return [...chosen.values(), ...supersededByAccountingDocument(unpaid, source, new Set(chosen.keys()))
+  // DB는 APP 원천이 바뀌어 이미 재확인 상태인 확정도 함께 종료하므로 status가 아니라 이력 상태로 고른다.
+  return [...chosen.values(), ...employees.filter(({ userId, accounting: view }) => !chosen.has(userId)
+    && view?.version?.endsWith(":active") && fromOtherVersion(view.confirmation, source))
     .map(employee => payrollAccountingBase(employee.userId, employee.accounting))].sort();
 }
 
@@ -209,7 +213,7 @@ function parseAccountingRequest(input: unknown, legacy: boolean): PayrollAccount
   if (sourceId === null || sourceVersion === null || sourceFingerprint === null) return null;
   const bases = body.confirmationBases;
   if (legacy ? "confirmationBases" in body : !Array.isArray(bases) || bases.length > 500
-    || bases.some(base => typeof base !== "string" || !/^\d+:(none|\d+:[a-z]+(:[a-z]+)?)$/.test(base))) return null;
+    || bases.some(base => typeof base !== "string" || !/^[1-9]\d{0,14}:(none|[1-9]\d{0,17}:[a-z_]+)$/.test(base))) return null;
   const employees: LegacyPayrollAccountingRequest["employees"] = [];
   const refs = new Set<string>();
   for (const value of body.employees) {

@@ -9,6 +9,8 @@ type StoredConfirmation = PayrollAccountingConfirmation & { paid: boolean; ended
 export type PayrollAccountingLoad = {
   state: "available" | "unavailable" | "unknown";
   byUser: Map<number, StoredConfirmation>;
+  /** 직원별 최신 이력 행의 "ID:상태". 해제된 행도 포함하며 payroll_confirm_accounting_v1과 같은 값이다. */
+  versions: Map<number, string>;
 };
 
 const TABLE = "payroll_accounting_confirmations";
@@ -16,22 +18,24 @@ const TABLE = "payroll_accounting_confirmations";
 export const missingPayrollAccounting = (error: { code?: string; message: string }) =>
   ["42P01", "PGRST205"].includes(error.code ?? "") && error.message.includes(TABLE);
 
-/** 월(또는 직원 한 명)의 회계확정을 한 번만 읽는다. 해제된 기록은 미확정과 같으므로 읽지 않는다. */
+/** 월(또는 직원 한 명)의 회계확정을 한 번만 읽는다. 해제된 기록은 미확정과 같으며 이력 상태(versions)에만 쓴다. */
 export async function loadPayrollAccounting(month: string, userId?: number): Promise<PayrollAccountingLoad> {
-  const byUser = new Map<number, StoredConfirmation>();
+  const byUser = new Map<number, StoredConfirmation>(), versions = new Map<number, string>();
   try {
     const query = supabaseServer.from(TABLE)
       .select("id,user_id,basis,source_ref,approval_reference,app_source_hash,app_amounts,employee_insurance_amount,employer_insurance_amount,employee_pit_amount,company_pit_amount,net_amount,difference_reason,confirmed_by,confirmed_at,paid_payment_id,ended_at,end_reason,source:payroll_accounting_sources!inner(source_id,source_version,source_fingerprint,director_insurance_amount)")
       .eq("payroll_month", `${month}-01`)
-      .or("ended_at.is.null,end_reason.in.(payment_cancelled,source_superseded)")
+      .or("ended_at.is.null,end_reason.in.(payment_cancelled,source_superseded,revoked)")
       .order("id", { ascending: true });
     const { data, error } = await (userId === undefined ? query : query.eq("user_id", userId));
     if (error) {
-      if (missingPayrollAccounting(error)) return { state: "unavailable", byUser };
+      if (missingPayrollAccounting(error)) return { state: "unavailable", byUser, versions };
       throw error;
     }
     for (const value of data ?? []) {
       const row = value as unknown as Record<string, unknown> & { source: Record<string, unknown> };
+      versions.set(Number(row.user_id), `${row.id}:${row.ended_at != null ? row.end_reason : row.paid_payment_id != null ? "paid" : "active"}`);
+      if (row.end_reason === "revoked") continue;
       const optional = (item: unknown) => item == null ? null : String(item);
       byUser.set(Number(row.user_id), {
         id: Number(row.id), basis: row.basis === "exception" ? "exception" : "statement",
@@ -47,10 +51,10 @@ export async function loadPayrollAccounting(month: string, userId?: number): Pro
         paid: row.paid_payment_id != null, ended: row.ended_at != null, superseded: row.end_reason === "source_superseded",
       });
     }
-    return { state: "available", byUser };
+    return { state: "available", byUser, versions };
   } catch (error) {
     console.error("[PAYROLL_ACCOUNTING_READ_FAILED]", (error as { code?: string } | null)?.code);
-    return { state: "unknown", byUser: new Map() };
+    return { state: "unknown", byUser: new Map(), versions: new Map() };
   }
 }
 
@@ -107,10 +111,11 @@ export function resolvePayrollAccounting(
   const stored = load.byUser.get(employee.userId);
   const sourceHash = raw ? payrollAccountingSourceHash(employee, raw) : null;
   const app = raw ? payrollAppExpectedAmounts(employee, raw) : null;
-  if (!stored) return { status: "unconfirmed", sourceHash, app, confirmation: null };
+  const version = load.versions.get(employee.userId) ?? "none";
+  if (!stored) return { status: "unconfirmed", sourceHash, app, confirmation: null, version };
   const { paid, ended, superseded, ...confirmation } = stored;
   // 지급된 확정은 지급 당시 근거이므로 이후 원천이 바뀌어도 그대로 둔다.
   const valid = !ended && (paid || stored.sourceHash === sourceHash);
-  return valid ? { status: "confirmed", sourceHash, app, confirmation }
-    : { status: "recheck", sourceHash, app, confirmation, recheckReason: superseded ? "document" : ended ? "cancelled" : "app" };
+  return valid ? { status: "confirmed", sourceHash, app, confirmation, version }
+    : { status: "recheck", sourceHash, app, confirmation, version, recheckReason: superseded ? "document" : ended ? "cancelled" : "app" };
 }

@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
 import { install, read, definition, newEmployee, evidence, roster, pay, cancel, closeMonth, state, MONTH, PAY_DATE } from './helpers/payroll-batch-safety-fixture.mjs';
 
 const split = '20261116163616_payroll_2026_10_special_settlement.sql';
 const migration = read('supabase/migrations/20261222144500_payroll_accounting_confirmation.sql');
+const guard = read('supabase/migrations/' + readdirSync('supabase/migrations').find(name => name.endsWith('_payroll_confirm_accounting_state_guard.sql')));
 const amount = 4129032, sourceHash = 'a'.repeat(64);
 const document = { sourceId: 'sheet-1', sourceVersion: 'rev-7', sourceFingerprint: '', directorInsuranceAmount: 0 };
 const amounts = { employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: 29032, companyPitAmount: 5000, netAmount: 4000000 };
@@ -37,6 +39,7 @@ async function setup({ before, db = new PGlite({ extensions: { btree_gist } }) }
   const kept = await before?.(db);
   const snapshot = await state(db);
   await db.exec(migration);
+  await db.exec(guard);
   assert.deepEqual(await state(db), snapshot, 'the migration changes no existing row');
   return { db, kept };
 }
@@ -45,10 +48,22 @@ const row = (user, extra = {}) => ({ userId: user.id, basis: 'statement', source
   ...amounts, differenceReason: '', ...extra });
 // What the server reads before it calculates the payroll.
 const sourceStates = async (db, ids) => (await db.query('select payroll_source_states_v1($1,$2) r', [MONTH, ids])).rows[0].r;
-const confirm = async (db, rows, { source = document, id = randomUUID(), hash = 'b'.repeat(64), month = MONTH, actor = 1, states } = {}) => {
+// What a sender that has just read the month knows: the chosen employees and the ones a new document version sends back.
+const basesOf = async (db, rows, source, month) => {
+  const chosen = rows.map(item => String(item.userId)), key = value => String(value ?? '').trim().toLowerCase();
+  const latest = (await db.query(`select distinct on (c.user_id) c.user_id::text, c.id, c.basis, s.source_id, s.source_version, s.source_fingerprint,
+    case when c.ended_at is not null then c.end_reason when c.paid_payment_id is not null then 'paid' else 'active' end state
+    from payroll_accounting_confirmations c join payroll_accounting_sources s using (request_id) where c.payroll_month=$1 order by c.user_id, c.id desc`, [month])).rows;
+  const token = item => `${item.user_id}:${item.id}:${item.state}`;
+  return [...chosen.map(id => { const item = latest.find(value => value.user_id === id); return item ? token(item) : `${id}:none`; }),
+    ...latest.filter(item => !chosen.includes(item.user_id) && item.state === 'active' && item.basis === 'statement' && key(item.source_id) === key(source.sourceId)
+      && (key(item.source_version) !== key(source.sourceVersion) || key(item.source_fingerprint) !== key(source.sourceFingerprint))).map(token)];
+};
+const confirm = async (db, rows, { source = document, id = randomUUID(), hash = 'b'.repeat(64), month = MONTH, actor = 1, states, bases } = {}) => {
+  bases ??= await basesOf(db, rows, source, month);
   states ??= await sourceStates(db, rows.map(item => Number(item.userId)));
   const sent = rows.map(item => ({ ...item, sourceState: states[item.userId] }));
-  return (await db.query('select payroll_confirm_accounting_v1($1,$2,$3,$4,$5,$6) r', [id, hash, month, JSON.stringify(source), JSON.stringify(sent), actor])).rows[0].r;
+  return (await db.query('select payroll_confirm_accounting_v1($1,$2,$3,$4,$5,$6,$7) r', [id, hash, month, JSON.stringify(source), JSON.stringify(sent), actor, JSON.stringify(bases)])).rows[0].r;
 };
 const active = (db, id) => db.query('select * from payroll_accounting_confirmations where user_id=$1 and ended_at is null', [id]).then(result => result.rows[0]);
 async function confirmedSnapshot(db, id, values = amounts, patch = {}) {
@@ -234,7 +249,7 @@ test('a closed ledger month does not block confirming, and API roles cannot writ
         for (const privilege of ['insert', 'update', 'delete']) assert.equal(await allowed('table', table, privilege), false, `${role} ${table} ${privilege}`);
         assert.equal(await allowed('table', table, 'select'), role === 'service_role');
       }
-      for (const signature of ['payroll_confirm_accounting_v1(uuid,text,date,jsonb,jsonb,bigint)', 'payroll_revoke_accounting_v1(date,bigint,text,bigint)', 'payroll_source_states_v1(date,bigint[])']) {
+      for (const signature of ['payroll_confirm_accounting_v1(uuid,text,date,jsonb,jsonb,bigint,jsonb)', 'payroll_revoke_accounting_v1(date,bigint,text,bigint)', 'payroll_source_states_v1(date,bigint[])']) {
         assert.equal(await allowed('function', signature, 'execute'), role === 'service_role');
       }
     }

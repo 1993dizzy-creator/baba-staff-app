@@ -178,7 +178,7 @@ const appOf = id => payrollAppExpectedAmounts(employee(id), current.overview.raw
 const input = (id, extra = {}) => ({ userId: id, sourceHash: sourceHash(id), basis: 'statement', sourceRef: 'row ' + id, approvalReference: '', differenceReason: 'statement rate', comparedApp: appOf(id), ...confirmed, ...extra });
 const request = (rows, extra = {}) => ({ requestId: randomUUID(), month: '2026-08', sourceId: 'sheet', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000, employees: rows,
   confirmationBases: rows.map(row => baseOf(row.userId)).sort(), ...extra });
-const baseOf = id => { const row = current.accounting.find(item => item.user_id === id); return row ? `${id}:${row.id}:confirmed` : `${id}:none`; };
+const baseOf = id => { const row = current.accounting.find(item => item.user_id === id); return row ? `${id}:${row.id}:active` : `${id}:none`; };
 test('confirming records server-side APP values with undetermined tax as null, never the client copy', async () => {
   fixture();
   const result = await send(accounting, 'POST', request([input(20), input(10, { app: { preInsurancePayoutAmount: 1 } })]));
@@ -323,22 +323,50 @@ test('a late request never replaces or sends back a confirmation its sender did 
   assert.equal(await code(late), changed);
   assert.equal(await code(request([input(10)])), 'ok', 'a replacement that was looked at is still possible');
   // The confirmation that was seen has been replaced, ended or revoked since.
-  for (const change of [row => { row.id = 999; }, row => { row.ended_at = '2026-09-11T00:00:00Z'; row.end_reason = 'source_superseded'; }, () => { current.accounting = []; }]) {
+  for (const change of [row => { row.id = 999; }, row => { row.ended_at = '2026-09-11T00:00:00Z'; row.end_reason = 'source_superseded'; }, row => { row.ended_at = '2026-09-11T00:00:00Z'; row.end_reason = 'revoked'; }, () => { current.accounting = []; }]) {
     fixture(); store(10); const seen = request([input(10)]);
     change(current.accounting[0]);
     assert.equal(await code(seen), changed);
     assert.deepEqual(current.calls, []);
   }
+  // Never confirmed is not the same as confirmed and revoked, although both are shown as unconfirmed.
+  fixture(); const never = request([input(10)]);
+  store(10, { ended_at: '2026-09-11T00:00:00Z', end_reason: 'revoked' });
+  const view = resolvePayrollAccounting(employee(10), current.overview.rawByUser.get(10), await loadPayrollAccounting('2026-08'));
+  assert.deepEqual([view.status, view.confirmation, view.version], ['unconfirmed', null, '710:revoked']);
+  assert.equal(await code(never), changed);
+  assert.equal(await code(request([input(10)], { confirmationBases: ['10:710:revoked'] })), 'ok');
+  assert.deepEqual(current.calls[0].args.p_confirmation_bases, ['10:710:revoked'], 'the database gets the same list to compare under its lock');
   // Another document version would send employee 20 back: only when the sender was told so.
   fixture(); store(20);
   assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), changed);
-  assert.equal(await code(request([input(10)], { sourceVersion: 'v2', confirmationBases: ['10:none', '20:720:confirmed'] })), 'ok');
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2', confirmationBases: ['10:none', '20:720:active'] })), 'ok');
   current.accounting[0].paid_payment_id = 5;
   assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), 'ok', 'a paid confirmation is never sent back');
   // One stored while the payroll was being calculated is seen too.
   fixture(); const during = request([input(10)]), overview = current.overview;
   Object.defineProperty(current, 'overview', { get() { if (!current.accounting.length) { Object.defineProperty(current, 'overview', { value: overview }); store(10); } return overview; }, configurable: true });
   assert.equal(await code(during), changed);
+});
+test('a confirmation that needs a recheck anyway, or left the list, is still named to the database', async () => {
+  fixture(); store(20);
+  current.overview.rawByUser.get(20).attendanceSnapshot.days = 25;
+  const code = async body => { const result = await (await send(accounting, 'POST', body)).json(); return result.ok ? 'ok' : result.code; };
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), 'PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED');
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2', confirmationBases: ['10:none', '20:720:active'] })), 'ok');
+  fixture(); store(20); current.overview.employees.pop();
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), 'ok');
+  assert.deepEqual(current.calls[0].args.p_confirmation_bases, ['10:none', '20:720:active']);
+});
+test('a database without the state check saves nothing, and its refusals are not failures', async () => {
+  for (const [rpcError, code] of [
+    [{ code: 'PGRST202', message: 'Could not find the function public.payroll_confirm_accounting_v1(p_actor_user_id, p_confirmation_bases, ...)' }, 'PAYROLL_ACCOUNTING_UNAVAILABLE'],
+    [{ code: '55000', message: 'PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED' }, 'PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED'],
+  ]) {
+    fixture(); current.rpcError = rpcError;
+    const result = await send(accounting, 'POST', request([input(10)]));
+    assert.deepEqual([result.status, (await result.json()).code], [409, code]);
+  }
 });
 test('checking a sent request only reads, and "not found" is not reported as "not saved"', async () => {
   const check = async (body, patch = {}) => {

@@ -48,6 +48,7 @@ const copy = {
     earlierStored: "먼저 보낸 요청이 이미 저장되어 이번 내용은 저장하지 않았습니다. 불러온 확정 내용을 확인해주세요.",
     storage: "브라우저 저장소를 쓸 수 없어 처리하지 않았습니다. 응답이 끊기면 저장 여부를 확인할 수 없습니다.",
     damaged: "결과를 모르는 회계 확정의 기록이 손상되어 자동으로 확인할 수 없습니다. 직원별 확정 상태와 금액을 직접 확인하세요.", damagedConfirm: "확정 상태를 직접 확인했습니다",
+    unavailable: "지금은 회계 확정을 저장할 수 없어 저장하지 않았습니다. 잠시 후 다시 저장하고, 계속되면 관리자에게 DB 적용 상태를 확인해주세요.",
     refReference: "참고 · APP 회계 명의", refNote: "명세서를 보고 실제 행을 직접 입력하세요.",
   },
   vi: {
@@ -78,6 +79,7 @@ const copy = {
     earlierStored: "Yêu cầu gửi trước đã được lưu nên nội dung lần này không được lưu. Hãy kiểm tra xác nhận vừa tải.",
     storage: "Không dùng được bộ nhớ trình duyệt nên chưa xử lý. Nếu mất phản hồi sẽ không thể kiểm tra đã lưu hay chưa.",
     damaged: "Bản ghi của lần xác nhận chưa rõ kết quả bị hỏng nên không thể tự kiểm tra. Hãy tự xem trạng thái và số tiền đã xác nhận của từng nhân viên.", damagedConfirm: "Tôi đã tự kiểm tra trạng thái xác nhận",
+    unavailable: "Hiện không thể lưu xác nhận kế toán nên chưa lưu. Hãy thử lại sau; nếu vẫn không được, hãy nhờ quản trị kiểm tra cập nhật cơ sở dữ liệu.",
     refReference: "Tham khảo · Tên kế toán trong APP", refNote: "Hãy xem bảng lương kế toán và tự nhập đúng dòng.",
   },
 };
@@ -187,6 +189,7 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
   function refusal(code: string) {
     return CHANGED.has(code) ? t.changed : code === "PAYROLL_ACCOUNTING_DIRECTOR_CONFLICT" ? t.directorConflict
       : code === "PAYROLL_ACCOUNTING_SOURCE_REF_DUPLICATE" ? t.duplicate : code === "PAYROLL_ACCOUNTING_SOURCE_OUTDATED" ? t.outdated
+      : code === "PAYROLL_ACCOUNTING_UNAVAILABLE" ? t.unavailable
       : code === "INVALID_ACCOUNTING_CONFIRMATION" || code === "PAYROLL_ACCOUNTING_REASON_REQUIRED" ? t.invalid : `${t.failed} (${code})`;
   }
   type Answer = { ok: true; superseded: number } | { ok: false; code: string } | null;

@@ -1,6 +1,6 @@
 import { supabaseServer } from "@/lib/supabase/server";
 import {
-  comparePayrollAccounting, parseLegacyPayrollAccountingRequest, parsePayrollAccountingRequest, payrollAccountingBase, payrollAccountingBases,
+  comparePayrollAccounting, fromOtherVersion, parseLegacyPayrollAccountingRequest, parsePayrollAccountingRequest, payrollAccountingBase, payrollAccountingBases,
   samePayrollAppExpected, validPayrollAccountingRequestId,
 } from "@/lib/payroll/accounting";
 import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
@@ -76,9 +76,8 @@ export async function POST(request: Request) {
     const employees = new Map(overview.employees.map(employee => [employee.userId, employee]));
     const views = new Map(overview.employees.map(employee =>
       [employee.userId, resolvePayrollAccounting(employee, overview.rawByUser.get(employee.userId), accounting)]));
-    const unpaid = overview.employees.filter(employee => !accounting.byUser.get(employee.userId)?.paid || views.get(employee.userId)?.status !== "confirmed")
-      .map(employee => ({ userId: employee.userId, amounts: employee.amounts, accounting: views.get(employee.userId) }));
-    const bases = payrollAccountingBases(unpaid, { id: input.sourceId, version: input.sourceVersion, fingerprint: input.sourceFingerprint },
+    const source = { id: input.sourceId, version: input.sourceVersion, fingerprint: input.sourceFingerprint };
+    const bases = payrollAccountingBases(overview.employees.map(employee => ({ ...employee, accounting: views.get(employee.userId) })), source,
       new Map(input.employees.map(row => [row.userId, payrollAccountingBase(row.userId, views.get(row.userId))])));
     const rows = [];
     for (const { sourceHash, comparedApp, ...row } of input.employees) {
@@ -100,11 +99,16 @@ export async function POST(request: Request) {
     }
     // A request that arrives late must not replace, or send back, a confirmation its sender never saw.
     if (JSON.stringify(bases) !== JSON.stringify(input.confirmationBases)) return failed("PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED");
+    // Confirmed people who left this month's list cannot be shown to the sender, so their state is read here.
+    const unlisted = [...accounting.byUser].filter(([id, confirmation]) => !views.has(id)
+      && accounting.versions.get(id)?.endsWith(":active") && fromOtherVersion(confirmation, source)).map(([id]) => `${id}:${accounting.versions.get(id)}`);
     const { data, error } = await supabaseServer.rpc("payroll_confirm_accounting_v1", {
       p_request_id: input.requestId, p_request_hash: requestHash, p_month: `${input.month}-01`,
       p_source: { sourceId: input.sourceId, sourceVersion: input.sourceVersion, sourceFingerprint: input.sourceFingerprint,
         directorInsuranceAmount: input.directorInsuranceAmount },
       p_rows: rows, p_actor_user_id: auth.actor.id,
+      // The database compares these again under the month lock. A database without that check has no such argument and refuses.
+      p_confirmation_bases: [...bases, ...unlisted],
     });
     return error ? writeFailure(error) : payrollJson({ ok: true, result: data });
   } catch (error) {
