@@ -29,6 +29,9 @@ export function reservationDto(value: unknown, p: ReservationPermissions, detail
     }),
   };
   if (p.manage) {
+    // The existing reservation inbox accepts only Zalo. Staff projections omit this link.
+    const sourceInboxId = number(r.sourceInboxId);
+    if (sourceInboxId !== null && sourceInboxId > 0) out.source = "zalo";
     out.customerName = text(r.customerName) ?? "";
     if (detail) {
       out.customerContact = reveal && p.reveal ? text(r.customerContact) : mask(r.customerContact);
@@ -40,7 +43,7 @@ export function reservationDto(value: unknown, p: ReservationPermissions, detail
 }
 const safeChanges = (v: unknown) => {
   const r = record(v); const out: Row = {};
-  for (const k of ["partySize", "durationMinutes", "releasedTables", "deliveryCount", "linkId", "sourceInboxId", "reservationId", "duplicateOf"]) {
+  for (const k of ["partySize", "durationMinutes", "releasedTables", "deliveryCount", "linkId", "reservationId", "duplicateOf"]) {
     if (number(r[k]) != null) out[k] = r[k];
   }
   for (const k of ["hasReason", "hasContact", "payloadMismatch"]) if (typeof r[k] === "boolean") out[k] = r[k];

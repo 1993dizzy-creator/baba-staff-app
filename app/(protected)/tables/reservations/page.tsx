@@ -137,7 +137,7 @@ function ReservationsContent() {
       {currentData && !shown.length && !error ? <p className={tab === "today" ? styles.todayEmpty : styles.empty}>
         {tab === "today" ? t.todayEmpty : t.empty}
       </p> : null}
-      {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
+      {currentData ? <ReservationRows items={shown} tables={currentData.tables} t={t} schedule={tab === "schedule"} busy={busy} canConfirm={currentData.permissions.confirm} onSelect={select} onConfirm={r => void confirm(r)} /> : null}
     </>}
     {modal?.kind === "form" && data?.permissions.manage ? <ReservationForm key={modal.existing?.id ?? "manual"} t={t} tables={data.tables} today={today}
       existing={modal.existing} onClose={() => { setModal(null); void load(); }} onUnauthorized={unauthorized} onSaved={saved} /> : null}
