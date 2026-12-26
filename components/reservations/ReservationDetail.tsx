@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { visitParts } from "@/lib/reservations/policy";
 import type { Reservation, ReservationDetail as Detail, ReservationPermissions, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import type { ReservationCopy } from "@/lib/text/reservations";
@@ -7,6 +7,16 @@ import ReservationDialog from "./ReservationDialog";
 import ReservationSourceIcon from "./ReservationSourceIcon";
 import { reservationRequest, ReservationRequestError, errorText, stamp, tableLabel, tableReview } from "./client";
 import styles from "./reservations.module.css";
+
+function DetailSummary({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  return <summary>
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icon}</svg>
+    <span>{children}</span>
+    <svg className={styles.detailChevron} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="m6 4 4 4-4 4" />
+    </svg>
+  </summary>;
+}
 
 export default function ReservationDetail({ id, t, lang, permissions: p, tables, partial, initialReview, onClose, onEdit, onChanged, onUnauthorized }: {
   id: number; t: ReservationCopy; lang: "ko" | "vi"; permissions: ReservationPermissions; tables: ReservationTable[]; partial: boolean;
@@ -16,6 +26,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   const [data, setData] = useState<Detail | null>(null), [error, setError] = useState("");
   const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false);
   const [showPartial, setShowPartial] = useState(partial);
+  const [assignmentOpen, setAssignmentOpen] = useState(!!initialReview);
   const [reason, setReason] = useState(""), [table, setTable] = useState(initialReview?.tableId ?? "");
   const [review, setReview] = useState(initialReview ?? null);
   const [replacement, setReplacement] = useState<{ from: string; to: string }[] | null>(null);
@@ -77,6 +88,17 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     && r.tables.every(l => tables.find(v => v.id === l.tableId)?.area === "bar");
   const canAdd = canChangeTables && !replacement && !barPlan;
   const canRelease = canChangeTables && !multiBar && !replacement && r.tables.length > 0;
+  function startReplacement(reservation: Reservation) {
+    setReview(null);
+    setReplacementParty(reservation.partySize);
+    setReplacement(reservation.tables.length ? reservation.tables.map(l => ({ from: l.tableId, to: tableName(l.tableId) === "3" ? "" : l.tableId })) : [{ from: "", to: "" }]);
+  }
+  const assignment = canAdd ? <div className={styles.assignRow}>
+    <label>{t.table}<select aria-label={t.table} value={table} onChange={e => { setTable(e.target.value); setReview(null); }} disabled={busy || loading}>
+      <option value="">{t.noTable}</option>{tableOptions.filter(v => !r.tables.some(l => l.tableId === v.id)
+        && (v.area !== "bar" || (r.partySize === 1 && !r.tables.length))).map(v => <option key={v.id} value={v.id}>{v.area === "bar" ? t.bar : v.area === "floor1" ? t.floor1 : t.floor2} · {v.name}</option>)}</select></label>
+    <button disabled={!table || busy || loading || !!review} onClick={() => void mutate("/tables", { tableId: table })}>{t.assign}</button>
+  </div> : null;
   return <ReservationDialog title={t.detail} closeLabel={t.close} onClose={onClose} busy={busy} detailHeader={{
     icon: <ReservationSourceIcon source={r?.source} />,
     refresh: <button className={styles.detailRefresh} type="button" aria-label={t.refresh} title={t.refresh}
@@ -92,19 +114,32 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     {r && visit ? <>
       <div className={styles.detailHeading}><strong>{r.customerName || `#${r.id}`}</strong>
         <span className={styles.badge} data-state={r.status}>{t.states[r.status]}</span></div>
-      <dl className={`${styles.facts} ${styles.keyFacts}`}>
-        <div><dt>{crossesBusinessDay ? t.visitDay : t.time}</dt><dd><time dateTime={r.reservedAt} title={stamp(r.reservedAt, lang)}>{visitDate} · {visit.time}</time></dd></div>
-        <div><dt>{t.party}</dt><dd>{t.guestCount.replace("{count}", String(r.partySize))}</dd></div>
-        {crossesBusinessDay ? <div><dt>{t.businessDay}</dt><dd><time dateTime={r.businessDate}>{r.businessDate}</time></dd></div> : null}
+      <dl className={styles.keyFacts}>
+        <div>
+          <dt className={styles.srOnly}>{crossesBusinessDay ? t.visitDay : t.time}</dt><dd>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" aria-hidden="true">
+              <rect x="1.5" y="3" width="13" height="11" rx="2" /><path d="M5 1.5v3m6-3v3M2 6h12" />
+            </svg>
+            <time dateTime={r.reservedAt} title={stamp(r.reservedAt, lang)}>{visitDate} · {visit.time}</time>
+          </dd>
+        </div>
+        <div>
+          <dt className={styles.srOnly}>{t.party}</dt><dd>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" aria-hidden="true">
+              <circle cx="6" cy="5" r="2.25" /><path d="M1.5 13v-1a3 3 0 0 1 3-3h3a3 3 0 0 1 3 3v1m.5-10a2 2 0 0 1 0 4m1 2a2.5 2.5 0 0 1 2.5 2.5V13" />
+            </svg>
+            {t.guestCount.replace("{count}", String(r.partySize))}
+          </dd>
+        </div>
+        {crossesBusinessDay ? <div className={styles.keyBusinessDate}><dt>{t.businessDay}</dt><dd><time dateTime={r.businessDate}>{r.businessDate}</time></dd></div> : null}
       </dl>
       <section className={styles.tableSpot} aria-label={t.table}>
         <div className={styles.tableSpotHeading}>
           <strong>{r.tables.map(l => tableLabel(tableName(l.tableId), t)).join(", ") || t.noTable}</strong>
-          {canChangeTables && r.registrationMode && !replacement ? <button disabled={busy || loading} onClick={() => {
-            setReview(null);
-            setReplacementParty(r.partySize);
-            setReplacement(r.tables.length ? r.tables.map(l => ({ from: l.tableId, to: tableName(l.tableId) === "3" ? "" : l.tableId })) : [{ from: "", to: "" }]);
-          }}>{r.tables.length > 0 ? t.changeTables : t.assign}</button> : null}
+          {r.tables.length > 0 && canChangeTables && r.registrationMode && !replacement
+            ? <button disabled={busy || loading} onClick={() => startReplacement(r)}>{t.changeTables}</button> : null}
+          {!r.tables.length && canAdd
+            ? <button disabled={busy || loading} aria-expanded={assignmentOpen} onClick={() => setAssignmentOpen(open => !open)}>{assignmentOpen ? t.cancel : t.assign}</button> : null}
         </div>
         {p.manage && data.posLink ? <p className={styles.muted}>{t.posTableChange}</p> : null}
         {canChangeTables && replacement ? <div className={styles.replacement}>
@@ -128,14 +163,13 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
                 ...(barPlan && replacementParty !== r.partySize ? { replacePartySize: replacementParty } : {}) })}>{t.save}</button>
           </div>
         </div> : null}
-        {canAdd || canRelease ? <details className={styles.tableManagement}>
-          <summary>{!r.tables.length && !r.registrationMode ? t.assign : t.assignmentManagement}</summary>
-          {canAdd ? <div className={styles.assignRow}>
-            <label>{t.table}<select aria-label={t.table} value={table} onChange={e => { setTable(e.target.value); setReview(null); }} disabled={busy || loading}>
-              <option value="">{t.noTable}</option>{tableOptions.filter(v => !r.tables.some(l => l.tableId === v.id)
-                && (v.area !== "bar" || (r.partySize === 1 && !r.tables.length))).map(v => <option key={v.id} value={v.id}>{v.area === "bar" ? t.bar : v.area === "floor1" ? t.floor1 : t.floor2} · {v.name}</option>)}</select></label>
-            <button disabled={!table || busy || loading || !!review} onClick={() => void mutate("/tables", { tableId: table })}>{t.assign}</button>
-          </div> : null}
+        {!r.tables.length && canAdd && assignmentOpen ? <div>
+          {assignment}
+          {r.registrationMode ? <button className={styles.assignMore} disabled={busy || loading} onClick={() => startReplacement(r)}>{t.addSeat}</button> : null}
+        </div> : null}
+        {r.tables.length > 0 && (canAdd || canRelease) ? <details className={styles.tableManagement}>
+          <summary>{t.assignmentManagement}</summary>
+          {assignment}
           {canRelease ? <>
             <label>{t.release} · {t.reason}<textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} /></label>
             <div className={styles.chips}>{r.tables.map(l => <span key={l.linkId} className={styles.chip}>{tableName(l.tableId)}
@@ -158,7 +192,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
             </div>
           </div> : null}
       </section>
-      <div className={styles.actions}>
+      <div className={styles.detailActions}>
         {editable ? <button disabled={busy || loading} onClick={() => onEdit(r)}>{t.edit}</button> : null}
         {r.status === "pending" && p.confirm ? <button className={styles.primary} disabled={busy || loading} onClick={() => void mutate("/confirm", {})}>{busy ? t.saving : t.confirm}</button> : null}
         {p.manage && r.status === "confirmed" ? <button className={styles.primary} disabled={busy || loading} onClick={() => void mutate("/transition", { toStatus: "arrived", reason })}>{t.arrival}</button> : null}
@@ -172,7 +206,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
       {r.piiPurged ? <p className={styles.notice}>{t.purged}</p> : null}
       <div className={styles.detailSections}>
         <details className={styles.detailSection}>
-          <summary>{t.additionalInfo}</summary>
+          <DetailSummary icon={<><circle cx="8" cy="8" r="6" /><path d="M8 7.5v3m0-5h.01" /></>}>{t.additionalInfo}</DetailSummary>
           <dl className={styles.facts}>
             <div><dt>{t.reservationId}</dt><dd>#{id}</dd></div>
             <div><dt>{t.businessDay}</dt><dd>{r.businessDate}</dd></div>
@@ -187,7 +221,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
           {!p.manage ? <p className={styles.muted}>{t.privateHint}</p> : null}
         </details>
         {p.manage && data.posLink !== undefined && (data.posLink || ["confirmed", "arrived"].includes(r.status)) ? <details className={styles.detailSection}>
-          <summary>{t.posManagement}</summary>
+          <DetailSummary icon={<path d="M6.5 9.5l3-3M5 10l-1 1a2 2 0 0 0 2.8 2.8l2.4-2.4a2 2 0 0 0 0-2.8M11 6l1-1a2 2 0 0 0-2.8-2.8L6.8 4.6a2 2 0 0 0 0 2.8" />}>{t.posManagement}</DetailSummary>
           {data.posLink ? <div className={styles.chips}>
             <span>{data.posLink.orderId} · {stamp(data.posLink.linkedAt, lang)}{data.posLink.automatic ? ` · ${t.posAutomatic}` : ""}</span>
             <button type="button" disabled={busy || loading} onClick={() => void mutate("/tables", { posAction: "unlink" })}>{t.posUnlink}</button>
@@ -198,7 +232,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
           </div>}
         </details> : null}
         {p.manage && (["pending", "confirmed", "arrived"].includes(r.status) || r.cancelReason) ? <details className={styles.detailSection}>
-          <summary>{t.otherManagement}</summary>
+          <DetailSummary icon={<><circle cx="3" cy="8" r=".75" /><circle cx="8" cy="8" r=".75" /><circle cx="13" cy="8" r=".75" /></>}>{t.otherManagement}</DetailSummary>
           {["pending", "confirmed", "arrived"].includes(r.status) ? <label>{t.reason}<textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} /></label> : null}
           <div className={styles.actions}>
             {p.manage && r.status === "confirmed" ? <>
@@ -211,7 +245,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
           {r.cancelReason ? <><h3>{t.reason}</h3><p className={styles.pre}>{r.cancelReason}</p></> : null}
         </details> : null}
         <details className={styles.detailSection}>
-          <summary>{t.fullHistory}</summary>
+          <DetailSummary icon={<path d="M2 7a6 6 0 1 1 1.4 5M2 3v4h4m2-2v3l2 1.5" />}>{t.fullHistory}</DetailSummary>
           <h3>{t.history}</h3><ol className={styles.history}>
           {data.events.map(e => <li key={e.id}><strong>{t.events[e.type as keyof typeof t.events] ?? t.history}</strong>
             {e.toStatus && e.toStatus in t.states ? <span> · {t.states[e.toStatus as keyof typeof t.states]}</span> : null}

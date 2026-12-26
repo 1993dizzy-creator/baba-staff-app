@@ -20,7 +20,7 @@ export default function ReservationDialog({ title, closeLabel, onClose, busy = f
   }}>{inboxHeader ? <header className={styles.inboxDialogHeader}>
     {inboxHeader.icon}<h2 id={titleId}>{title}</h2>{inboxHeader.status}
     <button type="button" aria-label={closeLabel} disabled={busy} onClick={onClose}>×</button>
-  </header> : <header className={styles.dialogHeader}>
+  </header> : <header className={detailHeader ? `${styles.dialogHeader} ${styles.detailDialogHeader}` : styles.dialogHeader}>
     {detailHeader?.icon}<h2 id={titleId}>{title}</h2>{detailHeader?.refresh}
     <button className={detailHeader ? styles.detailClose : undefined} type="button" aria-label={detailHeader ? closeLabel : undefined}
       disabled={busy} onClick={onClose}>{detailHeader ? "×" : closeLabel}</button>
