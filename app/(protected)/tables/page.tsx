@@ -342,7 +342,9 @@ export default function TablesPage() {
         const confirming = item.state === "unknown" && !!item.paymentPending && data?.snapshotStatus === "ok";
         const mergeLabel = mergeText(item, data?.snapshotStatus);
         const reservation = reservations?.byTable.get(item.id);
-        const reservedIdle = reservation && item.state === "idle" && data.snapshotStatus === "ok"
+        const reservationTileSnapshot = data.snapshotStatus === "ok"
+          || (data.snapshotStatus === "waiting" && beforeOpening && normalWaiting && !collectionWarning);
+        const reservedIdle = reservation && item.state === "idle" && reservationTileSnapshot
           && data.catalogStatus === "ok" && !failed && !delayed && !item.paymentPending && !item.merge;
         return <button key={item.id}
         className={cx(styles.tile, reservedIdle ? styles.reserved : stateClass[item.state], selected?.kind === "table" && selected.id === item.id && styles.selected)}

@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getVietnamDateParts } from "@/lib/common/business-time";
+import { visitParts } from "@/lib/reservations/policy";
 import type { Reservation, ReservationDetail as Detail, ReservationPermissions, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import type { ReservationCopy } from "@/lib/text/reservations";
 import ReservationDialog from "./ReservationDialog";
 import ReservationSourceIcon from "./ReservationSourceIcon";
-import { reservationRequest, ReservationRequestError, clock, errorText, stamp, tableLabel, tableReview } from "./client";
+import { reservationRequest, ReservationRequestError, errorText, stamp, tableLabel, tableReview } from "./client";
 import styles from "./reservations.module.css";
 
 export default function ReservationDetail({ id, t, lang, permissions: p, tables, partial, initialReview, onClose, onEdit, onChanged, onUnauthorized }: {
@@ -69,8 +69,10 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   const replacementValid = replacementIds.length > 0 && replacementIds.every(Boolean) && new Set(replacementIds).size === replacementIds.length
     && (!barPlan || (typeof replacementParty === "number" && Number.isInteger(replacementParty) && replacementParty >= 1 && replacementParty <= 200
       && (!barSeats || (barSeats === replacementIds.length && barSeats === replacementParty))));
-  const visit = r ? getVietnamDateParts(new Date(r.reservedAt)) : null;
-  const visitDate = visit ? lang === "ko" ? `${visit.month}.${visit.day}` : `${visit.day}/${visit.month}` : "";
+  const visit = r ? visitParts(r.reservedAt) : null;
+  const [, month, day] = visit ? visit.date.split("-").map(Number) : [];
+  const crossesBusinessDay = visit !== null && visit.date !== r?.businessDate;
+  const visitDate = crossesBusinessDay ? visit.date : lang === "ko" ? `${month}.${day}` : `${day}/${month}`;
   const partialBar = r && r.tables.length > 0 && r.tables.length < r.partySize
     && r.tables.every(l => tables.find(v => v.id === l.tableId)?.area === "bar");
   const canAdd = canChangeTables && !replacement && !barPlan;
@@ -87,12 +89,13 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     {showPartial || partialBar ? <p role="alert" className={styles.error}>{t.partial}</p> : null}
     {error ? <p role="alert" className={styles.error}>{error}</p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
-    {r ? <>
+    {r && visit ? <>
       <div className={styles.detailHeading}><strong>{r.customerName || `#${r.id}`}</strong>
         <span className={styles.badge} data-state={r.status}>{t.states[r.status]}</span></div>
       <dl className={`${styles.facts} ${styles.keyFacts}`}>
-        <div><dt>{t.time}</dt><dd><time dateTime={r.reservedAt} title={stamp(r.reservedAt, lang)}>{visitDate} · {clock(r.reservedAt)}</time></dd></div>
+        <div><dt>{crossesBusinessDay ? t.visitDay : t.time}</dt><dd><time dateTime={r.reservedAt} title={stamp(r.reservedAt, lang)}>{visitDate} · {visit.time}</time></dd></div>
         <div><dt>{t.party}</dt><dd>{t.guestCount.replace("{count}", String(r.partySize))}</dd></div>
+        {crossesBusinessDay ? <div><dt>{t.businessDay}</dt><dd><time dateTime={r.businessDate}>{r.businessDate}</time></dd></div> : null}
       </dl>
       <section className={styles.tableSpot} aria-label={t.table}>
         <div className={styles.tableSpotHeading}>
