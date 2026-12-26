@@ -12,7 +12,7 @@ const chevron = <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stro
 function Move({ line, name, children }: { line: Line; name: string; children: ReactNode }) {
   const content = <><span style={styles.copy}>{children}</span>{chevron}</>;
   const label = `${name} · ${line.label}`;
-  return line.href ? <Link href={line.href} style={styles.move} aria-label={label}>{content}</Link>
+  return line.href ? <Link href={line.href} prefetch={false} style={styles.move} aria-label={label}>{content}</Link>
     : <button type="button" style={styles.move} aria-label={label} aria-haspopup={line.dialog ? "dialog" : undefined} onClick={line.onOpen}>{content}</button>;
 }
 
@@ -34,7 +34,7 @@ const styles = {
   row: { gap: 0, paddingTop: 6 },
   reasons: { listStyle: "none", margin: 0, padding: 0, display: "grid" },
   move: {
-    display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", minWidth: 0, minHeight: 32, boxSizing: "border-box",
+    display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", minWidth: 0, minHeight: 44, boxSizing: "border-box",
     padding: 0, border: 0, background: "none", color: "inherit", font: "inherit", textAlign: "start", textDecoration: "none", cursor: "pointer",
   },
   copy: { display: "grid", minWidth: 0, lineHeight: 1.45 },

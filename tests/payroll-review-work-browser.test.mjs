@@ -11,6 +11,8 @@ const stubs = {
   "@/components/employee/EmployeeNameWithLevel": `const React=require("react");exports.__esModule=true;
     exports.default=({name})=>React.createElement("span",null,name);
     exports.EmployeeLevelDisabledBadgeScope=({children})=>children;`,
+  // A link keeps the prefetch it was given, which a plain anchor would drop.
+  "next/link": 'module.exports=({children,prefetch,...props})=>require("react").createElement("a",{...props,"data-prefetch":String(prefetch)},children);',
   // Bulk payment reads its own availability; these tests count the page's requests.
   "@/components/payroll/BulkPayrollPayment": "module.exports=()=>null;",
   "./bulk-payroll-payment.module.css": 'module.exports=new Proxy({}, { get: (_, key) => key === "__esModule" ? false : key });',
@@ -667,13 +669,23 @@ for (const lang of ["ko", "vi"]) {
           await page.setViewportSize({ width, height: 900 });
           const layout = await banner.evaluate(node => ({ page: document.documentElement.scrollWidth,
             over: [...node.querySelectorAll("li *")].filter(item => item.clientWidth > 0 && getComputedStyle(item).display !== "inline" && item.scrollWidth > item.clientWidth + 1).length,
-            low: [...node.querySelectorAll("li a, li button")].filter(item => item.getBoundingClientRect().height < 32).length }));
+            low: [...node.querySelectorAll("li a, li button")].filter(item => item.getBoundingClientRect().height < 44).length }));
           assert.deepEqual(layout, { page: width, over: 0, low: 0 }, `${width}px`);
           await page.screenshot({ path: `.local/payroll-review-work/${index ? "many" : "one"}-${lang}-${width}.png` });
         }
       }
       assert.deepEqual(await banner.locator("li[data-review-user] strong").evaluateAll(nodes => nodes.slice(1, 3).map(node => node.textContent)), ["Same Name (#70)", "Same Name (#71)"]);
       assert.equal(await banner.locator("[data-review-line]").filter({ hasText: /\d[/]\d/ }).count(), 0, "days outside the month shown are not used");
+      const links = banner.locator("li[data-review-user] a");
+      const expected = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
+      assert.equal(expected.length, 29, "5 for the employee with every reason, 1 for each of the others");
+      assert.deepEqual(await links.evaluateAll(nodes => [...new Set(nodes.map(node => node.dataset.prefetch))]), ["false"], "a long list reads nothing ahead");
+      // Every link is reached by a real tap near its lower edge, and leads where it says.
+      await page.evaluate(() => { window.qa.taken = []; document.addEventListener("click", event => {
+        const link = event.target.closest("a"); if (link) { event.preventDefault(); window.qa.taken.push(link.getAttribute("href")); } }, true); });
+      await page.setViewportSize({ width: 320, height: 900 });
+      for (const link of await links.all()) await link.click({ position: { x: 20, y: 41 } });
+      assert.deepEqual(await page.evaluate(() => window.qa.taken), expected);
       assert.equal(await count(), 2, "one read per month shown");
     }, lang);
   });
