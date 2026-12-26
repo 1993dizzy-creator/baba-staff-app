@@ -2810,7 +2810,7 @@ function ManualEntrySheet({
         <button
           form="manual-ledger-entry"
           disabled={saving || Boolean(pending) || incomeChooser || (cardDeposit && !cardDraft.canSubmit)}
-          style={{ ...primaryButtonStyle, width: "100%" }}
+          style={{ ...primaryButtonStyle, width: "100%", ...(cardDeposit && cardDraft.pending ? { opacity: 0.45, cursor: "not-allowed" } : null) }}
         >
           {saving
             ? vi

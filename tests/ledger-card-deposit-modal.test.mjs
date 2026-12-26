@@ -299,6 +299,59 @@ test('result lookup tells an unregistered deposit apart from a submitted one tha
   }
 });
 
+test('a historical deposit without a record is never worded as free to register, and a lost answer stays undecided', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at), absent = { ok: true, status: 'absent' };
+  const inputs = { 0: '2026-09-14T18:22:49', 1: '500', 4: 'Historical fixture' };
+  const data = { ...sources([sale(1, '2026-09-10', 1000)]), latestActiveDepositDate: '2026-09-16' };
+  const reviewed = { key: JSON.stringify([inputs[0], '500', '', inputs[4]]), preview: { previewToken: 'a'.repeat(64), changes: [] } };
+  const last = state => state.updates.findLast(update => update.slot === 9)?.value;
+  for (const lang of ['ko', 'vi']) {
+    const t = formFixture({ lang, sources: data }).form.cardDepositText[lang];
+    const read = (states, body, given = data) => formFixture({ lang, sources: given, states, fetcher: () => body ? Response.json(body) : Response.json({ ok: false }, { status: 503 }) });
+    // First lookup and lookup after a reload are the same to this form: conservative. So is a date not yet known to be historical.
+    for (const given of [data, null]) {
+      const state = read(inputs, absent, given);
+      await state.draft.readPending();
+      assert.deepEqual(last(state), { text: t.lookupUnverified, alert: true });
+      assert.equal(state.storage.size + state.shared.size, 0);
+    }
+    const failed = read(inputs, null);
+    await failed.draft.readPending();
+    assert.deepEqual(last(failed), { text: t.lookupFailed, alert: true });
+    const found = read(inputs, { ok: true, status: 'found', reconciliation: actual });
+    await found.draft.readPending();
+    assert.deepEqual(last(found), { text: t.lookupFound, alert: false });
+    // Sent from this form: undecided only when no definite answer came back.
+    for (const [answer, text] of [
+      [() => { throw new Error('response lost'); }, t.pendingAbsent], [() => Response.json({ ok: false, code: 'CARD_FIFO_REPLAY_FAILED' }, { status: 500 }), t.pendingAbsent],
+      [() => new Response('gateway', { status: 504 }), t.pendingAbsent], [() => Response.json({ ok: false, code: 'STALE_CARD_FIFO_PREVIEW' }, { status: 409 }), t.lookupUnverified],
+    ]) {
+      let status = absent, send = answer;
+      const state = formFixture({ lang, sources: data, states: { ...inputs, 5: reviewed },
+        fetcher: (_url, options) => options.method === 'POST' ? send() : status ? Response.json(status) : Response.json({ ok: false }, { status: 503 }) });
+      await state.draft.submit();
+      await state.draft.readPending();
+      assert.deepEqual(last(state), { text, alert: true });
+      status = null;
+      await state.draft.readPending();
+      assert.deepEqual(last(state), { text: text === t.pendingAbsent ? t.pendingLookupFailed : t.lookupFailed, alert: true });
+      if (text === t.pendingAbsent) {
+        // A later refusal does not settle the earlier unanswered request.
+        status = absent; send = () => Response.json({ ok: false, code: 'STALE_CARD_FIFO_PREVIEW' }, { status: 409 });
+        await state.draft.submit();
+        await state.draft.readPending();
+        assert.deepEqual(last(state), { text, alert: true });
+      }
+      assert.equal(state.storage.size + state.shared.size, 0, 'no new stored checkpoint');
+    }
+    // The preview request writes nothing, so losing its answer leaves nothing undecided.
+    const previewOnly = formFixture({ lang, sources: data, states: inputs, fetcher: (_url, options) => { if (options.method === 'POST') throw new Error('response lost'); return Response.json(absent); } });
+    await previewOnly.draft.submit();
+    await previewOnly.draft.readPending();
+    assert.deepEqual(last(previewOnly), { text: t.lookupUnverified, alert: true });
+  }
+});
+
 test('a parked ordinary deposit is held before either replay POST and can recover in another tab', async () => {
   const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
   const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
