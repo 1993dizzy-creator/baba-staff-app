@@ -14,6 +14,7 @@ import { calculatePayrollInsuranceTotals } from "@/lib/payroll/insurance";
 import { calculateContractMonthlyEquivalent } from "@/lib/payroll/work-policy";
 import type { MonthlyAttendanceStanding } from "@/lib/attendance/monthly-standing";
 import type { PartTimeExtraWorkCandidate } from "@/lib/payroll/part-time-extra-work";
+import type { PayrollReviewDates } from "./review-lines.ts";
 import type { PayrollAccountingView } from "@/lib/payroll/accounting";
 import {
   calculateManualAdjustmentTotals,
@@ -122,6 +123,8 @@ export type PayrollOverviewEmployee = {
   bulkPaymentEligible?: boolean;
   /** 조회 응답에만 붙는 회계확정 상태. 지급 스냅샷의 employee에는 넣지 않는다. */
   accounting?: PayrollAccountingView;
+  /** 조회 응답에만 붙는 검토 사유별 날짜(표시 전용). 지급 스냅샷·hash의 employee에는 넣지 않는다. */
+  reviewDates?: PayrollReviewDates;
   attendanceStanding?: MonthlyAttendanceStanding | null;
 };
 

@@ -5,9 +5,9 @@ import { payrollEmployeeState } from "./payroll-dashboard.ts";
 export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
 const isPayrollTaxCode = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
 
-type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting" | "contract"> &
+type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting" | "contract" | "reviewDates"> &
   { amounts: Pick<PayrollOverviewEmployee["amounts"], "combinedSalary"> };
-type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<string>; taxReview: boolean };
+type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<string>; dates: Map<string, string[] | null>; taxReview: boolean };
 
 /**
  * TNCN nobody has registered yet: accounting settles it at month end, so it is not store work. The amount stays
@@ -84,8 +84,13 @@ export function collectPayrollReviewWork(overview: ReviewOverview): { rows: Revi
   if (!targets) return null;
   const rows = new Map<number, ReviewWork>();
   const add = (employee: ReviewWorkEmployee, codes: readonly string[], taxReview: boolean) => {
-    const row = rows.get(employee.userId) ?? { employee, codes: new Set<string>(), taxReview: false };
-    for (const code of codes) row.codes.add(code);
+    const row = rows.get(employee.userId) ?? { employee, codes: new Set<string>(), dates: new Map<string, string[] | null>(), taxReview: false };
+    for (const code of codes) {
+      // A repeated row adds its dates; one that cannot say which days leaves the number of days unknown.
+      const own = employee.reviewDates?.[code], before = row.dates.get(code);
+      row.dates.set(code, !Array.isArray(own) || (row.codes.has(code) && !before) ? null : [...new Set([...(before ?? []), ...own])].sort());
+      row.codes.add(code);
+    }
     row.taxReview ||= taxReview;
     rows.set(employee.userId, row);
   };

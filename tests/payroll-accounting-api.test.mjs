@@ -43,7 +43,8 @@ const stubs = new Map([
   ['server-only', {}],
   ['@/lib/supabase/server', { supabaseServer: db }],
   ['@/lib/payroll/monthly-run', { validPayrollMonth: value => /^\d{4}-\d{2}$/.test(value ?? '') ? value : null }],
-  ['@/lib/payroll/overview-server', { loadPayrollOverview: async month => { current.overviews++; current.order.push('calculate'); return current.byMonth?.[month] ?? current.overview; } }],
+  ['@/lib/payroll/overview-server', { loadPayrollOverview: async (month, options) => { options?.onSnapshotReady?.({ snapshot: { context: {}, employees: [] }, period: {} }); current.overviews++; current.order.push('calculate'); return current.byMonth?.[month] ?? current.overview; } }],
+  ['@/lib/payroll/meal-allowance-server', { loadMealAllowanceCostSummary: async () => ({ currentAmount: 0, projectedAmount: 0, eligibleUserIds: [], policyMissing: false }) }],
   ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: current.actor ?? 1 }, response: null }, payrollJson: response }],
 ]);
 function load(file) {
@@ -433,4 +434,20 @@ test('authorization, missing migration, replay and revoke', async () => {
   assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: ' ' })).status, 400);
   assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: 'wrong file' })).status, 200);
   assert.deepEqual(current.calls[1].args, { p_month: '2026-08-01', p_confirmation_id: 710, p_reason: 'wrong file', p_actor_user_id: 1 });
+});
+test('the overview names the days of each review for display only: same reads, same payment hash and accounting source', async () => {
+  const overview = load('app/api/admin/payroll/overview/route.ts');
+  const read = async () => { current.reads.length = 0; return (await (await overview.GET(new Request('http://local.test/?month=2026-08'))).json()).employees; };
+  fixture(); store(10); current.overview.summary = { totalCompanyCostAmount: 0 };
+  const raw = current.overview.rawByUser.get(10);
+  raw.reviews = [['MISSING_CHECK_IN', '2026-08-05'], ['MISSING_CHECK_IN', '2026-08-02'], ['MISSING_CHECK_IN', '2026-08-05'], ['NO_PAYROLL_CONTRACT', null]].map(([warningCode, businessDate]) => ({ warningCode, reviewLevel: 'blocking', businessDate, sourceSnapshot: {} }));
+  const expected = [await hashOf(10), await hashOf(20)], rows = await read();
+  assert.deepEqual(rows.map(row => row.reviewDates), [{ MISSING_CHECK_IN: ['2026-08-02', '2026-08-05'], NO_PAYROLL_CONTRACT: null }, {}]);
+  assert.deepEqual(rows.map(row => row.calculationHash), expected, 'the hash a payment is checked against');
+  assert.deepEqual(rows.map(row => row.accounting.sourceHash), [sourceHash(10), sourceHash(20)]);
+  assert.deepEqual(current.overview.employees.map(row => 'reviewDates' in row), [false, false], 'the calculated employee is untouched');
+  assert.equal(current.overviews, 1);
+  assert.deepEqual([...current.reads].sort(), ['payroll_accounting_confirmations', 'payroll_payment_batches']);
+  current.overview.rawByUser.delete(20);
+  assert.equal('reviewDates' in (await read())[1], false, 'unknown is not an empty list');
 });

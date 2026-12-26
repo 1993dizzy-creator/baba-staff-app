@@ -515,7 +515,7 @@ test("payroll banner filters paid and resolved candidates, opens the shared revi
       assert.equal(await review.getByText(lang === "ko" ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
       assert.equal(await review.getByRole("link").count(), 1);
       assert.match(await review.getByRole("link").getAttribute("href"), /userId=41/);
-      assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 1);
+      assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 0, "the row leads to the contract, without a card button");
       assert.equal(await review.getByText("Paid Employee").count(), 0);
       await verifyLayout(page, review, `payroll-review-${lang}-${width}`);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 3);

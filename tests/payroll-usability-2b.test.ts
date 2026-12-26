@@ -90,6 +90,7 @@ test("shortcuts keep the employee ID (and the month only for attendance) and onl
   // 조회월은 넘기지 않는다(직원 계약의 적용월로 쓰이지 않게).
   assert.equal(payrollReviewCategoryHref("contract", 7, "2026-10"), "/admin/users?userId=7&section=payroll&sheet=contract");
   assert.equal(payrollReviewCategoryHref("insuranceTax", 7, "2026-10"), "/admin/users?userId=7&section=payroll");
+  assert.equal(payrollReviewCategoryHref("level", 7, "2026-10"), "/admin/users?userId=7&section=payroll");
   assert.equal(payrollReviewCategoryHref("extraWork", 7, "2026-10"), null);
   assert.match(card, /<div id=\{extraWorkAnchorId\} style=\{s\.extraWorkAnchor\}><PartTimeExtraWorkSection/);
   assert.match(card, /document\.getElementById\(extraWorkAnchorId\)\?\.scrollIntoView/);

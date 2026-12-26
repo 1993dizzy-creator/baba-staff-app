@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import Link from "next/link";
 import Container from "@/components/Container";
 import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import LoadingState from "@/components/LoadingState";
@@ -30,14 +29,14 @@ import PayrollAccountingConfirm from "@/components/payroll/PayrollAccountingConf
 import { PayrollStatusTotals } from "@/components/payroll/PayrollStatusTotals";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, uniquePayrollEmployees, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
-import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewCategoryLabel } from "@/lib/payroll/review-reasons";
+import { payrollReviewLines } from "@/lib/payroll/review-lines";
+import { PayrollReviewList } from "@/components/payroll/PayrollReviewList";
 
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
 type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null; employee_insurance_total?:number; employer_insurance_total?:number; employee_pit_total?:number; company_pit_total?:number; actual_company_cost_total?:number };
 type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; accountingState?:"available"|"unavailable"|"unknown"|null; paymentBatch:Run|null };
 type ReviewWorkResult = NonNullable<ReturnType<typeof collectPayrollReviewWork>>;
-type ReviewWorkRows = ReviewWorkResult["rows"];
 type MonthWrites = { revision: number; pending: number; needsRead: boolean; listeners: Set<() => void> };
 type WorkFreshness = "ready" | "writing" | "refresh";
 
@@ -58,11 +57,7 @@ function notifyMonthWrites(writes: MonthWrites) {
 
 function currentMonth() { return new Intl.DateTimeFormat("en-CA", { timeZone:"Asia/Ho_Chi_Minh", year:"numeric", month:"2-digit" }).format(new Date()).slice(0, 7); }
 const reviewStyles = {
-  list: { gap: 6 },
   item: { display: "grid", minWidth: 0, gap: 2 },
-  row: { gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: 8 },
-  reasons: { display: "grid", gap: 2, margin: 0, padding: 0, listStyle: "none" },
-  link: { color: "inherit" },
   names: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 10px" },
   nameButton: { minHeight: 28, padding: 0, border: 0, background: "none", color: "inherit", font: "inherit", fontWeight: 700, textDecoration: "underline", textUnderlineOffset: 2, cursor: "pointer", overflowWrap: "anywhere" },
 } satisfies Record<string, CSSProperties>;
@@ -230,48 +225,27 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewName = ({ userId, name }: { userId: number; name: string }) =>
     overview?.employees.some(row => row.name === name && row.userId !== userId) ? `${name} (#${userId})` : name;
   const reviewCardLabel = vi ? "Xem hồ sơ lương" : "급여 카드 보기";
-  const reviewCardButton = (employee: ReviewWorkRows[number]["employee"], label: string, style?: CSSProperties) =>
-    <button type="button" style={style} aria-label={`${reviewName(employee)} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>{label}</button>;
-  // Attendance and extra-work reasons are settled on one screen each, so their codes share one line; the others keep their own.
-  const reviewReasonLines = (userId: number, codes: readonly string[]) => {
-    const lines = new Map<string, { key: string; label: string; title: string; href: string | null; onOpen?: () => void }>();
-    for (const code of codes) {
-      const category = payrollReviewCategoryForCode(code);
-      const shared = category === "attendance" || category === "extraWork";
-      const key = shared ? category : code;
-      const line = lines.get(key);
-      if (line) { line.title += ` · ${reviewLabel(l, code)}`; continue; }
-      lines.set(key, { key, label: shared ? payrollReviewCategoryLabel(category, l) : reviewLabel(l, code),
-        title: shared ? reviewLabel(l, code) : payrollReviewCategoryLabel(category, l),
-        href: payrollReviewCategoryHref(category, userId, month),
-        onOpen: category === "extraWork" && extraWorkReviews.some(row => row.employee.userId === userId) ? () => openExtraWork(String(userId)) : undefined });
-    }
-    return [...lines.values()];
-  };
-  // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
-  const reviewDetails = ({ rows, commonTax }: ReviewWorkResult) => {
-    const ownRows = rows.map(({ employee, codes }) => ({ employee, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)) }))
-      .filter(row => row.codes.length > 0);
-    const listed = new Set(ownRows.map(row => row.employee.userId));
-    return <ul data-work-detail="list" style={reviewStyles.list}>
+  const reviewList = ({ rows, commonTax }: ReviewWorkResult) => {
+    // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
+    const ownRows = rows.map(({ employee, codes, dates }) => {
+      const extraWork = extraWorkReviews.find(row => row.employee.userId === employee.userId);
+      const lines = payrollReviewLines({ userId: employee.userId, month, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)), dates,
+        extraWorkCount: extraWork?.ids.length ?? 0, lang: l });
+      return { userId: employee.userId, name: reviewName(employee), lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork",
+        onOpen: target === "extraWork" ? () => openExtraWork(String(employee.userId)) : target === "card" ? () => openEmployeeReview(employee.userId) : undefined })) };
+    }).filter(row => row.lines.length > 0);
+    const listed = new Set(ownRows.map(row => row.userId));
+    return <PayrollReviewList rows={ownRows}>
       {commonTax.map(([code, affected]) => <li key={code} data-work-detail="item" style={reviewStyles.item}>
         <div data-work-detail="heading">
           <strong>{vi ? "Chính sách thuế chung" : "공통 세무 정책"}</strong><span data-work-detail="meta">{vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</span>
         </div>
         <span>{reviewLabel(l, code)}</span>
         <div data-work-detail="meta" style={reviewStyles.names}>{rows.filter(row => row.codes.has(code)).map(({ employee }) =>
-          <span key={employee.userId}>{listed.has(employee.userId) ? reviewName(employee) : reviewCardButton(employee, reviewName(employee), reviewStyles.nameButton)}</span>)}</div>
+          <span key={employee.userId}>{listed.has(employee.userId) ? reviewName(employee) : <button type="button" style={reviewStyles.nameButton}
+            aria-label={`${reviewName(employee)} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>{reviewName(employee)}</button>}</span>)}</div>
       </li>)}
-      {ownRows.map(({ employee, codes }) => <li key={employee.userId} data-work-detail="item" style={reviewStyles.row}>
-        <div style={reviewStyles.item}>
-          <strong>{reviewName(employee)}</strong>
-          <ul style={reviewStyles.reasons}>{reviewReasonLines(employee.userId, codes).map(({ key, label, href, onOpen, title }) => <li key={key}>{
-            href ? <Link href={href} style={reviewStyles.link} title={title}>{label}</Link>
-              : onOpen ? <button type="button" style={{ ...reviewStyles.nameButton, fontWeight: 400 }} title={title} onClick={onOpen}>{label}</button> : label}</li>)}</ul>
-        </div>
-        <div data-work-detail="actions">{reviewCardButton(employee, vi ? "Hồ sơ" : "카드")}</div>
-      </li>)}
-    </ul>;
+    </PayrollReviewList>;
   };
   function togglePart(part:string){setExpandedParts(previous=>{const next=new Set(previous);if(next.has(part))next.delete(part);else next.add(part);return next})}
   const dashboardSummary=useMemo(()=>buildPayrollDashboardSummary(overview?.employees??[]),[overview]);
@@ -313,9 +287,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       },
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
-          description: `${month} · ${vi ? "Nhân viên cần kiểm tra chấm công, hợp đồng, cách tính lương hoặc thuế." : "근태·계약·급여 산정·세무 확인이 필요한 직원입니다."}${
-            reviewWork.rows.some(row => row.taxReview) ? (vi ? " Thuế chưa xác định, không phải 0₫." : " 확인 전 세액은 0₫이 아니라 미확정입니다.") : ""}`,
-          details: reviewDetails(reviewWork) }
+          description: reviewWork.rows.some(row => row.taxReview) ? (vi ? "Thuế chưa xác định, không phải 0₫." : "확인 전 세액은 0₫이 아니라 미확정입니다.") : undefined,
+          details: reviewList(reviewWork) }
         : { id: "payroll-review", kind: "info", title: reviewUnavailable }),
     ]} />
     {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} userId={extraWorkTarget.userId} month={month}

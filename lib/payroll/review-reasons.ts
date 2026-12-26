@@ -105,6 +105,6 @@ export function payrollReviewCategoryHref(category: PayrollReviewCategory, userI
   if (category === "attendance") return `/admin/payroll/attendance/${userId}?month=${month}`;
   if (category === "contract") return employeePayrollSettingsHref(userId, "contract");
   if (category === "insuranceTax") return employeePayrollSettingsHref(userId);
-  if (category === "level") return "/admin/users";
+  if (category === "level") return employeePayrollSettingsHref(userId);
   return null;
 }

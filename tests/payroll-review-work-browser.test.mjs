@@ -42,7 +42,7 @@ const employee = (userId, name, extra = {}) => ({
   ...extra,
 });
 const review = (extra = {}) => employee(41, "Review Employee", {
-  warningCodes: ["CONTRACT_OVERLAP", "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"],
+  warningCodes: ["CONTRACT_OVERLAP", "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED", "CALCULATION_FAILED"],
   calculationStatus: "requires_review", partTimeExtraWork: [candidate], ...extra,
 });
 const snapshot = (employees, monthValue = month, fields = {}) =>
@@ -79,7 +79,7 @@ async function run(callback, lang = "ko") {
     const extra = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === "ko" ? "추가근무 확인 필요" : "Cần kiểm tra làm thêm giờ" });
     const openReview = async () => {
       await banner.locator("button[aria-expanded]").click();
-      await banner.getByRole("button", { name: /Review Employee/ }).press("Enter");
+      await banner.locator('li[data-review-user="41"] button:not([aria-haspopup])').press("Enter");
       await page.waitForFunction(() => document.activeElement.id === "payroll-review-41");
     };
     await callback({ page, request, reply, count, frame, banner, extra, openReview });
@@ -103,8 +103,7 @@ for (const lang of ["ko", "vi"]) {
       await openReview();
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
       assert.equal(await banner.locator("li[data-work-detail=item]").count(), 1);
-      assert.match(await banner.getByRole("link").getAttribute("href"), /userId=41/);
-      assert.doesNotMatch(await banner.getByRole("link").getAttribute("href"), /month=/i);
+      assert.equal(await banner.getByRole("link").getAttribute("href"), "/admin/users?userId=41&section=payroll&sheet=contract");
       assert.equal(await banner.locator("button button, button a").count(), 0);
       const box = await banner.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= 320);
@@ -395,7 +394,7 @@ for (const lang of ["ko", "vi"]) {
         taxed(42, "Nguyễn Hoàng Minh Khôi", "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW"),
         taxed(43, "Lê An", "TAX_POLICY_MISSING"), taxed(44, "Võ Bình", "TAX_POLICY_MISSING"),
         employee(45, "Zero Tax", { tax: { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 } }),
-        employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"] }),
+        employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"], reviewDates: { MISSING_CHECK_OUT: [`${month}-03`, `${month}-09`] } }),
       ];
       await request(0, overviewUrl());
       await reply(0, snapshot(rows));
@@ -407,14 +406,19 @@ for (const lang of ["ko", "vi"]) {
       assert.equal(await banner.getByText(ko ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
       assert.equal(await banner.getByText(ko ? "영향 2명" : "Ảnh hưởng 2 người", { exact: true }).count(), 1);
       for (const name of ["Trần Thị Mai Phương", "Nguyễn Hoàng Minh Khôi", "Lê An", "Võ Bình"]) {
-        assert.equal(await banner.getByRole("button", { name }).count(), 1, name);
         assert.equal(await banner.getByText(name, { exact: true }).count(), 1, name);
       }
       const mai = banner.locator("li").filter({ hasText: "Trần Thị Mai Phương" }).first();
       assert.equal(await mai.getByRole("link").count(), 2, "contract and TNCN are told apart in one row");
-      assert.equal(await mai.getByRole("button", { name: ko ? "추가근무 승인 대기" : "Chờ duyệt làm thêm", exact: true }).count(), 1, "extra work opens its own window");
-      const absent = banner.locator("li").filter({ hasText: "No Check Out" }).first();
-      assert.equal(await absent.getByRole("link", { name: ko ? "근태 미완료" : "Chấm công chưa hoàn tất", exact: true }).getAttribute("href"), `/admin/payroll/attendance/46?month=${month}`);
+      assert.equal(await mai.getByRole("button", { name: ko ? /추가근무 검토 1건$/ : /Duyệt làm thêm giờ 1 mục$/ }).count(), 1, "extra work opens its own window");
+      // One reason: the whole row is the way there, and nothing repeats the name or adds a plain card button.
+      const absent = banner.locator('li[data-review-user="46"]');
+      assert.deepEqual(await absent.locator("strong, [data-review-line]").allTextContents(), ["No Check Out", ko ? "퇴근기록 누락 2일 · 11/3, 11/9" : "Thiếu giờ ra 2 ngày · 03/11, 09/11"]);
+      assert.equal(await banner.getByRole("button", { name: /^(카드|Hồ sơ)$/ }).count(), 0);
+      assert.equal(await banner.locator("[data-review-user] a > svg, [data-review-user] button > svg").count(), await banner.locator("[data-review-user] a, [data-review-user] button").count());
+      assert.equal(await banner.getByText(/확인이 필요한 직원입니다|Nhân viên cần kiểm tra/).count(), 0);
+      assert.equal(await banner.getByText(ko ? "확인 전 세액은 0₫이 아니라 미확정입니다." : "Thuế chưa xác định, không phải 0₫.", { exact: true }).count(), 1);
+      assert.equal(await absent.getByRole("link").getAttribute("href"), `/admin/payroll/attendance/46?month=${month}&date=${month}-03`);
       assert.equal(await banner.getByText("Zero Tax").count(), 0);
       for (const width of [320, 390, 1280]) {
         await page.setViewportSize({ width, height: 900 });
@@ -433,7 +437,7 @@ for (const lang of ["ko", "vi"]) {
       await page.waitForFunction(() => document.activeElement.id === "payroll-review-43");
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
       assert.equal(await count(), 1, "no extra request");
-      await mai.getByRole("button", { name: ko ? "추가근무 승인 대기" : "Chờ duyệt làm thêm", exact: true }).click();
+      await mai.getByRole("button", { name: ko ? /추가근무 검토 1건$/ : /Duyệt làm thêm giờ 1 mục$/ }).click();
       await page.getByRole("dialog").getByText("Trần Thị Mai Phương").first().waitFor();
     }, lang);
   });
@@ -505,8 +509,9 @@ for (const lang of ["ko", "vi"]) {
   const ko = lang === "ko";
   test(`${lang}: the reported month shows the same 4 employees in the banner and filter, and an unregistered TNCN in neither`, { skip }, async () => {
     await run(async ({ page, request, reply, count, banner }) => {
-      const absent = (userId, name, extra) => employee(userId, name, { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"], ...extra });
-      const rows = [absent(21, "Nhon"), absent(22, "Sơn"), absent(30, "Giang"), absent(24, "Dung", { tax: unregistered, warningCodes: ["MISSING_CHECK_IN", "MISSING_CHECK_OUT"] }),
+      const absent = (userId, name, extra) => employee(userId, name, { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"], reviewDates: { MISSING_CHECK_IN: days(20) }, ...extra });
+      const days = length => Array.from({ length }, (_, index) => `${month}-${String(index + 1).padStart(2, "0")}`);
+      const rows = [absent(21, "Nhon"), absent(22, "Sơn", { reviewDates: undefined }), absent(30, "Giang"), absent(24, "Dung", { tax: unregistered, warningCodes: ["MISSING_CHECK_IN", "MISSING_CHECK_OUT"], reviewDates: { MISSING_CHECK_IN: days(2), MISSING_CHECK_OUT: [`${month}-20`] } }),
         employee(25, "Unregistered One", { tax: unregistered }), employee(26, "Unregistered Two", { tax: unregistered }), employee(31, "Giang"),
         ...Array.from({ length: 12 }, (_, index) => employee(50 + index, `Normal ${index}`))];
       await request(0, overviewUrl());
@@ -516,9 +521,12 @@ for (const lang of ["ko", "vi"]) {
       assert.deepEqual((await filters.allTextContents()).map(text => text.match(/\d+$/)[0]), ["19", "4", "19"]);
       assert.match(await banner.locator(".title").textContent(), ko ? /4명/ : /4 người/);
       await banner.locator("button[aria-expanded]").click();
-      const line = ko ? "근태 미완료" : "Chấm công chưa hoàn tất";
       assert.deepEqual(await banner.locator("li[data-work-detail=item] strong").allTextContents(), ["Nhon", "Sơn", "Giang (#30)", "Dung"]);
-      assert.equal(await banner.getByRole("link", { name: line, exact: true }).count(), 4, "one attendance line each");
+      assert.deepEqual(await banner.locator("[data-review-line]").allTextContents(), ko
+        ? ["출근기록 없음 20일", "출근기록 없음", "출근기록 없음 20일", "출근기록 없음 2일 · 11/1, 11/2", "퇴근기록 누락 1일 · 11/20"]
+        : ["Không có giờ vào 20 ngày", "Không có giờ vào", "Không có giờ vào 20 ngày", "Không có giờ vào 2 ngày · 01/11, 02/11", "Thiếu giờ ra 1 ngày · 20/11"]);
+      assert.deepEqual(await banner.getByRole("link").evaluateAll(nodes => nodes.map(node => node.getAttribute("href").replace("/admin/payroll/attendance/", ""))),
+        [`21?month=${month}&date=${month}-01`, `22?month=${month}`, `30?month=${month}&date=${month}-01`, `24?month=${month}&date=${month}-01`, `24?month=${month}&date=${month}-20`]);
       assert.equal(await banner.getByText(/TNCN|0₫/).count(), 0);
       for (const width of [320, 390, 1280]) {
         await page.setViewportSize({ width, height: 900 });
@@ -570,7 +578,7 @@ for (const lang of ["ko", "vi"]) {
       const inBatch = (row, payment = null) => ({ ...row, batchId: 8, batchStatus: "paying", payment: payment && { user_id: row.userId, payment_status: payment, actual_paid_amount: payment === "paid" ? 1000 : null } });
       const absent = { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] };
       const rows = [inBatch(employee(41, "Batch Member"), "unpaid"), inBatch(employee(42, "Paid Member", absent), "paid"),
-        inBatch(employee(43, "Late Joiner", absent)), inBatch(taxed(44, "Late Tax", "TAX_PROFILE_REQUIRES_REVIEW")), inBatch(employee(45, "Late Unregistered", { tax: unregistered }))];
+        inBatch(employee(43, "Late Joiner", { ...absent, warningCodes: ["MISSING_CHECK_IN", "CALCULATION_FAILED"] })), inBatch(taxed(44, "Late Tax", "TAX_PROFILE_REQUIRES_REVIEW")), inBatch(employee(45, "Late Unregistered", { tax: unregistered }))];
       await request(0, overviewUrl());
       await reply(0, snapshot(rows, month, { paymentBatch: { id: 8, status: "paying", target_employee_count: 2, paid_employee_count: 1 } }));
       await banner.waitFor();
@@ -586,6 +594,8 @@ for (const lang of ["ko", "vi"]) {
       }
       await filter.click();
       assert.deepEqual(await page.locator('[id^="payroll-review-"]').evaluateAll(nodes => nodes.map(node => node.id).filter(id => /-\d+$/.test(id) && !id.includes("more")).sort()), ["payroll-review-43", "payroll-review-44"]);
+      assert.match(await banner.getByRole("link", { name: /Late Joiner/ }).getAttribute("href"), /attendance\/43\?month=2026-11$/);
+      // A calculation problem has no screen of its own, so it opens the employee's card.
       await banner.getByRole("button", { name: /Late Joiner/ }).click();
       await page.waitForFunction(() => document.activeElement.id === "payroll-review-43");
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
@@ -628,6 +638,42 @@ for (const lang of ["ko", "vi"]) {
       await page.getByText(ko ? "급여 검토 업무 집계 확인 불가" : "Chưa thể tổng hợp việc kiểm tra lương").waitFor();
       assert.equal(await banner.count(), 0);
       assert.equal((await numbers())[1], null);
+      assert.equal(await count(), 2, "one read per month shown");
+    }, lang);
+  });
+}
+
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: one employee or many, each with a wide enough row and nothing cut off`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner }) => {
+      const codes = ["CONTRACT_OVERLAP", "MISSING_CHECK_IN", "MISSING_CHECK_OUT", "INVALID_TIME_RANGE", "PENDING_LEAVE_APPROVAL", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED", "CALCULATION_FAILED"];
+      const reviewDates = Object.fromEntries(codes.map(code => [code, [`${month}-04`, `${month}-05`, `${month}-06`]]));
+      const everything = employee(60, "Nguyễn Thị Hoàng Phương Khánh Linh", { calculationStatus: "requires_review", warningCodes: codes, reviewDates, partTimeExtraWork: [candidate] });
+      const many = [everything, ...Array.from({ length: 24 }, (_, index) => employee(70 + index, index < 2 ? "Same Name" : `Employee ${index}`,
+        { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"], reviewDates: { MISSING_CHECK_IN: [`${month}-07`] } }))];
+      const filter = page.getByRole("group", { name: ko ? "직원 필터" : "Lọc nhân viên" }).getByRole("button").nth(1);
+      for (const [index, rows] of [[everything], many].entries()) {
+        const shown = index ? "2026-12" : month;
+        if (index) await page.getByRole("button", { name: ko ? "다음 달" : "Tháng sau" }).click();
+        await request(index, overviewUrl(shown));
+        await reply(index, snapshot(rows, shown));
+        await banner.waitFor();
+        await banner.locator("button[aria-expanded=false]").click();
+        assert.match(await filter.textContent(), new RegExp(`[^\\d]${rows.length}$`));
+        assert.equal(await banner.locator("li[data-review-user]").count(), rows.length);
+        assert.equal(await banner.locator('li[data-review-user="60"] [data-review-line]').count(), codes.length);
+        for (const width of [320, 390, 1280]) {
+          await page.setViewportSize({ width, height: 900 });
+          const layout = await banner.evaluate(node => ({ page: document.documentElement.scrollWidth,
+            over: [...node.querySelectorAll("li *")].filter(item => item.clientWidth > 0 && getComputedStyle(item).display !== "inline" && item.scrollWidth > item.clientWidth + 1).length,
+            low: [...node.querySelectorAll("li a, li button")].filter(item => item.getBoundingClientRect().height < 32).length }));
+          assert.deepEqual(layout, { page: width, over: 0, low: 0 }, `${width}px`);
+          await page.screenshot({ path: `.local/payroll-review-work/${index ? "many" : "one"}-${lang}-${width}.png` });
+        }
+      }
+      assert.deepEqual(await banner.locator("li[data-review-user] strong").evaluateAll(nodes => nodes.slice(1, 3).map(node => node.textContent)), ["Same Name (#70)", "Same Name (#71)"]);
+      assert.equal(await banner.locator("[data-review-line]").filter({ hasText: /\d[/]\d/ }).count(), 0, "days outside the month shown are not used");
       assert.equal(await count(), 2, "one read per month shown");
     }, lang);
   });
