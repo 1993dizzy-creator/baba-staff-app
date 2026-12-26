@@ -108,6 +108,18 @@ export function supersededByAccountingDocument<T extends AccountingEmployee & { 
   });
 }
 
+/** 비교할 때 본 직원의 회계확정 상태. 저장 시점의 상태와 다르면 그 사이 다른 확정·해제가 있었다는 뜻이다. */
+export function payrollAccountingBase(userId: number, view: PayrollAccountingView | null | undefined) {
+  return view?.confirmation ? [userId, view.confirmation.id, view.status, ...(view.recheckReason ? [view.recheckReason] : [])].join(":") : `${userId}:none`;
+}
+/** 이 저장이 대체하거나 재확인으로 돌려보낼 확정의 목록. 화면이 본 것과 서버의 지금 상태가 같아야 저장한다. */
+export function payrollAccountingBases<T extends AccountingEmployee & { userId: number }>(
+  unpaid: readonly T[], source: { id: string; version: string; fingerprint: string }, chosen: ReadonlyMap<number, string>,
+) {
+  return [...chosen.values(), ...supersededByAccountingDocument(unpaid, source, new Set(chosen.keys()))
+    .map(employee => payrollAccountingBase(employee.userId, employee.accounting))].sort();
+}
+
 export type PayrollAccountingRowInput = PayrollAccountingAmounts & {
   userId: number;
   sourceHash: string;
@@ -125,8 +137,12 @@ export type PayrollAccountingRequest = {
   sourceVersion: string;
   sourceFingerprint: string;
   directorInsuranceAmount: number;
+  /** payrollAccountingBases. 늦게 도착한 요청이 더 새로운 확정을 대체하지 못하게 한다. */
+  confirmationBases: string[];
   employees: PayrollAccountingRowInput[];
 };
+export const validPayrollAccountingRequestId = (value: unknown): value is string => typeof value === "string"
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 export const PAYROLL_ACCOUNTING_ENDPOINT = "/api/admin/payroll/accounting";
 
 const isAmount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -176,22 +192,24 @@ function parseAppExpected(value: unknown): PayrollAppExpectedAmounts | null {
 /** 빈 금액·누락·문자열은 0으로 바꾸지 않고 요청 전체를 거절한다. 직원 순서는 정렬해 재전송을 같은 요청으로 본다. */
 export const parsePayrollAccountingRequest = (input: unknown) => parseAccountingRequest(input, false) as PayrollAccountingRequest | null;
 
-export type LegacyPayrollAccountingRequest = Omit<PayrollAccountingRequest, "employees"> & { employees: Omit<PayrollAccountingRowInput, "comparedApp">[] };
+export type LegacyPayrollAccountingRequest = Omit<PayrollAccountingRequest, "employees" | "confirmationBases"> & { employees: Omit<PayrollAccountingRowInput, "comparedApp">[] };
 /**
  * comparedApp이 생기기 전 화면이 보낸 요청. 그때와 같은 모양으로 정규화해 저장된 요청 해시와 맞춘다.
- * 이미 저장된 결과를 돌려줄 때만 쓰며, 새 확정에는 쓰지 않는다. 한 행이라도 comparedApp이 있으면 구형이 아니다.
+ * 이미 저장된 결과를 돌려줄 때만 쓰며, 새 확정에는 쓰지 않는다. 한 행이라도 comparedApp이 있거나 confirmationBases가 있으면 구형이 아니다.
  */
 export const parseLegacyPayrollAccountingRequest = (input: unknown): LegacyPayrollAccountingRequest | null => parseAccountingRequest(input, true);
 
 function parseAccountingRequest(input: unknown, legacy: boolean): PayrollAccountingRequest | LegacyPayrollAccountingRequest | null {
   const body = record(input);
-  if (!body || typeof body.requestId !== "string"
-    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
+  if (!body || !validPayrollAccountingRequestId(body.requestId)
     || typeof body.month !== "string" || !/^[2-9]\d{3}-(0[1-9]|1[0-2])$/.test(body.month)
     || !isAmount(body.directorInsuranceAmount)
     || !Array.isArray(body.employees) || body.employees.length < 1 || body.employees.length > 250) return null;
   const sourceId = text(body.sourceId, 300), sourceVersion = text(body.sourceVersion, 300), sourceFingerprint = text(body.sourceFingerprint, 300);
   if (sourceId === null || sourceVersion === null || sourceFingerprint === null) return null;
+  const bases = body.confirmationBases;
+  if (legacy ? "confirmationBases" in body : !Array.isArray(bases) || bases.length > 500
+    || bases.some(base => typeof base !== "string" || !/^\d+:(none|\d+:[a-z]+(:[a-z]+)?)$/.test(base))) return null;
   const employees: LegacyPayrollAccountingRequest["employees"] = [];
   const refs = new Set<string>();
   for (const value of body.employees) {
@@ -218,5 +236,5 @@ function parseAccountingRequest(input: unknown, legacy: boolean): PayrollAccount
   }
   employees.sort((a, b) => a.userId - b.userId);
   return { requestId: body.requestId.toLowerCase(), month: body.month, sourceId, sourceVersion, sourceFingerprint,
-    directorInsuranceAmount: body.directorInsuranceAmount, employees };
+    directorInsuranceAmount: body.directorInsuranceAmount, employees, ...(legacy ? {} : { confirmationBases: [...bases as string[]].sort() }) };
 }

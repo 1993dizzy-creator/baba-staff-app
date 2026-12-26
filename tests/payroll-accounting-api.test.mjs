@@ -176,7 +176,9 @@ test('actual paid differing from the confirmed net needs a reason, and a stale c
 
 const appOf = id => payrollAppExpectedAmounts(employee(id), current.overview.rawByUser.get(id));
 const input = (id, extra = {}) => ({ userId: id, sourceHash: sourceHash(id), basis: 'statement', sourceRef: 'row ' + id, approvalReference: '', differenceReason: 'statement rate', comparedApp: appOf(id), ...confirmed, ...extra });
-const request = (rows, extra = {}) => ({ requestId: randomUUID(), month: '2026-08', sourceId: 'sheet', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000, employees: rows, ...extra });
+const request = (rows, extra = {}) => ({ requestId: randomUUID(), month: '2026-08', sourceId: 'sheet', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000, employees: rows,
+  confirmationBases: rows.map(row => baseOf(row.userId)).sort(), ...extra });
+const baseOf = id => { const row = current.accounting.find(item => item.user_id === id); return row ? `${id}:${row.id}:confirmed` : `${id}:none`; };
 test('confirming records server-side APP values with undetermined tax as null, never the client copy', async () => {
   fixture();
   const result = await send(accounting, 'POST', request([input(20), input(10, { app: { preInsurancePayoutAmount: 1 } })]));
@@ -300,10 +302,67 @@ test('a new confirmation without the compared values never reaches the calculati
   fixture();
   const { comparedApp, ...row } = input(10);
   assert.ok(comparedApp);
-  assert.equal((await (await send(accounting, 'POST', request([row]))).json()).code, 'PAYROLL_ACCOUNTING_REFRESH_REQUIRED');
+  const { confirmationBases, ...old } = request([row]);
+  assert.ok(confirmationBases);
+  assert.equal((await (await send(accounting, 'POST', old)).json()).code, 'PAYROLL_ACCOUNTING_REFRESH_REQUIRED');
+  const { confirmationBases: dropped, ...noBases } = request([input(10)]);
+  assert.ok(dropped);
+  for (const body of [request([row]), noBases, { ...noBases, confirmationBases: null }, { ...noBases, confirmationBases: ['10'] }]) {
+    assert.equal((await (await send(accounting, 'POST', body)).json()).code, 'INVALID_ACCOUNTING_CONFIRMATION');
+  }
   assert.equal((await (await send(accounting, 'POST', request([input(10), { ...row, userId: 20, sourceRef: 'row 20' }]))).json()).code, 'INVALID_ACCOUNTING_CONFIRMATION');
   assert.equal((await send(accounting, 'POST', request([input(10, { approvalReference: 'approval 1' })]))).status, 400, 'a statement carries no exception approval');
   assert.deepEqual([current.calls, current.overviews], [[], 0]);
+});
+test('a late request never replaces or sends back a confirmation its sender did not see', async () => {
+  const code = async body => { const result = await (await send(accounting, 'POST', body)).json(); return result.ok ? 'ok' : result.code; };
+  const changed = 'PAYROLL_ACCOUNTING_CONFIRMATION_CHANGED';
+  // Sent while nothing was confirmed; another request, by this or another administrator, was stored first.
+  fixture(); const late = request([input(10)]);
+  store(10);
+  assert.equal(await code(late), changed);
+  assert.equal(await code(request([input(10)])), 'ok', 'a replacement that was looked at is still possible');
+  // The confirmation that was seen has been replaced, ended or revoked since.
+  for (const change of [row => { row.id = 999; }, row => { row.ended_at = '2026-09-11T00:00:00Z'; row.end_reason = 'source_superseded'; }, () => { current.accounting = []; }]) {
+    fixture(); store(10); const seen = request([input(10)]);
+    change(current.accounting[0]);
+    assert.equal(await code(seen), changed);
+    assert.deepEqual(current.calls, []);
+  }
+  // Another document version would send employee 20 back: only when the sender was told so.
+  fixture(); store(20);
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), changed);
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2', confirmationBases: ['10:none', '20:720:confirmed'] })), 'ok');
+  current.accounting[0].paid_payment_id = 5;
+  assert.equal(await code(request([input(10)], { sourceVersion: 'v2' })), 'ok', 'a paid confirmation is never sent back');
+  // One stored while the payroll was being calculated is seen too.
+  fixture(); const during = request([input(10)]), overview = current.overview;
+  Object.defineProperty(current, 'overview', { get() { if (!current.accounting.length) { Object.defineProperty(current, 'overview', { value: overview }); store(10); } return overview; }, configurable: true });
+  assert.equal(await code(during), changed);
+});
+test('checking a sent request only reads, and "not found" is not reported as "not saved"', async () => {
+  const check = async (body, patch = {}) => {
+    fixture(); const full = request([input(10)], { requestId: 'abcdef01-2345-4789-8abc-def012345678' });
+    await send(accounting, 'POST', full);
+    const receipt = { request_id: full.requestId, request_hash: current.calls[0].args.p_request_hash, confirmed_by: 1, result: { confirmedCount: 1 } };
+    Object.assign(current, { calls: [], reads: [], order: [], overviews: 0, receipts: [receipt] }, patch);
+    const result = await send(accounting, 'POST', { checkOnly: true, ...body(full) }), value = await result.json();
+    assert.deepEqual([current.calls, current.order, current.overviews], [[], [], 0], 'nothing is calculated or saved');
+    assert.ok(current.reads.length <= 1);
+    return [result.status, value.ok ? value.result : value.code];
+  };
+  const id = full => ({ requestId: full.requestId.toUpperCase() }), saved = [200, { confirmedCount: 1 }], conflict = [409, 'PAYROLL_ACCOUNTING_REQUEST_CONFLICT'];
+  assert.deepEqual(await check(full => full), saved);
+  assert.deepEqual(await check(id), saved);
+  assert.deepEqual(await check(full => full, { receipts: [] }), [404, 'PAYROLL_ACCOUNTING_RESULT_NOT_FOUND']);
+  assert.deepEqual(await check(id, { receipts: [] }), [404, 'PAYROLL_ACCOUNTING_RESULT_NOT_FOUND']);
+  assert.deepEqual(await check(full => ({ ...full, directorInsuranceAmount: 1 })), conflict);
+  assert.deepEqual(await check(id, { actor: 2 }), conflict);
+  assert.deepEqual(await check(id, { denied: true }), [403, undefined]);
+  assert.deepEqual(await check(id, { tableError: { code: '57014', message: 'x' } }), [500, 'PAYROLL_ACCOUNTING_CHECK_FAILED']);
+  for (const bad of [() => ({}), () => ({ requestId: 'x' }), full => ({ ...full, employees: [] }), full => ({ ...full, checkOnly: 'true' })]) {
+    assert.deepEqual(await check(bad), [400, 'INVALID_ACCOUNTING_CONFIRMATION']);
+  }
 });
 test('one closed month is never confirmed with the source hash of another', async () => {
   // The real engine for an employee whose pay is the same in both months.

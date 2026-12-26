@@ -110,7 +110,7 @@ for (const [lang, t] of Object.entries({
       await dialog.getByRole('alert').first().waitFor();
       assert.equal(await save.isDisabled(), true, 'the sent request comes first');
       await dialog.getByRole('button', { name: t.check }).click();
-      assert.deepEqual(await request(3, endpoint, 'POST'), first);
+      assert.deepEqual(await request(3, endpoint, 'POST'), { ...first, checkOnly: true });
       await reply(3, { ok: true, result: { confirmedCount: 1 } });
       await request(4, overviewUrl);
       await reply(4, body([employee('confirmed')]));
@@ -223,9 +223,9 @@ for (const [lang, t] of Object.entries({
 const KEYS = ['employeeInsuranceAmount', 'employerInsuranceAmount', 'employeePitAmount', 'companyPitAmount', 'netAmount'];
 for (const [lang, t] of Object.entries({
   ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', ref: '명세서 행(이름·사번)', version: '원본 버전', director: '법인장 보험비(확정)', entered: /회계 입력$/, reason: '차액 사유', approval: '예외 승인 근거', fill: 'APP 예상값 넣기',
-    match: '일치', missing: '미입력', malformed: '숫자만 입력', undetermined: 'APP 미확정 · 비교 불가', check: '보낸 요청 결과 확인', notSaved: /^보낸 요청은 저장되지 않았습니다/, pendingShort: /저장 결과 확인 필요$/, saved: '회계 확정을 저장했습니다.', cleared: /예외에서 입력한 금액과 승인 근거를 비웠습니다/, stale: /비교한 뒤 APP 급여 값이 바뀌었습니다/, recompare: '새 값으로 다시 확인했습니다', separate: /공제 전 급여 9,000,000 ₫ · 가불 500,000 ₫/, residual: /실수령의 차이 \+1 ₫/ },
+    match: '일치', missing: '미입력', malformed: '숫자만 입력', undetermined: 'APP 미확정 · 비교 불가', check: '보낸 요청 결과 확인', notFound: /저장되지 않았다고 확정할 수 없습니다/, earlierStored: /먼저 보낸 요청이 이미 저장되어/, storage: /브라우저 저장소를 쓸 수 없어/, damaged: /기록이 손상되어/, damagedConfirm: '확정 상태를 직접 확인했습니다', pendingShort: /저장 결과 확인 필요$/, saved: '보낸 회계 확정이 저장되어 있습니다.', cleared: /예외에서 입력한 금액과 승인 근거를 비웠습니다/, stale: /비교한 뒤 APP 급여 값이나 회계 확정 상태가 바뀌었습니다/, recompare: '새 값으로 다시 확인했습니다', separate: /공제 전 급여 9,000,000 ₫ · 가불 500,000 ₫/, residual: /실수령의 차이 \+1 ₫/ },
   vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', ref: 'Dòng trong bảng (tên·mã)', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', entered: /Kế toán nhập$/, reason: 'Lý do chênh lệch', approval: 'Căn cứ duyệt ngoại lệ', fill: 'Điền số APP dự kiến',
-    match: 'Khớp', missing: 'Chưa nhập', malformed: 'Chỉ nhập chữ số', undetermined: 'APP chưa xác định · không so sánh được', check: 'Kiểm tra kết quả đã gửi', notSaved: /^Yêu cầu đã gửi chưa được lưu/, pendingShort: /Cần kiểm tra kết quả lưu$/, saved: 'Đã lưu xác nhận kế toán.', cleared: /số tiền và căn cứ duyệt nhập ở ngoại lệ đã được xóa/, stale: /Số lương APP đã thay đổi sau khi so sánh/, recompare: 'Đã kiểm tra lại với số mới', separate: /Lương trước khấu trừ 9,000,000 ₫ · Tạm ứng 500,000 ₫/, residual: /các khoản đã chốt, tạm ứng \+1 ₫/ },
+    match: 'Khớp', missing: 'Chưa nhập', malformed: 'Chỉ nhập chữ số', undetermined: 'APP chưa xác định · không so sánh được', check: 'Kiểm tra kết quả đã gửi', notFound: /chưa thể kết luận là chưa lưu/, earlierStored: /Yêu cầu gửi trước đã được lưu/, storage: /Không dùng được bộ nhớ trình duyệt/, damaged: /bị hỏng/, damagedConfirm: 'Tôi đã tự kiểm tra trạng thái xác nhận', pendingShort: /Cần kiểm tra kết quả lưu$/, saved: 'Lần xác nhận kế toán đã gửi đã được lưu.', cleared: /số tiền và căn cứ duyệt nhập ở ngoại lệ đã được xóa/, stale: /Số lương APP hoặc trạng thái xác nhận kế toán đã thay đổi sau khi so sánh/, recompare: 'Đã kiểm tra lại với số mới', separate: /Lương trước khấu trừ 9,000,000 ₫ · Tạm ứng 500,000 ₫/, residual: /các khoản đã chốt, tạm ứng \+1 ₫/ },
 })) {
   const known = { ...app, employeePitAmount: 0, companyPitAmount: 0, netAmount: 8400000 };
   const withApp = value => ({ ...employee('unconfirmed'), accounting: { status: 'unconfirmed', sourceHash: 'a'.repeat(64), app: value, confirmation: null } });
@@ -250,7 +250,7 @@ for (const [lang, t] of Object.entries({
     const size = await dialog.evaluate(node => ({ over: [...node.querySelectorAll('*')].filter(item => item.scrollWidth > item.clientWidth + 1 && item.clientWidth > 0 && getComputedStyle(item).display !== 'inline' && item.tagName !== 'INPUT').map(item => item.className || item.tagName),
       inputs: [...node.querySelectorAll('[data-amount] input')].every(item => item.scrollWidth <= item.clientWidth + 1), page: document.documentElement.scrollWidth }));
     assert.deepEqual([size.over, size.inputs, size.page <= width], [[], true, true], `${name} ${width}`);
-    await dialog.locator(name === 'pending' ? 'button[type="button"]' : 'section').first().evaluate(node => node.scrollIntoView({ block: 'start' }));
+    await dialog.locator(['pending', 'not-found'].includes(name) ? 'button[type="button"]' : 'section').first().evaluate(node => node.scrollIntoView({ block: 'start' }));
     await page.screenshot({ path: `.local/payroll-accounting-compare/${name}-${lang}-${width}.png` });
   };
 
@@ -361,7 +361,7 @@ for (const [lang, t] of Object.entries({
       const first = await lose(context, save, [paid, { ...withApp({ ...known, employerInsuranceAmount: 1 }), userId: 42, name: 'Fixture Two' }]);
       const check = dialog.getByRole('button', { name: t.check });
       await check.waitFor();
-      assert.deepEqual(await stored(page), [[`payroll-accounting:1:${month}`, JSON.stringify(first)]]);
+      assert.deepEqual(await stored(page), [[`payroll-accounting:1:${month}`, first.requestId]], 'only the ID is kept: no name, no amount');
       assert.deepEqual([await save.isDisabled(), await dialog.getByRole('checkbox').first().isDisabled()], [true, true]);
       for (const width of [320, 1280]) await fits(page, dialog, width, 'pending');
       await page.waitForTimeout(300);
@@ -375,7 +375,7 @@ for (const [lang, t] of Object.entries({
       await page.getByRole('button', { name: t.pendingShort }).waitFor();
       await opener.click();
       await check.click();
-      assert.deepEqual(await request(4, endpoint, 'POST'), first, 'the same content and the same ID');
+      assert.deepEqual(await request(4, endpoint, 'POST'), { requestId: first.requestId, checkOnly: true }, 'a check, never a save');
       await reply(4, { ok: true, result: { confirmedCount: 1 } });
       await request(5, overviewUrl);
       await reply(5, body([paid]));
@@ -384,38 +384,134 @@ for (const [lang, t] of Object.entries({
     });
   });
 
-  test(`${lang}: only an answer that looked for the request ends the check, and a new one then needs a new comparison`, { skip }, async () => {
+  test(`${lang}: "not found" is not "not saved": a later save keeps the ID until the server says what is stored`, { skip }, async () => {
     await run(lang, async context => {
       const { page, request, reply } = context;
-      const { dialog, save, type } = await open(context, known);
+      const { dialog, save, type, values } = await open(context, known);
       await type(['100000', '200000', '0', '0', '8400000']);
       const changed = { ...known, employeeInsuranceAmount: 90000, netAmount: 8410000 };
       const first = await lose(context, save, [withApp(changed)]);
+      assert.deepEqual(first.confirmationBases, ['41:none']);
       const check = dialog.getByRole('button', { name: t.check });
       let index = 3;
-      for (const [status, code] of [[401, 'UNAUTHORIZED'], [403, 'FORBIDDEN'], [409, 'PAYROLL_ACCOUNTING_UNAVAILABLE'], [500, 'PAYROLL_ACCOUNTING_WRITE_FAILED']]) {
-        await check.click();
-        assert.equal((await request(index, endpoint, 'POST')).requestId, first.requestId);
-        await reply(index++, { ok: false, code }, status);
+      const answer = async (value, status, next) => {
+        await reply(index++, value, status);
         await request(index, overviewUrl);
-        await reply(index++, body([withApp(changed)]));
+        await reply(index++, body(next));
+      };
+      for (const [status, code] of [[401, 'UNAUTHORIZED'], [403, 'FORBIDDEN'], [409, 'PAYROLL_ACCOUNTING_UNAVAILABLE'], [500, 'PAYROLL_ACCOUNTING_CHECK_FAILED']]) {
+        await check.click();
+        assert.deepEqual(await request(index, endpoint, 'POST'), { ...first, checkOnly: true });
+        await answer({ ok: false, code }, status, [withApp(changed)]);
         await check.waitFor();
-        assert.deepEqual([await save.isDisabled(), (await stored(page)).length], [true, 1], code);
+        assert.deepEqual([await save.isDisabled(), await dialog.getByRole('checkbox').first().isDisabled(), await stored(page)], [true, true, [[`payroll-accounting:1:${month}`, first.requestId]]], code);
       }
       await check.click();
       await request(index, endpoint, 'POST');
-      await reply(index++, { ok: false, code: 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED' }, 409);
-      await request(index, overviewUrl);
-      await reply(index++, body([withApp(changed)]));
-      await dialog.getByText(t.notSaved).waitFor();
+      await answer({ ok: false, code: 'PAYROLL_ACCOUNTING_RESULT_NOT_FOUND' }, 404, [withApp(changed)]);
+      await dialog.getByText(t.notFound).waitFor();
       await dialog.getByText(t.stale).waitFor();
-      assert.deepEqual([await check.count(), await save.isDisabled(), await stored(page)], [0, true, []]);
+      for (const width of [320, 1280]) await fits(page, dialog, width, 'not-found');
+      assert.equal(await save.isDisabled(), true, 'the new values have to be compared first');
       await dialog.getByRole('button', { name: t.recompare }).click();
       await type(['90000', '200000', '0', '0', '8410000']);
       await save.click();
       const second = await request(index, endpoint, 'POST');
-      assert.notEqual(second.requestId, first.requestId);
+      assert.equal(second.requestId, first.requestId, 'the database can store only one of the two');
+      assert.equal('checkOnly' in second, false);
       assert.deepEqual(second.employees[0].comparedApp, changed);
+      // Refused for another reason: the first one is still undecided, so the ID stays.
+      await answer({ ok: false, code: 'PAYROLL_ACCOUNTING_DIRECTOR_CONFLICT' }, 409, [withApp(changed)]);
+      await dialog.getByText(t.notFound).waitFor();
+      assert.equal((await stored(page))[0][1], first.requestId);
+      await save.click();
+      assert.equal((await request(index, endpoint, 'POST')).requestId, first.requestId);
+      // The first one was stored after all: nothing is replaced, and the form must be compared again.
+      const now = { ...withApp(changed), accounting: { ...withApp(changed).accounting, status: 'confirmed', confirmation } };
+      await answer({ ok: false, code: 'PAYROLL_ACCOUNTING_REQUEST_CONFLICT' }, 409, [now]);
+      await dialog.getByText(t.earlierStored).waitFor();
+      await dialog.getByText(t.stale).waitFor();
+      assert.deepEqual([await check.count(), await save.isDisabled(), await stored(page), (await values())[0]], [0, true, [], '90000']);
+      await dialog.getByRole('button', { name: t.recompare }).click();
+      await save.click();
+      const third = await request(index, endpoint, 'POST');
+      assert.notEqual(third.requestId, first.requestId);
+      assert.deepEqual(third.confirmationBases, ['41:5:confirmed']);
+    });
+  });
+
+  test(`${lang}: signing out or changing the account or role leaves no amount behind, and a broken record keeps the lock`, { skip }, async () => {
+    await run(lang, async context => {
+      const { page, request, reply, count } = context;
+      const { save, type } = await open(context, known);
+      await type(['100000', '200000', '0', '0', '8400000']);
+      const first = await lose(context, save, [withApp(known)]);
+      const check = page.getByRole('dialog').getByRole('button', { name: t.check });
+      await check.waitFor();
+      const opener = page.getByRole('button', { name: t.open });
+      let index = 3;
+      const enter = async user => {
+        await page.evaluate(value => {
+          window.leave();
+          if (value) localStorage.setItem('baba_user', JSON.stringify(value)); else localStorage.removeItem('baba_user');
+          window.mount();
+        }, user);
+        if (user?.role !== 'owner') { await page.waitForTimeout(100); return; }
+        await request(index, overviewUrl);
+        await reply(index++, body([withApp(known)]));
+        await opener.waitFor();
+      };
+      const everything = () => page.evaluate(() => JSON.stringify([{ ...sessionStorage }, { ...localStorage }]));
+      const clean = async () => { const text = await everything(); for (const value of ['8400000', '700000', 'Fixture One', 'row 7', 'sheet']) assert.equal(text.includes(value), false, value); };
+      await clean();
+      await enter(null);
+      assert.equal(await opener.count(), 0);
+      await clean();
+      await enter({ id: 1, role: 'staff' });
+      assert.equal(await opener.count(), 0);
+      await enter({ id: 2, role: 'owner' });
+      assert.doesNotMatch(await opener.textContent(), t.pendingShort, 'another account has nothing to check');
+      await opener.click();
+      assert.equal(await check.count(), 0);
+      await enter({ id: 1, role: 'owner' });
+      assert.match(await opener.textContent(), t.pendingShort);
+      await opener.click();
+      await check.click();
+      assert.deepEqual(await request(index, endpoint, 'POST'), { requestId: first.requestId, checkOnly: true });
+      assert.equal(await count(), index + 1);
+    });
+    // A damaged or unreadable record: the lock stays until the administrator has looked, and nothing is sent without a record.
+    for (const broken of ['damaged', 'unreadable', 'full']) await run(lang, async context => {
+      const { page, count } = context;
+      await page.evaluate(({ broken, key }) => {
+        if (broken === 'damaged') sessionStorage.setItem(key, '{"requestId":');
+        if (broken === 'unreadable') Storage.prototype.getItem = new Proxy(Storage.prototype.getItem, { apply(target, self, args) { if (self === sessionStorage) throw new Error('denied'); return Reflect.apply(target, self, args); } });
+        if (broken === 'full') Storage.prototype.setItem = new Proxy(Storage.prototype.setItem, { apply(target, self, args) { if (self === sessionStorage) throw new Error('quota'); return Reflect.apply(target, self, args); } });
+        window.leave();
+      }, { broken, key: `payroll-accounting:1:${month}` });
+      await page.evaluate(() => { window.qa.requests.length = 0; window.mount(); });
+      if (broken === 'full') {
+        const { dialog, save, type } = await open(context, known);
+        await type(['100000', '200000', '0', '0', '8400000']);
+        await save.click();
+        await dialog.getByText(t.storage).waitFor();
+        assert.equal(await count(), 1, 'nothing was sent');
+        return;
+      }
+      await context.request(0, overviewUrl);
+      await context.reply(0, body([withApp(known)]));
+      await page.getByRole('button', { name: t.open }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText(t.damaged).waitFor();
+      assert.deepEqual([await dialog.getByRole('checkbox').isDisabled(), await dialog.getByRole('button', { name: t.check }).count()], [true, 0]);
+      await dialog.getByRole('button', { name: t.damagedConfirm }).click();
+      if (broken === 'damaged') {
+        await page.waitForFunction(() => !document.querySelector('[role=dialog] input[type=checkbox]').disabled);
+        assert.deepEqual(await stored(page), []);
+      } else {
+        await dialog.getByText(t.storage).waitFor();
+        assert.equal(await dialog.getByRole('checkbox').isDisabled(), true);
+      }
     });
   });
 }

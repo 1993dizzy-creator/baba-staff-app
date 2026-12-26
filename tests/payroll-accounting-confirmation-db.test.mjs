@@ -170,6 +170,34 @@ test('retries replay, replacements keep history, and one month keeps one directo
   } finally { await db.close(); }
 });
 
+test('one request ID stores one content: whichever arrives first wins, and history and payments stay', async () => {
+  const { db } = await setup();
+  try {
+    const a = await newEmployee(db, 'slot-a'), old = 'b'.repeat(64), newer = 'c'.repeat(64);
+    // The old one was stored after all: the newer content sent with the same ID is refused instead of replacing it.
+    const b = await newEmployee(db, 'slot-b'), other = randomUUID();
+    await confirm(db, [row(b)], { id: other, hash: old });
+    await assert.rejects(confirm(db, [row(b, { netAmount: 3999999, differenceReason: 'corrected' })], { id: other, hash: newer }), /PAYROLL_ACCOUNTING_REQUEST_CONFLICT/);
+    assert.equal(Number((await active(db, b.id)).net_amount), amounts.netAmount);
+    const newerRow = row(a, { netAmount: 3999999, differenceReason: 'corrected' });
+    const all = async () => (await db.query('select id, request_id, net_amount, end_reason, paid_payment_id from payroll_accounting_confirmations order by id')).rows;
+    // The answer to the old request was lost. The newer content is saved with the same ID; the old one arrives late.
+    const id = randomUUID();
+    await confirm(db, [newerRow], { id, hash: newer });
+    const kept = await all();
+    await assert.rejects(confirm(db, [row(a)], { id, hash: old }), /PAYROLL_ACCOUNTING_REQUEST_CONFLICT/);
+    await assert.rejects(confirm(db, [newerRow], { id, hash: newer, actor: 2 }), /PAYROLL_/);
+    await confirm(db, [newerRow], { id, hash: newer });
+    assert.deepEqual(await all(), kept);
+    // Paid: neither the late request nor any other ID changes it.
+    await pay(db, a.id, roster([a, b]), { snapshot: await confirmedSnapshot(db, a.id, amounts), amount: 3999999 });
+    const paid = await all();
+    assert.ok(paid.at(-1).paid_payment_id);
+    await assert.rejects(confirm(db, [row(a)], { id, hash: old }), /PAYROLL_ACCOUNTING_REQUEST_CONFLICT/);
+    await assert.rejects(confirm(db, [row(a)], { hash: old }), /PAYROLL_EMPLOYEE_ALREADY_PAID/);
+    assert.deepEqual(await all(), paid);
+  } finally { await db.close(); }
+});
 test('payments made before the migration stay untouched while the same batch continues, and can be cancelled', async () => {
   const paidBefore = prefix => async db => {
     const a = await newEmployee(db, prefix + '-a'), b = await newEmployee(db, prefix + '-b');

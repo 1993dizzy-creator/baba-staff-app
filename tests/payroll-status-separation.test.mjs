@@ -166,7 +166,7 @@ test('the request parser accepts an explicit 0 and rejects blank', () => {
   const row = { userId: 1, sourceHash: 'a'.repeat(64), basis: 'statement', sourceRef: 'r', approvalReference: '', differenceReason: '',
     comparedApp: { preInsurancePayoutAmount: 0, advanceAmount: 0, employeeInsuranceAmount: 0, employerInsuranceAmount: null, employeePitAmount: 0, companyPitAmount: 0, netAmount: 0 },
     employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0, netAmount: 0 };
-  const body = { requestId: '00000000-0000-4000-8000-000000000000', month: '2026-11', sourceId: 's', sourceVersion: '1', sourceFingerprint: '', directorInsuranceAmount: 0, employees: [row] };
+  const body = { requestId: '00000000-0000-4000-8000-000000000000', month: '2026-11', sourceId: 's', sourceVersion: '1', sourceFingerprint: '', directorInsuranceAmount: 0, employees: [row], confirmationBases: ['1:none'] };
   assert.equal(parsePayrollAccountingRequest(body).employees[0].employeePitAmount, 0);
   for (const value of ['', null, undefined, '0', -1, 1.5]) assert.equal(parsePayrollAccountingRequest({ ...body, employees: [{ ...row, employeePitAmount: value }] }), null);
 });
