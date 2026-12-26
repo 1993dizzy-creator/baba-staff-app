@@ -136,3 +136,48 @@ test("only real tax exceptions join the review, whatever the insurance, confirma
   assert.deepEqual(work(members, batch).rows.map(row => row.employee.userId), [4]);
   assert.deepEqual([...payrollTaxReviewUserIds(overview(members, batch))], [4]);
 });
+
+// 11-B3-C-FIX: the filter counts tax exceptions only from payment targets the banner can verify too.
+test("unverifiable payment targets give the filter no tax exceptions and keep its attendance and contract employees", () => {
+  const profile = taxReview("TAX_PROFILE_REQUIRES_REVIEW");
+  const member = (userId, payment_status, extra = {}) => employee(userId, [], { calculationStatus: "calculable", tax: profile,
+    batchId: 1, payment: { user_id: userId, payment_status }, ...extra });
+  const attendance = member(20, "unpaid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"],
+    tax: { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 } });
+  const batch = (target_employee_count, paid_employee_count, extra = {}) =>
+    ({ paymentBatch: { id: 1, status: "paying", target_employee_count, paid_employee_count, ...extra } });
+  const filter = (rows, options) => {
+    const ids = payrollTaxReviewUserIds(overview(rows, options));
+    return { ids: ids && [...ids], review: countPayrollDashboardFilters(rows, ids ?? undefined).review };
+  };
+  const refused = {
+    "unpaid member missing": [[attendance, member(4, "unpaid")], batch(3, 0)],
+    "more unpaid than the batch holds": [[attendance, member(4, "unpaid"), member(5, "unpaid")], batch(2, 0)],
+    "more paid than the batch holds": [[attendance, member(4, "unpaid"), member(5, "paid")], batch(2, 0)],
+    "other batch ID": [[attendance, member(4, "unpaid", { batchId: 2 })], batch(2, 0)],
+    "batch ID missing": [[attendance, member(4, "unpaid")], batch(2, 0, { id: undefined })],
+    "batch counts missing": [[attendance, member(4, "unpaid")], batch(undefined, undefined)],
+    "same employee unpaid and paid": [[attendance, member(4, "unpaid"), member(4, "paid")], batch(3, 1)],
+    "same employee unpaid and outside the batch": [[attendance, member(4, "unpaid"), member(4, "unpaid", { payment: null })], batch(2, 0)],
+    "conflict without a batch": [[attendance, member(4, "unpaid"), member(4, "paid")], {}],
+    "payment of another employee": [[attendance, member(4, "unpaid", { payment: { user_id: 5, payment_status: "unpaid" } })], batch(2, 0)],
+    "payment not read": [[attendance, member(4, "unpaid", { payment: undefined })], batch(2, 0)],
+    "batch not read": [[attendance, member(4, "unpaid")], { paymentBatch: undefined }],
+    "tax state not read": [[attendance, member(4, "unpaid", { tax: null })], batch(2, 0)],
+  };
+  for (const [name, [rows, options]] of Object.entries(refused)) {
+    assert.equal(work(rows, options), null, name);
+    assert.deepEqual(filter(rows, options), { ids: null, review: 1 }, name);
+  }
+  // A verified batch: unpaid exceptions once each; paid, confirmed, calculated 0 and people outside it stay out.
+  const rows = [attendance, member(4, "unpaid"), member(4, "unpaid"), member(5, "paid"),
+    member(6, "unpaid", { accounting: { status: "confirmed" } }), member(7, "unpaid", { payment: null, batchId: null })];
+  assert.deepEqual(work(rows, batch(4, 1)).rows.map(row => row.employee.userId), [4]);
+  assert.deepEqual(filter(rows, batch(4, 1)).ids, [4]);
+  assert.deepEqual(filter([attendance, member(4, "unpaid")], batch(2, 0)), { ids: [4], review: 2 });
+  assert.deepEqual(filter([attendance, member(4, "unpaid")], batch(5, 3)), { ids: [4], review: 2 }, "paid rows may leave the roster");
+  // An unknown reason is still an undetermined tax, never a calculated 0.
+  const unknown = [attendance, member(4, "unpaid", { tax: taxReview("UNKNOWN_TAX") })];
+  assert.equal(work(unknown, batch(2, 0)), null);
+  assert.deepEqual(filter(unknown, batch(2, 0)), { ids: [4], review: 2 });
+});

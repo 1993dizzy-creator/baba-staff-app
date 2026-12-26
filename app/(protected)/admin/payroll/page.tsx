@@ -197,7 +197,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewWork = useMemo(() => overviewUnreliable ? null : collectPayrollReviewWork(overview),
     [overview, overviewUnreliable]);
   // The list keeps showing the last month read, so the filter follows that month even while the banner waits for a fresh one.
-  const taxReviewUserIds = useMemo(() => payrollTaxReviewUserIds(overview ?? { employees: [], future: false }), [overview]);
+  // Unverifiable payment targets add nobody: the banner says so, and the filter keeps its attendance and contract employees.
+  const taxReviewUserIds = useMemo(() => (overview && payrollTaxReviewUserIds(overview)) ?? undefined, [overview]);
   const extraWorkReviews = useMemo(() => {
     if (overviewUnreliable || overview.future) return [];
     return overview.employees.flatMap(employee => {

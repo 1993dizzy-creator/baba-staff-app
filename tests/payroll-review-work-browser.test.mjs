@@ -457,3 +457,39 @@ test("no banner without an exception, and unknown tax or a failed read is never 
     assert.equal(await count(), 4);
   });
 });
+
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: a contradictory payment batch says so and counts no tax exception, a complete one counts it`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner }) => {
+      const member = (row, payment_status = "unpaid", batchId = 8) => ({ ...row, batchId, batchStatus: "paying",
+        payment: { user_id: row.userId, payment_status, actual_paid_amount: null } });
+      const attendance = member(employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"] }));
+      const tax = taxed(43, "Tax Member", "TAX_PROFILE_REQUIRES_REVIEW");
+      const batch = target_employee_count => ({ paymentBatch: { id: 8, status: "paying", target_employee_count, paid_employee_count: 0 } });
+      const filter = page.getByRole("button", { name: ko ? /^확인 필요/ : /^Cần kiểm tra \d/ });
+      const unavailable = page.getByText(ko ? "급여 검토 업무 집계 확인 불가" : "Chưa thể tổng hợp việc kiểm tra lương");
+      const bodies = [
+        [[attendance, member(tax)], batch(3), false],
+        [[attendance, member(tax)], batch(2), true],
+        [[attendance, member(tax, "unpaid", 9)], batch(2), false],
+      ];
+      let read = 0;
+      for (const [rows, fields, verified] of bodies) {
+        const shown = read % 2 === 0 ? month : "2026-12";
+        await request(read, overviewUrl(shown));
+        await reply(read++, snapshot(rows, shown, fields));
+        await (verified ? banner : unavailable).waitFor();
+        assert.equal(await banner.count(), verified ? 1 : 0);
+        assert.equal(await unavailable.count(), verified ? 0 : 1);
+        assert.match(await filter.textContent(), verified ? /2$/ : /[^\d]1$/);
+        if (read === 1) await filter.click();
+        // The active filter lists the attendance employee either way, the tax exception only when verified.
+        assert.equal(await page.getByRole("button", { name: /No Check Out/ }).count(), 1);
+        assert.equal(await page.locator("#payroll-review-43").count(), verified ? 1 : 0);
+        if (read < bodies.length) await page.getByRole("button", { name: read === 1 ? (ko ? "다음 달" : "Tháng sau") : (ko ? "이전 달" : "Tháng trước") }).click();
+      }
+      assert.equal(await count(), bodies.length, "one read per month shown");
+    }, lang);
+  });
+}

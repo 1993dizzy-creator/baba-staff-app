@@ -20,35 +20,29 @@ export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_M
 type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting">;
 type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<ReviewCode> };
 
-type TaxReviewEmployee = Pick<PayrollOverviewEmployee, "userId" | "payment" | "tax" | "accounting">;
 /** TNCN that could not be determined. Amounts confirmed by accounting settle it; a calculated 0 is not an exception. */
-const needsTaxReview = (employee: Pick<TaxReviewEmployee, "tax" | "accounting">) =>
+const needsTaxReview = (employee: Pick<ReviewWorkEmployee, "tax" | "accounting">) =>
   employee.tax?.status === "requires_review" && employee.accounting?.status !== "confirmed";
 
-/** The same tax exceptions for the "needs review" filter, whose attendance and contract scope is wider than the banner's. */
-export function payrollTaxReviewUserIds({ employees, future, paymentBatch }: {
-  employees: readonly TaxReviewEmployee[]; future: boolean; paymentBatch?: { status: "paying" | "completed" } | null;
-}): ReadonlySet<number> {
-  if (future || paymentBatch?.status === "completed") return new Set();
-  return new Set(employees.filter(employee => needsTaxReview(employee) && employee.payment?.payment_status !== "paid"
-    && !(paymentBatch && !employee.payment)).map(employee => employee.userId));
-}
+type ReviewOverview<T> = {
+  employees: readonly T[];
+  future: unknown;
+  paymentBatch?: {
+    id?: number;
+    status: "paying" | "completed";
+    target_employee_count?: number;
+    paid_employee_count?: number;
+  } | null;
+};
+type ReviewTarget = Omit<ReviewWorkEmployee, "warningCodes">;
 
-// Only explicit Overview evidence is eligible. Card-only fallback reasons are not input.
-export function collectPayrollReviewWork(
-  { employees, future, paymentBatch }: {
-    employees: readonly ReviewWorkEmployee[];
-    future: unknown;
-    paymentBatch?: {
-      id?: number;
-      status: "paying" | "completed";
-      target_employee_count?: number;
-      paid_employee_count?: number;
-    } | null;
-  },
-) {
+/**
+ * Employees still open for payment, which both the banner and the filter's tax exceptions are read from.
+ * null: the payment batch or an employee's payment state is incomplete or contradictory, so nobody can be counted.
+ */
+function payrollReviewTargets<T extends ReviewTarget>({ employees, future, paymentBatch }: ReviewOverview<T>): T[] | null {
   if (typeof future !== "boolean" || paymentBatch === undefined) return null;
-  if (future || paymentBatch?.status === "completed") return { rows: [], commonTax: [] };
+  if (future || paymentBatch?.status === "completed") return [];
   let expectedUnpaid = 0;
   if (paymentBatch !== null) {
     const { id, target_employee_count: target, paid_employee_count: paid } = paymentBatch;
@@ -57,15 +51,8 @@ export function collectPayrollReviewWork(
       typeof paid !== "number" || !Number.isSafeInteger(paid) || paid < 0 || paid > target) return null;
     expectedUnpaid = target - paid;
   }
-  // One row per employee: reasons that stop the calculation and tax exceptions, which leave the salary calculable.
-  const rows = new Map<number, ReviewWork>();
-  const add = (employee: ReviewWorkEmployee, code: ReviewCode) => {
-    const row = rows.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
-    row.codes.add(code);
-    rows.set(employee.userId, row);
-  };
-  const paid = new Set<number>();
-  const batchPayments = new Map<number, "paid" | "unpaid" | null>();
+  const targets: T[] = [];
+  const payments = new Map<number, "paid" | "unpaid" | null>();
   for (const employee of employees) {
     if (!employee || !Number.isSafeInteger(employee.userId) || employee.userId < 1 ||
       typeof employee.name !== "string" || !(employee.part === null || typeof employee.part === "string") ||
@@ -74,17 +61,42 @@ export function collectPayrollReviewWork(
       (employee.payment !== null && (!["unpaid", "paid"].includes(employee.payment?.payment_status) ||
         employee.payment.user_id !== employee.userId))) return null;
     const paymentStatus = employee.payment?.payment_status ?? null;
-    if (paymentBatch) {
-      if (paymentStatus && employee.batchId !== paymentBatch.id) return null;
-      if (batchPayments.has(employee.userId) && batchPayments.get(employee.userId) !== paymentStatus) return null;
-      batchPayments.set(employee.userId, paymentStatus);
-    }
-    if (paymentStatus === "paid") {
-      paid.add(employee.userId);
-      continue;
-    }
-    if (paymentBatch && paymentStatus === null) continue;
+    if (paymentBatch && paymentStatus && employee.batchId !== paymentBatch.id) return null;
+    if (payments.has(employee.userId) && payments.get(employee.userId) !== paymentStatus) return null;
+    payments.set(employee.userId, paymentStatus);
+    if (paymentStatus === "paid" || (paymentBatch && paymentStatus === null)) continue;
     if (!["requires_review", "calculated", "not_applicable"].includes(employee.tax?.status)) return null;
+    targets.push(employee);
+  }
+  if (paymentBatch) {
+    const distinct = (status: "paid" | "unpaid") => [...payments.values()].filter(value => value === status).length;
+    // Paid rows can disappear from the live roster. Every unpaid member must still be present.
+    if (distinct("unpaid") !== expectedUnpaid || distinct("paid") > (paymentBatch.paid_employee_count ?? 0)) return null;
+  }
+  return targets;
+}
+
+/**
+ * The same tax exceptions for the "needs review" filter, whose attendance and contract scope is wider than the banner's.
+ * null when the payment targets cannot be verified. An undetermined tax stays in even if its reason is unknown.
+ */
+export function payrollTaxReviewUserIds(overview: ReviewOverview<ReviewTarget>): ReadonlySet<number> | null {
+  const targets = payrollReviewTargets(overview);
+  return targets && new Set(targets.filter(needsTaxReview).map(employee => employee.userId));
+}
+
+// Only explicit Overview evidence is eligible. Card-only fallback reasons are not input.
+export function collectPayrollReviewWork(overview: ReviewOverview<ReviewWorkEmployee>) {
+  const targets = payrollReviewTargets(overview);
+  if (!targets) return null;
+  // One row per employee: reasons that stop the calculation and tax exceptions, which leave the salary calculable.
+  const rows = new Map<number, ReviewWork>();
+  const add = (employee: ReviewWorkEmployee, code: ReviewCode) => {
+    const row = rows.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
+    row.codes.add(code);
+    rows.set(employee.userId, row);
+  };
+  for (const employee of targets) {
     const taxCodes: ReviewCode[] = [];
     if (needsTaxReview(employee)) {
       if (!Array.isArray(employee.tax.warningCodes)) return null;
@@ -102,12 +114,6 @@ export function collectPayrollReviewWork(
     }
     for (const code of taxCodes) add(employee, code);
   }
-  if (paymentBatch) {
-    const distinctUnpaid = [...batchPayments.values()].filter(status => status === "unpaid").length;
-    // Paid rows can disappear from the live roster. Every unpaid member must still be present.
-    if (distinctUnpaid !== expectedUnpaid || paid.size > (paymentBatch.paid_employee_count ?? 0)) return null;
-  }
-  for (const id of paid) rows.delete(id);
   const commonTax = new Map<ReviewCode, number>();
   for (const { codes } of rows.values()) {
     for (const code of codes) {
