@@ -17,7 +17,8 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
   const autoOnly=process.env.BABA_RESERVATION_BROWSER_AUTO_ONLY==='1';
   const fix01=process.env.BABA_RESERVATION_BROWSER_FIX01==='1';
   const autoEvidence = fix01 ? 'fix01-browser' : 'browser';
-  const root=process.cwd();const work=path.resolve(autoOnly ? '.local/baba-zalo-reservation-01-auto-reservation/'+autoEvidence : '.local/reservation-phase2');
+  const root=process.cwd();const work=path.resolve(process.env.BABA_RESERVATION_BROWSER_OUTPUT
+    ?? (autoOnly ? '.local/baba-zalo-reservation-01-auto-reservation/'+autoEvidence : '.local/reservation-phase2'));
   const preview=path.join(work,'preview');
   const put=(file,text)=>{const target=path.join(preview,file);mkdirSync(path.dirname(target),{recursive:true});writeFileSync(target,text);};
   mkdirSync(path.join(work,'tmp'),{recursive:true});
@@ -32,6 +33,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
   put('app/tables/layout.tsx',`export {default} from '@/app/(protected)/tables/layout';`);
   put('app/tables/reservations/page.tsx',`export {default} from '@/app/(protected)/tables/reservations/page';`);
   put('app/login/page.tsx','export default function Login(){return <main>Offline login boundary</main>}');
+  put('public/icons/zalo.svg',readFileSync('public/icons/zalo.svg','utf8'));
   for(const route of ['route.ts','[id]/route.ts','[id]/confirm/route.ts','[id]/transition/route.ts','[id]/tables/route.ts',
     'inbox/route.ts','inbox/[id]/route.ts','inbox/[id]/dismiss/route.ts','inbox/[id]/reprocess/route.ts']) {
     // Copy only tiny route adapters. Their imports resolve to actual repository server code.
@@ -143,6 +145,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
           const page=await session(lang,'leader',width); const copy=reservationText[lang];
           await page.getByText('Synthetic Phase C BAR',{exact:true}).click();
           const dialog=page.getByRole('dialog');
+          await dialog.getByRole('img',{name:'Zalo',exact:true}).waitFor();
           await dialog.getByRole('button',{name:copy.changeTables,exact:true}).click();
           const picks=dialog.getByRole('combobox',{name:copy.targetTable,exact:true});
           assert.equal(await picks.count(),3);
@@ -150,7 +153,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
             assert.equal(await select.locator('option').filter({hasText:/^3$/}).count(),0);
             assert.equal(await select.locator('option').filter({hasText:/^BAR3$/}).count()>0 || (await picks.allTextContents()).join(' ').includes('BAR3'),true);
           }
-          await dialog.getByText(copy.autoAssigned,{exact:true}).first().waitFor();
+          assert.equal(await dialog.getByText(copy.autoAssigned,{exact:true}).isVisible(),false);
           await fit(page,lang+width+' BAR replacement');
           await page.screenshot({path:path.join(work,lang+'-'+width+'-replace.png'),fullPage:true});
           if(lang==='vi'&&width===1280) {
@@ -195,7 +198,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         await page.getByRole('button',{name:copy.create,exact:true}).click();const d=page.getByRole('dialog');
         await d.getByRole('textbox',{name:copy.name,exact:true}).fill(name);
         await d.getByRole('textbox',{name:copy.contact,exact:true}).fill('SYNTHETIC-KEEP-CONTACT');
-        await d.getByLabel(copy.table,{exact:true}).selectOption(reservationTables[0].id);
+        await d.getByLabel(copy.table,{exact:true}).selectOption(reservationTables.find(table=>table.name==='1').id);
         await d.getByRole('button',{name:copy.save,exact:true}).click();
         await page.getByRole('dialog').getByText(name,{exact:true}).waitFor();
       }
@@ -212,7 +215,8 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       await page.getByRole('dialog').getByText(copy.partial,{exact:true}).waitFor();
       assert.equal((await queryRows(db,"select count(*)::int n from reservation_private.reservations where customer_name='Synthetic browser conflict'"))[0].n,1);
       await page.screenshot({path:path.join(work,'ko-conflict.png'),fullPage:true});
-      await page.getByRole('dialog').getByLabel(copy.table,{exact:true}).selectOption(reservationTables[1].id);
+      await page.getByRole('dialog').getByText(copy.assign,{exact:true}).filter({visible:true}).click();
+      await page.getByRole('dialog').getByRole('combobox',{name:copy.table,exact:true}).selectOption(reservationTables.find(table=>table.name==='2').id);
       await page.getByRole('dialog').getByRole('button',{name:copy.assign,exact:true}).click();
       await page.getByRole('dialog').getByText(copy.partial,{exact:true}).waitFor({state:'hidden'});
       assert.equal((await queryRows(db,"select count(*)::int n from reservation_private.reservation_table_links l join reservation_private.reservations r on r.id=l.reservation_id where r.customer_name='Synthetic browser conflict' and l.released_at is null"))[0].n,1);
@@ -245,7 +249,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       assert.equal(await detail.getByLabel(copy.party,{exact:true}).inputValue(),'4');
       assert.equal((await queryRows(db,'select count(*)::int n from reservation_private.reservations where source_inbox_id=$1',[inbox.inboxId]))[0].n,0);
       await detail.getByText(copy.inboxOptions,{exact:true}).click();
-      const tableId=reservationTables[0].id;
+      const tableId=reservationTables.find(table=>table.name==='4').id;
       await detail.getByLabel(copy.table,{exact:true}).selectOption(tableId);
       const writes=[];
       await page.route('**/api/tables/reservations',route=>{
@@ -260,6 +264,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       assert.equal(await detail.getByLabel(copy.name,{exact:true}).inputValue(),'Synthetic Inbox candidate');
       await submit.click();
       await page.getByRole('dialog').getByText('Synthetic Inbox candidate',{exact:true}).waitFor();
+      await page.getByRole('dialog').getByRole('img',{name:'Zalo',exact:true}).waitFor();
       assert.equal(writes.length,2);
       assert.deepEqual(writes[0],writes[1]);
       assert.equal(writes[1].sourceInboxId,inbox.inboxId);
@@ -372,11 +377,11 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         await page.route('**/api/tables/reservations',empty);
         await page.getByRole('button',{name:copy.refresh,exact:true}).click();
         await page.getByRole('status').filter({hasText:copy.loading}).waitFor();
-        await page.getByText(copy.empty,{exact:true}).waitFor();await page.unroute('**/api/tables/reservations',empty);
+        await page.getByText(copy.todayEmpty,{exact:true}).waitFor();await page.unroute('**/api/tables/reservations',empty);
         const failed=route=>route.fulfill({status:503,json:{ok:false,code:'unavailable'}});
         await page.route('**/api/tables/reservations',failed);
         await page.getByRole('button',{name:copy.refresh,exact:true}).click();
-        await page.getByRole('alert').waitFor();await page.unroute('**/api/tables/reservations',failed);
+        await page.getByRole('alert').filter({hasText:copy.unavailable}).waitFor();await page.unroute('**/api/tables/reservations',failed);
         await page.getByRole('button',{name:copy.retry,exact:true}).click();
         await page.getByRole('button',{name:copy.detail+' #'+sample.id,exact:true}).waitFor();
         await page.getByRole('button',{name:copy.schedule,exact:true}).click();
@@ -397,6 +402,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         const forbidden=await page.request.get(origin+`/api/tables/reservations/${pending.id}?reveal=1`);assert.equal(forbidden.status(),403);
         await page.getByRole('button',{name:copy.today,exact:true}).click();
         await page.getByRole('button',{name:copy.detail+' #'+pending.id,exact:true}).click();
+        await page.getByRole('dialog').getByText(copy.fullHistory,{exact:true}).click();
         await page.getByRole('dialog').getByRole('heading',{name:copy.history,exact:true}).waitFor();
         assert.equal(await page.getByRole('dialog').getByRole('button',{name:copy.edit,exact:true}).count(),0);
         await fit(page,'staff-'+lang);await page.screenshot({path:path.join(work,`staff-${lang}-320.png`),fullPage:true});

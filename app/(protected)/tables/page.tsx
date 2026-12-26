@@ -342,18 +342,25 @@ export default function TablesPage() {
         const confirming = item.state === "unknown" && !!item.paymentPending && data?.snapshotStatus === "ok";
         const mergeLabel = mergeText(item, data?.snapshotStatus);
         const reservation = reservations?.byTable.get(item.id);
+        const reservedIdle = reservation && item.state === "idle" && data.snapshotStatus === "ok"
+          && data.catalogStatus === "ok" && !failed && !delayed && !item.paymentPending && !item.merge;
         return <button key={item.id}
-        className={cx(styles.tile, stateClass[item.state], selected?.kind === "table" && selected.id === item.id && styles.selected)}
+        className={cx(styles.tile, reservedIdle ? styles.reserved : stateClass[item.state], selected?.kind === "table" && selected.id === item.id && styles.selected)}
         aria-label={`${item.name} · ${areaName(item.area)} · ${confirming ? t.paymentPending : t[item.state]}${mergeLabel ? ` · ${mergeLabel}` : ""}${start ? ` · ${t.started} ${clock(start)}` : ""}${paidAt ? ` · ${t.receiptBasis} ${clock(paidAt)}` : ""}${reservation ? ` · ${home.nextReservation} ${clock(reservation.reservedAt)}` : ""}`} aria-haspopup="dialog"
         onClick={() => { setDetailResult(null); setSelected({ kind: "table", id: item.id, scope }); }}>
         <strong>{item.name}</strong>
-        {confirming ? <span className={styles.tileStart}>{t.paymentPending}</span> : null}
-        {mergeLabel ? <span className={styles.tileStart}><span aria-hidden="true">🔗</span> {mergeLabel}</span> : null}
+        {confirming ? <span className={cx(styles.tileStart, styles.tileNotice)}>{t.paymentPending}</span> : null}
+        {mergeLabel ? <span className={cx(styles.tileStart, styles.tileNotice)}><span aria-hidden="true">🔗</span> {mergeLabel}</span> : null}
         {start ? <time className={styles.tileStart} dateTime={start} title={t.orderStartedHint}><span aria-hidden="true">🕒</span> {clock(start)}</time> : null}
         {paidAt ? <time className={cx(styles.tileStart, styles.tilePaidTime)} dateTime={paidAt} title={t.receiptBasis}><span aria-hidden="true">🕒</span> {clock(paidAt)}</time> : null}
         {reservation && (confirming || mergeLabel || start || paidAt
           ? <span className={styles.reservationDot} aria-hidden="true" />
-          : <time className={styles.reservationTime} dateTime={reservation.reservedAt}>{clock(reservation.reservedAt)}</time>)}
+          : <time className={styles.reservationTime} dateTime={reservation.reservedAt}>
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="1.5" y="3" width="13" height="11" rx="2" /><path d="M5 1.5v3m6-3v3M2 6h12m-8.5 4 1.5 1.5 3-3" />
+            </svg>
+            {clock(reservation.reservedAt)}
+          </time>)}
       </button>; })}</div>
       {!areaTables.length ? <p className={styles.muted}>{t.noArea}</p> : null}
     </section>; })}</div> : null}

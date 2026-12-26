@@ -9,6 +9,7 @@ export type ReservationTableReview = {
   conflicts: { reservationId: number; status: ReservationStatus; from: string; to: string }[];
 };
 export type Reservation = {
+  source?: "zalo";
   registrationMode?: "automatic" | "manual";
   id: number; status: ReservationStatus; partySize: number; reservedAt: string; businessDate: string;
   durationMinutes: number; version: number; confirmedBy: number | null; confirmedAt: string | null;

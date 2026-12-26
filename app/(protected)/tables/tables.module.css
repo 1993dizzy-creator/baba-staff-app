@@ -41,8 +41,9 @@
 .tile strong { font-size:12px; font-weight:800; white-space:nowrap; }
 .tileStart { font-size:10px; line-height:14px; font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .tileStart span { font-size:9px; }
+.tileNotice { max-width:100%; white-space:normal; overflow-wrap:anywhere; line-height:11px; text-align:center; }
 .tilePaidTime { color:#b91c1c; }
-.reservationTime { color:#6b21a8; font-size:10px; line-height:14px; font-weight:700; }
+.reservationTime { display:inline-flex; align-items:center; gap:2px; color:#6b21a8; font-size:10px; line-height:14px; font-weight:700; white-space:nowrap; }
 .reservationDot { position:absolute; inset:2px 3px auto auto; width:6px; height:6px; border-radius:50%; background:#7e22ce; }
 .reservationStatus { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:4px; color:#4b5563; font-size:11px; line-height:1.4; }
 .reservationStatus p { margin:0; }

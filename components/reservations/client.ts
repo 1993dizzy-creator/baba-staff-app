@@ -29,3 +29,4 @@ export const stamp = (v: string | null | undefined, lang: "ko" | "vi") => v && N
   ? new Intl.DateTimeFormat(lang === "ko" ? "ko-KR" : "vi-VN", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit",
     day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(v)) : "—";
 export const clock = (v: string) => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Ho_Chi_Minh", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(v));
+export const tableLabel = (name: string, t: ReservationCopy) => /^\d+$/.test(name) ? t.numberedTable.replace("{number}", name) : name;
