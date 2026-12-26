@@ -14,15 +14,16 @@ if (out) mkdirSync(out, { recursive: true });
 const item = (id, name, nameVi, unit, price, over = {}) => ({ id, name, nameVi, code: null, part: 'bar', unit, price, contentQuantity: null, contentUnit: null, isActive: true, priceDate: '2026-12-01', ...over });
 const menu = (id, code, name, category, price, over = {}) => ({ id, posItemId: `p${id}`, code, name: `[${code}] ${name}`, nameVi: null, category, price, options: [], children: [], ...over });
 const mapping = (productId, type, over = {}) => ({ productId, optionId: null, type, inventoryItemId: null, multiplier: 1, sourceQuantity: null, sourceUnit: null, rows: [], ...over });
+const sale = (posItemId, quantity, amount, over = {}) => ({ kind: 'item', posItemId, code: null, name: null, quantity, amount, ...over });
 const DATA = {
   storage: 'ready', salesFrom: '2026-11-27', salesThrough: '2026-12-26',
-  menus: [menu(1, 'L3', 'Bia Sapporo / 사포로', 'Bia tươi', 70000), menu(2, 'S3', "Rượu pha chế jack's whirlwind", 'Signature Cocktail', 250000), menu(3, 'T3', 'Rượu pha chế HIGHBALL', 'Highball', 0, { options: [{ id: 'jack', name: 'Jack Daniel', group: 'g', price: 170000 }] }),
+  menus: [menu(1, 'L3', 'Bia Sapporo / 사포로', 'Bia tươi', 70000), menu(2, 'S3', "Rượu pha chế jack's whirlwind", 'Signature Cocktail', 250000), menu(3, 'T3', 'Rượu pha chế HIGHBALL', 'Highball', 0, { options: [{ id: 'jack', name: 'Jack Daniel', group: 'g', price: 170000 }, { id: 'jim', name: 'Jim Beam', group: 'g', price: 160000 }] }),
     menu(4, 'CB1', 'Combo pizza & gà', 'Combo', 690000, { children: [{ productId: 5, name: 'Pizza', quantity: 1 }, { productId: 2, name: 'Cocktail', quantity: 1 }] }), menu(5, 'A2', 'Gorgonzola / 고르곤졸라 (Size L) pizza', 'Pizza', 280000), menu(6, 'Z1', 'Cocktail miễn phí / 무료 칵테일', 'Signature Cocktail', 0)],
   inventory: [item(1, '잭다니엘', 'Jack Daniel', 'Chai', 560000, { code: 'P7', contentQuantity: 700, contentUnit: 'ml', priceDate: '2026-11-20' }), item(2, '시럽', 'Siro', 'Chai', 140000, { contentQuantity: 1000, contentUnit: 'ml' }), item(3, '파슬리', 'Mùi tây', 'Kg', 100000, { part: 'kitchen' }),
     item(4, '파슬리', 'Pasley rubbed', 'Gói', 90000, { part: 'kitchen', contentQuantity: 220, contentUnit: 'g' }), item(5, '단가 없는 품목', 'Chưa có giá', 'Kg', null, { part: 'kitchen', priceDate: null }), item(6, '생맥주 사포로', 'Bia Sapporo', 'Keg', 2350000, { part: 'hall', contentQuantity: 20000, contentUnit: 'ml' }), item(7, '비활성', 'Ngừng', 'Kg', 1000, { isActive: false })],
   mappings: [mapping(1, 'manual'), mapping(2, 'recipe'), mapping(3, 'ignore'), mapping(3, 'direct', { optionId: 'jack', inventoryItemId: 1, multiplier: 0.0643, sourceQuantity: 45, sourceUnit: 'ml' }), mapping(4, 'combo'), mapping(5, 'recipe', { rows: [{ inventoryItemId: 3, quantity: 0.02, sourceQuantity: null, sourceUnit: null }] }), mapping(6, 'ignore')],
   kegs: [{ productId: 1, inventoryItemId: 6, quantity: 330, unit: 'ml' }], recipes: [],
-  sales: [{ posItemId: 'p1', quantity: 958, amount: 67060000 }, { posItemId: 'p2', quantity: 30, amount: 7500000 }, { posItemId: 'p5', quantity: 74, amount: 20720000 }],
+  sales: [sale('p1', 958, 67060000), sale('p2', 30, 7500000), sale('p5', 74, 20720000), sale(null, 12, 3000000, { code: 'T3', name: 'HIGHBALL cũ' }), sale(null, 36, 12150000, { kind: 'custom', name: 'Món nhập tay' })],
 };
 async function open(f, { lang = 'ko', width = 390, data = DATA, query = '' } = {}) {
   const { page } = f; await page.setViewportSize({ width, height: 844 }); await page.goto(new URL('/' + query, page.url()).href);
@@ -44,9 +45,10 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '' } = {
             lines: body.lines.map(l => { const i = window.db.inventory.find(x => x.id === l.inventoryItemId); return { ...l, itemName: i.nameVi, itemUnit: i.unit, itemContentQuantity: i.contentQuantity, itemContentUnit: i.contentUnit }; }) };
           window.requests[body.requestId] = recipe; window.db.recipes = [...window.db.recipes.filter(r => r !== old), recipe]; (window.versions[recipe.id] ??= []).push(recipe); }
         if (window.mode === 'lost') { window.mode = ''; throw new Error('lost'); }
-        return json({ ok: true, status: 'saved', recipe: structuredClone(recipe) }); }
-      const recipe = window.db.recipes.find(r => r.id === Number(url.split('/').pop())); Object.assign(recipe, { verifiedAt: '2026-12-26T11:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.shownCost });
-      return json({ ok: true, recipe: structuredClone(recipe) }); };
+        return json({ ok: true, status: 'saved', recipe: structuredClone(recipe), currentVersion: window.db.recipes.find(r => r.id === recipe.id).version }); }
+      const recipe = window.db.recipes.find(r => r.id === Number(url.split('/').pop())); const price = new Map(body.shownPrices), content = l => l.unit === l.itemUnit ? 1 : l.itemContentQuantity;
+      Object.assign(recipe, { verifiedAt: '2026-12-26T11:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.shownCost, lines: recipe.lines.map(l => ({ ...l, verifiedUnitPrice: price.get(l.inventoryItemId), verifiedManagedQuantity: l.quantity / content(l), verifiedCost: price.get(l.inventoryItemId) * l.quantity / content(l) })) });
+      return json({ ok: true, status: 'verified', recipe: structuredClone(recipe) }); };
     window.mount();
   }, { lang, data });
   return page;
@@ -64,6 +66,7 @@ test('list: best sellers first, certainty next to every amount, no zero cost, fi
     assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs'], 'the deduction data is not loaded here');
     assert.deepEqual(await page.locator('[data-menu]').evaluateAll(n => n.map(x => x.dataset.menu)), ['1', '5', '2', '4', '3', '6']);
     assert.match(await row(page, 1).innerText(), /38,775₫\s*추정/); assert.match(await row(page, 5).innerText(), /2,000₫\s*일부만 확인/); assert.match(await row(page, 2).innerText(), /산정 불가/);
+    assert.match(await row(page, 3).innerText(), /판매 연결 확인 필요/); assert.doesNotMatch(await row(page, 3).innerText(), /최근 판매 없음/); await page.getByText(t.unmatched('15,150,000₫')).click(); await page.getByText(/직접 입력 메뉴 · Món nhập tay/).waitFor(); await page.getByText(t.unmatched('15,150,000₫')).click();
     assert.match(await row(page, 6).innerText(), /무료 제공[\s\S]*산정 불가/); assert.equal(await row(page, 6).locator('[data-status]').getAttribute('data-status'), 'excluded'); assert.doesNotMatch(await page.locator('main').innerText(), /(^|\s)0₫/);
     await page.locator('[data-filter=excluded]').click(); assert.equal(await page.locator('[data-menu]').count(), 1); await page.locator('[data-filter=all]').click();
     await page.getByRole('searchbox', { name: t.search }).fill('ruou pha che'); assert.equal(await page.locator('[data-menu]').count(), 2);
@@ -89,8 +92,8 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280], ['vi', 1280
     await d.getByRole('button', { name: new RegExp(t.history) }).click(); const old = d.getByText(t.version(1), { exact: true }); await old.waitFor(); await old.scrollIntoViewIfNeeded(); await shot(page, `${name}-6-history`);
     await d.getByRole('button', { name: t.close }).click(); assert.equal(await row(page, 2).locator('[data-status]').getAttribute('data-status'), 'draft');
     await row(page, 4).click(); await d.getByText(t.setNotice).waitFor(); assert.equal(await d.getByRole('button', { name: t.save, exact: true }).count(), 0); await shot(page, `${name}-7-set`); await d.getByRole('button', { name: t.close }).click();
-    await row(page, 3).click(); await d.getByText('Jack Daniel').scrollIntoViewIfNeeded(); await shot(page, `${name}-8-options`);
-    await d.getByRole('button', { name: t.open, exact: true }).click(); await d.getByLabel(t.copy).selectOption('own'); assert.equal(await d.locator('[data-line="1"] input').inputValue(), '45'); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫');
+    await row(page, 3).click(); await d.getByText('Jack Daniel').scrollIntoViewIfNeeded(); assert.equal(await d.locator('ul [data-status]').count(), 2, 'also the option nobody registered'); await shot(page, `${name}-8-options`);
+    await d.getByRole('button', { name: t.open, exact: true }).first().click(); await d.getByLabel(t.copy).selectOption('own'); assert.equal(await d.locator('[data-line="1"] input').inputValue(), '45'); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫');
     if (lang === 'vi') assert.doesNotMatch((await d.innerText()).replace(/\/ [가-힣 ]+/g, ''), /[가-힣]/);
   } finally { await f.close(); }
 });
@@ -112,5 +115,26 @@ test('lost answer, conflict, unsaved changes, missing price, storage not install
     page = await open(f, { query: '?view=deduction' }); await page.waitForFunction(() => window.gets.length >= 2); assert.ok(!(await page.evaluate(() => window.gets)).includes('/api/admin/pos/menu-costs'));
     page = await open(f, { data: { ...DATA, storage: 'missing', sales: null } }); await page.getByText(t.storageMissing).waitFor(); await row(page, 2).click(); await add(page, t, '잭', 1, '45');
     assert.equal(await save.isDisabled(), true); await shot(page, 'ko-390-11-storage-missing');
+  } finally { await f.close(); }
+});
+
+test('a price change after verification, an option left open, and a save that was replaced meanwhile', async () => {
+  const f = await fixture();
+  try {
+    const line = over => ({ inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: '잭다니엘', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 280000, verifiedManagedQuantity: 45 / 700, verifiedCost: 18000, ...over });
+    const recipe = (id, productId, optionId) => ({ id, targetType: optionId ? 'option' : 'product', productId, optionId, version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 18000, lines: [line()] });
+    for (const [lang, width] of [['ko', 1280], ['vi', 320], ['ko', 390]]) {
+      const t = menuCostText[lang], page = await open(f, { lang, width, data: { ...DATA, recipes: [recipe(1, 2, null), recipe(2, 3, 'jack')] } }); await row(page, 2).waitFor();
+      const text = await row(page, 2).innerText(); assert.ok(text.includes('36,000₫') && text.includes(t.level.current) && text.includes(t.atVerification('18,000₫')), text); assert.equal(await row(page, 2).locator('[data-status]').getAttribute('data-status'), 'verified');
+      assert.equal(await row(page, 3).locator('[data-status]').getAttribute('data-status'), 'partly_verified'); assert.ok((await row(page, 3).innerText()).includes(t.optionProgress(1, 2))); assert.ok(await page.locator('[data-menu] strong:first-child').evaluateAll(names => names.filter(n => n.parentElement.className === 'rowName').every(n => n.clientWidth >= 130)), 'names keep room next to a long cost'); await shot(page, `fix01-${lang}-${width}-1-list`);
+      await row(page, 2).click(); const d = page.getByRole('dialog'); await d.locator('[data-price-changed]').waitFor(); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫'); assert.ok((await d.locator('footer').innerText()).includes('18,000₫'));
+      await page.evaluate(() => { window.versions[1] = structuredClone(window.db.recipes.slice(0, 1)); }); await d.getByRole('button', { name: new RegExp(t.history) }).click(); await d.getByText(/= 0\.0643 Chai × 280,000₫ = 18,000₫/).scrollIntoViewIfNeeded(); await shot(page, `fix01-${lang}-${width}-2-price-changed`);
+      if (width !== 390) continue;
+      // The first answer is lost, someone else saves version 3, then the same request is sent again.
+      await d.locator('[data-line="1"] input').fill('50'); await page.evaluate(() => { window.mode = 'lost'; }); const save = d.getByRole('button', { name: t.save, exact: true }); await save.click(); await d.getByText(t.error.LOST).waitFor();
+      await page.evaluate(() => { const mine = window.db.recipes.find(r => r.id === 1); window.db.recipes = [...window.db.recipes.filter(r => r.id !== 1), { ...mine, version: 3, lines: [{ ...mine.lines[0], quantity: 70 }] }]; });
+      await save.click(); await d.getByText(t.superseded(2, 3)).waitFor(); await shot(page, 'fix01-ko-390-3-superseded'); assert.equal(await d.getByText(t.saved(2)).count(), 0); assert.equal(await d.getByRole('checkbox').count(), 0, 'a replaced version is not verified');
+      await d.getByRole('button', { name: t.reload }).click(); await page.waitForFunction(() => document.querySelector('[data-line="1"] input').value === '70');
+    }
   } finally { await f.close(); }
 });

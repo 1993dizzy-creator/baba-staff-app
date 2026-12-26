@@ -7,13 +7,17 @@ export const won = (value: number) => `${Math.round(value).toLocaleString("en-US
 export function StatusBadge({ status, t }: { status: MenuStatus; t: MenuCostText }) {
   return <span className={`${styles.badge} ${styles[status]}`} data-status={status}>{t.status[status]}</span>;
 }
-// A number is only shown together with how certain it is.
-export function CostValue({ cost, t }: { cost: MenuCost; t: MenuCostText }) {
+// A number is only shown together with how certain it is. What a recipe cost when it was verified
+// is a separate, second number once the prices have changed.
+export function CostValue({ cost, t, caption }: { cost: MenuCost; t: MenuCostText; caption?: string }) {
   const amount = cost.total ?? (cost.level === "partial" ? cost.known : null);
+  const past = cost.status === "verified" && cost.level !== "verified" ? cost.recipe?.verifiedUnitCost : null;
   return (
     <span className={styles.costValue} data-level={cost.level}>
+      {caption && amount !== null ? <small>{caption}</small> : null}
       {amount === null ? null : <strong>{won(amount)}</strong>}
       <small>{t.level[cost.level]}</small>
+      {past ? <small className={styles.past}>{t.atVerification(won(past))}</small> : null}
     </span>
   );
 }

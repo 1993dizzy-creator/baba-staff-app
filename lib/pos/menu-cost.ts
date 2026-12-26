@@ -21,6 +21,10 @@ export type CostRecipeLine = CostLineInput & {
   itemUnit: string;
   itemContentQuantity: number | null;
   itemContentUnit: string | null;
+  // The basis of the cost at the time of verification: the price of one itemUnit, and the amount in itemUnit.
+  verifiedUnitPrice?: number | null;
+  verifiedManagedQuantity?: number | null;
+  verifiedCost?: number | null;
 };
 export type CostRecipe = {
   id: number;
@@ -31,6 +35,8 @@ export type CostRecipe = {
   note: string | null;
   savedAt: string;
   savedBy: string;
+  // A person confirmed the recipe. Prices change later without undoing that; the cost of that
+  // moment stays in verifiedUnitCost and is never shown as the current cost.
   verifiedAt: string | null;
   verifiedBy: string | null;
   verifiedUnitCost: number | null;
@@ -70,8 +76,19 @@ export type MenuCostData = {
   mappings: DeductionMapping[];
   kegs: KegLink[];
   recipes: CostRecipe[];
-  sales: Array<{ posItemId: string; quantity: number; amount: number }> | null;
+  sales: SaleRow[] | null;
 };
+// Everything sold in the period, also what no menu can be found for.
+export type SaleRow = {
+  kind: "item" | "custom" | "unlinked_option";
+  posItemId: string | null;
+  code: string | null;
+  name: string | null;
+  quantity: number;
+  amount: number;
+};
+// "uncertain": sales exist that may belong to this menu but do not carry its POS id.
+export type MenuSale = { quantity: number; amount: number; uncertain: boolean };
 
 export type LineIssue =
   | "missing_item"
@@ -82,6 +99,7 @@ export type LineIssue =
   | "package_conflict"
   | "conversion_changed"
   | "duplicate_item";
+// About the recipe only. A price is not part of it.
 export type RecipeStatus = "none" | "draft" | "needs_fix" | "verified";
 export type CostBasis = "cost_recipe" | "direct" | "keg" | "combo" | "deduction_recipe" | "none";
 export type CostReason =
@@ -93,7 +111,8 @@ export type CostReason =
   | "unmapped"
   | "keg_overlap"
   | "mapping_unclear"
-  | "set_incomplete";
+  | "set_incomplete"
+  | "set_nested";
 export type EvaluatedLine = CostLineInput & {
   item: CostInventoryItem | null;
   // In the unit the item is bought and priced in.
@@ -112,7 +131,9 @@ export type LinesCost = {
 export type MenuCost = LinesCost & {
   status: RecipeStatus;
   basis: CostBasis;
-  level: "verified" | "estimate" | "partial" | "unavailable";
+  // verified: a verified recipe at the very prices it was verified with.
+  // current: a verified recipe, recalculated because a purchase price changed since.
+  level: "verified" | "current" | "estimate" | "partial" | "unavailable";
   reason: CostReason | null;
   recipe: CostRecipe | null;
   children: Array<{ productId: number | null; name: string; quantity: number; cost: MenuCost | null }>;
@@ -199,6 +220,11 @@ export function evaluateLines(
   };
 }
 
+// Line by line: two changes that cancel out are still other prices.
+export const pricesAsVerified = (recipe: CostRecipe, itemById: ReadonlyMap<number, CostInventoryItem>) =>
+  Boolean(recipe.verifiedAt) && recipe.lines.every((line) =>
+    typeof line.verifiedUnitPrice === "number" && line.verifiedUnitPrice === itemById.get(line.inventoryItemId)?.price);
+
 const targetKey = (productId: number, optionId: string | null) => `${productId}:${optionId ?? ""}`;
 const NO_LINES: LinesCost = { lines: [], total: null, known: 0, issueCount: 0, oldestPriceDate: null };
 
@@ -206,7 +232,15 @@ export function createMenuCosts(data: MenuCostData) {
   const itemById = new Map(data.inventory.map((item) => [item.id, item]));
   const menuById = new Map(data.menus.map((menu) => [menu.id, menu]));
   const recipeByKey = new Map(data.recipes.map((recipe) => [targetKey(recipe.productId, recipe.optionId), recipe]));
-  const saleById = new Map((data.sales ?? []).map((sale) => [sale.posItemId, sale]));
+  const menuIds = new Set(data.menus.flatMap((menu) => (menu.posItemId ? [menu.posItemId] : [])));
+  const saleById = new Map<string, SaleRow>(), unmatchedSales: SaleRow[] = [];
+  for (const sale of data.sales ?? []) {
+    if (sale.kind === "item" && sale.posItemId && menuIds.has(sale.posItemId)) saleById.set(sale.posItemId, sale);
+    else unmatchedSales.push(sale);
+  }
+  const text = (value: string | null) => (value ?? "").normalize("NFC").trim().toLowerCase();
+  const unmatchedKeys = new Set(unmatchedSales.filter((sale) => sale.kind === "item")
+    .flatMap((sale) => [text(sale.code) && `code:${text(sale.code)}`, text(sale.name) && `name:${text(sale.name)}`]).filter(Boolean));
   const kegByProduct = new Map<number, KegLink[]>(), mappingByKey = new Map<string, DeductionMapping[]>();
   for (const keg of data.kegs) kegByProduct.set(keg.productId, [...(kegByProduct.get(keg.productId) ?? []), keg]);
   for (const mapping of data.mappings) {
@@ -238,7 +272,7 @@ export function createMenuCosts(data: MenuCostData) {
       ? mapping.rows.map((row) => line(row.inventoryItemId, row.quantity, row.sourceQuantity, row.sourceUnit)) : [];
   }
 
-  function evaluate(productId: number, optionId: string | null = null, insideSet = false): MenuCost {
+  function evaluate(productId: number, optionId: string | null = null): MenuCost {
     const key = targetKey(productId, optionId);
     const cached = cache.get(key);
     if (cached) return cached;
@@ -253,31 +287,37 @@ export function createMenuCosts(data: MenuCostData) {
 
     const build = (): MenuCost => {
       if (!optionId && isSet(productId)) {
-        if (insideSet) return unavailable("set_incomplete", "combo");
         // A set costs what its items cost. A recipe of its own would count them twice.
+        // A set inside a set (or in itself) is never opened, whatever was calculated before: the
+        // deduction does not accept it either. So nothing recurses and no order can matter.
         const children = (menuById.get(productId)?.children ?? []).map((child) => ({
-          ...child, cost: child.productId ? evaluate(child.productId, null, true) : null,
+          ...child, cost: !child.productId || !menuById.has(child.productId) || !positive(child.quantity) ? null
+            : isSet(child.productId) ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(child.productId),
         }));
         const statuses = children.map((child) => child.cost?.status ?? "none");
         const complete = children.length > 0 && children.every((child) => typeof child.cost?.total === "number");
-        const known = children.reduce((sum, child) => sum + child.quantity * (child.cost?.known ?? 0), 0);
+        const known = children.reduce((sum, child) => sum + (child.cost ? child.quantity * child.cost.known : 0), 0);
         const dates = children.map((child) => child.cost?.oldestPriceDate ?? null);
         const status: RecipeStatus = statuses.length && statuses.every((value) => value === "verified") ? "verified"
           : statuses.includes("needs_fix") ? "needs_fix"
             : statuses.every((value) => value === "none") ? "none" : "draft";
+        const levels = children.map((child) => child.cost?.level);
         return {
           status, recipe: null, children, basis: "combo", lines: [], known, total: complete ? known : null,
           issueCount: children.filter((child) => typeof child.cost?.total !== "number").length,
           oldestPriceDate: dates.length && dates.every(Boolean) ? (dates as string[]).toSorted()[0] : null,
-          level: complete ? (status === "verified" ? "verified" : "estimate") : known > 0 ? "partial" : "unavailable",
+          level: complete ? (status !== "verified" ? "estimate" : levels.every((level) => level === "verified") ? "verified" : "current") : known > 0 ? "partial" : "unavailable",
           reason: complete ? null : "set_incomplete",
         };
       }
       if (recipe?.lines.length) {
         const lines = evaluateLines(recipe.lines, itemById);
         const result = fromLines(lines, "cost_recipe", null);
-        if (lines.total === null) return { ...result, status: "needs_fix" };
-        return recipe.verifiedAt ? { ...result, status: "verified", level: "verified" } : { ...result, status: "draft" };
+        // A missing price leaves the cost open, but says nothing against a verified recipe.
+        const recipeIssue = lines.lines.some((line) => line.issue && !(recipe.verifiedAt && line.issue === "missing_price"));
+        if (recipeIssue) return { ...result, status: "needs_fix" };
+        if (!recipe.verifiedAt) return { ...result, status: "draft" };
+        return { ...result, status: "verified", level: lines.total === null ? result.level : pricesAsVerified(recipe, itemById) ? "verified" : "current" };
       }
       const candidates = mappingByKey.get(key) ?? [], mapping = mappingOf(productId, optionId);
       if (candidates.length > 1) return unavailable("mapping_unclear");
@@ -307,31 +347,34 @@ export function createMenuCosts(data: MenuCostData) {
       return unavailable(mapping.type === "manual" ? "manual" : "mapping_unclear");
     };
     const result = build();
-    // The nested answer for a set inside a set is only valid there.
-    if (!(insideSet && isSet(productId))) cache.set(key, result);
+    cache.set(key, result);
     return result;
   }
 
   return {
     itemById, menuById, evaluate, mappingLines, isSet,
     recipeOf: (productId: number, optionId: string | null) => recipeByKey.get(targetKey(productId, optionId)) ?? null,
-    saleOf: (menu: CostMenu) => (menu.posItemId ? saleById.get(menu.posItemId) : undefined) ?? null,
+    unmatchedSales,
+    saleOf: (menu: CostMenu): MenuSale | null => {
+      const sale = menu.posItemId ? saleById.get(menu.posItemId) : undefined;
+      const uncertain = !menu.posItemId || unmatchedKeys.has(`code:${text(menu.code)}`) || unmatchedKeys.has(`name:${text(menu.name)}`);
+      return sale || uncertain ? { quantity: sale?.quantity ?? 0, amount: sale?.amount ?? 0, uncertain } : null;
+    },
   };
 }
 export type MenuCosts = ReturnType<typeof createMenuCosts>;
 
-export type MenuStatus = RecipeStatus | "excluded";
-// The options that decide the cost of a menu whose own line uses no stock.
-export const costOptions = (costs: MenuCosts, menu: CostMenu) => menu.options
+export type MenuStatus = RecipeStatus | "partly_verified" | "excluded";
+// Every option, the ones with a cost basis first. One without a basis is an open question, not a zero.
+export const menuOptions = (costs: MenuCosts, menu: CostMenu) => menu.options
   .map((option) => ({ option, cost: costs.evaluate(menu.id, option.id) }))
-  .filter(({ cost }) => cost.recipe || cost.basis !== "none");
+  .toSorted((a, b) => Number(b.cost.basis !== "none") - Number(a.cost.basis !== "none"));
+// The menu as a whole: its own recipe and all of its options. "verified" needs every one of them.
 export function menuStatus(costs: MenuCosts, menu: CostMenu): MenuStatus {
-  const cost = costs.evaluate(menu.id);
-  if (cost.status !== "none") return cost.status;
-  if (cost.reason === "excluded") return "excluded";
-  if (cost.reason !== "option_based") return "none";
-  const statuses = costOptions(costs, menu).map((row) => row.cost.status);
-  if (statuses.length && statuses.every((status) => status === "verified")) return "verified";
+  const cost = costs.evaluate(menu.id), options = menuOptions(costs, menu).map((row) => row.cost.status);
+  const statuses = cost.reason === "option_based" ? options : [cost.status, ...options];
   if (statuses.includes("needs_fix")) return "needs_fix";
-  return statuses.every((status) => status === "none") ? "none" : "draft";
+  if (statuses.includes("verified")) return statuses.every((status) => status === "verified") ? "verified" : "partly_verified";
+  if (statuses.includes("draft")) return "draft";
+  return cost.reason === "excluded" ? "excluded" : "none";
 }

@@ -1,5 +1,5 @@
 -- BABA-POS-MAPPING-RENEWAL-01-P1: standard recipes for menu cost analysis only.
--- Additive: three new tables and three new functions. No existing table, trigger, constraint,
+-- Additive: three new tables and four new functions. No existing table, trigger, constraint,
 -- function or row is changed, and nothing here is read by the inventory deduction path.
 -- There is on purpose no foreign key to pos_products or inventory, so these tables can never
 -- block or alter an existing product sync or item deletion; the functions check that ids exist.
@@ -19,7 +19,8 @@ create table public.pos_cost_recipes (
 comment on table public.pos_cost_recipes is
   'Cost analysis only. Never used for inventory deduction (that is pos_item_mapping_recipes).';
 
--- One row per saved version. Only the verified_* columns are ever filled in later, once.
+-- One row per saved version. Only the verified_* columns are ever filled in later, once: who confirmed
+-- the recipe, and the cost at that moment. A later purchase price changes neither.
 create table public.pos_cost_recipe_versions (
   id bigint generated always as identity primary key,
   recipe_id bigint not null references public.pos_cost_recipes(id),
@@ -49,6 +50,11 @@ create table public.pos_cost_recipe_lines (
   item_unit text not null,
   item_content_quantity numeric,
   item_content_unit text,
+  -- What verified_unit_cost was made of: the purchase price of one item_unit, and the amount in item_unit.
+  verified_unit_price numeric check (verified_unit_price > 0),
+  verified_managed_quantity numeric check (verified_managed_quantity > 0),
+  verified_cost numeric(16, 4),
+  check (num_nulls(verified_unit_price, verified_managed_quantity, verified_cost) in (0, 3)),
   primary key (version_id, position),
   unique (version_id, inventory_item_id)
 );
@@ -59,6 +65,24 @@ alter table public.pos_cost_recipe_lines enable row level security;
 revoke all on public.pos_cost_recipes, public.pos_cost_recipe_versions, public.pos_cost_recipe_lines
   from public, anon, authenticated, service_role;
 grant select on public.pos_cost_recipes, public.pos_cost_recipe_versions, public.pos_cost_recipe_lines to service_role;
+
+-- One exact version with its lines, as the app shows it. Internal: only the functions below call it.
+create function public.pos_cost_recipe_version_json_v1(p_version_id bigint) returns jsonb
+language sql
+stable
+set search_path = pg_catalog, public
+as $$
+  select jsonb_build_object('id', r.id, 'targetType', r.target_type, 'productId', r.pos_product_id,
+    'optionId', nullif(r.pos_option_id, ''), 'version', v.version, 'note', v.note,
+    'savedAt', v.saved_at, 'savedBy', v.saved_by_name, 'verifiedAt', v.verified_at, 'verifiedBy', v.verified_by_name,
+    'verifiedUnitCost', v.verified_unit_cost,
+    'lines', coalesce((select jsonb_agg(jsonb_build_object('inventoryItemId', l.inventory_item_id, 'quantity', l.quantity,
+        'unit', l.unit, 'itemName', l.item_name, 'itemUnit', l.item_unit, 'itemContentQuantity', l.item_content_quantity,
+        'itemContentUnit', l.item_content_unit, 'verifiedUnitPrice', l.verified_unit_price,
+        'verifiedManagedQuantity', l.verified_managed_quantity, 'verifiedCost', l.verified_cost) order by l.position)
+      from public.pos_cost_recipe_lines l where l.version_id = v.id), '[]'))
+  from public.pos_cost_recipe_versions v join public.pos_cost_recipes r on r.id = v.recipe_id where v.id = p_version_id
+$$;
 
 -- Saves a complete recipe as a new version. A repeated request id returns the version it
 -- created; an outdated expected version, or a menu whose cost comes from its set items, saves nothing.
@@ -107,17 +131,20 @@ begin
       'quantity', (l.value->>'quantity')::numeric(14, 4), 'unit', btrim(l.value->>'unit')) order by l.ordinality), '[]')
     into v_new from jsonb_array_elements(p_lines) with ordinality l;
 
-  select r.id, r.pos_product_id, r.pos_option_id, v.id as version_id, v.version, v.note into v_replay
+  select r.id, r.pos_product_id, r.pos_option_id, r.current_version, v.id as version_id, v.version, v.note, v.saved_by into v_replay
     from public.pos_cost_recipe_versions v join public.pos_cost_recipes r on r.id = v.recipe_id
     where v.request_id = p_request_id;
   if found then
     select coalesce(jsonb_agg(jsonb_build_object('item', inventory_item_id, 'quantity', quantity, 'unit', unit) order by position), '[]')
       into v_old from public.pos_cost_recipe_lines where version_id = v_replay.version_id;
     if v_replay.pos_product_id <> p_pos_product_id or v_replay.pos_option_id <> v_option
-      or v_old <> v_new or v_replay.note is distinct from v_note then
+      or v_old <> v_new or v_replay.note is distinct from v_note
+      or v_replay.saved_by <> p_actor_user_id or v_replay.version <> p_expected_version + 1 then
       raise exception 'COST_RECIPE_REQUEST_REUSED' using errcode = '22023';
     end if;
-    return jsonb_build_object('status', 'saved', 'recipeId', v_replay.id, 'version', v_replay.version);
+    -- The version this request made, even if someone saved a later one since: currentVersion tells.
+    return jsonb_build_object('status', 'saved', 'currentVersion', v_replay.current_version,
+      'recipe', public.pos_cost_recipe_version_json_v1(v_replay.version_id));
   end if;
 
   if p_target_type = 'product' and exists (select 1 from public.pos_item_mappings
@@ -146,7 +173,8 @@ begin
         left join public.inventory i on i.id = l.inventory_item_id
         where l.version_id = v_version_id and (l.item_unit, l.item_content_quantity, l.item_content_unit)
           is distinct from (i.unit, i.package_content_quantity, i.package_content_unit)) then
-      return jsonb_build_object('status', 'unchanged', 'recipeId', v_recipe.id, 'version', v_recipe.current_version);
+      return jsonb_build_object('status', 'unchanged', 'currentVersion', v_recipe.current_version,
+        'recipe', public.pos_cost_recipe_version_json_v1(v_version_id));
     end if;
     update public.pos_cost_recipes set current_version = current_version + 1, updated_at = now()
       where id = v_recipe.id returning * into v_recipe;
@@ -164,15 +192,20 @@ begin
   if (select count(*) from public.pos_cost_recipe_lines where version_id = v_version_id) <> jsonb_array_length(v_new) then
     raise exception 'COST_RECIPE_ITEM_NOT_FOUND' using errcode = '22023';
   end if;
-  return jsonb_build_object('status', 'saved', 'recipeId', v_recipe.id, 'version', v_recipe.current_version);
+  return jsonb_build_object('status', 'saved', 'currentVersion', v_recipe.current_version,
+    'recipe', public.pos_cost_recipe_version_json_v1(v_version_id));
 end $$;
 
--- A person confirms that the current version is the real standard recipe. The app has already
--- calculated the cost; whatever could have changed since then is read again here.
+-- A person confirms that the current version is the real standard recipe, and the cost of this
+-- moment is recorded with its basis. p_lines is what the app calculated with: per item the unit
+-- price and the amount in the item's own unit. One statement compares all of it with the inventory
+-- as it is now and yields the prices that are stored, so a price, unit or item changed after the
+-- app read it is refused instead of recorded. Inventory rows are not locked on purpose: this
+-- must never make a receipt or a deduction wait.
 create function public.pos_verify_cost_recipe_v1(
   p_recipe_id bigint,
   p_expected_version integer,
-  p_unit_cost numeric,
+  p_lines jsonb,
   p_actor_user_id bigint
 ) returns jsonb
 language plpgsql
@@ -183,11 +216,14 @@ declare
   v_actor text;
   v_recipe public.pos_cost_recipes%rowtype;
   v_version public.pos_cost_recipe_versions%rowtype;
+  v_basis jsonb;
+  v_usable boolean;
+  v_same boolean;
 begin
   select coalesce(nullif(btrim(name), ''), username) into v_actor from public.users
     where id = p_actor_user_id and is_active and role in ('owner', 'master', 'manager', 'leader');
   if v_actor is null then raise exception 'COST_RECIPE_FORBIDDEN' using errcode = '42501'; end if;
-  if p_unit_cost is null or not (p_unit_cost > 0 and p_unit_cost < 1e12) then
+  if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
     raise exception 'COST_RECIPE_INVALID' using errcode = '22023';
   end if;
   select * into v_recipe from public.pos_cost_recipes where id = p_recipe_id;
@@ -195,29 +231,48 @@ begin
   perform pg_advisory_xact_lock(hashtextextended('pos_cost_recipe:' || v_recipe.pos_product_id || ':' || v_recipe.pos_option_id, 0));
   select * into v_recipe from public.pos_cost_recipes where id = p_recipe_id;
   if v_recipe.current_version is distinct from p_expected_version then
-    return jsonb_build_object('status', 'conflict', 'version', v_recipe.current_version);
+    return jsonb_build_object('status', 'conflict', 'currentVersion', v_recipe.current_version);
   end if;
   select * into v_version from public.pos_cost_recipe_versions
     where recipe_id = p_recipe_id and version = p_expected_version;
   if v_version.verified_at is not null then
-    return jsonb_build_object('status', 'verified', 'recipeId', p_recipe_id, 'version', p_expected_version);
+    return jsonb_build_object('status', 'already_verified', 'recipe', public.pos_cost_recipe_version_json_v1(v_version.id));
   end if;
-  if not exists (select 1 from public.pos_cost_recipe_lines where version_id = v_version.id)
-    or exists (select 1 from public.pos_cost_recipe_lines l left join public.inventory i on i.id = l.inventory_item_id
-      where l.version_id = v_version.id and (i.id is null or not i.is_active or not coalesce(i.purchase_price > 0, false)
-        or (l.item_unit, l.item_content_quantity, l.item_content_unit)
-          is distinct from (i.unit, i.package_content_quantity, i.package_content_unit))) then
-    return jsonb_build_object('status', 'incomplete');
-  end if;
-  update public.pos_cost_recipe_versions set verified_by = p_actor_user_id, verified_by_name = v_actor,
-    verified_at = now(), verified_unit_cost = p_unit_cost where id = v_version.id;
-  return jsonb_build_object('status', 'verified', 'recipeId', p_recipe_id, 'version', p_expected_version);
+
+  select bool_and(coalesce(i.is_active and i.purchase_price > 0 and i.purchase_price < 1e12, false)
+      and (l.item_unit, l.item_content_quantity, l.item_content_unit)
+        is not distinct from (i.unit, i.package_content_quantity, i.package_content_unit)),
+    -- As double precision, which is how the app received the price.
+    bool_and(coalesce(i.purchase_price::float8 = (b.value->>'unitPrice')::float8, false)
+      and coalesce((b.value->>'managedQuantity')::numeric > 0 and (b.value->>'managedQuantity')::numeric < 1e12, false))
+      and count(*) = jsonb_array_length(p_lines),
+    jsonb_agg(jsonb_build_object('position', l.position, 'price', i.purchase_price, 'managed', (b.value->>'managedQuantity')::numeric))
+    into v_usable, v_same, v_basis
+    from public.pos_cost_recipe_lines l
+    left join public.inventory i on i.id = l.inventory_item_id
+    left join jsonb_array_elements(p_lines) b on (b.value->>'inventoryItemId')::bigint = l.inventory_item_id
+    where l.version_id = v_version.id;
+  if v_usable is not true then return jsonb_build_object('status', 'incomplete'); end if;
+  if v_same is not true then return jsonb_build_object('status', 'changed'); end if;
+
+  update public.pos_cost_recipe_lines l set verified_unit_price = b.price, verified_managed_quantity = b.managed,
+      verified_cost = round(b.price * b.managed, 4)
+    from jsonb_to_recordset(v_basis) as b(position integer, price numeric, managed numeric)
+    where l.version_id = v_version.id and l.position = b.position;
+  update public.pos_cost_recipe_versions set verified_by = p_actor_user_id, verified_by_name = v_actor, verified_at = now(),
+      verified_unit_cost = (select round(sum(verified_unit_price * verified_managed_quantity), 4)
+        from public.pos_cost_recipe_lines where version_id = v_version.id)
+    where id = v_version.id;
+  return jsonb_build_object('status', 'verified', 'recipe', public.pos_cost_recipe_version_json_v1(v_version.id));
 end $$;
 
 -- Everything the cost screen needs beyond the existing tables, in one read: the current
 -- recipes, the date of each current purchase price, and sales per menu in a short period.
--- Sales follow lib/sales/menu-sales.ts: paid, not canceled, not excluded; the amount of an
--- option or set item belongs to its parent line, and only the parent counts as a sale.
+-- Sales are the same projection as buildMenuSales in lib/sales/menu-sales.ts (and isCustomReceiptLine):
+-- paid, not canceled, not excluded; the amount of an option or set item belongs to its parent line.
+-- Every eligible amount is returned: kind 'item' (menus, by POS id when the line has one), 'custom'
+-- (typed-in items) or 'unlinked_option' (no countable parent), so nothing unmatched looks like "not sold".
+-- tests/pos-cost-recipe-db.test.mjs compares both implementations on the same lines.
 create function public.pos_menu_cost_context_v1(p_from date, p_through date) returns jsonb
 language plpgsql
 stable
@@ -230,47 +285,65 @@ begin
   if p_from is null or p_through is null or p_from > p_through or p_through - p_from > 92 then
     raise exception 'COST_CONTEXT_INVALID' using errcode = '22023';
   end if;
-  with lines as materialized (
-    select l.receipt_id, l.ref_detail_id, l.item_id, l.quantity, l.final_amount,
-      coalesce(l.parent_ref_detail_id, nullif(btrim(l.raw_json->>'ParentID'), '')) as parent_id,
-      l.is_option or l.ref_detail_type is distinct from 1 as is_child
+  with source as materialized (
+    -- raw_json is opened once per line.
+    select l.id, l.receipt_id, l.ref_detail_id, nullif(l.item_id, '') as item_id, nullif(l.item_code, '') as item_code,
+      nullif(l.item_name, '') as item_name, l.quantity, l.final_amount,
+      coalesce(nullif(l.parent_ref_detail_id, ''), case jsonb_typeof(x."ParentID")
+        when 'string' then nullif(btrim(x."ParentID" #>> '{}', E' \t\n\r'), '') when 'number' then x."ParentID" #>> '{}' end) as parent_id,
+      l.ref_detail_type is not distinct from 3 and l.inventory_item_type is not distinct from 9 and l.is_option is not true
+        and coalesce(l.parent_ref_detail_id, '') !~ '\S' and coalesce(l.item_id, '') !~ '\S' and coalesce(l.item_code, '') !~ '\S'
+        and not exists (select 1 from unnest(array[x."ParentID", x."InventoryItemAdditionID", x."InventoryItemAdditionId", x."AdditionID",
+          x."AdditionId", x."OptionID", x."OptionId", x."additionId"]) k
+          where jsonb_typeof(k) <> 'null' and (jsonb_typeof(k) <> 'string' or k #>> '{}' ~ '\S')) as is_custom,
+      l.is_option is true or coalesce(l.parent_ref_detail_id, '') <> '' or l.ref_detail_type is distinct from 1
+        or l.mapping_status is not distinct from 'option'
+        or coalesce(x."ParentID" not in ('null', '""', '0', 'false'), false)
+        or coalesce(x."InventoryItemAdditionID" not in ('null', '""', '0', 'false'), false) as is_child
     from public.pos_sales_receipt_lines l join public.pos_sales_receipts r on r.id = l.receipt_id
-    where l.business_date between p_from and p_through and l.payment_status = 3 and not l.is_canceled and not l.is_excluded
-      and r.business_date between p_from and p_through and r.payment_status = 3 and not r.is_canceled
+    cross join lateral jsonb_to_record(case when jsonb_typeof(l.raw_json) = 'object' then l.raw_json else '{}' end) as x(
+      "ParentID" jsonb, "InventoryItemAdditionID" jsonb, "InventoryItemAdditionId" jsonb, "AdditionID" jsonb,
+      "AdditionId" jsonb, "OptionID" jsonb, "OptionId" jsonb, "additionId" jsonb)
+    where l.business_date between p_from and p_through and l.payment_status = 3 and l.is_canceled is not true and l.is_excluded is not true
+      and r.business_date between p_from and p_through and r.payment_status = 3 and r.is_canceled is not true
+  ), parents as (
+    select *, row_number() over (partition by receipt_id, ref_detail_id order by id desc) as pick
+    from source where is_custom or not is_child
+  ), children as (
+    select * from source where is_child and not is_custom
+  ), entries as (
+    select case when is_custom then 'custom' else 'item' end as kind, item_id, item_code, item_name, quantity, final_amount as amount from parents
+    union all
+    select case when p.id is null then 'unlinked_option' when p.is_custom then 'custom' else 'item' end,
+      case when p.id is null then c.item_id else p.item_id end, case when p.id is null then c.item_code else p.item_code end,
+      case when p.id is null then c.item_name else p.item_name end, case when p.id is null then c.quantity else 0 end, c.final_amount
+    from children c left join parents p on p.receipt_id = c.receipt_id and p.ref_detail_id = c.parent_id and p.pick = 1
   ), sales as (
-    select p.item_id, sum(p.quantity) as quantity, sum(p.final_amount + coalesce(c.amount, 0)) as amount
-    from lines p left join (
-      select receipt_id, parent_id, sum(final_amount) as amount from lines where parent_id is not null group by 1, 2
-    ) c on c.receipt_id = p.receipt_id and c.parent_id = p.ref_detail_id
-    where not p.is_child and p.parent_id is null and p.item_id is not null
-    group by p.item_id
+    select kind, case when kind = 'item' then item_id end as item_id,
+      max(item_code) as item_code, max(item_name) as item_name, sum(quantity) as quantity, sum(amount) as amount
+    from entries group by kind, 2, case when kind = 'item' and item_id is not null then null else item_code end,
+      case when kind = 'item' and item_id is not null then null else item_name end
   ), prices as (
     select distinct on (item_id) item_id, new_price, business_date
     from public.inventory_price_logs order by item_id, changed_at desc, id desc
   )
   select jsonb_build_object(
-    'sales', coalesce((select jsonb_agg(jsonb_build_object('posItemId', item_id, 'quantity', quantity, 'amount', amount)) from sales), '[]'),
+    'sales', coalesce((select jsonb_agg(jsonb_build_object('kind', kind, 'posItemId', item_id, 'code', item_code, 'name', item_name, 'quantity', quantity, 'amount', amount)) from sales), '[]'),
     'priceDates', coalesce((select jsonb_agg(jsonb_build_array(i.id, p.business_date)) from prices p
       join public.inventory i on i.id = p.item_id and i.purchase_price = p.new_price), '[]'),
-    'recipes', coalesce((select jsonb_agg(jsonb_build_object('id', r.id, 'targetType', r.target_type,
-        'productId', r.pos_product_id, 'optionId', nullif(r.pos_option_id, ''), 'version', v.version, 'note', v.note,
-        'savedAt', v.saved_at, 'savedBy', v.saved_by_name, 'verifiedAt', v.verified_at, 'verifiedBy', v.verified_by_name,
-        'verifiedUnitCost', v.verified_unit_cost,
-        'lines', coalesce((select jsonb_agg(jsonb_build_object('inventoryItemId', l.inventory_item_id, 'quantity', l.quantity,
-            'unit', l.unit, 'itemName', l.item_name, 'itemUnit', l.item_unit, 'itemContentQuantity', l.item_content_quantity,
-            'itemContentUnit', l.item_content_unit) order by l.position)
-          from public.pos_cost_recipe_lines l where l.version_id = v.id), '[]')) order by r.id)
+    'recipes', coalesce((select jsonb_agg(public.pos_cost_recipe_version_json_v1(v.id) order by r.id)
       from public.pos_cost_recipes r join public.pos_cost_recipe_versions v
         on v.recipe_id = r.id and v.version = r.current_version), '[]')
   ) into v_result;
   return v_result;
 end $$;
 
+revoke all on function public.pos_cost_recipe_version_json_v1(bigint) from public, anon, authenticated, service_role;
 revoke all on function public.pos_save_cost_recipe_v1(text, bigint, text, integer, uuid, jsonb, text, bigint) from public, anon, authenticated;
-revoke all on function public.pos_verify_cost_recipe_v1(bigint, integer, numeric, bigint) from public, anon, authenticated;
+revoke all on function public.pos_verify_cost_recipe_v1(bigint, integer, jsonb, bigint) from public, anon, authenticated;
 revoke all on function public.pos_menu_cost_context_v1(date, date) from public, anon, authenticated;
 grant execute on function public.pos_save_cost_recipe_v1(text, bigint, text, integer, uuid, jsonb, text, bigint) to service_role;
-grant execute on function public.pos_verify_cost_recipe_v1(bigint, integer, numeric, bigint) to service_role;
+grant execute on function public.pos_verify_cost_recipe_v1(bigint, integer, jsonb, bigint) to service_role;
 grant execute on function public.pos_menu_cost_context_v1(date, date) to service_role;
 
 commit;

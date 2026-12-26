@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createMenuCosts, evaluateLines, menuStatus, toManagedQuantity, unitChoices } from '../lib/pos/menu-cost.ts';
+import { createMenuCosts, evaluateLines, menuOptions, menuStatus, toManagedQuantity, unitChoices } from '../lib/pos/menu-cost.ts';
 import { menuCostText } from '../lib/text/menu-cost.ts';
 
 const item = (id, unit, price, over = {}) => ({ id, name: `item ${id}`, nameVi: null, code: null, part: 'kitchen', unit, price, contentQuantity: null, contentUnit: null, isActive: true, priceDate: '2026-12-01', ...over });
@@ -52,15 +52,16 @@ const menu = (id, over = {}) => ({ id, posItemId: `p${id}`, code: `M${id}`, name
 const mapping = (productId, type, over = {}) => ({ productId, optionId: null, type, inventoryItemId: null, multiplier: 1, sourceQuantity: null, sourceUnit: null, rows: [], ...over });
 const recipe = (id, productId, lines, over = {}) => ({ id, targetType: 'product', productId, optionId: null, version: 1, note: null, savedAt: '', savedBy: '', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
   lines: lines.map(([inventoryItemId, quantity, unit]) => ({ inventoryItemId, quantity, unit, itemUnit: byId.get(inventoryItemId).unit, itemContentQuantity: byId.get(inventoryItemId).contentQuantity, itemContentUnit: byId.get(inventoryItemId).contentUnit })), ...over });
-const verified = { verifiedAt: '2026-12-26T00:00:00Z' };
+// Verified at today's prices of the fixture.
+const asVerified = row => ({ ...row, verifiedAt: '2026-12-26T00:00:00Z', verifiedUnitCost: 1, lines: row.lines.map(line => ({ ...line, verifiedUnitPrice: byId.get(line.inventoryItemId).price })) });
 const make = over => createMenuCosts({ storage: 'ready', salesFrom: '', salesThrough: '', menus: [], inventory, mappings: [], kegs: [], recipes: [], sales: [], ...over });
 const short = value => [value.status, value.basis, value.level, value.total === null ? null : Math.round(value.total), value.reason];
 
-test('recipe status: registered is not verified, and verified falls back when a price or item is lost', () => {
-  const recipes = [recipe(1, 1, [[2, 100, 'g']]), recipe(2, 2, [[2, 100, 'g']], verified), recipe(3, 3, [[2, 100, 'g'], [4, 1, 'kg']], verified), recipe(4, 4, [[6, 1, 'kg']], verified), recipe(5, 5, [], verified)];
+test('recipe status: registered is not verified, a lost price opens the cost, a lost item opens the recipe', () => {
+  const recipes = [recipe(1, 1, [[2, 100, 'g']]), asVerified(recipe(2, 2, [[2, 100, 'g']])), asVerified(recipe(3, 3, [[2, 100, 'g'], [4, 1, 'kg']])), asVerified(recipe(4, 4, [[6, 1, 'kg']])), asVerified(recipe(5, 5, []))];
   const costs = make({ menus: [1, 2, 3, 4, 5].map(id => menu(id)), recipes });
   assert.deepEqual([1, 2, 3, 4, 5].map(id => short(costs.evaluate(id))), [
-    ['draft', 'cost_recipe', 'estimate', 2500, null], ['verified', 'cost_recipe', 'verified', 2500, null], ['needs_fix', 'cost_recipe', 'partial', null, null],
+    ['draft', 'cost_recipe', 'estimate', 2500, null], ['verified', 'cost_recipe', 'verified', 2500, null], ['verified', 'cost_recipe', 'partial', null, null],
     ['needs_fix', 'cost_recipe', 'partial', null, null], ['none', 'none', 'unavailable', null, 'unmapped']]);
 });
 
@@ -85,7 +86,7 @@ test('a free cocktail, an excluded menu and a manual menu never cost 0', () => {
 test('a set costs its items once; its own recipe and nested sets are not added', () => {
   const kids = [{ productId: 2, name: 'a', quantity: 1 }, { productId: 3, name: 'b', quantity: 2 }];
   const data = { menus: [menu(1, { children: kids }), menu(2), menu(3), menu(4, { children: [{ productId: 1, name: 'set', quantity: 1 }] }), menu(5, { children: [{ productId: null, name: '?', quantity: 1 }, kids[0]] })],
-    mappings: [mapping(1, 'combo'), mapping(4, 'combo'), mapping(5, 'combo')], recipes: [recipe(1, 2, [[2, 100, 'g']], verified), recipe(2, 3, [[3, 1, 'Quả']], verified), recipe(3, 1, [[1, 1, 'Chai']], verified)] };
+    mappings: [mapping(1, 'combo'), mapping(4, 'combo'), mapping(5, 'combo')], recipes: [asVerified(recipe(1, 2, [[2, 100, 'g']])), asVerified(recipe(2, 3, [[3, 1, 'Quả']])), asVerified(recipe(3, 1, [[1, 1, 'Chai']]))] };
   const costs = make(data);
   assert.deepEqual(short(costs.evaluate(4)), ['none', 'combo', 'unavailable', null, 'set_incomplete']);
   assert.deepEqual(short(costs.evaluate(1)), ['verified', 'combo', 'verified', 2500 + 2 * 3000, null]);
@@ -100,8 +101,8 @@ test('options are costed on their own and never added to the menu', () => {
   const costs = make(data);
   assert.equal(costs.evaluate(1).reason, 'option_based'); assert.equal(menuStatus(costs, costs.menuById.get(1)), 'none');
   near(costs.evaluate(1, 'jack').total, 380000 * 45 / 700); near(costs.evaluate(2).total, 25000);
-  const done = make({ ...data, recipes: [{ ...recipe(1, 1, [[1, 45, 'ml']], verified), targetType: 'option', optionId: 'jack' }] });
-  assert.equal(menuStatus(done, done.menuById.get(1)), 'verified'); assert.equal(done.evaluate(1).total, null);
+  const done = make({ ...data, recipes: [{ ...asVerified(recipe(1, 1, [[1, 45, 'ml']])), targetType: 'option', optionId: 'jack' }] });
+  assert.equal(menuStatus(done, done.menuById.get(1)), 'partly_verified', 'the option "ice" has no basis yet'); assert.equal(done.evaluate(1).total, null);
 });
 
 test('Korean and Vietnamese texts have the same keys, and nothing is left untranslated', () => {
@@ -115,4 +116,41 @@ test('separation: cost files never name the deduction writers, and the deduction
     assert.doesNotMatch(read(file), /\.(insert|update|upsert|delete)\(/); assert.doesNotMatch(read(file), /cukcuk\/|inventory-deduction/);
   }
   for (const file of ['lib/sales/inventory-deduction-preview.ts', 'lib/sales/inventory-deduction-unified-preview.ts', 'lib/sales/inventory-deduction-unified-execute.ts', 'lib/pos/mapping-validation.ts', 'app/api/admin/pos/mappings/route.ts', 'app/api/admin/pos/mappings/[id]/recipes/route.ts']) assert.doesNotMatch(read(file), /cost_recipe|menu-cost/);
+});
+
+test('a price change keeps the recipe verified and never shows the new cost as the verified one', () => {
+  const recipes = [{ ...asVerified(recipe(1, 1, [[2, 1, 'kg'], [3, 1, 'Quả']])), verifiedUnitCost: 28000 }];
+  const at = change => make({ menus: [menu(1)], recipes, inventory: inventory.map(row => ({ ...row, ...change[row.id] })) }).evaluate(1);
+  assert.deepEqual(short(at({})), ['verified', 'cost_recipe', 'verified', 28000, null]);
+  const now = at({ 2: { price: 50000 } }); assert.deepEqual(short(now), ['verified', 'cost_recipe', 'current', 53000, null]); assert.equal(now.recipe.verifiedUnitCost, 28000);
+  assert.deepEqual(short(at({ 2: { price: 24000 }, 3: { price: 4000 } })), ['verified', 'cost_recipe', 'current', 28000, null], 'the same sum from other prices');
+  assert.deepEqual(short(at({ 2: { price: null } })), ['verified', 'cost_recipe', 'partial', null, null]);
+  assert.deepEqual(short(at({ 2: { contentQuantity: 1000, contentUnit: 'g' } })), ['needs_fix', 'cost_recipe', 'partial', null, null]);
+});
+
+test('every option counts: one open option keeps a menu from being fully verified', () => {
+  const options = ['a', 'b', 'c'].map(id => ({ id, name: id, group: 'g', price: 1 })), own = asVerified(recipe(9, 1, [[2, 1, 'kg']]));
+  const opt = (id, optionId, ok = true) => ({ ...(ok ? asVerified : row => row)(recipe(id, 1, [[2, 1, 'kg']])), targetType: 'option', optionId });
+  const status = (recipes, mappings = [mapping(1, 'ignore'), mapping(1, 'recipe', { optionId: 'a' })]) => { const costs = make({ menus: [menu(1, { options })], recipes, mappings }); return menuStatus(costs, costs.menuById.get(1)); };
+  assert.equal(status([opt(1, 'a')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b', false), opt(3, 'c')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b'), opt(3, 'c')]), 'verified');
+  assert.equal(status([own]), 'partly_verified'); assert.equal(status([own], [mapping(1, 'recipe')]), 'partly_verified', 'options without any link'); assert.equal(status([own, opt(1, 'a'), opt(2, 'b'), opt(3, 'c')]), 'verified');
+  assert.equal(status([opt(1, 'a'), opt(2, 'b'), opt(3, 'c')], [mapping(1, 'recipe')]), 'partly_verified', 'the menu itself is still open'); assert.equal(status([opt(1, 'a', false)]), 'draft');
+  const costs = make({ menus: [menu(1, { options })], recipes: [own, opt(1, 'a')] }); assert.equal(menuOptions(costs, costs.menuById.get(1)).length, 3); near(costs.evaluate(1).total, 25000);
+});
+
+test('sets give the same answer in every order; nested, circular and unknown items stay open', () => {
+  const child = (productId, quantity = 1) => ({ productId, name: `c${productId}`, quantity });
+  const sets = { 1: [child(6), child(2)], 2: [child(6)], 3: [child(4)], 4: [child(3)], 5: [child(5), child(6)], 7: [child(6), child(6, 2)], 8: [child(6), child(99)], 9: [child(6, 0)], 10: [] };
+  const data = { menus: [menu(6), ...Object.entries(sets).map(([id, children]) => menu(Number(id), { children }))], mappings: Object.keys(sets).map(id => mapping(Number(id), 'combo')), recipes: [asVerified(recipe(1, 6, [[2, 1, 'kg']]))] };
+  const ids = data.menus.map(row => row.id), run = order => { const costs = make(data); for (const id of order) costs.evaluate(id); return Object.fromEntries(ids.map(id => [id, short(costs.evaluate(id))])); };
+  const base = run([]); for (let i = 0; i < ids.length; i++) { const turned = [...ids.slice(i), ...ids.slice(0, i)]; assert.deepEqual(run(turned), base); assert.deepEqual(run(turned.toReversed()), base); }
+  assert.deepEqual(base[2], ['verified', 'combo', 'verified', 25000, null]); assert.deepEqual(base[1], ['draft', 'combo', 'partial', null, 'set_incomplete'], 'a set inside a set'); assert.equal(make(data).evaluate(1).children[1].cost.reason, 'set_nested'); near(make(data).evaluate(1).known, 25000);
+  for (const id of [3, 4, 5, 8, 9, 10]) assert.equal(base[id][3], null, `set ${id}`); near(base[7][3], 75000);
+});
+
+test('unmatched sales are listed and never read as "not sold"', () => {
+  const sale = (kind, posItemId, code, name, amount) => ({ kind, posItemId, code, name, quantity: 1, amount });
+  const costs = make({ menus: [menu(1), menu(2), menu(3), menu(4, { posItemId: null }), menu(5)], sales: [sale('item', 'p1', 'M1', 'menu 1', 100), sale('item', 'old', 'm2', 'x', 200), sale('item', null, null, 'Menu 3', 300), sale('custom', null, null, 'menu 5', 400), sale('unlinked_option', null, 'M5', 'o', 500)] });
+  assert.deepEqual([1, 2, 3, 4, 5].map(id => costs.saleOf(costs.menuById.get(id))), [{ quantity: 1, amount: 100, uncertain: false }, { quantity: 0, amount: 0, uncertain: true }, { quantity: 0, amount: 0, uncertain: true }, { quantity: 0, amount: 0, uncertain: true }, null]);
+  assert.equal(costs.unmatchedSales.reduce((sum, row) => sum + row.amount, 0), 1400);
 });

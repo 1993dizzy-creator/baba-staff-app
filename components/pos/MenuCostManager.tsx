@@ -8,11 +8,11 @@ import { CostValue, StatusBadge, won } from "@/components/pos/MenuCostParts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
-import { createMenuCosts, menuStatus, type CostRecipe, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
+import { createMenuCosts, menuOptions, menuStatus, type CostRecipe, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { menuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
-const STATUSES: MenuStatus[] = ["none", "draft", "needs_fix", "verified", "excluded"];
+const STATUSES: MenuStatus[] = ["none", "draft", "needs_fix", "partly_verified", "verified", "excluded"];
 
 export default function MenuCostManager({ tabs, onDirtyChange }: { tabs: ReactNode; onDirtyChange?: (dirty: boolean) => void }) {
   const { lang } = useLanguage();
@@ -42,6 +42,7 @@ export default function MenuCostManager({ tabs, onDirtyChange }: { tabs: ReactNo
   const costs = useMemo(() => (data ? createMenuCosts(data) : null), [data]);
   const rows = useMemo(() => costs && data ? data.menus.map((menu) => ({
     menu, cost: costs.evaluate(menu.id), status: menuStatus(costs, menu), sale: costs.saleOf(menu),
+    verifiedOptions: menuOptions(costs, menu).filter((row) => row.cost.status === "verified").length,
     text: normalizeVietnameseText([menu.name, menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
   })) : [], [costs, data]);
   const visible = useMemo(() => {
@@ -50,9 +51,12 @@ export default function MenuCostManager({ tabs, onDirtyChange }: { tabs: ReactNo
       (sort === "code" ? 0 : (b.sale?.[sort] ?? 0) - (a.sale?.[sort] ?? 0))
       || (a.menu.code ?? "").localeCompare(b.menu.code ?? "", "en", { numeric: true }) || a.menu.id - b.menu.id);
   }, [rows, search, filter, sort]);
+  // An answer can arrive late: it never replaces a newer version.
   const saveRecipe = (recipe: CostRecipe) => setData((current) => current && {
-    ...current, recipes: [...current.recipes.filter((row) => row.id !== recipe.id), recipe],
+    ...current, recipes: current.recipes.some((row) => row.id === recipe.id && row.version > recipe.version)
+      ? current.recipes : [...current.recipes.filter((row) => row.id !== recipe.id), recipe],
   });
+  const unmatched = costs?.unmatchedSales ?? [];
   const close = useCallback(() => setTarget(null), []);
 
   return (
@@ -85,17 +89,27 @@ export default function MenuCostManager({ tabs, onDirtyChange }: { tabs: ReactNo
                 <option value="amount">{t.sortAmount}</option><option value="quantity">{t.sortQuantity}</option><option value="code">{t.sortCode}</option>
               </select>
             </div>
+            {unmatched.length ? (
+              <details className={styles.unmatched}>
+                <summary>{t.unmatched(won(unmatched.reduce((sum, sale) => sum + sale.amount, 0)))}</summary>
+                <p className={styles.hint}>{t.unmatchedHint}</p>
+                <ul>{unmatched.toSorted((a, b) => b.amount - a.amount).map((sale, index) => (
+                  <li key={index}><span>{[t.saleKind[sale.kind], sale.code, sale.name].filter(Boolean).join(" · ")}</span> {t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount))}</li>
+                ))}</ul>
+              </details>
+            ) : null}
             {visible.length ? (
               <ul className={styles.list}>
-                {visible.map(({ menu, cost, status, sale }) => (
+                {visible.map(({ menu, cost, status, sale, verifiedOptions }) => (
                   <li key={menu.id}>
                     <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })} data-menu={menu.id}>
                       <span className={styles.rowName}>
                         <strong>{menu.name}</strong>
-                        <small>{[menu.category, menu.price > 0 ? `${t.price} ${won(menu.price)}` : menu.options.length ? t.optionPrice : t.free].filter(Boolean).join(" · ")}</small>
+                        <small>{[menu.category, menu.price > 0 ? `${t.price} ${won(menu.price)}` : menu.options.length ? t.optionPrice : t.free, menu.options.length ? t.optionProgress(verifiedOptions, menu.options.length) : null].filter(Boolean).join(" · ")}</small>
                       </span>
-                      <span className={styles.rowSales}>{!data.sales ? "" : sale ? t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount)) : t.noSales}</span>
-                      <span className={styles.rowCost}><CostValue cost={cost} t={t} /></span>
+                      <span className={styles.rowSales}>{!data.sales ? "" : !sale ? t.noSales
+                        : [sale.quantity || sale.amount ? t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount)) : null, sale.uncertain ? t.saleUncertain : null].filter(Boolean).join(" · ")}</span>
+                      <span className={styles.rowCost}><CostValue cost={cost} t={t} caption={menu.options.length ? t.baseCost : undefined} /></span>
                       <StatusBadge status={status} t={t} />
                     </button>
                   </li>

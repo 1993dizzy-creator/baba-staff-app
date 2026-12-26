@@ -2,86 +2,18 @@
 // Synthetic rows only; never a production DB.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import test, { after, before } from 'node:test';
-import pg from 'pg';
-import { load } from './helpers/extra-work-notification-fixture.mjs';
-import { startPushCluster } from './helpers/push-native-pg.mjs';
+import { buildMenuSales } from '../lib/sales/menu-sales.ts';
+import { MIGRATION, PROTECTED, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
 
-pg.types.setTypeParser(1082, value => value); pg.types.setTypeParser(20, Number);
-const MIGRATION = readFileSync('supabase/migrations/20261226160234_pos_cost_recipes.sql', 'utf8');
-// The columns this feature reads, with production types, plus the tables that must never change.
-const BASE = `
-  create table users(id bigint primary key, username text, name text, role text, is_active boolean not null);
-  create table inventory(id bigint primary key, item_name text not null, item_name_vi text, code text, part text not null, unit text not null, quantity numeric not null default 5,
-    purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true);
-  create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
-  create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
-  create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
-    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz);
-  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, source_quantity numeric, source_unit text, is_active boolean not null default true);
-  create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
-  create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
-  create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null,
-    ref_detail_type integer default 1, is_option boolean not null default false, is_canceled boolean not null default false, is_excluded boolean not null default false, payment_status integer default 3, raw_json jsonb not null default '{}');
-  create table inventory_logs(id bigint, item_id bigint); create table inventory_keg_sessions(id bigint, inventory_item_id bigint); create table pos_inventory_deductions(id bigint, mapping_id bigint);
-  insert into users values(1,'own','Owner','owner',true),(2,'lead','Leader','leader',true),(3,'st','Staff','staff',true),(4,'old','Old','manager',false);
-  insert into inventory(id,item_name,code,part,unit,purchase_price,package_content_quantity,package_content_unit,is_active) values
-    (1,'진','Y1','bar','Chai',380000,700,'ml',true),(2,'밀가루',null,'kitchen','Kg',25000,null,null,true),(3,'파슬리',null,'kitchen','Kg',null,null,null,true),(4,'파슬리',null,'kitchen','Gói',90000,220,'g',true),(5,'구형',null,'kitchen','Kg',1000,null,null,false),(6,'생맥주','L3','hall','Keg',2350000,20000,'ml',true);
-  insert into inventory_price_logs(item_id,new_price,business_date,changed_at) values(1,350000,'2026-10-01','2026-10-01'),(1,380000,'2026-12-01','2026-12-01'),(2,20000,'2026-12-02','2026-12-02');
-  insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000}]}]}'),
-    (3,'p3','CB1','Set',690000,'{"Children":[{"Id":"p1","Code":"A1","Name":"Pizza","Quantity":1}]}'),(4,'p4','L3','Sapporo',70000,'{}');
-  insert into pos_item_mappings(id,pos_product_id,target_type,pos_option_id,mapping_type,inventory_item_id) values(1,1,'product',null,'recipe',null),(2,2,'product',null,'ignore',null),(3,2,'option','jack','direct',1),(4,3,'product',null,'combo',null),(5,4,'product',null,'manual',null);
-  insert into pos_item_mapping_recipes values(1,1,2,0.2,null,null,true);
-  insert into inventory_keg_tracking_mappings values(1,'product',4,6,330,'ml',true);
-  insert into pos_sales_receipts(id,payment_status,is_canceled,business_date) values(1,3,false,'2026-12-26'),(2,3,true,'2026-12-26'),(3,1,false,'2026-12-26'),(4,3,false,'2026-11-26'),(5,3,false,'2026-11-27');`;
-const PROTECTED = ['inventory', 'inventory_logs', 'inventory_price_logs', 'inventory_keg_sessions', 'inventory_keg_tracking_mappings', 'pos_item_mappings', 'pos_item_mapping_recipes', 'pos_inventory_deductions', 'pos_products', 'pos_sales_receipts', 'pos_sales_receipt_lines', 'users'];
-
-let cluster, admin, service, actor = { id: 1, role: 'owner' }, calls = [], listRoute, recipeRoute, loader;
-// Just enough of PostgREST for these routes, on the service_role connection.
-function from(table) {
-  const where = [], params = []; let columns = '*', order = '', limit = '', single = false;
-  const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); return api; };
-  const api = {
-    select(list) {
-      const [own, embedded] = list.replace(/\s+/g, '').split(/,(?=\w+:\w+\()/);
-      const names = text => text.split(',').map(part => { const [alias, name] = part.split(':'); return name ? `${name} as "${alias}"` : alias; }).join(',');
-      columns = names(own);
-      if (embedded) { const [, alias, child, inner] = embedded.match(/^(\w+):(\w+)\((.*)\)$/); columns += `,(select coalesce(json_agg(c),'[]') from (select ${names(inner)} from ${child} where version_id=${table}.id) c) as "${alias}"`; }
-      return api;
-    },
-    eq: (key, value) => add(`${key}=?`, value), in: (key, value) => add(`${key}=any(?)`, value), is: key => { where.push(`${key} is null`); return api; }, not: key => { where.push(`${key} is not null`); return api; },
-    order: (key, options) => { order = ` order by ${key}${options?.ascending === false ? ' desc' : ''}`; return api; }, limit: n => { limit = ` limit ${n}`; return api; }, range: (a, b) => { limit = ` limit ${b - a + 1} offset ${a}`; return api; },
-    maybeSingle: () => { single = true; return api; },
-    then: (done, bad) => { calls.push(table); return service.query(`select ${columns} from ${table}${where.length ? ' where ' + where.join(' and ') : ''}${order}${limit}`, params)
-      .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad); },
-  };
-  return api;
-}
-async function rpc(name, args, on = service) {
-  calls.push(name); const keys = Object.keys(args);
-  try { return { data: (await on.query(`select public.${name}(${keys.map((key, i) => `${key}=>$${i + 1}`)}) r`, keys.map(key => Array.isArray(args[key]) ? JSON.stringify(args[key]) : args[key]))).rows[0].r, error: null }; }
-  catch (error) { return { data: null, error: error.code === '42883' ? { code: 'PGRST202', message: `Could not find the function public.${name}(${keys}) in the schema cache` } : { code: error.code, message: error.message } }; }
-}
-const body = async response => ({ http: response.status, ...await response.json() });
-const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));
+let cluster, admin, hooks, rpc, listRoute, recipeRoute, loader, snapshot;
+before(async () => { ({ cluster, admin, hooks, rpc, listRoute, recipeRoute, loader, snapshot } = await costRecipeFixture()); });
+after(() => cluster?.stop());
 const L = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
 const save = (productId, lines, over = {}) => post(listRoute, { productId, optionId: null, expectedVersion: 0, requestId: randomUUID(), note: '', lines, ...over });
-const verify = (recipe, shownCost, over = {}) => post(recipeRoute, { expectedVersion: recipe.version, shownCost, confirmed: true, ...over }, { recipeId: String(recipe.id) });
-const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
-
-before(async () => {
-  cluster = await startPushCluster('cost-recipe', { bare: true }); admin = cluster.admin;
-  // Supabase's default privileges: every new table and function is open to these roles unless revoked.
-  await admin.query(`create role anon; create role authenticated; create role service_role bypassrls;
-    alter default privileges in schema public grant all on tables to anon, authenticated, service_role; alter default privileges in schema public grant execute on functions to anon, authenticated, service_role; ${BASE}`);
-  service = await cluster.connect('service_role');
-  const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: { from, rpc } }],
-    ['@/lib/auth/server-auth', { requireRole: async roles => !actor ? { ok: false, status: 401, code: 'RELOGIN_REQUIRED' } : roles.includes(actor.role) ? { ok: true, actor } : { ok: false, status: 403, code: 'FORBIDDEN' } }]]);
-  const cache = new Map();
-  listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
-});
-after(() => cluster?.stop());
+// What a person sees: the prices of this moment, unless the test says otherwise.
+const verify = async (recipe, shownCost, over = {}) => { const prices = (await admin.query('select id, purchase_price::float8 price from inventory where id = any($1)', [recipe.lines?.map(line => line.inventoryItemId) ?? []])).rows;
+  return post(recipeRoute, { expectedVersion: recipe.version, shownCost, shownPrices: prices.map(row => [row.id, row.price]), confirmed: true, ...over }, { recipeId: String(recipe.id) }); };
 
 test('without the migration: the screen data loads as estimates, saving is refused, nothing breaks', async () => {
   const loaded = await body(await listRoute.GET());
@@ -97,8 +29,8 @@ test('the migration changes nothing that exists and opens nothing to the browser
   assert.deepEqual((await admin.query(catalog, [PROTECTED])).rows, before); assert.deepEqual(await snapshot(), old);
   const rights = (await admin.query(`select r, t, has_table_privilege(r,t,'select') s, has_table_privilege(r,t,'insert,update,delete,truncate') w from unnest(array['anon','authenticated','service_role']) r, unnest(array['pos_cost_recipes','pos_cost_recipe_versions','pos_cost_recipe_lines']) t`)).rows;
   assert.ok(rights.every(row => !row.w && row.s === (row.r === 'service_role')));
-  const run = (await admin.query(`select r, has_function_privilege(r,p.oid,'execute') x from pg_proc p, unnest(array['anon','authenticated','service_role']) r where proname like 'pos_%cost%'`)).rows;
-  assert.equal(run.length, 9); assert.ok(run.every(row => row.x === (row.r === 'service_role')));
+  const run = (await admin.query(`select r, p.proname f, has_function_privilege(r,p.oid,'execute') x from pg_proc p, unnest(array['anon','authenticated','service_role']) r where proname like 'pos_%cost%'`)).rows;
+  assert.equal(run.length, 12); assert.ok(run.every(row => row.x === (row.r === 'service_role' && !row.f.includes('_json_'))));
 });
 
 test('draft, verification, edit and version conflict', async () => {
@@ -110,7 +42,7 @@ test('draft, verification, edit and version conflict', async () => {
   assert.equal((await verify(first.recipe, cost + 5)).code, 'COST_CHANGED');
   const done = await verify(first.recipe, cost);
   assert.equal(done.recipe.verifiedBy, 'Owner'); assert.ok(Math.abs(done.recipe.verifiedUnitCost - cost) < 0.001);
-  assert.equal((await verify(first.recipe, cost)).recipe.verifiedAt, done.recipe.verifiedAt, 'a repeated verification keeps the first one');
+  assert.equal(Date.parse((await verify(first.recipe, cost)).recipe.verifiedAt), Date.parse(done.recipe.verifiedAt), 'a repeated verification keeps the first one');
   assert.equal((await save(1, [L(2, 150, 'g'), L(1, 12.5, 'ml')], { note: 'standard', expectedVersion: 1 })).status, 'unchanged');
   const edited = await save(1, [L(2, 160, 'g')], { expectedVersion: 1 });
   assert.equal(edited.recipe.version, 2); assert.equal(edited.recipe.verifiedAt, null, 'an edit needs a new verification');
@@ -133,7 +65,7 @@ test('repeated, simultaneous and failed saves', async () => {
   const race = await Promise.all(others.map((client, i) => rpc('pos_save_cost_recipe_v1', args(randomUUID(), 300 + i), client)));
   assert.deepEqual(race.map(r => r.data.status).toSorted(), ['conflict', 'conflict', 'conflict', 'saved']);
   const same = randomUUID(), twice = await Promise.all(others.slice(0, 2).map(client => rpc('pos_save_cost_recipe_v1', { ...args(same, 330), p_expected_version: 1 }, client)));
-  assert.deepEqual(twice.map(r => [r.data.status, r.data.version]), [['saved', 2], ['saved', 2]]);
+  assert.deepEqual(twice.map(r => [r.data.status, r.data.recipe.version]), [['saved', 2], ['saved', 2]]);
   const count = async () => (await admin.query('select (select count(*) from pos_cost_recipes) a, (select count(*) from pos_cost_recipe_versions) b, (select count(*) from pos_cost_recipe_lines) c')).rows[0];
   const now = await count();
   const failed = await rpc('pos_save_cost_recipe_v1', { ...args(randomUUID(), 1), p_expected_version: 2, p_lines: [L(6, 1, 'ml'), L(999, 1, 'g')] });
@@ -147,11 +79,11 @@ test('invalid input, wrong targets and roles', async () => {
   }
   assert.equal((await save(3, [L(2, 1, 'g')])).code, 'COST_RECIPE_SET'); assert.equal((await save(77, [L(2, 1, 'g')])).code, 'COST_RECIPE_INVALID');
   for (const [who, http] of [[null, 401], [{ id: 3, role: 'staff' }, 403]]) {
-    actor = who; assert.equal((await listRoute.GET()).status, http); assert.equal((await save(1, [L(2, 1, 'g')])).http, http); assert.equal((await verify({ id: 1, version: 1 }, 1)).http, http);
+    hooks.actor = who; assert.equal((await listRoute.GET()).status, http); assert.equal((await save(1, [L(2, 1, 'g')])).http, http); assert.equal((await verify({ id: 1, version: 1 }, 1)).http, http);
   }
   // A session that still says "leader" while the account is staff or inactive: the database decides.
-  for (const id of [3, 4]) { actor = { id, role: 'leader' }; assert.equal((await save(1, [L(2, 1, 'g')], { expectedVersion: 3 })).http, 403); }
-  actor = { id: 1, role: 'owner' };
+  for (const id of [3, 4]) { hooks.actor = { id, role: 'leader' }; assert.equal((await save(1, [L(2, 1, 'g')], { expectedVersion: 3 })).http, 403); }
+  hooks.actor = { id: 1, role: 'owner' };
   const nan = await rpc('pos_save_cost_recipe_v1', { p_target_type: 'product', p_pos_product_id: 1, p_pos_option_id: '', p_expected_version: 3, p_request_id: randomUUID(), p_lines: [L(2, 'NaN', 'g')], p_note: '', p_actor_user_id: 1 });
   assert.equal(nan.error.code, '23514');
 });
@@ -159,7 +91,7 @@ test('invalid input, wrong targets and roles', async () => {
 test('missing price, inactive item and a changed package block verification; saving again confirms the new package', async () => {
   const bad = await save(1, [L(2, 1, 'g'), L(3, 1, 'g'), L(5, 1, 'g')], { expectedVersion: 3 });
   assert.equal(bad.recipe.version, 4, 'an unfinished recipe can be saved'); assert.equal((await verify(bad.recipe, 25)).code, 'COST_RECIPE_INCOMPLETE');
-  assert.equal((await rpc('pos_verify_cost_recipe_v1', { p_recipe_id: bad.recipe.id, p_expected_version: 4, p_unit_cost: 25, p_actor_user_id: 1 })).data.status, 'incomplete');
+  assert.equal((await rpc('pos_verify_cost_recipe_v1', { p_recipe_id: bad.recipe.id, p_expected_version: 4, p_lines: [{ inventoryItemId: 2, unitPrice: 25000, managedQuantity: 0.001 }], p_actor_user_id: 1 })).data.status, 'incomplete');
   const ok = await save(1, [L(1, 50, 'ml')], { expectedVersion: 4 });
   await admin.query('update inventory set package_content_quantity=750 where id=1');
   assert.equal((await verify(ok.recipe, 380000 * 50 / 750)).code, 'COST_RECIPE_INCOMPLETE');
@@ -175,12 +107,84 @@ test('screen data: sales rules, price dates, a fixed number of reads', async () 
     (1,'a',null,$1,'p2',2,0,1,false,false,false,3,'{}'),(1,'b','a',$1,'opt',2,340000,2,true,false,false,3,'{}'),(1,'c',null,$1,'child',1,10000,3,false,false,false,3,'{"ParentID":"a"}'),
     (1,'d',null,$1,'p1',1,250000,1,false,false,false,3,'{}'),(1,'e',null,$1,'p1',1,250000,1,false,true,false,3,'{}'),(1,'f',null,$1,'p1',1,250000,1,false,false,true,3,'{}'),(1,'g',null,$1,'p1',1,250000,1,false,false,false,1,'{}'),
     (2,'h',null,$1,'p1',1,250000,1,false,false,false,3,'{}'),(3,'i',null,$1,'p1',1,250000,1,false,false,false,3,'{}'),(4,'j',null,'2026-11-26','p1',9,1,1,false,false,false,3,'{}'),(5,'k',null,'2026-11-27','p1',1,1000,1,false,false,false,3,'{}')`, [day]);
-  calls = [];
+  hooks.calls = [];
   const data = await loader.loadMenuCostData(new Date('2026-12-26T19:00:00Z')); // 02:00 on the 27th still belongs to the 26th
   assert.deepEqual([data.salesFrom, data.salesThrough, data.storage], ['2026-11-27', day, 'ready']);
-  assert.deepEqual(data.sales.toSorted((a, b) => a.posItemId.localeCompare(b.posItemId)), [{ posItemId: 'p1', quantity: 2, amount: 251000 }, { posItemId: 'p2', quantity: 2, amount: 350000 }]);
+  assert.deepEqual(data.sales.toSorted((a, b) => a.posItemId.localeCompare(b.posItemId)), [{ kind: 'item', posItemId: 'p1', code: null, name: null, quantity: 2, amount: 251000 }, { kind: 'item', posItemId: 'p2', code: null, name: null, quantity: 2, amount: 350000 }]);
   assert.deepEqual([1, 2].map(id => data.inventory.find(row => row.id === id).priceDate), ['2026-12-01', null], 'the date belongs to the current price only');
   assert.equal(data.recipes.length, 3); assert.equal(typeof data.recipes[0].lines[0].quantity, 'number');
-  assert.deepEqual(calls.toSorted(), ['inventory', 'inventory_keg_tracking_mappings', 'pos_item_mapping_recipes', 'pos_item_mappings', 'pos_menu_cost_context_v1', 'pos_products']);
+  assert.deepEqual(hooks.calls.toSorted(), ['inventory', 'inventory_keg_tracking_mappings', 'pos_item_mapping_recipes', 'pos_item_mappings', 'pos_menu_cost_context_v1', 'pos_products']);
   assert.deepEqual(data.menus.find(row => row.id === 3).children, [{ productId: 1, name: 'Pizza', quantity: 1 }]); assert.equal(data.menus.find(row => row.id === 2).options[0].price, 170000);
+});
+
+const clear = () => admin.query(`truncate pos_cost_recipes, pos_cost_recipe_versions, pos_cost_recipe_lines; update inventory set purchase_price=380000, package_content_quantity=700, is_active=true where id=1`);
+
+test('verification keeps the recipe, its cost then and the basis; a later price changes only the current cost', async () => {
+  await clear(); await admin.query('update inventory set purchase_price=100 where id=2');
+  const { recipe } = await save(1, [L(2, 1, 'kg')]), done = await verify(recipe, 100);
+  assert.equal(done.status, 'verified'); assert.equal(done.recipe.verifiedUnitCost, 100);
+  await admin.query('update inventory set purchase_price=200 where id=2');
+  const again = await verify(recipe, 200);
+  assert.deepEqual([again.status, again.recipe.verifiedUnitCost], ['already_verified', 100], 'the first record is not rewritten');
+  const current = (await loader.loadMenuCostData()).recipes.find(row => row.id === recipe.id);
+  assert.ok(current.verifiedAt); const { verifiedUnitPrice, verifiedManagedQuantity, verifiedCost } = current.lines[0];
+  assert.deepEqual([current.verifiedUnitCost, verifiedUnitPrice, verifiedManagedQuantity, verifiedCost], [100, 100, 1, 100]);
+  const { versions } = await body(await recipeRoute.GET(new Request('http://x'), { params: Promise.resolve({ recipeId: String(recipe.id) }) }));
+  assert.deepEqual([versions[0].lines[0].verifiedUnitPrice, versions[0].lines[0].verifiedCost], [100, 100]);
+});
+
+test('a price, unit, package, item state or version changed between the read and the verification is never recorded', async () => {
+  for (const [change, undo, code] of [['purchase_price=390000', 'purchase_price=380000', 'COST_CHANGED'], ['purchase_price=380000.0001', 'purchase_price=380000', 'COST_CHANGED'], ['purchase_price=null', 'purchase_price=380000', 'COST_RECIPE_INCOMPLETE'],
+    ['package_content_quantity=750', 'package_content_quantity=700', 'COST_RECIPE_INCOMPLETE'], ["unit='Lon'", "unit='Chai'", 'COST_RECIPE_INCOMPLETE'], ['is_active=false', 'is_active=true', 'COST_RECIPE_INCOMPLETE']]) {
+    await clear(); const { recipe } = await save(1, [L(1, 70, 'ml')]);
+    hooks.beforeRpc = name => name.includes('verify') && admin.query(`update inventory set ${change} where id=1`);
+    try { assert.equal((await verify(recipe, 38000)).code, code, change); } finally { hooks.beforeRpc = null; await admin.query(`update inventory set ${undo} where id=1`); }
+    assert.equal((await admin.query('select count(*) from pos_cost_recipe_versions where verified_at is not null or verified_unit_cost is not null')).rows[0].count, 0);
+  }
+  await clear(); await admin.query('update inventory set purchase_price=190000 where id=4'); const { recipe } = await save(1, [L(1, 1, 'Chai'), L(6, 1, 'Keg')]);
+  const shownPrices = [[1, 380000], [6, 2350000]]; await admin.query('update inventory set purchase_price=purchase_price + case id when 1 then 1000 else -1000 end where id in (1,6)');
+  assert.equal((await verify(recipe, 2730000, { shownPrices })).code, 'COST_CHANGED', 'two changes that cancel out are still other prices'); await admin.query('update inventory set purchase_price=2350000 where id=6'); await admin.query('update inventory set purchase_price=380000 where id=1');
+  hooks.beforeRpc = async name => { if (name.includes('verify')) { hooks.beforeRpc = null; await save(1, [L(1, 2, 'Chai')], { expectedVersion: 1 }); } };
+  assert.equal((await verify(recipe, 2730000)).code, 'COST_RECIPE_CONFLICT');
+});
+
+test('an answer always carries the version of its own request', async () => {
+  await clear(); const requestId = randomUUID(), mine = [L(1, 45, 'ml')];
+  // Another user saves after this commit and before the route answers.
+  hooks.afterRpc = async name => { if (name.includes('save')) { hooks.afterRpc = null; hooks.actor = { id: 2, role: 'leader' }; const other = await save(1, [L(1, 60, 'ml')], { expectedVersion: 1 }); hooks.actor = { id: 1, role: 'owner' }; assert.equal(other.recipe.version, 2); } };
+  const first = await save(1, mine, { requestId }); assert.deepEqual([first.recipe.version, first.recipe.savedBy, first.recipe.lines[0].quantity], [1, 'Owner', 45]);
+  const again = await save(1, mine, { requestId }); assert.deepEqual([again.status, again.recipe.version, again.recipe.lines[0].quantity, again.currentVersion], ['saved', 1, 45, 2]);
+  assert.equal((await save(1, mine, { requestId, expectedVersion: 1 })).code, 'COST_RECIPE_INVALID'); hooks.actor = { id: 2, role: 'leader' }; assert.equal((await save(1, mine, { requestId })).code, 'COST_RECIPE_INVALID', "another person's request id"); hooks.actor = { id: 1, role: 'owner' };
+  const second = (await loader.loadRecipeVersions(first.recipe.id, 1))[0];
+  hooks.afterRpc = async name => { if (name.includes('verify')) { hooks.afterRpc = null; await save(1, mine, { expectedVersion: 2 }); } };
+  const done = await verify(second, 380000 * 60 / 700); assert.deepEqual([done.status, done.recipe.version, Boolean(done.recipe.verifiedAt)], ['verified', 2, true]);
+  assert.equal((await verify(second, 380000 * 60 / 700)).code, 'COST_RECIPE_CONFLICT', 'a repeated verification of a replaced version');
+  assert.deepEqual((await loader.loadRecipeVersions(first.recipe.id)).map(v => [v.version, Boolean(v.verifiedAt)]), [[3, false], [2, true], [1, false]]);
+});
+
+test('sales equal buildMenuSales on the same lines, and every amount is accounted for', async () => {
+  let seed = 7; const pick = list => list[(seed = (seed * 48271) % 2147483647) % list.length];
+  await admin.query('truncate pos_sales_receipt_lines, pos_sales_receipts');
+  const receipts = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, ref_no: null, ref_date: null, business_date: '2026-12-20', payment_status: pick([3, 3, 3, 3, 1, 4, 5]), is_canceled: pick([false, false, false, true]) }));
+  const lines = []; let id = 0;
+  for (const { id: receipt_id } of receipts) for (let n = 0; n < 9; n++) {
+    const parent = `r${pick([0, 1, 2, 3, 99])}`, custom = pick([true, false, false, false]);
+    lines.push({ id: ++id, receipt_id, ref_detail_id: `r${n}`, business_date: '2026-12-20', payment_status: pick([3, 3, 3, 3, 3, 2, 4]), is_canceled: pick([false, false, false, false, true]), is_excluded: pick([false, false, false, false, true]),
+      parent_ref_detail_id: pick([null, null, null, '', ' ', parent]), item_id: custom ? pick([null, '', ' ']) : pick(['p1', 'p2', 'gone', null, '']), item_code: custom ? null : pick(['A1', 'X9', null, '']), item_name: pick(['Pizza', 'Món lạ', null]),
+      quantity: pick([1, 2, 0.5]), final_amount: pick([0, 1000, 25000.5, 70000]), is_option: custom ? false : pick([false, false, false, true]), ref_detail_type: custom ? 3 : pick([1, 1, 1, 2, 3, null]), inventory_item_type: custom ? 9 : pick([1, 9, null]),
+      mapping_status: pick(['unmapped', 'mapped', 'mapped', 'option']), raw_json: pick([{}, {}, {}, {}, { ParentID: parent }, { ParentID: ` ${parent} ` }, { ParentID: '' }, { ParentID: ' ' }, { ParentID: null }, { ParentID: 0 }, { ParentID: 5 }, { ParentID: false }, { InventoryItemAdditionID: 'a' }, { InventoryItemAdditionID: '' }, { AdditionId: 'a' }, { OptionID: 0 }, { additionId: ' ' }]) });
+  }
+  for (const [table, rows] of [['pos_sales_receipts', receipts.map(({ id: key, business_date, payment_status, is_canceled }) => ({ id: key, business_date, payment_status, is_canceled }))], ['pos_sales_receipt_lines', lines]]) {
+    const columns = Object.keys(rows[0]).join(','); await admin.query(`insert into ${table}(${columns}) overriding system value select ${columns} from jsonb_populate_recordset(null::${table}, $1)`, [JSON.stringify(rows)]);
+  }
+  const expected = buildMenuSales(receipts, lines, [], []), sales = (await rpc('pos_menu_cost_context_v1', { p_from: '2026-11-27', p_through: '2026-12-26' })).data.sales;
+  const sum = (rows, key) => Math.round(rows.reduce((total, row) => total + Number(row[key]), 0) * 100) / 100, of = kind => sales.filter(row => row.kind === kind);
+  const shape = rows => rows.map(row => [row.id, sum([row], 'quantity'), sum([row], 'amount')]).toSorted((a, b) => a[0].localeCompare(b[0]));
+  const eligible = expected.items.length > 5 && expected.unlinkedOptionCount > 10 && expected.items.some(row => row.isCustom && row.optionAmount > 0); assert.ok(eligible, 'the data covers the rules');
+  // Lines with a POS id: one by one. Without one: by code and name.
+  assert.deepEqual(shape(of('item').filter(row => row.posItemId).map(row => ({ ...row, id: row.posItemId }))), shape(expected.items.filter(row => row.key.startsWith('item:')).map(row => ({ ...row, id: row.itemId }))));
+  assert.deepEqual([sum(of('item'), 'quantity'), sum(of('item'), 'amount')], [sum(expected.items.filter(row => !row.isCustom), 'quantity'), sum(expected.items.filter(row => !row.isCustom), 'amount')]);
+  assert.deepEqual([sum(of('custom'), 'quantity'), sum(of('custom'), 'amount')], [sum(expected.items.filter(row => row.isCustom), 'quantity'), sum(expected.items.filter(row => row.isCustom), 'amount')]);
+  assert.equal(sum(of('unlinked_option'), 'amount'), Math.round(expected.unlinkedOptionAmount * 100) / 100);
+  assert.equal(sum(sales, 'amount'), Math.round((expected.totalItemAmount + expected.unlinkedOptionAmount) * 100) / 100);
 });

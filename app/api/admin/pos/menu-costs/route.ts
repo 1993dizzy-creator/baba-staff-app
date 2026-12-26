@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
-import { evaluateLines, isUnitChoice } from "@/lib/pos/menu-cost";
-import { loadCostItems, loadMenuCostData, loadRecipeVersions, optionExists } from "@/lib/pos/menu-cost-server";
+import { evaluateLines, isUnitChoice, type CostRecipe } from "@/lib/pos/menu-cost";
+import { loadCostItems, loadMenuCostData, optionExists } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -72,11 +72,12 @@ export async function POST(req: Request) {
       if (code.startsWith("22") || code.startsWith("23")) return fail("COST_RECIPE_INVALID", 400);
       throw error;
     }
-    const result = data as { status: string; recipeId?: number; version?: number };
+    const result = data as { status: string; recipe: CostRecipe; currentVersion: number };
     if (result.status === "conflict") return fail("COST_RECIPE_CONFLICT", 409);
     if (result.status === "combo_target") return fail("COST_RECIPE_SET", 409);
-    const [recipe] = await loadRecipeVersions(Number(result.recipeId), 1);
-    return NextResponse.json({ ok: true, status: result.status, recipe });
+    // The version this request saved, as the database returned it in the same transaction. Reading "the
+    // latest" here could hand out someone else's version as the result of this save.
+    return NextResponse.json({ ok: true, status: result.status, recipe: result.recipe, currentVersion: result.currentVersion });
   } catch (error) {
     console.error("[POS_COST_RECIPE_SAVE_ERROR]", error);
     return fail("COST_SAVE_FAILED", 500);

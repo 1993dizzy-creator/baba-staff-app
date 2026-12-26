@@ -1,7 +1,7 @@
 import "server-only";
 
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
-import type { CostRecipe, DeductionMapping, MenuCostData } from "@/lib/pos/menu-cost";
+import type { CostRecipe, DeductionMapping, MenuCostData, SaleRow } from "@/lib/pos/menu-cost";
 import {
   extractProductChildren,
   extractProductOptions,
@@ -29,7 +29,7 @@ async function readAll<T>(page: (from: number, to: number) => Page): Promise<T[]
 }
 
 type Context = {
-  sales: Array<{ posItemId: string; quantity: number | string; amount: number | string }>;
+  sales: Array<Omit<SaleRow, "quantity" | "amount"> & { quantity: number | string; amount: number | string }>;
   priceDates: Array<[number, string | null]>;
   recipes: CostRecipe[];
 };
@@ -121,13 +121,14 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       quantity: Number(keg.quantity_per_pos_unit), unit: keg.unit || "ml",
     })),
     recipes: context?.recipes ?? [],
-    sales: context ? context.sales.map((sale) => ({ posItemId: sale.posItemId, quantity: Number(sale.quantity), amount: Number(sale.amount) })) : null,
+    sales: context ? context.sales.map((sale) => ({ ...sale, quantity: Number(sale.quantity), amount: Number(sale.amount) })) : null,
   };
 }
 
 const VERSION_COLUMNS = `version, note, savedAt:saved_at, savedBy:saved_by_name, verifiedAt:verified_at, verifiedBy:verified_by_name,
   verifiedUnitCost:verified_unit_cost, lines:pos_cost_recipe_lines(position, inventoryItemId:inventory_item_id, quantity, unit,
-  itemName:item_name, itemUnit:item_unit, itemContentQuantity:item_content_quantity, itemContentUnit:item_content_unit)`;
+  itemName:item_name, itemUnit:item_unit, itemContentQuantity:item_content_quantity, itemContentUnit:item_content_unit, verifiedUnitPrice:verified_unit_price,
+  verifiedManagedQuantity:verified_managed_quantity, verifiedCost:verified_cost)`;
 type VersionRow = Omit<CostRecipe, "id" | "targetType" | "productId" | "optionId" | "lines"> & {
   lines: Array<CostRecipe["lines"][number] & { position: number }>;
 };
@@ -148,6 +149,8 @@ export async function loadRecipeVersions(recipeId: number, limit = 20): Promise<
     verifiedUnitCost: nullableNumber(row.verifiedUnitCost),
     lines: row.lines.toSorted((a, b) => a.position - b.position).map((line) => ({
       ...line, inventoryItemId: Number(line.inventoryItemId), quantity: Number(line.quantity), itemContentQuantity: nullableNumber(line.itemContentQuantity),
+      verifiedUnitPrice: nullableNumber(line.verifiedUnitPrice), verifiedManagedQuantity: nullableNumber(line.verifiedManagedQuantity),
+      verifiedCost: nullableNumber(line.verifiedCost),
     })),
   }));
 }
