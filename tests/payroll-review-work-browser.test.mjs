@@ -562,3 +562,37 @@ test("a settled review leaves the banner and filter together, and neither shows 
     assert.match(await filter.textContent(), /1$/);
   });
 });
+
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: employees outside a started batch show their real problems, stay unpayable, and an unregistered TNCN alone stays out`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner }) => {
+      const inBatch = (row, payment = null) => ({ ...row, batchId: 8, batchStatus: "paying", payment: payment && { user_id: row.userId, payment_status: payment, actual_paid_amount: payment === "paid" ? 1000 : null } });
+      const absent = { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] };
+      const rows = [inBatch(employee(41, "Batch Member"), "unpaid"), inBatch(employee(42, "Paid Member", absent), "paid"),
+        inBatch(employee(43, "Late Joiner", absent)), inBatch(taxed(44, "Late Tax", "TAX_PROFILE_REQUIRES_REVIEW")), inBatch(employee(45, "Late Unregistered", { tax: unregistered }))];
+      await request(0, overviewUrl());
+      await reply(0, snapshot(rows, month, { paymentBatch: { id: 8, status: "paying", target_employee_count: 2, paid_employee_count: 1 } }));
+      await banner.waitFor();
+      const filter = page.getByRole("group", { name: ko ? "직원 필터" : "Lọc nhân viên" }).getByRole("button").nth(1);
+      assert.match(await banner.locator(".title").textContent(), ko ? /2명/ : /2 người/);
+      assert.match(await filter.textContent(), /[^\d]2$/);
+      await banner.locator("button[aria-expanded]").click();
+      assert.deepEqual(await banner.locator("li[data-work-detail=item] strong").allTextContents(), ["Late Joiner", "Late Tax"]);
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+        await page.screenshot({ path: `.local/payroll-review-work/outside-${lang}-${width}.png` });
+      }
+      await filter.click();
+      assert.deepEqual(await page.locator('[id^="payroll-review-"]').evaluateAll(nodes => nodes.map(node => node.id).filter(id => /-\d+$/.test(id) && !id.includes("more")).sort()), ["payroll-review-43", "payroll-review-44"]);
+      await banner.getByRole("button", { name: /Late Joiner/ }).click();
+      await page.waitForFunction(() => document.activeElement.id === "payroll-review-43");
+      assert.equal(await filter.getAttribute("aria-pressed"), "true");
+      const pay = page.locator("article").filter({ has: page.locator("#payroll-review-43") }).getByRole("button", { name: ko ? /지급/ : /trả/ });
+      assert.ok(await pay.count() >= 1);
+      for (const button of await pay.all()) if (!(await button.getAttribute("aria-expanded"))) assert.equal(await button.isDisabled(), true);
+      assert.equal(await count(), 1, "no extra request");
+    }, lang);
+  });
+}

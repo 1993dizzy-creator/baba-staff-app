@@ -30,7 +30,7 @@ type ReviewOverview = {
   } | null;
 };
 /**
- * Employees still open for payment, the only ones who can need a review.
+ * Employees not paid yet, the only ones who can need a review, whether or not a started batch includes them.
  * null: the payment batch or an employee's payment state is incomplete or contradictory, so nobody can be counted.
  */
 function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOverview): ReviewWorkEmployee[] | null {
@@ -54,10 +54,12 @@ function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOvervie
       (employee.payment !== null && (!["unpaid", "paid"].includes(employee.payment?.payment_status) ||
         employee.payment.user_id !== employee.userId))) return null;
     const paymentStatus = employee.payment?.payment_status ?? null;
-    if (paymentBatch && paymentStatus && employee.batchId !== paymentBatch.id) return null;
+    // The Overview gives everyone the month's batch ID; only batch members have a payment.
+    if (paymentBatch && employee.batchId !== paymentBatch.id && (paymentStatus || employee.batchId != null)) return null;
     if (payments.has(employee.userId) && payments.get(employee.userId) !== paymentStatus) return null;
     payments.set(employee.userId, paymentStatus);
-    if (paymentStatus === "paid" || (paymentBatch && paymentStatus === null)) continue;
+    // Someone the started batch does not include still has work to review; whether they can be paid is decided elsewhere.
+    if (paymentStatus === "paid") continue;
     if (!["requires_review", "calculated", "not_applicable"].includes(employee.tax?.status)) return null;
     targets.push(employee);
   }

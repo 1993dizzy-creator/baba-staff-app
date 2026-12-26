@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter } from "../lib/payroll/payroll-dashboard.ts";
+import { paymentFailureCodes } from "../lib/payroll/payment-preflight.ts";
 import { calculateEmployeePit } from "../lib/payroll/tax.ts";
 import { getPayrollAccountingBlock } from "../lib/payroll/accounting.ts";
 import { collectPayrollReviewWork, isUnregisteredPayrollTax } from "../lib/payroll/review-work.ts";
@@ -45,7 +46,7 @@ test("excludes normal calculation, future and completed months, even when the li
   assert.deepEqual(work([employee(12, [], { calculationStatus: "calculable" })]), empty);
 });
 
-test("paying batches use the stored payment membership and exclude paid employees", () => {
+test("a paying batch excludes paid employees and keeps unpaid ones inside and outside it", () => {
   const rows = [
     employee(12, ["CONTRACT_OVERLAP"], { batchId: 1 }),
     employee(13, ["CONTRACT_OVERLAP"], { batchId: 1, payment: { user_id: 13, payment_status: "unpaid" } }),
@@ -53,8 +54,8 @@ test("paying batches use the stored payment membership and exclude paid employee
     employee(15, [], { calculationStatus: "calculable", batchId: 1, payment: { user_id: 15, payment_status: "unpaid" } }),
   ];
   const options = { paymentBatch: { id: 1, status: "paying", target_employee_count: 4, paid_employee_count: 2 } };
-  assert.deepEqual(work(rows, options).rows.map(row => row.employee.userId), [13]);
-  assert.deepEqual(work([...rows, rows[1]], options).rows.map(row => row.employee.userId), [13]);
+  assert.deepEqual(ids(work(rows, options)), [12, 13]);
+  assert.deepEqual(ids(work([...rows, rows[1], rows[0]], options)), [12, 13]);
   assert.equal(work([{ ...rows[1], batchId: 2 }], options), null);
   assert.equal(work([{ ...rows[1], payment: { user_id: 99, payment_status: "unpaid" } }], options), null);
 });
@@ -180,7 +181,34 @@ test("unverifiable payment targets give no count at all, and a verified batch gi
   }
   const rows = [attendance, member(4, "unpaid"), member(4, "unpaid"), member(5, "paid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] }),
     member(6, "unpaid", { accounting: { status: "confirmed" } }), member(7, "unpaid", { payment: null, batchId: null }), member(8, "unpaid", { tax: unregistered })];
-  assert.deepEqual(ids(work(rows, batch(5, 1))), [20, 4]);
-  assert.deepEqual(filterOf(rows, batch(5, 1)), { count: 2, listed: [20, 4] });
+  // 7 is outside the batch with a real tax error.
+  assert.deepEqual(ids(work(rows, batch(5, 1))), [20, 4, 7]);
+  assert.deepEqual(filterOf(rows, batch(5, 1)), { count: 3, listed: [20, 4, 7] });
   assert.deepEqual(filterOf([attendance, member(4, "unpaid")], batch(5, 3)), { count: 2, listed: [20, 4] }, "paid rows may leave the roster");
+});
+
+test("an employee outside a started batch is reviewed like anyone else and stays blocked from payment", () => {
+  const member = (userId, payment_status, extra = {}) => employee(userId, [], { calculationStatus: "calculable", batchId: 1, payment: { user_id: userId, payment_status }, ...extra });
+  const outside = (userId, warningCodes, extra = {}) => employee(userId, warningCodes, { batchId: 1, ...extra });
+  const ready = { calculationStatus: "calculable" };
+  const rows = [member(1, "unpaid"), member(2, "paid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] }),
+    outside(3, ["MISSING_CHECK_IN"]), outside(4, ["CONTRACT_OVERLAP"], { tax: unregistered }), outside(5, [], { calculationStatus: "unavailable", amounts: { combinedSalary: null } }),
+    outside(6, ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"]), outside(7, ["CALCULATION_FAILED"], { batchId: null }), outside(8, [], { ...ready, tax: taxReview("TAX_POLICY_INVALID") }),
+    outside(9, [], { ...ready, tax: unregistered }), outside(10, [], ready), outside(11, [], { ...ready, tax: taxReview("TAX_POLICY_INVALID"), accounting: { status: "confirmed" } })];
+  const options = { paymentBatch: { id: 1, status: "paying", target_employee_count: 2, paid_employee_count: 1 } };
+  const expected = [3, 4, 5, 6, 7, 8];
+  assert.deepEqual(ids(work(rows, options)), expected);
+  assert.deepEqual(filterOf(rows, options), { count: 6, listed: expected });
+  assert.deepEqual([...work(rows, options).rows[1].codes], ["CONTRACT_OVERLAP"], "the unregistered TNCN adds nothing");
+  assert.deepEqual(filterOf([...rows, rows[2]], options), { count: 6, listed: expected }, "a repeated employee counts once");
+  // A batch that lost a member is still not countable, however normal the people outside it are.
+  for (const broken of [rows.slice(1), [...rows, outside(1, [])], [...rows, outside(3, [], { payment: { user_id: 3, payment_status: "unpaid" } })], [...rows, outside(12, [], { batchId: 2 })]]) {
+    assert.equal(work(broken, options), null);
+    assert.equal(filterOf(broken, options).count, null);
+  }
+  for (const excluded of [{ future: true }, { paymentBatch: { id: 1, status: "completed" } }]) assert.deepEqual(filterOf(rows, excluded), { count: 0, listed: [] });
+  // The review is only a display: the payment check still refuses them.
+  for (const accounting of [undefined, { status: "unconfirmed" }]) {
+    assert.ok(paymentFailureCodes({ ...rows[2], blockingCount: 1 }, undefined, 1, accounting).includes("NET_AMOUNT_UNAVAILABLE"));
+  }
 });
