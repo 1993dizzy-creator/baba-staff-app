@@ -440,6 +440,42 @@ for (const [lang, t] of Object.entries({
     });
   });
 
+  test(`${lang}: changing the month and reloading the browser keep the unanswered request`, { skip }, async () => {
+    await run(lang, async context => {
+      const { page, request, reply, count } = context;
+      const { dialog, save, type } = await open(context, known);
+      await type(['100000', '200000', '0', '0', '8400000']);
+      const first = await lose(context, save, [withApp(known)]);
+      await dialog.getByRole('button', { name: t.check }).waitFor();
+      await page.keyboard.press('Escape');
+      await page.getByRole('button', { name: lang === 'vi' ? 'Tháng trước' : '이전 달' }).click();
+      await request(3, '/api/admin/payroll/overview?month=2026-10');
+      await reply(3, { ...body([withApp(known)]), month: '2026-10' });
+      await page.getByRole('button', { name: lang === 'vi' ? 'Tháng sau' : '다음 달' }).click();
+      await request(4, overviewUrl);
+      await reply(4, body([withApp(known)]));
+      const opener = page.getByRole('button', { name: t.open });
+      await opener.waitFor();
+      assert.match(await opener.textContent(), t.pendingShort);
+
+      await page.reload();
+      await page.evaluate(({ lang, month }) => {
+        Object.assign(window.qa, { lang, query: `month=${month}`, pathname: '/admin/payroll' });
+        window.fetch = window.qa.fetch;
+        window.mount();
+      }, { lang, month });
+      await request(0, overviewUrl);
+      await reply(0, body([withApp(known)]));
+      await opener.waitFor();
+      assert.match(await opener.textContent(), t.pendingShort);
+      await opener.click();
+      assert.equal(await page.getByRole('dialog').getByRole('checkbox').isDisabled(), true);
+      await page.getByRole('dialog').getByRole('button', { name: t.check }).click();
+      assert.deepEqual(await request(1, endpoint, 'POST'), { requestId: first.requestId, checkOnly: true });
+      assert.equal(await count(), 2);
+    });
+  });
+
   test(`${lang}: signing out or changing the account or role leaves no amount behind, and a broken record keeps the lock`, { skip }, async () => {
     await run(lang, async context => {
       const { page, request, reply, count } = context;
