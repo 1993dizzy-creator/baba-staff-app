@@ -64,7 +64,7 @@ const accounting = load('app/api/admin/payroll/accounting/route.ts');
 const single = load('app/api/admin/payroll/payments/route.ts');
 const bulk = load('app/api/admin/payroll/payments/bulk/route.ts');
 const { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } = load('lib/payroll/payment-snapshot.ts');
-const { payrollAccountingSourceHash, loadPayrollAccounting, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
+const { payrollAccountingSourceHash, payrollAppExpectedAmounts, loadPayrollAccounting, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
 
 const pre = 4000000;
 function fixture({ taxReview = true } = {}) {
@@ -171,7 +171,8 @@ test('actual paid differing from the confirmed net needs a reason, and a stale c
   assert.equal((await (await pay(10, { actualPaidAmount: 3200000 })).json()).code, 'PAYROLL_ACCOUNTING_STALE');
 });
 
-const input = (id, extra = {}) => ({ userId: id, sourceHash: sourceHash(id), basis: 'statement', sourceRef: 'row ' + id, approvalReference: '', differenceReason: '', ...confirmed, ...extra });
+const appOf = id => payrollAppExpectedAmounts(employee(id), current.overview.rawByUser.get(id));
+const input = (id, extra = {}) => ({ userId: id, sourceHash: sourceHash(id), basis: 'statement', sourceRef: 'row ' + id, approvalReference: '', differenceReason: 'statement rate', comparedApp: appOf(id), ...confirmed, ...extra });
 const request = (rows, extra = {}) => ({ requestId: randomUUID(), month: '2026-08', sourceId: 'sheet', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000, employees: rows, ...extra });
 test('confirming records server-side APP values with undetermined tax as null, never the client copy', async () => {
   fixture();
@@ -219,11 +220,50 @@ test('confirming refuses missing amounts, changed sources, unexplained differenc
   assert.equal(current.overviews, 0);
   const code = async body => (await (await send(accounting, 'POST', body)).json()).code;
   assert.equal(await code(request([input(10, { sourceHash: 'a'.repeat(64) })])), 'PAYROLL_ACCOUNTING_SOURCE_CHANGED');
-  assert.equal(await code(request([input(10, { netAmount: 3300001 })])), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
+  assert.equal(await code(request([input(10, { netAmount: 3300001, differenceReason: '' })])), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
   assert.equal(await code(request([{ ...input(10), userId: 99 }])), 'PAYROLL_ACCOUNTING_CALCULATION_REQUIRED');
   employee(10).calculationStatus = 'requires_review';
   assert.equal(await code(request([input(10)])), 'PAYROLL_ACCOUNTING_CALCULATION_REQUIRED');
   assert.equal(await code(request([input(20)], { month: '2999-01' })), 'PAYROLL_MONTH_NOT_CLOSED');
+  assert.deepEqual(current.calls, []);
+});
+test('any real difference needs a reason on the server too, company-only ones included', async () => {
+  const exact = { employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: 0, companyPitAmount: 0, netAmount: 3400000, differenceReason: '' };
+  const code = async (patch, taxReview = false) => {
+    fixture({ taxReview });
+    const result = await (await send(accounting, 'POST', request([input(10, { ...exact, ...patch })]))).json();
+    assert.equal(current.calls.length, result.ok ? 1 : 0);
+    if (result.ok) assert.equal('comparedApp' in current.calls[0].args.p_rows[0], false);
+    return result.ok ? 'ok' : result.code;
+  };
+  assert.equal(await code({}), 'ok');
+  for (const patch of [{ employerInsuranceAmount: 200001 }, { companyPitAmount: 1 }, { employeeInsuranceAmount: 90000, netAmount: 3410000 }, { employeePitAmount: 5, netAmount: 3399995 }, { netAmount: 3400001 }]) {
+    assert.equal(await code(patch), 'PAYROLL_ACCOUNTING_REASON_REQUIRED', JSON.stringify(patch));
+    assert.equal(await code({ ...patch, differenceReason: '  ' }), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
+    assert.equal(await code({ ...patch, differenceReason: 'statement' }), 'ok');
+    assert.equal(await code({ ...patch, basis: 'exception', approvalReference: 'approval 1' }), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
+  }
+  // An undetermined APP tax is not a difference, but the net must still add up.
+  assert.equal(await code({ employeePitAmount: 90000, companyPitAmount: 7, netAmount: 3310000 }, true), 'ok');
+  assert.equal(await code({ employeePitAmount: 90000, netAmount: 3400000 }, true), 'PAYROLL_ACCOUNTING_REASON_REQUIRED');
+});
+test('a comparison made with older insurance or TNCN values, or another employee, is refused', async () => {
+  fixture();
+  const code = async rows => (await (await send(accounting, 'POST', request(rows))).json()).code;
+  const seen = input(10), hash = sourceHash(10);
+  // The settings are not part of the source hash, so only the compared amounts can tell.
+  employee(10).amounts.employerInsuranceAmount = 250000;
+  assert.equal(sourceHash(10), hash);
+  assert.equal(await code([seen]), 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED');
+  fixture();
+  const undetermined = input(10);
+  employee(10).tax.status = 'calculated';
+  assert.equal(await code([undetermined]), 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED', 'undetermined is not the same as 0');
+  assert.equal(await code([input(10, { comparedApp: { ...appOf(10), netAmount: 1 } })]), 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED');
+  assert.equal(await code([input(10, { sourceHash: sourceHash(20), comparedApp: appOf(20) })]), 'PAYROLL_ACCOUNTING_SOURCE_CHANGED');
+  for (const comparedApp of [undefined, null, {}, { ...appOf(10), netAmount: '1' }, { ...appOf(10), advanceAmount: null }]) {
+    assert.equal(await code([input(10, { comparedApp })]), 'INVALID_ACCOUNTING_CONFIRMATION');
+  }
   assert.deepEqual(current.calls, []);
 });
 test('authorization, missing migration, replay and revoke', async () => {
@@ -238,6 +278,8 @@ test('authorization, missing migration, replay and revoke', async () => {
   current.receipts.push({ request_id: body.requestId, request_hash: current.calls[0].args.p_request_hash, confirmed_by: 1, result: { confirmedCount: 1 } });
   assert.deepEqual(await (await send(accounting, 'POST', body)).json(), { ok: true, result: { confirmedCount: 1 } });
   assert.equal((await send(accounting, 'POST', { ...body, directorInsuranceAmount: 1 })).status, 409);
+  employee(10).amounts.employerInsuranceAmount = 1;
+  assert.equal((await send(accounting, 'POST', body)).status, 200, 'a stored result is replayed even after the APP values changed');
   assert.equal(current.calls.length, 1);
   assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: ' ' })).status, 400);
   assert.equal((await send(accounting, 'DELETE', { month: '2026-08', confirmationId: 710, reason: 'wrong file' })).status, 200);

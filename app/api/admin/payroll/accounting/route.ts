@@ -1,5 +1,5 @@
 import { supabaseServer } from "@/lib/supabase/server";
-import { expectedConfirmedNet, parsePayrollAccountingRequest } from "@/lib/payroll/accounting";
+import { comparePayrollAccounting, parsePayrollAccountingRequest, samePayrollAppExpected } from "@/lib/payroll/accounting";
 import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
 import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
@@ -46,7 +46,7 @@ export async function POST(request: Request) {
     if (accounting.state !== "available") return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
     const employees = new Map(overview.employees.map(employee => [employee.userId, employee]));
     const rows = [];
-    for (const { sourceHash, ...row } of input.employees) {
+    for (const { sourceHash, comparedApp, ...row } of input.employees) {
       const employee = employees.get(row.userId);
       const raw = overview.rawByUser.get(row.userId);
       // Attendance, contract, level and extra-work problems are settled before accounting.
@@ -55,7 +55,9 @@ export async function POST(request: Request) {
       }
       const view = resolvePayrollAccounting(employee, raw, accounting);
       if (!view.app || view.sourceHash !== sourceHash) return failed("PAYROLL_ACCOUNTING_SOURCE_CHANGED", 409, { userId: row.userId });
-      if (expectedConfirmedNet(view.app, row) !== row.netAmount && !row.differenceReason) {
+      // The source hash leaves insurance and TNCN settings out, so the compared amounts are checked on their own.
+      if (!samePayrollAppExpected(comparedApp, view.app)) return failed("PAYROLL_ACCOUNTING_COMPARISON_CHANGED", 409, { userId: row.userId });
+      if (comparePayrollAccounting(view.app, row).requiresReason && !row.differenceReason) {
         return failed("PAYROLL_ACCOUNTING_REASON_REQUIRED", 400, { userId: row.userId });
       }
       // The APP side of the record always comes from this calculation, never from the client.

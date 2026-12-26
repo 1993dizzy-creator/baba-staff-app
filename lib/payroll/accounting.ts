@@ -115,6 +115,8 @@ export type PayrollAccountingRowInput = PayrollAccountingAmounts & {
   sourceRef: string;
   approvalReference: string;
   differenceReason: string;
+  /** 화면이 비교에 쓴 APP 예상값. 서버의 최신 계산과 다르면 저장하지 않으며, 기록에는 서버 값만 남긴다. */
+  comparedApp: PayrollAppExpectedAmounts;
 };
 export type PayrollAccountingRequest = {
   requestId: string;
@@ -137,6 +139,40 @@ export const expectedConfirmedNet = (
   row: Pick<PayrollAccountingAmounts, "employeeInsuranceAmount" | "employeePitAmount">,
 ) => app.preInsurancePayoutAmount - row.employeeInsuranceAmount - row.employeePitAmount - app.advanceAmount;
 
+export const PAYROLL_APP_EXPECTED_KEYS = [
+  "preInsurancePayoutAmount", "advanceAmount", ...PAYROLL_ACCOUNTING_AMOUNT_KEYS,
+] as const satisfies readonly (keyof PayrollAppExpectedAmounts)[];
+/** 비교에 쓴 APP 예상값이 지금 값과 같은지. 미확정(null)과 0원은 다르다. */
+export const samePayrollAppExpected = (a: PayrollAppExpectedAmounts, b: PayrollAppExpectedAmounts) =>
+  PAYROLL_APP_EXPECTED_KEYS.every(key => a[key] === b[key]);
+
+/** missing: 회계 금액 없음 · undetermined: APP 예상이 미확정이라 비교 불가 · match: 0원을 포함해 같음 · difference: 실제 차액. */
+export type PayrollAccountingComparisonState = "missing" | "undetermined" | "match" | "difference";
+/** APP 예상과 회계 금액의 비교. 화면 표시와 서버 저장이 모두 이 판정만 쓴다. 차액은 회계 금액 − APP 예상이다. */
+export function comparePayrollAccounting(
+  app: PayrollAppExpectedAmounts, entered: Readonly<Record<keyof PayrollAccountingAmounts, number | null>>,
+) {
+  const items = PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => {
+    const expected = app[key], amount = entered[key];
+    const difference = expected === null || amount === null ? null : amount - expected;
+    const state: PayrollAccountingComparisonState = amount === null ? "missing" : difference === null ? "undetermined" : difference === 0 ? "match" : "difference";
+    return { key, expected, entered: amount, difference, state };
+  });
+  const { employeeInsuranceAmount, employeePitAmount, netAmount } = entered;
+  // 실수령 산술 잔차: APP 예상이 미확정이어도 확정 공제와 실수령은 서로 맞아야 한다.
+  const residual = employeeInsuranceAmount === null || employeePitAmount === null || netAmount === null ? null
+    : netAmount - expectedConfirmedNet(app, { employeeInsuranceAmount, employeePitAmount });
+  return { items, residual, requiresReason: Boolean(residual) || items.some(item => item.state === "difference") };
+}
+
+function parseAppExpected(value: unknown): PayrollAppExpectedAmounts | null {
+  const row = record(value);
+  const known = (amount: unknown) => typeof amount === "number" && Number.isFinite(amount);
+  if (!row || !known(row.preInsurancePayoutAmount) || !known(row.advanceAmount)
+    || PAYROLL_ACCOUNTING_AMOUNT_KEYS.some(key => row[key] !== null && !known(row[key]))) return null;
+  return Object.fromEntries(PAYROLL_APP_EXPECTED_KEYS.map(key => [key, row[key]])) as PayrollAppExpectedAmounts;
+}
+
 /** 빈 금액·누락·문자열은 0으로 바꾸지 않고 요청 전체를 거절한다. 직원 순서는 정렬해 재전송을 같은 요청으로 본다. */
 export function parsePayrollAccountingRequest(input: unknown): PayrollAccountingRequest | null {
   const body = record(input);
@@ -157,13 +193,14 @@ export function parsePayrollAccountingRequest(input: unknown): PayrollAccounting
       || (row.basis !== "statement" && row.basis !== "exception")
       || PAYROLL_ACCOUNTING_AMOUNT_KEYS.some(key => !isAmount(row[key]))) return null;
     const sourceRef = text(row.sourceRef, 200), approvalReference = text(row.approvalReference, 500), differenceReason = text(row.differenceReason, 500);
-    if (sourceRef === null || approvalReference === null || differenceReason === null) return null;
+    const comparedApp = parseAppExpected(row.comparedApp);
+    if (sourceRef === null || approvalReference === null || differenceReason === null || !comparedApp) return null;
     if (row.basis === "statement") {
       if (!sourceRef || !sourceId || !(sourceVersion || sourceFingerprint) || refs.has(sourceRef.toLowerCase())) return null;
       refs.add(sourceRef.toLowerCase());
     } else if (!approvalReference) return null;
     employees.push({
-      userId: row.userId, sourceHash: row.sourceHash, basis: row.basis, sourceRef, approvalReference, differenceReason,
+      userId: row.userId, sourceHash: row.sourceHash, basis: row.basis, sourceRef, approvalReference, differenceReason, comparedApp,
       ...Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => [key, row[key]])) as PayrollAccountingAmounts,
     });
   }

@@ -63,9 +63,9 @@ async function run(lang, callback) {
 }
 
 for (const [lang, t] of Object.entries({
-  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', fill: 'APP 예상값 넣기',
+  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', fill: 'APP 예상값 넣기', insurance: /^직원 보험/, companyInsurance: /^회사 보험/,
     pit: /^직원 TNCN/, companyPit: /^회사 TNCN/, net: /^최종 실수령/, reason: '차액 사유', revoke: '확정 해제', revokeReason: '해제 사유' },
-  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', fill: 'Điền số APP dự kiến',
+  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', fill: 'Điền số APP dự kiến', insurance: /^BH nhân viên/, companyInsurance: /^BH công ty/,
     pit: /^TNCN nhân viên/, companyPit: /^TNCN công ty/, net: /^Thực nhận cuối cùng/, reason: 'Lý do chênh lệch', revoke: 'Bỏ xác nhận', revokeReason: 'Lý do bỏ xác nhận' },
 })) {
   test(`${lang}: blank stays unconfirmed, explicit 0 confirms, and a lost response is retried with the same request`, { skip }, async () => {
@@ -82,8 +82,9 @@ for (const [lang, t] of Object.entries({
       await box(t.director).fill('700000');
       await dialog.getByRole('checkbox').check();
       assert.equal(await box(t.pit).inputValue(), '');
-      await dialog.getByRole('button', { name: t.fill }).click();
-      assert.equal(await box(t.pit).inputValue(), '', 'an undetermined tax is not filled as 0');
+      assert.equal(await dialog.getByRole('button', { name: t.fill }).count(), 0, 'a statement is typed, never copied from the APP');
+      await box(t.insurance).fill('100000');
+      await box(t.companyInsurance).fill('200000');
       assert.equal(await save.isDisabled(), true);
       await box(t.pit).fill('0');
       await box(t.companyPit).fill('0');
@@ -97,7 +98,7 @@ for (const [lang, t] of Object.entries({
       assert.equal(await count(), 1, 'opening and typing send no request');
       await save.click();
       const first = await request(1, endpoint, 'POST');
-      assert.deepEqual(first.employees, [{ userId: 41, sourceHash: 'a'.repeat(64), basis: 'statement', sourceRef: 'ACC ONE', approvalReference: '', differenceReason: '',
+      assert.deepEqual(first.employees, [{ userId: 41, sourceHash: 'a'.repeat(64), basis: 'statement', sourceRef: 'ACC ONE', approvalReference: '', differenceReason: '', comparedApp: app,
         employeeInsuranceAmount: 100000, employerInsuranceAmount: 200000, employeePitAmount: 0, companyPitAmount: 0, netAmount: 8400000 }]);
       await page.evaluate(() => window.qa.requests[1].reject(new Error('lost')));
       await request(2, overviewUrl);
@@ -150,9 +151,9 @@ for (const [lang, status, reason, amount] of [
 const summary = { totalPreInsurancePayoutAmount: 131000000, totalEmployeeInsuranceDeductionAmount: 100000, totalEmployeePitDeductionAmount: 0, totalCompanyPitAmount: 0, totalAdvanceAmount: 500000,
   totalNetAmount: 130400000, totalEmployerInsuranceAmount: 200000, directorInsuranceAmount: 700000, totalInsuranceRemittanceAmount: 1000000, totalCompanyCostAmount: 132900000, mealAllowanceAmount: 1000000 };
 for (const [lang, t] of Object.entries({
-  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', fill: 'APP 예상값 넣기', insurance: /^직원 보험/, companyInsurance: /^회사 보험/, companyPit: /^회사 TNCN/, net: /^최종 실수령/,
+  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', fill: 'APP 예상값 넣기', insurance: /^직원 보험/, companyInsurance: /^회사 보험/, pit: /^직원 TNCN/, companyPit: /^회사 TNCN/, net: /^최종 실수령/,
     unregistered: /미등록/, note: /재확인이 필요한 상태로 바뀝니다: Fixture Two/, saved: /이전 버전으로 확정된 1명/, changed: '회계 원본이 새 버전으로 바뀜', strip: 'APP 예상 · 보험 미등록', zero: /보험 미등록 1명.*확정된 0원이 아닙니다/ },
-  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', fill: 'Điền số APP dự kiến', insurance: /^BH nhân viên/, companyInsurance: /^BH công ty/, companyPit: /^TNCN công ty/, net: /^Thực nhận cuối cùng/,
+  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', fill: 'Điền số APP dự kiến', insurance: /^BH nhân viên/, companyInsurance: /^BH công ty/, pit: /^TNCN nhân viên/, companyPit: /^TNCN công ty/, net: /^Thực nhận cuối cùng/,
     unregistered: /Chưa đăng ký/, note: /sẽ cần xác nhận lại: Fixture Two/, saved: /1 người theo phiên bản cũ/, changed: 'Tài liệu kế toán đã có phiên bản mới', strip: 'APP dự kiến · chưa có BH', zero: /1 người chưa đăng ký BH.*không phải số 0₫ đã chốt/ },
 })) {
   test(`${lang}: unregistered insurance is never copied as 0, a new version warns, and the three totals stay apart`, { skip }, async () => {
@@ -186,10 +187,15 @@ for (const [lang, t] of Object.entries({
       assert.equal(await dialog.getByRole('note').count(), 0, 'the same version sends nobody back');
       await box(t.version).fill('v2');
       assert.match(await dialog.getByRole('note').textContent(), t.note);
+      await dialog.getByRole('combobox').selectOption('exception');
       await dialog.getByRole('button', { name: t.fill }).click();
       assert.deepEqual([await box(t.insurance).inputValue(), await box(t.companyInsurance).inputValue(), await box(t.companyPit).inputValue(), await box(t.net).inputValue()], ['', '', '0', '']);
       assert.match(await dialog.locator('section').first().textContent(), t.unregistered);
       assert.equal(await dialog.getByRole('button', { name: t.save }).isDisabled(), true);
+      await dialog.getByRole('combobox').selectOption('statement');
+      assert.equal(await box(t.companyPit).inputValue(), '', 'a copied value never becomes a statement amount');
+      await box(t.pit).fill('0');
+      await box(t.companyPit).fill('0');
       await box(t.insurance).fill('0');
       await box(t.companyInsurance).fill('0');
       await box(t.net).fill('8500000');
@@ -200,9 +206,127 @@ for (const [lang, t] of Object.entries({
       await request(2, overviewUrl);
       const recheck = { ...two, accounting: { ...two.accounting, status: 'recheck', recheckReason: 'document' } };
       await reply(2, { ...body([one, recheck]), summary, projectedSummary: null, paymentBatch });
-      assert.match(await dialog.getByRole('status').textContent(), t.saved);
+      await dialog.getByRole('status').filter({ hasText: t.saved }).waitFor();
       await dialog.getByText(t.changed).waitFor();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth) <= 320);
+    });
+  });
+}
+
+// The five compared amounts: what the APP expects, what the statement says, and the difference.
+const KEYS = ['employeeInsuranceAmount', 'employerInsuranceAmount', 'employeePitAmount', 'companyPitAmount', 'netAmount'];
+for (const [lang, t] of Object.entries({
+  ko: { open: /^회계 확정 \d/, save: /^선택 직원 회계 확정/, source: '회계 원본 식별자', version: '원본 버전', director: '법인장 보험비(확정)', entered: /회계 입력$/, reason: '차액 사유', approval: '예외 승인 근거', fill: 'APP 예상값 넣기',
+    match: '일치', missing: '미입력', malformed: '숫자만 입력', undetermined: 'APP 미확정 · 비교 불가', cleared: /예외에서 입력한 금액을 비웠습니다/, stale: /비교한 뒤 APP 급여 값이 바뀌었습니다/, recompare: '새 값으로 다시 확인했습니다', separate: /공제 전 급여 9,000,000 ₫ · 가불 500,000 ₫/, residual: /실수령의 차이 \+1 ₫/ },
+  vi: { open: /^Xác nhận kế toán \d/, save: /^Xác nhận nhân viên đã chọn/, source: 'Mã tài liệu kế toán', version: 'Phiên bản tài liệu', director: 'BH giám đốc (đã chốt)', entered: /Kế toán nhập$/, reason: 'Lý do chênh lệch', approval: 'Căn cứ duyệt ngoại lệ', fill: 'Điền số APP dự kiến',
+    match: 'Khớp', missing: 'Chưa nhập', malformed: 'Chỉ nhập chữ số', undetermined: 'APP chưa xác định · không so sánh được', cleared: /số tiền nhập ở ngoại lệ đã được xóa/, stale: /Số lương APP đã thay đổi sau khi so sánh/, recompare: 'Đã kiểm tra lại với số mới', separate: /Lương trước khấu trừ 9,000,000 ₫ · Tạm ứng 500,000 ₫/, residual: /các khoản đã chốt, tạm ứng \+1 ₫/ },
+})) {
+  const known = { ...app, employeePitAmount: 0, companyPitAmount: 0, netAmount: 8400000 };
+  const withApp = value => ({ ...employee('unconfirmed'), accounting: { status: 'unconfirmed', sourceHash: 'a'.repeat(64), app: value, confirmation: null } });
+  const open = async ({ page, request, reply }, value) => {
+    await request(0, overviewUrl);
+    await reply(0, body([withApp(value)]));
+    await page.getByRole('button', { name: t.open }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel(t.source, { exact: true }).fill('sheet');
+    await dialog.getByLabel(t.version, { exact: true }).fill('v1');
+    await dialog.getByLabel(t.director, { exact: true }).fill('700000');
+    await dialog.getByRole('checkbox').check();
+    const inputs = dialog.getByLabel(t.entered);
+    return { dialog, save: dialog.getByRole('button', { name: t.save }), reason: dialog.getByLabel(t.reason, { exact: true }),
+      type: async values => { for (const [index, item] of values.entries()) await inputs.nth(index).fill(item); },
+      values: () => inputs.evaluateAll(items => items.map(item => item.value)),
+      states: () => dialog.locator('[data-amount]').evaluateAll(rows => rows.map(row => [row.dataset.amount, row.dataset.state, row.lastElementChild.lastElementChild.textContent])) };
+  };
+  const fits = async (page, dialog, width, name) => {
+    await page.setViewportSize({ width, height: 900 });
+    const size = await dialog.evaluate(node => ({ over: [...node.querySelectorAll('*')].filter(item => item.scrollWidth > item.clientWidth + 1 && item.clientWidth > 0 && getComputedStyle(item).display !== 'inline' && item.tagName !== 'INPUT').map(item => item.className || item.tagName),
+      inputs: [...node.querySelectorAll('[data-amount] input')].every(item => item.scrollWidth <= item.clientWidth + 1), page: document.documentElement.scrollWidth }));
+    assert.deepEqual([size.over, size.inputs, size.page <= width], [[], true, true], `${name} ${width}`);
+    await dialog.locator('[data-amount]').first().scrollIntoViewIfNeeded();
+    await dialog.locator('section').first().evaluate(node => node.scrollIntoView({ block: 'start' }));
+    await page.screenshot({ path: `.local/payroll-accounting-compare/${name}-${lang}-${width}.png` });
+  };
+
+  test(`${lang}: match, 0, missing, undetermined and real differences are told apart, and only differences need a reason`, { skip }, async () => {
+    await run(lang, async context => {
+      const { page, request, count } = context;
+      const { dialog, save, reason, type, states } = await open(context, known);
+      assert.deepEqual(await states(), KEYS.map(key => [key, 'missing', t.missing]));
+      assert.match(await dialog.locator('section').first().textContent(), t.separate);
+      await type(['100000', '200000', '0', '0', '8400000']);
+      assert.deepEqual(await states(), KEYS.map(key => [key, 'match', t.match]));
+      assert.deepEqual([await reason.count(), await save.isDisabled()], [0, false]);
+      for (const width of [320, 390, 1280]) await fits(page, dialog, width, 'match');
+      await type(['100000', '200000', '0', '0', '8,400,000']);
+      assert.deepEqual((await states())[4], ['netAmount', 'missing', t.malformed]);
+      assert.equal(await save.isDisabled(), true);
+      // Company cost alone: the net still adds up, but the difference has to be explained.
+      await type(['100000', '215000', '0', '0', '8400000']);
+      assert.deepEqual((await states()).map(row => row[1]), ['match', 'difference', 'match', 'match', 'match']);
+      assert.equal((await states())[1][2], '+15,000 ₫');
+      assert.equal(await save.isDisabled(), true);
+      await reason.fill('statement rate');
+      assert.equal(await save.isDisabled(), false);
+      await type(['110000', '215000', '0', '0', '8390001']);
+      assert.deepEqual((await states()).map(row => row[2]), ['+10,000 ₫', '+15,000 ₫', t.match, t.match, '-9,999 ₫']);
+      assert.match(await dialog.locator('section').first().textContent(), t.residual);
+      for (const width of [320, 390, 1280]) await fits(page, dialog, width, 'difference');
+      // A reason typed for a difference that is gone is not recorded.
+      await type(['100000', '200000', '0', '0', '8400000']);
+      assert.equal(await count(), 1, 'comparing sends no request');
+      await save.click();
+      const sent = (await request(1, endpoint, 'POST')).employees[0];
+      assert.deepEqual([sent.differenceReason, sent.comparedApp], ['', known]);
+    });
+  });
+
+  test(`${lang}: an undetermined APP amount is neither 0 nor a difference`, { skip }, async () => {
+    await run(lang, async context => {
+      const { dialog, save, reason, type, states } = await open(context, app);
+      await type(['100000', '200000', '90000', '0', '8310000']);
+      assert.deepEqual((await states()).map(row => row.slice(1)), [['match', t.match], ['match', t.match], ...Array(3).fill(['undetermined', t.undetermined])]);
+      assert.deepEqual([await reason.count(), await save.isDisabled()], [0, false]);
+      for (const width of [320, 390, 1280]) await fits(context.page, dialog, width, 'undetermined');
+    });
+  });
+
+  test(`${lang}: exception copies are cleared for a statement, and changed APP values must be looked at again`, { skip }, async () => {
+    await run(lang, async context => {
+      const { page, request, reply } = context;
+      const { dialog, save, reason, type, values, states } = await open(context, known);
+      const basis = dialog.getByRole('combobox'), copied = ['100000', '200000', '0', '0', '8400000'];
+      await basis.selectOption('exception');
+      await dialog.getByRole('button', { name: t.fill }).click();
+      assert.deepEqual(await values(), copied);
+      assert.equal(await save.isDisabled(), true, 'an exception needs its approval');
+      await dialog.getByLabel(t.approval, { exact: true }).fill('approval 1');
+      assert.equal(await save.isDisabled(), false);
+      for (const width of [320, 1280]) await fits(page, dialog, width, 'exception');
+      await basis.selectOption('statement');
+      assert.deepEqual(await values(), Array(5).fill(''));
+      await dialog.getByText(t.cleared).waitFor();
+      assert.equal(await dialog.getByRole('button', { name: t.fill }).count(), 0);
+      assert.equal(await save.isDisabled(), true);
+
+      await type(['100000', '215000', '0', '0', '8400000']);
+      await reason.fill('statement rate');
+      await save.click();
+      const first = await request(1, endpoint, 'POST');
+      await reply(1, { ok: false, code: 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED' }, 409);
+      await request(2, overviewUrl);
+      const changed = { ...known, employerInsuranceAmount: 215000 };
+      await reply(2, body([withApp(changed)]));
+      await dialog.getByText(t.stale).waitFor();
+      assert.deepEqual((await states())[1].slice(1), ['match', t.match], 'the new APP value is what is shown');
+      assert.equal(await save.isDisabled(), true);
+      for (const width of [320, 1280]) await fits(page, dialog, width, 'stale');
+      await dialog.getByRole('button', { name: t.recompare }).click();
+      assert.equal(await dialog.getByText(t.stale).count(), 0);
+      await save.click();
+      const second = await request(3, endpoint, 'POST');
+      assert.notEqual(second.requestId, first.requestId);
+      assert.deepEqual([second.employees[0].comparedApp, second.employees[0].differenceReason], [changed, '']);
     });
   });
 }

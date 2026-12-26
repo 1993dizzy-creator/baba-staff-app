@@ -4,16 +4,20 @@ import { useRef, useState } from "react";
 import PayrollModal from "./PayrollModal";
 import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import {
-  confirmedPayrollAccounting, expectedConfirmedNet, parsePayrollAccountingRequest, payrollAccountingStatusLabel, supersededByAccountingDocument,
+  comparePayrollAccounting, confirmedPayrollAccounting, parsePayrollAccountingRequest, payrollAccountingStatusLabel, samePayrollAppExpected,
+  supersededByAccountingDocument,
   PAYROLL_ACCOUNTING_AMOUNT_KEYS, PAYROLL_ACCOUNTING_ENDPOINT,
-  type PayrollAccountingAmounts, type PayrollAccountingBasis,
+  type PayrollAccountingAmounts, type PayrollAccountingBasis, type PayrollAppExpectedAmounts,
 } from "@/lib/payroll/accounting";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
 import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import styles from "./bulk-payroll-payment.module.css";
 
 type AmountKey = keyof PayrollAccountingAmounts;
-type Draft = { basis: PayrollAccountingBasis; ref: string; approval: string; reason: string; amounts: Record<AmountKey, string> };
+type Compared = { sourceHash: string; app: PayrollAppExpectedAmounts };
+type Draft = { basis: PayrollAccountingBasis; ref: string; approval: string; reason: string; amounts: Record<AmountKey, string>;
+  /** The APP values this draft was compared with. A later APP value blocks saving until it is looked at again. */
+  compared: Compared; cleared: boolean };
 
 const copy = {
   ko: {
@@ -22,8 +26,12 @@ const copy = {
     selected: "선택 직원", empty: "회계 확정할 수 있는 미지급 직원이 없습니다.", close: "닫기", save: "선택 직원 회계 확정", loading: "처리 중…",
     basis: "확정 근거", statement: "회계 명세서", exception: "별도 지급 예외", ref: "명세서 행(이름·사번)", approval: "예외 승인 근거",
     employeeInsuranceAmount: "직원 보험", employerInsuranceAmount: "회사 보험", employeePitAmount: "직원 TNCN", companyPitAmount: "회사 TNCN", netAmount: "최종 실수령",
-    reason: "차액 사유", app: "APP 예상", undetermined: "미확정", unregistered: "미등록", difference: "공제 계산과 차액", fill: "APP 예상값 넣기",
-    blank: "금액 칸은 비워 두면 미확정입니다. 0원으로 확정하려면 0을 직접 입력하세요. 보험 미등록·TNCN 미확정 금액은 APP 예상값으로 채워지지 않습니다.",
+    reason: "차액 사유", app: "APP 예상", undetermined: "미확정", unregistered: "미등록", fill: "APP 예상값 넣기",
+    residual: "공제 전 급여에서 확정 공제·가불을 뺀 금액과 실수령의 차이", entered: "회계 입력", result: "차이", match: "일치", missing: "미입력", malformed: "숫자만 입력", incomparable: "APP 미확정 · 비교 불가",
+    pre: "공제 전 급여", advance: "가불", separate: "비교 항목과 별도", directorNote: "법인장 보험비는 월 단위 금액이며 직원별 비교에 포함되지 않습니다.",
+    cleared: "명세서 기준으로 바꾸어 예외에서 입력한 금액을 비웠습니다. 회계 명세서의 금액을 직접 입력하세요.",
+    stale: "비교한 뒤 APP 급여 값이 바뀌었습니다. 새 APP 예상과 회계 금액을 다시 확인하세요.", recompare: "새 값으로 다시 확인했습니다",
+    blank: "회계 명세서의 금액을 직접 입력해 APP 예상과 비교합니다. 비워 두면 미입력이며, 0원으로 확정하려면 0을 입력하세요. 차액이 있으면 사유가 필요합니다.",
     outdated: "이 회계 원본은 이미 더 새로운 버전으로 확정되었습니다. 최신 버전으로 다시 확인해주세요.",
     supersede: (names: string) => `같은 원본의 다른 버전으로 확정된 직원은 저장하면 재확인이 필요한 상태로 바뀝니다: ${names}`,
     superseded: (count: number) => `이전 버전으로 확정된 ${count}명은 다시 확정해야 지급할 수 있습니다.`, documentChanged: "회계 원본이 새 버전으로 바뀜",
@@ -40,8 +48,12 @@ const copy = {
     selected: "Nhân viên đã chọn", empty: "Không có nhân viên chưa chi trả nào có thể xác nhận.", close: "Đóng", save: "Xác nhận nhân viên đã chọn", loading: "Đang xử lý…",
     basis: "Căn cứ", statement: "Bảng lương kế toán", exception: "Ngoại lệ chi riêng", ref: "Dòng trong bảng (tên·mã)", approval: "Căn cứ duyệt ngoại lệ",
     employeeInsuranceAmount: "BH nhân viên", employerInsuranceAmount: "BH công ty", employeePitAmount: "TNCN nhân viên", companyPitAmount: "TNCN công ty", netAmount: "Thực nhận cuối cùng",
-    reason: "Lý do chênh lệch", app: "APP dự kiến", undetermined: "Chưa xác định", unregistered: "Chưa đăng ký", difference: "Chênh lệch so với phép trừ", fill: "Điền số APP dự kiến",
-    blank: "Ô trống nghĩa là chưa xác nhận. Muốn xác nhận 0₫, hãy nhập số 0. BH chưa đăng ký và TNCN chưa xác định sẽ không được điền từ số APP.",
+    reason: "Lý do chênh lệch", app: "APP dự kiến", undetermined: "Chưa xác định", unregistered: "Chưa đăng ký", fill: "Điền số APP dự kiến",
+    residual: "Chênh lệch giữa thực nhận và lương trước khấu trừ sau khi trừ các khoản đã chốt, tạm ứng", entered: "Kế toán nhập", result: "Chênh lệch", match: "Khớp", missing: "Chưa nhập", malformed: "Chỉ nhập chữ số", incomparable: "APP chưa xác định · không so sánh được",
+    pre: "Lương trước khấu trừ", advance: "Tạm ứng", separate: "Không thuộc mục so sánh", directorNote: "BH giám đốc là số tiền theo tháng, không nằm trong so sánh từng nhân viên.",
+    cleared: "Đã chuyển sang bảng lương kế toán nên số tiền nhập ở ngoại lệ đã được xóa. Hãy tự nhập số tiền trong bảng lương kế toán.",
+    stale: "Số lương APP đã thay đổi sau khi so sánh. Hãy kiểm tra lại số APP dự kiến mới và số kế toán.", recompare: "Đã kiểm tra lại với số mới",
+    blank: "Tự nhập số tiền trong bảng lương kế toán để so sánh với APP dự kiến. Ô trống là chưa nhập; muốn xác nhận 0₫, hãy nhập số 0. Có chênh lệch thì phải ghi lý do.",
     outdated: "Tài liệu này đã được xác nhận theo phiên bản mới hơn. Hãy kiểm tra lại theo phiên bản mới nhất.",
     supersede: (names: string) => `Khi lưu, nhân viên đã xác nhận theo phiên bản khác của cùng tài liệu sẽ cần xác nhận lại: ${names}`,
     superseded: (count: number) => `${count} người theo phiên bản cũ phải được xác nhận lại trước khi chi trả.`, documentChanged: "Tài liệu kế toán đã có phiên bản mới",
@@ -53,10 +65,13 @@ const copy = {
     unknown: "Chưa xác nhận được kết quả lưu. Lưu lại cùng nội dung sẽ không bị trùng.", failed: "Không thể lưu.",
   },
 };
-const CHANGED = new Set(["PAYROLL_ACCOUNTING_SOURCE_CHANGED", "PAYROLL_ACCOUNTING_CALCULATION_REQUIRED", "PAYROLL_ACCOUNTING_NOT_CONFIRMED",
+const CHANGED = new Set(["PAYROLL_ACCOUNTING_SOURCE_CHANGED", "PAYROLL_ACCOUNTING_COMPARISON_CHANGED", "PAYROLL_ACCOUNTING_CALCULATION_REQUIRED", "PAYROLL_ACCOUNTING_NOT_CONFIRMED",
   "PAYROLL_EMPLOYEE_ALREADY_PAID", "PAYROLL_BATCH_COMPLETED", "PAYROLL_EMPLOYEE_NOT_IN_BATCH"]);
 // Blank or malformed input stays invalid; it is never read as 0.
-const asAmount = (value: string) => /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
+const asAmount = (value: string) => /^\d+$/.test(value.trim()) && Number.isSafeInteger(Number(value.trim())) ? Number(value.trim()) : null;
+const signedVnd = (value: number) => `${value > 0 ? "+" : ""}${formatVnd(value)}`;
+const NO_AMOUNTS: Draft["amounts"] = { employeeInsuranceAmount: "", employerInsuranceAmount: "", employeePitAmount: "", companyPitAmount: "", netAmount: "" };
+const comparedNow = (employee: PayrollOverviewEmployee): Compared => ({ sourceHash: employee.accounting!.sourceHash!, app: employee.accounting!.app! });
 
 export default function PayrollAccountingConfirm({ month, employees, lang, locked, refresh, requestWrite }: {
   month: string; employees: readonly PayrollOverviewEmployee[]; lang: "ko" | "vi"; locked: boolean;
@@ -83,18 +98,18 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
   const rows = chosen.map(employee => {
     const draft = drafts[employee.userId];
     const amounts = Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => [key, asAmount(draft.amounts[key])])) as Record<AmountKey, number | null>;
-    const { employeeInsuranceAmount, employeePitAmount, netAmount } = amounts;
-    const difference = employeeInsuranceAmount === null || employeePitAmount === null || netAmount === null ? null
-      : netAmount - expectedConfirmedNet(employee.accounting!.app!, { employeeInsuranceAmount, employeePitAmount });
-    return { difference, input: { userId: employee.userId, sourceHash: employee.accounting!.sourceHash!, basis: draft.basis,
+    const now = comparedNow(employee);
+    const comparison = comparePayrollAccounting(now.app, amounts);
+    const stale = draft.compared.sourceHash !== now.sourceHash || !samePayrollAppExpected(draft.compared.app, now.app);
+    return { comparison, stale, input: { userId: employee.userId, sourceHash: draft.compared.sourceHash, comparedApp: draft.compared.app, basis: draft.basis,
       sourceRef: draft.basis === "statement" ? draft.ref : "", approvalReference: draft.basis === "exception" ? draft.approval : "",
-      differenceReason: draft.reason, ...amounts } };
+      differenceReason: comparison.requiresReason ? draft.reason : "", ...amounts } };
   });
   const request = {
     month, sourceId: source.id, sourceVersion: source.version, sourceFingerprint: source.fingerprint,
     directorInsuranceAmount: asAmount(directorText), employees: rows.map(row => row.input),
   };
-  const ready = rows.every(row => !row.difference || row.input.differenceReason.trim())
+  const ready = rows.every(row => !row.stale && (!row.comparison.requiresReason || row.input.differenceReason.trim()))
     && parsePayrollAccountingRequest({ ...request, requestId: "00000000-0000-4000-8000-000000000000" }) !== null;
 
   const edit = (id: number, patch: Partial<Draft>) => setDrafts(current => ({ ...current, [id]: { ...current[id], ...patch } }));
@@ -102,11 +117,14 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
     setDrafts(current => {
       const next = { ...current };
       if (selected) next[employee.userId] = { basis: "statement", ref: employee.tax.accountingName ?? "", approval: "", reason: "",
-        amounts: { employeeInsuranceAmount: "", employerInsuranceAmount: "", employeePitAmount: "", companyPitAmount: "", netAmount: "" } };
+        amounts: NO_AMOUNTS, compared: comparedNow(employee), cleared: false };
       else delete next[employee.userId];
       return next;
     });
   }
+  // Amounts entered under an exception may be APP copies, so they never carry over to a statement.
+  const changeBasis = (id: number, basis: PayrollAccountingBasis) => edit(id, basis === "statement"
+    ? { basis, amounts: NO_AMOUNTS, reason: "", cleared: true } : { basis, cleared: false });
   async function send(method: "POST" | "DELETE", body: string, success: string) {
     if (inFlight.current || locked) return;
     inFlight.current = true;
@@ -162,34 +180,49 @@ export default function PayrollAccountingConfirm({ month, employees, lang, locke
             {field(t.source, source.id, id => setSource({ ...source, id }))}
             {field(t.version, source.version, version => setSource({ ...source, version }))}
             {field(t.fingerprint, source.fingerprint, fingerprint => setSource({ ...source, fingerprint }))}
+          </div>
+          <div className={styles.separate}>
             <label>{t.director}<input inputMode="numeric" value={directorText} onChange={event => setDirector(event.target.value)} /></label>
+            <small>{t.directorNote}</small>
           </div>
           {superseding.length ? <p role="note">{t.supersede(superseding.map(employee => employee.name).join(", "))}</p> : null}
           {!eligible.length ? <p>{t.empty}</p> : null}
           {eligible.map(employee => {
             const { app, status, confirmation, recheckReason } = employee.accounting!;
             const draft = drafts[employee.userId];
-            const difference = rows.find(row => row.input.userId === employee.userId)?.difference;
+            const row = rows.find(item => item.input.userId === employee.userId);
             const show = (amount: number | null, key?: AmountKey) => amount !== null ? formatVnd(amount)
               : key === "employeeInsuranceAmount" || key === "employerInsuranceAmount" ? t.unregistered : t.undetermined;
             return <section key={employee.userId} className={styles.row} aria-label={employee.name}>
               <label className={styles.check}><input type="checkbox" checked={Boolean(draft)} onChange={event => toggle(employee, event.target.checked)} />
                 {employee.name} · {payrollAccountingStatusLabel(status, lang)}{recheckReason === "document" ? ` (${t.documentChanged})` : ""}
                 {status === "confirmed" && confirmation ? ` ${formatVnd(confirmation.netAmount)}` : ` · ${t.app} ${show(app!.netAmount)}`}</label>
-              {draft ? <>
+              {draft && row ? <>
                 <div className={styles.grid}>
-                  <label>{t.basis}<select value={draft.basis} onChange={event => edit(employee.userId, { basis: event.target.value === "exception" ? "exception" : "statement" })}>
+                  <label>{t.basis}<select value={draft.basis} onChange={event => changeBasis(employee.userId, event.target.value === "exception" ? "exception" : "statement")}>
                     <option value="statement">{t.statement}</option><option value="exception">{t.exception}</option></select></label>
                   {draft.basis === "statement" ? field(t.ref, draft.ref, ref => edit(employee.userId, { ref }), 200)
                     : field(t.approval, draft.approval, approval => edit(employee.userId, { approval }), 500)}
-                  <button type="button" onClick={() => edit(employee.userId, { amounts: Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key =>
-                    [key, app![key] === null ? "" : String(app![key])])) as Draft["amounts"] })}>{t.fill}</button>
+                  {draft.basis === "exception" ? <button type="button" onClick={() => edit(employee.userId, { amounts: Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key =>
+                    [key, app![key] === null ? "" : String(app![key])])) as Draft["amounts"] })}>{t.fill}</button> : null}
                 </div>
-                <div className={styles.grid}>{PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => <label key={key}>{t[key]}
-                  <input inputMode="numeric" value={draft.amounts[key]} onChange={event => edit(employee.userId, { amounts: { ...draft.amounts, [key]: event.target.value } })} />
-                  <small>{t.app} {show(app![key], key)}</small></label>)}</div>
-                {difference ? <p>{t.difference} {formatVnd(difference)}</p> : null}
-                {difference ? field(t.reason, draft.reason, reason => edit(employee.userId, { reason }), 500) : null}
+                {draft.cleared ? <p>{t.cleared}</p> : null}
+                {row.stale ? <div className={styles.warning}><p role="alert">{t.stale}</p>
+                  <button type="button" onClick={() => edit(employee.userId, { compared: comparedNow(employee), reason: "" })}>{t.recompare}</button></div> : null}
+                <p className={styles.separate}><small>{t.separate}</small> {t.pre} <b>{formatVnd(app!.preInsurancePayoutAmount)}</b> · {t.advance} <b>{formatVnd(app!.advanceAmount)}</b></p>
+                <div className={styles.compare}>{row.comparison.items.map(({ key, expected, state, difference }) => {
+                  const resultId = `payroll-accounting-${employee.userId}-${key}`;
+                  return <div key={key} className={styles.compareRow} data-state={state} data-amount={key}>
+                    <strong className={styles.compareName}>{t[key]}</strong>
+                    <div className={styles.compareCell}><small>{t.app}</small><span>{show(expected, key)}</span></div>
+                    <label><small>{t.entered}</small><input inputMode="numeric" aria-label={`${t[key]} ${t.entered}`} aria-describedby={resultId} value={draft.amounts[key]}
+                      onChange={event => edit(employee.userId, { amounts: { ...draft.amounts, [key]: event.target.value } })} /></label>
+                    <div className={styles.compareResult} id={resultId}><small>{t.result}</small><span>{state === "difference" ? signedVnd(difference!)
+                      : state === "match" ? t.match : state === "undetermined" ? t.incomparable : draft.amounts[key].trim() ? t.malformed : t.missing}</span></div>
+                  </div>;
+                })}</div>
+                {row.comparison.residual ? <p className={styles.warning}>{t.residual} <b>{signedVnd(row.comparison.residual)}</b></p> : null}
+                {row.comparison.requiresReason ? field(t.reason, draft.reason, reason => edit(employee.userId, { reason }), 500) : null}
               </> : status === "confirmed" && confirmation ? revoking?.id === confirmation.id ? <div className={styles.grid}>
                 {field(t.revokeReason, revoking.reason, reason => setRevoking({ id: confirmation.id, reason }), 500)}
                 <button type="button" disabled={!revoking.reason.trim()} onClick={() => void send("DELETE",

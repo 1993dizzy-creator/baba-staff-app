@@ -26,7 +26,7 @@ const { buildPayrollOverviewEmployee } = load('lib/payroll/overview.ts');
 const { buildPayrollOverviewProjectedSummary } = load('lib/payroll/overview-projection.ts');
 const { getPayrollCalculatedNetAmount, buildPayrollPartTotals, buildPayrollStatusTotals } = load('lib/payroll/payroll-dashboard.ts');
 const { payrollAppExpectedAmounts, payrollAccountingSourceHash, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
-const { getPayrollAccountingBlock, getPayrollPayableNet, parsePayrollAccountingRequest, supersededByAccountingDocument } = load('lib/payroll/accounting.ts');
+const { comparePayrollAccounting, getPayrollAccountingBlock, getPayrollPayableNet, parsePayrollAccountingRequest, supersededByAccountingDocument } = load('lib/payroll/accounting.ts');
 const { selectAttendancePayrollSummary } = load('lib/payroll/attendance-self-summary.ts');
 const { payrollSourceReadiness } = load('lib/payroll/source-export/readiness.ts');
 const { paymentAccountingEvidence } = load('lib/payroll/payment-ledger-view.ts');
@@ -149,8 +149,22 @@ test('run ledger evidence exists only for payments made from a confirmation', ()
   assert.equal(paymentAccountingEvidence({ employee: {} }), null);
   assert.deepEqual(paymentAccountingEvidence({ accountingConfirmation: { netAmount: 10, app: { netAmount: null } } }), { appNet: null, confirmedNet: 10 });
 });
+test('the comparison keeps a matching 0, an undetermined APP value, a missing amount and a real difference apart', () => {
+  const app = { preInsurancePayoutAmount: 1000, advanceAmount: 100, employeeInsuranceAmount: 0, employerInsuranceAmount: 20, employeePitAmount: null, companyPitAmount: null, netAmount: null };
+  const compare = entered => comparePayrollAccounting(app, { employeeInsuranceAmount: null, employerInsuranceAmount: null, employeePitAmount: null, companyPitAmount: null, netAmount: null, ...entered });
+  const states = result => result.items.map(item => item.state);
+  assert.deepEqual(states(compare({})), Array(5).fill('missing'));
+  assert.equal(compare({}).requiresReason, false);
+  const equal = compare({ employeeInsuranceAmount: 0, employerInsuranceAmount: 20, employeePitAmount: 0, companyPitAmount: 0, netAmount: 900 });
+  assert.deepEqual([states(equal), equal.residual, equal.requiresReason], [['match', 'match', 'undetermined', 'undetermined', 'undetermined'], 0, false]);
+  const company = compare({ employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0, netAmount: 900 });
+  assert.deepEqual([company.items[1].state, company.items[1].difference, company.residual, company.requiresReason], ['difference', -20, 0, true]);
+  const residual = compare({ employeeInsuranceAmount: 0, employerInsuranceAmount: 20, employeePitAmount: 0, companyPitAmount: 0, netAmount: 901 });
+  assert.deepEqual([residual.residual, residual.requiresReason], [1, true]);
+});
 test('the request parser accepts an explicit 0 and rejects blank', () => {
   const row = { userId: 1, sourceHash: 'a'.repeat(64), basis: 'statement', sourceRef: 'r', approvalReference: '', differenceReason: '',
+    comparedApp: { preInsurancePayoutAmount: 0, advanceAmount: 0, employeeInsuranceAmount: 0, employerInsuranceAmount: null, employeePitAmount: 0, companyPitAmount: 0, netAmount: 0 },
     employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0, netAmount: 0 };
   const body = { requestId: '00000000-0000-4000-8000-000000000000', month: '2026-11', sourceId: 's', sourceVersion: '1', sourceFingerprint: '', directorInsuranceAmount: 0, employees: [row] };
   assert.equal(parsePayrollAccountingRequest(body).employees[0].employeePitAmount, 0);

@@ -37,3 +37,31 @@
 .content button:disabled,
 .actions button:disabled { opacity: .55; cursor: default; }
 .summary ul { margin: 0; padding-inline-start: 20px; }
+
+/* Accounting confirmation: APP expected, accounting amount and difference. */
+.separate { padding: 8px 10px; border-radius: 8px; background: #f1f5f9; }
+.warning { padding: 8px 10px; border: 1px solid #dc2626; border-radius: 8px; background: #fef2f2; color: #991b1b; }
+.compare { display: grid; gap: 6px; min-width: 0; }
+.compareRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 8px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+.compareName,
+.compareResult { grid-column: 1 / -1; }
+.compareCell { display: grid; gap: 4px; align-content: start; min-width: 0; }
+.compareCell span { padding: 8px 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.compareResult { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.compareRow[data-state="difference"] { border-color: #dc2626; background: #fef2f2; }
+.compareRow[data-state="difference"] .compareResult span { color: #b91c1c; font-weight: 700; }
+@media (min-width: 600px) {
+  .compareRow { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1.1fr); align-items: center; }
+  .compareName,
+  .compareResult { grid-column: auto; }
+  .compareResult { display: grid; gap: 4px; align-content: start; align-self: start; }
+  .compareResult span { padding: 8px 0; }
+}
