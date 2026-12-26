@@ -1,5 +1,6 @@
 import type { PayrollOverviewEmployee } from "./overview.ts";
 import { getPayrollReviewReasons } from "./review-reasons.ts";
+import { payrollEmployeeState } from "./payroll-dashboard.ts";
 
 export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
 const isPayrollTaxCode = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
@@ -31,7 +32,7 @@ type ReviewOverview = {
 };
 /**
  * Employees not paid yet, the only ones who can need a review, whether or not a started batch includes them.
- * null: the payment batch or an employee's payment state is incomplete or contradictory, so nobody can be counted.
+ * null: the payment batch or an employee's own data is incomplete or contradictory, so nobody can be counted.
  */
 function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOverview): ReviewWorkEmployee[] | null {
   if (typeof future !== "boolean" || paymentBatch === undefined) return null;
@@ -46,6 +47,7 @@ function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOvervie
   }
   const targets: ReviewWorkEmployee[] = [];
   const payments = new Map<number, "paid" | "unpaid" | null>();
+  const states = new Map<number, string>();
   for (const employee of employees) {
     if (!employee || !Number.isSafeInteger(employee.userId) || employee.userId < 1 ||
       typeof employee.name !== "string" || !(employee.part === null || typeof employee.part === "string") ||
@@ -56,7 +58,9 @@ function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOvervie
     const paymentStatus = employee.payment?.payment_status ?? null;
     // The Overview gives everyone the month's batch ID; only batch members have a payment.
     if (paymentBatch && employee.batchId !== paymentBatch.id && (paymentStatus || employee.batchId != null)) return null;
-    if (payments.has(employee.userId) && payments.get(employee.userId) !== paymentStatus) return null;
+    const state = payrollEmployeeState(employee);
+    if ((states.get(employee.userId) ?? state) !== state) return null;
+    states.set(employee.userId, state);
     payments.set(employee.userId, paymentStatus);
     // Someone the started batch does not include still has work to review; whether they can be paid is decided elsewhere.
     if (paymentStatus === "paid") continue;

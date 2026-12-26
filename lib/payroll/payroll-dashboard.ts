@@ -28,6 +28,19 @@ export const isPayrollEmployeePaid = (employee: DashboardEmployee) =>
 export const isPayrollEmployeeReviewRequired = (employee: DashboardEmployee) =>
   employee.calculationStatus !== "calculable";
 
+/** What decides an employee's card and review. Rows of one employee ID that differ here contradict each other. */
+export const payrollEmployeeState = (employee: Pick<DashboardEmployee, "calculationStatus" | "payment" | "accounting"> & { part?: string | null; tax?: { status: string } | null }) =>
+  JSON.stringify([employee.payment?.payment_status ?? null, employee.part ?? null, employee.calculationStatus, employee.tax?.status ?? null, employee.accounting?.status ?? null]);
+
+/** One row per employee ID for the card list and its counts. Contradictory rows are all kept: hiding one would pick a side. */
+export function uniquePayrollEmployees<T extends Parameters<typeof payrollEmployeeState>[0] & { userId: number }>(employees: readonly T[]): T[] {
+  const seen = new Set<string>();
+  return employees.filter((employee) => {
+    const key = `${employee.userId}:${payrollEmployeeState(employee)}`;
+    return !seen.has(key) && Boolean(seen.add(key));
+  });
+}
+
 // The calculated net payout is shown only for a calculable employee in a
 // started month; otherwise the card shows a "needs review" state instead.
 export function getPayrollCalculatedNetAmount(employee: DashboardEmployee, future = false) {

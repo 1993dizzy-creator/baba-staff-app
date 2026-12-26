@@ -596,3 +596,39 @@ for (const lang of ["ko", "vi"]) {
     }, lang);
   });
 }
+
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: a repeated employee has one banner row, one count and one card, and contradictory rows give no count`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner }) => {
+      const absent = employee(43, "Repeated Absent", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] });
+      const ready = employee(44, "Repeated Ready");
+      const filters = page.getByRole("group", { name: ko ? "직원 필터" : "Lọc nhân viên" }).getByRole("button");
+      const numbers = async () => (await filters.allTextContents()).map(text => text.match(/\d+$/)?.[0] ?? null);
+      const cards = () => page.locator('[id^="payroll-review-"]').evaluateAll(nodes => nodes.map(node => node.id).filter(id => /^payroll-review-\d+$/.test(id)).sort());
+      await request(0, overviewUrl());
+      await reply(0, snapshot([absent, ready, absent, ready, employee(45, "Single")]));
+      await banner.waitFor();
+      assert.match(await banner.locator(".title").textContent(), ko ? /[^\d]1명/ : /[^\d]1 người/);
+      assert.deepEqual(await numbers(), ["3", "1", "3"]);
+      await banner.locator("button[aria-expanded]").click();
+      assert.deepEqual(await banner.locator("li[data-work-detail=item] strong").allTextContents(), ["Repeated Absent"]);
+      await page.getByRole("button", { name: ko ? /홀.*3/ : /Sảnh.*3/ }).click();
+      assert.deepEqual(await cards(), ["payroll-review-43", "payroll-review-44", "payroll-review-45"]);
+      // Switching back and forth must not leave an extra card behind.
+      for (const [index, expected] of [[1, ["payroll-review-43"]], [2, ["payroll-review-43", "payroll-review-44", "payroll-review-45"]], [1, ["payroll-review-43"]]]) {
+        await filters.nth(index).click();
+        assert.deepEqual(await cards(), expected);
+      }
+      await page.getByRole("button", { name: ko ? /홀.*1 \/ 3/ : /Sảnh.*1 \/ 3/ }).waitFor();
+      await page.screenshot({ path: `.local/payroll-review-work/repeated-${lang}-320.png` });
+      await page.getByRole("button", { name: ko ? "다음 달" : "Tháng sau" }).click();
+      await request(1, overviewUrl("2026-12"));
+      await reply(1, snapshot([absent, { ...absent, calculationStatus: "calculable", warningCodes: [] }, ready], "2026-12"));
+      await page.getByText(ko ? "급여 검토 업무 집계 확인 불가" : "Chưa thể tổng hợp việc kiểm tra lương").waitFor();
+      assert.equal(await banner.count(), 0);
+      assert.equal((await numbers())[1], null);
+      assert.equal(await count(), 2, "one read per month shown");
+    }, lang);
+  });
+}

@@ -50,7 +50,7 @@ test("payroll page wires filter changes to part expansion and closes an expanded
   assert.match(page, /onChange=\{changeFilter\}/);
   assert.match(page, /if\(overview&&overview\.month===month&&partsSyncedMonth!==overview\.month\)\{setPartsSyncedMonth\(overview\.month\);if\(filter!=="all"\)setExpandedParts/);
   // 파트 인원 표시는 기존 그대로 visible / total
-  assert.match(page, /filter==="all"\?group\.employees\.length:`\$\{group\.visibleEmployees\.length\} \/ \$\{group\.employees\.length\}`/);
+  assert.match(page, /filter==="all"\?group\.listed\.length:`\$\{group\.visibleEmployees\.length\} \/ \$\{group\.listed\.length\}`/);
 });
 
 // ---------------------------------------------------------------------------

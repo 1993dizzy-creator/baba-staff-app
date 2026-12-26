@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter } from "../lib/payroll/payroll-dashboard.ts";
+import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, uniquePayrollEmployees } from "../lib/payroll/payroll-dashboard.ts";
 import { paymentFailureCodes } from "../lib/payroll/payment-preflight.ts";
 import { calculateEmployeePit } from "../lib/payroll/tax.ts";
 import { getPayrollAccountingBlock } from "../lib/payroll/accounting.ts";
@@ -210,5 +210,21 @@ test("an employee outside a started batch is reviewed like anyone else and stays
   // The review is only a display: the payment check still refuses them.
   for (const accounting of [undefined, { status: "unconfirmed" }]) {
     assert.ok(paymentFailureCodes({ ...rows[2], blockingCount: 1 }, undefined, 1, accounting).includes("NET_AMOUNT_UNAVAILABLE"));
+  }
+});
+
+test("a repeated employee is listed once, and rows that contradict each other are never settled by hiding one", () => {
+  const absent = employee(3, ["MISSING_CHECK_IN"], { part: "hall" });
+  const ready = employee(4, [], { calculationStatus: "calculable", part: "hall" });
+  const repeated = [absent, ready, structuredClone(absent), structuredClone(ready), { ...absent, warningCodes: ["MISSING_CHECK_OUT"] }];
+  assert.deepEqual(uniquePayrollEmployees(repeated), [absent, ready]);
+  assert.deepEqual(ids(work(repeated)), [3]);
+  assert.deepEqual([...work(repeated).rows[0].codes], ["MISSING_CHECK_IN", "MISSING_CHECK_OUT"], "no reason is lost");
+  assert.deepEqual(countPayrollDashboardFilters(uniquePayrollEmployees(repeated), new Set([3])), { all: 2, review: 1, unpaid: 2, paid: 0 });
+  for (const change of [{ calculationStatus: "calculable" }, { part: "bar" }, { payment: { user_id: 3, payment_status: "paid" } },
+    { tax: unregistered }, { accounting: { status: "confirmed" } }]) {
+    const rows = [absent, ready, { ...absent, ...change }];
+    assert.equal(work(rows), null, JSON.stringify(change));
+    assert.equal(uniquePayrollEmployees(rows).length, 3);
   }
 });
