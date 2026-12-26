@@ -29,7 +29,7 @@ import BulkPayrollPayment from "@/components/payroll/BulkPayrollPayment";
 import PayrollAccountingConfirm from "@/components/payroll/PayrollAccountingConfirm";
 import { PayrollStatusTotals } from "@/components/payroll/PayrollStatusTotals";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
-import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
+import { collectPayrollReviewWork, isCommonPayrollTaxReview, isPayrollTaxReview, payrollTaxReviewUserIds, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewCategoryForCode, payrollReviewCategoryHref, payrollReviewCategoryLabel } from "@/lib/payroll/review-reasons";
 
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
@@ -57,6 +57,15 @@ function notifyMonthWrites(writes: MonthWrites) {
 }
 
 function currentMonth() { return new Intl.DateTimeFormat("en-CA", { timeZone:"Asia/Ho_Chi_Minh", year:"numeric", month:"2-digit" }).format(new Date()).slice(0, 7); }
+const reviewStyles = {
+  list: { gap: 6 },
+  item: { display: "grid", minWidth: 0, gap: 2 },
+  row: { gridTemplateColumns: "minmax(0, 1fr) auto", alignItems: "center", gap: 8 },
+  reasons: { display: "grid", gap: 2, margin: 0, padding: 0, listStyle: "none" },
+  link: { color: "inherit" },
+  names: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0 10px" },
+  nameButton: { minHeight: 28, padding: 0, border: 0, background: "none", color: "inherit", font: "inherit", fontWeight: 700, textDecoration: "underline", textUnderlineOffset: 2, cursor: "pointer", overflowWrap: "anywhere" },
+} satisfies Record<string, CSSProperties>;
 function monthText(month:string, format:string) { return format.replace("{year}",month.slice(2,4)).replace("{month}",String(Number(month.slice(5)))); }
 
 export default function AdminPayrollPage() {
@@ -175,7 +184,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     if (!currentView() || overviewUnreliable) return;
     const employee = overview.employees.find(row => row.userId === userId);
     if (!employee) return;
-    if (!matchesPayrollDashboardFilter(employee, filter)) setFilter("all");
+    if (!matchesPayrollDashboardFilter(employee, filter, taxReviewUserIds)) setFilter("all");
     setExpandedParts(parts => new Set([...parts, getPartKey(employee.part)]));
     setExpandedUserId(employee.userId);
     setWorkTarget({
@@ -187,6 +196,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   }
   const reviewWork = useMemo(() => overviewUnreliable ? null : collectPayrollReviewWork(overview),
     [overview, overviewUnreliable]);
+  // The list keeps showing the last month read, so the filter follows that month even while the banner waits for a fresh one.
+  const taxReviewUserIds = useMemo(() => payrollTaxReviewUserIds(overview ?? { employees: [], future: false }), [overview]);
   const extraWorkReviews = useMemo(() => {
     if (overviewUnreliable || overview.future) return [];
     return overview.employees.flatMap(employee => {
@@ -215,50 +226,47 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
   const reviewPeople = (count: number) => vi ? `${count} người` : `${count}명`;
   const reviewCardLabel = vi ? "Xem hồ sơ lương" : "급여 카드 보기";
-  const reviewDetails = (rows: ReviewWorkRows, commonTax: ReviewWorkResult["commonTax"] = []) => <>
-    {commonTax.length > 0 && <div data-work-detail="item">
-      <strong>{vi ? "Chính sách thuế chung" : "공통 세무 정책"}</strong>
-      <ul data-work-detail="list">{commonTax.map(([code, affected]) => <li key={code} data-work-detail="item">
+  const reviewCardButton = (employee: ReviewWorkRows[number]["employee"], label: string, style?: CSSProperties) =>
+    <button type="button" style={style} aria-label={`${employee.name} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>{label}</button>;
+  // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
+  const reviewDetails = ({ rows, commonTax }: ReviewWorkResult) => {
+    const ownRows = rows.map(({ employee, codes }) => ({ employee, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)) }))
+      .filter(row => row.codes.length > 0);
+    const listed = new Set(ownRows.map(row => row.employee.userId));
+    return <ul data-work-detail="list" style={reviewStyles.list}>
+      {commonTax.map(([code, affected]) => <li key={code} data-work-detail="item" style={reviewStyles.item}>
         <div data-work-detail="heading">
-          <span>{reviewLabel(l, code)}</span><span data-work-detail="meta">{vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</span>
+          <strong>{vi ? "Chính sách thuế chung" : "공통 세무 정책"}</strong><span data-work-detail="meta">{vi ? "Ảnh hưởng" : "영향"} {reviewPeople(affected)}</span>
         </div>
-        <span data-work-detail="meta">{rows.filter(row => row.codes.has(code)).map(row => row.employee.name).join(" · ")}</span>
-      </li>)}</ul>
-    </div>}
-    <ul data-work-detail="list">
-      {rows.map(({ employee, codes }) => {
-        const individualCodes = [...codes].filter(code => !isCommonPayrollTaxReview(code));
-        return <li key={employee.userId} data-work-detail="item">
+        <span>{reviewLabel(l, code)}</span>
+        <div data-work-detail="meta" style={reviewStyles.names}>{rows.filter(row => row.codes.has(code)).map(({ employee }) =>
+          <span key={employee.userId}>{listed.has(employee.userId) ? employee.name : reviewCardButton(employee, employee.name, reviewStyles.nameButton)}</span>)}</div>
+      </li>)}
+      {ownRows.map(({ employee, codes }) => <li key={employee.userId} data-work-detail="item" style={reviewStyles.row}>
+        <div style={reviewStyles.item}>
           <strong>{employee.name}</strong>
-          {individualCodes.length > 0 && <ul data-work-detail="list">{individualCodes.map(code => {
+          <ul style={reviewStyles.reasons}>{codes.map(code => {
             const category = payrollReviewCategoryForCode(code);
             const href = payrollReviewCategoryHref(category, employee.userId, month);
-            return <li key={code} data-work-detail="heading">
-              <span>{reviewLabel(l, code)}</span>
-              {href && <Link href={href}>{payrollReviewCategoryLabel(category, l)} →</Link>}
-            </li>;
-          })}</ul>}
-          <div data-work-detail="actions">
-            <button type="button" aria-label={`${employee.name} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>
-              {reviewCardLabel}
-            </button>
-          </div>
-        </li>;
-      })}
-    </ul>
-  </>;
+            return <li key={code}>{href ? <Link href={href} style={reviewStyles.link} title={payrollReviewCategoryLabel(category, l)}>{reviewLabel(l, code)}</Link> : reviewLabel(l, code)}</li>;
+          })}</ul>
+        </div>
+        <div data-work-detail="actions">{reviewCardButton(employee, vi ? "Hồ sơ" : "카드")}</div>
+      </li>)}
+    </ul>;
+  };
   function togglePart(part:string){setExpandedParts(previous=>{const next=new Set(previous);if(next.has(part))next.delete(part);else next.add(part);return next})}
   const dashboardSummary=useMemo(()=>buildPayrollDashboardSummary(overview?.employees??[]),[overview]);
-  const filterCounts=useMemo(()=>countPayrollDashboardFilters(overview?.employees??[]),[overview]);
+  const filterCounts=useMemo(()=>countPayrollDashboardFilters(overview?.employees??[],taxReviewUserIds),[overview,taxReviewUserIds]);
   const groups=useMemo(()=>{const map=new Map<string,PayrollOverviewEmployee[]>();for(const employee of overview?.employees??[]){const key=getPartKey(employee.part);map.set(key,[...(map.get(key)??[]),employee])}return [...map.entries()].map(([part,employees])=>({part,meta:getPartMeta(part),employees:sortPayrollEmployeesByHeaderAmount(employees.sort(comparePayrollEmployees),overview?.future===true)})).sort((a,b)=>a.meta.rank-b.meta.rank||a.part.localeCompare(b.part))},[overview]);
-  const visibleGroups=useMemo(()=>groups.map(group=>({...group,visibleEmployees:group.employees.filter(employee=>matchesPayrollDashboardFilter(employee,filter))})).filter(group=>group.visibleEmployees.length>0),[groups,filter]);
+  const visibleGroups=useMemo(()=>groups.map(group=>({...group,visibleEmployees:group.employees.filter(employee=>matchesPayrollDashboardFilter(employee,filter,taxReviewUserIds))})).filter(group=>group.visibleEmployees.length>0),[groups,filter,taxReviewUserIds]);
   const mealAllowanceEligibleUserIds=useMemo(()=>new Set(overview?.mealAllowanceEligibleUserIds??[]),[overview]);
   const attendanceBonusEligibleUserIds=useMemo(()=>new Set(overview?.attendanceBonusEligibleUserIds??[]),[overview]);
   // 필터 변경: 해당 필터 결과가 있는 파트만 펼치고("전체"는 기본 정책), 펼쳐 둔 직원 카드는 닫는다.
-  function changeFilter(next:PayrollDashboardFilter){setFilter(next);setExpandedUserId(null);setExpandedParts(expandedPartsForPayrollFilter(groups,next))}
+  function changeFilter(next:PayrollDashboardFilter){setFilter(next);setExpandedUserId(null);setExpandedParts(expandedPartsForPayrollFilter(groups,next,taxReviewUserIds))}
   // 필터가 걸린 채 다른 월 자료가 로드되면 그 월 기준으로 한 번만 다시 맞춘다(지급 후 같은 월 재조회 때는 사용자가 연 파트를 유지).
   const [partsSyncedMonth,setPartsSyncedMonth]=useState<string|null>(null);
-  if(overview&&overview.month===month&&partsSyncedMonth!==overview.month){setPartsSyncedMonth(overview.month);if(filter!=="all")setExpandedParts(expandedPartsForPayrollFilter(groups,filter))}
+  if(overview&&overview.month===month&&partsSyncedMonth!==overview.month){setPartsSyncedMonth(overview.month);if(filter!=="all")setExpandedParts(expandedPartsForPayrollFilter(groups,filter,taxReviewUserIds))}
   // 월 이동 시 URL도 같은 월로 바꿔(replace) 표시 월과 URL이 어긋나지 않게 한다. 다른 쿼리 값은 유지한다.
   function moveMonth(amount:number){const[y,m]=month.split("-").map(Number);const date=new Date(Date.UTC(y,m-1+amount,1));const next=`${date.getUTCFullYear()}-${String(date.getUTCMonth()+1).padStart(2,"0")}`;setExpandedParts(new Set(DEFAULT_EXPANDED_PAYROLL_PARTS));setMonth(next);const query=new URLSearchParams(searchParams.toString());query.set("month",next);router.replace(`${pathname}?${query.toString()}`,{scroll:false})}
   // 뒤로가기 등으로 URL 월만 바뀐 경우 그 월로 맞춘다(같은 URL 값은 한 번만 반영해 월 이동과 충돌하지 않음).
@@ -285,13 +293,10 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       },
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
-          description: `${month} · ${vi ? "Chỉ tính các lý do kiểm tra riêng của bảng lương." : "급여 고유 검토 사유가 있는 직원만 집계합니다."}`,
-          details: reviewDetails(reviewWork.rows) }
+          description: `${month} · ${vi ? "Chỉ tính nhân viên cần kiểm tra cách tính lương hoặc thuế." : "급여 산정·세무 확인이 필요한 직원만 집계합니다."}${
+            reviewWork.rows.some(row => [...row.codes].some(isPayrollTaxReview)) ? (vi ? " Thuế chưa xác định, không phải 0₫." : " 확인 전 세액은 0₫이 아니라 미확정입니다.") : ""}`,
+          details: reviewDetails(reviewWork) }
         : { id: "payroll-review", kind: "info", title: reviewUnavailable }),
-      reviewWork && reviewWork.accountingRows.length > 0 && { id: "payroll-accounting", kind: "info",
-        title: vi ? "Chờ kế toán xác nhận BH/TNCN" : "보험·TNCN 회계 확인 대기", count: reviewWork.accountingRows.length, countSuffix: vi ? " người" : "명",
-        description: `${month} · ${vi ? "Lương trước khấu trừ vẫn được tính. Số thuế chưa xác định, không phải 0₫." : "공제 전 급여 산정은 정상입니다. 세액은 0원이 아니라 미확정입니다."}`,
-        details: reviewDetails(reviewWork.accountingRows, reviewWork.commonTax) },
     ]} />
     {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} userId={extraWorkTarget.userId} month={month}
       ids={extraWorkTarget.ids} request={requestWrite} isCurrent={currentView}

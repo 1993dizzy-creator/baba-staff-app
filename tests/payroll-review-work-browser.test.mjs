@@ -278,14 +278,12 @@ test("shared tax policy reasons show the affected count and link to cards withou
       review({ warningCodes: tax.warningCodes, tax }),
       review({ userId: 42, name: "Another Employee", warningCodes: tax.warningCodes, tax }),
     ]));
-    // These rows also carry calculationStatus requires_review; tax alone is never a payroll review.
-    assert.equal(await banner.count(), 0);
-    const accounting = page.locator('[data-work-banner="info"]').filter({ hasText: "보험·TNCN 회계 확인 대기" });
-    await accounting.locator("button[aria-expanded]").click();
-    await accounting.getByText("공통 세무 정책", { exact: true }).waitFor();
-    assert.equal(await accounting.getByText(/영향 2명/).count(), 1);
-    assert.equal(await accounting.getByRole("link").count(), 0);
-    await accounting.getByRole("button", { name: /Another Employee/ }).click();
+    await banner.locator("button[aria-expanded]").click();
+    assert.match(await banner.locator(".title").textContent(), /2명/);
+    await banner.getByText("공통 세무 정책", { exact: true }).waitFor();
+    assert.equal(await banner.getByText(/영향 2명/).count(), 1);
+    assert.equal(await banner.getByRole("link").count(), 0);
+    await banner.getByRole("button", { name: /Another Employee/ }).click();
     await page.waitForFunction(() => document.activeElement.id === "payroll-review-42");
     assert.equal(await count(), 1);
   });
@@ -381,5 +379,81 @@ test("discarded Overview after a write keeps both banners hidden and payment loc
     assert.equal(await banner.count(), 0);
     assert.equal(await extra.count(), 0);
     assert.equal(await count(), 5);
+  });
+});
+
+// 11-B3-C: one banner for payroll and tax reasons.
+const taxed = (userId, name, ...warningCodes) => employee(userId, name, { tax: { status: "requires_review", warningCodes } });
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: tax exceptions share the review banner, one row per employee, at 320, 390 and 1280px`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner, extra }) => {
+      const rows = [
+        review({ name: "Trần Thị Mai Phương", tax: { status: "requires_review", warningCodes: ["TAX_PROFILE_REQUIRES_REVIEW", "TAX_PROFILE_REQUIRES_REVIEW"] } }),
+        taxed(42, "Nguyễn Hoàng Minh Khôi", "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW"),
+        taxed(43, "Lê An", "TAX_POLICY_MISSING"), taxed(44, "Võ Bình", "TAX_POLICY_MISSING"),
+        employee(45, "Zero Tax", { tax: { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 } }),
+        employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"] }),
+      ];
+      await request(0, overviewUrl());
+      await reply(0, snapshot(rows));
+      await banner.waitFor();
+      assert.equal(await page.locator("[data-work-banner]").count(), 2, "extra work and payroll review only");
+      assert.match(await banner.locator(".title").textContent(), ko ? /4명/ : /4 người/);
+      assert.match(await extra.locator(".title").textContent(), ko ? /1건/ : /1 mục/);
+      await banner.locator("button[aria-expanded]").click();
+      assert.equal(await banner.getByText(ko ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
+      assert.equal(await banner.getByText(ko ? "영향 2명" : "Ảnh hưởng 2 người", { exact: true }).count(), 1);
+      for (const name of ["Trần Thị Mai Phương", "Nguyễn Hoàng Minh Khôi", "Lê An", "Võ Bình"]) {
+        assert.equal(await banner.getByRole("button", { name }).count(), 1, name);
+        assert.equal(await banner.getByText(name, { exact: true }).count(), 1, name);
+      }
+      const mai = banner.locator("li").filter({ hasText: "Trần Thị Mai Phương" }).first();
+      assert.equal(await mai.getByRole("link").count(), 2, "contract and TNCN are told apart in one row");
+      for (const name of ["Zero Tax", "No Check Out"]) assert.equal(await banner.getByText(name).count(), 0);
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        const layout = await banner.evaluate(node => ({
+          over: [...node.querySelectorAll("*")].filter(item => item.clientWidth > 0 && getComputedStyle(item).display !== "inline"
+            && !String(item.className).includes("srOnly") && item.scrollWidth > item.clientWidth + 1).map(item => item.outerHTML.slice(0, 120)),
+          page: document.documentElement.scrollWidth, right: node.getBoundingClientRect().right }));
+        assert.deepEqual([layout.over, layout.page <= width, layout.right <= width], [[], true, true], `${width}px`);
+        await page.screenshot({ path: `.local/payroll-review-work/${lang}-${width}.png` });
+      }
+      // The filter adds the tax exceptions to the attendance and contract ones, and opening a card keeps it.
+      const filter = page.getByRole("button", { name: ko ? /^확인 필요/ : /^Cần kiểm tra \d/ });
+      assert.match(await filter.textContent(), /5$/);
+      await filter.click();
+      await banner.getByRole("button", { name: "Lê An" }).click();
+      await page.waitForFunction(() => document.activeElement.id === "payroll-review-43");
+      assert.equal(await filter.getAttribute("aria-pressed"), "true");
+      assert.equal(await count(), 1, "no extra request");
+    }, lang);
+  });
+}
+
+test("no banner without an exception, and unknown tax or a failed read is never shown as zero", { skip }, async () => {
+  await run(async ({ page, request, reply, count, banner }) => {
+    const waiting = employee(45, "Zero Tax", { insuranceEnrolled: false, tax: { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 } });
+    await request(0, overviewUrl());
+    await reply(0, snapshot([waiting]));
+    await page.getByRole("button", { name: /^확인 필요/ }).waitFor();
+    assert.equal(await page.locator("[data-work-banner]").count(), 0);
+    await page.getByRole("button", { name: "다음 달" }).click();
+    await request(1, overviewUrl("2026-12"));
+    await page.getByRole("button", { name: "이전 달" }).click();
+    await request(2, overviewUrl());
+    await reply(1, snapshot([taxed(43, "Late month", "TAX_PROFILE_REQUIRES_REVIEW")], "2026-12"));
+    await reply(2, snapshot([taxed(44, "Unknown tax")]));
+    await page.getByText("급여 검토 업무 집계 확인 불가").waitFor();
+    assert.equal(await banner.count(), 0);
+    assert.match(await page.getByRole("button", { name: /^확인 필요/ }).textContent(), /1$/);
+    await page.getByRole("button", { name: "다음 달" }).click();
+    await request(3, overviewUrl("2026-12"));
+    await reply(3, { ok: false }, 500);
+    await page.getByText(/실시간 급여를 불러오지 못했습니다/).waitFor();
+    assert.equal(await page.locator("[data-work-banner]").count(), 0);
+    assert.equal(await page.getByText("Late month").count(), 0);
+    assert.equal(await count(), 4);
   });
 });

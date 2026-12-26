@@ -14,11 +14,25 @@ export const PAYROLL_REVIEW_WORK_CODES = [
 
 type ReviewCode = typeof PAYROLL_REVIEW_WORK_CODES[number];
 const allowedCodes: ReadonlySet<string> = new Set(PAYROLL_REVIEW_WORK_CODES);
-const isTaxReview = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
+export const isPayrollTaxReview = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
 export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
 
 type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting">;
 type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<ReviewCode> };
+
+type TaxReviewEmployee = Pick<PayrollOverviewEmployee, "userId" | "payment" | "tax" | "accounting">;
+/** TNCN that could not be determined. Amounts confirmed by accounting settle it; a calculated 0 is not an exception. */
+const needsTaxReview = (employee: Pick<TaxReviewEmployee, "tax" | "accounting">) =>
+  employee.tax?.status === "requires_review" && employee.accounting?.status !== "confirmed";
+
+/** The same tax exceptions for the "needs review" filter, whose attendance and contract scope is wider than the banner's. */
+export function payrollTaxReviewUserIds({ employees, future, paymentBatch }: {
+  employees: readonly TaxReviewEmployee[]; future: boolean; paymentBatch?: { status: "paying" | "completed" } | null;
+}): ReadonlySet<number> {
+  if (future || paymentBatch?.status === "completed") return new Set();
+  return new Set(employees.filter(employee => needsTaxReview(employee) && employee.payment?.payment_status !== "paid"
+    && !(paymentBatch && !employee.payment)).map(employee => employee.userId));
+}
 
 // Only explicit Overview evidence is eligible. Card-only fallback reasons are not input.
 export function collectPayrollReviewWork(
@@ -34,7 +48,7 @@ export function collectPayrollReviewWork(
   },
 ) {
   if (typeof future !== "boolean" || paymentBatch === undefined) return null;
-  if (future || paymentBatch?.status === "completed") return { rows: [], accountingRows: [], commonTax: [] };
+  if (future || paymentBatch?.status === "completed") return { rows: [], commonTax: [] };
   let expectedUnpaid = 0;
   if (paymentBatch !== null) {
     const { id, target_employee_count: target, paid_employee_count: paid } = paymentBatch;
@@ -43,13 +57,12 @@ export function collectPayrollReviewWork(
       typeof paid !== "number" || !Number.isSafeInteger(paid) || paid < 0 || paid > target) return null;
     expectedUnpaid = target - paid;
   }
-  // Payroll reasons keep the salary from being calculated; insurance/TNCN reasons only wait for accounting.
+  // One row per employee: reasons that stop the calculation and tax exceptions, which leave the salary calculable.
   const rows = new Map<number, ReviewWork>();
-  const accountingRows = new Map<number, ReviewWork>();
-  const add = (target: Map<number, ReviewWork>, employee: ReviewWorkEmployee, code: ReviewCode) => {
-    const row = target.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
+  const add = (employee: ReviewWorkEmployee, code: ReviewCode) => {
+    const row = rows.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
     row.codes.add(code);
-    target.set(employee.userId, row);
+    rows.set(employee.userId, row);
   };
   const paid = new Set<number>();
   const batchPayments = new Map<number, "paid" | "unpaid" | null>();
@@ -72,34 +85,36 @@ export function collectPayrollReviewWork(
     }
     if (paymentBatch && paymentStatus === null) continue;
     if (!["requires_review", "calculated", "not_applicable"].includes(employee.tax?.status)) return null;
-    if (employee.tax.status === "requires_review" && employee.accounting?.status !== "confirmed") {
+    const taxCodes: ReviewCode[] = [];
+    if (needsTaxReview(employee)) {
       if (!Array.isArray(employee.tax.warningCodes)) return null;
       for (const code of employee.tax.warningCodes) {
-        if (allowedCodes.has(code) && isTaxReview(code)) add(accountingRows, employee, code as ReviewCode);
+        if (allowedCodes.has(code) && isPayrollTaxReview(code)) taxCodes.push(code as ReviewCode);
+      }
+      // An undetermined tax without a known reason is not "nothing to review".
+      if (taxCodes.length === 0) return null;
+    }
+    if (employee.calculationStatus !== "calculable") {
+      if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string")) return null;
+      for (const code of employee.warningCodes) {
+        if (allowedCodes.has(code) && !isPayrollTaxReview(code)) add(employee, code as ReviewCode);
       }
     }
-    if (employee.calculationStatus === "calculable") continue;
-    if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string")) return null;
-    for (const code of employee.warningCodes) {
-      if (allowedCodes.has(code) && !isTaxReview(code)) add(rows, employee, code as ReviewCode);
-    }
+    for (const code of taxCodes) add(employee, code);
   }
   if (paymentBatch) {
     const distinctUnpaid = [...batchPayments.values()].filter(status => status === "unpaid").length;
     // Paid rows can disappear from the live roster. Every unpaid member must still be present.
     if (distinctUnpaid !== expectedUnpaid || paid.size > (paymentBatch.paid_employee_count ?? 0)) return null;
   }
-  for (const id of paid) {
-    rows.delete(id);
-    accountingRows.delete(id);
-  }
+  for (const id of paid) rows.delete(id);
   const commonTax = new Map<ReviewCode, number>();
-  for (const { codes } of accountingRows.values()) {
+  for (const { codes } of rows.values()) {
     for (const code of codes) {
       if (isCommonPayrollTaxReview(code)) commonTax.set(code, (commonTax.get(code) ?? 0) + 1);
     }
   }
-  return { rows: [...rows.values()], accountingRows: [...accountingRows.values()], commonTax: [...commonTax] };
+  return { rows: [...rows.values()], commonTax: [...commonTax] };
 }
 
 export type PayrollOverviewWrite = (url: string, init: RequestInit) => Promise<Response>;
