@@ -235,6 +235,70 @@ test('card collision, lost response and mismatched or absent reads hold the orig
   }
 });
 
+test('result lookup tells an unregistered deposit apart from a submitted one that is still undecided', async () => {
+  const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at), cancelled = { ...actual, status: 'cancelled' };
+  const first = { 0: '2026-09-14T18:22:49', 1: '500' }, data = sources([sale(1, '2026-09-10', 1000)]);
+  const request = { depositAt: at, businessDate: '2026-09-14', amount: 500, memo: '', allocations: [{ transactionId: 1, allocatedAmount: 500 }] };
+  const heldKey = `${cardStorageKey}:held:${at}:500`;
+  const reply = body => () => body ? Response.json({ ok: true, ...body }) : Response.json({ ok: false }, { status: 503 });
+  const last = (state, slot) => state.updates.findLast(update => update.slot === slot)?.value;
+  for (const lang of ['ko', 'vi']) {
+    const t = formFixture({ lang, sources: data }).form.cardDepositText[lang];
+    // Nothing submitted: no checkpoint, no hold wording, registration stays available.
+    for (const [body, text, alert] of [
+      [{ status: 'absent' }, t.lookupAbsent, false], [{ status: 'found', reconciliation: actual }, t.lookupFound, false],
+      [{ status: 'found', reconciliation: cancelled }, t.foundCancelled, true], [{ status: 'ambiguous' }, t.foundMultiple, true],
+      [null, t.lookupFailed, true],
+    ]) {
+      const state = formFixture({ lang, sources: data, states: first, fetcher: reply(body) });
+      await state.draft.readPending();
+      assert.deepEqual(last(state, 9), { text, alert });
+      assert.equal(last(state, 3), '');
+      assert.equal(state.storage.size + state.shared.size, 0);
+      assert.equal(state.calls.length, 1);
+      const shown = formFixture({ lang, sources: data, states: { ...first, 9: { text, alert } } });
+      assert.ok(shown.html.includes(`role="${alert ? 'alert' : 'status'}" data-card-deposit-lookup`));
+      assert.ok(shown.html.includes(text));
+      assert.equal(shown.draft.canSubmit, true);
+      shown.draft.setAmount('600');
+      assert.equal(last(shown, 9), null, 'a changed key drops the old answer');
+      shown.updates.length = 0;
+      shown.draft.setDepositAt('2026-09-15T10:00');
+      assert.equal(last(shown, 9), null);
+    }
+    // Submitted: always held, whether active in this tab or resumed from the shared checkpoint.
+    const mismatch = { ...actual, lines: [] }, collision = { ...request, collision: true };
+    for (const [original, body, text, onCreated] of [
+      [request, { status: 'absent' }, t.pendingAbsent], [request, { status: 'found', reconciliation: mismatch }, t.pendingMismatch],
+      [request, { status: 'found', reconciliation: cancelled }, t.foundCancelled], [request, { status: 'ambiguous' }, t.foundMultiple],
+      [request, null, t.pendingLookupFailed],
+      [request, { status: 'found', reconciliation: actual }, t.pendingUnfinished, () => { throw new Error('refresh failed'); }],
+      [collision, { status: 'found', reconciliation: actual }, t.collision], [collision, { status: 'absent' }, t.collision],
+      [collision, null, t.pendingLookupFailed],
+    ]) for (const active of [true, false]) {
+      const stored = JSON.stringify(original);
+      const state = formFixture({ lang, sources: data, states: active ? { ...first, 6: original } : first,
+        shared: new Map([[heldKey, stored]]), fetcher: reply(body), ...(onCreated ? { onCreated } : {}) });
+      if (active) state.storage.set(cardStorageKey, stored);
+      await state.draft.readPending();
+      assert.equal(last(state, 3), text);
+      assert.equal(last(state, 9), null);
+      assert.equal(state.storage.get(cardStorageKey), stored);
+      assert.equal(state.shared.get(heldKey), stored);
+      assert.equal(state.calls.length, 1);
+      assert.notEqual(state.calls[0].options.method, 'POST');
+      if (active) assert.equal(state.draft.canSubmit, false);
+    }
+    // Another active request in this tab: never answered as a new deposit.
+    const blocked = formFixture({ lang, sources: data, states: first, shared: new Map([[heldKey, JSON.stringify(request)]]) });
+    blocked.storage.set(cardStorageKey, JSON.stringify({ ...request, amount: 700 }));
+    await blocked.draft.readPending();
+    assert.equal(last(blocked, 3), t.hold);
+    assert.equal(blocked.calls.length, 0);
+    if (lang === 'vi') for (const key of Object.keys(t).filter(key => /^(lookup|found|pending)/.test(key))) assert.doesNotMatch(t[key], /[가-힣]/);
+  }
+});
+
 test('a parked ordinary deposit is held before either replay POST and can recover in another tab', async () => {
   const at = '2026-09-14T18:22:49+07:00', actual = depositEvidence(500, at);
   const data = sources([sale(1, '2026-09-10', 1000)]), first = { 0: '2026-09-14T18:22:49', 1: '500' };
