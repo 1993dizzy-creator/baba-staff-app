@@ -92,20 +92,19 @@ export function buildPayrollDashboardSummary(employees: readonly DashboardEmploy
   };
 }
 
-// "확인 필요"는 급여를 산정할 수 없는 직원과 세무 예외(payrollTaxReviewUserIds)를 직원별로 한 번 센다.
-// 세무 예외여도 급여 산정 가능 여부(calculationStatus)와 요약 집계는 바뀌지 않는다.
-const NO_TAX_REVIEW: ReadonlySet<number> = new Set();
-
-export function matchesPayrollDashboardFilter(employee: DashboardEmployee, filter: PayrollDashboardFilter, taxReviewUserIds = NO_TAX_REVIEW) {
-  if (filter === "review") return isPayrollEmployeeReviewRequired(employee) || taxReviewUserIds.has(employee.userId);
+// "확인 필요"는 배너와 같은 직원 집합(collectPayrollReviewWork)을 직원 ID로 한 번씩 센다.
+// 집합을 확인할 수 없으면(undefined) 산정 불가 직원만 목록에 남기며, 그 인원은 확정 집계로 표시하지 않는다.
+export function matchesPayrollDashboardFilter(employee: DashboardEmployee, filter: PayrollDashboardFilter, reviewUserIds?: ReadonlySet<number>) {
+  if (filter === "review") return reviewUserIds ? reviewUserIds.has(employee.userId) : isPayrollEmployeeReviewRequired(employee);
   if (filter === "unpaid") return !isPayrollEmployeePaid(employee);
   if (filter === "paid") return isPayrollEmployeePaid(employee);
   return true;
 }
 
-export function countPayrollDashboardFilters(employees: readonly DashboardEmployee[], taxReviewUserIds = NO_TAX_REVIEW) {
+export function countPayrollDashboardFilters(employees: readonly DashboardEmployee[], reviewUserIds?: ReadonlySet<number>) {
   return Object.fromEntries(
-    PAYROLL_DASHBOARD_FILTERS.map((filter) => [filter, employees.filter((employee) => matchesPayrollDashboardFilter(employee, filter, taxReviewUserIds)).length]),
+    PAYROLL_DASHBOARD_FILTERS.map((filter) => [filter, filter === "review" && reviewUserIds ? reviewUserIds.size
+      : employees.filter((employee) => matchesPayrollDashboardFilter(employee, filter, reviewUserIds)).length]),
   ) as Record<PayrollDashboardFilter, number>;
 }
 
@@ -197,8 +196,8 @@ export const DEFAULT_EXPANDED_PAYROLL_PARTS: readonly string[] = ["owner"];
 export function expandedPartsForPayrollFilter<T extends DashboardEmployee>(
   groups: readonly { part: string; employees: readonly T[] }[],
   filter: PayrollDashboardFilter,
-  taxReviewUserIds = NO_TAX_REVIEW,
+  reviewUserIds?: ReadonlySet<number>,
 ): Set<string> {
   if (filter === "all") return new Set(DEFAULT_EXPANDED_PAYROLL_PARTS);
-  return new Set(groups.filter((group) => group.employees.some((employee) => matchesPayrollDashboardFilter(employee, filter, taxReviewUserIds))).map((group) => group.part));
+  return new Set(groups.filter((group) => group.employees.some((employee) => matchesPayrollDashboardFilter(employee, filter, reviewUserIds))).map((group) => group.part));
 }

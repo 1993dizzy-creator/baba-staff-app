@@ -102,7 +102,7 @@ for (const lang of ["ko", "vi"]) {
       await filter.click();
       await openReview();
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
-      assert.equal(await banner.locator("li:has(button)").count(), 1);
+      assert.equal(await banner.locator("li[data-work-detail=item]").count(), 1);
       assert.match(await banner.getByRole("link").getAttribute("href"), /userId=41/);
       assert.doesNotMatch(await banner.getByRole("link").getAttribute("href"), /month=/i);
       assert.equal(await banner.locator("button button, button a").count(), 0);
@@ -382,8 +382,10 @@ test("discarded Overview after a write keeps both banners hidden and payment loc
   });
 });
 
-// 11-B3-C: one banner for payroll and tax reasons.
-const taxed = (userId, name, ...warningCodes) => employee(userId, name, { tax: { status: "requires_review", warningCodes } });
+// 11-B3-C: one banner for payroll and tax reasons, over the same employees as the filter.
+// A stored profile that is wrong keeps its ID; nobody having registered one has neither.
+const taxed = (userId, name, ...warningCodes) => employee(userId, name, { tax: { status: "requires_review", warningCodes, taxProfileId: userId, profileSnapshot: { id: userId } } });
+const unregistered = { status: "requires_review", warningCodes: ["TAX_PROFILE_REQUIRES_REVIEW"], taxProfileId: null, profileSnapshot: null };
 for (const lang of ["ko", "vi"]) {
   const ko = lang === "ko";
   test(`${lang}: tax exceptions share the review banner, one row per employee, at 320, 390 and 1280px`, { skip }, async () => {
@@ -399,7 +401,7 @@ for (const lang of ["ko", "vi"]) {
       await reply(0, snapshot(rows));
       await banner.waitFor();
       assert.equal(await page.locator("[data-work-banner]").count(), 2, "extra work and payroll review only");
-      assert.match(await banner.locator(".title").textContent(), ko ? /4명/ : /4 người/);
+      assert.match(await banner.locator(".title").textContent(), ko ? /5명/ : /5 người/);
       assert.match(await extra.locator(".title").textContent(), ko ? /1건/ : /1 mục/);
       await banner.locator("button[aria-expanded]").click();
       assert.equal(await banner.getByText(ko ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
@@ -410,7 +412,10 @@ for (const lang of ["ko", "vi"]) {
       }
       const mai = banner.locator("li").filter({ hasText: "Trần Thị Mai Phương" }).first();
       assert.equal(await mai.getByRole("link").count(), 2, "contract and TNCN are told apart in one row");
-      for (const name of ["Zero Tax", "No Check Out"]) assert.equal(await banner.getByText(name).count(), 0);
+      assert.equal(await mai.getByRole("button", { name: ko ? "추가근무 승인 대기" : "Chờ duyệt làm thêm", exact: true }).count(), 1, "extra work opens its own window");
+      const absent = banner.locator("li").filter({ hasText: "No Check Out" }).first();
+      assert.equal(await absent.getByRole("link", { name: ko ? "근태 미완료" : "Chấm công chưa hoàn tất", exact: true }).getAttribute("href"), `/admin/payroll/attendance/46?month=${month}`);
+      assert.equal(await banner.getByText("Zero Tax").count(), 0);
       for (const width of [320, 390, 1280]) {
         await page.setViewportSize({ width, height: 900 });
         const layout = await banner.evaluate(node => ({
@@ -420,7 +425,7 @@ for (const lang of ["ko", "vi"]) {
         assert.deepEqual([layout.over, layout.page <= width, layout.right <= width], [[], true, true], `${width}px`);
         await page.screenshot({ path: `.local/payroll-review-work/${lang}-${width}.png` });
       }
-      // The filter adds the tax exceptions to the attendance and contract ones, and opening a card keeps it.
+      // The filter counts exactly the banner's employees, and opening a card keeps it.
       const filter = page.getByRole("button", { name: ko ? /^확인 필요/ : /^Cần kiểm tra \d/ });
       assert.match(await filter.textContent(), /5$/);
       await filter.click();
@@ -428,6 +433,8 @@ for (const lang of ["ko", "vi"]) {
       await page.waitForFunction(() => document.activeElement.id === "payroll-review-43");
       assert.equal(await filter.getAttribute("aria-pressed"), "true");
       assert.equal(await count(), 1, "no extra request");
+      await mai.getByRole("button", { name: ko ? "추가근무 승인 대기" : "Chờ duyệt làm thêm", exact: true }).click();
+      await page.getByRole("dialog").getByText("Trần Thị Mai Phương").first().waitFor();
     }, lang);
   });
 }
@@ -445,8 +452,8 @@ test("no banner without an exception, and unknown tax or a failed read is never 
     await request(2, overviewUrl());
     await reply(1, snapshot([taxed(43, "Late month", "TAX_PROFILE_REQUIRES_REVIEW")], "2026-12"));
     await reply(2, snapshot([taxed(44, "Unknown tax")]));
-    await page.getByText("급여 검토 업무 집계 확인 불가").waitFor();
-    assert.equal(await banner.count(), 0);
+    await banner.locator("button[aria-expanded]").click();
+    await banner.getByText("TNCN 세액을 산정하지 못했습니다.").waitFor();
     assert.match(await page.getByRole("button", { name: /^확인 필요/ }).textContent(), /1$/);
     await page.getByRole("button", { name: "다음 달" }).click();
     await request(3, overviewUrl("2026-12"));
@@ -460,14 +467,14 @@ test("no banner without an exception, and unknown tax or a failed read is never 
 
 for (const lang of ["ko", "vi"]) {
   const ko = lang === "ko";
-  test(`${lang}: a contradictory payment batch says so and counts no tax exception, a complete one counts it`, { skip }, async () => {
+  test(`${lang}: a contradictory payment batch gives no count, a complete one gives the banner and filter the same`, { skip }, async () => {
     await run(async ({ page, request, reply, count, banner }) => {
       const member = (row, payment_status = "unpaid", batchId = 8) => ({ ...row, batchId, batchStatus: "paying",
         payment: { user_id: row.userId, payment_status, actual_paid_amount: null } });
       const attendance = member(employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"] }));
       const tax = taxed(43, "Tax Member", "TAX_PROFILE_REQUIRES_REVIEW");
       const batch = target_employee_count => ({ paymentBatch: { id: 8, status: "paying", target_employee_count, paid_employee_count: 0 } });
-      const filter = page.getByRole("button", { name: ko ? /^확인 필요/ : /^Cần kiểm tra \d/ });
+      const filter = page.getByRole("group", { name: ko ? "직원 필터" : "Lọc nhân viên" }).getByRole("button").nth(1);
       const unavailable = page.getByText(ko ? "급여 검토 업무 집계 확인 불가" : "Chưa thể tổng hợp việc kiểm tra lương");
       const bodies = [
         [[attendance, member(tax)], batch(3), false],
@@ -482,7 +489,7 @@ for (const lang of ["ko", "vi"]) {
         await (verified ? banner : unavailable).waitFor();
         assert.equal(await banner.count(), verified ? 1 : 0);
         assert.equal(await unavailable.count(), verified ? 0 : 1);
-        assert.match(await filter.textContent(), verified ? /2$/ : /[^\d]1$/);
+        assert.match(await filter.textContent(), verified ? /2$/ : ko ? /–집계 확인 불가$/ : /–Chưa thể tổng hợp$/);
         if (read === 1) await filter.click();
         // The active filter lists the attendance employee either way, the tax exception only when verified.
         assert.equal(await page.getByRole("button", { name: /No Check Out/ }).count(), 1);
@@ -493,3 +500,65 @@ for (const lang of ["ko", "vi"]) {
     }, lang);
   });
 }
+
+for (const lang of ["ko", "vi"]) {
+  const ko = lang === "ko";
+  test(`${lang}: the reported month shows the same 4 employees in the banner and filter, and an unregistered TNCN in neither`, { skip }, async () => {
+    await run(async ({ page, request, reply, count, banner }) => {
+      const absent = (userId, name, extra) => employee(userId, name, { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"], ...extra });
+      const rows = [absent(21, "Nhon"), absent(22, "Sơn"), absent(30, "Giang"), absent(24, "Dung", { tax: unregistered, warningCodes: ["MISSING_CHECK_IN", "MISSING_CHECK_OUT"] }),
+        employee(25, "Unregistered One", { tax: unregistered }), employee(26, "Unregistered Two", { tax: unregistered }), employee(31, "Giang"),
+        ...Array.from({ length: 12 }, (_, index) => employee(50 + index, `Normal ${index}`))];
+      await request(0, overviewUrl());
+      await reply(0, snapshot(rows));
+      await banner.waitFor();
+      const filters = page.getByRole("group", { name: ko ? "직원 필터" : "Lọc nhân viên" }).getByRole("button");
+      assert.deepEqual((await filters.allTextContents()).map(text => text.match(/\d+$/)[0]), ["19", "4", "19"]);
+      assert.match(await banner.locator(".title").textContent(), ko ? /4명/ : /4 người/);
+      await banner.locator("button[aria-expanded]").click();
+      const line = ko ? "근태 미완료" : "Chấm công chưa hoàn tất";
+      assert.deepEqual(await banner.locator("li[data-work-detail=item] strong").allTextContents(), ["Nhon", "Sơn", "Giang (#30)", "Dung"]);
+      assert.equal(await banner.getByRole("link", { name: line, exact: true }).count(), 4, "one attendance line each");
+      assert.equal(await banner.getByText(/TNCN|0₫/).count(), 0);
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 900 });
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+        await page.screenshot({ path: `.local/payroll-review-work/month-${lang}-${width}.png` });
+      }
+      await filters.nth(1).click();
+      assert.deepEqual((await page.locator('[id^="payroll-review-"]').evaluateAll(nodes => nodes.filter(node => !node.id.includes("more")).map(node => Number(node.id.split("-").at(-1))))).sort(), [21, 22, 24, 30]);
+      await filters.nth(0).click();
+      await page.getByRole("button", { name: ko ? /홀.*19/ : /Sảnh.*19/ }).click();
+      await page.locator("#payroll-review-25").getByText(ko ? "공제 전 급여 · TNCN 미확정" : "Trước khấu trừ · chưa rõ TNCN").waitFor();
+      assert.equal(await count(), 1, "no extra request");
+    }, lang);
+  });
+}
+
+test("a settled review leaves the banner and filter together, and neither shows a number while a read is failing", { skip }, async () => {
+  await run(async ({ page, request, reply, banner, openReview }) => {
+    const filter = page.getByRole("group", { name: "직원 필터" }).getByRole("button").nth(1);
+    const absent = employee(46, "No Check Out", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"] });
+    await request(0, overviewUrl());
+    await reply(0, snapshot([review(), absent]));
+    await openReview();
+    assert.match(await filter.textContent(), /2$/);
+    const section = page.getByRole("region", { name: "추가근무" });
+    await section.getByRole("button", { name: /전체 내역 펼치기/ }).click();
+    await section.getByRole("button", { name: "승인", exact: true }).click();
+    await request(1, extraUrl, "POST");
+    assert.match(await filter.textContent(), /집계 확인 불가$/);
+    await reply(1, { ok: true });
+    await request(2, overviewUrl());
+    await reply(2, { ok: false }, 500);
+    await page.getByText(/실시간 급여를 불러오지 못했습니다/).waitFor();
+    assert.equal(await banner.count(), 0);
+    assert.match(await filter.textContent(), /집계 확인 불가$/);
+    await page.getByRole("button", { name: "다시 조회", exact: true }).first().click();
+    await request(3, overviewUrl());
+    await reply(3, snapshot([employee(41, "Review Employee"), absent]));
+    await banner.waitFor();
+    assert.match(await banner.locator(".title").textContent(), /1명/);
+    assert.match(await filter.textContent(), /1$/);
+  });
+});

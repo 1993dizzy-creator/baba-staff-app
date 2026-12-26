@@ -1,31 +1,26 @@
 import type { PayrollOverviewEmployee } from "./overview.ts";
+import { getPayrollReviewReasons } from "./review-reasons.ts";
 
-export const PAYROLL_REVIEW_WORK_CODES = [
-  "CONTRACT_OVERLAP",
-  "EMPLOYEE_LEVEL_BASE_DATE_REQUIRED",
-  "INVALID_HOURLY_STANDARD_HOURS",
-  "FIRST_MONTH_POLICY_REVIEW_REQUIRED",
-  "CALCULATION_FAILED",
-  "TAX_PROFILE_REQUIRES_REVIEW",
-  "TAX_POLICY_MISSING",
-  "TAX_POLICY_INVALID",
-  "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW",
-] as const;
-
-type ReviewCode = typeof PAYROLL_REVIEW_WORK_CODES[number];
-const allowedCodes: ReadonlySet<string> = new Set(PAYROLL_REVIEW_WORK_CODES);
-export const isPayrollTaxReview = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
 export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
+const isPayrollTaxCode = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
 
-type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting">;
-type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<ReviewCode> };
+type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting" | "contract"> &
+  { amounts: Pick<PayrollOverviewEmployee["amounts"], "combinedSalary"> };
+type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<string>; taxReview: boolean };
 
-/** TNCN that could not be determined. Amounts confirmed by accounting settle it; a calculated 0 is not an exception. */
+/**
+ * TNCN nobody has registered yet: accounting settles it at month end, so it is not store work. The amount stays
+ * undetermined (never 0) and payment stays blocked. A stored profile that is wrong uses the same warning code but has an ID.
+ */
+export const isUnregisteredPayrollTax = (tax: Pick<PayrollOverviewEmployee["tax"], "status" | "warningCodes" | "taxProfileId" | "profileSnapshot"> | null | undefined) =>
+  tax?.status === "requires_review" && tax.taxProfileId === null && tax.profileSnapshot === null &&
+  Array.isArray(tax.warningCodes) && tax.warningCodes.length === 1 && tax.warningCodes[0] === "TAX_PROFILE_REQUIRES_REVIEW";
+/** TNCN that could not be determined for another reason. Amounts confirmed by accounting settle it; a calculated 0 is not an exception. */
 const needsTaxReview = (employee: Pick<ReviewWorkEmployee, "tax" | "accounting">) =>
-  employee.tax?.status === "requires_review" && employee.accounting?.status !== "confirmed";
+  employee.tax?.status === "requires_review" && employee.accounting?.status !== "confirmed" && !isUnregisteredPayrollTax(employee.tax);
 
-type ReviewOverview<T> = {
-  employees: readonly T[];
+type ReviewOverview = {
+  employees: readonly ReviewWorkEmployee[];
   future: unknown;
   paymentBatch?: {
     id?: number;
@@ -34,13 +29,11 @@ type ReviewOverview<T> = {
     paid_employee_count?: number;
   } | null;
 };
-type ReviewTarget = Omit<ReviewWorkEmployee, "warningCodes">;
-
 /**
- * Employees still open for payment, which both the banner and the filter's tax exceptions are read from.
+ * Employees still open for payment, the only ones who can need a review.
  * null: the payment batch or an employee's payment state is incomplete or contradictory, so nobody can be counted.
  */
-function payrollReviewTargets<T extends ReviewTarget>({ employees, future, paymentBatch }: ReviewOverview<T>): T[] | null {
+function payrollReviewTargets({ employees, future, paymentBatch }: ReviewOverview): ReviewWorkEmployee[] | null {
   if (typeof future !== "boolean" || paymentBatch === undefined) return null;
   if (future || paymentBatch?.status === "completed") return [];
   let expectedUnpaid = 0;
@@ -51,7 +44,7 @@ function payrollReviewTargets<T extends ReviewTarget>({ employees, future, payme
       typeof paid !== "number" || !Number.isSafeInteger(paid) || paid < 0 || paid > target) return null;
     expectedUnpaid = target - paid;
   }
-  const targets: T[] = [];
+  const targets: ReviewWorkEmployee[] = [];
   const payments = new Map<number, "paid" | "unpaid" | null>();
   for (const employee of employees) {
     if (!employee || !Number.isSafeInteger(employee.userId) || employee.userId < 1 ||
@@ -77,44 +70,31 @@ function payrollReviewTargets<T extends ReviewTarget>({ employees, future, payme
 }
 
 /**
- * The same tax exceptions for the "needs review" filter, whose attendance and contract scope is wider than the banner's.
- * null when the payment targets cannot be verified. An undetermined tax stays in even if its reason is unknown.
+ * Everyone whose payroll needs a review, one row per employee ID. The banner and the "needs review" filter both read this.
+ * null means the evidence is incomplete, which is not the same as nobody.
  */
-export function payrollTaxReviewUserIds(overview: ReviewOverview<ReviewTarget>): ReadonlySet<number> | null {
-  const targets = payrollReviewTargets(overview);
-  return targets && new Set(targets.filter(needsTaxReview).map(employee => employee.userId));
-}
-
-// Only explicit Overview evidence is eligible. Card-only fallback reasons are not input.
-export function collectPayrollReviewWork(overview: ReviewOverview<ReviewWorkEmployee>) {
+export function collectPayrollReviewWork(overview: ReviewOverview): { rows: ReviewWork[]; commonTax: [string, number][] } | null {
   const targets = payrollReviewTargets(overview);
   if (!targets) return null;
-  // One row per employee: reasons that stop the calculation and tax exceptions, which leave the salary calculable.
   const rows = new Map<number, ReviewWork>();
-  const add = (employee: ReviewWorkEmployee, code: ReviewCode) => {
-    const row = rows.get(employee.userId) ?? { employee, codes: new Set<ReviewCode>() };
-    row.codes.add(code);
+  const add = (employee: ReviewWorkEmployee, codes: readonly string[], taxReview: boolean) => {
+    const row = rows.get(employee.userId) ?? { employee, codes: new Set<string>(), taxReview: false };
+    for (const code of codes) row.codes.add(code);
+    row.taxReview ||= taxReview;
     rows.set(employee.userId, row);
   };
   for (const employee of targets) {
-    const taxCodes: ReviewCode[] = [];
-    if (needsTaxReview(employee)) {
-      if (!Array.isArray(employee.tax.warningCodes)) return null;
-      for (const code of employee.tax.warningCodes) {
-        if (allowedCodes.has(code) && isPayrollTaxReview(code)) taxCodes.push(code as ReviewCode);
-      }
-      // An undetermined tax without a known reason is not "nothing to review".
-      if (taxCodes.length === 0) return null;
-    }
     if (employee.calculationStatus !== "calculable") {
-      if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string")) return null;
-      for (const code of employee.warningCodes) {
-        if (allowedCodes.has(code) && !isPayrollTaxReview(code)) add(employee, code as ReviewCode);
-      }
+      if (!Array.isArray(employee.warningCodes) || employee.warningCodes.some(code => typeof code !== "string") || !employee.amounts) return null;
+      const warningCodes = employee.warningCodes.filter(code => !isPayrollTaxCode(code));
+      add(employee, getPayrollReviewReasons({ ...employee, warningCodes }, false, "ko").details.map(item => item.code), false);
     }
-    for (const code of taxCodes) add(employee, code);
+    if (needsTaxReview(employee)) {
+      if (!Array.isArray(employee.tax.warningCodes) || employee.tax.warningCodes.some(code => typeof code !== "string")) return null;
+      add(employee, employee.tax.warningCodes.length > 0 ? employee.tax.warningCodes : ["TAX_REVIEW_REASON_UNKNOWN"], true);
+    }
   }
-  const commonTax = new Map<ReviewCode, number>();
+  const commonTax = new Map<string, number>();
   for (const { codes } of rows.values()) {
     for (const code of codes) {
       if (isCommonPayrollTaxReview(code)) commonTax.set(code, (commonTax.get(code) ?? 0) + 1);

@@ -14,6 +14,7 @@ const text = {
     ledgerLabel: "지급내역 보기",
     filterLabel: "직원 필터",
     filters: { all: "전체", review: "확인 필요", unpaid: "미지급" },
+    unverified: "집계 확인 불가",
   },
   vi: {
     title: "Tình hình chi trả lương",
@@ -21,6 +22,7 @@ const text = {
     ledgerLabel: "Xem lịch sử chi trả",
     filterLabel: "Lọc nhân viên",
     filters: { all: "Tất cả", review: "Cần kiểm tra", unpaid: "Chưa trả" },
+    unverified: "Chưa thể tổng hợp",
   },
 } as const;
 
@@ -63,7 +65,8 @@ export function PayrollDashboardFilters({
   onChange,
 }: {
   value: PayrollDashboardFilter;
-  counts: Record<PayrollDashboardFilter, number>;
+  /** null: the count could not be verified, so it is never shown as a number. */
+  counts: Record<PayrollDashboardFilter, number | null>;
   lang: "ko" | "vi";
   onChange: (filter: PayrollDashboardFilter) => void;
 }) {
@@ -82,7 +85,7 @@ export function PayrollDashboardFilters({
             style={{ ...s.filter, marginLeft: index === 0 ? "auto" : 0, marginRight: index === filters.length - 1 ? "auto" : 0, ...(active ? s.filterActive : {}) }}
           >
             <span>{t.filters[filter]}</span>
-            <span style={{ ...s.filterCount, ...(active ? s.filterCountActive : {}) }}>{counts[filter]}</span>
+            <span style={{ ...s.filterCount, ...(active ? s.filterCountActive : {}) }} title={counts[filter] === null ? t.unverified : undefined}>{counts[filter] ?? <><span aria-hidden="true">–</span><span style={s.srOnly}>{t.unverified}</span></>}</span>
           </button>
         );
       })}
@@ -91,6 +94,7 @@ export function PayrollDashboardFilters({
 }
 
 const s = {
+  srOnly: { position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)", whiteSpace: "nowrap" },
   summary: { display: "flex", justifyContent: "center", alignItems: "baseline", gap: 6, minWidth: 0, fontSize: 12, lineHeight: 1.4, whiteSpace: "nowrap", color: "#475569" },
   summaryLink: { display: "inline-flex", alignItems: "baseline", gap: 6, minHeight: 32, padding: "6px 10px", borderRadius: 999, color: "#166534", textDecoration: "none", fontWeight: 700 },
   summaryCount: { fontWeight: 800, fontVariantNumeric: "tabular-nums", color: "#111827" },

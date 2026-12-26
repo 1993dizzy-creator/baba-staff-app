@@ -144,8 +144,8 @@ export default function EmployeeSettingsSummary({
       const review = vi ? "Cần kiểm tra" : "확인 필요";
       rows.push({
         key: "tax", label, anchor: EMPLOYEE_SETTING_ANCHORS.tax,
-        tone: pick.requiresReview ? "warn" : "ok",
-        value: pick.applied ? `${describe(pick.applied)}${pick.requiresReview ? ` · ${review}` : ""}` : `${t.none} · ${review}`,
+        tone: !pick.applied ? "muted" : pick.requiresReview ? "warn" : "ok",
+        value: pick.applied ? `${describe(pick.applied)}${pick.requiresReview ? ` · ${review}` : ""}` : `${t.none} · ${vi ? "chờ kế toán xác nhận" : "회계 확인 전"}`,
         meta: pick.applied ? `${vi ? "Tháng áp dụng" : "적용 월"} ${month(pick.applied.effectiveMonth)}` : undefined,
         next: pick.scheduled ? `${t.next} · ${t.from(month(pick.scheduled.effectiveMonth))} ${describe(pick.scheduled)}` : undefined,
       });

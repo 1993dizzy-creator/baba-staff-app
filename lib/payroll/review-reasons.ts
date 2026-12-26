@@ -1,6 +1,6 @@
 // /admin/payroll "확인 필요" 사유 표시 전용. 새 급여 검토 기준을 만들지 않고, overview가 이미 내려준
 // 판정(calculationStatus · warningCodes · contract · combinedSalary)을 분류·요약만 한다.
-// - calculationStatus === "calculable" 이면 사유가 없다. 필터 "확인 필요"는 여기에 세무 예외(payrollTaxReviewUserIds)를 더한다.
+// - calculationStatus === "calculable" 이면 사유가 없다. 배너와 필터 "확인 필요"는 여기에 실제 세무 예외를 더한다(collectPayrollReviewWork).
 // - 사유 라벨은 기존 reviewLabel()을 그대로 쓰고, 여기서는 해결 위치(카테고리)만 정한다.
 import { reviewLabel, type PayrollUiLang } from "./ui-labels.ts";
 import { employeePayrollSettingsHref } from "./employee-settings-href.ts";
@@ -48,6 +48,7 @@ const CODE_CATEGORY: Record<string, PayrollReviewCategory> = {
   TAX_POLICY_MISSING: "insuranceTax",
   TAX_POLICY_INVALID: "insuranceTax",
   OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW: "insuranceTax",
+  TAX_REVIEW_REASON_UNKNOWN: "insuranceTax",
 };
 
 export function payrollReviewCategoryForCode(code: string): PayrollReviewCategory {

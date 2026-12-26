@@ -29,6 +29,7 @@ import PartTimeExtraWorkSection from "@/components/payroll/PartTimeExtraWorkSect
 import { lookupEmployeePaymentStatus } from "@/lib/payroll/payment-result-check";
 import { employeePayrollSettingsHref } from "@/lib/payroll/employee-settings-href";
 import { buildSalesIncentiveDisplay, salesIncentiveSummary, salesIncentiveTitle, type SalesIncentiveDisplay } from "@/lib/payroll/sales-incentive-display";
+import { isUnregisteredPayrollTax } from "@/lib/payroll/review-work";
 import { getPayrollReviewReasons, payrollReviewCategoryHref, payrollReviewCategoryLabel, type PayrollReviewCategory, type PayrollReviewReasons } from "@/lib/payroll/review-reasons";
 import type { PayrollOverviewWrite } from "@/lib/payroll/review-work";
 // /admin/users의 🍚 배지와 동일한 문구를 쓴다 — 식대는 회사 부담 비용이며 net pay에 추가
@@ -92,8 +93,8 @@ export function CompensationCard({
     ? { salaryComposition: "Cấu thành lương", monthApplication: "Áp dụng tháng này", insuranceAndNet: "Khấu trừ và thực nhận", recognizedWork: "Chấm công được ghi nhận", adjustmentManage: "Thêm · hủy", finalPayout: "Thực nhận", monthlyEquivalent: "Quy đổi lương tháng", monthlyEquivalentHelp: "Theo điều kiện làm đủ theo hợp đồng" }
     : { salaryComposition: "급여 구성", monthApplication: "이번 달 반영", insuranceAndNet: "공제 및 최종 지급", recognizedWork: "인정 근무", adjustmentManage: "추가·취소", finalPayout: "최종 지급액", monthlyEquivalent: "월급여 환산", monthlyEquivalentHelp: "계약 기준 풀근무 시" };
   const taxText = lang === "vi"
-    ? { title:"Thuế TNCN",dependent:"Số người phụ thuộc",personal:"Giảm trừ bản thân",dependentDeduction:"Giảm trừ người phụ thuộc",insurance:"Khấu trừ bảo hiểm",taxableCompensation:"Thu nhập chịu thuế",taxableIncome:"Thu nhập tính thuế",calculated:"Thuế đã tính",employee:"Nhân viên chịu",company:"Công ty chịu",accountingName:"Tên kế toán",policyRevision:"Phiên bản chính sách",details:"Chi tiết tính thuế",requiresReview: "Hồ sơ/chính sách TNCN chưa hoàn tất nên số thuế của APP chưa xác định (không phải 0₫).",settings:"Mở cài đặt TNCN" }
-    : { title:"개인소득세(TNCN)",dependent:"부양가족 수",personal:"본인공제",dependentDeduction:"부양가족공제",insurance:"보험공제",taxableCompensation:"과세대상 급여",taxableIncome:"과세소득",calculated:"계산된 세액",employee:"직원 공제",company:"회사 부담",accountingName:"회계 명의",policyRevision:"정책 revision",details:"계산 상세",requiresReview: "TNCN 정보가 완료되지 않아 APP 세액은 미확정입니다(0원 아님).",settings:"TNCN 설정 열기" };
+    ? { title:"Thuế TNCN",dependent:"Số người phụ thuộc",personal:"Giảm trừ bản thân",dependentDeduction:"Giảm trừ người phụ thuộc",insurance:"Khấu trừ bảo hiểm",taxableCompensation:"Thu nhập chịu thuế",taxableIncome:"Thu nhập tính thuế",calculated:"Thuế đã tính",employee:"Nhân viên chịu",company:"Công ty chịu",accountingName:"Tên kế toán",policyRevision:"Phiên bản chính sách",details:"Chi tiết tính thuế",requiresReview: "Hồ sơ/chính sách TNCN chưa hoàn tất nên số thuế của APP chưa xác định (không phải 0₫).",unregistered:"Chưa đăng ký TNCN · chờ kế toán xác nhận. Số thuế chưa xác định (không phải 0₫).",settings:"Mở cài đặt TNCN" }
+    : { title:"개인소득세(TNCN)",dependent:"부양가족 수",personal:"본인공제",dependentDeduction:"부양가족공제",insurance:"보험공제",taxableCompensation:"과세대상 급여",taxableIncome:"과세소득",calculated:"계산된 세액",employee:"직원 공제",company:"회사 부담",accountingName:"회계 명의",policyRevision:"정책 revision",details:"계산 상세",requiresReview: "TNCN 정보가 완료되지 않아 APP 세액은 미확정입니다(0원 아님).",unregistered:"TNCN 미등록 · 회계 확인 전입니다. 세액은 미확정입니다(0원 아님).",settings:"TNCN 설정 열기" };
   const [modal, setModal] = useState<"incentive" | "penalty" | null>(null);
   const [paymentOpen, setPaymentOpen] = useState(false);
   const combined = employee.amounts.combinedSalary;
@@ -281,7 +282,7 @@ export function CompensationCard({
                 {employee.amounts.advanceAmount > 0 && <Row label={t.advance} value={formatSignedVnd(employee.amounts.advanceAmount, "-")} />}
                 {employee.amounts.otherDeductionAmount > 0 && <details style={s.taxDetails}><summary style={s.taxDetailsSummary}>{lang === "vi" ? "Khoản trừ khác đã tính trong tổng trên" : "지급대상액에 이미 반영된 기타 공제"}</summary><Row label={t.otherDeduction} value={formatSignedVnd(employee.amounts.otherDeductionAmount, "-")} /></details>}
               {(employee.tax?.status === "requires_review" || employee.tax?.taxMode === "resident_progressive") && <DetailSection icon="🧾" title={taxText.title}>
-                {employee.tax.status === "requires_review" ? <><p role="alert" style={s.error}>{taxText.requiresReview} {Array.isArray(employee.tax.warningCodes) && `(${employee.tax.warningCodes.join(", ")})`}</p><Link href={employeePayrollSettingsHref(employee.userId, "tax")}>{taxText.settings}</Link></> : <>
+                {employee.tax.status === "requires_review" ? <>{isUnregisteredPayrollTax(employee.tax) ? <p role="status" style={s.help}>{taxText.unregistered}</p> : <p role="alert" style={s.error}>{taxText.requiresReview} {Array.isArray(employee.tax.warningCodes) && `(${employee.tax.warningCodes.join(", ")})`}</p>}<Link href={employeePayrollSettingsHref(employee.userId, "tax")}>{taxText.settings}</Link></> : <>
                   <Row label={employee.tax.taxBurdenMode === "company_bears" ? (lang === "vi" ? "Công ty chịu · Nhân viên khấu trừ" : "회사 부담 적용 · 직원 공제") : (lang === "vi" ? "Áp dụng · Nhân viên khấu trừ" : "적용 · 직원 공제")} value={formatVnd(employee.tax.employeePitDeductionAmount)} />
                   <details style={s.taxDetails}>
                     <summary style={s.taxDetailsSummary}>{taxText.details}</summary>

@@ -232,7 +232,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
         vi={vi}
         onLabel={vi ? "Lũy tiến từng phần" : "거주자 누진세"}
         offLabel={vi ? "Không áp dụng TNCN" : "TNCN 미적용"}
-        unsetLabel={vi ? "Chưa có hồ sơ · cần kiểm tra trước khi trả lương" : "미설정 · 지급 전 확인 필요"}
+        unsetLabel={vi ? "Chưa đăng ký · chờ kế toán xác nhận (không phải 0₫)" : "미등록 · 회계 확인 전(0₫ 아님)"}
         status={{
           applied: applied ? {
             on: applied.taxMode === "resident_progressive",
@@ -277,7 +277,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
       <Summary label={vi ? "Người phụ thuộc" : "부양가족"} value={String(current.dependentCount)} />
       <Summary label={vi ? "Tháng áp dụng" : "적용 월"} value={current.effectiveMonth.slice(0, 7)} />
       <Summary label="revision" value={`#${current.revision}`} />
-    </div> : <p style={s.empty}>{vi ? "Chưa có hồ sơ TNCN · cần kiểm tra trước khi trả lương" : "TNCN profile 미설정 · 지급 전 확인 필요"}</p>}
+    </div> : <p style={s.empty}>{vi ? "Chưa đăng ký TNCN · chờ kế toán xác nhận (không phải 0₫)" : "TNCN 미등록 · 회계 확인 전(0₫ 아님)"}</p>}
     {formOpen ? <form style={s.form} onSubmit={submit}>
       <Field label={vi ? "Áp dụng TNCN" : "TNCN 적용 여부"}><select style={s.input} value={taxMode} onChange={(event) => setTaxMode(event.target.value as PayrollTaxMode)}><option value="not_applicable">{vi ? "Không áp dụng" : "미적용"}</option><option value="resident_progressive">{vi ? "Cá nhân cư trú · lũy tiến" : "거주자 누진세"}</option></select></Field>
       {taxMode === "resident_progressive" ? <>

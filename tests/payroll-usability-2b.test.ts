@@ -46,7 +46,7 @@ test("filter auto-expands only parts that have matching employees; 전체 restor
 });
 
 test("payroll page wires filter changes to part expansion and closes an expanded card", () => {
-  assert.match(page, /function changeFilter\(next:PayrollDashboardFilter\)\{setFilter\(next\);setExpandedUserId\(null\);setExpandedParts\(expandedPartsForPayrollFilter\(groups,next,taxReviewUserIds\)\)\}/);
+  assert.match(page, /function changeFilter\(next:PayrollDashboardFilter\)\{setFilter\(next\);setExpandedUserId\(null\);setExpandedParts\(expandedPartsForPayrollFilter\(groups,next,reviewUserIds\)\)\}/);
   assert.match(page, /onChange=\{changeFilter\}/);
   assert.match(page, /if\(overview&&overview\.month===month&&partsSyncedMonth!==overview\.month\)\{setPartsSyncedMonth\(overview\.month\);if\(filter!=="all"\)setExpandedParts/);
   // 파트 인원 표시는 기존 그대로 visible / total

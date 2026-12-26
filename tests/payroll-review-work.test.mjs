@@ -1,28 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPartsForPayrollFilter } from "../lib/payroll/payroll-dashboard.ts";
-import { collectPayrollReviewWork, payrollTaxReviewUserIds, PAYROLL_REVIEW_WORK_CODES } from "../lib/payroll/review-work.ts";
+import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter } from "../lib/payroll/payroll-dashboard.ts";
+import { calculateEmployeePit } from "../lib/payroll/tax.ts";
+import { getPayrollAccountingBlock } from "../lib/payroll/accounting.ts";
+import { collectPayrollReviewWork, isUnregisteredPayrollTax } from "../lib/payroll/review-work.ts";
 
 const employee = (userId, warningCodes = [], extra = {}) => ({
   userId, name: "Same name", part: null, calculationStatus: "requires_review",
-  payment: null, batchId: null, warningCodes, tax: { status: "calculated", warningCodes: [] }, ...extra,
+  payment: null, batchId: null, warningCodes, contract: {}, amounts: { combinedSalary: 1000 }, tax: { status: "calculated", warningCodes: [] }, ...extra,
 });
 const overview = (employees, options = {}) => ({ employees, future: false, paymentBatch: null, ...options });
 const work = (employees, options) => collectPayrollReviewWork(overview(employees, options));
 const empty = { rows: [], commonTax: [] };
-const taxCodes = PAYROLL_REVIEW_WORK_CODES.filter(code => code.startsWith("TAX_") || code.startsWith("OVERTIME_TAX_"));
-const taxReview = (...warningCodes) => ({ status: "requires_review", warningCodes });
+const taxCodes = ["TAX_PROFILE_REQUIRES_REVIEW", "TAX_POLICY_MISSING", "TAX_POLICY_INVALID", "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW"];
+// A stored profile (ID present) that could not be used, and nobody having registered one yet.
+const taxReview = (...warningCodes) => ({ status: "requires_review", warningCodes, taxProfileId: 7, profileSnapshot: { id: 7 } });
+const unregistered = { status: "requires_review", warningCodes: ["TAX_PROFILE_REQUIRES_REVIEW"], taxProfileId: null, profileSnapshot: null };
+const ids = result => result && result.rows.map(row => row.employee.userId);
+/** What the page does: the filter takes the banner's employees, or none that it can count. */
+const filterOf = (rows, options) => {
+  const result = work(rows, options);
+  const set = result ? new Set(ids(result)) : undefined;
+  return { count: result ? countPayrollDashboardFilters(rows, set).review : null, listed: [...new Set(rows.filter(row => matchesPayrollDashboardFilter(row, "review", set)).map(row => row.userId))] };
+};
 
-test("counts all explicit F3 codes once per warning and one employee per user ID", () => {
-  const snapshot = [
-    employee(12, [...PAYROLL_REVIEW_WORK_CODES, "CONTRACT_OVERLAP", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], { tax: taxReview(...taxCodes) }),
+test("one row per employee ID, with every reason once and a policy error counted per employee", () => {
+  const result = work([
+    employee(12, ["CONTRACT_OVERLAP", "CONTRACT_OVERLAP", "MISSING_CHECK_IN", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], { tax: taxReview(...taxCodes) }),
     employee(12, ["CALCULATION_FAILED"], { tax: taxReview("TAX_POLICY_MISSING") }),
     employee(13, [], { calculationStatus: "calculable", tax: taxReview("TAX_POLICY_MISSING") }),
     employee(14, [], { calculationStatus: "calculable", tax: taxReview("TAX_POLICY_MISSING"), accounting: { status: "confirmed" } }),
-  ];
-  const result = work(snapshot);
-  assert.deepEqual(result.rows.map(row => row.employee.userId), [12, 13]);
-  assert.deepEqual([...result.rows[0].codes], [...PAYROLL_REVIEW_WORK_CODES]);
+  ]);
+  assert.deepEqual(ids(result), [12, 13], "the same name is told apart by ID");
+  assert.deepEqual([...result.rows[0].codes].sort(), ["CONTRACT_OVERLAP", "MISSING_CHECK_IN", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED", "CALCULATION_FAILED", ...taxCodes].sort());
   assert.deepEqual([...result.rows[1].codes], ["TAX_POLICY_MISSING"]);
   assert.deepEqual(result.commonTax, [["TAX_POLICY_MISSING", 2], ["TAX_POLICY_INVALID", 1]]);
 });
@@ -40,7 +50,7 @@ test("paying batches use the stored payment membership and exclude paid employee
     employee(12, ["CONTRACT_OVERLAP"], { batchId: 1 }),
     employee(13, ["CONTRACT_OVERLAP"], { batchId: 1, payment: { user_id: 13, payment_status: "unpaid" } }),
     employee(14, ["CONTRACT_OVERLAP"], { batchId: 1, payment: { user_id: 14, payment_status: "paid", difference_amount: 1 } }),
-    employee(15, [], { batchId: 1, payment: { user_id: 15, payment_status: "unpaid" } }),
+    employee(15, [], { calculationStatus: "calculable", batchId: 1, payment: { user_id: 15, payment_status: "unpaid" } }),
   ];
   const options = { paymentBatch: { id: 1, status: "paying", target_employee_count: 4, paid_employee_count: 2 } };
   assert.deepEqual(work(rows, options).rows.map(row => row.employee.userId), [13]);
@@ -69,87 +79,86 @@ test("paying batch requires the complete distinct unpaid roster and consistent p
   }
 });
 
-test("excludes extra-work, attendance, leave, contract and schedule holds, generic fallback and tax non-issues", () => {
-  const holds = ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED", "PART_TIME_EXTRA_WORK_DECISION_STALE", "MISSING_CHECK_OUT",
-    "EARLY_LEAVE_REVIEW_REQUIRED", "PENDING_LEAVE_APPROVAL", "NO_PAYROLL_CONTRACT", "SCHEDULE_HISTORY_UNAVAILABLE",
-    "REVIEW_REQUIRED", "PAYROLL_LEDGER_PROJECTION_FAILED", "UNKNOWN_WARNING"];
-  assert.deepEqual(work([
-    employee(12, holds, { amounts: { combinedSalary: null }, insuranceEnrolled: false, calculationHash: null }),
-    employee(13, ["TAX_POLICY_MISSING"], { tax: { status: "not_applicable" } }),
-    employee(14, ["TAX_POLICY_MISSING"], { tax: { status: "calculated", employeePitDeductionAmount: 0 } }),
-  ]), empty);
-  assert.deepEqual([...work([employee(12, [...holds, "FIRST_MONTH_POLICY_REVIEW_REQUIRED"])]).rows[0].codes],
-    ["FIRST_MONTH_POLICY_REVIEW_REQUIRED"]);
+test("every employee whose payroll cannot be calculated has a row and a reason", () => {
+  const reasons = (warningCodes, extra) => [...work([employee(12, warningCodes, extra)]).rows[0].codes];
+  for (const code of ["MISSING_CHECK_IN", "MISSING_CHECK_OUT", "INVALID_TIME_RANGE", "PENDING_LEAVE_APPROVAL", "EARLY_LEAVE_REVIEW_REQUIRED",
+    "SCHEDULE_HISTORY_UNAVAILABLE", "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED", "PART_TIME_EXTRA_WORK_DECISION_STALE", "CONTRACT_OVERLAP",
+    "INVALID_HOURLY_STANDARD_HOURS", "FIRST_MONTH_POLICY_REVIEW_REQUIRED", "CALCULATION_FAILED", "UNKNOWN_WARNING"]) assert.deepEqual(reasons([code]), [code]);
+  assert.deepEqual(reasons([], { calculationStatus: "unavailable", contract: null }), ["NO_PAYROLL_CONTRACT"]);
+  assert.deepEqual(reasons([], { calculationStatus: "unavailable", amounts: { combinedSalary: null } }), ["EMPLOYEE_LEVEL_BASE_DATE_REQUIRED"]);
+  assert.deepEqual(reasons([]), ["REVIEW_REQUIRED"]);
 });
 
 test("returns unavailable for incomplete evidence and a verified empty result for zero work", () => {
   assert.equal(work([employee(12, ["CONTRACT_OVERLAP"], { payment: undefined })]), null);
   assert.equal(work([employee(12, [], { warningCodes: undefined })]), null);
   assert.equal(work([employee(12, ["TAX_POLICY_MISSING"], { tax: null })]), null);
-  // Undetermined tax without a usable reason is unknown, not zero.
-  for (const warningCodes of [[], ["UNKNOWN_TAX"], undefined]) {
-    assert.equal(work([employee(12, [], { calculationStatus: "calculable", tax: { status: "requires_review", warningCodes } })]), null);
-  }
+  assert.equal(work([employee(12, [], { calculationStatus: "calculable", tax: { ...taxReview(), warningCodes: undefined } })]), null);
   assert.equal(work([], { future: undefined }), null);
   assert.equal(work([], { paymentBatch: undefined }), null);
   assert.equal(work([], { paymentBatch: { status: "paying" } }), null);
-  assert.deepEqual(work([employee(12)]), empty);
+  assert.deepEqual(work([employee(12, [], { calculationStatus: "calculable" })]), empty);
   assert.deepEqual(work([]), empty);
 });
 
-test("only real tax exceptions join the review, whatever the insurance, confirmation and payment state", () => {
-  const profile = taxReview("TAX_PROFILE_REQUIRES_REVIEW");
-  const calculable = (userId, tax, extra = {}) => employee(userId, [], { calculationStatus: "calculable", tax, amounts: {}, ...extra });
-  const zero = { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 };
+test("only an unregistered TNCN profile is left to accounting; every other undetermined tax stays a review", () => {
+  const calculable = (userId, tax, extra = {}) => employee(userId, [], { calculationStatus: "calculable", tax, ...extra });
+  const zero = { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0, taxProfileId: 7 };
   const rows = [
     calculable(1, zero, { accounting: { status: "unconfirmed" } }),
     calculable(2, zero, { insuranceEnrolled: false, accounting: { status: "unconfirmed", app: { employeeInsuranceAmount: null } } }),
-    calculable(3, { status: "not_applicable", warningCodes: [] }),
-    calculable(4, profile),
-    calculable(5, taxReview("OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW")),
-    calculable(6, taxReview("TAX_POLICY_MISSING")),
-    calculable(7, profile, { accounting: { status: "confirmed" } }),
-    calculable(8, profile, { accounting: { status: "unconfirmed", version: "9:revoked" } }),
-    calculable(9, profile, { accounting: { status: "recheck" } }),
-    calculable(10, zero, { accounting: { status: "recheck" } }),
-    employee(11, ["MISSING_CHECK_OUT"], { amounts: {} }),
-    employee(12, ["CONTRACT_OVERLAP"], { tax: profile, amounts: {} }),
+    calculable(3, { status: "not_applicable", warningCodes: [], taxProfileId: 8 }),
+    calculable(4, unregistered), calculable(5, unregistered, { accounting: { status: "unconfirmed" } }), calculable(6, unregistered, { accounting: { status: "recheck" } }),
+    employee(7, ["MISSING_CHECK_IN"], { tax: unregistered }),
+    calculable(8, taxReview("TAX_PROFILE_REQUIRES_REVIEW")),
+    calculable(9, taxReview("OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW")),
+    calculable(10, taxReview("TAX_POLICY_INVALID")),
+    calculable(11, taxReview("NEW_TAX_ERROR")), calculable(12, taxReview()),
+    calculable(13, taxReview("TAX_PROFILE_REQUIRES_REVIEW"), { accounting: { status: "confirmed" } }),
+    calculable(14, taxReview("TAX_PROFILE_REQUIRES_REVIEW"), { accounting: { status: "unconfirmed", version: "9:revoked" } }),
+    calculable(15, taxReview("TAX_PROFILE_REQUIRES_REVIEW"), { accounting: { status: "recheck" } }),
+    // Not knowing whether a profile exists is not the same as knowing there is none.
+    calculable(16, { status: "requires_review", warningCodes: ["TAX_PROFILE_REQUIRES_REVIEW"] }),
   ];
-  const ids = [4, 5, 6, 8, 9, 12];
-  assert.deepEqual(work(rows).rows.map(row => row.employee.userId), ids);
-  const tax = payrollTaxReviewUserIds(overview(rows));
-  assert.deepEqual([...tax], ids);
-  // The filter also keeps attendance (11), counts 12 once, and changes neither the summary nor the other filters.
-  assert.deepEqual(countPayrollDashboardFilters(rows, tax), { all: 12, review: 7, unpaid: 12, paid: 0 });
-  assert.deepEqual(countPayrollDashboardFilters(rows), { all: 12, review: 2, unpaid: 12, paid: 0 });
-  assert.deepEqual(buildPayrollDashboardSummary(rows), { target: 12, calculable: 10, review: 2, paid: 0, unpaid: 12 });
-  const groups = [{ part: "hall", employees: [rows[3]] }, { part: "bar", employees: [rows[0]] }];
-  assert.deepEqual([...expandedPartsForPayrollFilter(groups, "review", tax)], ["hall"]);
-  for (const options of [{ future: true }, { paymentBatch: { id: 1, status: "completed" } }]) {
-    assert.deepEqual(work(rows, options), empty);
-    assert.equal(payrollTaxReviewUserIds(overview(rows, options)).size, 0);
-  }
-  // Within a started batch: paid employees and people outside it stay out of both.
-  const member = (userId, payment_status) => calculable(userId, profile, { batchId: 1, payment: { user_id: userId, payment_status } });
-  const batch = { paymentBatch: { id: 1, status: "paying", target_employee_count: 2, paid_employee_count: 1 } };
-  const members = [member(4, "unpaid"), member(5, "paid"), calculable(6, profile)];
-  assert.deepEqual(work(members, batch).rows.map(row => row.employee.userId), [4]);
-  assert.deepEqual([...payrollTaxReviewUserIds(overview(members, batch))], [4]);
+  const expected = [7, 8, 9, 10, 11, 12, 14, 15, 16];
+  const result = work(rows);
+  assert.deepEqual(ids(result), expected);
+  assert.deepEqual([...result.rows[0].codes], ["MISSING_CHECK_IN"], "attendance stays, the unregistered profile adds nothing");
+  assert.equal(result.rows[0].taxReview, false);
+  assert.deepEqual([...result.rows[5].codes], ["TAX_REVIEW_REASON_UNKNOWN"], "an undetermined tax without a reason is never 0");
+  assert.deepEqual(filterOf(rows), { count: 9, listed: expected });
+  for (const options of [{ future: true }, { paymentBatch: { id: 1, status: "completed" } }]) assert.deepEqual(filterOf(rows, options), { count: 0, listed: [] });
+  // Leaving the banner does not settle the tax: the engine itself still refuses an amount.
+  const engine = calculateEmployeePit({ taxableCompensationAmount: 9_000_000, employeeInsuranceDeductionAmount: 0, policy: null, profile: null });
+  assert.equal(isUnregisteredPayrollTax(engine), true);
+  assert.equal(engine.status, "requires_review");
+  const profile = { id: 7, taxMode: "resident_progressive", dependentCount: 0, burdenMode: "employee_deducted", accountingName: " ", insuranceDeductionMode: "none", manualInsuranceDeductionAmount: 0, revision: 1 };
+  const policy = { id: 1, revision: 1, personalDeductionAmount: 0, dependentDeductionAmount: 0, brackets: [{ lowerBoundAmount: 0, upperBoundAmount: null, rateBp: 500 }] };
+  const stored = calculateEmployeePit({ taxableCompensationAmount: 9_000_000, employeeInsuranceDeductionAmount: 0, policy, profile });
+  assert.deepEqual([stored.warningCodes, isUnregisteredPayrollTax(stored)], [engine.warningCodes, false], "same code, told apart by the stored profile");
+  for (const status of ["unavailable", "unconfirmed", "recheck", "unknown"]) assert.notEqual(getPayrollAccountingBlock({ tax: engine, accounting: { status } }), null, "payment stays blocked");
 });
 
-// 11-B3-C-FIX: the filter counts tax exceptions only from payment targets the banner can verify too.
-test("unverifiable payment targets give the filter no tax exceptions and keep its attendance and contract employees", () => {
+test("the reported month: 19 employees, filter 6 and banner 3 become 4 and 4", () => {
+  const calculable = (userId, tax) => employee(userId, [], { calculationStatus: "calculable", ...(tax ? { tax } : {}) });
+  const rows = [...[1, 2, 30].map(id => employee(id, ["MISSING_CHECK_IN"])), employee(4, ["MISSING_CHECK_IN", "MISSING_CHECK_OUT"], { tax: unregistered }),
+    calculable(5, unregistered), calculable(6, unregistered), ...Array.from({ length: 13 }, (_, index) => calculable(40 + index))];
+  assert.deepEqual(ids(work(rows)), [1, 2, 30, 4]);
+  assert.deepEqual(filterOf(rows), { count: 4, listed: [1, 2, 30, 4] });
+  const counts = countPayrollDashboardFilters(rows, new Set(ids(work(rows))));
+  assert.deepEqual(counts, { all: 19, review: 4, unpaid: 19, paid: 0 });
+  assert.deepEqual(buildPayrollDashboardSummary(rows), { target: 19, calculable: 15, review: 4, paid: 0, unpaid: 19 });
+  const groups = [{ part: "hall", employees: [rows[0]] }, { part: "bar", employees: [rows[5]] }];
+  assert.deepEqual([...expandedPartsForPayrollFilter(groups, "review", new Set(ids(work(rows))))], ["hall"]);
+});
+
+test("unverifiable payment targets give no count at all, and a verified batch gives the banner and filter the same people", () => {
   const profile = taxReview("TAX_PROFILE_REQUIRES_REVIEW");
   const member = (userId, payment_status, extra = {}) => employee(userId, [], { calculationStatus: "calculable", tax: profile,
     batchId: 1, payment: { user_id: userId, payment_status }, ...extra });
-  const attendance = member(20, "unpaid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"],
-    tax: { status: "calculated", warningCodes: [], employeePitDeductionAmount: 0 } });
+  const attendance = member(20, "unpaid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_OUT"], tax: { status: "calculated", warningCodes: [] } });
   const batch = (target_employee_count, paid_employee_count, extra = {}) =>
     ({ paymentBatch: { id: 1, status: "paying", target_employee_count, paid_employee_count, ...extra } });
-  const filter = (rows, options) => {
-    const ids = payrollTaxReviewUserIds(overview(rows, options));
-    return { ids: ids && [...ids], review: countPayrollDashboardFilters(rows, ids ?? undefined).review };
-  };
   const refused = {
     "unpaid member missing": [[attendance, member(4, "unpaid")], batch(3, 0)],
     "more unpaid than the batch holds": [[attendance, member(4, "unpaid"), member(5, "unpaid")], batch(2, 0)],
@@ -167,17 +176,11 @@ test("unverifiable payment targets give the filter no tax exceptions and keep it
   };
   for (const [name, [rows, options]] of Object.entries(refused)) {
     assert.equal(work(rows, options), null, name);
-    assert.deepEqual(filter(rows, options), { ids: null, review: 1 }, name);
+    assert.deepEqual(filterOf(rows, options), { count: null, listed: [20] }, name);
   }
-  // A verified batch: unpaid exceptions once each; paid, confirmed, calculated 0 and people outside it stay out.
-  const rows = [attendance, member(4, "unpaid"), member(4, "unpaid"), member(5, "paid"),
-    member(6, "unpaid", { accounting: { status: "confirmed" } }), member(7, "unpaid", { payment: null, batchId: null })];
-  assert.deepEqual(work(rows, batch(4, 1)).rows.map(row => row.employee.userId), [4]);
-  assert.deepEqual(filter(rows, batch(4, 1)).ids, [4]);
-  assert.deepEqual(filter([attendance, member(4, "unpaid")], batch(2, 0)), { ids: [4], review: 2 });
-  assert.deepEqual(filter([attendance, member(4, "unpaid")], batch(5, 3)), { ids: [4], review: 2 }, "paid rows may leave the roster");
-  // An unknown reason is still an undetermined tax, never a calculated 0.
-  const unknown = [attendance, member(4, "unpaid", { tax: taxReview("UNKNOWN_TAX") })];
-  assert.equal(work(unknown, batch(2, 0)), null);
-  assert.deepEqual(filter(unknown, batch(2, 0)), { ids: [4], review: 2 });
+  const rows = [attendance, member(4, "unpaid"), member(4, "unpaid"), member(5, "paid", { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] }),
+    member(6, "unpaid", { accounting: { status: "confirmed" } }), member(7, "unpaid", { payment: null, batchId: null }), member(8, "unpaid", { tax: unregistered })];
+  assert.deepEqual(ids(work(rows, batch(5, 1))), [20, 4]);
+  assert.deepEqual(filterOf(rows, batch(5, 1)), { count: 2, listed: [20, 4] });
+  assert.deepEqual(filterOf([attendance, member(4, "unpaid")], batch(5, 3)), { count: 2, listed: [20, 4] }, "paid rows may leave the roster");
 });
