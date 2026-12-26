@@ -43,6 +43,18 @@ export const cardDepositText = {
     dateOnly: "입금 시각 미상 · 현지 12:00:00 기록", corporateBank: "법인 계좌",
     checkResult: "입금 결과 조회", park: "이 요청을 보류하고 다른 입금 입력", hold: "입금 결과가 미확정입니다. 원래 일시와 금액을 보존하고 다시 등록하지 마세요.",
     checkpoint: "다른 탭·회차에서는 기존 비공개 체크포인트를 확인하세요. 미확정 입금은 결과만 조회하세요.",
+    // 결과 조회 안내: 아직 제출하지 않은 조회(lookup*)와 제출 후 미확정 요청(pending*)을 구분한다.
+    lookupAbsent: "이 일시·금액으로 등록된 입금이 없습니다. 실제 입금이 맞으면 내용을 확인한 뒤 등록하세요.",
+    // 소급 입금은 제출 기록을 보관하지 않아, 새로고침 후에는 처음 조회인지 응답 유실 후 조회인지 알 수 없다.
+    lookupUnverified: "이 일시·금액의 등록 기록이 확인되지 않습니다. 이전에 등록을 시도했다면 처리 중일 수 있으니 다시 등록하지 말고 잠시 후 다시 조회하세요.",
+    lookupFound: "이미 등록된 입금입니다. 아래 기록을 확인하고 다시 등록하지 마세요.",
+    foundCancelled: "같은 일시·금액의 취소된 입금 기록이 있습니다. 다시 등록하지 말고 아래 기록을 먼저 확인하세요.",
+    foundMultiple: "같은 일시·금액의 입금 기록이 2건 이상 있습니다. 다시 등록하지 말고 카드정산 내역을 확인하세요.",
+    lookupFailed: "입금 결과를 조회하지 못해 등록 여부를 알 수 없습니다. 잠시 후 다시 조회하세요.",
+    pendingAbsent: "제출한 입금이 아직 장부에서 확인되지 않습니다. 처리 중일 수 있으니 다시 등록하지 말고 잠시 후 다시 조회하세요.",
+    pendingMismatch: "같은 일시·금액의 입금 기록이 있지만 제출한 내용과 다릅니다. 다시 등록하지 말고 아래 기록을 확인하세요.",
+    pendingUnfinished: "제출한 입금과 일치하는 기록을 찾았지만 확인을 마치지 못했습니다. 다시 등록하지 말고 결과를 다시 조회하세요.",
+    pendingLookupFailed: "이 요청의 입금 결과를 조회하지 못했습니다. 아직 미확정이니 다시 등록하지 말고 잠시 후 다시 조회하세요.",
     collision: "같은 일시·금액·법인 계좌의 입금 기록이 있습니다. 기존 기록을 확인하세요.",
     businessDate: (date: string) => `03:00 이전이라 ${date} 영업일 입금으로 정산합니다.`,
   },
@@ -65,6 +77,16 @@ export const cardDepositText = {
     dateOnly: "Không rõ giờ · ghi sổ lúc 12:00:00", corporateBank: "Tài khoản công ty",
     checkResult: "Tra cứu kết quả", park: "Giữ yêu cầu và nhập khoản khác", hold: "Chưa xác nhận được kết quả. Giữ nguyên thời điểm và số tiền, không ghi lại.",
     checkpoint: "Khi đổi tab hoặc phiên đối soát, hãy kiểm tra ghi chú đối soát riêng. Khoản chưa rõ kết quả chỉ được tra cứu.",
+    lookupAbsent: "Chưa có khoản tiền về nào được ghi với thời điểm và số tiền này. Nếu tiền đã thực sự về, hãy kiểm tra nội dung rồi ghi nhận.",
+    lookupUnverified: "Chưa xác nhận được bản ghi nào với thời điểm và số tiền này. Nếu trước đó đã thử ghi nhận, khoản này có thể vẫn đang xử lý; không ghi lại, hãy tra cứu lại sau ít phút.",
+    lookupFound: "Khoản tiền về này đã được ghi nhận. Hãy kiểm tra bản ghi bên dưới, không ghi lại.",
+    foundCancelled: "Có bản ghi đã hủy với cùng thời điểm và số tiền. Không ghi lại; hãy kiểm tra bản ghi bên dưới trước.",
+    foundMultiple: "Có từ 2 bản ghi trở lên với cùng thời điểm và số tiền. Không ghi lại; hãy kiểm tra lịch sử quyết toán thẻ.",
+    lookupFailed: "Không tra cứu được nên chưa biết khoản này đã được ghi nhận hay chưa. Hãy tra cứu lại sau ít phút.",
+    pendingAbsent: "Khoản đã gửi chưa thấy trong sổ. Có thể vẫn đang xử lý; không ghi lại, hãy tra cứu lại sau ít phút.",
+    pendingMismatch: "Có bản ghi cùng thời điểm và số tiền nhưng khác nội dung đã gửi. Không ghi lại; hãy kiểm tra bản ghi bên dưới.",
+    pendingUnfinished: "Đã tìm thấy bản ghi khớp với khoản đã gửi nhưng chưa hoàn tất xác nhận. Không ghi lại; hãy tra cứu lại kết quả.",
+    pendingLookupFailed: "Không tra cứu được kết quả của yêu cầu này. Kết quả vẫn chưa xác nhận; không ghi lại, hãy tra cứu lại sau ít phút.",
     collision: "Đã có bản ghi cùng thời điểm, số tiền và tài khoản công ty. Hãy kiểm tra bản ghi.",
     businessDate: (date: string) => `Trước 03:00 nên quyết toán theo ngày kinh doanh ${date}.`,
   },
@@ -149,7 +171,12 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
   const [pending, setPending] = useState<CardAttempt | null>(null);
   const [evidence, setEvidence] = useState<CardDepositEvidence | null>(null);
   const [dateOnly, setDateOnly] = useState(false);
+  // Result of a lookup that has no submitted request behind it; it belongs to the current date and amount only.
+  const [lookupNotice, setLookupNotice] = useState<{ text: string; alert: boolean } | null>(null);
   const inFlight = useRef(false);
+  // Historical deposits sent from this form whose answer never arrived. They have no stored checkpoint,
+  // so this only words the lookup; the RPC itself refuses a second deposit with the same time and amount.
+  const unansweredReplays = useRef(new Set<string>());
   useEffect(() => {
     try {
       const stored = sessionStorage.getItem(ledgerDraftSession("card").key);
@@ -169,25 +196,37 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
   async function readPending() {
     const depositAmount = parseLedgerAmount(amount);
     if (inFlight.current || saving || (!pending && (!occurredAt || depositAmount === null))) return;
-    inFlight.current = true; setSaving(true); setError(""); setEvidence(null);
+    inFlight.current = true; setSaving(true); setError(""); setEvidence(null); setLookupNotice(null);
+    // Unknown until the checkpoint is read: a held or unreadable one must never look like a new deposit.
+    let request: "none" | "unknown" | "submitted" = pending ? "submitted" : "none";
+    let matched = false, unanswered = false;
     try {
       const session = ledgerDraftSession("card");
       const lookup = { depositAt: occurredAt ?? "", amount: depositAmount ?? 0 };
+      unanswered = !pending && unansweredReplays.current.has(cardDepositIdentity(lookup));
+      if (!pending) request = "unknown";
       const held = pending ? null : resumeLedgerDraft(session, cardDepositIdentity(lookup));
       const original = pending ?? (held ? JSON.parse(held) as CardAttempt : null);
+      request = original ? "submitted" : "none";
       if (held) setPending(original);
       const check = original ? checkLedgerDraft(session, cardDepositIdentity(original), original) : session.check;
       const result = await readCardDepositStatus(original ?? lookup), actual = result.reconciliation;
       check();
       setEvidence(actual ?? null);
       if (original && !original.collision && actual && cardDepositMatches(original, actual)) {
+        matched = true;
         await completeDeposit(session, original, actual);
         return;
       }
-      if (original?.collision || result.status === "ambiguous") setError(t.collision);
-      else if (original || !actual) setError(t.hold);
+      const found = result.status === "ambiguous" ? t.foundMultiple : actual?.status === "cancelled" ? t.foundCancelled : null;
+      if (original) setError(found ?? (original.collision ? t.collision : actual ? t.pendingMismatch : t.pendingAbsent));
+      else if (found || actual) setLookupNotice({ text: found ?? t.lookupFound, alert: Boolean(found) });
+      // Without the sources it is not known whether this date is historical.
+      else if (unanswered || replay || !sources) setLookupNotice({ text: unanswered ? t.pendingAbsent : t.lookupUnverified, alert: true });
+      else setLookupNotice({ text: t.lookupAbsent, alert: false });
     } catch {
-      setError(t.hold);
+      if (request === "none") setLookupNotice({ text: unanswered ? t.pendingLookupFailed : t.lookupFailed, alert: true });
+      else setError(request === "unknown" ? t.hold : matched ? t.pendingUnfinished : t.pendingLookupFailed);
     } finally {
       inFlight.current = false; setSaving(false);
     }
@@ -205,7 +244,7 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
   async function submit() {
     const depositAmount = parseLedgerAmount(amount);
     if (inFlight.current || !canSubmit || !occurredAt || depositAmount === null) return;
-    inFlight.current = true; setSaving(true); setError("");
+    inFlight.current = true; setSaving(true); setError(""); setLookupNotice(null);
     try {
       const session = ledgerDraftSession("card");
       const request = { depositAt: occurredAt, amount: depositAmount, memo };
@@ -236,11 +275,15 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
         check = checkLedgerDraft(session, identity, snapshot);
       }
       check();
+      const alreadyUnanswered = unansweredReplays.current.has(identity);
+      if (replay && preview) unansweredReplays.current.add(identity);
       const endpoint = replay ? "/api/admin/ledger/card-settlements/replay" : "/api/admin/ledger/card-settlements";
       const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
         ...request, ...(replay ? { reason: replayReason, previewToken: preview?.previewToken } : {}),
       }) });
       const body = await response.json();
+      // A definite answer settles this attempt, but never an earlier one that is still unanswered.
+      if (response.status < 500 && !alreadyUnanswered) unansweredReplays.current.delete(identity);
       if (!replay && !response.ok && body.code === "DUPLICATE_CARD_DEPOSIT") {
         const collision = { ...snapshot, collision: true } as const;
         updateLedgerDraft(session, identity, snapshot, collision);
@@ -277,9 +320,9 @@ export function useCardDepositDraft({ lang, sources, saving, setSaving, onCreate
       setPending(null); setEvidence(null); setAmount(""); setMemo(""); setError("");
     } catch { setError(t.hold); }
   }
-  return { depositAt, setDepositAt: (value: string) => { setDepositAt(value); setEvidence(null); }, occurredAt,
-    amount, setAmount: (value: string) => { setAmount(value); setEvidence(null); }, memo, setMemo, businessDate, plan, canSubmit, error, submit,
-    pending, evidence, readPending, parkPending, dateOnly, setDateOnly, replay, replayReason, setReplayReason, preview,
+  return { depositAt, setDepositAt: (value: string) => { setDepositAt(value); setEvidence(null); setLookupNotice(null); }, occurredAt,
+    amount, setAmount: (value: string) => { setAmount(value); setEvidence(null); setLookupNotice(null); }, memo, setMemo, businessDate, plan, canSubmit, error, submit,
+    pending, evidence, lookupNotice, readPending, parkPending, dateOnly, setDateOnly, replay, replayReason, setReplayReason, preview,
     submitLabel: replay ? preview ? t.applyReplay : t.previewReplay : t.submitDeposit };
 
 }
@@ -349,6 +392,8 @@ export function CardDepositFields({ lang, draft, sources, sourcesError, disabled
     <p className={styles.hint}>{t.checkpoint}</p>
     <button type="button" disabled={disabled || !draft.occurredAt || parseLedgerAmount(draft.amount) === null}
       className={styles.secondary} onClick={() => void draft.readPending()}>{t.checkResult}</button>
+    {draft.lookupNotice ? <p role={draft.lookupNotice.alert ? "alert" : "status"} data-card-deposit-lookup
+      className={draft.lookupNotice.alert ? styles.validation : styles.hint}>{draft.lookupNotice.text}</p> : null}
     {draft.evidence ? <CardDepositResult lang={lang} record={draft.evidence} showAllocations /> : null}
     {draft.error ? <p role="alert" className={styles.validation}>{draft.error}</p> : null}
   </div>;
