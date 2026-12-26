@@ -43,8 +43,8 @@ const stubs = new Map([
   ['server-only', {}],
   ['@/lib/supabase/server', { supabaseServer: db }],
   ['@/lib/payroll/monthly-run', { validPayrollMonth: value => /^\d{4}-\d{2}$/.test(value ?? '') ? value : null }],
-  ['@/lib/payroll/overview-server', { loadPayrollOverview: async () => { current.overviews++; current.order.push('calculate'); return current.overview; } }],
-  ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: 1 }, response: null }, payrollJson: response }],
+  ['@/lib/payroll/overview-server', { loadPayrollOverview: async month => { current.overviews++; current.order.push('calculate'); return current.byMonth?.[month] ?? current.overview; } }],
+  ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: current.actor ?? 1 }, response: null }, payrollJson: response }],
 ]);
 function load(file) {
   const path = resolve(file);
@@ -65,6 +65,9 @@ const single = load('app/api/admin/payroll/payments/route.ts');
 const bulk = load('app/api/admin/payroll/payments/bulk/route.ts');
 const { buildEmployeePaymentSnapshot, payrollPaymentSnapshotHash } = load('lib/payroll/payment-snapshot.ts');
 const { payrollAccountingSourceHash, payrollAppExpectedAmounts, loadPayrollAccounting, resolvePayrollAccounting } = load('lib/payroll/accounting-server.ts');
+
+const { calculatePayrollBatch, payrollMonthDates } = load('lib/payroll/monthly-run.ts');
+const { buildPayrollOverviewEmployee } = load('lib/payroll/overview.ts');
 
 const pre = 4000000;
 function fixture({ taxReview = true } = {}) {
@@ -261,10 +264,69 @@ test('a comparison made with older insurance or TNCN values, or another employee
   assert.equal(await code([undetermined]), 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED', 'undetermined is not the same as 0');
   assert.equal(await code([input(10, { comparedApp: { ...appOf(10), netAmount: 1 } })]), 'PAYROLL_ACCOUNTING_COMPARISON_CHANGED');
   assert.equal(await code([input(10, { sourceHash: sourceHash(20), comparedApp: appOf(20) })]), 'PAYROLL_ACCOUNTING_SOURCE_CHANGED');
-  for (const comparedApp of [undefined, null, {}, { ...appOf(10), netAmount: '1' }, { ...appOf(10), advanceAmount: null }]) {
+  for (const comparedApp of [null, {}, { ...appOf(10), netAmount: '1' }, { ...appOf(10), advanceAmount: null }]) {
     assert.equal(await code([input(10, { comparedApp })]), 'INVALID_ACCOUNTING_CONFIRMATION');
   }
   assert.deepEqual(current.calls, []);
+});
+// A request stored by the page before comparedApp existed. The hash was produced by the code of 05d0a8d3.
+const legacyRow = (userId, extra) => ({ userId, sourceHash: 'a'.repeat(64), basis: 'statement', sourceRef: ' row ' + userId, approvalReference: '', differenceReason: ' old page ', ...confirmed, ...extra });
+const legacyBody = () => ({ requestId: 'ABCDEF01-2345-4789-8ABC-DEF012345678', month: '2026-08', sourceId: 'sheet ', sourceVersion: 'v1', sourceFingerprint: '', directorInsuranceAmount: 2650000,
+  employees: [legacyRow(20), legacyRow(10, { basis: 'exception', sourceRef: '', approvalReference: 'approval 1' })] });
+const legacyHash = '6413b543a4214640f4ab191e0f12374120b620c51a79f74708209e533c70747e';
+test('a request stored before the deployment is read back once by the same content, ID and person only', async () => {
+  const stored = { confirmedCount: 2, supersededCount: 0 };
+  const post = async (body, patch = {}, receipt = {}) => {
+    fixture(); Object.assign(current, patch);
+    current.receipts.push({ request_id: legacyBody().requestId.toLowerCase(), request_hash: legacyHash, confirmed_by: 1, result: stored, ...receipt });
+    const result = await send(accounting, 'POST', body), value = await result.json();
+    assert.deepEqual([current.calls, current.overviews, current.order], [[], 0, []], 'nothing is calculated or written');
+    return [result.status, value.ok ? value.result : value.code];
+  };
+  assert.deepEqual(await post(legacyBody()), [200, stored]);
+  assert.deepEqual(await post({ ...legacyBody(), employees: legacyBody().employees.reverse() }), [200, stored]);
+  const conflict = [409, 'PAYROLL_ACCOUNTING_REQUEST_CONFLICT'];
+  assert.deepEqual(await post(legacyBody(), { actor: 2 }), conflict);
+  assert.deepEqual(await post({ ...legacyBody(), directorInsuranceAmount: 1 }), conflict);
+  assert.deepEqual(await post({ ...legacyBody(), employees: [legacyRow(20, { netAmount: 1 }), legacyBody().employees[1]] }), conflict);
+  assert.deepEqual(await post(legacyBody(), {}, { request_hash: 'c'.repeat(64) }), conflict);
+  assert.deepEqual(await post({ ...legacyBody(), requestId: randomUUID() }), [409, 'PAYROLL_ACCOUNTING_REFRESH_REQUIRED']);
+  // Half old, half new, or an empty comparison is not an old request.
+  for (const comparedApp of [null, {}, { netAmount: 1 }]) {
+    assert.deepEqual(await post({ ...legacyBody(), employees: [legacyRow(20, { comparedApp }), legacyBody().employees[1]] }), [400, 'INVALID_ACCOUNTING_CONFIRMATION']);
+  }
+});
+test('a new confirmation without the compared values never reaches the calculation, valid or not', async () => {
+  fixture();
+  const { comparedApp, ...row } = input(10);
+  assert.ok(comparedApp);
+  assert.equal((await (await send(accounting, 'POST', request([row]))).json()).code, 'PAYROLL_ACCOUNTING_REFRESH_REQUIRED');
+  assert.equal((await (await send(accounting, 'POST', request([input(10), { ...row, userId: 20, sourceRef: 'row 20' }]))).json()).code, 'INVALID_ACCOUNTING_CONFIRMATION');
+  assert.equal((await send(accounting, 'POST', request([input(10, { approvalReference: 'approval 1' })]))).status, 400, 'a statement carries no exception approval');
+  assert.deepEqual([current.calls, current.overviews], [[], 0]);
+});
+test('one closed month is never confirmed with the source hash of another', async () => {
+  // The real engine for an employee whose pay is the same in both months.
+  const contract = { id: 10, userId: 10, payType: 'monthly', calculationBasis: 'fixed_monthly', baseSalary: 8000000, fixedRaiseAmount: 0, standardWorkdays: 26, standardMinutesPerDay: 480, timeBlockMinutes: 1, roundingMode: 'none',
+    lateAdjustmentMode: 'ignore', earlyLeaveAdjustmentMode: 'ignore', overtimeMode: 'requires_approval', paidLeaveMode: 'unpaid', effectiveFrom: '2026-01-01', effectiveTo: null, revision: 1 };
+  const user = { id: 10, name: 'QA', username: 'qa', role: 'staff', part: 'hall', position: null, payroll_eligible_override: null, is_system_account: false, hire_date: '2026-01-01', termination_date: null, attendance_tracking_enabled: false, is_active: true };
+  const month = (value, asOfDate) => {
+    const [raw] = calculatePayrollBatch({ month: value, dates: payrollMonthDates(value), users: [user], attendance: [], lateNormalizedRecordIds: new Set(), contracts: [contract], schedules: [], settingsByDate: new Map(), extraWorkSettingsByDate: new Map(),
+      holidayPremiumByDate: new Map(), decisionsByAttendanceId: new Map(), insuranceVersionsByUser: new Map(), penaltySettings: {},
+      insuranceGlobal: { employeeRateBp: 1050, employerRateBp: 2150, directorEnabled: false, directorUserId: null, directorBaseAmount: 0, directorRateBp: 0, directorEmployeeRateBp: 0, settingsUpdatedAt: null } });
+    const calculated = buildPayrollOverviewEmployee({ employee: raw, user, contracts: [contract], period: { month: value, asOfDate, levelAsOfDate: asOfDate, future: false } });
+    return { employees: [calculated], rawByUser: new Map([[10, raw]]), hash: payrollAccountingSourceHash(calculated, raw), app: payrollAppExpectedAmounts(calculated, raw) };
+  };
+  const august = month('2026-08', '2026-08-31'), september = month('2026-09', '2026-09-30');
+  assert.ok(august.app.preInsurancePayoutAmount > 0);
+  assert.deepEqual(august.app, september.app, 'the amounts alone cannot tell the months apart');
+  fixture(); current.byMonth = { '2026-08': august, '2026-09': september };
+  const row = source => ({ userId: 10, sourceHash: source.hash, basis: 'statement', sourceRef: 'row 10', approvalReference: '', differenceReason: '', comparedApp: source.app,
+    employeeInsuranceAmount: 0, employerInsuranceAmount: 0, employeePitAmount: 0, companyPitAmount: 0, netAmount: source.app.preInsurancePayoutAmount });
+  const post = async (value, source) => { const result = await (await send(accounting, 'POST', request([row(source)], { month: value }))).json(); return result.ok ? 'ok' : result.code; };
+  assert.deepEqual([await post('2026-09', august), await post('2026-08', september)], Array(2).fill('PAYROLL_ACCOUNTING_SOURCE_CHANGED'));
+  assert.deepEqual(current.calls, []);
+  assert.deepEqual([await post('2026-08', august), await post('2026-09', september)], ['ok', 'ok']);
 });
 test('authorization, missing migration, replay and revoke', async () => {
   fixture(); current.denied = true;

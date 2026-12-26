@@ -269,7 +269,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     <div style={styles.monthHeader}><button type="button" style={styles.monthButton} onClick={()=>moveMonth(-1)} aria-label={vi?"Tháng trước":"이전 달"}>‹</button><div style={styles.monthTitle}>{monthText(month,attendance.monthFormat)}</div><button type="button" style={styles.monthButton} onClick={()=>moveMonth(1)} aria-label={vi?"Tháng sau":"다음 달"}>›</button></div>
     {overview&&<><PayrollDashboardSummary summary={dashboardSummary} paymentBatch={overview.paymentBatch} lang={lang}/>{overview.employees.length>0&&<PayrollDashboardFilters value={filter} counts={filterCounts} lang={lang} onChange={changeFilter}/>}</>}
     {overview?.accountingState === "available" && overview.month === month && month !== "2026-10" && overview.paymentBatch?.status !== "completed" && <PayrollAccountingConfirm
-      key={`accounting:${writeKey}`} month={month} employees={overview.employees} lang={lang}
+      key={`accounting:${writeKey}`} storageScope={writeKey} month={month} employees={overview.employees} lang={lang}
       locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
     {overview?.accountingState === "unknown" && overview.month === month && <p role="alert" style={styles.error}>{vi ? "Chưa đọc được trạng thái xác nhận kế toán. Tạm khóa chi trả lương; kết quả tính lương vẫn hiển thị." : "회계 확정 상태를 읽지 못했습니다. 급여 산정은 볼 수 있지만 지급은 잠시 막습니다."}</p>}
     {overview?.monthClosed && overview.month === month && month !== "2026-10" && <BulkPayrollPayment

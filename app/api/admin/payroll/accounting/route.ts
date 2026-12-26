@@ -1,5 +1,5 @@
 import { supabaseServer } from "@/lib/supabase/server";
-import { comparePayrollAccounting, parsePayrollAccountingRequest, samePayrollAppExpected } from "@/lib/payroll/accounting";
+import { comparePayrollAccounting, parseLegacyPayrollAccountingRequest, parsePayrollAccountingRequest, samePayrollAppExpected } from "@/lib/payroll/accounting";
 import { loadPayrollAccounting, loadPayrollSourceStates, resolvePayrollAccounting } from "@/lib/payroll/accounting-server";
 import { validPayrollMonth } from "@/lib/payroll/monthly-run";
 import { loadPayrollOverview } from "@/lib/payroll/overview-server";
@@ -25,19 +25,23 @@ function writeFailure(error: { code?: string; message: string }) {
 export async function POST(request: Request) {
   const auth = await requirePayrollActor();
   if (auth.response || !auth.actor) return auth.response;
-  const input = parsePayrollAccountingRequest(await request.json().catch(() => null));
-  if (!input) return failed("INVALID_ACCOUNTING_CONFIRMATION", 400);
-  if (!isClosedPayrollMonth(input.month)) return failed("PAYROLL_MONTH_NOT_CLOSED");
-  const requestHash = payrollPaymentSnapshotHash(input);
+  const body = await request.json().catch(() => null);
+  const input = parsePayrollAccountingRequest(body);
+  // A page opened before comparedApp existed may still retry a stored request; it can only read that result back.
+  const sent = input ?? parseLegacyPayrollAccountingRequest(body);
+  if (!sent) return failed("INVALID_ACCOUNTING_CONFIRMATION", 400);
+  if (!isClosedPayrollMonth(sent.month)) return failed("PAYROLL_MONTH_NOT_CLOSED");
+  const requestHash = payrollPaymentSnapshotHash(sent);
   try {
     // A retry after a lost response returns the stored result, whatever changed since.
-    const prior = await supabaseServer.from("payroll_accounting_sources").select("request_hash,confirmed_by,result").eq("request_id", input.requestId).maybeSingle();
+    const prior = await supabaseServer.from("payroll_accounting_sources").select("request_hash,confirmed_by,result").eq("request_id", sent.requestId).maybeSingle();
     if (prior.error) {
       if (["42P01", "PGRST205"].includes(prior.error.code ?? "")) return failed("PAYROLL_ACCOUNTING_UNAVAILABLE");
       throw prior.error;
     }
     if (prior.data) return prior.data.request_hash === requestHash && Number(prior.data.confirmed_by) === auth.actor.id
       ? payrollJson({ ok: true, result: prior.data.result }) : failed("PAYROLL_ACCOUNTING_REQUEST_CONFLICT");
+    if (!input) return failed("PAYROLL_ACCOUNTING_REFRESH_REQUIRED");
 
     // Read before the calculation: the database compares it again when it writes.
     const sourceStates = await loadPayrollSourceStates(input.month, input.employees.map(row => row.userId));

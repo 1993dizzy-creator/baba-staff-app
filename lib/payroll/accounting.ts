@@ -174,7 +174,16 @@ function parseAppExpected(value: unknown): PayrollAppExpectedAmounts | null {
 }
 
 /** 빈 금액·누락·문자열은 0으로 바꾸지 않고 요청 전체를 거절한다. 직원 순서는 정렬해 재전송을 같은 요청으로 본다. */
-export function parsePayrollAccountingRequest(input: unknown): PayrollAccountingRequest | null {
+export const parsePayrollAccountingRequest = (input: unknown) => parseAccountingRequest(input, false) as PayrollAccountingRequest | null;
+
+export type LegacyPayrollAccountingRequest = Omit<PayrollAccountingRequest, "employees"> & { employees: Omit<PayrollAccountingRowInput, "comparedApp">[] };
+/**
+ * comparedApp이 생기기 전 화면이 보낸 요청. 그때와 같은 모양으로 정규화해 저장된 요청 해시와 맞춘다.
+ * 이미 저장된 결과를 돌려줄 때만 쓰며, 새 확정에는 쓰지 않는다. 한 행이라도 comparedApp이 있으면 구형이 아니다.
+ */
+export const parseLegacyPayrollAccountingRequest = (input: unknown): LegacyPayrollAccountingRequest | null => parseAccountingRequest(input, true);
+
+function parseAccountingRequest(input: unknown, legacy: boolean): PayrollAccountingRequest | LegacyPayrollAccountingRequest | null {
   const body = record(input);
   if (!body || typeof body.requestId !== "string"
     || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
@@ -183,7 +192,7 @@ export function parsePayrollAccountingRequest(input: unknown): PayrollAccounting
     || !Array.isArray(body.employees) || body.employees.length < 1 || body.employees.length > 250) return null;
   const sourceId = text(body.sourceId, 300), sourceVersion = text(body.sourceVersion, 300), sourceFingerprint = text(body.sourceFingerprint, 300);
   if (sourceId === null || sourceVersion === null || sourceFingerprint === null) return null;
-  const employees: PayrollAccountingRowInput[] = [];
+  const employees: LegacyPayrollAccountingRequest["employees"] = [];
   const refs = new Set<string>();
   for (const value of body.employees) {
     const row = record(value);
@@ -193,14 +202,17 @@ export function parsePayrollAccountingRequest(input: unknown): PayrollAccounting
       || (row.basis !== "statement" && row.basis !== "exception")
       || PAYROLL_ACCOUNTING_AMOUNT_KEYS.some(key => !isAmount(row[key]))) return null;
     const sourceRef = text(row.sourceRef, 200), approvalReference = text(row.approvalReference, 500), differenceReason = text(row.differenceReason, 500);
-    const comparedApp = parseAppExpected(row.comparedApp);
-    if (sourceRef === null || approvalReference === null || differenceReason === null || !comparedApp) return null;
+    const comparedApp = legacy ? null : parseAppExpected(row.comparedApp);
+    if (sourceRef === null || approvalReference === null || differenceReason === null
+      || (legacy ? "comparedApp" in row : !comparedApp)) return null;
+    // 예외 승인 근거는 명세서 확정에 남기지 않는다.
+    if (!legacy && row.basis === "statement" && approvalReference) return null;
     if (row.basis === "statement") {
       if (!sourceRef || !sourceId || !(sourceVersion || sourceFingerprint) || refs.has(sourceRef.toLowerCase())) return null;
       refs.add(sourceRef.toLowerCase());
     } else if (!approvalReference) return null;
     employees.push({
-      userId: row.userId, sourceHash: row.sourceHash, basis: row.basis, sourceRef, approvalReference, differenceReason, comparedApp,
+      userId: row.userId, sourceHash: row.sourceHash, basis: row.basis, sourceRef, approvalReference, differenceReason, ...(comparedApp ? { comparedApp } : {}),
       ...Object.fromEntries(PAYROLL_ACCOUNTING_AMOUNT_KEYS.map(key => [key, row[key]])) as PayrollAccountingAmounts,
     });
   }
