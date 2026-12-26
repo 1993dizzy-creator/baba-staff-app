@@ -1,6 +1,6 @@
 "use client";
 import { useRef, useState } from "react";
-import type { Reservation, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
+import type { Reservation, ReservationDetail, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import { defaultReservationDurationMinutes, localVisit, visitParts } from "@/lib/reservations/policy";
 import type { ReservationCandidate } from "@/lib/reservations/candidate";
 import type { ReservationCopy } from "@/lib/text/reservations";
@@ -16,9 +16,48 @@ type EditorProps = {
 
 export default function ReservationForm(props: Extract<EditorProps, { today: string }>) {
   const [busy, setBusy] = useState(false);
+  const { existing, t, onSaved, onUnauthorized } = props;
+  const [undoVersion, setUndoVersion] = useState(existing?.status === "confirmed" ? existing.version : null);
+  const [undoReason, setUndoReason] = useState("");
+  const [undoError, setUndoError] = useState("");
+  const undoLock = useRef(false);
+  async function returnToPending() {
+    if (!existing || undoVersion === null || busy || undoLock.current) return;
+    undoLock.current = true;
+    setBusy(true);
+    setUndoError("");
+    try {
+      await reservationRequest(`/${existing.id}/transition`, {
+        method: "POST", body: JSON.stringify({ expectedVersion: undoVersion, toStatus: "pending", reason: undoReason }),
+      });
+      onSaved(existing.id, false);
+    } catch (e) {
+      if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized();
+      else {
+        setUndoError(errorText(e, t));
+        if (e instanceof ReservationRequestError && e.status === 409) {
+          setUndoVersion(null);
+          try {
+            const { reservation } = await reservationRequest<ReservationDetail>(`/${existing.id}`);
+            if (reservation.status === "confirmed" && !reservation.piiPurged) setUndoVersion(reservation.version);
+          } catch (refreshError) {
+            if (refreshError instanceof ReservationRequestError && refreshError.status === 401) onUnauthorized();
+            else setUndoError(errorText(refreshError, t));
+          }
+        }
+      }
+    } finally { undoLock.current = false; setBusy(false); }
+  }
   return <ReservationDialog title={props.existing ? props.t.edit : props.t.create}
     closeLabel={props.t.close} onClose={props.onClose} busy={busy}>
     <ReservationEditor {...props} busy={busy} setBusy={setBusy} />
+    {existing?.status === "confirmed" && !existing.piiPurged ? <details className={styles.editTransition}>
+      <summary>{t.undo}</summary>
+      <p className={styles.muted}>{t.undoHint}</p>
+      <label>{t.optionalReason}<textarea value={undoReason} onChange={e => setUndoReason(e.target.value)} maxLength={500} rows={2} disabled={busy || undoVersion === null} /></label>
+      {undoError ? <p role="alert" className={styles.error}>{undoError}</p> : null}
+      <button type="button" disabled={busy || undoVersion === null} onClick={() => void returnToPending()}>{t.undo}</button>
+    </details> : null}
   </ReservationDialog>;
 }
 

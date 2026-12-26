@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { visitParts } from "@/lib/reservations/policy";
 import type { Reservation, ReservationDetail as Detail, ReservationPermissions, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import type { ReservationCopy } from "@/lib/text/reservations";
@@ -7,6 +7,17 @@ import ReservationDialog from "./ReservationDialog";
 import ReservationSourceIcon from "./ReservationSourceIcon";
 import { reservationRequest, ReservationRequestError, errorText, stamp, tableLabel, tableReview } from "./client";
 import styles from "./reservations.module.css";
+
+type DetailPanel = "pos" | "end";
+type EndStatus = "cancelled" | "no_show";
+
+function DetailActionIcon({ panel }: { panel: DetailPanel }) {
+  return <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    {panel === "pos"
+      ? <path d="M6.5 9.5l3-3M5 10l-1 1a2 2 0 0 0 2.8 2.8l2.4-2.4a2 2 0 0 0 0-2.8M11 6l1-1a2 2 0 0 0-2.8-2.8L6.8 4.6a2 2 0 0 0 0 2.8" />
+      : <><circle cx="8" cy="8" r="6" /><path d="M5.5 8h5" /></>}
+  </svg>;
+}
 
 function DetailSummary({ icon, children }: { icon: ReactNode; children: ReactNode }) {
   return <summary>
@@ -32,6 +43,11 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   const [replacement, setReplacement] = useState<{ from: string; to: string }[] | null>(null);
   const [replacementParty, setReplacementParty] = useState<number | "">("");
   const [orderId, setOrderId] = useState("");
+  const [panel, setPanel] = useState<DetailPanel | null>(null);
+  const [endStatus, setEndStatus] = useState<EndStatus | null>(null);
+  const [endReason, setEndReason] = useState("");
+  const detailBody = useRef<HTMLDivElement>(null);
+  const panelOrigin = useRef<{ button: HTMLButtonElement; scrollTop: number } | null>(null);
   const lock = useRef(false), request = useRef<AbortController | null>(null);
   const reload = useCallback(async (reveal = false) => {
     request.current?.abort(); const controller = new AbortController(); request.current = controller;
@@ -53,6 +69,7 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     try {
       await reservationRequest(`/${id}${path}`, { method, body: JSON.stringify({ expectedVersion: data.reservation.version, ...body }) });
       setReason(""); setTable(""); setOrderId(""); setReplacement(null); onChanged(); await reload();
+      return true;
     } catch (e) {
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized();
       else {
@@ -71,6 +88,34 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
   const actor = (n: number | null | undefined) => n ? `${t.staff} #${n}` : "—";
   const created = data?.events.find(e => e.type === "reservation_created" || e.type === "reservation_auto_created");
   const editable = p.manage && r && ["pending", "confirmed"].includes(r.status) && !r.piiPurged;
+  const canLinkPos = p.manage && data?.posLink !== undefined && (data.posLink || r?.status === "confirmed" || r?.status === "arrived");
+  const canMarkNoShow = p.manage && r?.status === "confirmed";
+  const activePanel = (panel === "pos" && canLinkPos) || (panel === "end" && (editable || canMarkNoShow)) ? panel : null;
+  const endOptions = ([
+    { value: "cancelled", label: t.cancelReservation, description: t.cancelDescription, allowed: editable },
+    { value: "no_show", label: t.noShow, description: t.noShowDescription, allowed: canMarkNoShow },
+  ] as const).filter(option => option.allowed);
+  const selectedEnd = endOptions.find(option => option.value === endStatus);
+  useLayoutEffect(() => {
+    const origin = panelOrigin.current;
+    const dialog = detailBody.current?.closest("dialog");
+    if (!origin || !dialog) return;
+    const heading = dialog.querySelector("h2");
+    if (activePanel) {
+      dialog.scrollTop = 0;
+      heading?.focus({ preventScroll: true });
+    } else {
+      panelOrigin.current = null;
+      dialog.scrollTop = origin.scrollTop;
+      if (origin.button.isConnected && !origin.button.disabled) origin.button.focus({ preventScroll: true });
+      else heading?.focus({ preventScroll: true });
+    }
+  }, [activePanel]);
+  function openPanel(next: DetailPanel, button: HTMLButtonElement) {
+    panelOrigin.current = { button, scrollTop: button.closest("dialog")?.scrollTop ?? 0 };
+    if (next === "end") { setEndStatus(null); setEndReason(""); }
+    setPanel(next);
+  }
   const canChangeTables = p.manage && r && !r.piiPurged && ["pending", "confirmed"].includes(r.status) && !data?.posLink;
   const tableOptions = tables.filter(v => v.name !== "3");
   const multiBar = r && r.partySize > 1 && r.tables.length > 1 && r.tables.some(l => tableName(l.tableId).startsWith("BAR"));
@@ -99,7 +144,10 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
         && (v.area !== "bar" || (r.partySize === 1 && !r.tables.length))).map(v => <option key={v.id} value={v.id}>{v.area === "bar" ? t.bar : v.area === "floor1" ? t.floor1 : t.floor2} · {v.name}</option>)}</select></label>
     <button disabled={!table || busy || loading || !!review} onClick={() => void mutate("/tables", { tableId: table })}>{t.assign}</button>
   </div> : null;
-  return <ReservationDialog title={t.detail} closeLabel={t.close} onClose={onClose} busy={busy} detailHeader={{
+  return <ReservationDialog title={activePanel === "pos" ? t.posManagement : activePanel === "end" ? t.endReservation : t.detail}
+    closeLabel={t.close} onClose={activePanel ? () => setPanel(null) : onClose} busy={busy} detailHeader={activePanel ? {
+      backLabel: t.backToDetail,
+    } : {
     icon: <ReservationSourceIcon source={r?.source} />,
     refresh: <button className={styles.detailRefresh} type="button" aria-label={t.refresh} title={t.refresh}
       disabled={loading || busy} onClick={() => { setError(""); void reload(); }}>
@@ -111,7 +159,9 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
     {showPartial || partialBar ? <p role="alert" className={styles.error}>{t.partial}</p> : null}
     {error ? <p role="alert" className={styles.error}>{error}</p> : null}
     {loading ? <p role="status">{t.loading}</p> : null}
+    <div ref={detailBody} hidden={!!activePanel}>
     {r && visit ? <>
+      <div className={styles.detailOverview}>
       <div className={styles.detailHeading}><strong>{r.customerName || `#${r.id}`}</strong>
         <span className={styles.badge} data-state={r.status}>{t.states[r.status]}</span></div>
       <dl className={styles.keyFacts}>
@@ -132,10 +182,13 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
           </dd>
         </div>
         {crossesBusinessDay ? <div className={styles.keyBusinessDate}><dt>{t.businessDay}</dt><dd><time dateTime={r.businessDate}>{r.businessDate}</time></dd></div> : null}
-      </dl>
+      </dl></div>
       <section className={styles.tableSpot} aria-label={t.table}>
         <div className={styles.tableSpotHeading}>
-          <strong>{r.tables.map(l => tableLabel(tableName(l.tableId), t)).join(", ") || t.noTable}</strong>
+          <div className={styles.assignedTables}>
+            <strong>{r.tables.map(l => tableLabel(tableName(l.tableId), t)).join(", ") || t.noTable}</strong>
+            {r.tables.some(l => l.automatic) ? <span className={styles.badge}>{t.autoAssigned}</span> : null}
+          </div>
           {r.tables.length > 0 && canChangeTables && r.registrationMode && !replacement
             ? <button disabled={busy || loading} onClick={() => startReplacement(r)}>{t.changeTables}</button> : null}
           {!r.tables.length && canAdd
@@ -198,6 +251,14 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
         {p.manage && r.status === "confirmed" ? <button className={styles.primary} disabled={busy || loading} onClick={() => void mutate("/transition", { toStatus: "arrived", reason })}>{t.arrival}</button> : null}
         {p.manage && r.status === "arrived" ? <button className={styles.primary} disabled={busy || loading} onClick={() => void mutate("/transition", { toStatus: "completed", reason })}>{t.complete}</button> : null}
       </div>
+      <div className={`${styles.detailActions} ${styles.detailSecondaryActions}`}>
+        {canLinkPos ? <button type="button" disabled={busy || loading} onClick={event => openPanel("pos", event.currentTarget)}>
+          <DetailActionIcon panel="pos" />{t.posManagement}
+        </button> : null}
+        {endOptions.length ? <button type="button" disabled={busy || loading} onClick={event => openPanel("end", event.currentTarget)}>
+          <DetailActionIcon panel="end" />{t.endReservation}
+        </button> : null}
+      </div>
       {p.manage && (r.customerContact || r.note) ? <section className={styles.section}>
         {r.customerContact ? <><h3>{t.contact}</h3><p>{r.customerContact}</p>
           {p.reveal && r.contactMasked && !r.piiPurged ? <button disabled={busy || loading} onClick={() => void reload(true)}>{t.reveal}</button> : null}</> : null}
@@ -219,31 +280,11 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
           </dl>
           <p className={styles.muted}>{t.planHint}</p>
           {!p.manage ? <p className={styles.muted}>{t.privateHint}</p> : null}
+          {p.manage && r.cancelReason ? <><h3>{t.reason}</h3><p className={styles.pre}>{r.cancelReason}</p></> : null}
+          {p.manage && (r.status === "confirmed" || r.status === "arrived") ? <label>{t.optionalReason}
+            <textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} />
+          </label> : null}
         </details>
-        {p.manage && data.posLink !== undefined && (data.posLink || ["confirmed", "arrived"].includes(r.status)) ? <details className={styles.detailSection}>
-          <DetailSummary icon={<path d="M6.5 9.5l3-3M5 10l-1 1a2 2 0 0 0 2.8 2.8l2.4-2.4a2 2 0 0 0 0-2.8M11 6l1-1a2 2 0 0 0-2.8-2.8L6.8 4.6a2 2 0 0 0 0 2.8" />}>{t.posManagement}</DetailSummary>
-          {data.posLink ? <div className={styles.chips}>
-            <span>{data.posLink.orderId} · {stamp(data.posLink.linkedAt, lang)}{data.posLink.automatic ? ` · ${t.posAutomatic}` : ""}</span>
-            <button type="button" disabled={busy || loading} onClick={() => void mutate("/tables", { posAction: "unlink" })}>{t.posUnlink}</button>
-          </div> : <div className={styles.assignRow}>
-            <label>{t.posOrderId}<input value={orderId} onChange={e => setOrderId(e.target.value)} maxLength={64} autoComplete="off" /></label>
-            <button type="button" disabled={busy || loading || !/^[a-z0-9_-]{1,64}$/i.test(orderId.trim())}
-              onClick={() => void mutate("/tables", { posAction: "link", orderId })}>{t.posLink}</button>
-          </div>}
-        </details> : null}
-        {p.manage && (["pending", "confirmed", "arrived"].includes(r.status) || r.cancelReason) ? <details className={styles.detailSection}>
-          <DetailSummary icon={<><circle cx="3" cy="8" r=".75" /><circle cx="8" cy="8" r=".75" /><circle cx="13" cy="8" r=".75" /></>}>{t.otherManagement}</DetailSummary>
-          {["pending", "confirmed", "arrived"].includes(r.status) ? <label>{t.reason}<textarea maxLength={500} rows={2} value={reason} onChange={e => setReason(e.target.value)} disabled={busy || loading} /></label> : null}
-          <div className={styles.actions}>
-            {p.manage && r.status === "confirmed" ? <>
-              <button disabled={busy || loading} onClick={() => void mutate("/transition", { toStatus: "no_show", reason })}>{t.noShow}</button>
-              <button disabled={busy || loading} onClick={() => void mutate("/transition", { toStatus: "pending", reason })}>{t.undo}</button></> : null}
-            {editable ? <button className={styles.danger} disabled={busy || loading} onClick={() => {
-              if (!reason.trim()) { setError(t.reasonRequired); return; } void mutate("/transition", { toStatus: "cancelled", reason });
-            }}>{t.cancelReservation}</button> : null}
-          </div>
-          {r.cancelReason ? <><h3>{t.reason}</h3><p className={styles.pre}>{r.cancelReason}</p></> : null}
-        </details> : null}
         <details className={styles.detailSection}>
           <DetailSummary icon={<path d="M2 7a6 6 0 1 1 1.4 5M2 3v4h4m2-2v3l2 1.5" />}>{t.fullHistory}</DetailSummary>
           <h3>{t.history}</h3><ol className={styles.history}>
@@ -257,6 +298,40 @@ export default function ReservationDetail({ id, t, lang, permissions: p, tables,
         {data.tableHistory.length ? <section className={styles.section}><h3>{t.tableHistory}</h3>{data.tableHistory.map(l => <p key={l.linkId}>
           {tableName(l.tableId)} · {stamp(l.plannedFrom, lang)} → {stamp(l.plannedTo, lang)} {l.releasedAt ? `· ${t.released}` : ""}</p>)}</section> : null}
         </details>
+      </div>
+    </> : null}
+    </div>
+    {activePanel === "pos" && data ? (data.posLink ? <>
+      <p className={styles.muted}>{t.posTableChange}</p>
+      <div className={styles.chips}>
+        <span>{data.posLink.orderId} · {stamp(data.posLink.linkedAt, lang)}{data.posLink.automatic ? ` · ${t.posAutomatic}` : ""}</span>
+        <button type="button" disabled={busy || loading} onClick={() => void mutate("/tables", { posAction: "unlink" })}>{t.posUnlink}</button>
+      </div>
+    </> : <div className={styles.assignRow}>
+      <label>{t.posOrderId}<input value={orderId} onChange={e => setOrderId(e.target.value)} maxLength={64} autoComplete="off" /></label>
+      <button type="button" disabled={busy || loading || !/^[a-z0-9_-]{1,64}$/i.test(orderId.trim())}
+        onClick={() => void mutate("/tables", { posAction: "link", orderId })}>{t.posLink}</button>
+    </div>) : null}
+    {activePanel === "end" ? <>
+      <fieldset className={styles.endOptions} disabled={busy || loading}>
+        <legend className={styles.srOnly}>{t.endReservation}</legend>
+        {endOptions.map(option => <label className={styles.endOption} key={option.value}>
+          <input type="radio" name="reservation-end" checked={endStatus === option.value} onChange={() => {
+            setEndStatus(option.value); setEndReason(""); setError("");
+          }} />
+          <span><strong>{option.label}</strong><small>{option.description}</small></span>
+        </label>)}
+      </fieldset>
+      {selectedEnd ? <label>{selectedEnd.value === "cancelled" ? t.reason : t.optionalReason}
+        <textarea rows={2} maxLength={500} required={selectedEnd.value === "cancelled"}
+          value={endReason} onChange={e => setEndReason(e.target.value)} disabled={busy || loading} />
+      </label> : null}
+      <div className={styles.detailActions}>
+        <button type="button" className={styles.danger} disabled={!selectedEnd || busy || loading} onClick={async () => {
+          if (!selectedEnd) return;
+          if (selectedEnd.value === "cancelled" && !endReason.trim()) { setError(t.reasonRequired); return; }
+          if (await mutate("/transition", { toStatus: selectedEnd.value, reason: endReason })) setPanel(null);
+        }}>{selectedEnd?.label ?? t.endReservation}</button>
       </div>
     </> : null}
   </ReservationDialog>;
