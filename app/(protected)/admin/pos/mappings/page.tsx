@@ -12,11 +12,15 @@ import {
   type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import { useLanguage } from "@/lib/language-context";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { getUser } from "@/lib/supabase/auth";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
+import MenuCostManager from "@/components/pos/MenuCostManager";
+import costStyles from "@/components/pos/MenuCost.module.css";
+import { menuCostText } from "@/lib/text/menu-cost";
 import styles from "./page.module.css";
 
 type MappingStatus =
@@ -1568,7 +1572,43 @@ async function getJson(response: Response) {
   return payload;
 }
 
+// Menu cost analysis and the existing POS deduction settings are separate screens under
+// one address. Only the open one is mounted, so only its data is loaded.
 export default function AdminPosMappingsPage() {
+  const { lang } = useLanguage();
+  const [view, setView] = useState<"cost" | "deduction" | null>(null);
+  const dirtyRef = useRef(false);
+  const setDirty = useCallback((dirty: boolean) => { dirtyRef.current = dirty; }, []);
+
+  useEffect(() => {
+    queueMicrotask(() => setView(
+      new URLSearchParams(window.location.search).get("view") === "deduction" ? "deduction" : "cost"
+    ));
+  }, []);
+
+  const t = menuCostText[lang];
+  const select = (next: "cost" | "deduction") => {
+    if (next === view || (dirtyRef.current && !confirm(t.discard))) return;
+    window.history.replaceState(null, "", next === "cost" ? window.location.pathname : "?view=deduction");
+    setView(next);
+  };
+  const tabs = (
+    <div className={costStyles.tabs} role="tablist" aria-label={t.tabs}>
+      {(["cost", "deduction"] as const).map((value) => (
+        <button key={value} type="button" role="tab" aria-selected={view === value} onClick={() => select(value)}>
+          {value === "cost" ? t.tabCost : t.tabDeduction}
+        </button>
+      ))}
+    </div>
+  );
+
+  if (!view) return null;
+  return view === "cost"
+    ? <MenuCostManager tabs={tabs} onDirtyChange={setDirty} />
+    : <PosDeductionMappings tabs={tabs} />;
+}
+
+function PosDeductionMappings({ tabs }: { tabs: ReactNode }) {
   const { lang } = useLanguage();
   const pageText = mappingPageText[lang];
   const productListRef = useRef<HTMLElement>(null);
@@ -2990,6 +3030,7 @@ export default function AdminPosMappingsPage() {
             </button>
           </div>
         </header>
+        {tabs}
 
         <section className={styles.summaryBand} aria-label={pageText.summarySectionLabel}>
           <div>
