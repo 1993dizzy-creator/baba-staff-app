@@ -16,7 +16,7 @@ const menu = (id, code, name, category, price, over = {}) => ({ id, posItemId: `
 const mapping = (productId, type, over = {}) => ({ productId, optionId: null, type, inventoryItemId: null, multiplier: 1, sourceQuantity: null, sourceUnit: null, rows: [], ...over });
 const sale = (posItemId, quantity, amount, over = {}) => ({ kind: 'item', posItemId, code: null, name: null, quantity, amount, ...over });
 const DATA = {
-  storage: 'ready', salesFrom: '2026-11-27', salesThrough: '2026-12-26',
+  storage: 'ready', canVerify: true, salesFrom: '2026-11-27', salesThrough: '2026-12-26',
   menus: [menu(1, 'L3', 'Bia Sapporo / 사포로', 'Bia tươi', 70000), menu(2, 'S3', "Rượu pha chế jack's whirlwind", 'Signature Cocktail', 250000), menu(3, 'T3', 'Rượu pha chế HIGHBALL', 'Highball', 0, { options: [{ id: 'jack', name: 'Jack Daniel', group: 'g', price: 170000 }, { id: 'jim', name: 'Jim Beam', group: 'g', price: 160000 }] }),
     menu(4, 'CB1', 'Combo pizza & gà', 'Combo', 690000, { children: [{ productId: 5, name: 'Pizza', quantity: 1 }, { productId: 2, name: 'Cocktail', quantity: 1 }] }), menu(5, 'A2', 'Gorgonzola / 고르곤졸라 (Size L) pizza', 'Pizza', 280000), menu(6, 'Z1', 'Cocktail miễn phí / 무료 칵테일', 'Signature Cocktail', 0)],
   inventory: [item(1, '잭다니엘', 'Jack Daniel', 'Chai', 560000, { code: 'P7', contentQuantity: 700, contentUnit: 'ml', priceDate: '2026-11-20' }), item(2, '시럽', 'Siro', 'Chai', 140000, { contentQuantity: 1000, contentUnit: 'ml' }), item(3, '파슬리', 'Mùi tây', 'Kg', 100000, { part: 'kitchen' }),
@@ -38,10 +38,14 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '' } = {
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
       if (window.mode === 'conflict') return json({ ok: false, code: 'COST_RECIPE_CONFLICT' }, 409);
+      if (window.mode === 'forbidden') return json({ ok: false, code: 'FORBIDDEN' }, 403);
+      if (url.endsWith('/no-cost')) { const old = window.db.recipes.find(r => r.productId === body.productId && r.optionId === body.optionId);
+        const recipe = { id: old?.id ?? window.db.recipes.length + 1, kind: body.optionId ? 'no_extra_cost' : 'option_based', targetType: body.optionId ? 'option' : 'product', productId: body.productId, optionId: body.optionId, version: (old?.version ?? 0) + 1, note: body.reason, savedAt: '2026-12-27T10:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-27T10:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.optionId ? 0 : null, lines: [] };
+        window.db.recipes = [...window.db.recipes.filter(r => r !== old), recipe]; (window.versions[recipe.id] ??= []).push(recipe); return json({ ok: true, status: 'verified', recipe: structuredClone(recipe), currentVersion: recipe.version }); }
       if (url.endsWith('/menu-costs')) {
         let recipe = window.requests[body.requestId];
         if (!recipe) { const old = window.db.recipes.find(r => r.productId === body.productId && r.optionId === body.optionId);
-          recipe = { id: old?.id ?? window.db.recipes.length + 1, targetType: body.optionId ? 'option' : 'product', productId: body.productId, optionId: body.optionId, version: (old?.version ?? 0) + 1, note: body.note || null, savedAt: '2026-12-26T10:00:00Z', savedBy: 'Owner', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
+          recipe = { id: old?.id ?? window.db.recipes.length + 1, kind: 'recipe', targetType: body.optionId ? 'option' : 'product', productId: body.productId, optionId: body.optionId, version: (old?.version ?? 0) + 1, note: body.note || null, savedAt: '2026-12-26T10:00:00Z', savedBy: 'Owner', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
             lines: body.lines.map(l => { const i = window.db.inventory.find(x => x.id === l.inventoryItemId); return { ...l, itemName: i.nameVi, itemUnit: i.unit, itemContentQuantity: i.contentQuantity, itemContentUnit: i.contentUnit }; }) };
           window.requests[body.requestId] = recipe; window.db.recipes = [...window.db.recipes.filter(r => r !== old), recipe]; (window.versions[recipe.id] ??= []).push(recipe); }
         if (window.mode === 'lost') { window.mode = ''; throw new Error('lost'); }
@@ -122,7 +126,7 @@ test('a price change after verification, an option left open, and a save that wa
   const f = await fixture();
   try {
     const line = over => ({ inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: '잭다니엘', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 280000, verifiedManagedQuantity: 45 / 700, verifiedCost: 18000, ...over });
-    const recipe = (id, productId, optionId) => ({ id, targetType: optionId ? 'option' : 'product', productId, optionId, version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 18000, lines: [line()] });
+    const recipe = (id, productId, optionId) => ({ id, kind: 'recipe', targetType: optionId ? 'option' : 'product', productId, optionId, version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 18000, lines: [line()] });
     for (const [lang, width] of [['ko', 1280], ['vi', 320], ['ko', 390]]) {
       const t = menuCostText[lang], page = await open(f, { lang, width, data: { ...DATA, recipes: [recipe(1, 2, null), recipe(2, 3, 'jack')] } }); await row(page, 2).waitFor();
       const text = await row(page, 2).innerText(); assert.ok(text.includes('36,000₫') && text.includes(t.level.current) && text.includes(t.atVerification('18,000₫')), text); assert.equal(await row(page, 2).locator('[data-status]').getAttribute('data-status'), 'verified');
@@ -136,5 +140,45 @@ test('a price change after verification, an option left open, and a save that wa
       await save.click(); await d.getByText(t.superseded(2, 3)).waitFor(); await shot(page, 'fix01-ko-390-3-superseded'); assert.equal(await d.getByText(t.saved(2)).count(), 0); assert.equal(await d.getByRole('checkbox').count(), 0, 'a replaced version is not verified');
       await d.getByRole('button', { name: t.reload }).click(); await page.waitForFunction(() => document.querySelector('[data-line="1"] input').value === '70');
     }
+  } finally { await f.close(); }
+});
+
+for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280]]) test(`no additional ingredient cost and a menu made of its options: ${lang} ${width}px`, async () => {
+  const f = await fixture(), t = menuCostText[lang], name = `fix02-${lang}-${width}`;
+  try {
+    const line = { inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: 'Jack', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 560000, verifiedManagedQuantity: 45 / 700, verifiedCost: 36000 };
+    const jack = { id: 1, kind: 'recipe', targetType: 'option', productId: 3, optionId: 'jack', version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 36000, lines: [line] };
+    const page = await open(f, { lang, width, data: { ...DATA, recipes: [jack] } }); await row(page, 3).waitFor(); const d = page.getByRole('dialog'), badge = d.locator('header [data-status]');
+    const close = () => d.getByRole('button', { name: t.close, exact: true }).click(), box = d.locator('[data-none=open]'), confirmButton = box.getByRole('button', { name: t.confirm, exact: true });
+    // The option.
+    await row(page, 3).click(); assert.ok((await d.innerText()).includes(t.reason.option_unconfirmed)); await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click();
+    await box.getByText(t.confirmNone.option.title).waitFor(); assert.equal(await d.locator('[data-total]').innerText(), '-', 'not known yet, not 0'); assert.equal(await confirmButton.isDisabled(), true);
+    await box.getByRole('checkbox').check(); assert.equal(await confirmButton.isDisabled(), true, 'a reason is required'); await box.getByRole('textbox').fill('Kitchen check'); await box.getByRole('checkbox').check(); await box.scrollIntoViewIfNeeded(); await shot(page, `${name}-1-option-open`); assert.equal(await badge.evaluate(n => getComputedStyle(n).borderTopWidth), '0px', 'the badge keeps its own style');
+    await confirmButton.evaluate(n => { n.click(); n.click(); }); await d.getByText(t.confirmNone.option.done).waitFor(); const sent = await page.evaluate(() => window.sent); assert.equal(sent.length, 1); assert.deepEqual([sent[0].body.reason, sent[0].body.confirmed, sent[0].body.optionId], ['Kitchen check', true, 'jim']);
+    assert.equal(await badge.innerText(), t.noExtraCost); assert.equal(await d.locator('[data-total]').innerText(), '0₫'); assert.ok((await d.locator('[data-none=confirmed]').innerText()).includes('Kitchen check')); await shot(page, `${name}-2-option-confirmed`);
+    // The menu itself.
+    await d.getByRole('button', { name: /^←/ }).click(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified', 'all options are verified, the menu is not'); await box.getByText(t.confirmNone.product.title).waitFor();
+    await box.getByRole('textbox').fill('Only options'); await box.getByRole('checkbox').check(); await box.scrollIntoViewIfNeeded(); await shot(page, `${name}-3-menu-open`); await confirmButton.click(); await d.getByText(t.confirmNone.product.done).waitFor();
+    assert.equal(await badge.getAttribute('data-status'), 'verified'); assert.equal(await d.locator('[data-total]').innerText(), t.level.by_option); assert.doesNotMatch(await d.locator('header').innerText(), /(^|\s)0₫/); await shot(page, `${name}-4-menu-confirmed`);
+    await d.getByRole('button', { name: new RegExp(t.history) }).click(); await d.locator('li').filter({ hasText: t.kind.option_based }).waitFor(); assert.doesNotMatch(await d.locator('.history').innerText(), /0₫/);
+    if (lang === 'vi') assert.doesNotMatch((await d.innerText()).replace(/\/ [가-힣 ]+/g, ''), /[가-힣]/);
+    await close(); const text = await row(page, 3).innerText(); assert.ok(text.includes(t.level.by_option) && text.includes(t.optionProgress(2, 2))); assert.doesNotMatch(text, /(^|\s)0₫/); await row(page, 3).scrollIntoViewIfNeeded(); await shot(page, `${name}-5-list`);
+    // Taking it back, and replacing "no cost" with ingredients.
+    await row(page, 3).click(); await d.getByRole('button', { name: t.revoke }).click(); await d.getByText(t.revoked).waitFor(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified');
+    await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click(); await add(page, t, 'siro', 2, '10'); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(2)).waitFor(); assert.equal(await badge.getAttribute('data-status'), 'draft'); await close();
+    // A set and an option linked to a bottle never offer it.
+    await row(page, 4).click(); assert.equal(await box.count(), 0); await close(); assert.equal(await page.evaluate(() => { window.db.recipes = []; return 1; }), 1);
+  } finally { await f.close(); }
+});
+
+test('manager and leader: write and save, but no button to verify or confirm; a lost role is reported', async () => {
+  const f = await fixture(), t = menuCostText.ko;
+  try {
+    let page = await open(f, { data: { ...DATA, canVerify: false } }); const d = page.getByRole('dialog'); await row(page, 2).click(); await add(page, t, '잭', 1, '45'); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(1)).waitFor();
+    assert.deepEqual([await d.getByRole('checkbox').count(), await d.getByRole('button', { name: t.verify, exact: true }).count()], [0, 0]); await d.getByText(t.verifierOnly).waitFor(); await shot(page, 'fix02-ko-390-6-manager-saved'); await d.getByRole('button', { name: t.close, exact: true }).click();
+    await row(page, 3).click(); await d.locator('[data-none=open]').getByText(t.verifierOnly).waitFor(); assert.equal(await d.getByRole('button', { name: t.confirm, exact: true }).count(), 0); await d.locator('[data-none=open]').scrollIntoViewIfNeeded(); await shot(page, 'fix02-ko-390-7-manager-option-menu');
+    await d.locator('li').filter({ hasText: 'Jack Daniel' }).getByRole('button').click(); assert.equal(await d.locator('[data-none]').count(), 0, 'linked to a bottle');
+    page = await open(f); await row(page, 3).click(); await page.evaluate(() => { window.mode = 'forbidden'; window.db.canVerify = false; }); const box = d.locator('[data-none=open]'); await box.getByRole('textbox').fill('x'); await box.getByRole('checkbox').check(); await box.getByRole('button', { name: t.confirm, exact: true }).click();
+    await d.getByText(t.error.FORBIDDEN).waitFor(); await d.getByRole('button', { name: t.reload }).click(); await box.getByText(t.verifierOnly).waitFor();
   } finally { await f.close(); }
 });

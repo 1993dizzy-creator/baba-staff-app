@@ -78,6 +78,8 @@
 .subList li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 0; border-bottom: 1px solid #edf0f4; font-size: 13px; }
 .subList li > span:first-child { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 .subList small { margin-left: 6px; color: #667085; font-size: 11px; }
+.noCost { margin-top: 14px; padding: 2px 12px 12px; border: 1px solid #d8dde5; border-radius: 6px; background: #fafbfc; }
+.noCost h3 { margin-top: 10px; }
 .history { margin-top: 14px; font-size: 12px; }
 .history li { padding: 7px 0; border-bottom: 1px solid #edf0f4; color: #475467; }
 .history small { display: block; color: #667085; overflow-wrap: anywhere; }

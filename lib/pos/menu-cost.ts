@@ -26,8 +26,13 @@ export type CostRecipeLine = CostLineInput & {
   verifiedManagedQuantity?: number | null;
   verifiedCost?: number | null;
 };
+// What a version states. "recipe": its ingredients; without any it says nothing about the cost. The other two
+// have no ingredients and exist only as the confirmation of an owner or master, with the reason in note:
+// "no_extra_cost" (an option that uses no additional ingredient) and "option_based" (a menu made of its options).
+export type RecipeKind = "recipe" | "no_extra_cost" | "option_based";
 export type CostRecipe = {
   id: number;
+  kind: RecipeKind;
   targetType: "product" | "option";
   productId: number;
   optionId: string | null;
@@ -77,6 +82,8 @@ export type MenuCostData = {
   kegs: KegLink[];
   recipes: CostRecipe[];
   sales: SaleRow[] | null;
+  // Whether this user may verify. Only for what the screen offers; the server and the database decide.
+  canVerify?: boolean;
 };
 // Everything sold in the period, also what no menu can be found for.
 export type SaleRow = {
@@ -101,11 +108,15 @@ export type LineIssue =
   | "duplicate_item";
 // About the recipe only. A price is not part of it.
 export type RecipeStatus = "none" | "draft" | "needs_fix" | "verified";
-export type CostBasis = "cost_recipe" | "direct" | "keg" | "combo" | "deduction_recipe" | "none";
+export type CostBasis = "cost_recipe" | "direct" | "keg" | "combo" | "deduction_recipe" | "no_extra_cost" | "option_based" | "none";
 export type CostReason =
   | "no_ingredients"
   | "deduction_only"
   | "option_based"
+  | "option_based_empty"
+  | "option_unconfirmed"
+  | "ingredients_linked"
+  | "set_no_cost"
   | "excluded"
   | "manual"
   | "unmapped"
@@ -133,7 +144,8 @@ export type MenuCost = LinesCost & {
   basis: CostBasis;
   // verified: a verified recipe at the very prices it was verified with.
   // current: a verified recipe, recalculated because a purchase price changed since.
-  level: "verified" | "current" | "estimate" | "partial" | "unavailable";
+  // by_option: confirmed that only the options have a cost. There is no number for the menu, least of all 0.
+  level: "verified" | "current" | "estimate" | "partial" | "unavailable" | "by_option";
   reason: CostReason | null;
   recipe: CostRecipe | null;
   children: Array<{ productId: number | null; name: string; quantity: number; cost: MenuCost | null }>;
@@ -256,6 +268,11 @@ export function createMenuCosts(data: MenuCostData) {
   const isSet = (productId: number) =>
     (mappingByKey.get(targetKey(productId, null)) ?? []).some((mapping) => mapping.type === "combo");
 
+  // The stock links say that something is used here, so "no ingredient cost" cannot be true.
+  const namesIngredients = (productId: number, optionId: string | null) =>
+    (!optionId && kegByProduct.has(productId)) || (mappingByKey.get(targetKey(productId, optionId)) ?? []).some((mapping) =>
+      (mapping.type === "direct" && mapping.inventoryItemId) || (mapping.type === "recipe" && mapping.rows.length > 0));
+
   // Ingredients the existing deduction settings name. Used for an estimate and as a copy source.
   function mappingLines(productId: number, optionId: string | null): CostLineInput[] {
     const mapping = mappingOf(productId, optionId);
@@ -277,7 +294,7 @@ export function createMenuCosts(data: MenuCostData) {
     const cached = cache.get(key);
     if (cached) return cached;
     const recipe = recipeByKey.get(key) ?? null;
-    const base = { status: "none" as RecipeStatus, recipe: recipe?.lines.length ? recipe : null, children: [] };
+    const base = { status: "none" as RecipeStatus, recipe: recipe && (recipe.lines.length || recipe.kind !== "recipe") ? recipe : null, children: [] };
     const unavailable = (reason: CostReason, basis: CostBasis = "none"): MenuCost =>
       ({ ...base, ...NO_LINES, basis, level: "unavailable", reason });
     const fromLines = (lines: LinesCost, basis: CostBasis, reason: CostReason | null): MenuCost => ({
@@ -294,7 +311,8 @@ export function createMenuCosts(data: MenuCostData) {
           ...child, cost: !child.productId || !menuById.has(child.productId) || !positive(child.quantity) ? null
             : isSet(child.productId) ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(child.productId),
         }));
-        const statuses = children.map((child) => child.cost?.status ?? "none");
+        // Which option goes into the set is not known, so a menu made of its options leaves the set open.
+        const statuses = children.map((child) => (child.cost?.basis === "option_based" ? "none" : child.cost?.status ?? "none"));
         const complete = children.length > 0 && children.every((child) => typeof child.cost?.total === "number");
         const known = children.reduce((sum, child) => sum + (child.cost ? child.quantity * child.cost.known : 0), 0);
         const dates = children.map((child) => child.cost?.oldestPriceDate ?? null);
@@ -309,6 +327,15 @@ export function createMenuCosts(data: MenuCostData) {
           level: complete ? (status !== "verified" ? "estimate" : levels.every((level) => level === "verified") ? "verified" : "current") : known > 0 ? "partial" : "unavailable",
           reason: complete ? null : "set_incomplete",
         };
+      }
+      if (recipe?.verifiedAt && recipe.kind !== "recipe") {
+        const refuted = (reason: CostReason): MenuCost => ({ ...unavailable(reason), status: "needs_fix" });
+        if (isSet(productId)) return refuted("set_no_cost");
+        if (namesIngredients(productId, optionId)) return refuted("ingredients_linked");
+        if (optionId) return { ...base, ...NO_LINES, status: "verified", basis: "no_extra_cost", level: "verified", reason: null, total: 0 };
+        // If no option costs anything either, the menu would be free: then one of the statements is wrong.
+        const costly = (menuById.get(productId)?.options ?? []).some((option) => recipeByKey.get(targetKey(productId, option.id))?.kind !== "no_extra_cost");
+        return costly ? { ...base, ...NO_LINES, status: "verified", basis: "option_based", level: "by_option", reason: "option_based" } : refuted("option_based_empty");
       }
       if (recipe?.lines.length) {
         const lines = evaluateLines(recipe.lines, itemById);
@@ -342,7 +369,7 @@ export function createMenuCosts(data: MenuCostData) {
         const optionBased = !optionId && (menuById.get(productId)?.options ?? []).some((option) =>
           recipeByKey.get(targetKey(productId, option.id))?.lines.length
           || ["direct", "recipe"].includes(mappingOf(productId, option.id)?.type ?? ""));
-        return unavailable(optionBased ? "option_based" : "excluded");
+        return unavailable(optionBased ? "option_unconfirmed" : "excluded");
       }
       return unavailable(mapping.type === "manual" ? "manual" : "mapping_unclear");
     };
@@ -352,7 +379,7 @@ export function createMenuCosts(data: MenuCostData) {
   }
 
   return {
-    itemById, menuById, evaluate, mappingLines, isSet,
+    itemById, menuById, evaluate, mappingLines, namesIngredients, isSet,
     recipeOf: (productId: number, optionId: string | null) => recipeByKey.get(targetKey(productId, optionId)) ?? null,
     unmatchedSales,
     saleOf: (menu: CostMenu): MenuSale | null => {
@@ -369,10 +396,11 @@ export type MenuStatus = RecipeStatus | "partly_verified" | "excluded";
 export const menuOptions = (costs: MenuCosts, menu: CostMenu) => menu.options
   .map((option) => ({ option, cost: costs.evaluate(menu.id, option.id) }))
   .toSorted((a, b) => Number(b.cost.basis !== "none") - Number(a.cost.basis !== "none"));
-// The menu as a whole: its own recipe and all of its options. "verified" needs every one of them.
+// The menu as a whole: the menu itself and all of its options. "verified" needs every one of them. That the
+// menu is excluded from the deduction does not settle its own cost: that takes a recipe or a confirmation.
 export function menuStatus(costs: MenuCosts, menu: CostMenu): MenuStatus {
   const cost = costs.evaluate(menu.id), options = menuOptions(costs, menu).map((row) => row.cost.status);
-  const statuses = cost.reason === "option_based" ? options : [cost.status, ...options];
+  const statuses = [cost.status, ...options];
   if (statuses.includes("needs_fix")) return "needs_fix";
   if (statuses.includes("verified")) return statuses.every((status) => status === "verified") ? "verified" : "partly_verified";
   if (statuses.includes("draft")) return "draft";

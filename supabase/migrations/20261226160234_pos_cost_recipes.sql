@@ -1,5 +1,5 @@
 -- BABA-POS-MAPPING-RENEWAL-01-P1: standard recipes for menu cost analysis only.
--- Additive: three new tables and four new functions. No existing table, trigger, constraint,
+-- Additive: three new tables and six new functions. No existing table, trigger, constraint,
 -- function or row is changed, and nothing here is read by the inventory deduction path.
 -- There is on purpose no foreign key to pos_products or inventory, so these tables can never
 -- block or alter an existing product sync or item deletion; the functions check that ids exist.
@@ -21,10 +21,15 @@ comment on table public.pos_cost_recipes is
 
 -- One row per saved version. Only the verified_* columns are ever filled in later, once: who confirmed
 -- the recipe, and the cost at that moment. A later purchase price changes neither.
+-- kind says what the version states. 'recipe': its lines, also when there are none yet, which says nothing
+-- about the cost. The other two have no lines and exist only as the explicit confirmation of an owner or
+-- master, with the reason in note: 'no_extra_cost', this option uses no additional ingredient (cost 0), and
+-- 'option_based', the menu itself uses none because it is made of its options (no cost of its own, so null).
 create table public.pos_cost_recipe_versions (
   id bigint generated always as identity primary key,
   recipe_id bigint not null references public.pos_cost_recipes(id),
   version integer not null check (version > 0),
+  kind text not null default 'recipe' check (kind in ('recipe', 'no_extra_cost', 'option_based')),
   note text,
   request_id uuid not null unique,
   saved_by bigint not null,
@@ -33,8 +38,12 @@ create table public.pos_cost_recipe_versions (
   verified_by bigint,
   verified_by_name text,
   verified_at timestamptz,
-  verified_unit_cost numeric(16, 4) check (verified_unit_cost > 0),
-  check (num_nulls(verified_by, verified_by_name, verified_at, verified_unit_cost) in (0, 4)),
+  verified_unit_cost numeric(16, 4),
+  check (case kind
+    when 'recipe' then num_nulls(verified_by, verified_by_name, verified_at, verified_unit_cost) = 4
+      or (num_nulls(verified_by, verified_by_name, verified_at, verified_unit_cost) = 0 and verified_unit_cost > 0)
+    else num_nulls(verified_by, verified_by_name, verified_at) = 0 and coalesce(note, '') ~ '\S'
+      and verified_unit_cost is not distinct from case kind when 'no_extra_cost' then 0 end end),
   unique (recipe_id, version)
 );
 
@@ -73,7 +82,7 @@ stable
 set search_path = pg_catalog, public
 as $$
   select jsonb_build_object('id', r.id, 'targetType', r.target_type, 'productId', r.pos_product_id,
-    'optionId', nullif(r.pos_option_id, ''), 'version', v.version, 'note', v.note,
+    'optionId', nullif(r.pos_option_id, ''), 'version', v.version, 'kind', v.kind, 'note', v.note,
     'savedAt', v.saved_at, 'savedBy', v.saved_by_name, 'verifiedAt', v.verified_at, 'verifiedBy', v.verified_by_name,
     'verifiedUnitCost', v.verified_unit_cost,
     'lines', coalesce((select jsonb_agg(jsonb_build_object('inventoryItemId', l.inventory_item_id, 'quantity', l.quantity,
@@ -83,6 +92,21 @@ as $$
       from public.pos_cost_recipe_lines l where l.version_id = v.id), '[]'))
   from public.pos_cost_recipe_versions v join public.pos_cost_recipes r on r.id = v.recipe_id where v.id = p_version_id
 $$;
+
+-- Who may verify a recipe or confirm that there is no ingredient cost: an active owner or master, by the
+-- account as it is now, whatever the session says. Internal.
+create function public.pos_cost_recipe_verifier_v1(p_actor_user_id bigint) returns text
+language plpgsql
+set search_path = pg_catalog, public
+as $$
+declare
+  v_name text;
+begin
+  select coalesce(nullif(btrim(name), ''), username) into v_name from public.users
+    where id = p_actor_user_id and is_active and role in ('owner', 'master');
+  if v_name is null then raise exception 'COST_RECIPE_FORBIDDEN' using errcode = '42501'; end if;
+  return v_name;
+end $$;
 
 -- Saves a complete recipe as a new version. A repeated request id returns the version it
 -- created; an outdated expected version, or a menu whose cost comes from its set items, saves nothing.
@@ -131,14 +155,14 @@ begin
       'quantity', (l.value->>'quantity')::numeric(14, 4), 'unit', btrim(l.value->>'unit')) order by l.ordinality), '[]')
     into v_new from jsonb_array_elements(p_lines) with ordinality l;
 
-  select r.id, r.pos_product_id, r.pos_option_id, r.current_version, v.id as version_id, v.version, v.note, v.saved_by into v_replay
+  select r.id, r.pos_product_id, r.pos_option_id, r.current_version, v.id as version_id, v.version, v.kind, v.note, v.saved_by into v_replay
     from public.pos_cost_recipe_versions v join public.pos_cost_recipes r on r.id = v.recipe_id
     where v.request_id = p_request_id;
   if found then
     select coalesce(jsonb_agg(jsonb_build_object('item', inventory_item_id, 'quantity', quantity, 'unit', unit) order by position), '[]')
       into v_old from public.pos_cost_recipe_lines where version_id = v_replay.version_id;
     if v_replay.pos_product_id <> p_pos_product_id or v_replay.pos_option_id <> v_option
-      or v_old <> v_new or v_replay.note is distinct from v_note
+      or v_replay.kind <> 'recipe' or v_old <> v_new or v_replay.note is distinct from v_note
       or v_replay.saved_by <> p_actor_user_id or v_replay.version <> p_expected_version + 1 then
       raise exception 'COST_RECIPE_REQUEST_REUSED' using errcode = '22023';
     end if;
@@ -167,7 +191,7 @@ begin
     select v.id, coalesce((select jsonb_agg(jsonb_build_object('item', l.inventory_item_id, 'quantity', l.quantity, 'unit', l.unit)
         order by l.position) from public.pos_cost_recipe_lines l where l.version_id = v.id), '[]')
       into v_version_id, v_old from public.pos_cost_recipe_versions v
-      where v.recipe_id = v_recipe.id and v.version = v_recipe.current_version and v.note is not distinct from v_note;
+      where v.recipe_id = v_recipe.id and v.version = v_recipe.current_version and v.kind = 'recipe' and v.note is not distinct from v_note;
     -- Nothing to save, unless the item units changed: then saving again is how the amounts are confirmed anew.
     if found and v_old = v_new and not exists (select 1 from public.pos_cost_recipe_lines l
         left join public.inventory i on i.id = l.inventory_item_id
@@ -196,7 +220,97 @@ begin
     'recipe', public.pos_cost_recipe_version_json_v1(v_version_id));
 end $$;
 
--- A person confirms that the current version is the real standard recipe, and the cost of this
+-- An owner or master states, with a reason, that there is no ingredient cost to register: for an option,
+-- that it uses no additional ingredient; for a menu, that it is made of its options only. That is a new
+-- version, saved and confirmed in one step, so an unconfirmed "0" never exists. A free price, an exclusion
+-- from the deduction or an empty recipe is no such statement. It is refused for a set and its options, whose
+-- cost is that of the set items, and wherever the stock links already name an ingredient.
+create function public.pos_confirm_no_ingredient_cost_v1(
+  p_target_type text,
+  p_pos_product_id bigint,
+  p_pos_option_id text,
+  p_expected_version integer,
+  p_request_id uuid,
+  p_reason text,
+  p_actor_user_id bigint
+) returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_option text := coalesce(p_pos_option_id, '');
+  v_kind text := case p_target_type when 'option' then 'no_extra_cost' when 'product' then 'option_based' end;
+  v_reason text := btrim(p_reason, E' \t\r\n');
+  v_actor text;
+  v_recipe public.pos_cost_recipes%rowtype;
+  v_replay record;
+  v_version_id bigint;
+begin
+  perform public.pos_cost_recipe_verifier_v1(p_actor_user_id);
+  if v_kind is null or (p_target_type = 'option') <> (v_option <> '')
+    or p_expected_version is null or p_expected_version < 0 or p_request_id is null
+    or coalesce(length(v_reason), 0) not between 1 and 500
+    or not exists (select 1 from public.pos_products where id = p_pos_product_id) then
+    raise exception 'COST_RECIPE_INVALID' using errcode = '22023';
+  end if;
+  perform pg_advisory_xact_lock(hashtextextended('pos_cost_recipe:' || p_pos_product_id || ':' || v_option, 0));
+  -- Again after the wait: the account may have lost the role meanwhile.
+  v_actor := public.pos_cost_recipe_verifier_v1(p_actor_user_id);
+
+  select r.pos_product_id, r.pos_option_id, r.current_version, v.id as version_id, v.version, v.kind, v.note, v.saved_by into v_replay
+    from public.pos_cost_recipe_versions v join public.pos_cost_recipes r on r.id = v.recipe_id
+    where v.request_id = p_request_id;
+  if found then
+    if v_replay.pos_product_id <> p_pos_product_id or v_replay.pos_option_id <> v_option or v_replay.kind <> v_kind
+      or v_replay.note is distinct from v_reason or v_replay.saved_by <> p_actor_user_id or v_replay.version <> p_expected_version + 1 then
+      raise exception 'COST_RECIPE_REQUEST_REUSED' using errcode = '22023';
+    end if;
+    return jsonb_build_object('status', 'verified', 'currentVersion', v_replay.current_version,
+      'recipe', public.pos_cost_recipe_version_json_v1(v_replay.version_id));
+  end if;
+
+  if exists (select 1 from public.pos_item_mappings where pos_product_id = p_pos_product_id and target_type = 'product'
+      and mapping_type = 'combo' and is_active and archived_at is null) then
+    return jsonb_build_object('status', 'combo_target');
+  end if;
+  if exists (select 1 from public.pos_item_mappings m where m.pos_product_id = p_pos_product_id and m.target_type = p_target_type
+        and (p_target_type = 'product' or m.pos_option_id = v_option) and m.is_active and m.archived_at is null
+        and ((m.mapping_type = 'direct' and m.inventory_item_id is not null)
+          or (m.mapping_type = 'recipe' and exists (select 1 from public.pos_item_mapping_recipes i where i.mapping_id = m.id and i.is_active))))
+    or (p_target_type = 'product' and exists (select 1 from public.inventory_keg_tracking_mappings k
+        where k.target_type = 'product' and k.pos_product_id = p_pos_product_id and k.is_active)) then
+    return jsonb_build_object('status', 'has_ingredients');
+  end if;
+
+  select * into v_recipe from public.pos_cost_recipes
+    where pos_product_id = p_pos_product_id and pos_option_id = v_option;
+  if coalesce(v_recipe.current_version, 0) <> p_expected_version then
+    return jsonb_build_object('status', 'conflict', 'currentVersion', coalesce(v_recipe.current_version, 0));
+  end if;
+  if v_recipe.id is null then
+    insert into public.pos_cost_recipes(target_type, pos_product_id, pos_option_id, current_version)
+      values (p_target_type, p_pos_product_id, v_option, 1) returning * into v_recipe;
+  else
+    select id into v_version_id from public.pos_cost_recipe_versions
+      where recipe_id = v_recipe.id and version = v_recipe.current_version and kind = v_kind and note = v_reason;
+    if found then
+      return jsonb_build_object('status', 'already_verified', 'currentVersion', v_recipe.current_version,
+        'recipe', public.pos_cost_recipe_version_json_v1(v_version_id));
+    end if;
+    update public.pos_cost_recipes set current_version = current_version + 1, updated_at = now()
+      where id = v_recipe.id returning * into v_recipe;
+  end if;
+  insert into public.pos_cost_recipe_versions(recipe_id, version, kind, note, request_id, saved_by, saved_by_name,
+      verified_by, verified_by_name, verified_at, verified_unit_cost)
+    values (v_recipe.id, v_recipe.current_version, v_kind, v_reason, p_request_id, p_actor_user_id, v_actor,
+      p_actor_user_id, v_actor, now(), case v_kind when 'no_extra_cost' then 0 end)
+    returning id into v_version_id;
+  return jsonb_build_object('status', 'verified', 'currentVersion', v_recipe.current_version,
+    'recipe', public.pos_cost_recipe_version_json_v1(v_version_id));
+end $$;
+
+-- An owner or master confirms that the current version is the real standard recipe, and the cost of this
 -- moment is recorded with its basis. p_lines is what the app calculated with: per item the unit
 -- price and the amount in the item's own unit. One statement compares all of it with the inventory
 -- as it is now and yields the prices that are stored, so a price, unit or item changed after the
@@ -220,15 +334,15 @@ declare
   v_usable boolean;
   v_same boolean;
 begin
-  select coalesce(nullif(btrim(name), ''), username) into v_actor from public.users
-    where id = p_actor_user_id and is_active and role in ('owner', 'master', 'manager', 'leader');
-  if v_actor is null then raise exception 'COST_RECIPE_FORBIDDEN' using errcode = '42501'; end if;
+  perform public.pos_cost_recipe_verifier_v1(p_actor_user_id);
   if p_lines is null or jsonb_typeof(p_lines) <> 'array' then
     raise exception 'COST_RECIPE_INVALID' using errcode = '22023';
   end if;
   select * into v_recipe from public.pos_cost_recipes where id = p_recipe_id;
   if not found then return jsonb_build_object('status', 'not_found'); end if;
   perform pg_advisory_xact_lock(hashtextextended('pos_cost_recipe:' || v_recipe.pos_product_id || ':' || v_recipe.pos_option_id, 0));
+  -- Again after the wait: the account may have lost the role meanwhile.
+  v_actor := public.pos_cost_recipe_verifier_v1(p_actor_user_id);
   select * into v_recipe from public.pos_cost_recipes where id = p_recipe_id;
   if v_recipe.current_version is distinct from p_expected_version then
     return jsonb_build_object('status', 'conflict', 'currentVersion', v_recipe.current_version);
@@ -339,10 +453,13 @@ begin
 end $$;
 
 revoke all on function public.pos_cost_recipe_version_json_v1(bigint) from public, anon, authenticated, service_role;
+revoke all on function public.pos_cost_recipe_verifier_v1(bigint) from public, anon, authenticated, service_role;
+revoke all on function public.pos_confirm_no_ingredient_cost_v1(text, bigint, text, integer, uuid, text, bigint) from public, anon, authenticated;
 revoke all on function public.pos_save_cost_recipe_v1(text, bigint, text, integer, uuid, jsonb, text, bigint) from public, anon, authenticated;
 revoke all on function public.pos_verify_cost_recipe_v1(bigint, integer, jsonb, bigint) from public, anon, authenticated;
 revoke all on function public.pos_menu_cost_context_v1(date, date) from public, anon, authenticated;
 grant execute on function public.pos_save_cost_recipe_v1(text, bigint, text, integer, uuid, jsonb, text, bigint) to service_role;
+grant execute on function public.pos_confirm_no_ingredient_cost_v1(text, bigint, text, integer, uuid, text, bigint) to service_role;
 grant execute on function public.pos_verify_cost_recipe_v1(bigint, integer, jsonb, bigint) to service_role;
 grant execute on function public.pos_menu_cost_context_v1(date, date) to service_role;
 

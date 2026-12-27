@@ -22,11 +22,11 @@ const BASE = `
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',
     ref_detail_type integer default 1, is_option boolean not null default false, is_canceled boolean not null default false, is_excluded boolean not null default false, payment_status integer default 3, raw_json jsonb not null default '{}');
   create table inventory_logs(id bigint, item_id bigint); create table inventory_keg_sessions(id bigint, inventory_item_id bigint); create table pos_inventory_deductions(id bigint, mapping_id bigint);
-  insert into users values(1,'own','Owner','owner',true),(2,'lead','Leader','leader',true),(3,'st','Staff','staff',true),(4,'old','Old','manager',false);
+  insert into users values(1,'own','Owner','owner',true),(2,'lead','Leader','leader',true),(3,'st','Staff','staff',true),(4,'old','Old','manager',false),(5,'mas','Master','master',true),(6,'man','Manager','manager',true),(7,'ex','Ex','owner',false);
   insert into inventory(id,item_name,code,part,unit,purchase_price,package_content_quantity,package_content_unit,is_active) values
     (1,'진','Y1','bar','Chai',380000,700,'ml',true),(2,'밀가루',null,'kitchen','Kg',25000,null,null,true),(3,'파슬리',null,'kitchen','Kg',null,null,null,true),(4,'파슬리',null,'kitchen','Gói',90000,220,'g',true),(5,'구형',null,'kitchen','Kg',1000,null,null,false),(6,'생맥주','L3','hall','Keg',2350000,20000,'ml',true);
   insert into inventory_price_logs(item_id,new_price,business_date,changed_at) values(1,350000,'2026-10-01','2026-10-01'),(1,380000,'2026-12-01','2026-12-01'),(2,20000,'2026-12-02','2026-12-02');
-  insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000}]}]}'),
+  insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000},{"Id":"ice","Description":"Ice","Price":0},{"Id":"gone","Description":"Gone","Price":0,"InActive":true}]}]}'),
     (3,'p3','CB1','Set',690000,'{"Children":[{"Id":"p1","Code":"A1","Name":"Pizza","Quantity":1}]}'),(4,'p4','L3','Sapporo',70000,'{}');
   insert into pos_item_mappings(id,pos_product_id,target_type,pos_option_id,mapping_type,inventory_item_id) values(1,1,'product',null,'recipe',null),(2,2,'product',null,'ignore',null),(3,2,'option','jack','direct',1),(4,3,'product',null,'combo',null),(5,4,'product',null,'manual',null);
   insert into pos_item_mapping_recipes values(1,1,2,0.2,null,null,true);
@@ -73,10 +73,10 @@ async function rpc(name, args, on = service) {
   const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: { from, rpc: once } }],
     ['@/lib/auth/server-auth', { requireRole: async roles => !hooks.actor ? { ok: false, status: 401, code: 'RELOGIN_REQUIRED' } : roles.includes(hooks.actor.role) ? { ok: true, actor: hooks.actor } : { ok: false, status: 403, code: 'FORBIDDEN' } }]]);
   const cache = new Map();
-  const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
+  const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

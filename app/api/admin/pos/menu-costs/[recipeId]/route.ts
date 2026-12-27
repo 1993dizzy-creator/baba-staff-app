@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, type CostRecipe } from "@/lib/pos/menu-cost";
-import { loadCostItems, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, loadCostItems, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -27,7 +27,7 @@ export async function GET(_req: Request, context: Context) {
 // "I compared this with the real standard recipe." The cost is calculated again and must rest on
 // the prices the person was looking at; the database then checks the same prices once more.
 export async function POST(req: Request, context: Context) {
-  const auth = await getMappingAdminActor();
+  const auth = await getMappingAdminActor(COST_VERIFY_ROLES);
   if (!auth.ok) return fail(auth.code, auth.status);
   try {
     const recipeId = getPositiveInteger((await context.params).recipeId);

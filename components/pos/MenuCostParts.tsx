@@ -4,8 +4,9 @@ import styles from "./MenuCost.module.css";
 
 export const won = (value: number) => `${Math.round(value).toLocaleString("en-US")}₫`;
 
-export function StatusBadge({ status, t }: { status: MenuStatus; t: MenuCostText }) {
-  return <span className={`${styles.badge} ${styles[status]}`} data-status={status}>{t.status[status]}</span>;
+// "Verified" by a recipe and "verified that nothing is added" are told apart.
+export function StatusBadge({ status, t, cost }: { status: MenuStatus; t: MenuCostText; cost?: MenuCost }) {
+  return <span className={`${styles.badge} ${styles[status]}`} data-status={status}>{cost?.basis === "no_extra_cost" ? t.noExtraCost : t.status[status]}</span>;
 }
 // A number is only shown together with how certain it is. What a recipe cost when it was verified
 // is a separate, second number once the prices have changed.

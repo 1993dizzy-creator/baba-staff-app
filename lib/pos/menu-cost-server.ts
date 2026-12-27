@@ -11,8 +11,10 @@ import {
 import { addStoreDays, calculateStoreBusinessDate } from "@/lib/store-settings/business-time-core";
 import { supabaseServer } from "@/lib/supabase/server";
 
-// Read-only on every existing table. The only writes of this feature are the two
-// pos_*_cost_recipe_v1 functions, which touch the pos_cost_* tables alone.
+// Read-only on every existing table. The only writes of this feature are the pos_save_cost_recipe_v1,
+// pos_verify_cost_recipe_v1 and pos_confirm_no_ingredient_cost_v1 functions, which touch the pos_cost_* tables alone.
+// Verifying and confirming "no ingredient cost" is for these roles; the database checks the account again.
+export const COST_VERIFY_ROLES: readonly string[] = ["owner", "master"];
 export const SALES_DAYS = 30;
 const PAGE_SIZE = 1000;
 const nullableNumber = (value: unknown) => (value === null || value === undefined ? null : Number(value));
@@ -125,7 +127,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
   };
 }
 
-const VERSION_COLUMNS = `version, note, savedAt:saved_at, savedBy:saved_by_name, verifiedAt:verified_at, verifiedBy:verified_by_name,
+const VERSION_COLUMNS = `version, kind, note, savedAt:saved_at, savedBy:saved_by_name, verifiedAt:verified_at, verifiedBy:verified_by_name,
   verifiedUnitCost:verified_unit_cost, lines:pos_cost_recipe_lines(position, inventoryItemId:inventory_item_id, quantity, unit,
   itemName:item_name, itemUnit:item_unit, itemContentQuantity:item_content_quantity, itemContentUnit:item_content_unit, verifiedUnitPrice:verified_unit_price,
   verifiedManagedQuantity:verified_managed_quantity, verifiedCost:verified_cost)`;
@@ -167,9 +169,14 @@ export async function loadCostItems(ids: number[]): Promise<MenuCostData["invent
   }));
 }
 
-export async function optionExists(productId: number, optionId: string) {
+async function loadOptions(productId: number) {
   const { data, error } = await supabaseServer.from("pos_products")
     .select("id, pos_item_id, item_code, item_name, is_active, raw_json").eq("id", productId).maybeSingle();
   if (error) throw error;
-  return Boolean(data) && extractProductOptions(data as unknown as PosProductRow).some((option) => option.id === optionId);
+  return data ? extractProductOptions(data as unknown as PosProductRow) : [];
 }
+export const optionExists = async (productId: number, optionId: string) =>
+  (await loadOptions(productId)).some((option) => option.id === optionId);
+// The options that the screen shows and that count for the state of the menu.
+export const loadActiveOptionIds = async (productId: number) =>
+  (await loadOptions(productId)).filter((option) => option.optionType === "addition" && option.isActive).map((option) => option.id);

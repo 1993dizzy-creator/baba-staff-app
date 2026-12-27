@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, isUnitChoice, type CostRecipe } from "@/lib/pos/menu-cost";
-import { loadCostItems, loadMenuCostData, optionExists } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, loadCostItems, loadMenuCostData, optionExists } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +15,7 @@ export async function GET() {
   const auth = await getMappingAdminActor();
   if (!auth.ok) return fail(auth.code, auth.status);
   try {
-    return NextResponse.json({ ok: true, data: await loadMenuCostData() }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ ok: true, data: { ...(await loadMenuCostData()), canVerify: COST_VERIFY_ROLES.includes(auth.actor.role) } }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("[POS_MENU_COSTS_GET_ERROR]", error);
     return fail("COST_LOAD_FAILED", 500);

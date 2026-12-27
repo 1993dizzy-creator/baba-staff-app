@@ -25,6 +25,8 @@ const toNumber = (value: string) => (/^\d*[.,]?\d{0,4}$/.test(value.trim()) && /
 const toDraft = (lines: CostLineInput[]): DraftLine[] =>
   lines.map((line) => ({ inventoryItemId: line.inventoryItemId, quantity: String(Number(line.quantity.toFixed(4))), unit: line.unit }));
 const toInput = (lines: DraftLine[]): CostLineInput[] => lines.map((line) => ({ ...line, quantity: toNumber(line.quantity) }));
+// The note of a confirmation is its reason, not a note for a recipe written later.
+const noteOf = (recipe: CostRecipe | null) => (recipe?.kind === "recipe" ? recipe.note ?? "" : "");
 const packageText = (item: CostInventoryItem) =>
   item.contentQuantity && item.contentUnit ? `${amount(item.contentQuantity)}${item.contentUnit}/${item.unit}` : null;
 
@@ -41,12 +43,13 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   // The version this draft started from. A later one saved by someone else must not be overwritten unseen.
   const [base, setBase] = useState<CostRecipe | null>(stored);
   const [lines, setLines] = useState<DraftLine[]>(() => toDraft(stored?.lines ?? []));
-  const [note, setNote] = useState(stored?.note ?? "");
+  const [note, setNote] = useState(noteOf(stored));
   const [query, setQuery] = useState("");
   const [part, setPart] = useState("all");
   const [busy, setBusy] = useState<"save" | "verify" | "reload" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string; reload?: boolean } | null>(null);
   const [checked, setChecked] = useState(false);
+  const [reason, setReason] = useState("");
   // The saved version on screen was already replaced by a later one.
   const [superseded, setSuperseded] = useState(false);
   const [history, setHistory] = useState<CostRecipe[] | null>(null);
@@ -54,7 +57,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   // The same content keeps its request id until the server has answered it.
   const requestRef = useRef<{ content: string; id: string } | null>(null);
 
-  const dirty = JSON.stringify([lines, note.trim()]) !== JSON.stringify([toDraft(base?.lines ?? []), base?.note ?? ""]);
+  const dirty = JSON.stringify([lines, note.trim()]) !== JSON.stringify([toDraft(base?.lines ?? []), noteOf(base)]);
   const evaluated = useMemo(() => evaluateLines(
     // An untouched line keeps what was saved with it, so a changed item is noticed.
     toInput(lines).map((line) => {
@@ -63,10 +66,16 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     }), costs.itemById), [lines, base, costs]);
   const needsResave = evaluated.lines.some((line) => line.issue === "conversion_changed");
   const quantitiesOk = evaluated.lines.every((line) => Number.isFinite(line.quantity) && line.quantity > 0 && line.item);
-  const canSave = data.storage === "ready" && !busy && (dirty || needsResave) && quantitiesOk && (lines.length > 0 || Boolean(base));
-  const verified = Boolean(base?.verifiedAt) && !dirty && !needsResave;
+  // A confirmation that there is no ingredient cost. Adding ingredients replaces it with an unverified recipe.
+  const confirmed = base && base.kind !== "recipe" && !lines.length ? base : null;
+  const canSave = data.storage === "ready" && !busy && (dirty || needsResave) && quantitiesOk && (lines.length > 0 || base?.kind === "recipe");
+  const verified = Boolean(base?.verifiedAt) && base?.kind === "recipe" && !dirty && !needsResave;
   const priceChanged = verified && !pricesAsVerified(base!, costs.itemById);
-  const canVerify = !busy && !dirty && !superseded && Boolean(base) && !base?.verifiedAt && evaluated.total !== null;
+  const verifiable = !dirty && !superseded && Boolean(base) && !base?.verifiedAt && evaluated.total !== null;
+  const canVerify = verifiable && !busy && data.canVerify === true;
+  // Offered only where it can be true: never for a set, nor where the stock links name an ingredient.
+  const canBeNone = data.storage === "ready" && !superseded && !confirmed && !lines.length && !costs.isSet(menu.id)
+    && Boolean(option || (!target.optionId && menu.options.length)) && !costs.namesIngredients(target.productId, target.optionId);
 
   useEffect(() => { const dialog = dialogRef.current; if (dialog && !dialog.open) dialog.showModal(); }, []);
   useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
@@ -85,7 +94,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
   });
-  const reset = (recipe: CostRecipe | null) => { setBase(recipe); setLines(toDraft(recipe?.lines ?? [])); setNote(recipe?.note ?? ""); setChecked(false); setHistory(null); setSuperseded(false); };
+  const reset = (recipe: CostRecipe | null) => { setBase(recipe); setLines(toDraft(recipe?.lines ?? [])); setNote(noteOf(recipe)); setChecked(false); setReason(""); setHistory(null); setSuperseded(false); };
   const edit = (next: DraftLine[]) => { setLines(next); setChecked(false); setMessage(null); };
   const update = (id: number, change: Partial<DraftLine>) => edit(lines.map((line) => (line.inventoryItemId === id ? { ...line, ...change } : line)));
 
@@ -97,17 +106,17 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     } catch { return { code: "LOST" }; }
   }
   const showError = (code: string) => setMessage({ kind: "error", text: t.error[code] ?? t.error.DEFAULT,
-    reload: ["COST_RECIPE_CONFLICT", "COST_RECIPE_INCOMPLETE", "COST_CHANGED", "COST_RECIPE_ITEM_NOT_FOUND"].includes(code) });
+    reload: ["COST_RECIPE_CONFLICT", "COST_RECIPE_INCOMPLETE", "COST_CHANGED", "COST_RECIPE_ITEM_NOT_FOUND", "COST_RECIPE_LINKED", "COST_RECIPE_NO_OPTIONS", "FORBIDDEN"].includes(code) });
   async function run(kind: "save" | "verify" | "reload", work: () => Promise<void>) {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(kind); setMessage(null);
     try { await work(); } finally { busyRef.current = false; setBusy(null); }
   }
-  const save = () => canSave && run("save", async () => {
-    const content = { productId: target.productId, optionId: target.optionId, expectedVersion: base?.version ?? 0, note: note.trim(), lines: toInput(lines) };
-    const key = JSON.stringify(content);
+  const submit = (kind: "save" | "verify", url: string, value: object, done: string | null = null) => run(kind, async () => {
+    const content = { productId: target.productId, optionId: target.optionId, expectedVersion: base?.version ?? 0, ...value };
+    const key = JSON.stringify([url, content]);
     if (requestRef.current?.content !== key) requestRef.current = { content: key, id: crypto.randomUUID() };
-    const result = await send("/api/admin/pos/menu-costs", { ...content, requestId: requestRef.current.id });
+    const result = await send(url, { ...content, requestId: requestRef.current.id });
     if (!result.recipe) return showError(result.code ?? "DEFAULT");
     requestRef.current = null;
     const { recipe, currentVersion = recipe.version } = result;
@@ -118,8 +127,12 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
       return setMessage({ kind: "error", text: t.superseded(recipe.version, currentVersion), reload: true });
     }
     onSaved(recipe);
-    setMessage(result.status === "unchanged" ? { kind: "ok", text: t.unchanged, reload: needsResave } : { kind: "ok", text: t.saved(recipe.version) });
+    setMessage(result.status === "unchanged" ? { kind: "ok", text: t.unchanged, reload: needsResave } : { kind: "ok", text: done ?? t.saved(recipe.version) });
   });
+  const save = () => canSave && submit("save", "/api/admin/pos/menu-costs", { note: note.trim(), lines: toInput(lines) });
+  const confirmNone = () => canBeNone && checked && reason.trim() && submit("verify", "/api/admin/pos/menu-costs/no-cost", { reason: reason.trim(), confirmed: true }, noneText.done);
+  // Back to "not known": a new version without ingredients. The confirmation stays in the history.
+  const revoke = () => { if (confirmed && confirm(t.revokeConfirm)) void submit("save", "/api/admin/pos/menu-costs", { note: "", lines: [] }, t.revoked); };
   const verify = () => canVerify && checked && run("verify", async () => {
     const result = await send(`/api/admin/pos/menu-costs/${base!.id}`, { expectedVersion: base!.version, confirmed: true, shownCost: evaluated.total,
       shownPrices: evaluated.lines.map((line) => [line.inventoryItemId, line.item?.price ?? null]) });
@@ -139,6 +152,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     } catch { showError("DEFAULT"); }
   });
 
+  const noneText = t.confirmNone[option ? "option" : "product"];
   const used = new Set(lines.map((line) => line.inventoryItemId));
   const keyword = normalizeVietnameseText(query);
   const found = keyword || part !== "all" ? data.inventory.filter((item) => item.isActive && (part === "all" || item.part === part)
@@ -162,7 +176,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
 
   // The badge is about the recipe on this screen; the options below carry their own.
   const optionRows = option || isSet ? [] : menuOptions(costs, menu);
-  const status = !option && cost.reason === "option_based" ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
+  const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
 
   return (
     <dialog ref={dialogRef} className={styles.dialog} aria-label={name} onCancel={(event) => { event.preventDefault(); leave(onClose); }}
@@ -171,7 +185,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(menu.name)}</button> : null}
           <h2>{name}</h2>
-          <p><StatusBadge status={status} t={t} /> <CostValue cost={cost} t={t} caption={optionRows.length ? t.baseCost : undefined} /> <span>{t.basis[cost.basis]}</span></p>
+          <p><StatusBadge status={status} t={t} cost={cost} /> <CostValue cost={cost} t={t} caption={optionRows.length ? t.baseCost : undefined} /> <span>{t.basis[cost.basis]}</span></p>
           {cost.reason ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
         <button type="button" className={styles.secondary} onClick={() => leave(onClose)}>{t.close}</button>
@@ -253,11 +267,31 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                 </select>
               </label>
             ) : null}
-            <label className={styles.field}>{t.note}
+            {confirmed ? null : <label className={styles.field}>{t.note}
               <input value={note} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setNote(event.target.value); setChecked(false); }} />
-            </label>
+            </label>}
           </section>
         )}
+
+        {confirmed && confirmed.kind !== "recipe" ? (
+          <section className={styles.noCost} data-none="confirmed">
+            <h3>{t.kind[confirmed.kind]}</h3>
+            <p className={styles.hint}>{t.confirmedBy(confirmed.verifiedBy ?? "", at(confirmed.verifiedAt!))}<br />{t.reasonLine(confirmed.note ?? "")}<br />{t.reverify}</p>
+            {superseded ? null : <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
+          </section>
+        ) : canBeNone ? (
+          <section className={styles.noCost} data-none="open">
+            <h3>{noneText.title}</h3>
+            <p className={styles.hint}>{noneText.hint}</p>
+            {data.canVerify ? <>
+              <label className={styles.field}>{t.confirmReason}
+                <input value={reason} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setReason(event.target.value); setChecked(false); }} />
+              </label>
+              <label className={styles.check}><input type="checkbox" checked={checked} disabled={Boolean(busy)} onChange={(event) => setChecked(event.target.checked)} /> {noneText.check}</label>
+              <button type="button" className={styles.secondary} disabled={!checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
+            </> : <p className={styles.hint}>{t.verifierOnly}</p>}
+          </section>
+        ) : null}
 
         {optionRows.length ? (
           <section>
@@ -266,7 +300,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
               {optionRows.map((row) => (
                 <li key={row.option.id}>
                   <span><strong>{row.option.name}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)}` : ""}</small></span>
-                  <CostValue cost={row.cost} t={t} /><StatusBadge status={row.cost.status} t={t} />
+                  <CostValue cost={row.cost} t={t} /><StatusBadge status={row.cost.status} t={t} cost={row.cost} />
                   <button type="button" className={styles.secondary} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>{t.open}</button>
                 </li>
               ))}
@@ -281,9 +315,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                 {history.map((version) => (
                   <li key={version.version}>
                     <strong>{t.version(version.version)}</strong> {t.savedBy(version.savedBy, at(version.savedAt))}
-                    {version.verifiedAt ? <span> · {t.verifiedBy(version.verifiedBy ?? "", at(version.verifiedAt), won(version.verifiedUnitCost ?? 0))}</span> : null}
+                    {version.kind !== "recipe" ? <span> · {t.confirmedBy(version.verifiedBy ?? "", at(version.verifiedAt!))}</span>
+                      : version.verifiedAt ? <span> · {t.verifiedBy(version.verifiedBy ?? "", at(version.verifiedAt), won(version.verifiedUnitCost ?? 0))}</span> : null}
                     <small>{version.lines.length ? version.lines.map((line) => `${line.itemName ?? "-"} #${line.inventoryItemId} ${amount(line.quantity)}${line.unit}${line.verifiedUnitPrice && line.verifiedManagedQuantity
-                      ? ` ${t.basisLine(amount(line.verifiedManagedQuantity), line.itemUnit, won(line.verifiedUnitPrice), won(line.verifiedCost ?? 0))}` : ""}`).join(", ") : t.cleared}{version.note ? ` · ${version.note}` : ""}</small>
+                      ? ` ${t.basisLine(amount(line.verifiedManagedQuantity), line.itemUnit, won(line.verifiedUnitPrice), won(line.verifiedCost ?? 0))}` : ""}`).join(", ") : version.kind === "recipe" ? t.cleared : t.kind[version.kind]}{version.note ? ` · ${version.note}` : ""}</small>
                   </li>
                 ))}
               </ul></>
@@ -299,11 +334,11 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
           {data.storage === "missing" ? <p className={styles.notice}>{t.error.COST_STORAGE_MISSING}</p> : null}
           <div className={styles.total}>
             <span>{t.total}<small>{evaluated.total !== null || !lines.length ? evaluated.oldestPriceDate ? t.asOf(evaluated.oldestPriceDate) : t.currentPrice : t.partialTotal(evaluated.issueCount)}</small></span>
-            <strong data-total={evaluated.total === null ? "partial" : "complete"}>{evaluated.total !== null ? won(evaluated.total) : evaluated.known > 0 ? `(${won(evaluated.known)})` : "-"}</strong>
+            <strong data-total={evaluated.total === null && cost.basis !== "no_extra_cost" ? "partial" : "complete"}>{confirmed && !superseded ? cost.basis === "no_extra_cost" ? won(0) : cost.level === "by_option" ? t.level.by_option : "-" : evaluated.total !== null ? won(evaluated.total) : evaluated.known > 0 ? `(${won(evaluated.known)})` : "-"}</strong>
           </div>
           {verified ? <p className={styles.hint}>{t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}<br />{priceChanged ? <><strong data-price-changed>{t.priceChanged}</strong><br /></> : null}{t.reverify}</p>
             : canVerify ? <label className={styles.check}><input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} /> {t.verifyCheck}</label>
-              : lines.length && !superseded ? <p className={styles.hint}>{t.verifyHint}</p> : null}
+              : lines.length && !superseded ? <p className={styles.hint}>{verifiable && !data.canVerify ? t.verifierOnly : t.verifyHint}</p> : null}
           <div className={styles.actions}>
             {canVerify ? <button type="button" className={styles.primary} disabled={!checked || Boolean(busy)} onClick={() => void verify()}>{busy === "verify" ? t.verifying : t.verify}</button> : null}
             <button type="button" className={canVerify ? styles.secondary : styles.primary} disabled={!canSave} onClick={() => void save()}>{busy === "save" ? t.saving : t.save}</button>

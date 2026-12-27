@@ -50,7 +50,7 @@ test('a changed package or unit asks for the amount again', () => {
 
 const menu = (id, over = {}) => ({ id, posItemId: `p${id}`, code: `M${id}`, name: `menu ${id}`, nameVi: null, category: 'c', price: 100000, options: [], children: [], ...over });
 const mapping = (productId, type, over = {}) => ({ productId, optionId: null, type, inventoryItemId: null, multiplier: 1, sourceQuantity: null, sourceUnit: null, rows: [], ...over });
-const recipe = (id, productId, lines, over = {}) => ({ id, targetType: 'product', productId, optionId: null, version: 1, note: null, savedAt: '', savedBy: '', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
+const recipe = (id, productId, lines, over = {}) => ({ id, kind: 'recipe', targetType: 'product', productId, optionId: null, version: 1, note: null, savedAt: '', savedBy: '', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
   lines: lines.map(([inventoryItemId, quantity, unit]) => ({ inventoryItemId, quantity, unit, itemUnit: byId.get(inventoryItemId).unit, itemContentQuantity: byId.get(inventoryItemId).contentQuantity, itemContentUnit: byId.get(inventoryItemId).contentUnit })), ...over });
 // Verified at today's prices of the fixture.
 const asVerified = row => ({ ...row, verifiedAt: '2026-12-26T00:00:00Z', verifiedUnitCost: 1, lines: row.lines.map(line => ({ ...line, verifiedUnitPrice: byId.get(line.inventoryItemId).price })) });
@@ -99,7 +99,7 @@ test('options are costed on their own and never added to the menu', () => {
   const options = [{ id: 'jack', name: 'Jack', group: 'g', price: 170000 }, { id: 'ice', name: 'Ice', group: 'g', price: 0 }];
   const data = { menus: [menu(1, { price: 0, options }), menu(2, { options })], mappings: [mapping(1, 'ignore'), mapping(1, 'direct', { optionId: 'jack', inventoryItemId: 1, multiplier: 0.0643, sourceQuantity: 45, sourceUnit: 'ml' }), mapping(2, 'direct', { inventoryItemId: 2 })] };
   const costs = make(data);
-  assert.equal(costs.evaluate(1).reason, 'option_based'); assert.equal(menuStatus(costs, costs.menuById.get(1)), 'none');
+  assert.equal(costs.evaluate(1).reason, 'option_unconfirmed'); assert.equal(menuStatus(costs, costs.menuById.get(1)), 'none');
   near(costs.evaluate(1, 'jack').total, 380000 * 45 / 700); near(costs.evaluate(2).total, 25000);
   const done = make({ ...data, recipes: [{ ...asVerified(recipe(1, 1, [[1, 45, 'ml']])), targetType: 'option', optionId: 'jack' }] });
   assert.equal(menuStatus(done, done.menuById.get(1)), 'partly_verified', 'the option "ice" has no basis yet'); assert.equal(done.evaluate(1).total, null);
@@ -132,7 +132,7 @@ test('every option counts: one open option keeps a menu from being fully verifie
   const options = ['a', 'b', 'c'].map(id => ({ id, name: id, group: 'g', price: 1 })), own = asVerified(recipe(9, 1, [[2, 1, 'kg']]));
   const opt = (id, optionId, ok = true) => ({ ...(ok ? asVerified : row => row)(recipe(id, 1, [[2, 1, 'kg']])), targetType: 'option', optionId });
   const status = (recipes, mappings = [mapping(1, 'ignore'), mapping(1, 'recipe', { optionId: 'a' })]) => { const costs = make({ menus: [menu(1, { options })], recipes, mappings }); return menuStatus(costs, costs.menuById.get(1)); };
-  assert.equal(status([opt(1, 'a')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b', false), opt(3, 'c')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b'), opt(3, 'c')]), 'verified');
+  assert.equal(status([opt(1, 'a')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b', false), opt(3, 'c')]), 'partly_verified'); assert.equal(status([opt(1, 'a'), opt(2, 'b'), opt(3, 'c')]), 'partly_verified', 'excluded from the deduction does not settle the menu itself');
   assert.equal(status([own]), 'partly_verified'); assert.equal(status([own], [mapping(1, 'recipe')]), 'partly_verified', 'options without any link'); assert.equal(status([own, opt(1, 'a'), opt(2, 'b'), opt(3, 'c')]), 'verified');
   assert.equal(status([opt(1, 'a'), opt(2, 'b'), opt(3, 'c')], [mapping(1, 'recipe')]), 'partly_verified', 'the menu itself is still open'); assert.equal(status([opt(1, 'a', false)]), 'draft');
   const costs = make({ menus: [menu(1, { options })], recipes: [own, opt(1, 'a')] }); assert.equal(menuOptions(costs, costs.menuById.get(1)).length, 3); near(costs.evaluate(1).total, 25000);
@@ -153,4 +153,38 @@ test('unmatched sales are listed and never read as "not sold"', () => {
   const costs = make({ menus: [menu(1), menu(2), menu(3), menu(4, { posItemId: null }), menu(5)], sales: [sale('item', 'p1', 'M1', 'menu 1', 100), sale('item', 'old', 'm2', 'x', 200), sale('item', null, null, 'Menu 3', 300), sale('custom', null, null, 'menu 5', 400), sale('unlinked_option', null, 'M5', 'o', 500)] });
   assert.deepEqual([1, 2, 3, 4, 5].map(id => costs.saleOf(costs.menuById.get(id))), [{ quantity: 1, amount: 100, uncertain: false }, { quantity: 0, amount: 0, uncertain: true }, { quantity: 0, amount: 0, uncertain: true }, { quantity: 0, amount: 0, uncertain: true }, null]);
   assert.equal(costs.unmatchedSales.reduce((sum, row) => sum + row.amount, 0), 1400);
+});
+
+// Confirmed by an owner or master.
+const none = (id, productId, optionId = null) => ({ ...recipe(id, productId, []), kind: optionId ? 'no_extra_cost' : 'option_based', targetType: optionId ? 'option' : 'product', optionId, note: 'r', verifiedAt: '2026-12-26T00:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: optionId ? 0 : null });
+const opt = (id, productId, optionId, ok = true) => ({ ...(ok ? asVerified : row => row)(recipe(id, productId, [[2, 1, 'kg']])), targetType: 'option', optionId });
+const list = (...ids) => ids.map(id => ({ id, name: id, group: 'g', price: 0 }));
+
+test('an option costs 0 only by confirmation: not for being free, excluded, empty, unpriced, out of stock or inactive', () => {
+  const recipes = [none(1, 1, 'ok'), { ...opt(2, 1, 'cleared'), lines: [], verifiedAt: null }, { ...none(3, 1, 'unsigned'), verifiedAt: null }, { ...recipe(4, 1, [[4, 1, 'kg']]), optionId: 'unpriced' }, { ...recipe(5, 1, [[6, 1, 'kg']]), optionId: 'inactive' }];
+  const costs = make({ menus: [menu(1, { options: list('ok', 'free', 'excluded', 'cleared', 'unsigned', 'unpriced', 'inactive', 'emptylink') })], recipes, mappings: [mapping(1, 'ignore', { optionId: 'excluded' }), mapping(1, 'recipe', { optionId: 'emptylink' })] });
+  assert.deepEqual(short(costs.evaluate(1, 'ok')), ['verified', 'no_extra_cost', 'verified', 0, null]);
+  for (const id of ['free', 'excluded', 'cleared', 'unsigned', 'unpriced', 'inactive', 'emptylink']) { const result = costs.evaluate(1, id); assert.equal(result.total, null, id); assert.notEqual(result.status, 'verified', id); }
+  const changed = make({ menus: [menu(1, { options: list('ok') })], recipes: [opt(1, 1, 'ok', false)] }).evaluate(1, 'ok'); assert.deepEqual([changed.status, Math.round(changed.total)], ['draft', 25000]);
+});
+
+test('a stock link that names an ingredient, or a set, refutes the confirmation', () => {
+  const costs = make({ menus: [menu(1, { options: list('a', 'b') }), menu(2, { options: list('a') }), menu(3, { options: list('a') })], recipes: [none(1, 1, 'a'), none(2, 2, 'a'), none(3, 2), none(4, 3)],
+    mappings: [mapping(1, 'direct', { optionId: 'a', inventoryItemId: 1 }), mapping(2, 'combo')], kegs: [{ productId: 3, inventoryItemId: 9, quantity: 330, unit: 'ml' }] });
+  assert.deepEqual(short(costs.evaluate(1, 'a')), ['needs_fix', 'none', 'unavailable', null, 'ingredients_linked']); assert.deepEqual(short(costs.evaluate(3)), ['needs_fix', 'none', 'unavailable', null, 'ingredients_linked']);
+  assert.deepEqual(short(costs.evaluate(2, 'a')), ['needs_fix', 'none', 'unavailable', null, 'set_no_cost']); assert.deepEqual(short(costs.evaluate(2)), ['none', 'combo', 'unavailable', null, 'set_incomplete'], 'the set still counts its items');
+});
+
+test('a menu made of its options: verified only when confirmed and every active option is, and never 0', () => {
+  const state = (options, recipes, mappings = [mapping(1, 'ignore')]) => { const costs = make({ menus: [menu(1, { options: list(...options) })], recipes, mappings }), result = costs.evaluate(1); return [menuStatus(costs, costs.menuById.get(1)), result.level, result.total, result.reason]; };
+  const all = [opt(1, 1, 'a'), opt(2, 1, 'b')], by = ['by_option', null, 'option_based'];
+  assert.equal(state(['a', 'b'], all)[0], 'partly_verified', 'the menu itself is not confirmed');
+  assert.deepEqual(state(['a', 'b'], [...all, none(9, 1)]), ['verified', ...by]); assert.deepEqual(state(['a', 'b', 'new'], [...all, none(9, 1)]), ['partly_verified', ...by], 'a new option opens it again');
+  assert.deepEqual(state(['a', 'b', 'c'], [...all, none(3, 1, 'c'), none(9, 1)]), ['verified', ...by]); assert.deepEqual(state(['a', 'b'], [all[0], opt(2, 1, 'b', false), none(9, 1)]), ['partly_verified', ...by]);
+  assert.deepEqual(state(['c'], [none(3, 1, 'c'), none(9, 1)]), ['needs_fix', 'unavailable', null, 'option_based_empty'], 'nothing would cost anything'); assert.deepEqual(state([], [none(9, 1)]), ['needs_fix', 'unavailable', null, 'option_based_empty']);
+  // An ordinary menu with its own recipe and a confirmed option.
+  assert.equal(state(['c'], [asVerified(recipe(1, 1, [[2, 1, 'kg']])), none(3, 1, 'c')], [])[0], 'verified');
+  // In a set it is not known which option is chosen.
+  const sets = make({ menus: [menu(1, { options: list('a') }), menu(2), menu(3, { children: [{ productId: 1, name: 'x', quantity: 1 }, { productId: 2, name: 'y', quantity: 1 }] })], mappings: [mapping(3, 'combo')], recipes: [opt(1, 1, 'a'), none(9, 1), asVerified(recipe(2, 2, [[2, 1, 'kg']]))] });
+  assert.deepEqual(short(sets.evaluate(3)), ['draft', 'combo', 'partial', null, 'set_incomplete']);
 });

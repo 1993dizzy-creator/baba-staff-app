@@ -6,8 +6,8 @@ import test, { after, before } from 'node:test';
 import { buildMenuSales } from '../lib/sales/menu-sales.ts';
 import { MIGRATION, PROTECTED, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
 
-let cluster, admin, hooks, rpc, listRoute, recipeRoute, loader, snapshot;
-before(async () => { ({ cluster, admin, hooks, rpc, listRoute, recipeRoute, loader, snapshot } = await costRecipeFixture()); });
+let cluster, admin, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot;
+before(async () => { ({ cluster, admin, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot } = await costRecipeFixture()); });
 after(() => cluster?.stop());
 const L = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
 const save = (productId, lines, over = {}) => post(listRoute, { productId, optionId: null, expectedVersion: 0, requestId: randomUUID(), note: '', lines, ...over });
@@ -15,10 +15,13 @@ const save = (productId, lines, over = {}) => post(listRoute, { productId, optio
 const verify = async (recipe, shownCost, over = {}) => { const prices = (await admin.query('select id, purchase_price::float8 price from inventory where id = any($1)', [recipe.lines?.map(line => line.inventoryItemId) ?? []])).rows;
   return post(recipeRoute, { expectedVersion: recipe.version, shownCost, shownPrices: prices.map(row => [row.id, row.price]), confirmed: true, ...over }, { recipeId: String(recipe.id) }); };
 
+const none = (productId, optionId, over = {}) => post(noCostRoute, { productId, optionId, expectedVersion: 0, requestId: randomUUID(), reason: 'checked with the kitchen', confirmed: true, ...over });
+const as = async (id, role, work) => { hooks.actor = { id, role }; try { return await work(); } finally { hooks.actor = { id: 1, role: 'owner' }; } };
+
 test('without the migration: the screen data loads as estimates, saving is refused, nothing breaks', async () => {
   const loaded = await body(await listRoute.GET());
   assert.equal(loaded.http, 200); assert.equal(loaded.data.storage, 'missing'); assert.equal(loaded.data.sales, null); assert.equal(loaded.data.menus.length, 4); assert.equal(loaded.data.mappings.length, 5);
-  assert.deepEqual([await save(1, [L(2, 100, 'g')])].map(r => [r.http, r.code]), [[503, 'COST_STORAGE_MISSING']]);
+  assert.deepEqual([await save(1, [L(2, 100, 'g')])].map(r => [r.http, r.code]), [[503, 'COST_STORAGE_MISSING']]); assert.equal((await none(2, 'ice')).code, 'COST_STORAGE_MISSING');
 });
 
 test('the migration changes nothing that exists and opens nothing to the browser roles', async () => {
@@ -30,7 +33,7 @@ test('the migration changes nothing that exists and opens nothing to the browser
   const rights = (await admin.query(`select r, t, has_table_privilege(r,t,'select') s, has_table_privilege(r,t,'insert,update,delete,truncate') w from unnest(array['anon','authenticated','service_role']) r, unnest(array['pos_cost_recipes','pos_cost_recipe_versions','pos_cost_recipe_lines']) t`)).rows;
   assert.ok(rights.every(row => !row.w && row.s === (row.r === 'service_role')));
   const run = (await admin.query(`select r, p.proname f, has_function_privilege(r,p.oid,'execute') x from pg_proc p, unnest(array['anon','authenticated','service_role']) r where proname like 'pos_%cost%'`)).rows;
-  assert.equal(run.length, 12); assert.ok(run.every(row => row.x === (row.r === 'service_role' && !row.f.includes('_json_'))));
+  assert.equal(run.length, 18); assert.ok(run.every(row => row.x === (row.r === 'service_role' && !/_json_|_verifier_/.test(row.f))));
 });
 
 test('draft, verification, edit and version conflict', async () => {
@@ -187,4 +190,75 @@ test('sales equal buildMenuSales on the same lines, and every amount is accounte
   assert.deepEqual([sum(of('custom'), 'quantity'), sum(of('custom'), 'amount')], [sum(expected.items.filter(row => row.isCustom), 'quantity'), sum(expected.items.filter(row => row.isCustom), 'amount')]);
   assert.equal(sum(of('unlinked_option'), 'amount'), Math.round(expected.unlinkedOptionAmount * 100) / 100);
   assert.equal(sum(sales, 'amount'), Math.round((expected.totalItemAmount + expected.unlinkedOptionAmount) * 100) / 100);
+});
+
+const versions = async () => (await admin.query(`select r.pos_product_id p, r.pos_option_id o, v.version, v.kind, v.note, v.verified_by_name who, v.verified_unit_cost::float8 cost, (select count(*) from pos_cost_recipe_lines l where l.version_id=v.id) lines from pos_cost_recipe_versions v join pos_cost_recipes r on r.id=v.recipe_id order by 1,2,3`)).rows;
+
+test('no additional ingredient cost: only an explicit confirmation, a new version for every change, the history stays', async () => {
+  await clear(); const start = await snapshot();
+  for (const over of [{ confirmed: undefined }, { confirmed: 'true' }, { reason: '' }, { reason: ' \n ' }, { reason: 'x'.repeat(501) }, { requestId: 'x' }, { expectedVersion: -1 }]) assert.equal((await none(2, 'ice', over)).code, 'COST_RECIPE_INVALID', JSON.stringify(over));
+  assert.deepEqual([(await none(2, 'nope')).code, (await none(2, 'gone')).code, (await none(1, null)).code], ['COST_RECIPE_TARGET_NOT_FOUND', 'COST_RECIPE_TARGET_NOT_FOUND', 'COST_RECIPE_NO_OPTIONS']);
+  assert.deepEqual(await versions(), [], 'nothing refused leaves a trace');
+  const requestId = randomUUID(), done = await none(2, 'ice', { requestId });
+  assert.deepEqual([done.status, done.recipe.kind, done.recipe.version, done.recipe.verifiedUnitCost, done.recipe.verifiedBy, done.recipe.note, done.recipe.lines.length], ['verified', 'no_extra_cost', 1, 0, 'Owner', 'checked with the kitchen', 0]); assert.ok(done.recipe.verifiedAt);
+  const again = await none(2, 'ice', { requestId }); assert.deepEqual([again.recipe.version, again.recipe.verifiedAt], [1, done.recipe.verifiedAt]);
+  assert.equal((await none(2, 'ice', { requestId, reason: 'other' })).code, 'COST_RECIPE_INVALID'); assert.equal((await save(2, [], { optionId: 'ice', requestId, note: 'checked with the kitchen' })).code, 'COST_RECIPE_INVALID', 'a save cannot pass as the confirmation');
+  assert.deepEqual([(await none(2, 'ice')).code, (await none(2, 'ice', { expectedVersion: 1 })).status], ['COST_RECIPE_CONFLICT', 'already_verified']);
+  assert.equal((await verify(done.recipe, 0)).status, 'already_verified');
+  const recipe = await save(2, [L(1, 5, 'ml')], { optionId: 'ice', expectedVersion: 1 }); assert.deepEqual([recipe.recipe.version, recipe.recipe.kind, recipe.recipe.verifiedAt], [2, 'recipe', null], 'ingredients need a new verification');
+  assert.equal((await verify(recipe.recipe, 380000 * 5 / 700)).status, 'verified'); const back = await none(2, 'ice', { expectedVersion: 2, reason: 'recipe was wrong' }); assert.equal(back.recipe.version, 3);
+  const open = await save(2, [], { optionId: 'ice', expectedVersion: 3 }); assert.deepEqual([open.status, open.recipe.version, open.recipe.kind, open.recipe.verifiedAt], ['saved', 4, 'recipe', null], 'taking the confirmation back');
+  assert.equal((await verify(open.recipe, 0)).code, 'COST_RECIPE_INCOMPLETE', 'an empty recipe is not "no cost"');
+  assert.deepEqual((await versions()).map(v => [v.version, v.kind, v.who, v.note, Number(v.lines)]), [[1, 'no_extra_cost', 'Owner', 'checked with the kitchen', 0], [2, 'recipe', 'Owner', null, 1], [3, 'no_extra_cost', 'Owner', 'recipe was wrong', 0], [4, 'recipe', null, null, 0]]);
+  const history = await body(await recipeRoute.GET(new Request('http://x'), { params: Promise.resolve({ recipeId: String(done.recipe.id) }) })); assert.deepEqual(history.versions.map(v => [v.kind, v.verifiedUnitCost]), [['recipe', null], ['no_extra_cost', 0], ['recipe', 2714.2857], ['no_extra_cost', 0]]);
+  assert.deepEqual(await snapshot(), start, 'stock, links, deductions, kegs and receipts are untouched');
+});
+
+test('a menu made of its options has no cost of its own; sets and linked ingredients are refused', async () => {
+  await clear(); const done = await none(2, null); assert.deepEqual([done.recipe.kind, done.recipe.targetType, done.recipe.verifiedUnitCost, Boolean(done.recipe.verifiedAt)], ['option_based', 'product', null, true]);
+  const call = (type, id, option) => rpc('pos_confirm_no_ingredient_cost_v1', { p_target_type: type, p_pos_product_id: id, p_pos_option_id: option, p_expected_version: 0, p_request_id: randomUUID(), p_reason: 'r', p_actor_user_id: 1 });
+  assert.equal((await none(2, 'jack')).code, 'COST_RECIPE_LINKED', 'the option pours from a bottle');
+  assert.deepEqual([(await call('product', 1, '')).data.status, (await call('product', 4, '')).data.status, (await call('product', 3, '')).data.status, (await call('option', 3, 'x')).data.status], ['has_ingredients', 'has_ingredients', 'combo_target', 'combo_target']);
+  assert.deepEqual([(await call('option', 2, '')).error.code, (await call('product', 2, 'ice')).error.code, (await call('other', 2, '')).error.code, (await call(null, 2, '')).error.code, (await call('product', 99, '')).error.code], Array(5).fill('22023'));
+  assert.equal((await versions()).length, 1);
+  const { rows: [{ id }] } = await admin.query('select id from pos_cost_recipes');
+  for (const [kind, by, cost, note] of [['no_extra_cost', null, null, 'r'], ['no_extra_cost', 1, 5, 'r'], ['no_extra_cost', 1, null, 'r'], ['no_extra_cost', 1, 0, null], ['no_extra_cost', 1, 0, ' '], ['option_based', 1, 0, 'r'], ['option_based', null, null, 'r'], ['recipe', 1, 0, 'r'], ['recipe', 1, null, 'r']]) {
+    await assert.rejects(admin.query(`insert into pos_cost_recipe_versions(recipe_id,version,kind,note,request_id,saved_by,saved_by_name,verified_by,verified_by_name,verified_at,verified_unit_cost) values($1,9,$2,$3,gen_random_uuid(),1,'o',$4::bigint,case when $4::bigint is null then null else 'o' end,case when $4::bigint is null then null else now() end,$5)`, [id, kind, note, by, cost]), { code: '23514' }, `${kind} ${by} ${cost}`);
+  }
+});
+
+test('manager and leader write recipes; only an active owner or master verifies or confirms, whatever the session says', async () => {
+  await clear(); let version = 0, recipe;
+  for (const [id, role] of [[6, 'manager'], [2, 'leader']]) await as(id, role, async () => {
+    assert.equal((await body(await listRoute.GET())).data.canVerify, false);
+    const saved = await save(1, [L(2, 100 + id, 'g')], { expectedVersion: version }); assert.equal(saved.http, 200); recipe = saved.recipe; version = recipe.version;
+    assert.deepEqual([(await verify(recipe, 25 * (100 + id))).http, (await none(2, 'ice')).http, (await none(2, null)).http], [403, 403, 403]);
+  });
+  const direct = id => Promise.all([rpc('pos_verify_cost_recipe_v1', { p_recipe_id: recipe.id, p_expected_version: version, p_lines: [{ inventoryItemId: 2, unitPrice: 200, managedQuantity: 0.102 }], p_actor_user_id: id }), rpc('pos_confirm_no_ingredient_cost_v1', { p_target_type: 'option', p_pos_product_id: 2, p_pos_option_id: 'ice', p_expected_version: 0, p_request_id: randomUUID(), p_reason: 'r', p_actor_user_id: id })]);
+  await admin.query('update inventory set purchase_price=200 where id=2');
+  for (const id of [2, 3, 4, 6, 7, 99, null]) assert.deepEqual((await direct(id)).map(r => r.error?.code), ['42501', '42501'], `account ${id}`);
+  // The session still says owner, but the account is a manager, a leader or inactive by now.
+  for (const id of [6, 2, 7]) await as(id, 'owner', async () => { assert.equal((await verify(recipe, 20.4)).http, 403); assert.equal((await none(2, 'ice')).http, 403); });
+  // Demoted while the request waits for its turn.
+  const holder = await cluster.connect('service_role');
+  for (const work of [() => verify(recipe, 20.4), () => none(2, 'ice')]) for (const change of ["role='manager'", 'is_active=false']) {
+    const key = work.toString().includes('verify') ? 'pos_cost_recipe:1:' : 'pos_cost_recipe:2:ice';
+    await holder.query('begin'); await holder.query('select pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
+    const waiting = work(); for (let i = 0; i < 200 && !(await admin.query("select 1 from pg_locks where locktype='advisory' and not granted")).rows.length; i++) await new Promise(done => setTimeout(done, 10));
+    assert.equal((await admin.query("select count(*) from pg_locks where locktype='advisory' and not granted")).rows[0].count, 1);
+    await admin.query(`update users set ${change} where id=1`); await holder.query('commit');
+    try { assert.equal((await waiting).http, 403, change); } finally { await admin.query("update users set role='owner', is_active=true where id=1"); }
+  }
+  assert.ok((await versions()).every(v => v.who === null && v.kind === 'recipe'), 'no refused attempt left a verification');
+  await as(5, 'master', async () => { assert.equal((await body(await listRoute.GET())).data.canVerify, true); assert.equal((await verify(recipe, 20.4)).recipe.verifiedBy, 'Master'); assert.equal((await none(2, 'ice')).recipe.verifiedBy, 'Master'); });
+});
+
+test('simultaneous confirmations and saves of one option: one wins, the others are told', async () => {
+  await clear(); const clients = await Promise.all([1, 2, 3, 4].map(() => cluster.connect('service_role')));
+  const confirmArgs = id => ({ p_target_type: 'option', p_pos_product_id: 2, p_pos_option_id: 'ice', p_expected_version: 0, p_request_id: id, p_reason: 'r', p_actor_user_id: 1 });
+  const results = await Promise.all(clients.map((client, i) => i % 2 ? rpc('pos_confirm_no_ingredient_cost_v1', confirmArgs(randomUUID()), client)
+    : rpc('pos_save_cost_recipe_v1', { p_target_type: 'option', p_pos_product_id: 2, p_pos_option_id: 'ice', p_expected_version: 0, p_request_id: randomUUID(), p_lines: [L(1, 5, 'ml')], p_note: '', p_actor_user_id: 6 }, client)));
+  assert.equal(results.filter(r => r.data.status === 'conflict').length, 3); assert.equal((await versions()).length, 1);
+  await clear(); const same = randomUUID(), twice = await Promise.all(clients.slice(0, 2).map(client => rpc('pos_confirm_no_ingredient_cost_v1', confirmArgs(same), client)));
+  assert.deepEqual(twice.map(r => [r.data.status, r.data.recipe.version]), [['verified', 1], ['verified', 1]]); assert.equal((await versions()).length, 1);
 });
