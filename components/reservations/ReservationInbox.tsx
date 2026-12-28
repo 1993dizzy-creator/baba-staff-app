@@ -270,6 +270,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
         const current = summary && !("piiPurged" in summary) && i.reservationIds.length === 1
           && summaryTables.length === summary.tableIds.length ? summary : null;
         const reservationBusinessDay = current ? differentBusinessDay(current.reservedAt, current.businessDate) : null;
+        const reservationStatus = current && current.status !== "confirmed" ? t.states[current.status] : null;
         return <button className={styles.inboxCard} type="button" key={i.id} disabled={busy}
           onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
           <span className={styles.inboxCardHeader}>
@@ -279,8 +280,9 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
           {!isPurged && current ? <>
             <InboxFacts visit={visitLabel(current.reservedAt)} partySize={current.partySize}
               tableNames={summaryTables} tableText={t.noTable} t={t} />
-            <span className={styles.inboxCardState}>{t.states[current.status]}
-              {reservationBusinessDay ? <> · <span>{reservationBusinessDay}</span></> : null}</span>
+            {reservationStatus || reservationBusinessDay ? <span className={styles.inboxCardState}>
+              {[reservationStatus, reservationBusinessDay].filter(Boolean).join(" · ")}
+            </span> : null}
           </> : null}
           {!isPurged && i.status === "linked" && !current ? <small>{t.inboxNeedsCheck}</small> : null}
           {!isPurged && pending ? <InboxFacts
