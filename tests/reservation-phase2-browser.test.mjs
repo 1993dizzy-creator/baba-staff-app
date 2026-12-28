@@ -51,6 +51,22 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
   const inbox=await ingest(db,{message_text:inboxText,raw_payload:{text:inboxText}});
   const quarantined=await ingest(db,{status:'quarantined',quarantine_reason:'unknown_event_shape',message_id:null,chat_id:null,
     message_text:null,payload_sha256:'b'.repeat(64),raw_payload:{unknownShape:'SYNTHETIC QUARANTINED ORIGINAL'}});
+  const inboxBarName = 'Nguyễn Thị Phương Anh Bảo Ngọc Trần Hoàng Minh Châu Vũ Đặng Khánh Linh';
+  const barSeats = Array.from({ length: 11 }, (_, i) => 'BAR' + (i + 1));
+  const linkedText = '예약자: 과거이름 2명';
+  let inboxBooking;
+  if (!autoOnly) {
+    await db.exec(readFileSync('supabase/migrations/20261228122904_reservation_inbox_summary.sql', 'utf8'));
+    const linked = await ingest(db, { message_id: 'inbox-summary-bar', message_text: linkedText, sender_name: 'Baba Han' });
+    inboxBooking = await create(db, { sourceInboxId: linked.inboxId, customerName: inboxBarName,
+      partySize: barSeats.length, reservedAt: `${today}T21:10:00+07:00` });
+    await rpc(db, 'reservation_transition_v1', [4, inboxBooking.id, 1, 'confirmed', null]);
+    await db.query(`insert into reservation_private.reservation_table_links(reservation_id, table_id, planned_range, linked_by)
+      select r.id, c.id, tstzrange(r.reserved_at, r.reserved_at + interval '150 minutes', '[)'), 4
+      from reservation_private.reservations r cross join reservation_private.table_catalog c
+      where r.id = $1 and c.id = any($2::uuid[])`,
+    [inboxBooking.id, reservationTables.filter(t => barSeats.includes(t.name)).map(t => t.id)]);
+  }
   const transport=http.createServer((req,res)=>{
     queue=queue.then(async()=>{
       res.setHeader('Content-Type','application/json');
@@ -240,7 +256,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       const initialInbox=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/tables/reservations/inbox');
       await page.getByRole('button',{name:copy.inbox,exact:true}).click();
       assert.equal(new URL((await initialInbox).url()).searchParams.get('status'),'received,linked,quarantined');
-      await page.getByRole('button').filter({hasText:copy.inboxId+' #'+inbox.inboxId}).click();
+      await page.getByRole('button').filter({hasText:'합성고객'}).click();
       const detail=page.getByRole('dialog',{name:copy.inboxId});
       await detail.getByText(inboxText.replace('@Bot đặt BABA ',''),{exact:true}).waitFor();
       assert.equal(await detail.getByLabel(copy.name,{exact:true}).inputValue(),'합성고객');
@@ -277,7 +293,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
       await page.getByRole('dialog').getByRole('button',{name:copy.close,exact:true}).click();
       await page.getByRole('button',{name:new RegExp(`^${copy.filter}:`)}).click();
       await page.getByRole('button',{name:copy.inboxStates.quarantined,exact:true}).click();
-      await page.getByRole('button').filter({hasText:copy.inboxId+' #'+quarantined.inboxId}).click();
+      await page.getByRole('button').filter({hasText:copy.inboxStates.quarantined}).click();
       await page.getByRole('dialog').getByText(JSON.stringify({unknownShape:'SYNTHETIC QUARANTINED ORIGINAL'}),{exact:true}).waitFor();
       await page.getByRole('dialog').getByRole('button',{name:copy.reprocess,exact:true}).click();
       await page.getByRole('dialog').getByText(copy.inboxStates.quarantined,{exact:true}).waitFor();
@@ -301,6 +317,63 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         assert.equal(items.some(item=>item.id===quarantined.inboxId),status==='dismissed');
       }
       await page.close();
+    });
+    await t.test('Inbox summary and disclosures fit Korean and Vietnamese at 320px and 390px', async () => {
+      for (const lang of ['ko', 'vi']) for (const width of [320, 390]) {
+        const page = await session(lang, 'leader', width), copy = reservationText[lang];
+        const requests = [];
+        const rpcStart = rpcLog.length;
+        page.on('request', req => {
+          const endpoint = new URL(req.url()).pathname;
+          if (endpoint.startsWith('/api/tables/reservations/inbox')) requests.push(endpoint);
+        });
+        await page.getByRole('button', { name: copy.inbox, exact: true }).click();
+        const card = page.getByRole('button').filter({ hasText: inboxBarName });
+        await card.getByText('BAR11', { exact: true }).waitFor();
+        assert.equal(await card.getByRole('img', { name: 'Zalo' }).count(), 1);
+        assert.equal(await card.getByText(copy.inboxStates.linked, { exact: true }).count(), 1);
+        assert.equal(await card.getByText(copy.guestCount.replace('{count}', '11'), { exact: true }).count(), 1);
+        assert.ok((await card.innerText()).includes('21:10'));
+        assert.ok(!(await card.innerText()).includes('#'));
+        assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        for (const seat of barSeats) await card.getByText(seat, { exact: true }).waitFor();
+        assert.deepEqual(requests, ['/api/tables/reservations/inbox']);
+        assert.deepEqual(rpcLog.slice(rpcStart).filter(fn => fn.startsWith('reservation_inbox_')),
+          ['reservation_inbox_list_v1']);
+        await fit(page, lang + width);
+        await page.screenshot({ path: path.join(work, `${lang}-${width}-inbox.png`) });
+
+        await card.click();
+        const dialog = page.getByRole('dialog', { name: copy.inboxId, exact: true });
+        await dialog.getByRole('heading', { name: copy.inboxRegistered, exact: true }).waitFor();
+        await dialog.getByText(copy.states.confirmed, { exact: true }).waitFor();
+        await dialog.getByText('BAR11', { exact: true }).waitFor();
+        assert.equal(await dialog.locator('details[open]').count(), 0);
+        await fit(page, lang + width);
+        await page.screenshot({ path: path.join(work, `${lang}-${width}-inbox-detail.png`) });
+        await dialog.getByText(copy.original, { exact: true }).click();
+        await dialog.getByText(linkedText, { exact: true }).waitFor();
+        await dialog.getByText(copy.inboxHistory, { exact: true }).click();
+        assert.equal(await dialog.locator('details[open]').count(), 2);
+        await dialog.getByRole('button', { name: copy.inboxReservationDetails, exact: true }).click();
+        await page.getByRole('dialog').getByText(inboxBarName, { exact: true }).waitFor();
+        assert.equal(await dialog.count(), 0);
+        assert.ok(rpcLog.slice(rpcStart).includes('reservation_get_v1'));
+        assert.equal(requests.length, 2);
+        if (lang === 'ko' && width === 320) {
+          await page.getByRole('dialog').getByRole('button', { name: copy.close, exact: true }).click();
+          const listPath = '/api/tables/reservations/inbox';
+          for (const name of ['7D', '30D', '1D', copy.refresh]) {
+            const next = page.waitForResponse(r => new URL(r.url()).pathname === listPath);
+            await page.getByRole('button', { name, exact: true }).click();
+            assert.equal((await next).status(), 200);
+            await card.waitFor();
+          }
+          assert.equal(requests.filter(url => url === listPath).length, 5);
+          assert.equal(rpcLog.slice(rpcStart).filter(fn => fn === 'reservation_inbox_list_v1').length, 5);
+        }
+        await page.close();
+      }
     });
     await t.test('reservation tabs show one table spinner until their pending list is ready', async () => {
       for (const lang of ['ko','vi']) {

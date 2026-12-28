@@ -25,9 +25,16 @@ export type ReservationDetail = { reservation: Reservation; events: ReservationE
     linkedAt: string; releasedAt: string | null; releaseReason?: string | null }[] };
 export type ReservationList = { items: Reservation[]; today: string; permissions: ReservationPermissions; tables: ReservationTable[];
   summary: { total: number; pending: number; guests: number }; truncated: boolean };
+export type InboxReservationSummary = { piiPurged: true } | {
+  customerName: string; reservedAt: string; partySize: number; status: ReservationStatus; tableIds: string[];
+};
+export type InboxCandidateSummary = {
+  customerName: string | null; visitDate: string | null; visitTime: string | null; partySize: number | null;
+  requestedTables: string[];
+};
 export type InboxItem = { id: number; status: InboxStatus; quarantineReason: string | null;
   senderName?: string | null; messageText?: string | null; originalText?: string | null;
   messageAt: string | null; receivedAt: string; businessDate: string; deliveryCount: number;
   payloadMismatchCount: number; reprocessCount: number; piiPurged: boolean; reservationIds: number[];
-  reviewNote?: string | null };
+  reviewNote?: string | null; reservationSummary?: InboxReservationSummary; candidateSummary?: InboxCandidateSummary };
 export type InboxDetail = { item: InboxItem; linkedReservations: ReservationDetail[]; processingHistoryAvailable: false };

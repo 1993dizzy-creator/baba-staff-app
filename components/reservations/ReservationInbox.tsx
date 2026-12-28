@@ -2,13 +2,14 @@
 import Image from "next/image";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { getBusinessDate } from "@/lib/common/business-time";
+import { visitParts } from "@/lib/reservations/policy";
 import type { InboxItem, InboxDetail, ReservationTable, ReservationTableReview } from "@/lib/reservations/types";
 import { visibleZaloMessage, zaloInboxCandidate } from "@/lib/reservations/zalo-candidate";
 import { addStoreDays } from "@/lib/store-settings/business-time-core";
 import type { ReservationCopy } from "@/lib/text/reservations";
 import ReservationDialog from "./ReservationDialog";
 import { ReservationEditor } from "./ReservationForm";
-import { errorText, reservationRequest, ReservationRequestError, stamp } from "./client";
+import { errorText, reservationRequest, ReservationRequestError, stamp, tableLabel } from "./client";
 import styles from "./reservations.module.css";
 import tableStyles from "@/app/(protected)/tables/tables.module.css";
 
@@ -25,6 +26,11 @@ const inboxFilterPaths = {
   dismissed: "M4 4h16a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm1 5v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9m-9 4h4",
 };
 const inboxPeriods = [1, 7, 30] as const;
+const summaryPaths = {
+  visit: "M8 3v4m8-4v4M3 10h18M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
+  guests: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm7-8a4 4 0 0 1 0 8",
+  tables: "M3 10h18M5 10v9m14-9v9M5 6h14l2 4H3l2-4Z",
+};
 
 function inboxDateLabels(from: string, to: string, today: string, lang: "ko" | "vi") {
   const showYear = [from, to].some(date => date.slice(0, 4) !== today.slice(0, 4));
@@ -36,6 +42,36 @@ function inboxDateLabels(from: string, to: string, today: string, lang: "ko" | "
     return Number.isNaN(day.getTime()) ? date : format.format(day).replace(/\s/g, "").replace(/\.$/, "");
   };
   return { start: label(from), end: from === to ? null : label(to) };
+}
+
+function inboxVisit(date: string | null, time: string | null, today: string, lang: "ko" | "vi") {
+  return [date && inboxDateLabels(date, date, today, lang).start, time].filter(Boolean).join(" · ");
+}
+
+function InboxFacts({ visit, partySize, tableNames, tableText, requested, t }: {
+  visit: string; partySize?: number | null; tableNames: string[]; tableText: string;
+  requested?: boolean; t: ReservationCopy;
+}) {
+  const facts = {
+    visit,
+    guests: partySize ? t.guestCount.replace("{count}", String(partySize)) : "",
+    tables: tableText,
+  };
+  return <span className={styles.inboxFacts}>
+    {(["visit", "guests", "tables"] as const).map(key => (facts[key] || (key === "tables" && tableNames.length > 0)) ? (
+      <span key={key} className={styles.inboxFact}>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={summaryPaths[key]} />
+        </svg>
+        {key === "tables" && tableNames.length ? <span className={styles.inboxTableNames}>
+          {requested ? <span>{t.inboxRequestedTables}</span> : null}
+          {tableNames.map(name => <span key={name}>{tableLabel(name, t)}</span>)}
+          {requested ? <span>· {facts.tables}</span> : null}
+        </span> : <span>{facts[key]}</span>}
+      </span>
+    ) : null)}
+  </span>;
 }
 
 export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, parentLoading, onSaved, onReservation, onUnauthorized }: {
@@ -109,12 +145,30 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   }
   if (!allowed) return <p className={styles.notice} role="status">{t.denied}</p>;
   const item = detail?.item;
-  const candidate = item && canRegister ? source.candidate(item) : null;
-  const original = item?.piiPurged ? t.purged : source.displayText(item?.originalText ?? "");
-  const canReview = item && !item.piiPurged && ["received", "quarantined"].includes(item.status);
+  const linked = detail?.linkedReservations[0];
+  const reservation = linked?.reservation;
+  const purged = item?.piiPurged || reservation?.piiPurged || (item?.reservationSummary && "piiPurged" in item.reservationSummary);
+  const candidate = item && !purged && canRegister ? source.candidate(item) : null;
+  const original = source.displayText(item?.originalText ?? "");
+  const canReview = item && !purged && ["received", "quarantined"].includes(item.status);
   const sourceIcon = <Image className={styles.inboxSource} src={source.icon} alt={source.label} width={24} height={24} unoptimized />;
   const statusLabel = t.inboxStates[status];
   const businessDay = getBusinessDate();
+  const tableNameById = new Map(tables.map(table => [table.id, table.name]));
+  const visitLabel = (at: string) => {
+    if (!Number.isFinite(Date.parse(at))) return "—";
+    const { date, time } = visitParts(at);
+    return inboxVisit(date, time, businessDay, lang);
+  };
+  const assignedTables = (tableIds: string[]) => tableIds.flatMap(id => {
+    const name = tableNameById.get(id);
+    return name ? [name] : [];
+  }).sort((a, b) => a.localeCompare(b, lang, { numeric: true }));
+  const inboxBadge = (row: InboxItem, isPurged: boolean) => <span className={styles.badge} data-state={isPurged ? "purged" : row.status}>
+    {isPurged ? t.inboxPurged : t.inboxStates[row.status]}
+  </span>;
+  const reviewReason = (row: InboxItem) => row.quarantineReason
+    ? t.quarantineReasons[row.quarantineReason as keyof typeof t.quarantineReasons] ?? row.quarantineReason : null;
   const dates = inboxDateLabels(from, to, businessDay, lang);
   const dateLabel = dates.end ? `${dates.start} – ${dates.end}` : dates.start;
   function applyRange(next: { from: string; to: string }) {
@@ -200,31 +254,65 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
     </div> : <>
       {truncated ? <p role="status">{t.limited}</p> : null}
       {!items.length && !error ? <p className={styles.empty}>{t.inboxEmpty}{status ? ` · ${statusLabel}` : ""}</p> : null}
-      <div className={styles.cards}>{items.map(i => <button className={styles.inboxCard} key={i.id} disabled={busy}
-        onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
-        <span className={styles.inboxCardTitle}>{sourceIcon}<strong>{t.inboxId} #{i.id}</strong></span>
-        <span className={styles.inboxCardMeta}><span>{stamp(i.receivedAt, lang)}</span>
-          <span className={styles.badge} data-state={i.status}>{t.inboxStates[i.status]}</span></span>
-        {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}{i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}</button>)}</div>
+      <div className={styles.cards}>{items.map(i => {
+        const summary = i.reservationSummary;
+        const current = summary && !("piiPurged" in summary) ? summary : null;
+        const isPurged = i.piiPurged || (summary !== undefined && "piiPurged" in summary);
+        const pending = i.candidateSummary;
+        return <button className={styles.inboxCard} type="button" key={i.id} disabled={busy}
+          onClick={event => { messageButton.current = event.currentTarget; void open(i.id); }}>
+          <span className={styles.inboxCardHeader}>
+            {sourceIcon}<strong>{isPurged ? t.inboxId : current?.customerName || pending?.customerName || t.inboxId}</strong>
+            {inboxBadge(i, isPurged)}
+          </span>
+          {!isPurged && current ? <>
+            <InboxFacts visit={visitLabel(current.reservedAt)} partySize={current.partySize}
+              tableNames={assignedTables(current.tableIds)} tableText={t.noTable} t={t} />
+            <span className={styles.inboxCardState}>{t.states[current.status]}</span>
+          </> : null}
+          {!isPurged && (i.status === "received" || i.status === "quarantined") ? <InboxFacts
+            visit={pending ? inboxVisit(pending.visitDate, pending.visitTime, businessDay, lang) : ""}
+            partySize={pending?.partySize} tableNames={pending?.requestedTables ?? []}
+            tableText={t.inboxBeforeAssignment} requested t={t} /> : null}
+          {!isPurged && reviewReason(i) ? <small>{reviewReason(i)}</small> : null}
+          {i.deliveryCount > 1 ? <small>{t.duplicate} × {i.deliveryCount}</small> : null}
+          {i.payloadMismatchCount > 0 ? <small>{t.mismatch}</small> : null}
+        </button>;
+      })}</div>
     </>}
     {item && detail ? <ReservationDialog title={t.inboxId} closeLabel={t.close} busy={busy} onClose={closeDetail} returnFocus={messageButton}
-      inboxHeader={{ icon: sourceIcon, status: <span className={styles.badge} data-state={item.status}>{t.inboxStates[item.status]}</span> }}>
+      inboxHeader={{ icon: sourceIcon, status: inboxBadge(item, !!purged) }}>
       {error ? <p role="alert" className={styles.error}>{error}</p> : null}
-      <p className={styles.inboxMetadata}>{t.received} {stamp(item.receivedAt, lang)}
-        {item.senderName ? <> · {t.sender} {item.senderName}</> : null}</p>
-      {item.quarantineReason ? <p>{t.quarantine}: {t.quarantineReasons[item.quarantineReason as keyof typeof t.quarantineReasons] ?? item.quarantineReason}</p> : null}
-      <h3>{t.original}</h3><pre className={styles.message}>{original.trim() ? original : "—"}</pre>
+      {reservation && !purged ? <section className={styles.inboxRegistered}>
+        <div className={styles.inboxRegisteredHeader}>
+          <h3>{t.inboxRegistered}</h3>
+          <span className={styles.badge} data-state={reservation.status}>{t.states[reservation.status]}</span>
+        </div>
+        <strong>{reservation.customerName}</strong>
+        <InboxFacts visit={visitLabel(reservation.reservedAt)} partySize={reservation.partySize}
+          tableNames={assignedTables(reservation.tables.map(table => table.tableId))} tableText={t.noTable} t={t} />
+        <button type="button" onClick={() => { closeDetail(); onReservation(reservation.id); }}>{t.inboxReservationDetails}</button>
+      </section> : null}
+      <p className={styles.inboxMetadata}>{t.inboxId} #{item.id} · {t.received} {visitLabel(item.receivedAt)}
+        {!purged && item.senderName ? <> / {item.senderName}</> : null}</p>
+      {!purged && reviewReason(item) ? <p>{t.quarantine}: {reviewReason(item)}</p> : null}
+      {purged ? <p className={styles.notice}>{t.purged}</p> : <details key={`${item.id}:${item.status}`}
+        className={styles.inboxDisclosure} open={item.status !== "linked"}>
+        <summary>{t.original}</summary><pre className={styles.message}>{original.trim() ? original : "—"}</pre>
+      </details>}
       {item.deliveryCount > 1 || item.payloadMismatchCount > 0 || (item.status === "quarantined" && item.reprocessCount > 0)
         ? <p className={styles.inboxMetadata}>{[
           item.deliveryCount > 1 ? `${t.duplicate} × ${item.deliveryCount}` : null,
           item.payloadMismatchCount > 0 ? `${t.mismatch} × ${item.payloadMismatchCount}` : null,
           item.status === "quarantined" && item.reprocessCount > 0 ? `${t.reprocessCount} ${item.reprocessCount}` : null,
         ].filter(Boolean).join(" · ")}</p> : null}
-      {item.reviewNote ? <p className={styles.pre}>{t.reviewNote}: {item.reviewNote}</p> : null}
-      {detail.linkedReservations.map(link => <section key={link.reservation.id} className={styles.section}>
-        <button onClick={() => { closeDetail(); onReservation(link.reservation.id); }}>{t.linked} #{link.reservation.id}</button>
-        <ol className={styles.history}>{link.events.map(e => <li key={e.id}>{t.events[e.type as keyof typeof t.events] ?? t.history} · {t.staff} #{e.actorUserId ?? "—"} · {stamp(e.createdAt, lang)}</li>)}</ol>
-      </section>)}
+      {!purged && item.reviewNote ? <p className={styles.pre}>{t.reviewNote}: {item.reviewNote}</p> : null}
+      {!purged && linked ? <details key={item.id} className={styles.inboxDisclosure}>
+        <summary>{t.inboxHistory}</summary>
+        {linked.events.length ? <ol className={styles.history}>{linked.events.map(e => <li key={e.id}>
+          {t.events[e.type as keyof typeof t.events] ?? t.history} · {t.staff} #{e.actorUserId ?? "—"} · {stamp(e.createdAt, lang)}
+        </li>)}</ol> : <p className={styles.inboxMetadata}>{t.noHistory}</p>}
+      </details> : null}
       {candidate && "fields" in candidate ? <section className={styles.section} hidden={dismissing}>
         <h3>{t.inboxCandidate}</h3>
         <p className={styles.inboxMetadata}>{Object.values(candidate.fields).some(value => value === null)

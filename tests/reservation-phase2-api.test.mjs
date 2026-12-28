@@ -272,3 +272,79 @@ test('RPC failures never return database messages, raw payloads or unknown field
     const result=await h.request('list');assert.equal(result.response.status,503);assert.deepEqual(result.body,{ok:false,code:'unavailable'});
   }finally{await db.close();if(old===undefined)delete process.env.BABA_SESSION_SECRET;else process.env.BABA_SESSION_SECRET=old;}
 });
+
+test('Inbox lists current reservation facts in one RPC and supports the pre-migration response', async () => {
+  const old = process.env.BABA_SESSION_SECRET;
+  process.env.BABA_SESSION_SECRET = 'offline-phase-two-session-secret-32-characters';
+  const db = await fixture();
+  try {
+    const h = harness(db);
+    const query = '?from=2026-12-25&to=2026-12-25';
+    const msg = await ingest(db, { message_at: '2026-12-25T15:28:00+07:00', sender_name: 'Synthetic sender',
+      message_text: '신규 예약\n예약자: 김민수\n방문일: 2026-12-26\n방문시간: 20:00\n인원: 2명\nBAR1-2' });
+    const read = async () => {
+      h.calls.length = 0;
+      const result = await h.request('inboxList', { query });
+      assert.equal(result.response.status, 200);
+      assert.deepEqual(h.calls.map(([name]) => name), ['reservation_inbox_list_v1']);
+      for (const key of ['messageText', 'originalText', 'senderName', 'customerContact', 'reviewNote', 'note', 'rawPayload']) {
+        assert.ok(!JSON.stringify(result.body).includes(`"${key}"`));
+      }
+      return result.body.items.find(item => item.id === msg.inboxId);
+    };
+    login(h, 4, 'leader');
+    assert.deepEqual((await read()).candidateSummary, {
+      customerName: '김민수', visitDate: '2026-12-26', visitTime: '20:00', partySize: 2, requestedTables: ['BAR1', 'BAR2'],
+    });
+    const booking = await create(db, payload({ sourceInboxId: msg.inboxId }));
+    const id = booking.id;
+    assert.equal((await read()).reservationSummary, undefined);
+    const legacyDetail = await h.request('inboxDetail', { id: msg.inboxId });
+    assert.equal(legacyDetail.body.linkedReservations[0].reservation.id, id);
+
+    await db.exec(readFileSync('supabase/migrations/20261228122904_reservation_inbox_summary.sql', 'utf8'));
+    assert.equal((await read()).candidateSummary, undefined);
+    assert.deepEqual((await read()).reservationSummary.tableIds, []);
+    const edited = (await h.request('update', { id, method: 'PATCH', body: {
+      expectedVersion: booking.version, customerName: 'Synthetic changed name', partySize: 5, reservedAt: '2026-12-26T20:40:00+07:00',
+    } })).body.reservation;
+    const tableId = policy.reservationTables.find(t => t.name === '4').id;
+    const assigned = (await h.request('assign', { id, body: { expectedVersion: edited.version, tableId } })).body.reservation;
+    assert.deepEqual((await read()).reservationSummary, {
+      customerName: edited.customerName, reservedAt: edited.reservedAt, partySize: 5, status: assigned.status, tableIds: [tableId],
+    });
+    const released = await h.request('release', { id, body: {
+      expectedVersion: assigned.version, linkId: assigned.tables[0].linkId, reason: 'synthetic release',
+    } });
+    assert.equal(released.response.status, 200);
+    assert.deepEqual((await read()).reservationSummary.tableIds, []);
+    const nextTable = policy.reservationTables.find(t => t.name === '5').id;
+    assert.equal((await h.request('assign', { id, body: {
+      expectedVersion: released.body.reservation.version, tableId: nextTable,
+    } })).response.status, 200);
+    assert.deepEqual((await read()).reservationSummary.tableIds, [nextTable]);
+    await db.query('update reservation_private.reservations set pii_purged_at = now() where id = $1', [id]);
+    assert.deepEqual((await read()).reservationSummary, { piiPurged: true });
+    const purgedReservation = await h.request('inboxDetail', { id: msg.inboxId });
+    assert.deepEqual(purgedReservation.body.item.reservationSummary, { piiPurged: true });
+    assert.equal(purgedReservation.body.item.originalText, undefined);
+    assert.deepEqual(purgedReservation.body.linkedReservations, []);
+    await db.exec(readFileSync('supabase/migrations/20261224070639_reservation_pii_retention_30_60_90.sql', 'utf8'));
+    await db.query("update reservation_private.inbox set received_at = now() - interval '31 days' where id = $1", [msg.inboxId]);
+    assert.equal((await rpc(db, 'reservation_purge_expired_pii_v1', [1, null, false])).inboxCount, 1);
+    assert.equal((await read()).reservationSummary, undefined);
+    h.calls.length = 0;
+    const purged = await h.request('inboxDetail', { id: msg.inboxId });
+    assert.equal(purged.body.item.originalText, undefined);
+    assert.deepEqual(purged.body.linkedReservations, []);
+    assert.deepEqual(h.calls.map(([name]) => name), ['reservation_inbox_get_v1']);
+    login(h, 5, 'staff');
+    h.calls.length = 0;
+    assert.equal((await h.request('inboxList', { query })).response.status, 403);
+    assert.equal(h.calls.length, 0);
+  } finally {
+    await db.close();
+    if (old === undefined) delete process.env.BABA_SESSION_SECRET;
+    else process.env.BABA_SESSION_SECRET = old;
+  }
+});

@@ -1,6 +1,7 @@
 import { isTableId } from "./policy.ts";
 import { reservationStatuses, inboxStatuses, type Reservation, type ReservationDetail, type ReservationPermissions,
-  type InboxItem } from "./types.ts";
+  type InboxItem, type InboxReservationSummary } from "./types.ts";
+import { analyzeZaloReservation } from "./zalo-candidate.ts";
 
 type Row = Record<string, unknown>;
 export const record = (v: unknown): Row => v && typeof v === "object" && !Array.isArray(v) ? v as Row : {};
@@ -78,13 +79,44 @@ export function detailDto(value: unknown, p: ReservationPermissions, reveal = fa
 export function inboxDto(value: unknown, detail = false): InboxItem {
   const r = record(value);
   if (!number(r.id) || !inboxStatuses.includes(r.status as InboxItem["status"])) throw Error("bad_rpc_result");
-  const originalText = detail ? text(r.messageText) ?? text(r.rawBody)
+  const includeText = detail && r.piiPurged !== true;
+  const originalText = includeText ? text(r.messageText) ?? text(r.rawBody)
     ?? (r.rawPayload == null ? null : JSON.stringify(r.rawPayload)) : null;
   return { id: r.id as number, status: r.status as InboxItem["status"], quarantineReason: text(r.quarantineReason),
     messageAt: text(r.messageAt), receivedAt: text(r.receivedAt) ?? "", businessDate: text(r.businessDate) ?? "",
     deliveryCount: number(r.deliveryCount) ?? 1, payloadMismatchCount: number(r.payloadMismatchCount) ?? 0,
     reprocessCount: number(r.reprocessCount) ?? 0, piiPurged: r.piiPurged === true,
     reservationIds: array(r.reservationIds).filter(v => number(v) != null) as number[],
-    ...(detail ? { senderName: text(r.senderName), messageText: text(r.messageText),
+    ...(includeText ? { senderName: text(r.senderName), messageText: text(r.messageText),
       originalText, reviewNote: text(r.reviewNote) } : {}) };
+}
+
+function inboxReservationSummary(value: unknown): InboxReservationSummary | undefined {
+  const r = record(value);
+  if (r.piiPurged === true) return { piiPurged: true };
+  const customerName = text(r.customerName), reservedAt = text(r.reservedAt), partySize = number(r.partySize);
+  const status = reservationStatuses.find(s => s === r.status);
+  if (!customerName?.trim() || !reservedAt || !Number.isFinite(Date.parse(reservedAt))
+    || partySize === null || partySize < 1 || partySize > 200 || !status
+    || !Array.isArray(r.tableIds) || !r.tableIds.every(isTableId)) return;
+  return { customerName, reservedAt, partySize, status, tableIds: r.tableIds };
+}
+
+export function inboxListDto(value: unknown): InboxItem {
+  const item = inboxDto(value);
+  if (item.piiPurged) return item;
+  if (item.status === "linked") {
+    const summary = inboxReservationSummary(record(value).reservationSummary);
+    if (summary) item.reservationSummary = summary;
+  }
+  if (item.status === "received" && !item.reservationIds.length) {
+    const messageText = text(record(value).messageText);
+    if (messageText?.trim()) {
+      const { candidate, tables } = analyzeZaloReservation({ ...item, messageText });
+      if ("fields" in candidate) item.candidateSummary = {
+        ...candidate.fields, requestedTables: tables.unsafe ? [] : tables.tableNames.length ? tables.tableNames : tables.bar ? ["BAR"] : [],
+      };
+    }
+  }
+  return item;
 }
