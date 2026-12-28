@@ -1,6 +1,5 @@
 ﻿"use client";
 
-import Link from "next/link";
 import LoadingState from "@/components/LoadingState";
 import {
   useCallback,
@@ -12,7 +11,6 @@ import {
   type FocusEvent,
   type FormEvent,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import { useLanguage } from "@/lib/language-context";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
@@ -453,8 +451,6 @@ const mappingPageText = {
     loadingList: "매핑 목록을 불러오는 중입니다.",
     emptyList: "조건에 맞는 상품이 없습니다.",
     loginCheckError: "로그인 사용자 정보를 확인할 수 없습니다.",
-    adminMenuLink: "관리자 메뉴",
-    pageTitle: "POS 상품 재고 매핑",
     pageDescription:
       "최신 POS 카탈로그를 기준으로 재고 차감 규칙을 관리합니다.",
     summaryActiveProducts: "활성 상품",
@@ -634,8 +630,6 @@ const mappingPageText = {
     loadingList: "Đang tải danh sách mapping...",
     emptyList: "Không có sản phẩm nào phù hợp với điều kiện.",
     loginCheckError: "Không thể xác nhận thông tin người dùng đăng nhập.",
-    adminMenuLink: "Menu quản lý",
-    pageTitle: "Liên kết kho POS",
     pageDescription:
       "Quản lý quy tắc trừ kho dựa trên danh mục POS mới nhất.",
     summaryActiveProducts: "Sản phẩm hoạt động",
@@ -1603,12 +1597,10 @@ export default function AdminPosMappingsPage() {
   );
 
   if (!view) return null;
-  return view === "cost"
-    ? <MenuCostManager tabs={tabs} onDirtyChange={setDirty} />
-    : <PosDeductionMappings tabs={tabs} />;
+  return <>{tabs}{view === "cost" ? <MenuCostManager onDirtyChange={setDirty} /> : <PosDeductionMappings />}</>;
 }
 
-function PosDeductionMappings({ tabs }: { tabs: ReactNode }) {
+function PosDeductionMappings() {
   const { lang } = useLanguage();
   const pageText = mappingPageText[lang];
   const productListRef = useRef<HTMLElement>(null);
@@ -3005,10 +2997,6 @@ function PosDeductionMappings({ tabs }: { tabs: ReactNode }) {
       <div className={styles.shell}>
         <header className={styles.header}>
           <div>
-            <Link href="/admin" className={styles.backLink}>
-              {pageText.adminMenuLink}
-            </Link>
-            <h1>{pageText.pageTitle}</h1>
             <p>{pageText.pageDescription}</p>
           </div>
           <div className={styles.headerActions}>
@@ -3030,7 +3018,6 @@ function PosDeductionMappings({ tabs }: { tabs: ReactNode }) {
             </button>
           </div>
         </header>
-        {tabs}
 
         <section className={styles.summaryBand} aria-label={pageText.summarySectionLabel}>
           <div>

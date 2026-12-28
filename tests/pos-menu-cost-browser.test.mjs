@@ -7,7 +7,7 @@ import { menuCostText } from '../lib/text/menu-cost.ts';
 
 const css = 'body{margin:0;font-family:Arial,sans-serif} *{box-sizing:border-box} button,input,select{font-family:inherit}\n' + readFileSync('components/pos/MenuCost.module.css', 'utf8');
 const cssModule = 'module.exports=new Proxy({}, {get:(_,key)=>key==="__esModule"?false:key});';
-const stubs = { './MenuCost.module.css': cssModule, '@/components/pos/MenuCost.module.css': cssModule, './page.module.css': cssModule, '@/lib/supabase/auth': 'exports.getUser=()=>({username:"own",role:"owner"});', '@/lib/auth/client-session': 'exports.handleSessionUnauthorized=()=>{};' };
+const stubs = { './MenuCost.module.css': cssModule, '@/components/pos/MenuCost.module.css': cssModule, './page.module.css': cssModule, '@/lib/supabase/auth': 'exports.getUser=()=>window.user??({username:"own",role:"owner"});', '@/lib/auth/client-session': 'exports.handleSessionUnauthorized=()=>{};' };
 const out = process.env.MENU_COST_SHOTS;
 if (out) mkdirSync(out, { recursive: true });
 
@@ -25,10 +25,10 @@ const DATA = {
   kegs: [{ productId: 1, inventoryItemId: 6, quantity: 330, unit: 'ml' }], recipes: [],
   sales: [sale('p1', 958, 67060000), sale('p2', 30, 7500000), sale('p5', 74, 20720000), sale(null, 12, 3000000, { code: 'T3', name: 'HIGHBALL cũ' }), sale(null, 36, 12150000, { kind: 'custom', name: 'Món nhập tay' })],
 };
-async function open(f, { lang = 'ko', width = 390, data = DATA, query = '' } = {}) {
+async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user = null } = {}) {
   const { page } = f; await page.setViewportSize({ width, height: 844 }); await page.goto(new URL('/' + query, page.url()).href);
-  await page.evaluate(({ lang, data }) => {
-    window.qa.lang = lang; window.db = structuredClone(data); window.sent = []; window.gets = []; window.mode = ''; window.versions = {}; window.requests = {}; window.confirmAnswer = true;
+  await page.evaluate(({ lang, data, user }) => {
+    window.qa.lang = lang; window.user = user ?? undefined; window.db = structuredClone(data); window.sent = []; window.gets = []; window.mode = ''; window.versions = {}; window.requests = {}; window.confirmAnswer = true;
     window.confirm = () => window.confirmAnswer;
     const json = (body, status = 200) => Response.json(body, { status });
     window.fetch = async (url, init) => { url = String(url);
@@ -54,35 +54,44 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '' } = {
       Object.assign(recipe, { verifiedAt: '2026-12-26T11:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.shownCost, lines: recipe.lines.map(l => ({ ...l, verifiedUnitPrice: price.get(l.inventoryItemId), verifiedManagedQuantity: l.quantity / content(l), verifiedCost: price.get(l.inventoryItemId) * l.quantity / content(l) })) });
       return json({ ok: true, status: 'verified', recipe: structuredClone(recipe) }); };
     window.mount();
-  }, { lang, data });
+  }, { lang, data, user });
   return page;
 }
 const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('dialog[open], dialog[open] section, dialog[open] footer')].every(n => n.scrollWidth <= n.clientWidth + 1));
 const shot = async (page, name) => { assert.ok(await fits(page), `${name}: no sideways scroll`); if (out) await page.screenshot({ path: `${out}/${name}.png` }); };
 const row = (page, id) => page.locator(`[data-menu="${id}"]`);
-const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await d.getByRole('searchbox', { name: t.addSearch }).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input`).fill(quantity); };
+// The part button first: a menu is listed under its own part only.
+const PART = { 1: 'etc', 2: 'bar', 3: 'bar', 4: 'kitchen', 5: 'kitchen', 6: 'etc' };
+const see = async (page, id) => { await page.locator(`[data-part="${PART[id]}"]`).click(); return row(page, id); };
+const info = async (page, id) => { await see(page, id); if (!await page.locator(`[data-info="${id}"]`).count()) await page.locator(`[data-more="${id}"]`).click(); return `${await row(page, id).innerText()}\n${await page.locator(`[data-info="${id}"]`).innerText()}`; };
+const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
+const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input:focus`).waitFor(); await d.locator(`[data-line="${id}"] input`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
 
 test('list: best sellers first, certainty next to every amount, no zero cost, filters and search', async () => {
   const f = await fixture();
   try {
-    const page = await open(f), t = menuCostText.ko; await row(page, 1).waitFor();
+    const page = await open(f), t = menuCostText.ko; await (await see(page, 1)).waitFor();
     assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs'], 'the deduction data is not loaded here');
-    assert.deepEqual(await page.locator('[data-menu]').evaluateAll(n => n.map(x => x.dataset.menu)), ['1', '5', '2', '4', '3', '6']);
-    assert.match(await row(page, 1).innerText(), /38,775₫\s*추정/); assert.match(await row(page, 5).innerText(), /2,000₫\s*일부만 확인/); assert.match(await row(page, 2).innerText(), /산정 불가/);
-    assert.match(await row(page, 3).innerText(), /판매 연결 확인 필요/); assert.doesNotMatch(await row(page, 3).innerText(), /최근 판매 없음/); await page.getByText(t.unmatched('15,150,000₫')).click(); await page.getByText(/직접 입력 메뉴 · Món nhập tay/).waitFor(); await page.getByText(t.unmatched('15,150,000₫')).click();
-    assert.match(await row(page, 6).innerText(), /무료 제공[\s\S]*산정 불가/); assert.equal(await row(page, 6).locator('[data-status]').getAttribute('data-status'), 'excluded'); assert.doesNotMatch(await page.locator('main').innerText(), /(^|\s)0₫/);
-    await page.locator('[data-filter=excluded]').click(); assert.equal(await page.locator('[data-menu]').count(), 1); await page.locator('[data-filter=all]').click();
-    await page.getByRole('searchbox', { name: t.search }).fill('ruou pha che'); assert.equal(await page.locator('[data-menu]').count(), 2);
+    const listed = () => page.locator('[data-menu]').evaluateAll(n => n.map(x => x.dataset.menu)), pick = part => page.locator(`[data-part="${part}"]`).click(), state = page.getByLabel(t.statusFilter);
+    await pick('etc'); assert.deepEqual(await listed(), ['1', '6']); await pick('bar'); assert.deepEqual(await listed(), ['2', '3']); await pick('kitchen'); assert.deepEqual(await listed(), ['5', '4']);
+    assert.doesNotMatch(await page.locator('main').innerText(), /2,000₫|280,000₫|20,720,000₫/, 'amounts are one tap away');
+    assert.match(await info(page, 1), /38,775₫\s*추정/); assert.match(await info(page, 5), /원가 일부만 확인[\s\S]*2,000₫\s*일부만 확인/); assert.match(await info(page, 2), /원가 미확인[\s\S]*산정 불가/);
+    assert.match(await info(page, 3), /판매 연결 확인 필요/); assert.doesNotMatch(await info(page, 3), /최근 판매 없음/); await page.getByText(t.unmatched('15,150,000₫')).click(); await page.getByText(/직접 입력 메뉴 · Món nhập tay/).waitFor(); await page.getByText(t.unmatched('15,150,000₫')).click();
+    assert.match(await info(page, 6), /원가 미확인[\s\S]*무료 제공/); assert.equal(await row(page, 6).locator('[data-status]').getAttribute('data-status'), 'excluded'); assert.doesNotMatch(await page.locator('main').innerText(), /(^|\s)0₫/);
+    await state.selectOption('excluded'); assert.deepEqual(await listed(), ['6']); await pick('kitchen'); await page.getByText(t.empty).waitFor(); await state.selectOption('all');
+    const find = page.getByRole('searchbox', { name: t.search }); await find.fill('ruou pha che'); await page.getByText(t.empty).waitFor(); await page.locator('[data-elsewhere=bar]').click(); assert.deepEqual(await listed(), ['2', '3']); assert.equal(await page.locator('[data-elsewhere]').count(), 0); await find.fill('');
+    await page.getByLabel(t.sort).selectOption('code'); await page.locator('[data-category=T]').click(); assert.deepEqual(await listed(), ['3']); await pick('kitchen'); assert.equal(await page.locator('[data-category=all]').getAttribute('aria-pressed'), 'true', 'another part starts at "all"'); assert.deepEqual(await listed(), ['5', '4']);
+    assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs'], 'choosing, sorting and searching ask the server for nothing');
   } finally { await f.close(); }
 });
 
 for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280], ['vi', 1280]]) test(`write, save, verify and edit a recipe: ${lang} ${width}px`, async () => {
   const f = await fixture(), t = menuCostText[lang], name = `${lang}-${width}`;
   try {
-    const page = await open(f, { lang, width }); await row(page, 2).waitFor(); await shot(page, `${name}-1-list`);
-    await row(page, 2).click(); const d = page.getByRole('dialog'); const save = d.getByRole('button', { name: t.save, exact: true }); assert.equal(await save.isDisabled(), true);
-    await d.getByRole('searchbox', { name: t.addSearch }).fill(lang === 'ko' ? '파슬리' : 'pasley'); await shot(page, `${name}-2-search`);
+    const page = await open(f, { lang, width }); await (await see(page, 2)).waitFor(); await shot(page, `${name}-1-list`);
+    await (await see(page, 2)).click(); const d = page.getByRole('dialog'); const save = d.getByRole('button', { name: t.save, exact: true }); assert.equal(await save.isDisabled(), true);
+    await (await search(page, t)).fill(lang === 'ko' ? '파슬리' : 'pasley'); await shot(page, `${name}-2-search`);
     if (lang === 'ko') assert.deepEqual(await d.locator('[data-item]').evaluateAll(n => n.map(x => x.dataset.item)), ['3', '4'], 'same name, two ids');
     await add(page, t, 'jack', 1, '45'); await add(page, t, 'siro', 2, '12,5'); await add(page, t, '#4', 4, '');
     assert.equal(await save.isDisabled(), true, 'an empty amount cannot be saved'); assert.equal(await d.locator('[data-total]').innerText(), '(37,750₫)'); await shot(page, `${name}-3-incomplete`);
@@ -94,10 +103,10 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280], ['vi', 1280
     await verify.click(); await d.getByText(t.verified, { exact: true }).waitFor(); assert.equal(await status(), 'verified'); await shot(page, `${name}-5-verified`);
     await d.locator('[data-line="1"] input').fill('50'); assert.equal(await d.getByRole('checkbox').count(), 0); await save.click(); await d.getByText(t.saved(2)).waitFor(); assert.equal(await status(), 'draft', 'an edit needs a new verification');
     await d.getByRole('button', { name: new RegExp(t.history) }).click(); const old = d.getByText(t.version(1), { exact: true }); await old.waitFor(); await old.scrollIntoViewIfNeeded(); await shot(page, `${name}-6-history`);
-    await d.getByRole('button', { name: t.close }).click(); assert.equal(await row(page, 2).locator('[data-status]').getAttribute('data-status'), 'draft');
-    await row(page, 4).click(); await d.getByText(t.setNotice).waitFor(); assert.equal(await d.getByRole('button', { name: t.save, exact: true }).count(), 0); await shot(page, `${name}-7-set`); await d.getByRole('button', { name: t.close }).click();
-    await row(page, 3).click(); await d.getByText('Jack Daniel').scrollIntoViewIfNeeded(); assert.equal(await d.locator('ul [data-status]').count(), 2, 'also the option nobody registered'); await shot(page, `${name}-8-options`);
-    await d.getByRole('button', { name: t.open, exact: true }).first().click(); await d.getByLabel(t.copy).selectOption('own'); assert.equal(await d.locator('[data-line="1"] input').inputValue(), '45'); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫');
+    await d.getByRole('button', { name: t.close }).click(); assert.equal(await (await see(page, 2)).locator('[data-status]').getAttribute('data-status'), 'draft');
+    await (await see(page, 4)).click(); await d.getByText(t.setNotice).waitFor(); assert.equal(await d.getByRole('button', { name: t.save, exact: true }).count(), 0); await shot(page, `${name}-7-set`); await d.getByRole('button', { name: t.close }).click();
+    await (await see(page, 3)).click(); await d.getByText('Jack Daniel').scrollIntoViewIfNeeded(); assert.equal(await d.locator('ul [data-status]').count(), 2, 'also the option nobody registered'); await shot(page, `${name}-8-options`);
+    await d.getByRole('button', { name: t.open, exact: true }).first().click(); await d.locator('[data-fold=copy] summary').click(); await d.getByLabel(t.copyPlaceholder).selectOption('own'); assert.equal(await d.locator('[data-line="1"] input').inputValue(), '45'); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫');
     if (lang === 'vi') assert.doesNotMatch((await d.innerText()).replace(/\/ [가-힣 ]+/g, ''), /[가-힣]/);
   } finally { await f.close(); }
 });
@@ -105,7 +114,7 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280], ['vi', 1280
 test('lost answer, conflict, unsaved changes, missing price, storage not installed, deduction tab', async () => {
   const f = await fixture(), t = menuCostText.ko;
   try {
-    let page = await open(f); await row(page, 2).click(); const d = page.getByRole('dialog'), save = d.getByRole('button', { name: t.save, exact: true });
+    let page = await open(f); await (await see(page, 2)).click(); const d = page.getByRole('dialog'), save = d.getByRole('button', { name: t.save, exact: true });
     await add(page, t, '잭', 1, '45'); await page.evaluate(() => { window.mode = 'lost'; }); await save.click(); await d.getByText(t.error.LOST).waitFor(); await save.click(); await d.getByText(t.saved(1)).waitFor();
     const ids = await page.evaluate(() => window.sent.map(s => s.body.requestId)); assert.equal(ids[0], ids[1]); assert.equal(await page.evaluate(() => window.db.recipes[0].version), 1);
     await d.locator('[data-line="1"] input').fill('60'); await page.evaluate(() => { window.mode = 'conflict'; const r = window.db.recipes[0]; window.db.recipes = [{ ...r, version: 2, lines: [{ ...r.lines[0], quantity: 30 }] }]; });
@@ -117,7 +126,7 @@ test('lost answer, conflict, unsaved changes, missing price, storage not install
     await d.getByRole('button', { name: t.close }).click();
     await page.getByRole('tab', { name: t.tabDeduction }).click(); await page.waitForFunction(() => window.gets.includes('/api/admin/pos/mappings')); assert.equal(await page.getByRole('tab', { name: t.tabDeduction }).getAttribute('aria-selected'), 'true'); assert.match(page.url(), /view=deduction/);
     page = await open(f, { query: '?view=deduction' }); await page.waitForFunction(() => window.gets.length >= 2); assert.ok(!(await page.evaluate(() => window.gets)).includes('/api/admin/pos/menu-costs'));
-    page = await open(f, { data: { ...DATA, storage: 'missing', sales: null } }); await page.getByText(t.storageMissing).waitFor(); await row(page, 2).click(); await add(page, t, '잭', 1, '45');
+    page = await open(f, { data: { ...DATA, storage: 'missing', sales: null } }); await page.getByText(t.storageMissing).waitFor(); await (await see(page, 2)).click(); await add(page, t, '잭', 1, '45');
     assert.equal(await save.isDisabled(), true); await shot(page, 'ko-390-11-storage-missing');
   } finally { await f.close(); }
 });
@@ -128,10 +137,10 @@ test('a price change after verification, an option left open, and a save that wa
     const line = over => ({ inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: '잭다니엘', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 280000, verifiedManagedQuantity: 45 / 700, verifiedCost: 18000, ...over });
     const recipe = (id, productId, optionId) => ({ id, kind: 'recipe', targetType: optionId ? 'option' : 'product', productId, optionId, version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 18000, lines: [line()] });
     for (const [lang, width] of [['ko', 1280], ['vi', 320], ['ko', 390]]) {
-      const t = menuCostText[lang], page = await open(f, { lang, width, data: { ...DATA, recipes: [recipe(1, 2, null), recipe(2, 3, 'jack')] } }); await row(page, 2).waitFor();
-      const text = await row(page, 2).innerText(); assert.ok(text.includes('36,000₫') && text.includes(t.level.current) && text.includes(t.atVerification('18,000₫')), text); assert.equal(await row(page, 2).locator('[data-status]').getAttribute('data-status'), 'verified');
-      assert.equal(await row(page, 3).locator('[data-status]').getAttribute('data-status'), 'partly_verified'); assert.ok((await row(page, 3).innerText()).includes(t.optionProgress(1, 2))); assert.ok(await page.locator('[data-menu] strong:first-child').evaluateAll(names => names.filter(n => n.parentElement.className === 'rowName').every(n => n.clientWidth >= 130)), 'names keep room next to a long cost'); await shot(page, `fix01-${lang}-${width}-1-list`);
-      await row(page, 2).click(); const d = page.getByRole('dialog'); await d.locator('[data-price-changed]').waitFor(); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫'); assert.ok((await d.locator('footer').innerText()).includes('18,000₫'));
+      const t = menuCostText[lang], page = await open(f, { lang, width, data: { ...DATA, recipes: [recipe(1, 2, null), recipe(2, 3, 'jack')] } }); await (await see(page, 2)).waitFor();
+      const text = await info(page, 2); assert.ok(text.includes('36,000₫') && text.includes(t.level.current) && text.includes(t.atVerification('18,000₫')), text); assert.equal(await (await see(page, 2)).locator('[data-status]').getAttribute('data-status'), 'verified');
+      assert.equal(await (await see(page, 3)).locator('[data-status]').getAttribute('data-status'), 'partly_verified'); assert.ok((await info(page, 3)).includes(t.optionProgress(1, 2))); assert.ok(await page.locator('[data-menu] .rowName').evaluateAll(names => names.length > 0 && names.every(n => n.getBoundingClientRect().width >= 130)), 'names keep room next to the state'); await shot(page, `fix01-${lang}-${width}-1-list`);
+      await (await see(page, 2)).click(); const d = page.getByRole('dialog'); await d.locator('[data-price-changed]').waitFor(); assert.equal(await d.locator('[data-total]').innerText(), '36,000₫'); assert.ok((await d.locator('[data-verify]').innerText()).includes('18,000₫')); assert.ok((await d.locator('footer').innerText()).includes(t.level.current));
       await page.evaluate(() => { window.versions[1] = structuredClone(window.db.recipes.slice(0, 1)); }); await d.getByRole('button', { name: new RegExp(t.history) }).click(); await d.getByText(/= 0\.0643 Chai × 280,000₫ = 18,000₫/).scrollIntoViewIfNeeded(); await shot(page, `fix01-${lang}-${width}-2-price-changed`);
       if (width !== 390) continue;
       // The first answer is lost, someone else saves version 3, then the same request is sent again.
@@ -148,37 +157,61 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280]]) test(`no a
   try {
     const line = { inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: 'Jack', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 560000, verifiedManagedQuantity: 45 / 700, verifiedCost: 36000 };
     const jack = { id: 1, kind: 'recipe', targetType: 'option', productId: 3, optionId: 'jack', version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 36000, lines: [line] };
-    const page = await open(f, { lang, width, data: { ...DATA, recipes: [jack] } }); await row(page, 3).waitFor(); const d = page.getByRole('dialog'), badge = d.locator('header [data-status]');
+    const page = await open(f, { lang, width, data: { ...DATA, recipes: [jack] } }); await (await see(page, 3)).waitFor(); const d = page.getByRole('dialog'), badge = d.locator('header [data-status]');
     const close = () => d.getByRole('button', { name: t.close, exact: true }).click(), box = d.locator('[data-none=open]'), confirmButton = box.getByRole('button', { name: t.confirm, exact: true });
     // The option.
-    await row(page, 3).click(); assert.ok((await d.innerText()).includes(t.reason.option_unconfirmed)); await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click();
-    await box.getByText(t.confirmNone.option.title).waitFor(); assert.equal(await d.locator('[data-total]').innerText(), '-', 'not known yet, not 0'); assert.equal(await confirmButton.isDisabled(), true);
+    await (await see(page, 3)).click(); assert.ok((await d.innerText()).includes(t.reason.option_unconfirmed)); await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click();
+    await box.getByText(t.confirmNone.option.title).click(); assert.equal(await d.locator('[data-total]').innerText(), '-', 'not known yet, not 0'); assert.equal(await confirmButton.isDisabled(), true);
     await box.getByRole('checkbox').check(); assert.equal(await confirmButton.isDisabled(), true, 'a reason is required'); await box.getByRole('textbox').fill('Kitchen check'); await box.getByRole('checkbox').check(); await box.scrollIntoViewIfNeeded(); await shot(page, `${name}-1-option-open`); assert.equal(await badge.evaluate(n => getComputedStyle(n).borderTopWidth), '0px', 'the badge keeps its own style');
     await confirmButton.evaluate(n => { n.click(); n.click(); }); await d.getByText(t.confirmNone.option.done).waitFor(); const sent = await page.evaluate(() => window.sent); assert.equal(sent.length, 1); assert.deepEqual([sent[0].body.reason, sent[0].body.confirmed, sent[0].body.optionId], ['Kitchen check', true, 'jim']);
     assert.equal(await badge.innerText(), t.noExtraCost); assert.equal(await d.locator('[data-total]').innerText(), '0₫'); assert.ok((await d.locator('[data-none=confirmed]').innerText()).includes('Kitchen check')); await shot(page, `${name}-2-option-confirmed`);
     // The menu itself.
-    await d.getByRole('button', { name: /^←/ }).click(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified', 'all options are verified, the menu is not'); await box.getByText(t.confirmNone.product.title).waitFor();
+    await d.getByRole('button', { name: /^←/ }).click(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified', 'all options are verified, the menu is not'); await box.getByText(t.confirmNone.product.title).click();
     await box.getByRole('textbox').fill('Only options'); await box.getByRole('checkbox').check(); await box.scrollIntoViewIfNeeded(); await shot(page, `${name}-3-menu-open`); await confirmButton.click(); await d.getByText(t.confirmNone.product.done).waitFor();
     assert.equal(await badge.getAttribute('data-status'), 'verified'); assert.equal(await d.locator('[data-total]').innerText(), t.level.by_option); assert.doesNotMatch(await d.locator('header').innerText(), /(^|\s)0₫/); await shot(page, `${name}-4-menu-confirmed`);
     await d.getByRole('button', { name: new RegExp(t.history) }).click(); await d.locator('li').filter({ hasText: t.kind.option_based }).waitFor(); assert.doesNotMatch(await d.locator('.history').innerText(), /0₫/);
     if (lang === 'vi') assert.doesNotMatch((await d.innerText()).replace(/\/ [가-힣 ]+/g, ''), /[가-힣]/);
-    await close(); const text = await row(page, 3).innerText(); assert.ok(text.includes(t.level.by_option) && text.includes(t.optionProgress(2, 2))); assert.doesNotMatch(text, /(^|\s)0₫/); await row(page, 3).scrollIntoViewIfNeeded(); await shot(page, `${name}-5-list`);
+    await close(); const text = await info(page, 3); assert.ok(text.includes(t.level.by_option) && text.includes(t.optionProgress(2, 2))); assert.doesNotMatch(text, /(^|\s)0₫/); await row(page, 3).scrollIntoViewIfNeeded(); await shot(page, `${name}-5-list`);
     // Taking it back, and replacing "no cost" with ingredients.
-    await row(page, 3).click(); await d.getByRole('button', { name: t.revoke }).click(); await d.getByText(t.revoked).waitFor(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified');
+    await (await see(page, 3)).click(); await d.getByRole('button', { name: t.revoke }).click(); await d.getByText(t.revoked).waitFor(); assert.equal(await badge.getAttribute('data-status'), 'partly_verified');
     await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click(); await add(page, t, 'siro', 2, '10'); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(2)).waitFor(); assert.equal(await badge.getAttribute('data-status'), 'draft'); await close();
     // A set and an option linked to a bottle never offer it.
-    await row(page, 4).click(); assert.equal(await box.count(), 0); await close(); assert.equal(await page.evaluate(() => { window.db.recipes = []; return 1; }), 1);
+    await (await see(page, 4)).click(); assert.equal(await box.count(), 0); await close(); assert.equal(await page.evaluate(() => { window.db.recipes = []; return 1; }), 1);
   } finally { await f.close(); }
 });
 
 test('manager and leader: write and save, but no button to verify or confirm; a lost role is reported', async () => {
   const f = await fixture(), t = menuCostText.ko;
   try {
-    let page = await open(f, { data: { ...DATA, canVerify: false } }); const d = page.getByRole('dialog'); await row(page, 2).click(); await add(page, t, '잭', 1, '45'); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(1)).waitFor();
+    let page = await open(f, { data: { ...DATA, canVerify: false } }); const d = page.getByRole('dialog'); await (await see(page, 2)).click(); await add(page, t, '잭', 1, '45'); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(1)).waitFor();
     assert.deepEqual([await d.getByRole('checkbox').count(), await d.getByRole('button', { name: t.verify, exact: true }).count()], [0, 0]); await d.getByText(t.verifierOnly).waitFor(); await shot(page, 'fix02-ko-390-6-manager-saved'); await d.getByRole('button', { name: t.close, exact: true }).click();
-    await row(page, 3).click(); await d.locator('[data-none=open]').getByText(t.verifierOnly).waitFor(); assert.equal(await d.getByRole('button', { name: t.confirm, exact: true }).count(), 0); await d.locator('[data-none=open]').scrollIntoViewIfNeeded(); await shot(page, 'fix02-ko-390-7-manager-option-menu');
+    await (await see(page, 3)).click(); await d.locator('[data-none=open] summary').click(); await d.locator('[data-none=open]').getByText(t.verifierOnly).waitFor(); assert.equal(await d.getByRole('button', { name: t.confirm, exact: true }).count(), 0); await d.locator('[data-none=open]').scrollIntoViewIfNeeded(); await shot(page, 'fix02-ko-390-7-manager-option-menu');
     await d.locator('li').filter({ hasText: 'Jack Daniel' }).getByRole('button').click(); assert.equal(await d.locator('[data-none]').count(), 0, 'linked to a bottle');
-    page = await open(f); await row(page, 3).click(); await page.evaluate(() => { window.mode = 'forbidden'; window.db.canVerify = false; }); const box = d.locator('[data-none=open]'); await box.getByRole('textbox').fill('x'); await box.getByRole('checkbox').check(); await box.getByRole('button', { name: t.confirm, exact: true }).click();
+    page = await open(f); await (await see(page, 3)).click(); await page.evaluate(() => { window.mode = 'forbidden'; window.db.canVerify = false; }); const box = d.locator('[data-none=open]'); await box.locator('summary').click(); await box.getByRole('textbox').fill('x'); await box.getByRole('checkbox').check(); await box.getByRole('button', { name: t.confirm, exact: true }).click();
     await d.getByText(t.error.FORBIDDEN).waitFor(); await d.getByRole('button', { name: t.reload }).click(); await box.getByText(t.verifierOnly).waitFor();
+  } finally { await f.close(); }
+});
+
+test('the part of the signed-in person, every menu listed once, ingredients of the chosen part first, and the keyboard', async () => {
+  const f = await fixture(), t = menuCostText.ko, d = f.page.getByRole('dialog');
+  try {
+    for (const [part, first] of [['bar', 'bar'], ['kitchen', 'kitchen'], ['hall', 'kitchen'], ['owner', 'kitchen'], [null, 'kitchen']]) {
+      const page = await open(f, { user: { username: 'x', role: 'leader', part } }); await page.locator('[data-part]').first().waitFor(); assert.equal(await page.locator('[data-part][aria-pressed=true]').getAttribute('data-part'), first);
+    }
+    const odd = [menu(7, null, 'No code', null, 1000), menu(8, 'AA1', 'New code', null, 1000)].map(m => ({ ...m, name: m.name.replace('[null] ', '') }));
+    const page = await open(f, { data: { ...DATA, menus: [...DATA.menus, ...odd] } }); await page.locator('[data-part]').first().waitFor(); assert.equal(await page.locator('[data-category=none]').count(), 0);
+    const seen = []; for (const part of ['kitchen', 'bar', 'etc']) { await page.locator(`[data-part="${part}"]`).click(); seen.push(...await page.locator('[data-menu]').evaluateAll(n => n.map(x => x.dataset.menu))); }
+    assert.deepEqual(seen.toSorted(), ['1', '2', '3', '4', '5', '6', '7', '8']); await page.locator('[data-category=none]').click(); assert.equal(await page.locator('[data-menu]').count(), 2); await shot(page, 'p1ui-ko-390-1-unclassified');
+    // A2 has no recipe: the search is open and starts with the kitchen; a search covers every part.
+    await (await see(page, 5)).click(); const items = () => d.locator('[data-item]').evaluateAll(n => n.map(x => x.dataset.item)); assert.deepEqual(await items(), ['3', '4', '5']); await d.locator('[data-item-part=hall]').click(); assert.deepEqual(await items(), ['6']);
+    await d.getByRole('searchbox').fill('i'); const all = await items(); assert.equal(all[0], '6', 'the chosen part first'); assert.ok(all.includes('1') && all.includes('3'), 'the others too');
+    await add(page, t, 'jack', 1, '45'); assert.equal(await d.locator('[data-add]').count(), 0); await d.getByRole('button', { name: `${t.remove} 잭다니엘` }).click(); assert.equal(await d.locator('[data-line]').count(), 0); await add(page, t, 'siro', 2, '10');
+    // A keyboard of 400px, as a phone reports it: the page keeps its height, the visual viewport shrinks.
+    await page.evaluate(() => { Object.defineProperty(visualViewport, 'height', { configurable: true, value: 444 }); visualViewport.dispatchEvent(new Event('resize')); });
+    const inside = await page.evaluate(() => [document.activeElement, document.querySelector('dialog footer button')].map(n => { const b = n.getBoundingClientRect(); return b.top >= 0 && b.bottom <= 444 && b.height > 0; })); assert.deepEqual(inside, [true, true], 'the amount and the save button stay above the keyboard'); await shot(page, 'p1ui-ko-390-2-keyboard');
+    await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); }); assert.equal(await d.evaluate(n => n.getBoundingClientRect().height), 844);
+    // Another tab asks before an unsaved recipe is lost.
+    await page.evaluate(() => { window.confirmAnswer = false; }); await page.getByRole('tab', { name: t.tabDeduction, includeHidden: true }).evaluate(n => n.click()); assert.equal(await d.count(), 1);
+    assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.length]), [['/api/admin/pos/menu-costs'], 0]);
   } finally { await f.close(); }
 });
