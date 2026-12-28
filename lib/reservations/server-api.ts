@@ -6,8 +6,8 @@ import { getBusinessDate } from "@/lib/common/business-time";
 import { buildZaloInboxPlan, parseAllowedGroupIds } from "@/lib/zalo/webhook-poc";
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import { defaultReservationDurationMinutes, permissions, reservationTables, isId, isVersion, isReservableTableId, isDateKey, dateRange } from "./policy.ts";
-import { record, reservationDto, detailDto, inboxDto } from "./dto.ts";
-import { inboxStatuses, reservationStatuses } from "./types.ts";
+import { record, reservationDto, detailDto, inboxDto, inboxListDto } from "./dto.ts";
+import { inboxStatuses, reservationStatuses, type ReservationDetail } from "./types.ts";
 
 export type ReservationContext = { params: Promise<{ id: string }> };
 export type ReservationAction = "list" | "create" | "detail" | "update" | "transition" | "assign" | "release"
@@ -124,7 +124,7 @@ export async function reservationsApi(req: Request, context: ReservationContext 
       if (action === "inboxList") {
         const data = await call("reservation_inbox_list_v1", { ...args, p_limit: 500 });
         const items = Array.isArray(data.items) ? data.items : [];
-        return reply({ ok: true, items: items.map(v => inboxDto(v)), truncated: items.length >= 500 });
+        return reply({ ok: true, items: items.map(inboxListDto), truncated: items.length >= 500 });
       }
       const data = await call("reservation_list_v1", args);
       const items = Array.isArray(data.items) ? data.items : [];
@@ -145,13 +145,30 @@ export async function reservationsApi(req: Request, context: ReservationContext 
     if (action === "inboxDetail") {
       const data = await call("reservation_inbox_get_v1", { ...actor, p_inbox_id: id });
       const item = inboxDto(data.item, true);
-      const linkedReservations = [];
+      const linkedReservations: ReservationDetail[] = [];
+      let linkedTablesIncomplete = false;
       // Phase 1 permits at most one; keep reads bounded even if legacy rows violate that policy.
-      for (const reservationId of item.reservationIds.slice(0, 1)) {
-        linkedReservations.push(detailDto(await call("reservation_get_v1", { ...actor,
-          p_reservation_id: reservationId, p_reveal_contact: false }), p));
+      const reservationId = item.reservationIds[0];
+      if (!item.piiPurged && reservationId !== undefined) {
+        const linked = await call("reservation_get_v1", { ...actor, p_reservation_id: reservationId, p_reveal_contact: false })
+          .catch((error: unknown) => {
+            if (error instanceof ApiError && error.code === "not_found") return null;
+            throw error;
+          });
+        const rawReservation = record(linked?.reservation);
+        if (rawReservation.piiPurged === true) {
+          return reply({ ok: true, item: { ...inboxDto(data.item), reservationSummary: { piiPurged: true } },
+            linkedReservations, processingHistoryAvailable: false });
+        }
+        if (linked) {
+          const detail = detailDto(linked, p);
+          linkedReservations.push(detail);
+          linkedTablesIncomplete = !Array.isArray(rawReservation.tables)
+            || rawReservation.tables.length !== detail.reservation.tables.length;
+        }
       }
-      return reply({ ok: true, item, linkedReservations, processingHistoryAvailable: false });
+      return reply({ ok: true, item, linkedReservations, processingHistoryAvailable: false,
+        ...(linkedTablesIncomplete ? { linkedTablesIncomplete } : {}) });
     }
     if (action === "reprocess") {
       const allowed = parseAllowedGroupIds(process.env.ZALO_BOT_WEBHOOK_POC_ALLOWED_GROUP_IDS);
