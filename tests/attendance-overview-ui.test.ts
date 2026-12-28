@@ -73,7 +73,9 @@ test("month weekdays run Sunday through Saturday with calendar weekend colors", 
 });
 
 test("employee detail removes the duplicate attendance back link", () => {
-  assert.doesNotMatch(detailPage, /backToAttendance|backLinkStyle|<Link/);
+  assert.doesNotMatch(detailPage, /backToAttendance|backLinkStyle/);
+  // The only link leads to the employee's own page, where employment is managed.
+  assert.deepEqual(detailPage.match(/<Link href=\{`[^`?]*/g), ["<Link href={`/admin/users"]);
   assert.match(detailPage, /const headerCardStyle[\s\S]*?marginTop: 8/);
 });
 

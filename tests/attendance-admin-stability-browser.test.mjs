@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
 
@@ -88,6 +89,76 @@ test('detail failure is retryable; old employee responses cannot replace the sel
     },{user,record:{...record,work_date:'2026-11-01'}});
     await page.waitForTimeout(30);
     assert.equal(await page.getByRole('button',{name:'수정 저장',exact:true}).count(), 0);
+  } finally { await f.close(); }
+});
+
+// BABA-NOTIFICATION-11-B3-C-PAYROLL-UX: employment on the personal calendar, display only.
+const person = (extra = {}) => ({ ...user, hire_date: '2026-03-01', termination_date: null, is_active: true, ...extra });
+const dayRecord = (day) => ({ ...record, id: 100 + day, work_date: `2026-12-${String(day).padStart(2, '0')}`, check_in_at: `2026-12-${String(day).padStart(2, '0')}T09:00:00Z`,
+  check_out_at: `2026-12-${String(day).padStart(2, '0')}T17:00:00Z`, work_minutes: 480 });
+async function openMonth(page, { lang = 'ko', width = 390, month = '2026-12', shown = person(), records = [] }) {
+  await page.setViewportSize({ width, height: 900 });
+  await page.reload();
+  await page.evaluate(({ lang, month }) => { window.qa.lang = lang; window.qa.query = `month=${month}&date=${month}-01`; window.mount(); }, { lang, month });
+  await page.waitForFunction(() => window.qa.requests.length >= 4);
+  await page.evaluate(({ shown, records }) => {
+    for (const r of window.qa.requests) {
+      if (r.url.includes('/records?')) r.resolve(Response.json({ ok: true, records }));
+      else if (r.url.includes('mode=admin_user_month')) r.resolve(Response.json({ ok: true, user: shown }));
+      else if (r.url.includes('/settings')) r.resolve(Response.json({ ok: true, settings: { unauthorized_absence_penalty_days: 1 } }));
+      else r.resolve(Response.json({ ok: true, users: [shown] }));
+    }
+  }, { shown, records });
+  await page.locator('[data-employment]').waitFor({ state: 'attached' });
+  await page.evaluate(() => Promise.all(document.getAnimations().map((slide) => slide.finished)));
+}
+const employmentDays = (page, kind) => page.locator(`[data-employment-day="${kind}"]`).evaluateAll((nodes) => nodes.map((n) => parseInt(n.innerText, 10)));
+
+test('the last day is marked and employed, later days are not, and their records stay', options, async () => {
+  const f = await maintenanceFixture('app/(protected)/admin/payroll/attendance/[userId]/page.tsx', stubs);
+  try {
+    const { page } = f;
+    mkdirSync('.local/attendance-employment', { recursive: true });
+    for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
+      await openMonth(page, { lang, width, shown: person({ termination_date: '2026-12-20', is_active: false }), records: [18, 20, 22].map(dayRecord) });
+      assert.deepEqual(await employmentDays(page, 'last'), [20]);
+      assert.deepEqual(await employmentDays(page, 'ended'), [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+      const last = await page.locator('[data-employment-day="last"]').innerText();
+      assert.ok(last.includes(lang === 'ko' ? '퇴사' : 'Nghỉ việc') && last.includes(':00'), 'the last day keeps its own record');
+      const kept = page.locator('[data-employment-day="ended"]').filter({ hasText: ':00' });
+      assert.equal(await kept.count(), 1, 'a real record after the last day is not hidden');
+      assert.ok((await page.locator('[data-employment]').innerText()).includes('2026-12-20'));
+      const link = page.getByRole('link', { name: lang === 'ko' ? /재직관리/ : /Quản lý làm việc/ });
+      assert.equal(await link.getAttribute('href'), '/admin/users?userId=1');
+      assert.ok((await link.boundingBox()).height >= 44);
+      const wide = await page.evaluate((known) => [...document.querySelectorAll('*')].filter((n) => n.getBoundingClientRect().right > innerWidth + 1
+        // The five Vietnamese status labels were already wider than 320px before this change; the new one adds nothing to that.
+        && !(known && (n.closest('div[style*="max-content"]') || n.querySelector('div[style*="max-content"]')))).map((n) => `${n.outerHTML.slice(0, 160)} ${n.getBoundingClientRect().right}`), lang === 'vi' && width === 320);
+      assert.deepEqual(wide, [], `${lang} ${width}`);
+      await page.screenshot({ path: `.local/attendance-employment/ended-${lang}-${width}.png` });
+      await kept.click();
+      await page.locator('textarea').waitFor();
+      const sent = await page.evaluate(() => window.qa.requests.map((r) => r.init?.method ?? 'GET'));
+      assert.deepEqual(sent, ['GET', 'GET', 'GET', 'GET'], 'the same four reads, nothing written');
+    }
+  } finally { await f.close(); }
+});
+
+test('months before stay as they were, later months are after it, rehired or employed people have no mark', options, async () => {
+  const f = await maintenanceFixture('app/(protected)/admin/payroll/attendance/[userId]/page.tsx', stubs);
+  try {
+    const { page } = f;
+    const left = person({ termination_date: '2026-12-31', is_active: false });
+    const marks = async (input) => { await openMonth(page, input); return [await employmentDays(page, 'last'), (await employmentDays(page, 'ended')).length]; };
+    assert.deepEqual(await marks({ shown: left, records: [dayRecord(31)] }), [[31], 0]);
+    assert.deepEqual(await marks({ shown: left, month: '2026-11' }), [[], 0]);
+    assert.deepEqual(await marks({ shown: left, month: '2027-01' }), [[], 31]);
+    // Rehired: the stored date is cleared. One before the current employment, or a broken one, marks nothing.
+    for (const shown of [person({ hire_date: '2026-12-10' }), person({ hire_date: '2026-12-10', termination_date: '2026-11-05' }), person({ termination_date: 'x' }), person()]) {
+      assert.deepEqual(await marks({ shown, records: [dayRecord(5), dayRecord(12)] }), [[], 0]);
+      assert.equal(await page.getByText('퇴사').count(), 0);
+      await page.getByRole('link', { name: /재직관리/ }).waitFor();
+    }
   } finally { await f.close(); }
 });
 

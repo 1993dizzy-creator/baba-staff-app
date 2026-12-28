@@ -18,6 +18,8 @@ import {
 } from "@/lib/attendance/time";
 import { attendanceFetch } from "@/lib/auth/client-session";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
+import Link from "next/link";
+import { isDateKey } from "@/lib/employment/eligibility";
 import EmployeeNameWithLevel from "@/components/employee/EmployeeNameWithLevel";
 import PayrollModal from "@/components/payroll/PayrollModal";
 import type { EmployeeLevelInfo } from "@/lib/employee-level/types";
@@ -43,6 +45,9 @@ type UserRow = {
     birth_date: string | null;
     work_start_time: string | null;
     work_end_time: string | null;
+    hire_date?: string | null;
+    termination_date?: string | null;
+    is_active?: boolean;
     levelInfo: EmployeeLevelInfo;
 };
 
@@ -518,6 +523,9 @@ export default function AttendanceUserDetailPage() {
         };
     }, [records]);
 
+    // A date before the current employment (rehired) or a broken one marks nothing.
+    const terminationDate = isDateKey(user?.termination_date) && !(user?.hire_date && user.termination_date < user.hire_date) ? user.termination_date : null;
+
     return (
         <Container noPaddingTop>
             <div ref={pageRef}
@@ -573,6 +581,12 @@ export default function AttendanceUserDetailPage() {
                         <StatChip icon="⛔" label={t.unauthorizedAbsence} value={`${summary.unauthorizedAbsenceCount}`} />
                     </div>
                 )}
+                {/* Employment itself is changed on the employee's own page, with its existing checks. */}
+                {!isLoading && !loadError && loadedScope === scope && <div style={employmentRowStyle}>
+                    <span data-employment style={employmentTextStyle}>{user?.hire_date ? `${lang === "vi" ? "Vào làm" : "입사"} ${user.hire_date}` : ""}
+                        {terminationDate ? `${user?.hire_date ? " · " : ""}${lang === "vi" ? "Nghỉ việc" : "퇴사"} ${terminationDate} (${lang === "vi" ? "ngày làm cuối" : "마지막 근무일"})` : ""}</span>
+                    {!isSaving && <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentLinkStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"} ›</Link>}
+                </div>}
             </div>
 
             {message && (isLoading || loadError) && <div role="status" style={emptyStyle}>{message}</div>}
@@ -592,6 +606,7 @@ export default function AttendanceUserDetailPage() {
                         calendarDate={currentMonth}
                         setCalendarDate={handleMonthChange}
                         records={records}
+                        terminationDate={terminationDate}
                         selectedDate={selectedDate}
                         onSelectDate={(date) => {
                             if (savingRef.current || navigatingRef.current) return;
@@ -643,6 +658,7 @@ function Calendar({
     calendarDate,
     setCalendarDate,
     records,
+    terminationDate,
     selectedDate,
     onSelectDate,
 }: {
@@ -650,6 +666,8 @@ function Calendar({
     calendarDate: Date;
     setCalendarDate: (date: Date) => void;
     records: AttendanceRecord[];
+    /** The last employed day, itself still employed. */
+    terminationDate: string | null;
     selectedDate: string;
     onSelectDate: (date: string) => void;
 }) {
@@ -657,6 +675,9 @@ function Calendar({
     const c = commonText[lang];
     const t = attendanceText[lang];
     const calendarCells = getCalendarCells(calendarDate);
+    const shownMonth = `${calendarDate.getFullYear()}-${String(calendarDate.getMonth() + 1).padStart(2, "0")}`;
+    const terminationLabel = lang === "vi" ? "Nghỉ việc" : "퇴사";
+    const endedLabel = lang === "vi" ? "Sau nghỉ việc" : "퇴사 후";
 
     const getDayRecord = (day: number) => {
         const year = calendarDate.getFullYear();
@@ -702,6 +723,7 @@ function Calendar({
                     <LegendItem label={t.workEarlyLeave} color="#ef4444" />
                     <LegendItem label={t.workLeave} color="#6b7280" />
                     <LegendItem label={t.unauthorizedAbsence} color={ATTENDANCE_STATUS_COLORS.unauthorized_absence} />
+                    {terminationDate !== null && terminationDate.slice(0, 7) <= shownMonth && <div style={{ gridColumn: "1 / -1" }}><LegendItem label={endedLabel} color="#d1d5db" /></div>}
                 </div>
             </div>
 
@@ -744,6 +766,8 @@ function Calendar({
                                 ? `${calendarDate.getFullYear()}-${String(calendarDate.getMonth() + 1).padStart(2, "0")}-${String(displayDay).padStart(2, "0")}`
                                 : "";
                         const isSelected = selectedDate === dateStr;
+                        const isLastDay = dateStr !== "" && dateStr === terminationDate;
+                        const isEnded = dateStr !== "" && terminationDate !== null && dateStr > terminationDate;
 
                         const displayStatus = getAttendanceDisplayStatus(record);
 
@@ -755,7 +779,10 @@ function Calendar({
                                 onClick={() => {
                                     if (!isMuted) onSelectDate(dateStr);
                                 }}
+                                data-employment-day={isLastDay ? "last" : isEnded ? "ended" : undefined}
+                                title={isLastDay ? terminationLabel : isEnded ? endedLabel : undefined}
                                 style={calendarCellStyle({
+                                    isEnded,
                                     isToday,
                                     isMuted,
                                     isSunday,
@@ -764,6 +791,7 @@ function Calendar({
                                 })}
                             >
                                 <div>{displayDay}</div>
+                                {isLastDay && <div style={{ ...calendarTerminationStyle, color: isSelected ? "#ffffff" : "#b91c1c" }}>{terminationLabel}</div>}
 
                                 {!isMuted && record && displayStatus !== "none" && (
                                     <>
@@ -1503,12 +1531,15 @@ const cardStyle: CSSProperties = {
 };
 
 function calendarCellStyle({
+    isEnded,
     isToday,
     isMuted,
     isSunday,
     isSaturday,
     isSelected,
 }: {
+    /** After the last employed day. Records of such a day are still shown. */
+    isEnded: boolean;
     isToday: boolean;
     isMuted: boolean;
     isSunday: boolean;
@@ -1528,11 +1559,13 @@ function calendarCellStyle({
         borderLeft: "none",
         borderRight: "1px solid #e5e7eb",
         borderBottom: "1px solid #e5e7eb",
-        background: isSelected ? "#111827" : isToday ? "#f8fbff" : "#ffffff",
+        background: isSelected ? "#111827" : isEnded ? "#f3f4f6" : isToday ? "#f8fbff" : "#ffffff",
         color: isMuted
             ? "#9ca3af"
             : isSelected
                 ? "#ffffff"
+            : isEnded
+                ? "#9ca3af"
             : isSunday
                 ? "#dc2626"
                 : isSaturday
@@ -1655,6 +1688,39 @@ const calendarTimeTextStyle: CSSProperties = {
     fontWeight: 700,
     color: "#6b7280",
     whiteSpace: "nowrap",
+};
+
+const calendarTerminationStyle: CSSProperties = {
+    fontSize: 9,
+    lineHeight: 1.1,
+    fontWeight: 900,
+    textAlign: "center",
+};
+
+const employmentRowStyle: CSSProperties = {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    minWidth: 0,
+};
+
+const employmentTextStyle: CSSProperties = {
+    minWidth: 0,
+    fontSize: 11,
+    color: "#6b7280",
+    overflowWrap: "anywhere",
+};
+
+const employmentLinkStyle: CSSProperties = {
+    flexShrink: 0,
+    minHeight: 44,
+    display: "inline-flex",
+    alignItems: "center",
+    fontSize: 13,
+    fontWeight: 700,
+    color: "#1d4ed8",
+    textDecoration: "none",
 };
 
 const calendarWarningIconStyle: CSSProperties = {
