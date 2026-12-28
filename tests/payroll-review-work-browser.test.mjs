@@ -91,7 +91,7 @@ async function run(callback, lang = "ko") {
 }
 
 for (const lang of ["ko", "vi"]) {
-  test(`${lang} at 320px: both banners retain their units and keyboard navigation opens the employee card`, { skip }, async () => {
+  test(`${lang} at 320px: extra work is in the one review banner and keyboard navigation opens the employee card`, { skip }, async () => {
     await run(async ({ page, request, reply, count, banner, extra, openReview }) => {
       await request(0, overviewUrl());
       assert.equal(await banner.count(), 0);
@@ -99,7 +99,7 @@ for (const lang of ["ko", "vi"]) {
       await reply(0, snapshot([review(), paid]));
       await banner.waitFor();
       assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /1명/ : /1 người/);
-      assert.match(await extra.locator(".title").textContent(), lang === "ko" ? /1건/ : /1 mục/);
+      assert.equal(await extra.count(), 0, "no banner of its own");
       const filter = page.getByRole("button", { name: lang === "ko" ? /^확인 필요/ : /^Cần kiểm tra \d/ });
       await filter.click();
       await openReview();
@@ -139,7 +139,7 @@ test("extra-work writes invalidate F3 and an earlier read cannot restore stale r
     await frame();
     assert.equal(await banner.count(), 0);
     await reply(4, snapshot([employee(41, "Review Employee", { partTimeExtraWork: [{ ...candidate, status: "approved" }] })]));
-    await extra.waitFor({ state: "detached" });
+    await page.getByText("승인 시간").waitFor();
     assert.equal(await banner.count(), 0);
     const cancel = section.getByRole("button", { name: "결정 취소", exact: true });
     page.once("dialog", dialog => dialog.accept("QA reason"));
@@ -276,8 +276,8 @@ test("shared tax policy reasons show the affected count and link to cards withou
     const tax = { status: "requires_review", warningCodes: ["TAX_POLICY_MISSING"] };
     await request(0, overviewUrl());
     await reply(0, snapshot([
-      review({ warningCodes: tax.warningCodes, tax }),
-      review({ userId: 42, name: "Another Employee", warningCodes: tax.warningCodes, tax }),
+      review({ warningCodes: tax.warningCodes, tax, partTimeExtraWork: [] }),
+      review({ userId: 42, name: "Another Employee", warningCodes: tax.warningCodes, tax, partTimeExtraWork: [] }),
     ]));
     await banner.locator("button[aria-expanded]").click();
     assert.match(await banner.locator(".title").textContent(), /2명/);
@@ -337,7 +337,7 @@ for (const reentry of ["account", "route"]) {
       await request(readIndex, overviewUrl());
       await reply(readIndex++, snapshot(ownRows));
       await banner.waitFor();
-      await extra.waitFor();
+      assert.equal(await extra.count(), 0);
       assert.equal(await page.getByRole("button", { name: "급여 지급", exact: true }).isEnabled(), true);
       assert.equal(await count(), readIndex);
     });
@@ -401,9 +401,9 @@ for (const lang of ["ko", "vi"]) {
       await request(0, overviewUrl());
       await reply(0, snapshot(rows));
       await banner.waitFor();
-      assert.equal(await page.locator("[data-work-banner]").count(), 2, "extra work and payroll review only");
+      assert.equal(await page.locator("[data-work-banner]").count(), 1, "payroll review only");
       assert.match(await banner.locator(".title").textContent(), ko ? /5명/ : /5 người/);
-      assert.match(await extra.locator(".title").textContent(), ko ? /1건/ : /1 mục/);
+      assert.equal(await extra.count(), 0);
       await banner.locator("button[aria-expanded]").click();
       assert.equal(await banner.getByText(ko ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
       assert.equal(await banner.getByText(ko ? "영향 2명" : "Ảnh hưởng 2 người", { exact: true }).count(), 1);

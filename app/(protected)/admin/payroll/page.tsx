@@ -6,7 +6,6 @@ import Container from "@/components/Container";
 import { parsePayrollMonthParam } from "@/lib/payroll/payroll-month-param";
 import LoadingState from "@/components/LoadingState";
 import { CompensationCard, CombinedPartTotal, payrollReviewAnchorId } from "@/components/payroll/CompensationCard";
-import { ExtraWorkEmployeeList } from "@/components/payroll/ExtraWorkEmployeeList";
 import ExtraWorkReviewDialog from "@/components/payroll/ExtraWorkReviewDialog";
 import { WorkBannerGroup } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
@@ -27,7 +26,7 @@ import BulkPayrollPayment from "@/components/payroll/BulkPayrollPayment";
 import PayrollAccountingConfirm from "@/components/payroll/PayrollAccountingConfirm";
 import { PayrollStatusTotals } from "@/components/payroll/PayrollStatusTotals";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, uniquePayrollEmployees, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
-import { collectPayrollReviewWork, isCommonPayrollTaxReview, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
+import { collectPayrollReviewWork, isCommonPayrollTaxReview, pendingExtraWork, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewLines } from "@/lib/payroll/review-lines";
 import { PayrollReviewList } from "@/components/payroll/PayrollReviewList";
 
@@ -193,25 +192,11 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewWork = overviewUnreliable ? null : monthReview;
   // The list keeps showing the last month read, so the filter follows that month even while the counts wait for a fresh one.
   const reviewUserIds = useMemo(() => monthReview ? new Set(monthReview.rows.map(row => row.employee.userId)) : undefined, [monthReview]);
-  const extraWorkReviews = useMemo(() => {
-    if (overviewUnreliable || overview.future) return [];
-    return overview.employees.flatMap(employee => {
-      if (employee.payment?.payment_status === "paid" || !employee.contract || employee.contract.calculationBasis === "fixed_monthly") return [];
-      const candidates = new Map<number, "review_required" | "stale">();
-      for (const row of employee.partTimeExtraWork) {
-        if (row.status === "stale" || (row.status === "review_required" && !candidates.has(row.attendanceRecordId))) {
-          candidates.set(row.attendanceRecordId, row.status);
-        }
-      }
-      if (candidates.size === 0) return [];
-      const stale = [...candidates.values()].filter(status => status === "stale").length;
-      return [{ employee, ids: [...candidates.keys()], pending: candidates.size - stale, stale }];
-    });
-  }, [overview, overviewUnreliable]);
-  const extraWorkTotal = extraWorkReviews.reduce((total, row) => total + row.pending + row.stale, 0);
-  function openExtraWork(key: string) {
-    const row = extraWorkReviews.find(({ employee }) => String(employee.userId) === key);
-    if (row && currentView()) setExtraWorkTarget({ view, userId: row.employee.userId, name: row.employee.name, ids: row.ids });
+  // Decided inside the payroll review banner (one row per employee), in the shared window.
+  const extraWork = useMemo(() => overview && pendingExtraWork(overview), [overview]);
+  function openExtraWork(employee: { userId: number; name: string }) {
+    const row = overviewUnreliable ? undefined : extraWork?.get(employee.userId);
+    if (row && currentView()) setExtraWorkTarget({ view, userId: row.userId, name: reviewName(employee), ids: row.rows.map(({ attendanceRecordId }) => attendanceRecordId) });
   }
   const reviewTitle = vi ? "Cần kiểm tra lương" : "급여 검토 필요";
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
@@ -223,11 +208,10 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewList = ({ rows, commonTax }: ReviewWorkResult) => {
     // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
     const ownRows = rows.map(({ employee, codes, dates }) => {
-      const extraWork = extraWorkReviews.find(row => row.employee.userId === employee.userId);
       const lines = payrollReviewLines({ userId: employee.userId, month, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)), dates,
-        extraWorkCount: extraWork?.ids.length ?? 0, lang: l });
+        extraWorkCount: extraWork?.get(employee.userId)?.rows.length ?? 0, extraWorkStale: extraWork?.get(employee.userId)?.stale, lang: l });
       return { userId: employee.userId, name: reviewName(employee), lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork",
-        onOpen: target === "extraWork" ? () => openExtraWork(String(employee.userId)) : target === "card" ? () => openEmployeeReview(employee.userId) : undefined })) };
+        onOpen: target === "extraWork" ? () => openExtraWork(employee) : target === "card" ? () => openEmployeeReview(employee.userId) : undefined })) };
     }).filter(row => row.lines.length > 0);
     const listed = new Set(ownRows.map(row => row.userId));
     return <PayrollReviewList rows={ownRows}>
@@ -273,17 +257,13 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       key={writeKey} storageScope={writeKey} month={month} employees={overview.employees} lang={lang}
       locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
     <WorkBannerGroup key={month} lang={lang} items={[
-      extraWorkReviews.length > 0 && { id: "extra-work", kind: "pending",
-        title: vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요",
-        count: extraWorkTotal,
-        details: <ExtraWorkEmployeeList lang={l} onOpen={openExtraWork}
-          rows={extraWorkReviews.map(({ employee, pending, stale }) => ({ key: String(employee.userId), name: employee.name, pending, stale }))} />,
-      },
       !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
           description: reviewWork.rows.some(row => row.taxReview) ? (vi ? "Thuế chưa xác định, không phải 0₫." : "확인 전 세액은 0₫이 아니라 미확정입니다.") : undefined,
           details: reviewList(reviewWork) }
-        : { id: "payroll-review", kind: "info", title: reviewUnavailable }),
+        // Nobody can be counted, but the extra work that is known stays within reach.
+        : { id: "payroll-review", kind: "info", title: reviewUnavailable, details: extraWork && extraWork.size > 0 ? reviewList({ commonTax: [], rows: listedEmployees.filter(({ userId }) => extraWork.has(userId))
+          .map(employee => ({ employee, codes: new Set(["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"]), dates: new Map(), taxReview: false })) }) : undefined }),
     ]} />
     {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} userId={extraWorkTarget.userId} month={month}
       ids={extraWorkTarget.ids} request={requestWrite} isCurrent={currentView}

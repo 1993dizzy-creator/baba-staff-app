@@ -75,10 +75,10 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
       await open(page, { lang, width, items: [card(1, 11), card(2, 12), card(3, 13), card(4, 14, { status: 'resolved' }), pos(5)],
         reviews: [review(11), review(12, { status: 'stale', decisionId: 7, previousDecision: 'approved', candidateMinutes: 90, candidateAmount: 1052500 }), review(13, { paid: true })] });
       await panel(page).getByRole('button', { name: `QA · ${t.pending} 2 · ${t.stale} 1`, exact: true }).waitFor();
-      assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(), lang === 'ko' ? '급여 - 추가근무 검토' : 'Lương - Duyệt làm thêm giờ');
-      assert.equal(await detail(page, 1), lang === 'ko' ? '2026-12 · 3건' : '2026-12 · 3 mục');
+      assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(), lang === 'ko' ? '급여 - 검토 필요' : 'Lương - Cần kiểm tra');
+      assert.equal(await detail(page, 1), lang === 'ko' ? '2026-12 · 추가근무 검토 3건' : '2026-12 · Duyệt làm thêm giờ 3 mục');
       assert.deepEqual([await page.locator('[data-notification-id="2"]').count(), await page.locator('[data-notification-id="4"]').count()], [0, 1], 'resolved cards stay apart');
-      assert.equal(await detail(page, 4), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22 · 45분' : 'Nguyễn Thị Thanh Hằng · 22/12/2026 · 45 phút');
+      assert.equal(await detail(page, 4), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22 · 45분 · 추가근무 검토' : 'Nguyễn Thị Thanh Hằng · 22/12/2026 · 45 phút · Duyệt làm thêm giờ');
       assert.equal(await detail(page, 5), lang === 'ko' ? '영업일 26-12-22\nBia Tiger · 4 lon 부족 · 외 1개'
         : 'Ngày KD 22/12/2026\nBia Tiger · thiếu 4 lon · và 1 mặt hàng khác');
       await page.screenshot({ path: `${shots}/${lang}-${width}-list.png`, fullPage: true });

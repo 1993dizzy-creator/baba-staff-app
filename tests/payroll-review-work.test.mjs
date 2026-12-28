@@ -4,7 +4,7 @@ import { buildPayrollDashboardSummary, countPayrollDashboardFilters, expandedPar
 import { paymentFailureCodes } from "../lib/payroll/payment-preflight.ts";
 import { calculateEmployeePit } from "../lib/payroll/tax.ts";
 import { getPayrollAccountingBlock } from "../lib/payroll/accounting.ts";
-import { collectPayrollReviewWork, isUnregisteredPayrollTax } from "../lib/payroll/review-work.ts";
+import { collectPayrollReviewWork, isUnregisteredPayrollTax, pendingExtraWork } from "../lib/payroll/review-work.ts";
 
 const employee = (userId, warningCodes = [], extra = {}) => ({
   userId, name: "Same name", part: null, calculationStatus: "requires_review",
@@ -227,4 +227,28 @@ test("a repeated employee is listed once, and rows that contradict each other ar
     assert.equal(work(rows), null, JSON.stringify(change));
     assert.equal(uniquePayrollEmployees(rows).length, 3);
   }
+});
+
+test("extra work to decide is one more reason of the same employee, and the filter still counts the banner's people", () => {
+  const extra = (attendanceRecordId, status = "review_required") => ({ attendanceRecordId, status });
+  const fine = { calculationStatus: "calculable" };
+  const rows = [
+    employee(12, ["MISSING_CHECK_IN"], { partTimeExtraWork: [extra(1), extra(1), extra(2, "stale")] }),
+    employee(12, ["MISSING_CHECK_IN"], { partTimeExtraWork: [extra(1)] }),
+    employee(13, [], { ...fine, partTimeExtraWork: [extra(3)] }),
+    employee(14, ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], { partTimeExtraWork: [extra(4)] }),
+    employee(15, [], { ...fine, partTimeExtraWork: [extra(5, "approved"), extra(6, "rejected")] }),
+    employee(16, [], { ...fine, contract: { calculationBasis: "fixed_monthly" }, partTimeExtraWork: [extra(7)] }),
+    employee(17, [], { ...fine, contract: null, partTimeExtraWork: [extra(8)] }),
+    employee(18, [], { ...fine, tax: unregistered, partTimeExtraWork: [] }),
+  ];
+  const result = work(rows);
+  assert.deepEqual(ids(result), [12, 13, 14]);
+  assert.deepEqual(result.rows.map(row => [...row.codes]), [["MISSING_CHECK_IN", "PART_TIME_EXTRA_WORK_DECISION_STALE"], ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"]]);
+  assert.deepEqual(filterOf(rows), { count: 3, listed: [12, 13, 14] });
+  const pending = pendingExtraWork(overview(rows));
+  assert.deepEqual([...pending.values()].map(row => [row.userId, row.pending, row.stale]), [[12, 1, 1], [13, 1, 0], [14, 1, 0]]);
+  assert.equal(pendingExtraWork(overview(rows, { future: true })).size, 0);
+  const paid = [employee(19, [], { ...fine, batchId: 1, payment: { user_id: 19, payment_status: "paid" }, partTimeExtraWork: [extra(9)] })];
+  assert.deepEqual(work(paid, { paymentBatch: { id: 1, status: "paying", target_employee_count: 1, paid_employee_count: 1 } }), empty);
 });

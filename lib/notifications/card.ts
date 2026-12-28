@@ -33,7 +33,7 @@ const LABELS = {
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
   supplierPaymentGroup: { ko: "거래처 - 결제 확인 필요", vi: "NCC - Cần xác nhận trả tiền" },
-  extraWork: { ko: "급여 - 추가근무 검토", vi: "Lương - Duyệt làm thêm giờ" },
+  extraWork: { ko: "급여 - 검토 필요", vi: "Lương - Cần kiểm tra" },
   keeping: { ko: "BAR - 키핑 만료", vi: "BAR - Hạn lưu giữ" },
   holidays: { ko: "점포 - 공휴일 미준비", vi: "Cửa hàng - Chưa chuẩn bị ngày lễ" },
   supplierPayment: { ko: "거래처 - 결제 미확인", vi: "Nhà cung cấp - Chưa xác nhận thanh toán" },
@@ -296,7 +296,8 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
       return { label: LABELS[work.label][lang], detail: `${dayMonth(`${match[2]}-${match[3]}-${match[4]}`, lang)} · ${LEDGER_TEXT[lang].accountUnknown} · ${match[1]}${match[5].replace(/^ · /, "")}` };
     }
     const detail = match ? `${match[1]}${lang === "vi" ? `${match[4]}/${match[3]}/${match[2]}` : `${match[2].slice(2)}-${match[3]}-${match[4]}`}${suffix}` : lines[0];
-    return { label: LABELS[work.label][lang], detail };
+    // The label covers payroll reviews as a whole, so the line says which one it is.
+    return { label: LABELS[work.label][lang], detail: work.label === "extraWork" ? `${detail} · ${work.title[lang]}` : detail };
   }
   switch (item.typeCode) {
     case "inventory.low_stock": {

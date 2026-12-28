@@ -118,7 +118,7 @@ async function detail(page, id) {
 }
 const result = async (page) => { await page.locator('[data-extra-work-result]').waitFor(); return page.locator('[data-extra-work-result] strong').innerText(); };
 async function openBanner(page, lang, name) {
-  const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '추가근무 확인 필요' : 'Cần kiểm tra làm thêm giờ' });
+  const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '급여 검토 필요' : 'Cần kiểm tra lương' });
   await banner.locator('.toggle').click();
   if (name) { await banner.getByRole('button', { name }).click(); await page.locator('[data-extra-work-row]').first().waitFor(); }
   return banner;
@@ -138,12 +138,11 @@ for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: one fu
     for (const width of [320, 390, 1280]) {
       await start(page, { lang, width, data: team() });
       const banner = await openBanner(page, lang);
-      const names = await banner.locator('[data-extra-work-employees] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), lines: [...n.querySelectorAll('strong, strong + span')].map((line) => line.textContent), arrow: n.querySelectorAll('svg').length,
-        height: n.getBoundingClientRect().height, width: n.getBoundingClientRect().width, list: n.closest('ul').getBoundingClientRect().width, separated: getComputedStyle(n.parentElement).borderTopWidth, clipped: n.scrollWidth > n.clientWidth })));
+      const names = await banner.locator('[data-review-user] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), lines: [...n.querySelectorAll('strong, strong + span')].map((line) => line.textContent), arrow: n.querySelectorAll('svg').length,
+        height: n.getBoundingClientRect().height, width: n.getBoundingClientRect().width, list: n.closest('ul').getBoundingClientRect().width, clipped: n.scrollWidth > n.clientWidth })));
       assert.ok(names.every(({ height, width, list, arrow, lines, label }) => height >= 44 && Math.abs(width - list) < 1 && arrow === 1 && lines.join(' · ') === label), JSON.stringify(names));
-      assert.deepEqual(names.map(({ separated }) => separated), ['0px', '1px', '1px', '1px']);
       assert.ok(!(await banner.innerText()).includes('2026-12'), 'the month is already the month of the page');
-      assert.deepEqual(names.map(({ label }) => label).sort(), [`Linh H · ${t.pending} 1`, `${LONG} · ${t.pending} 1`, `Sơn · ${t.pending} 25`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
+      assert.deepEqual(names.map(({ label }) => label).sort(), [`Linh H · ${t.reason(1)}`, `${LONG} · ${t.reason(1)}`, `Sơn · ${t.reason(25)}`, `Thành · ${t.reason(3)} (${lang === 'ko' ? '재검토' : 'cần duyệt lại'} 1)`].sort());
       assert.ok(names.every(({ clipped }) => !clipped));
       assert.deepEqual(await fits(page), { page: true, wide: [] });
       await shot(page, `after-banner-${lang}-${width}`);
@@ -306,7 +305,7 @@ for (const lang of ['ko', 'vi']) test(`payroll ${lang}: a decision without an an
     // Closed and opened again: still locked. Select-all does not take it.
     await dialog(page).getByRole('button', { name: t.close }).last().click(); await dialog(page).waitFor({ state: 'detached' });
     await page.waitForFunction(() => window.srv.log.filter((r) => r.url.startsWith('/api/admin/payroll/overview')).length === 2);
-    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '추가근무 확인 필요' : 'Cần kiểm tra làm thêm giờ' });
+    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: lang === 'ko' ? '급여 검토 필요' : 'Cần kiểm tra lương' });
     if (!(await banner.getByRole('button', { name: /^Sơn/ }).count())) await banner.locator('.toggle').click();
     await banner.getByRole('button', { name: /^Sơn/ }).click(); await page.locator('[data-extra-work-unconfirmed]').waitFor();
     await locked(); assert.ok((await row(page, 402).innerText()).includes(t.unconfirmedRow));
@@ -468,7 +467,7 @@ test('payroll: a record that moved to another employee or month, or was not aske
   const shown = () => page.locator('[data-extra-work-row]').evaluateAll((nodes) => nodes.map((n) => Number(n.dataset.extraWorkRow)));
   try {
     await start(page, { data: [...records(4, 'Sơn', 4), ...records(5, 'Nhon', 1)] });
-    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: '추가근무 확인 필요' });
+    const banner = page.locator('[data-work-banner="pending"]').filter({ hasText: '급여 검토 필요' });
     await banner.locator('.toggle').click();
     // Between the month read and the window: one record is another employee's, one is in another month; the answer also holds a record nobody asked for.
     await move(403, { userId: 5, name: 'Nhon' }); await move(402, { month: '2026-11' });

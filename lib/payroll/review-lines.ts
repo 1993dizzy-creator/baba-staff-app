@@ -62,10 +62,10 @@ const kindOf = (code: string): LineKind | null => {
   return category === "contract" || category === "level" || category === "attendance" || category === "extraWork" ? category : null;
 };
 
-export function payrollReviewLines({ userId, month, codes, dates, extraWorkCount, lang }: {
+export function payrollReviewLines({ userId, month, codes, dates, extraWorkCount, extraWorkStale = 0, lang }: {
   userId: number; month: string; codes: Iterable<string>; dates: ReadonlyMap<string, readonly string[] | null>;
   /** 검토 창에서 결정할 추가근무 건수. 0이면 창을 열 자료가 없어 급여 카드로 보낸다. */
-  extraWorkCount: number; lang: PayrollUiLang;
+  extraWorkCount: number; /** 그중 값이 바뀌어 다시 결정할 건수. */ extraWorkStale?: number; lang: PayrollUiLang;
 }): PayrollReviewLine[] {
   const known = (code: string) => {
     const value = dates.get(code);
@@ -87,7 +87,7 @@ export function payrollReviewLines({ userId, month, codes, dates, extraWorkCount
     const text = TEXT[kind];
     const unit = text.unit && UNIT[lang][text.unit];
     if (kind === "extraWork") {
-      lines.push({ key: kind, label: extraWorkCount > 0 ? `${text[lang]} ${extraWorkCount}${unit}` : text[lang], href: null, target: extraWorkCount > 0 ? "extraWork" : "card" });
+      lines.push({ key: kind, label: extraWorkCount > 0 ? `${text[lang]} ${extraWorkCount}${unit}${extraWorkStale > 0 ? ` (${lang === "vi" ? "cần duyệt lại" : "재검토"} ${extraWorkStale})` : ""}` : text[lang], href: null, target: extraWorkCount > 0 ? "extraWork" : "card" });
       continue;
     }
     const perCode = kindCodes.map(code => known(code)?.filter(date => !code.startsWith("STORED_") || !explained.has(date)) ?? null);

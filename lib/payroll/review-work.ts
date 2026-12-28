@@ -1,12 +1,13 @@
 import type { PayrollOverviewEmployee } from "./overview.ts";
-import { getPayrollReviewReasons } from "./review-reasons.ts";
+import { getPayrollReviewReasons, payrollReviewCategoryForCode } from "./review-reasons.ts";
 import { payrollEmployeeState } from "./payroll-dashboard.ts";
+import type { PartTimeExtraWorkCandidate } from "./part-time-extra-work.ts";
 
 export const isCommonPayrollTaxReview = (code: string) => code === "TAX_POLICY_MISSING" || code === "TAX_POLICY_INVALID";
 const isPayrollTaxCode = (code: string) => code.startsWith("TAX_") || code === "OVERTIME_TAX_EXEMPTION_REQUIRES_REVIEW";
 
 type ReviewWorkEmployee = Pick<PayrollOverviewEmployee, "userId" | "name" | "part" | "warningCodes" | "payment" | "batchId" | "calculationStatus" | "tax" | "accounting" | "contract" | "reviewDates"> &
-  { amounts: Pick<PayrollOverviewEmployee["amounts"], "combinedSalary"> };
+  { partTimeExtraWork?: PayrollOverviewEmployee["partTimeExtraWork"]; amounts: Pick<PayrollOverviewEmployee["amounts"], "combinedSalary"> };
 type ReviewWork = { employee: ReviewWorkEmployee; codes: Set<string>; dates: Map<string, string[] | null>; taxReview: boolean };
 
 /**
@@ -19,6 +20,25 @@ export const isUnregisteredPayrollTax = (tax: Pick<PayrollOverviewEmployee["tax"
 /** TNCN that could not be determined for another reason. Amounts confirmed by accounting settle it; a calculated 0 is not an exception. */
 const needsTaxReview = (employee: Pick<ReviewWorkEmployee, "tax" | "accounting">) =>
   employee.tax?.status === "requires_review" && employee.accounting?.status !== "confirmed" && !isUnregisteredPayrollTax(employee.tax);
+
+export type PendingExtraWork = { userId: number; rows: PartTimeExtraWorkCandidate[]; pending: number; stale: number };
+/** Extra work still to decide, by employee ID: a repeated employee or record counts once, and one to decide again counts as that. */
+export function pendingExtraWork({ employees, future }: { employees: readonly ReviewWorkEmployee[]; future: unknown }): Map<number, PendingExtraWork> {
+  const byUser = new Map<number, Map<number, PartTimeExtraWorkCandidate>>();
+  if (future === false) for (const employee of employees) {
+    if (!employee || employee.payment?.payment_status === "paid" || !employee.contract || employee.contract.calculationBasis === "fixed_monthly") continue;
+    for (const row of employee.partTimeExtraWork ?? []) {
+      if (row.status !== "review_required" && row.status !== "stale") continue;
+      const own = byUser.get(employee.userId) ?? new Map<number, PartTimeExtraWorkCandidate>();
+      if (row.status === "stale" || !own.has(row.attendanceRecordId)) own.set(row.attendanceRecordId, row);
+      byUser.set(employee.userId, own);
+    }
+  }
+  return new Map([...byUser].map(([userId, own]) => {
+    const rows = [...own.values()], stale = rows.filter(row => row.status === "stale").length;
+    return [userId, { userId, rows, pending: rows.length - stale, stale }];
+  }));
+}
 
 type ReviewOverview = {
   employees: readonly ReviewWorkEmployee[];
@@ -105,13 +125,21 @@ export function collectPayrollReviewWork(overview: ReviewOverview): { rows: Revi
       add(employee, employee.tax.warningCodes.length > 0 ? employee.tax.warningCodes : ["TAX_REVIEW_REASON_UNKNOWN"], true);
     }
   }
+  // Extra work has no banner of its own: whoever has some to decide is here, whatever else their payroll says.
+  for (const [userId, { stale }] of pendingExtraWork(overview)) {
+    if ([...(rows.get(userId)?.codes ?? [])].some(code => payrollReviewCategoryForCode(code) === "extraWork")) continue;
+    const employee = overview.employees.find(row => row.userId === userId);
+    if (employee) add(employee, [stale > 0 ? "PART_TIME_EXTRA_WORK_DECISION_STALE" : "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], false);
+  }
   const commonTax = new Map<string, number>();
   for (const { codes } of rows.values()) {
     for (const code of codes) {
       if (isCommonPayrollTaxReview(code)) commonTax.set(code, (commonTax.get(code) ?? 0) + 1);
     }
   }
-  return { rows: [...rows.values()], commonTax: [...commonTax] };
+  // In the order of the overview, whichever reason brought someone here.
+  const order = new Set(overview.employees.map(employee => employee.userId));
+  return { rows: [...order].flatMap(userId => rows.get(userId) ?? []), commonTax: [...commonTax] };
 }
 
 export type PayrollOverviewWrite = (url: string, init: RequestInit) => Promise<Response>;

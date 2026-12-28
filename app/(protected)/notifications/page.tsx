@@ -356,7 +356,7 @@ function NotificationCenter() {
             // The whole card is the button's target. The extra-work card has its own rows.
             const openCard = extraWorkItems || !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
             const month = extraWorkItems ? /[?&]month=(\d{4}-\d{2})(?:&|$)/.exec(item.href ?? "")?.[1] : undefined;
-            const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].count(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
+            const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].reason(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (

@@ -487,14 +487,14 @@ test("payroll banner filters paid and resolved candidates, opens the shared revi
       await start(page, { lang, width, role, query: `month=${month}` });
       await answer(page, endpoint + month, overview);
       const banner = page.locator('[data-work-banner="pending"]').filter({
-        hasText: lang === "ko" ? "추가근무 확인 필요" : "Cần kiểm tra làm thêm giờ",
+        hasText: lang === "ko" ? "급여 검토 필요" : "Cần kiểm tra lương",
       });
       await banner.waitFor();
-      assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /추가근무 확인 필요 · 2건/ : /Cần kiểm tra làm thêm giờ · 2 mục/);
-      assert.equal(await banner.locator(".description").count(), 0, "the counts are on each employee's row");
+      assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /1명/ : /1 người/);
+      assert.equal(await page.getByText(/추가근무 확인 필요|Cần kiểm tra làm thêm giờ/).count(), 0, "extra work has no banner of its own");
       await banner.locator('button[aria-expanded=false]').click();
       assert.equal(await banner.getByText("Paid Employee").count(), 0);
-      await banner.getByRole("button", { name: lang === "ko" ? /Fixture Employee · 미검토 1 · 재검토 1$/ : /Fixture Employee · Chưa duyệt 1 · Cần duyệt lại 1$/ }).waitFor();
+      await banner.getByRole("button", { name: lang === "ko" ? /Fixture Employee · 추가근무 검토 2건 \(재검토 1\)$/ : /Fixture Employee · Duyệt làm thêm giờ 2 mục \(cần duyệt lại 1\)$/ }).waitFor();
       await verifyLayout(page, banner, `extra-work-${lang}-${width}`);
       await banner.getByRole("button", { name: /Fixture Employee/ }).click();
       // 11-B2: the window reads this employee's records only. Both are settled meanwhile, so the month is read once more on closing.
@@ -516,7 +516,7 @@ test("payroll banner filters paid and resolved candidates, opens the shared revi
       assert.equal(await review.getByText(lang === "ko" ? "TNCN 정책이 설정되지 않았습니다." : "Chưa thiết lập chính sách TNCN.", { exact: true }).count(), 1);
       assert.equal(await review.getByRole("link").count(), 1);
       assert.match(await review.getByRole("link").getAttribute("href"), /userId=41/);
-      assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 0, "the row leads to the contract, without a card button");
+      assert.equal(await review.getByRole("button", { name: /Fixture Employee/ }).count(), 1, "only the extra work window, without a card button");
       assert.equal(await review.getByText("Paid Employee").count(), 0);
       await verifyLayout(page, review, `payroll-review-${lang}-${width}`);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 3);
