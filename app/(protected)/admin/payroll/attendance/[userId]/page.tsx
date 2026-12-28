@@ -19,6 +19,7 @@ import {
 import { attendanceFetch } from "@/lib/auth/client-session";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
 import Link from "next/link";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { isDateKey } from "@/lib/employment/eligibility";
 import EmployeeNameWithLevel from "@/components/employee/EmployeeNameWithLevel";
 import PayrollModal from "@/components/payroll/PayrollModal";
@@ -244,7 +245,7 @@ export default function AttendanceUserDetailPage() {
     const navigationMonth = getMonthRange(currentMonth).startText.slice(0, 7);
     const scope = `${userId}:${navigationMonth}`;
     const scopeRef = useRef(scope);
-    const [staffNavigation, setStaffNavigation] = useState<{ month: string; ids: number[] }>({ month: "", ids: [] });
+    const [staffNavigation, setStaffNavigation] = useState<{ month: string; ids: number[]; names: Record<number, string> }>({ month: "", ids: [], names: {} });
     // Do not navigate using a previous month's list while the new list is loading.
     const staffIds = staffNavigation.month === navigationMonth ? staffNavigation.ids : [];
     const pageRef = useRef<HTMLDivElement>(null);
@@ -261,6 +262,8 @@ export default function AttendanceUserDetailPage() {
                 setStaffNavigation({
                     month: navigationMonth,
                     ids: (result.users as UserRow[]).filter((employee) => !isAdmin(employee)).sort(compareAttendanceStaff).map((employee) => Number(employee.id)),
+                    // Full names are not part of this list, so the same names are told apart by ID.
+                    names: Object.fromEntries(sameNameLabels(result.users as UserRow[])),
                 });
             }
         }).catch(() => { /* Keep the detail usable if the navigation list fails. */ });
@@ -553,7 +556,7 @@ export default function AttendanceUserDetailPage() {
                 <div style={headerTopRowStyle}>
                     <button type="button" aria-label={lang === "ko" ? "이전 직원" : "Nhân viên trước"} disabled={previousId === null || isLoading || isSaving} onClick={() => void navigateStaff("previous")} style={{ ...calendarMonthButtonStyle, flexShrink: 0, opacity: previousId === null ? 0.35 : 1 }}>‹</button>
                     <div style={headerIdentityStyle}>
-                        <EmployeeNameWithLevel name={user?.name || "-"} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                        <EmployeeNameWithLevel name={(user && staffNavigation.names[Number(user.id)]) || user?.name || "-"} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                         <div style={userMetaStyle}>
                             {user?.role
                                 ? getEmployeeRoleLabel(user.role, lang)

@@ -1,6 +1,7 @@
 import "server-only";
 import { supabaseServer } from "@/lib/supabase/server";
 import { loadPayrollMonthSnapshot, resolvePayrollOverviewPeriod, type AttendanceRow } from "@/lib/payroll/monthly-run";
+import { sameNameLabels, type NamedEmployee } from "@/lib/common/employee-display-name";
 import type { PartTimeExtraWorkCandidate } from "@/lib/payroll/part-time-extra-work";
 
 // BABA-NOTIFICATION-10E: extra work of the records behind the notification cards. The payroll calculation itself
@@ -20,7 +21,7 @@ export type ExtraWorkReview = {
   /** The active decision was made by the account that asks; null without one. */
   decidedByMe: boolean | null; paid: boolean;
 };
-export type ExtraWorkReviewSource = { name: string; candidate: PartTimeExtraWorkCandidate; actualMinutes: number | null; scheduledMinutes: number | null };
+export type ExtraWorkReviewSource = { name: string; user: NamedEmployee | undefined; candidate: PartTimeExtraWorkCandidate; actualMinutes: number | null; scheduledMinutes: number | null };
 
 /** Current candidates of these employees in one payroll month (completed business days only, like the payroll screen). */
 async function loadExtraWorkOfUsers(month: string, userIds: readonly number[],
@@ -35,11 +36,12 @@ async function loadExtraWorkOfUsers(month: string, userIds: readonly number[],
     // The early-leave decision changes deductions, never extra work: its month-wide read is not needed here.
     earlyLeaveContextsRead: { start: `${month}-01`, end: period.calculationEndDate, userId: undefined, promise: Promise.resolve(new Map()) },
   });
+  const users = new Map(snapshot.context.users.map((user) => [user.id, user]));
   return snapshot.employees.flatMap((employee) => {
     const days = (employee.attendanceSnapshot.days ?? []) as Array<{ date: string; facts?: { actualMinutes?: number | null; scheduledMinutes?: number | null } }>;
     return employee.partTimeExtraWork.map((candidate) => {
       const facts = days.find((day) => day.date === candidate.businessDate)?.facts;
-      return { name: employee.employeeName, candidate, actualMinutes: facts?.actualMinutes ?? null, scheduledMinutes: facts?.scheduledMinutes ?? null };
+      return { name: employee.employeeName, user: users.get(employee.userId), candidate, actualMinutes: facts?.actualMinutes ?? null, scheduledMinutes: facts?.scheduledMinutes ?? null };
     });
   });
 }
@@ -85,9 +87,11 @@ export async function loadExtraWorkReviews(ids: readonly number[], actorId: numb
   const months = new Map<string, Set<number>>();
   for (const record of records) months.set(record.month, (months.get(record.month) ?? new Set<number>()).add(record.userId));
   const reviews: ExtraWorkReview[] = [];
+  const named = new Map<number, NamedEmployee>();
   for (const [month, users] of months) {
     const userIds = [...users];
     const [sources, paid] = await Promise.all([loadExtraWorkOfUsers(month, userIds), paidUserIds(month, userIds)]);
+    for (const { user } of sources) if (user) named.set(user.id, user);
     for (const { name, candidate, actualMinutes, scheduledMinutes } of sources) {
       if (!wanted.has(Number(candidate.attendanceRecordId))) continue;
       reviews.push({
@@ -103,5 +107,7 @@ export async function loadExtraWorkReviews(ids: readonly number[], actorId: numb
       });
     }
   }
-  return reviews;
+  // Told apart among the employees read here only: no further employee is read for a name.
+  const labels = sameNameLabels([...named.values()]);
+  return reviews.map((review) => ({ ...review, name: labels.get(review.userId) ?? review.name }));
 }

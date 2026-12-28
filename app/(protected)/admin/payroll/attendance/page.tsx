@@ -31,6 +31,7 @@ import { getAttendanceMonthCells, getAttendanceCalendarStatus, type AttendanceCa
 import type { EarlyLeaveReviewContext } from "@/lib/attendance/early-leave-review-server";
 import type { EarlyLeaveDisplayContext } from "@/lib/attendance/early-leave-display-context";
 import { formatVietnamTime } from "@/lib/common/business-time";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import type { EarlyLeaveSelection } from "@/lib/attendance/early-leave-review";
 
 type EarlyLeaveReviewRecord = EarlyLeaveReviewContext & EarlyLeaveDisplayContext & {user: UnresolvedOpenRecordUser | null};
@@ -161,13 +162,14 @@ function formatCheckInTime(isoTime: string) {
 
 function getUnresolvedDisplayName(
     record: UnresolvedOpenRecord,
+    displayName: string | undefined,
     t: (typeof attendanceText)["ko"] | (typeof attendanceText)["vi"]
 ) {
     if (!record.user) {
         return t.orphanRecordLabel.replace("{id}", String(record.user_id));
     }
 
-    const baseName = record.user.name || record.user.username || `#${record.user_id}`;
+    const baseName = displayName || record.user.name || record.user.username || `#${record.user_id}`;
 
     if (record.user.is_active === false) {
         return `${baseName} · ${t.inactiveUserSuffix}`;
@@ -223,6 +225,7 @@ function AttendanceOverview() {
     const selectedMonthKey = `${currentMonth.getFullYear()}-${String(currentMonth.getMonth()+1).padStart(2,"0")}`;
     const perfectSummary = useMonthlyAttendanceSummary(selectedMonthKey);
     const [users, setUsers] = useState<UserRow[]>([]);
+    const displayNames = useMemo(() => sameNameLabels(users), [users]); // by ID: this list has no full names
     const [records, setRecords] = useState<AttendanceRecord[]>([]);
     const [expandedUserId, setExpandedUserId] = useState<number | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -612,7 +615,7 @@ function AttendanceOverview() {
                         {earlyLeaveReviewRecords.map(record => <div key={record.id} style={unresolvedItemStyle}>
                             <div style={unresolvedItemTopRowStyle}>
                                 <div style={earlyLeaveNameScheduleStyle}>
-                                    <span style={unresolvedItemNameStyle}>{record.user?.name || record.user?.username || `#${record.user_id}`}</span>
+                                    <span style={unresolvedItemNameStyle}>{displayNames.get(Number(record.user_id)) || record.user?.name || record.user?.username || `#${record.user_id}`}</span>
                                     <span style={unresolvedItemMetaStyle}>
                                         · {record.effectiveScheduleStart && record.effectiveScheduleEnd ? `${record.effectiveScheduleStart}~${record.effectiveScheduleEnd}` : "-"}
                                     </span>
@@ -665,7 +668,7 @@ function AttendanceOverview() {
                                                     color: isOrphan || isInactive ? "#9ca3af" : unresolvedItemNameStyle.color,
                                                 }}
                                             >
-                                                {getUnresolvedDisplayName(record, t)}
+                                                {getUnresolvedDisplayName(record, displayNames.get(Number(record.user_id)), t)}
                                             </span>
                                             <time style={unresolvedItemDateStyle} dateTime={record.work_date}>{record.work_date}</time>
                                         </div>
@@ -803,7 +806,7 @@ function AttendanceOverview() {
                                                 aria-expanded={isExpanded}
                                             >
                                                 <div style={staffLeftStyle}>
-                                                    <EmployeeNameWithLevel name={`${user.name}${age ? ` (${age})` : ""}`} levelInfo={user.levelInfo} lang={lang} nameStyle={staffNameStyle} showDisabledBadge />
+                                                    <EmployeeNameWithLevel name={`${displayNames.get(Number(user.id)) ?? user.name}${age ? ` (${age})` : ""}`} levelInfo={user.levelInfo} lang={lang} nameStyle={staffNameStyle} showDisabledBadge />
                                                     <AttendanceBonusProgressBadge eligible={perfectSummary.get(user.id)?.attendanceBonusEligible===true} perfectAttendanceCurrent={perfectSummary.get(user.id)?.perfectAttendanceCurrent===true} vi={lang==="vi"}/>
                                                     <span style={staffSeparatorStyle}>·</span>
                                                     <span style={staffMetaStyle}>
@@ -850,7 +853,7 @@ function AttendanceOverview() {
                                                             );
                                                         })}
                                                     </div>
-                                                    <div style={recentGridStyle} role="group" aria-label={`${user.name} ${selectedMonthKey} ${t.monthlyAttendance}`}>
+                                                    <div style={recentGridStyle} role="group" aria-label={`${displayNames.get(Number(user.id)) ?? user.name} ${selectedMonthKey} ${t.monthlyAttendance}`}>
                                                         {monthCells.map((dateKey, index) => {
                                                             if (!dateKey) return <span key={`blank-${index}`} aria-hidden="true" style={recentDayStyle} />;
                                                             const record = recordsByDate?.get(dateKey);

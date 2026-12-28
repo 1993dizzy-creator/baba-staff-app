@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { sameNameLabels } from "../lib/common/employee-display-name.ts";
 import ts from "typescript";
 import { pathToFileURL } from "node:url";
 import { setImmediate } from "node:timers/promises";
@@ -91,16 +92,16 @@ const navigationEffectSource = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText;
 const runNavigationEffect = new Function("context",
-  "const { useEffect, isAdmin, getUser, attendanceFetch, setStaffNavigation, navigationMonth, compareAttendanceStaff } = context;" + navigationEffectSource);
+  "const { useEffect, isAdmin, getUser, attendanceFetch, setStaffNavigation, navigationMonth, compareAttendanceStaff, sameNameLabels } = context;" + navigationEffectSource);
 
 type NavigationEmployee = { id: number; role: string; is_active: boolean; hire_date: string; termination_date: string | null; attendance_tracking_enabled: boolean };
-type NavigationState = { month: string; ids: number[] };
+type NavigationState = { month: string; ids: number[]; names: Record<number, string> };
 
 test("navigation reloads for the selected month and ignores an older month's response", async () => {
   const requests: string[] = [];
   const dependencies: string[][] = [];
   const pending = new Map<string, (value: { ok: boolean; json: () => Promise<{ ok: boolean; users: NavigationEmployee[] }> }) => void>();
-  let navigation: NavigationState = { month: "", ids: [] };
+  let navigation: NavigationState = { month: "", ids: [], names: {} };
   const loadMonth = (month: string) => {
     let cleanup = () => {};
     runNavigationEffect({
@@ -111,6 +112,7 @@ test("navigation reloads for the selected month and ignores an older month's res
       attendanceFetch: (url: string) => { requests.push(url); return new Promise(resolve => { pending.set(month, resolve); }); },
       setStaffNavigation: (value: NavigationState) => { navigation = value; },
       compareAttendanceStaff: () => 0,
+      sameNameLabels,
     });
     return cleanup;
   };
@@ -133,7 +135,7 @@ test("monthly eligible inactive and terminated staff remain navigable, while adm
   assert.equal(shouldIncludeMonthlyEmployee(former, "2026-09", false), true);
   assert.equal(shouldIncludeMonthlyEmployee(disabled, "2026-09", true), true);
   const users = [former, disabled, { ...former, id: 1, role: "owner" }];
-  let navigation: NavigationState = { month: "", ids: [] };
+  let navigation: NavigationState = { month: "", ids: [], names: {} };
   runNavigationEffect({
     navigationMonth: "2026-09",
     useEffect: (effect: () => () => void) => effect(),
@@ -142,9 +144,10 @@ test("monthly eligible inactive and terminated staff remain navigable, while adm
     attendanceFetch: async () => ({ ok: true, json: async () => ({ ok: true, users }) }),
     setStaffNavigation: (value: NavigationState) => { navigation = value; },
     compareAttendanceStaff: (a: NavigationEmployee, b: NavigationEmployee) => a.id - b.id,
+    sameNameLabels,
   });
   await setImmediate();
-  assert.deepEqual(navigation, { month: "2026-09", ids: [11, 12] });
+  assert.deepEqual(navigation, { month: "2026-09", ids: [11, 12], names: {} });
   assert.equal(getAdjacentStaffId(navigation.ids, 11, "next"), 12);
 });
 

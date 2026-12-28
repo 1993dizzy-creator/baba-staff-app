@@ -690,3 +690,25 @@ for (const lang of ["ko", "vi"]) {
     }, lang);
   });
 }
+
+test("same-named employees keep one label in the banner, cards and window under every filter; requests still use the ID", { skip }, async () => {
+  await run(async ({ page, request, reply, count, banner }) => {
+    const absent = { calculationStatus: "requires_review", warningCodes: ["MISSING_CHECK_IN"] };
+    const rows = [employee(30, "giang", absent), employee(31, "giang"), employee(32, "Nhon", absent),
+      employee(33, "An", { ...absent, warningCodes: ["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], partTimeExtraWork: [candidate] })];
+    await request(0, overviewUrl());
+    await reply(0, snapshot(rows, month, { displayNames: { 30: "giang (Nguyễn)", 31: "giang (Hà)", 33: "An (Lê Văn An)" } }));
+    await banner.locator("button[aria-expanded]").click();
+    assert.deepEqual(await banner.locator("li[data-review-user] strong").allTextContents(), ["giang (Nguyễn)", "Nhon", "An (Lê Văn An)"]);
+    const card = userId => page.locator("article").filter({ has: page.locator(`#payroll-review-${userId}`) });
+    const filters = page.getByRole("group", { name: "직원 필터" }).getByRole("button");
+    await page.getByRole("button", { name: /홀.*4/ }).click();
+    assert.match(await card(31).innerText(), /giang \(Hà\)/);
+    await filters.nth(1).click();
+    assert.match(await card(30).innerText(), /giang \(Nguyễn\)/);
+    assert.deepEqual(await banner.locator("li[data-review-user] strong").allTextContents(), ["giang (Nguyễn)", "Nhon", "An (Lê Văn An)"]);
+    await banner.getByRole("button", { name: /^An/ }).click();
+    await page.getByRole("dialog").getByText(/^An \(Lê Văn An\) · /).first().waitFor();
+    assert.equal(await count() <= 2, true, "the month, and the window's own read");
+  });
+});

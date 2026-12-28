@@ -96,19 +96,19 @@ test('detail failure is retryable; old employee responses cannot replace the sel
 const person = (extra = {}) => ({ ...user, hire_date: '2026-03-01', termination_date: null, is_active: true, ...extra });
 const dayRecord = (day) => ({ ...record, id: 100 + day, work_date: `2026-12-${String(day).padStart(2, '0')}`, check_in_at: `2026-12-${String(day).padStart(2, '0')}T09:00:00Z`,
   check_out_at: `2026-12-${String(day).padStart(2, '0')}T17:00:00Z`, work_minutes: 480 });
-async function openMonth(page, { lang = 'ko', width = 390, month = '2026-12', shown = person(), records = [] }) {
+async function openMonth(page, { lang = 'ko', width = 390, month = '2026-12', shown = person(), records = [], users = [shown] }) {
   await page.setViewportSize({ width, height: 900 });
   await page.reload();
   await page.evaluate(({ lang, month }) => { window.qa.lang = lang; window.qa.query = `month=${month}&date=${month}-01`; window.mount(); }, { lang, month });
   await page.waitForFunction(() => window.qa.requests.length >= 4);
-  await page.evaluate(({ shown, records }) => {
+  await page.evaluate(({ shown, records, users }) => {
     for (const r of window.qa.requests) {
       if (r.url.includes('/records?')) r.resolve(Response.json({ ok: true, records }));
       else if (r.url.includes('mode=admin_user_month')) r.resolve(Response.json({ ok: true, user: shown }));
       else if (r.url.includes('/settings')) r.resolve(Response.json({ ok: true, settings: { unauthorized_absence_penalty_days: 1 } }));
-      else r.resolve(Response.json({ ok: true, users: [shown] }));
+      else r.resolve(Response.json({ ok: true, users }));
     }
-  }, { shown, records });
+  }, { shown, records, users });
   await page.locator('[data-employment]').waitFor({ state: 'attached' });
   await page.evaluate(() => Promise.all(document.getAnimations().map((slide) => slide.finished)));
 }
@@ -184,5 +184,18 @@ test('overview separates failed reads from empty; Jan 31 navigation reaches Febr
     await page.waitForTimeout(30);
     assert.equal(await page.getByText('Fixture Employee',{exact:true}).count(), 0);
     assert.equal(await page.getByRole('alert').count(), 0);
+  } finally { await f.close(); }
+});
+
+test('the calendar tells a same-named employee apart by ID from the list it already reads', options, async () => {
+  const f = await maintenanceFixture('app/(protected)/admin/payroll/attendance/[userId]/page.tsx', stubs);
+  try {
+    const giang = person({ name: 'giang' });
+    await openMonth(f.page, { shown: giang, users: [giang, { ...giang, id: 31 }] });
+    await f.page.getByText('giang (#1)').first().waitFor();
+    assert.equal(await f.page.evaluate(() => window.qa.requests.length), 4);
+    await openMonth(f.page, { shown: giang });
+    await f.page.getByText('giang').first().waitFor();
+    assert.equal(await f.page.getByText('(#1)').count(), 0);
   } finally { await f.close(); }
 });

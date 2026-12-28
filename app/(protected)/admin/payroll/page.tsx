@@ -35,7 +35,7 @@ import { singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
 type Run = { id?:number; status:"paying"|"completed"; target_employee_count:number; paid_employee_count:number; calculated_net_total:number; actual_paid_total:number; difference_total:number; completed_at:string|null; employee_insurance_total?:number; employer_insurance_total?:number; employee_pit_total?:number; company_pit_total?:number; actual_company_cost_total?:number };
-type OverviewResponse = { ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; accountingState?:"available"|"unavailable"|"unknown"|null; paymentBatch:Run|null };
+type OverviewResponse = { /** Same-named employees only, by ID. */ displayNames?:Record<string,string>; ok:true; month:string; asOfDate:string; future:boolean; monthClosed:boolean; employees:PayrollOverviewEmployee[]; summary:InsuranceSummary; projectedSummary:ProjectedSummaryWithMeal|null; mealAllowancePolicyMissing:boolean; mealAllowanceEligibleUserIds:number[]; attendanceBonusEligibleUserIds:number[]; accountingState?:"available"|"unavailable"|"unknown"|null; paymentBatch:Run|null };
 type ReviewWorkResult = NonNullable<ReturnType<typeof collectPayrollReviewWork>>;
 type MonthWrites = { revision: number; pending: number; needsRead: boolean; listeners: Set<() => void> };
 type WorkFreshness = "ready" | "writing" | "refresh";
@@ -134,7 +134,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         data.employees.some(employee => !Array.isArray(employee?.partTimeExtraWork) || !employee.amounts || typeof employee.amounts !== "object")) {
         throw new Error("PAYROLL_OVERVIEW_READ_FAILED");
       }
-      setOverview(data);
+      // Same-named employees carry their label on this screen; requests and calculations only use the ID.
+      setOverview({ ...data, employees: data.employees.map(employee => ({ ...employee, name: data.displayNames?.[employee.userId] ?? employee.name })) });
       if (!writes.pending && writes.needsRead) {
         writes.needsRead = false;
         notifyMonthWrites(writes);

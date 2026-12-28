@@ -11,6 +11,7 @@ import { loadMealAllowanceCostSummary } from "@/lib/payroll/meal-allowance-serve
 import { paidFirstMonthEmployee } from "@/lib/payroll/first-month-paid";
 import { payrollReviewDates } from "@/lib/payroll/review-lines";
 import { buildPayrollOverviewSummary } from "@/lib/payroll/overview";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { assessPaymentTarget } from "@/lib/payroll/payment-preflight";
 // NOTE: Source Export(buildPayrollSourceExport)는 향후 APP↔T8 교차검증에서 다시 쓰므로
 // 코드는 보존하되, 급여관리 메인 화면 진입 경로에서는 계산하지 않는다.
@@ -109,7 +110,10 @@ export async function GET(request: Request) {
     const summary={...overview.summary,mealAllowanceAmount:mealAllowance.currentAmount,totalCompanyCostAmount:overview.summary.totalCompanyCostAmount+mealAllowance.currentAmount};
     const projectedSummary=overview.projectedSummary?{...overview.projectedSummary,mealAllowanceAmount:mealAllowance.projectedAmount,totalCompanyCostAmount:overview.projectedSummary.totalCompanyCostAmount+mealAllowance.projectedAmount}:null;
     const mealAllowanceEligibleUserIds=mealAllowance.eligibleUserIds;
-    return payrollJson({ok:true,month,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null});
+    // 동명이인 표시 이름: 이미 읽은 직원 자료로만 만들고, 지급 hash가 걸린 employees[]에는 섞지 않는다.
+    const labels=sameNameLabels(overview.snapshot.context.users.filter(user=>!user.is_system_account));
+    const displayNames=Object.fromEntries(employees.flatMap(({userId})=>{const label=labels.get(userId);return label?[[userId,label]]:[];}));
+    return payrollJson({ok:true,month,displayNames,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null});
   } catch {
     return payrollJson({ ok: false, code: "PAYROLL_OVERVIEW_READ_FAILED" }, 500);
   }
