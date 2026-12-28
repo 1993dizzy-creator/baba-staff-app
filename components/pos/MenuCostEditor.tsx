@@ -2,12 +2,15 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CostValue, StatusBadge, won } from "@/components/pos/MenuCostParts";
+import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
+import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
 import {
   evaluateLines, isUnitChoice, menuOptions, menuStatus, metricOf, pricesAsVerified, unitChoices,
   type CostInventoryItem, type CostLineInput, type CostRecipe, type MenuCostData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
+import { ingredientPart, menuTitle } from "@/lib/pos/menu-part";
 import type { MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
@@ -45,7 +48,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const [lines, setLines] = useState<DraftLine[]>(() => toDraft(stored?.lines ?? []));
   const [note, setNote] = useState(noteOf(stored));
   const [query, setQuery] = useState("");
-  const [part, setPart] = useState("all");
+  const [part, setPart] = useState<string>(() => ingredientPart(menu.code));
+  // Open at once where the first step is to add something; a menu with options may need nothing of its own.
+  const [adding, setAdding] = useState(() => !stored?.lines.length && !(menu.options.length && !target.optionId));
+  const addedRef = useRef<number | null>(null);
   const [busy, setBusy] = useState<"save" | "verify" | "reload" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string; reload?: boolean } | null>(null);
   const [checked, setChecked] = useState(false);
@@ -78,6 +84,24 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     && Boolean(option || (!target.optionId && menu.options.length)) && !costs.namesIngredients(target.productId, target.optionId);
 
   useEffect(() => { const dialog = dialogRef.current; if (dialog && !dialog.open) dialog.showModal(); }, []);
+  // An on-screen keyboard covers the page without resizing it: keep the dialog, and its save button, above it.
+  useEffect(() => {
+    const view = window.visualViewport, dialog = dialogRef.current;
+    if (!view || !dialog) return;
+    const fit = () => {
+      const covered = view.scale === 1 && window.innerHeight - view.height > 80;
+      Object.assign(dialog.style, covered ? { top: `${view.offsetTop}px`, bottom: "auto", marginBlock: "0", maxHeight: `${view.height}px` }
+        : { top: "", bottom: "", marginBlock: "", maxHeight: "" });
+      if (covered && dialog.contains(document.activeElement)) document.activeElement!.scrollIntoView({ block: "nearest" });
+    };
+    view.addEventListener("resize", fit); view.addEventListener("scroll", fit);
+    return () => { view.removeEventListener("resize", fit); view.removeEventListener("scroll", fit); };
+  }, []);
+  // The next thing to enter after picking an ingredient is its amount.
+  useEffect(() => {
+    if (addedRef.current) dialogRef.current?.querySelector<HTMLInputElement>(`[data-line="${addedRef.current}"] input`)?.focus();
+    addedRef.current = null;
+  }, [lines]);
   useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
   useEffect(() => {
     if (!dirty) return;
@@ -155,11 +179,13 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const noneText = t.confirmNone[option ? "option" : "product"];
   const used = new Set(lines.map((line) => line.inventoryItemId));
   const keyword = normalizeVietnameseText(query);
-  const found = keyword || part !== "all" ? data.inventory.filter((item) => item.isActive && (part === "all" || item.part === part)
-    && normalizeVietnameseText(`${item.name ?? ""} ${item.nameVi ?? ""} ${item.code ?? ""} #${item.id}`).includes(keyword)) : [];
+  // Without a search the chosen part, with one every part and the chosen part first.
+  const found = adding ? data.inventory.filter((item) => item.isActive && (keyword || item.part === part)
+    && normalizeVietnameseText(`${item.name ?? ""} ${item.nameVi ?? ""} ${item.code ?? ""} #${item.id}`).includes(keyword))
+    .toSorted((a, b) => Number(b.part === part) - Number(a.part === part)) : [];
   const add = (item: CostInventoryItem) => {
     const metric = unitChoices(item).find((unit) => unit === "g" || unit === "ml");
-    edit([...lines, { inventoryItemId: item.id, quantity: "", unit: metric ?? item.unit }]); setQuery(""); setPart("all");
+    edit([...lines, { inventoryItemId: item.id, quantity: "", unit: metric ?? item.unit }]); setQuery(""); setAdding(false); addedRef.current = item.id;
   };
 
   // Copy sources: this menu's own stock link first, then recipes of the same category.
@@ -178,14 +204,19 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const optionRows = option || isSet ? [] : menuOptions(costs, menu);
   const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
 
+  // Two items can share a name; the number tells them apart.
+  const lineInfo = (item: CostInventoryItem) => [data.inventory.some((other) => other.id !== item.id && itemName(other) === itemName(item)) ? `#${item.id}` : null,
+    packageText(item) && t.package(packageText(item)!)].filter(Boolean).join(" · ");
+  const lineName = (id: number, item: CostInventoryItem | null) => (item ? itemName(item) : base?.lines.find((row) => row.inventoryItemId === id)?.itemName ?? "-");
+
   return (
     <dialog ref={dialogRef} className={styles.dialog} aria-label={name} onCancel={(event) => { event.preventDefault(); leave(onClose); }}
       onClose={() => { if (dirty || busyRef.current) dialogRef.current?.showModal(); else onClose(); }}>
       <header className={styles.dialogHeader}>
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(menu.name)}</button> : null}
-          <h2>{name}</h2>
-          <p><StatusBadge status={status} t={t} cost={cost} /> <CostValue cost={cost} t={t} caption={optionRows.length ? t.baseCost : undefined} /> <span>{t.basis[cost.basis]}</span></p>
+          <h2>{option ? option.name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {menuTitle(menu)}</>}</h2>
+          <p><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
           {cost.reason ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
         <button type="button" className={styles.secondary} onClick={() => leave(onClose)}>{t.close}</button>
@@ -210,27 +241,22 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             {lines.length ? (
               <ul className={styles.lines}>
                 {evaluated.lines.map((line, index) => {
-                  const { item } = line, draft = lines[index];
+                  const { item } = line, draft = lines[index], label = lineName(line.inventoryItemId, item);
                   return (
                     <li key={line.inventoryItemId} data-line={line.inventoryItemId} data-issue={line.issue ?? ""}>
                       <div className={styles.lineName}>
-                        <strong>{item ? itemName(item) : base?.lines.find((row) => row.inventoryItemId === line.inventoryItemId)?.itemName ?? "-"}</strong>
-                        <small>{[`#${line.inventoryItemId}`, item?.code, item?.part ? t.parts[item.part] ?? item.part : null, item ? packageText(item) && t.package(packageText(item)!) : null].filter(Boolean).join(" · ")}</small>
-                        {item?.price ? <small>{t.unitPrice(won(item.price), item.unit)} · {item.priceDate ? t.priceDate(item.priceDate) : t.noPriceDate}</small> : null}
+                        <strong>{label}</strong>
+                        {item && lineInfo(item) ? <small>{lineInfo(item)}</small> : null}
                       </div>
                       <div className={styles.lineInput}>
-                        <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} aria-label={`${t.quantity} ${item ? itemName(item) : ""}`}
+                        <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
                           onChange={(event) => update(line.inventoryItemId, { quantity: event.target.value })} />
-                        <select value={draft.unit} disabled={Boolean(busy)} aria-label={`${t.unit} ${item ? itemName(item) : ""}`} onChange={(event) => update(line.inventoryItemId, { unit: event.target.value })}>
+                        <select value={draft.unit} disabled={Boolean(busy)} aria-label={`${t.unit} ${label}`} onChange={(event) => update(line.inventoryItemId, { unit: event.target.value })}>
                           {item && isUnitChoice(item, draft.unit) && unitChoices(item).includes(draft.unit) ? null : <option value={draft.unit}>{draft.unit}</option>}
                           {(item ? unitChoices(item) : []).map((unit) => <option key={unit} value={unit}>{unit}</option>)}
                         </select>
                       </div>
-                      <div className={styles.lineCost}>
-                        <strong>{line.cost === null ? "-" : won(line.cost)}</strong>
-                        {item && line.managedQuantity !== null && (metricOf(line.unit) && line.unit !== item.unit) ? <small>{t.converted(`${amount(line.managedQuantity)} ${item.unit}`)}</small> : null}
-                      </div>
-                      <button type="button" className={styles.remove} disabled={Boolean(busy)} onClick={() => edit(lines.filter((row) => row.inventoryItemId !== line.inventoryItemId))} aria-label={`${t.remove} ${item ? itemName(item) : ""}`}>×</button>
+                      <button type="button" className={styles.remove} disabled={Boolean(busy)} onClick={() => edit(lines.filter((row) => row.inventoryItemId !== line.inventoryItemId))} aria-label={`${t.remove} ${label}`}>×</button>
                       {line.issue ? <p className={styles.issue}>{t.issue[line.issue]}</p> : null}
                     </li>
                   );
@@ -238,38 +264,33 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
               </ul>
             ) : <p className={styles.empty}>{t.noIngredients}</p>}
 
-            <div className={styles.addBox}>
-              <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.addSearch} aria-label={t.addSearch} />
-              <select value={part} onChange={(event) => setPart(event.target.value)} aria-label={t.part}>
-                {Object.entries(t.parts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </select>
-            </div>
-            {keyword || part !== "all" ? (
-              <ul className={styles.results}>
-                {found.slice(0, 20).map((item) => (
-                  <li key={item.id}>
-                    <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id}>
-                      <span><strong>{itemName(item)}</strong><small>{[`#${item.id}`, item.code, item.part ? t.parts[item.part] ?? item.part : null, packageText(item) ?? item.unit].filter(Boolean).join(" · ")}</small></span>
-                      <span>{used.has(item.id) ? t.added : item.price ? t.unitPrice(won(item.price), item.unit) : t.issue.missing_price}</span>
-                    </button>
-                  </li>
-                ))}
-                {found.length > 20 ? <li className={styles.hint}>{t.more(found.length - 20)}</li> : null}
-                {!found.length ? <li className={styles.hint}>{t.noItems}</li> : null}
-              </ul>
+            <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); setQuery(""); }}>{adding ? t.addClose : t.add}</button>
+            {adding ? (
+              <div className={styles.filterBox} data-add>
+                <div className={styles.search}>
+                  <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.addSearch} aria-label={t.addSearch} />
+                </div>
+                <div className={styles.partButtons} role="group" aria-label={t.part}>
+                  {INVENTORY_PART_VALUES.map((value) => (
+                    <button key={value} type="button" aria-pressed={part === value} data-item-part={value} onClick={() => setPart(value)}
+                      style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
+                  ))}
+                </div>
+                <p className={styles.hint}>{t.addHint}</p>
+                <ul className={styles.results}>
+                  {found.slice(0, 20).map((item) => (
+                    <li key={item.id}>
+                      <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id}>
+                        <span><strong>{itemName(item)}</strong><small>{[`#${item.id}`, item.code, item.part ? t.parts[item.part] ?? item.part : null, packageText(item) ?? item.unit].filter(Boolean).join(" · ")}</small></span>
+                        <span>{used.has(item.id) ? t.added : item.price ? null : t.issue.missing_price}</span>
+                      </button>
+                    </li>
+                  ))}
+                  {found.length > 20 ? <li className={styles.hint}>{t.more(found.length - 20)}</li> : null}
+                  {!found.length ? <li className={styles.hint}>{t.noItems}</li> : null}
+                </ul>
+              </div>
             ) : null}
-            {own.length || sources.length ? (
-              <label className={styles.field}>{t.copy}
-                <select value="" disabled={Boolean(busy)} onChange={(event) => copy(event.target.value)}>
-                  <option value="">{t.copyPlaceholder}</option>
-                  {own.length ? <option value="own">{t.copyOwn}</option> : null}
-                  {sources.map((source) => <option key={source.key} value={source.key}>{source.label}</option>)}
-                </select>
-              </label>
-            ) : null}
-            {confirmed ? null : <label className={styles.field}>{t.note}
-              <input value={note} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setNote(event.target.value); setChecked(false); }} />
-            </label>}
           </section>
         )}
 
@@ -280,8 +301,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             {superseded ? null : <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
           </section>
         ) : canBeNone ? (
-          <section className={styles.noCost} data-none="open">
-            <h3>{noneText.title}</h3>
+          <details className={styles.fold} data-none="open">
+            <summary>{noneText.title}</summary>
             <p className={styles.hint}>{noneText.hint}</p>
             {data.canVerify ? <>
               <label className={styles.field}>{t.confirmReason}
@@ -290,7 +311,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
               <label className={styles.check}><input type="checkbox" checked={checked} disabled={Boolean(busy)} onChange={(event) => setChecked(event.target.checked)} /> {noneText.check}</label>
               <button type="button" className={styles.secondary} disabled={!checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
             </> : <p className={styles.hint}>{t.verifierOnly}</p>}
-          </section>
+          </details>
         ) : null}
 
         {optionRows.length ? (
@@ -308,6 +329,52 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
           </section>
         ) : null}
 
+        {!isSet && (verified || canVerify || (lines.length && !superseded && (verifiable || data.canVerify))) ? (
+          <section className={styles.noCost} data-verify>
+            <h3>{t.verifySection}</h3>
+            {verified ? <p className={styles.hint}>{t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}<br />{priceChanged ? <><strong data-price-changed>{t.priceChanged}</strong><br /></> : null}{t.reverify}</p>
+              : canVerify ? <>
+                <label className={styles.check}><input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} /> {t.verifyCheck}</label>
+                <button type="button" className={styles.secondary} disabled={!checked || Boolean(busy)} onClick={() => void verify()}>{t.verify}</button>
+              </> : <p className={styles.hint}>{busy === "verify" ? t.verifying : verifiable && !data.canVerify ? t.verifierOnly : t.verifyHint}</p>}
+          </section>
+        ) : null}
+
+        <details className={styles.fold} data-fold="cost">
+          <summary>{t.costDetail} <CostValue cost={cost} t={t} caption={dirty ? t.savedBasis : optionRows.length ? t.baseCost : undefined} /></summary>
+          {t.basis[cost.basis] ? <p className={styles.hint}>{t.basis[cost.basis]}</p> : null}
+          {lines.length ? (
+            <ul className={styles.costLines}>
+              {evaluated.lines.map((line) => (
+                <li key={line.inventoryItemId} data-cost-line={line.inventoryItemId}>
+                  <span><strong>{lineName(line.inventoryItemId, line.item)}</strong>
+                    <small>{[`#${line.inventoryItemId}`, line.item?.code, [Number.isFinite(line.quantity) ? `${amount(line.quantity)} ${line.unit}` : null,
+                      line.item && line.managedQuantity !== null && metricOf(line.unit) && line.unit !== line.item.unit ? t.converted(`${amount(line.managedQuantity)} ${line.item.unit}`) : null].filter(Boolean).join(" ")].filter(Boolean).join(" · ")}</small>
+                    {line.item?.price ? <small>{t.unitPrice(won(line.item.price), line.item.unit)} · {line.item.priceDate ? t.priceDate(line.item.priceDate) : t.noPriceDate}</small> : null}</span>
+                  <strong>{line.cost === null ? "-" : won(line.cost)}</strong>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </details>
+        {!isSet && (own.length || sources.length) ? (
+          <details className={styles.fold} data-fold="copy">
+            <summary>{t.copy}</summary>
+            <label className={styles.field}>{t.copyPlaceholder}
+              <select value="" disabled={Boolean(busy)} onChange={(event) => copy(event.target.value)}>
+                <option value="">{t.copyPlaceholder}</option>
+                {own.length ? <option value="own">{t.copyOwn}</option> : null}
+                {sources.map((source) => <option key={source.key} value={source.key}>{source.label}</option>)}
+              </select>
+            </label>
+          </details>
+        ) : null}
+        {isSet || confirmed ? null : (
+          <details className={styles.fold} data-fold="note">
+            <summary>{t.note} <small>{note}</small></summary>
+            <input className={styles.noteInput} value={note} maxLength={500} disabled={Boolean(busy)} aria-label={t.note} onChange={(event) => { setNote(event.target.value); setChecked(false); }} />
+          </details>
+        )}
         {base && !isSet ? (
           <section className={styles.history}>
             {history ? (
@@ -333,15 +400,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             {message.reload ? <> <button type="button" className={styles.link} onClick={reload}>{t.reload}</button></> : null}</p> : null}
           {data.storage === "missing" ? <p className={styles.notice}>{t.error.COST_STORAGE_MISSING}</p> : null}
           <div className={styles.total}>
-            <span>{t.total}<small>{evaluated.total !== null || !lines.length ? evaluated.oldestPriceDate ? t.asOf(evaluated.oldestPriceDate) : t.currentPrice : t.partialTotal(evaluated.issueCount)}</small></span>
+            <span>{t.total}<small>{evaluated.total !== null || !lines.length ? [evaluated.total === null ? null : t.level[!verified ? "estimate" : priceChanged ? "current" : "verified"],
+              evaluated.oldestPriceDate ? t.asOf(evaluated.oldestPriceDate) : t.currentPrice].filter(Boolean).join(" · ") : t.partialTotal(evaluated.issueCount)}</small></span>
             <strong data-total={evaluated.total === null && cost.basis !== "no_extra_cost" ? "partial" : "complete"}>{confirmed && !superseded ? cost.basis === "no_extra_cost" ? won(0) : cost.level === "by_option" ? t.level.by_option : "-" : evaluated.total !== null ? won(evaluated.total) : evaluated.known > 0 ? `(${won(evaluated.known)})` : "-"}</strong>
-          </div>
-          {verified ? <p className={styles.hint}>{t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}<br />{priceChanged ? <><strong data-price-changed>{t.priceChanged}</strong><br /></> : null}{t.reverify}</p>
-            : canVerify ? <label className={styles.check}><input type="checkbox" checked={checked} onChange={(event) => setChecked(event.target.checked)} /> {t.verifyCheck}</label>
-              : lines.length && !superseded ? <p className={styles.hint}>{verifiable && !data.canVerify ? t.verifierOnly : t.verifyHint}</p> : null}
-          <div className={styles.actions}>
-            {canVerify ? <button type="button" className={styles.primary} disabled={!checked || Boolean(busy)} onClick={() => void verify()}>{busy === "verify" ? t.verifying : t.verify}</button> : null}
-            <button type="button" className={canVerify ? styles.secondary : styles.primary} disabled={!canSave} onClick={() => void save()}>{busy === "save" ? t.saving : t.save}</button>
+            <button type="button" className={styles.primary} disabled={!canSave} onClick={() => void save()}>{busy === "save" ? t.saving : t.save}</button>
           </div>
         </footer>
       )}
