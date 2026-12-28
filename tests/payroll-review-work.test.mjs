@@ -251,4 +251,11 @@ test("extra work to decide is one more reason of the same employee, and the filt
   assert.equal(pendingExtraWork(overview(rows, { future: true })).size, 0);
   const paid = [employee(19, [], { ...fine, batchId: 1, payment: { user_id: 19, payment_status: "paid" }, partTimeExtraWork: [extra(9)] })];
   assert.deepEqual(work(paid, { paymentBatch: { id: 1, status: "paying", target_employee_count: 1, paid_employee_count: 1 } }), empty);
+  // A completed batch has nobody left to review, not even someone it did not include.
+  const outside = [...paid, employee(20, [], { ...fine, partTimeExtraWork: [extra(10)] })];
+  const completed = { paymentBatch: { id: 1, status: "completed", target_employee_count: 1, paid_employee_count: 1 } };
+  assert.deepEqual(work(outside, completed), empty);
+  assert.equal(pendingExtraWork(overview(outside, completed)).size, 0);
+  assert.deepEqual(ids(work(outside, { paymentBatch: { ...completed.paymentBatch, status: "paying" } })), [20], "a started one still has");
+  assert.equal(work(outside, { paymentBatch: undefined }), null, "an unknown batch is not nobody");
 });

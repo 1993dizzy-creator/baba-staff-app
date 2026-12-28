@@ -24,6 +24,13 @@ test("accents tell names apart, spelling of the same letters, case and spaces do
   assert.deepEqual(labels([1, "An", "Hà An"], [2, "An", "Hạ An"]), { 1: "An (Hà)", 2: "An (Hạ)" });
 });
 
+test("the family name is shown with capitals, and one typed without accents is no difference", () => {
+  assert.deepEqual(labels([30, "giang", "nguyễn trường giang"], [31, "giang", "hà hương giang"]), { 30: "giang (Nguyễn)", 31: "giang (Hà)" });
+  assert.deepEqual(labels([1, "an", "NGUYỄN VĂN AN"], [2, "an", "nguyễn  thị an"], [3, "an", "đỗ an".normalize("NFD")]), { 1: "an (Nguyễn Văn An)", 2: "an (Nguyễn Thị An)", 3: "an (Đỗ)" });
+  assert.deepEqual(labels([1, "An", "Nguyen Van An"], [2, "An", "Nguyễn Thị An"]), { 1: "An (Nguyen Van An)", 2: "An (Nguyễn Thị An)" });
+  assert.deepEqual(labels([1, "An", "Do Van An"], [2, "An", "Đỗ Văn An"]), { 1: "An (#1)", 2: "An (#2)" });
+});
+
 test("without full names the ID tells them apart; on the payroll screen no further employee is read", () => {
   assert.doesNotMatch(readFileSync("app/api/attendance/users/route.ts", "utf8"), /full_name/, "the attendance list has none: labels by ID there");
   assert.deepEqual(labels([30, "giang"], [31, "giang"], [32, "Nhon"]), { 30: "giang (#30)", 31: "giang (#31)" });

@@ -23,9 +23,10 @@ const needsTaxReview = (employee: Pick<ReviewWorkEmployee, "tax" | "accounting">
 
 export type PendingExtraWork = { userId: number; rows: PartTimeExtraWorkCandidate[]; pending: number; stale: number };
 /** Extra work still to decide, by employee ID: a repeated employee or record counts once, and one to decide again counts as that. */
-export function pendingExtraWork({ employees, future }: { employees: readonly ReviewWorkEmployee[]; future: unknown }): Map<number, PendingExtraWork> {
+export function pendingExtraWork({ employees, future, paymentBatch }: Pick<ReviewOverview, "employees" | "future" | "paymentBatch">): Map<number, PendingExtraWork> {
   const byUser = new Map<number, Map<number, PartTimeExtraWorkCandidate>>();
-  if (future === false) for (const employee of employees) {
+  // A completed payment batch has no review work left, extra work included.
+  if (future === false && paymentBatch?.status !== "completed") for (const employee of employees) {
     if (!employee || employee.payment?.payment_status === "paid" || !employee.contract || employee.contract.calculationBasis === "fixed_monthly") continue;
     for (const row of employee.partTimeExtraWork ?? []) {
       if (row.status !== "review_required" && row.status !== "stale") continue;
@@ -126,7 +127,9 @@ export function collectPayrollReviewWork(overview: ReviewOverview): { rows: Revi
     }
   }
   // Extra work has no banner of its own: whoever has some to decide is here, whatever else their payroll says.
+  const reviewable = new Set(targets.map(employee => employee.userId));
   for (const [userId, { stale }] of pendingExtraWork(overview)) {
+    if (!reviewable.has(userId)) continue;
     if ([...(rows.get(userId)?.codes ?? [])].some(code => payrollReviewCategoryForCode(code) === "extraWork")) continue;
     const employee = overview.employees.find(row => row.userId === userId);
     if (employee) add(employee, [stale > 0 ? "PART_TIME_EXTRA_WORK_DECISION_STALE" : "PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"], false);

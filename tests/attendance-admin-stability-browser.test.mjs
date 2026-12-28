@@ -96,7 +96,7 @@ test('detail failure is retryable; old employee responses cannot replace the sel
 const person = (extra = {}) => ({ ...user, hire_date: '2026-03-01', termination_date: null, is_active: true, ...extra });
 const dayRecord = (day) => ({ ...record, id: 100 + day, work_date: `2026-12-${String(day).padStart(2, '0')}`, check_in_at: `2026-12-${String(day).padStart(2, '0')}T09:00:00Z`,
   check_out_at: `2026-12-${String(day).padStart(2, '0')}T17:00:00Z`, work_minutes: 480 });
-async function openMonth(page, { lang = 'ko', width = 390, month = '2026-12', shown = person(), records = [], users = [shown] }) {
+async function openMonth(page, { lang = 'ko', width = 390, month = '2026-12', shown = person(), records = [], users = shown ? [shown] : [] }) {
   await page.setViewportSize({ width, height: 900 });
   await page.reload();
   await page.evaluate(({ lang, month }) => { window.qa.lang = lang; window.qa.query = `month=${month}&date=${month}-01`; window.mount(); }, { lang, month });
@@ -158,6 +158,11 @@ test('months before stay as they were, later months are after it, rehired or emp
       assert.deepEqual(await marks({ shown, records: [dayRecord(5), dayRecord(12)] }), [[], 0]);
       assert.equal(await page.getByText('퇴사').count(), 0);
       await page.getByRole('link', { name: /재직관리/ }).waitFor();
+    }
+    // Not read, or another employee's: there is nobody to lead to.
+    for (const shown of [null, person({ id: 2 })]) {
+      await openMonth(page, { shown });
+      assert.equal(await page.getByRole('link', { name: /재직관리/ }).count(), 0);
     }
   } finally { await f.close(); }
 });

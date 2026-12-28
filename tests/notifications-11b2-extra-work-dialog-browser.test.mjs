@@ -51,13 +51,16 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
   await page.reload();
   await page.evaluate(({ lang, path, items, data, hold, readFails }) => {
     localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
+    // The month of these records is the current one, whenever the test runs.
+    window.today = '2026-12-29T05:00:00Z'; const Real = Date;
+    window.Date = class extends Real { constructor(...args) { super(...(args.length ? args : [window.today])); } static now() { return Real.parse(window.today); } };
     window.qa.lang = lang; window.qa.pathname = path; window.qa.query = 'month=2026-12'; window.qa.router.push = () => {};
     const srv = window.srv = { records: data, items, denied: false, log: [], active: 0, peak: 0, script: {}, readFails, held: [], hold, next: 900 };
     const json = (body, status = 200) => Response.json(body, { status });
-    const overview = (month) => ({ ok: true, month, future: false, monthClosed: false, paymentBatch: null, employees: month !== '2026-12' ? [] : [...new Set(srv.records.map((r) => r.userId))].map((userId) => {
+    const overview = (month) => ({ ok: true, month, future: false, monthClosed: false, paymentBatch: null, ...srv.overview, employees: month !== '2026-12' ? [] : [...new Set(srv.records.map((r) => r.userId))].map((userId) => {
       const own = srv.records.filter((r) => r.userId === userId);
       return { userId, name: own[0].name, username: 'u' + userId, part: 'hall', role: 'staff', calculationStatus: 'calculable', contract: { payType: 'hourly', calculationBasis: 'attendance' },
-        payment: null, warningCodes: [], tax: { status: 'not_applicable', warningCodes: [] }, amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 }, partTimeExtraWork: own, accounting: srv.accounting?.[userId] };
+        payment: null, warningCodes: [], tax: { status: 'not_applicable', warningCodes: [] }, amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 }, partTimeExtraWork: own, accounting: srv.accounting?.[userId], ...srv.employee };
     }) });
     window.fetch = async (url, init) => {
       const method = init?.method ?? 'GET';
@@ -66,6 +69,8 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
       if (url.startsWith('/api/admin/payroll/overview')) return json(overview(url.slice(-7)));
       if (url === '/api/notifications/summary') return json({ ok: true, available: true, unreadCount: 0, openCount: srv.items.length });
       if (url.startsWith('/api/notifications?') && srv.denied) return json({ ok: false }, 403);
+      if (url.startsWith('/api/notifications?') && srv.listHold) await new Promise((resolve) => srv.held.push(resolve));
+      if (url.startsWith('/api/notifications?') && srv.listFails) return json({ ok: false }, 500);
       if (url.startsWith('/api/notifications?')) return json({ ok: true, available: true, items: srv.items, nextBeforeId: srv.more ?? null });
       if (method === 'GET') {
         if (srv.readFails > 0) { srv.readFails -= 1; return json({ ok: false }, 500); }
@@ -728,6 +733,149 @@ test('notification center: another administrator, a lost answer and unloaded not
 
     await begin(999);
     await approveOf(page, 100).waitFor({ state: 'detached' });
-    await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1`).waitFor();
+    assert.ok((await page.locator('[data-extra-work-employees]').innerText()).includes(`${when('ko')}\n${extra('ko')}`), 'its values stay without the button');
+  } finally { await fixture.close(); }
+});
+
+test('payroll: a closed month, a confirmation, a payment in doubt or a completed batch shows the values without direct approval', options, async () => {
+  const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const open = async (setup, data = records(1, 'Linh', 1)) => {
+    await start(page, { data });
+    await page.evaluate(([setup, month]) => { Object.assign(window.srv, setup.srv); window.today = setup.today ?? window.today; window.qa.query = month; window.qa.setQuery(month); }, [setup, 'month=2026-11']);
+    await page.waitForFunction(() => window.srv.log.some((r) => r.url.endsWith('2026-11')));
+    await page.evaluate(() => { window.qa.query = 'month=2026-12'; window.qa.setQuery(window.qa.query); });
+    await page.waitForFunction(() => window.srv.log.filter((r) => r.url.endsWith('2026-12')).length === 2);
+  };
+  const values = `${when('ko')}\n${extra('ko')}`;
+  const batch = { id: 5, status: 'paying', target_employee_count: 1, paid_employee_count: 0 };
+  const unpaid = { batchId: 5, payment: { user_id: 1, payment_status: 'unpaid' } };
+  try {
+    for (const [name, setup, direct] of [
+      ['closed month', { srv: { overview: { monthClosed: true, accountingState: 'available' }, accounting: { 1: { status: 'unconfirmed' } } }, today: '2027-01-02T05:00:00Z' }, 0],
+      ['closed by the clock only', { srv: {}, today: '2026-12-31T17:00:00Z' }, 0],
+      ['accounting confirmed', { srv: { accounting: { 1: { status: 'confirmed' } } } }, 0],
+      ['accounting not read', { srv: { overview: { accountingState: 'unknown' } } }, 0],
+      ['outside a started batch', { srv: { overview: { paymentBatch: { ...batch, paid_employee_count: 1 } } } }, 0],
+      ['in a started batch, unpaid', { srv: { overview: { paymentBatch: batch }, employee: unpaid } }, 1],
+    ]) {
+      await open(setup);
+      const banner = await openBanner(page, 'ko');
+      assert.ok((await banner.innerText()).includes(values), name);
+      assert.equal(await page.locator('[data-extra-work-approve]').count(), direct, name);
+      assert.equal(await banner.getByRole('button', { name: /^Linh/ }).count(), 1, `${name}: the window stays the way`);
+    }
+    // To decide again: its values with the word, never a direct approval.
+    await open({ srv: {} }, [stale(records(1, 'Linh', 1)[0])]);
+    assert.ok((await (await openBanner(page, 'ko')).innerText()).includes(`${values} (${t.stale})`));
+    assert.equal(await page.locator('[data-extra-work-approve]').count(), 0);
+    // The payment state contradicts itself: nobody is counted and nothing is approved directly.
+    await open({ srv: { overview: { paymentBatch: batch } } });
+    await page.locator('[data-work-banner="info"]').filter({ hasText: '급여 검토 업무 집계 확인 불가' }).waitFor();
+    await page.locator('[data-work-banner="info"] .toggle').click();
+    assert.ok((await page.locator('[data-work-banner="info"]').innerText()).includes(when('ko')));
+    assert.equal(await page.locator('[data-extra-work-approve]').count(), 0);
+    // A completed batch leaves no review work at all.
+    await open({ srv: { overview: { paymentBatch: { ...batch, status: 'completed' } } } });
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('[data-work-banner="pending"], [data-extra-work-approve]').count(), 0);
+    assert.ok(!(await page.locator('body').innerText()).includes('Linh ·'));
+    // The month ends while the button is on screen: refused at the click.
+    await start(page, { data: records(1, 'Linh', 1) });
+    await openBanner(page, 'ko');
+    await page.evaluate(() => { window.today = '2026-12-31T17:00:00Z'; });
+    await approveOf(page, 100).click();
+    await approval(page).getByText(t.readAgain).waitFor();
+    assert.equal((await counts(page)).posts, 0);
+  } finally { await fixture.close(); }
+});
+
+test('notification center: no direct approval while the list is read, after it failed, or while a part is missing', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const refresh = () => page.evaluate(() => document.querySelector('[data-refresh]').click());
+  const begin = async () => {
+    const data = records(1, 'Linh', 1);
+    await start(page, { path: '/notifications', data, items: data.map((r) => notification(r, 1000)) });
+    await approveOf(page, 100).waitFor();
+  };
+  const shown = async () => assert.ok((await page.locator('[data-extra-work-employees]').first().innerText()).includes(`${when('ko')}\n${extra('ko')}`));
+  const usable = () => page.waitForFunction(() => document.querySelector('[data-extra-work-approve="100"]')?.disabled === false);
+  try {
+    // Being read again: locked, also for a click that is already on its way.
+    await begin();
+    await page.evaluate(() => { window.srv.listHold = true; });
+    await refresh();
+    await page.waitForFunction(() => window.srv.held.length === 1);
+    await page.waitForFunction(() => document.querySelector('[data-extra-work-approve="100"]').disabled);
+    await approveOf(page, 100).evaluate((node) => { node.disabled = false; node.click(); });
+    await page.waitForTimeout(50);
+    assert.equal((await counts(page)).posts, 0);
+    await page.evaluate(() => { window.srv.listHold = false; window.srv.held.shift()(); });
+    await begin();
+    // Failed: the values stay, the approval goes until a read succeeds. One more page alone does not repair it.
+    await page.evaluate(() => { window.srv.listFails = true; });
+    await refresh();
+    await approveOf(page, 100).waitFor({ state: 'detached' });
+    await shown();
+    await page.evaluate(() => { window.srv.listFails = false; });
+    await refresh();
+    await usable();
+    // A second notification whose record could not be read may belong to the same employee.
+    await page.evaluate((item) => { window.srv.items = [item, ...window.srv.items]; window.srv.readFails = 99; }, notification({ ...records(1, 'Linh', 1)[0], attendanceRecordId: 101 }, 1001));
+    await refresh();
+    await page.locator('[data-extra-work-review]').getByText(t.loadFailed).waitFor();
+    assert.equal(await page.locator('[data-extra-work-approve]').count(), 0);
+    // Read, but the answer leaves that record out: still not known whose it is.
+    await page.evaluate(() => { window.srv.readFails = 0; });
+    await refresh();
+    await page.locator('[data-extra-work-review]').getByText(t.nothing).waitFor();
+    await shown();
+    assert.equal(await page.locator('[data-extra-work-approve]').count(), 0);
+    // The month ends while the button is on screen: refused at the click.
+    await begin();
+    await page.evaluate(() => { window.today = '2026-12-31T17:00:00Z'; });
+    await approveOf(page, 100).click();
+    await approval(page).getByText(t.readAgain).waitFor();
+    assert.equal((await counts(page)).posts, 0);
+    // Another account in this browser: nothing is sent for the earlier one.
+    await begin();
+    await page.evaluate(() => { localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'owner' })); });
+    await approveOf(page, 100).evaluate((node) => node.click());
+    await page.waitForTimeout(50);
+    assert.equal((await counts(page)).posts, 0);
+  } finally { await fixture.close(); }
+});
+
+test('notification center: one approval at a time over the cards of all months, and an earlier month has none', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  try {
+    for (const width of [320, 390]) for (const lang of ['ko', 'vi']) {
+      const now = [...records(1, 'Linh', 1), ...records(2, 'An', 1)];
+      const past = records(3, 'Bình', 1).map((r) => ({ ...r, month: '2026-11', businessDate: '2026-11-01', checkInAt: '2026-11-01T11:00:00Z', checkOutAt: '2026-11-01T17:45:00Z' }));
+      const items = [...now, ...past].map((r, i) => notification(r, 1000 - i));
+      items[2].href = items[2].href.replace('2026-12', '2026-11');
+      await start(page, { lang, width, path: '/notifications', data: [...now, ...past], items, hold: true });
+      await approveOf(page, 100).waitFor();
+      assert.equal(await page.locator('[data-extra-work-review]').count(), 2);
+      assert.equal(await page.locator('[data-extra-work-approve]').count(), 2);
+      const old = page.locator('[data-extra-work-review]').nth(1);
+      assert.ok((await old.innerText()).includes(`${lang === 'ko' ? '11/1' : '1/11'} · 18:00~00:45`), 'its values without the button');
+      assert.deepEqual(await fits(page), { page: true, wide: [] });
+      await shot(page, `two-months-${lang}-${width}`);
+      // All in one tick, before anything is drawn again.
+      await page.evaluate(() => { for (const id of [100, 200, 100]) document.querySelector(`[data-extra-work-approve="${id}"]`).click(); });
+      await page.waitForFunction(() => window.srv.held.length === 1);
+      assert.equal(await old.getByRole('button', { name: /^Bình/ }).isDisabled(), true, 'the other card waits too');
+      // Leaving the list and coming back while it is on its way does not send it again.
+      await page.locator('nav button').nth(1).click();
+      await page.locator('nav button').nth(0).click();
+      await approveOf(page, 100).waitFor();
+      await approveOf(page, 100).evaluate((node) => { node.disabled = false; node.click(); });
+      await page.waitForTimeout(50);
+      assert.equal((await counts(page)).posts, 1);
+      await page.evaluate(() => { window.srv.hold = false; window.srv.held.shift()(); });
+      await approval(page).getByText(extraWorkDialogText[lang].approved).waitFor();
+      await approveOf(page, 100).waitFor({ state: 'detached' });
+      assert.equal((await counts(page)).posts, 1);
+    }
   } finally { await fixture.close(); }
 });

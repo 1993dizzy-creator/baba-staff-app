@@ -588,7 +588,8 @@ export default function AttendanceUserDetailPage() {
                 {!isLoading && !loadError && loadedScope === scope && <div style={employmentRowStyle}>
                     <span data-employment style={employmentTextStyle}>{user?.hire_date ? `${lang === "vi" ? "Vào làm" : "입사"} ${user.hire_date}` : ""}
                         {terminationDate ? `${user?.hire_date ? " · " : ""}${lang === "vi" ? "Nghỉ việc" : "퇴사"} ${terminationDate} (${lang === "vi" ? "ngày làm cuối" : "마지막 근무일"})` : ""}</span>
-                    {!isSaving && <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentLinkStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"} ›</Link>}
+                    {/* Only for the employee that was really read, not for whatever the address says. */}
+                    {!isSaving && user && Number.isSafeInteger(userId) && Number(user.id) === userId && <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentLinkStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"} ›</Link>}
                 </div>}
             </div>
 

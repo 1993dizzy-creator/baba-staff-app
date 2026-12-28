@@ -30,7 +30,7 @@ import { collectPayrollReviewWork, isCommonPayrollTaxReview, pendingExtraWork, P
 import { payrollReviewLines } from "@/lib/payroll/review-lines";
 import { PayrollReviewList } from "@/components/payroll/PayrollReviewList";
 import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
-import { singleExtraWorkText } from "@/lib/payroll/extra-work-single";
+import { shownExtraWork, singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
@@ -83,6 +83,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   // 화면에 반영하지 않는다(이전 월 응답이 새 월 자료를 덮어쓰지 않도록). 조회에 실패하면 이전 자료는
   // 남겨 두되 "최신 아님" 경고와 다시 조회 버튼을 보여주고, 그동안 급여 지급 조작은 막는다.
   const requestSeqRef=useRef(0);
+  /** 화면에 반영된 마지막 정상 응답의 순번: 더 새 조회가 시작됐거나 실패했으면 requestSeqRef와 다르다. */
+  const shownSeqRef=useRef(0);
   const view = useMemo(() => ({ month }), [month]);
   const activeView = useRef<typeof view | null>(null);
   const currentView = useCallback(() => activeView.current === view && readWorkBannerScope() === scope, [scope, view]);
@@ -135,6 +137,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         throw new Error("PAYROLL_OVERVIEW_READ_FAILED");
       }
       // Same-named employees carry their label on this screen; requests and calculations only use the ID.
+      shownSeqRef.current = seq;
       setOverview({ ...data, employees: data.employees.map(employee => ({ ...employee, name: data.displayNames?.[employee.userId] ?? employee.name })) });
       if (!writes.pending && writes.needsRead) {
         writes.needsRead = false;
@@ -150,7 +153,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   }, [currentView, month, monthWrites, overviewText.loadError]);
   /** The month whose one extra work is being approved from the banner: its last list stays on screen, locked, until it is read again. */
   const [approving, setApproving] = useState<typeof view | null>(null);
-  const approval = useExtraWorkApproval({ lang: l, request: requestWrite, isCurrent: currentView, after: () => refresh() });
+  const approval = useExtraWorkApproval({ lang: l, request: requestWrite, isCurrent: currentView });
   useLayoutEffect(() => {
     activeView.current = view;
     const controller = new AbortController();
@@ -207,6 +210,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     approval.clear();
     setExtraWorkTarget({ view, userId: row.userId, name: reviewName(employee), ids: row.rows.map(({ attendanceRecordId }) => attendanceRecordId) });
   }
+  const approvable = overview?.month === month && overview.monthClosed === false && overview.future === false && (overview.accountingState ?? null) === null;
   const approvingHere = approving === view && approval.busyId !== null;
   const reviewTitle = vi ? "Cần kiểm tra lương" : "급여 검토 필요";
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
@@ -219,15 +223,19 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
     const ownRows = rows.map(({ employee, codes, dates }) => {
       const name = reviewName(employee);
-      // One extra work decided for the first time can be approved here. After the accounting confirmation it takes the window.
-      const work = employee.accounting?.status === "confirmed" ? null : directExtraWork(extraWork?.get(employee.userId)?.rows ?? [], month);
-      const text = work && singleExtraWorkText(work, l);
+      const own = extraWork?.get(employee.userId)?.rows ?? [];
+      const shown = shownExtraWork(own, month);
+      const text = shown && singleExtraWorkText(shown, l);
+      // Approved here only while the month is open and nobody's payment state is in doubt; otherwise the window decides.
+      const work = approvable && monthReview && (!employee.accounting || employee.accounting.status === "unavailable")
+        && (overview?.paymentBatch ? employee.payment?.payment_status === "unpaid" : employee.payment === null) ? directExtraWork(own, month) : null;
       const lines = payrollReviewLines({ userId: employee.userId, month, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)), dates,
         extraWorkCount: extraWork?.get(employee.userId)?.rows.length ?? 0, extraWorkStale: extraWork?.get(employee.userId)?.stale, lang: l });
       return { userId: employee.userId, name, lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork", disabled: approvingHere,
-        ...(target === "extraWork" && work && text ? { label: `${text.when} · ${text.amount}`, shown: [text.when, text.amount],
-          aside: <ExtraWorkApproveButton name={name} work={work} lang={l} busy={approval.busyId === work.attendanceRecordId} disabled={overviewUnreliable || approvingHere}
-            onApprove={() => { if (overviewUnreliable || !currentView()) return; setApproving(view); void approval.approve(name, work); }} /> } : null),
+        ...(target === "extraWork" && text ? { label: `${text.when} · ${text.amount}`, shown: [text.when, text.amount],
+          aside: work && <ExtraWorkApproveButton name={name} work={work} lang={l} busy={approval.busyId === work.attendanceRecordId} disabled={overviewUnreliable || approvingHere}
+            onApprove={() => { setApproving(view); void approval.approve(name, work, { userKey: String(accountId), after: () => refresh(),
+              ready: () => !overviewUnreliable && currentView() && workFreshnessFor(writeKey) === "ready" && shownSeqRef.current === requestSeqRef.current }); }} /> } : null),
         onOpen: target === "extraWork" ? () => openExtraWork(employee) : target === "card" ? () => openEmployeeReview(employee.userId) : undefined })) };
     }).filter(row => row.lines.length > 0);
     const listed = new Set(ownRows.map(row => row.userId));

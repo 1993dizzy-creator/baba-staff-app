@@ -16,6 +16,7 @@ import { notificationDetailText, notificationText } from "@/lib/text/notificatio
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { notificationCardText } from "@/lib/notifications/card";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
+import { ExtraWorkApprovalResult, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
 import {
   isManualCheckType,
@@ -80,6 +81,9 @@ function formatTime(value: string, lang: "ko" | "vi") {
 }
 
 /** One center for every address of this page: the earlier "?view=work" shows the same list. */
+/** The payroll month a notification leads to. */
+const payrollMonthOf = (href: string | null) => /[?&]month=(\d{4}-\d{2})(?:&|$)/.exec(href ?? "")?.[1];
+
 export default function NotificationsPage() {
   return <Container><NotificationCenter /></Container>;
 }
@@ -102,12 +106,16 @@ function NotificationCenter() {
   const userKeyRef = useRef<string | null>(null);
   const itemsRef = useRef<NotificationItem[]>([]);
   useEffect(() => { itemsRef.current = items; }, [items]);
+  /** The last read of the list is complete: false from the moment another one begins, and after one that failed. */
+  const listReadRef = useRef(false);
   const summary = useSyncExternalStore(subscribeNotificationSummary, getNotificationSummary, getServerNotificationSummary);
 
   const [selected, setSelected] = useState<{ userKey: string | null; item: NotificationItem } | null>(null);
   const [extraWorkGroup, setExtraWorkGroup] = useState<ExtraWorkGroup | null>(null);
   const [notice, setNotice] = useState("");
   const extraWork = useExtraWorkReviews(items, summary.tick, lang);
+  const approval = useExtraWorkApproval({ lang });
+  const clearApproval = approval.clear;
   // 11-B2: the open extra-work notifications of one payroll month (their link) share one card, at the newest one's place.
   const extraWorkGroups = useMemo(() => {
     const groups = new Map<string, NotificationItem[]>();
@@ -122,6 +130,7 @@ function NotificationCenter() {
 
   /** Starts a new read; any older read (and its late answer) is discarded. */
   const begin = useCallback(() => {
+    listReadRef.current = false;
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -134,6 +143,7 @@ function NotificationCenter() {
 
   /** Denied (logged out / permission changed): never keep showing earlier notifications. */
   const deny = useCallback(() => {
+    clearApproval();
     setSelected(null);
     setExtraWorkGroup(null);
     setItems([]);
@@ -141,7 +151,7 @@ function NotificationCenter() {
     setRefreshing(false);
     setActionError("");
     setState("denied");
-  }, []);
+  }, [clearApproval]);
 
   const loadFirst = useCallback(async (nextFilter: NotificationFilter) => {
     const { signal, current } = begin();
@@ -155,6 +165,7 @@ function NotificationCenter() {
       else { setItems([]); setState(result.kind === "unavailable" ? "unavailable" : "error"); }
       return;
     }
+    listReadRef.current = true;
     setItems(result.items);
     setNextBeforeId(result.nextBeforeId);
     setState("ready");
@@ -183,6 +194,7 @@ function NotificationCenter() {
     if (outcome.kind === "denied") return deny();
     if (outcome.kind === "unavailable") { setItems([]); setState("unavailable"); return; }
     if (outcome.kind === "error") { setActionError(t.refreshFailed); return; }
+    listReadRef.current = true;
     setItems(collected);
     setNextBeforeId(cursor);
     setState("ready");
@@ -199,14 +211,14 @@ function NotificationCenter() {
   useEffect(() => {
     if (summary.tick === lastTickRef.current) return;
     lastTickRef.current = summary.tick;
-    if (summary.userKey !== userKeyRef.current) { setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); return; }
+    if (summary.userKey !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); return; }
     void reloadLoaded(filter);
-  }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded]);
+  }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded, clearApproval]);
 
   useEffect(() => {
     // Another user on this device: never show the previous user's list.
     const onUser = () => {
-      if (readCachedUserKey() !== userKeyRef.current) { setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); }
+      if (readCachedUserKey() !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); }
     };
     window.addEventListener("baba_user_updated", onUser);
     window.addEventListener("storage", onUser);
@@ -215,18 +227,22 @@ function NotificationCenter() {
       window.removeEventListener("storage", onUser);
       controllerRef.current?.abort();
     };
-  }, [filter, loadFirst]);
+  }, [filter, loadFirst, clearApproval]);
 
   async function loadMore() {
     if (!nextBeforeId || loadingMore) return;
     setLoadingMore(true);
+    const complete = listReadRef.current;
     const { signal, current } = begin();
     let result: PageResult;
     try { result = await fetchPage(filter, nextBeforeId, signal); } catch { result = { kind: "error" }; }
     setLoadingMore(false);
     if (!current()) return;
     if (result.kind === "denied") return deny();
+    // One more page says nothing about the pages before it: a refresh of those that failed stays failed.
+    listReadRef.current = complete;
     if (result.kind !== "ok") { setActionError(t.error); return; }
+    if (complete) setActionError("");
     const loaded = result;
     setItems((existing) => {
       const seen = new Set(existing.map((item) => item.id));
@@ -284,6 +300,9 @@ function NotificationCenter() {
     setExtraWorkGroup(null);
     extraWork.settle(savedIds.flatMap((id) => extraWorkGroup?.events.get(id) ?? []), unsettled);
   }
+  /** Asked at the click, before anything is sent: same account, the same open notification, and a list that is neither being read nor broken off. */
+  const canApprove = (eventId: number, attendanceRecordId: number) => listReadRef.current && !extraWorkGroup && readCachedUserKey() === userKeyRef.current
+    && itemsRef.current.some((item) => item.id === eventId && extraWorkSubject(item) === attendanceRecordId);
   /** Its own notification is still open on the list as last read: otherwise it ended or cannot be confirmed. */
   const extraWorkOpen = (id: number) => state === "ready" && items.some((item) => item.id === extraWorkGroup?.events.get(id) && extraWorkSubject(item) === id);
 
@@ -321,7 +340,7 @@ function NotificationCenter() {
             key={value}
             type="button"
             aria-pressed={filter === value}
-            onClick={() => { setNotice(""); setFilter(value); }}
+            onClick={() => { setNotice(""); approval.clear(); setFilter(value); }}
             style={{ ...styles.filter, ...(filter === value ? styles.filterActive : null) }}
           >
             {t.tabs[value]}
@@ -331,6 +350,8 @@ function NotificationCenter() {
 
       {notice ? <p role="status" style={styles.notice}>{notice}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
+
+      {approval.result && ![...extraWorkGroups.keys()].some((href) => payrollMonthOf(href) === approval.result?.month) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
 
       {state === "loading" ? <LoadingState label={t.loading} variant="page" /> : null}
       {state === "unavailable" ? <p style={styles.status}>{t.notInstalled}</p> : null}
@@ -355,7 +376,7 @@ function NotificationCenter() {
             if (extraWorkItems && extraWorkItems[0].id !== item.id) return null;
             // The whole card is the button's target. The extra-work card has its own rows.
             const openCard = extraWorkItems || !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
-            const month = extraWorkItems ? /[?&]month=(\d{4}-\d{2})(?:&|$)/.exec(item.href ?? "")?.[1] : undefined;
+            const month = extraWorkItems ? payrollMonthOf(item.href) : undefined;
             const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].reason(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
@@ -388,7 +409,8 @@ function NotificationCenter() {
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
-                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} lang={lang} more={nextBeforeId !== null} fresh={state === "ready"} state={extraWork} onOpen={setExtraWorkGroup} /> : null}
+                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} month={month} lang={lang} more={nextBeforeId !== null}
+                  failed={actionError !== ""} reading={refreshing || loadingMore} state={extraWork} approval={approval} isReady={canApprove} onOpen={setExtraWorkGroup} /> : null}
               </li>
             );
           })}
@@ -396,7 +418,7 @@ function NotificationCenter() {
       ) : null}
 
       {state === "ready" && nextBeforeId ? (
-        <button type="button" style={styles.moreButton} disabled={loadingMore} onClick={loadMore}>
+        <button type="button" style={styles.moreButton} disabled={loadingMore || refreshing} onClick={loadMore}>
           {loadingMore ? t.loading : t.loadMore}
         </button>
       ) : null}

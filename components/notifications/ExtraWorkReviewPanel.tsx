@@ -2,9 +2,9 @@
 
 import type { CSSProperties } from "react";
 import { useDirectReviews, type ReviewSource } from "@/components/notifications/AttendanceReviewPanel";
-import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
+import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, type useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { ExtraWorkEmployeeList } from "@/components/payroll/ExtraWorkEmployeeList";
-import { singleExtraWorkText } from "@/lib/payroll/extra-work-single";
+import { shownExtraWork, singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 import { notificationCardText } from "@/lib/notifications/card";
 import { readCachedUserKey } from "@/lib/notifications/client";
 import { extraWorkSubject, readExtraWorkReviews, type ExtraWorkReview, type ExtraWorkReviews } from "@/lib/notifications/extra-work-review";
@@ -26,21 +26,20 @@ export type ExtraWorkGroup = { key: string; userId: number; month: string; name:
  * records of these notifications are offered, never the employee's other extra work. The page owns the window, so a
  * list refresh meanwhile cannot take it away.
  */
-export function ExtraWorkReviewPanel({ items, lang, more, fresh, state, onOpen }: {
-  items: readonly NotificationItem[]; lang: Lang; /** Older notifications are not loaded yet. */ more: boolean; /** The list itself was read without a failure. */ fresh: boolean;
-  state: ReturnType<typeof useExtraWorkReviews>; onOpen: (group: ExtraWorkGroup) => void;
+export function ExtraWorkReviewPanel({ items, month, lang, more, failed, reading, state, approval, isReady, onOpen }: {
+  items: readonly NotificationItem[]; /** The payroll month these notifications lead to. */ month: string | undefined; lang: Lang; /** Older notifications are not loaded yet. */ more: boolean; /** Its last read failed. */ failed: boolean; /** It is being read again. */ reading: boolean;
+  state: ReturnType<typeof useExtraWorkReviews>; /** One for all months on screen. */ approval: ReturnType<typeof useExtraWorkApproval>;
+  /** At the click: this very notification is still open on a list without a gap. */ isReady: (eventId: number, attendanceRecordId: number) => boolean;
+  onOpen: (group: ExtraWorkGroup) => void;
 }) {
   const t = extraWorkDialogText[lang];
-  const approval = useExtraWorkApproval({ lang, after: ({ attendanceRecordId }, { kind }) => {
-    const event = [...groups.values()].flatMap((group) => group.events.get(attendanceRecordId) ?? []);
-    state.settle(kind === "saved" ? event : [], kind !== "saved");
-  } });
   const read = state.loaded?.userKey === readCachedUserKey() ? state.loaded : null;
   const loaded = read?.reviews ?? null;
   const groups = new Map<string, ExtraWorkGroup>();
   const nothing: NotificationItem[] = [];
   const unread: NotificationItem[] = [];
   const seen = new Set<number>();
+  let missing = false;
   for (const item of items) {
     const subject = extraWorkSubject(item);
     if (subject === null || seen.has(subject) || state.savedIds.has(item.id)) continue;
@@ -49,6 +48,7 @@ export function ExtraWorkReviewPanel({ items, lang, more, fresh, state, onOpen }
     // with older values or as "nothing to do".
     if (!read || !loaded || !loaded.asked.has(subject) || !read.items.has(item.id)) { unread.push(item); continue; }
     const review = loaded.reviews.get(subject);
+    if (!review) missing = true;
     if (!review || (review.status !== "review_required" && review.status !== "stale")) { nothing.push(item); continue; }
     const key = `${review.userId}:${review.month}`;
     const group: ExtraWorkGroup = groups.get(key) ?? { key, userId: review.userId, month: review.month, name: review.name, reviews: [], events: new Map() };
@@ -56,15 +56,19 @@ export function ExtraWorkReviewPanel({ items, lang, more, fresh, state, onOpen }
     group.events.set(subject, item.id);
     groups.set(key, group);
   }
-  const locked = state.loading || !fresh || approval.busyId !== null;
-  const rows = [...groups.values()].map(({ key, name, month, reviews }) => {
+  // A gap anywhere (older notifications, a record not read or not answered, a failed read) may hide more work of the same employee.
+  const complete = !failed && !more && !missing && unread.length === 0;
+  const locked = reading || state.loading || approval.busyId !== null;
+  const rows = [...groups.values()].map(({ key, name, month: payrollMonth, reviews, events }) => {
     const stale = reviews.filter((review) => review.status === "stale").length;
-    // Older notifications of this month are not loaded yet: this employee may have more than the one shown.
-    const work = more ? null : directExtraWork(reviews, month);
-    const text = work && singleExtraWorkText(work, lang);
-    return { key, name, stale, pending: reviews.length - stale, single: work && text && { lines: [text.when, text.amount],
-      approve: <ExtraWorkApproveButton name={name} work={work} lang={lang} busy={approval.busyId === work.attendanceRecordId} disabled={locked}
-        onApprove={() => void approval.approve(name, work)} /> } };
+    const shown = shownExtraWork(reviews, payrollMonth);
+    const text = shown && singleExtraWorkText(shown, lang);
+    const work = complete && payrollMonth === month ? directExtraWork(reviews, payrollMonth) : null;
+    const event = work && events.get(work.attendanceRecordId);
+    return { key, name, stale, pending: reviews.length - stale, single: text && { lines: [text.when, text.amount],
+      approve: work && event && <ExtraWorkApproveButton name={name} work={work} lang={lang} busy={approval.busyId === work.attendanceRecordId} disabled={locked}
+        onApprove={() => void approval.approve(name, work, { userKey: read?.userKey ?? null, ready: () => isReady(event, work.attendanceRecordId),
+          after: ({ kind }) => state.settle(kind === "saved" ? [event] : [], kind !== "saved") })} /> } };
   }).sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
   // The stored text of these notifications (employee and date) stays readable.
   const lines = (list: NotificationItem[]) => <ul style={styles.lines}>{list.map((item) =>
@@ -73,7 +77,7 @@ export function ExtraWorkReviewPanel({ items, lang, more, fresh, state, onOpen }
   return <div data-extra-work-review style={styles.panel} aria-busy={state.loading}>
     {rows.length > 0 ? <ExtraWorkEmployeeList rows={rows} lang={lang} disabled={state.loading || approval.busyId !== null}
       onOpen={(key) => { const group = groups.get(key); if (group) onOpen(group); }} /> : null}
-    <ExtraWorkApprovalResult result={approval.result} />
+    <ExtraWorkApprovalResult result={approval.result?.month === month ? approval.result : null} />
     {unread.length > 0 ? <>
       <div style={styles.failed}>
         <span role="status" style={styles.note}>{state.loading || !state.loaded ? t.loading : t.loadFailed}</span>
