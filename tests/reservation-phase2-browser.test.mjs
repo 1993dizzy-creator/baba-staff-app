@@ -399,7 +399,7 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
           await inquiryCard.click();
           const review = page.getByRole('dialog', { name: copy.inboxId, exact: true });
           await review.getByText(copy.inboxNeedsReview, { exact: true }).waitFor();
-          assert.equal(await review.getByRole('button', { name: copy.create, exact: true }).count(), 0);
+          await review.getByRole('button', { name: copy.create, exact: true }).waitFor();
           await review.getByRole('button', { name: copy.close, exact: true }).click();
           let fallbackMode = 'old';
           await page.route('**/api/tables/reservations/inbox?*', async route => {
@@ -423,6 +423,56 @@ test('reservation browser → signed API → isolated DB: KO/VI, responsive UI, 
         }
         await page.close();
       }
+    });
+    await t.test('Inbox manual eligibility for abbreviated and incomplete messages', async () => {
+      const abbreviated = `예약자: 약식고객, ${today} 20:00, 2명`;
+      const incomplete = '예약자: 확인고객, 3명';
+      const samples = [
+        { text: abbreviated, name: '약식고객', date: today, time: '20:00', party: '2' },
+        { text: incomplete, name: '확인고객', date: '', time: '', party: '3' },
+        { text: '예약 변경: 오후 8시로' },
+        { text: '예약 취소: 기존 예약' },
+        { text: abbreviated, duplicate: true },
+      ];
+      for (const [index, sample] of samples.entries()) {
+        const entry = { message_id: `manual-eligibility-${index}`, message_text: sample.text };
+        sample.id = (await ingest(db, entry)).inboxId;
+        if (sample.duplicate) await ingest(db, entry);
+      }
+      const page = await session('ko', 'leader', 390), copy = reservationText.ko;
+      const writes = [];
+      page.on('request', request => {
+        if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/tables/reservations') writes.push(request);
+      });
+      await page.getByRole('button', { name: copy.inbox, exact: true }).click();
+      for (const sample of samples) {
+        const row = page.getByRole('button', { name: new RegExp(`#${sample.id}(?!\\d)`) });
+        await row.getByText(copy.inboxNeedsReview, { exact: true }).waitFor();
+        await row.click();
+        const dialog = page.getByRole('dialog', { name: copy.inboxId, exact: true });
+        await dialog.getByText(sample.text, { exact: true }).waitFor();
+        if (sample.name) {
+          assert.equal(await dialog.getByLabel(copy.name, { exact: true }).inputValue(), sample.name);
+          assert.equal(await dialog.getByLabel(copy.visitDay, { exact: true }).inputValue(), sample.date);
+          assert.equal(await dialog.getByLabel(copy.time, { exact: true }).inputValue(), sample.time);
+          assert.equal(await dialog.getByLabel(copy.party, { exact: true }).inputValue(), sample.party);
+          await dialog.getByRole('button', { name: copy.create, exact: true }).waitFor();
+          if (!sample.date) {
+            await dialog.getByText(copy.inboxCandidateMissing, { exact: true }).waitFor();
+            await dialog.getByLabel(copy.visitDay, { exact: true }).fill(today);
+            await dialog.getByLabel(copy.time, { exact: true }).fill('20:30');
+          }
+        } else {
+          assert.equal(await dialog.getByRole('button', { name: copy.create, exact: true }).count(), 0);
+        }
+        await dialog.getByRole('button', { name: copy.close, exact: true }).click();
+      }
+      await page.getByRole('button', { name: new RegExp(`#${quarantined.inboxId}(?!\\d)`) }).click();
+      const quarantinedDialog = page.getByRole('dialog', { name: copy.inboxId, exact: true });
+      await quarantinedDialog.getByText(copy.inboxStates.quarantined, { exact: true }).waitFor();
+      assert.equal(await quarantinedDialog.getByRole('button', { name: copy.create, exact: true }).count(), 0);
+      assert.equal(writes.length, 0);
+      await page.close();
     });
     await t.test('reservation tabs show one table spinner until their pending list is ready', async () => {
       for (const lang of ['ko','vi']) {

@@ -333,7 +333,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
             {actor ? <> · {actor}</> : null} · {stamp(e.createdAt, lang)}</li>;
         })}</ol> : <p className={styles.inboxMetadata}>{t.noHistory}</p>}
       </details> : null}
-      {canRegister && analysis?.intent === "new" && candidate && "fields" in candidate ? <section className={styles.section} hidden={dismissing}>
+      {canRegister && candidate && "fields" in candidate ? <section className={styles.section} hidden={dismissing}>
         <h3>{t.inboxCandidate}</h3>
         <p className={styles.inboxMetadata}>{Object.values(candidate.fields).some(value => value === null)
           ? t.inboxCandidateMissing : t.inboxCandidateVerify}</p>
