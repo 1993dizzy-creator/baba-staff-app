@@ -27,6 +27,13 @@ export function ingredientPart(code: string | null): "kitchen" | "bar" | "hall" 
   return part !== "etc" ? part : ["P", "Y", "Z"].includes(category) ? "bar" : "hall";
 }
 
-// "[A1] Name" next to the code A1 is "Name". Another prefix, such as "[P1(Cốc)]", says more than the code and stays.
-export const menuTitle = (menu: { code: string | null; name: string }) =>
-  (menu.code && menu.name.startsWith(`[${menu.code}]`) && menu.name.slice(menu.code.length + 2).trim()) || menu.name;
+// The name shown next to the code, without what every menu of a group repeats: "[R1] Rượu pha chế/ MARY PICKFORD"
+// is "MARY PICKFORD". What the brackets add to the code stays: "[P1(Cốc)] rượu" next to P1-1 is "(Cốc) rượu".
+// Only these exact openings are dropped, and only while a name of its own is left; otherwise the POS name is shown.
+const GENERIC = /^(?:rượu|đồ uống) pha chế(?=[\s/])[\s/]*(?=[\p{L}\p{N}])/iu;
+export function menuTitle({ code, name }: { code: string | null; name: string }): string {
+  const text = name.normalize("NFC").replace(/\s+/g, " ").trim();
+  const [prefix, inner, note = ""] = /^\[([^\]()]+)(\([^\]()]+\))?\]/.exec(text) ?? [""];
+  const own = code && (inner === code || code.startsWith(`${inner}-`)) ? text.slice(prefix.length).trim() : text;
+  return own ? [note && own !== text ? note : "", own.replace(GENERIC, "")].filter(Boolean).join(" ") : name;
+}
