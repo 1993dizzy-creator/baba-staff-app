@@ -5,6 +5,8 @@ import { KEEPING_LIST_LIMIT, KEEPING_LIST_MAX_LIMIT, KEEPING_MIN_EXPIRY_DATE, is
 import { isBarZoneCode } from "@/lib/bar/zone-map";
 import { cleanDate, cleanPercent, cleanText, keepingImageDiagnostic, keepingInventoryNames, removeKeepingFiles, resolveKeepingLiquor, signedUrl, uploadKeepingFiles, validKeepingZone } from "@/lib/bar/keeping-server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { KEEPING_NOTIFICATION_TYPE } from "@/lib/notifications/types";
+import { scheduleWorkSubject } from "@/lib/notifications/work";
 
 export async function GET(request: NextRequest) {
   const startedAt = performance.now();
@@ -56,7 +58,7 @@ export async function POST(request: NextRequest) {
     if(error){console.error("[KEEPING_CREATE_STAGE]",{stage:"rpc_error",code:error.code,message:error.message});throw error;}
     const status=typeof data?.status==="string"?data.status:"unknown";
     if(status!=="ok"){console.warn("[KEEPING_CREATE_STAGE]",{stage:"rpc_non_ok",status});await removeKeepingFiles([paths.imagePath,paths.thumbnailPath],"KEEPING_CREATE_COMPENSATION");paths=null;return createBad(rpcResponseCode(status));}
-    paths=null;console.info("[KEEPING_CREATE_STAGE]",{stage:"success",keepingId:Number(data.id),device:parsed.device});return NextResponse.json({ok:true,id:Number(data.id),version:data.version},{status:201});
+    paths=null;console.info("[KEEPING_CREATE_STAGE]",{stage:"success",keepingId:Number(data.id),device:parsed.device});scheduleWorkSubject(KEEPING_NOTIFICATION_TYPE,Number(data.id));return NextResponse.json({ok:true,id:Number(data.id),version:data.version},{status:201});
   }catch(error){if(paths)await removeKeepingFiles([paths.imagePath,paths.thumbnailPath],"KEEPING_CREATE_COMPENSATION");console.error("[KEEPING_CREATE_ERROR]",{stage,code:typeof error==="object"&&error&&"code"in error?String(error.code):null,message:error instanceof Error?error.message:"Unknown error"});return NextResponse.json({ok:false,error:"Failed to create keeping",code:"KEEPING_CREATE_FAILED"},{status:500});}
 }
 function bad(error:string){return NextResponse.json({ok:false,error,code:"INVALID_INPUT"},{status:400});}

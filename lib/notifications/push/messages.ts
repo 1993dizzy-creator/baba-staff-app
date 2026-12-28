@@ -64,6 +64,15 @@ const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name
     ko: { name: "추가근무 검토", body: "승인 또는 거절이 필요한 추가근무가 있습니다." },
     vi: { name: "Duyệt làm thêm giờ", body: "Có giờ làm thêm cần duyệt hoặc từ chối." },
   },
+  // Never the customer, the product or the date.
+  "bar.keeping_expiry": {
+    ko: { name: "BAR 키핑 만료", body: "만료일 확인이 필요한 키핑이 있습니다." },
+    vi: { name: "Hạn lưu giữ tại BAR", body: "Có hồ sơ lưu giữ cần kiểm tra hạn." },
+  },
+  "system.holiday_unprepared": {
+    ko: { name: "공휴일 미준비", body: "저장되지 않은 BABA 공휴일을 준비해 주세요." },
+    vi: { name: "Chưa chuẩn bị ngày lễ", body: "Vui lòng chuẩn bị ngày lễ BABA chưa được lưu." },
+  },
 };
 
 /** 10E-UI: read and confirmed in the center itself (MANUAL_CHECK_TYPES), never on a ledger or stock screen. */

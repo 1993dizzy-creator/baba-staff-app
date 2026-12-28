@@ -4,6 +4,8 @@ import { getBarServerActor } from "@/lib/bar/server-auth";
 import { cleanId, KEEPING_SELECT, mapKeeping, removeKeepingFiles } from "@/lib/bar/keeping-server";
 import { barZones } from "@/lib/bar/zone-map";
 import { supabaseServer } from "@/lib/supabase/server";
+import { KEEPING_NOTIFICATION_TYPE } from "@/lib/notifications/types";
+import { scheduleWorkSubject } from "@/lib/notifications/work";
 type Context={params:Promise<{id:string}>};
 
 export async function GET(request:NextRequest,context:Context){
@@ -29,6 +31,7 @@ export async function DELETE(request:NextRequest,context:Context){
     if(data?.status==="forbidden")return NextResponse.json({ok:false,error:"Forbidden"},{status:403});
     if(data?.status==="invalid_state")return NextResponse.json({ok:false,error:"This keeping cannot be deleted in its current state",code:"INVALID_STATE"},{status:409});
     if(data?.status!=="ok")throw new Error("Unexpected delete keeping status");
+    scheduleWorkSubject(KEEPING_NOTIFICATION_TYPE,id);
     const cleanup=await removeKeepingFiles([data.old_image_path,data.old_thumbnail_path],"KEEPING_DELETE_STORAGE_CLEANUP");
     if(!cleanup.succeeded)console.warn("[KEEPING_DELETE_STORAGE_CLEANUP_WARNING]",{keepingId:id,attempted:cleanup.attempted});
     return NextResponse.json({ok:true,id,zoneCode:data.zone_code,storageCleanupSucceeded:cleanup.succeeded});

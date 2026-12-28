@@ -120,6 +120,7 @@ test("actual routes count and filter PostgreSQL dates beyond a page and preserve
         ? { response: Response.json({ ok: false }, { status: authFailure }) }
         : { actor, response: null } },
       "@/lib/supabase/server": { supabaseServer },
+      "@/lib/notifications/types": {}, "@/lib/notifications/work": {},
       "@/lib/bar/zone-map": { isBarZoneCode: value => ["A1", "B1"].includes(value) },
       "@/lib/bar/keeping-server": { keepingInventoryNames: async () => new Map(), signedUrl: async () => { signs++; return null; } },
     };

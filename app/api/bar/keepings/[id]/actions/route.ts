@@ -4,6 +4,8 @@ import { getBarServerActor } from "@/lib/bar/server-auth";
 import { isKeepingCloseReason } from "@/lib/bar/keeping";
 import { cleanDate,cleanDateTime,cleanId,cleanPercent,cleanText,cleanVersion,removeKeepingFiles,resolveKeepingLiquor,uploadKeepingFiles,validKeepingZone } from "@/lib/bar/keeping-server";
 import { supabaseServer } from "@/lib/supabase/server";
+import { KEEPING_NOTIFICATION_TYPE } from "@/lib/notifications/types";
+import { scheduleWorkSubject } from "@/lib/notifications/work";
 import { KEEPING_REACTIVATE_RPC, parseReactivateActionForm } from "@/lib/bar/keeping-reactivate-request";
 type Context={params:Promise<{id:string}>};
 const ACTIONS=new Set(["update","update_with_move","use","correct_remaining","move","replace_photo","close","reactivate"]);
@@ -29,7 +31,10 @@ export async function POST(request:NextRequest,context:Context){
     if(action==="replace_photo"&&!uploaded)return bad("Photo is required");
     const rpc=action==="update_with_move"?"bar_update_and_move_keeping":mutationRpc;const {data,error}=await supabaseServer.rpc(rpc,{p_id:id,p_expected_version:version,...(action==="update_with_move"?{p_update_payload:payload.update,p_move_payload:payload.move}:{p_action:action,p_payload:payload}),p_actor_user_id:actor.id});if(error)throw error;
     if(data?.status!=="ok"){if(uploaded)await removeKeepingFiles([uploaded.imagePath,uploaded.thumbnailPath],"KEEPING_ACTION_COMPENSATION");if(data?.status==="conflict")return NextResponse.json({ok:false,error:"Another user updated this keeping",code:"VERSION_CONFLICT",version:data.version},{status:409});if(["invalid_state","same_zone"].includes(data?.status))return conflict("Invalid keeping state");return bad("Invalid action data");}
-    uploaded=null;if(payload.image_path)await removeKeepingFiles([data.old_image_path,data.old_thumbnail_path],"KEEPING_OLD_PHOTO_CLEANUP");return NextResponse.json({ok:true,version:data.version});
+    uploaded=null;if(payload.image_path)await removeKeepingFiles([data.old_image_path,data.old_thumbnail_path],"KEEPING_OLD_PHOTO_CLEANUP");
+    // Only what can change the expiry work: the date, the product or the status.
+    if(action==="update"||action==="update_with_move"||action==="close"||action==="reactivate"||payload.finish===true)scheduleWorkSubject(KEEPING_NOTIFICATION_TYPE,id);
+    return NextResponse.json({ok:true,version:data.version});
   }catch(error){if(uploaded)await removeKeepingFiles([uploaded.imagePath,uploaded.thumbnailPath],"KEEPING_ACTION_COMPENSATION");console.error("[KEEPING_ACTION_ERROR]",error);return NextResponse.json({ok:false,error:"Failed to update keeping"},{status:500});}}
 
 async function validate(action:string,raw:Record<string,unknown>,currentZone:string,allowClosed:boolean):Promise<Record<string,unknown>|null>{

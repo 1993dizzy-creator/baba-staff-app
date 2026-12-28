@@ -2,7 +2,7 @@ import "server-only";
 import { after } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
-import { EXTRA_WORK_NOTIFICATION_TYPE, isWorkNotification } from "./types.ts";
+import { EXTRA_WORK_NOTIFICATION_TYPE, isWorkNotification, type HOLIDAY_NOTIFICATION_TYPE, type KEEPING_NOTIFICATION_TYPE } from "./types.ts";
 
 // BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL/-REFINE): bounded synchronization of the DB-decided work types
 // (20261221150929, 20261222083500, 20261223110500). Only existing paths run it, after their own response: the existing POS / reserve
@@ -205,6 +205,36 @@ export async function syncWorkSubject(type: (typeof WORK_GROUPS)["attendance" | 
     console.warn("[WORK_NOTIFICATION_SUBJECT]", { name: (caught as Error)?.name });
     return false;
   }
+}
+
+/** A DB before 20261228134928 does not know the daily types and is not asked again for a while. */
+let dailyMissingUntil = 0;
+/**
+ * The one keeping or holiday year a successful write just changed, decided after the response (one RPC, no sweep).
+ * Between two daily scans this is what closes or opens the event at once; if it fails, the mark the write left in its
+ * own transaction is decided by the next cron. Never delays or fails the write.
+ */
+export function scheduleWorkSubject(type: typeof KEEPING_NOTIFICATION_TYPE | typeof HOLIDAY_NOTIFICATION_TYPE, subject: number) {
+  const startedAt = Date.now();
+  if (!isId(subject) || startedAt < missingUntil || startedAt < dailyMissingUntil) return;
+  const remaining = () => startedAt + WORK_SYNC_LIMITS.writeTotalMs - Date.now();
+  try {
+    after(async () => {
+      try {
+        const { data, error } = await supabaseServer.rpc("notification_work_sync_v1", { p_type: type, p_subject: subject })
+          .abortSignal(AbortSignal.timeout(WORK_SYNC_LIMITS.syncTimeoutMs));
+        if (data?.status === "invalid_input" || MISSING.has(error?.code ?? "")) dailyMissingUntil = Date.now() + WORK_SYNC_LIMITS.missingBackoffMs;
+        if (error) { console.warn("[WORK_NOTIFICATION_SUBJECT]", { code: error.code }); return; }
+        const tally: Tally = { checked: 0, created: 0, resolved: 0, busy: 0, retry: 0, createdIds: [] };
+        count(tally, data);
+        for (const notificationId of tally.createdIds) {
+          if (remaining() >= PUSH_LIMITS.roundWorstMs) await dispatchPushDeliveries({ notificationId, singleRound: true });
+        }
+      } catch (caught) {
+        console.warn("[WORK_NOTIFICATION_SUBJECT]", { name: (caught as Error)?.name });
+      }
+    });
+  } catch { /* outside a request scope: the mark of the write stays for the next cron */ }
 }
 
 async function releaseGroup(types: readonly string[], lease: string, remaining: () => number): Promise<boolean> {

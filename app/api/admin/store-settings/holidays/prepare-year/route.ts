@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { HOLIDAY_NOTIFICATION_TYPE } from "@/lib/notifications/types";
+import { scheduleWorkSubject } from "@/lib/notifications/work";
 import { canMutateStoreSettings, getStoreSettingsActor } from "@/lib/store-settings/server";
 import { prepareHolidayCalendar, prepareHolidayManifest, saveBabaHolidaySelection } from "@/lib/store-settings/holidays-server";
 import { buildHolidayManifest, FIRST_EXPLICIT_HOLIDAY_YEAR, parseBabaHolidaySelection } from "@/lib/store-settings/holidays-data";
@@ -37,7 +39,10 @@ export async function POST(request: Request) {
         && Object.keys(body).every(key => keys.includes(key)) ? parseBabaHolidaySelection(year, body) : null;
       if (!selection) return NextResponse.json({ ok: false, code: "INVALID_PREPARE_REQUEST" }, { status: 400 });
       const status = await saveBabaHolidaySelection(year, selection, null, auth.actor.id, true);
-      if (status === "ok") return NextResponse.json({ ok: true, year }, { headers: { "Cache-Control": "no-store" } });
+      if (status === "ok") {
+        scheduleWorkSubject(HOLIDAY_NOTIFICATION_TYPE, year);
+        return NextResponse.json({ ok: true, year }, { headers: { "Cache-Control": "no-store" } });
+      }
       return NextResponse.json({ ok: false, code: status.toUpperCase() }, {
         status: status === "schema_unavailable" ? 503 : status === "year_already_exists" ? 409 : status === "forbidden" ? 403 : 400,
       });
@@ -78,6 +83,7 @@ export async function POST(request: Request) {
           : status === "year_already_exists" ? 409 : 400;
         return NextResponse.json({ ok: false, code: awaitingMigration ? "SCHEMA_UNAVAILABLE" : status.toUpperCase() }, { status: code });
       }
+      scheduleWorkSubject(HOLIDAY_NOTIFICATION_TYPE, year);
       return NextResponse.json({ ok: true, year }, { headers: { "Cache-Control": "no-store" } });
     }
 
@@ -112,6 +118,7 @@ export async function POST(request: Request) {
       );
     }
 
+    scheduleWorkSubject(HOLIDAY_NOTIFICATION_TYPE, year);
     return NextResponse.json(
       { ok: true, year: result.year },
       { headers: { "Cache-Control": "no-store" } }

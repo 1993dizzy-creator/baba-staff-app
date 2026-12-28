@@ -496,7 +496,10 @@ test("2027 prepare route uses only v2 and waits for the DB release safely", asyn
   const calls = [];
   let result = "generation_held";
   const actor = { id: 1, role: "owner" };
+  const scheduled = [];
   const route = load("app/api/admin/store-settings/holidays/prepare-year/route.ts", {
+    "@/lib/notifications/types": { HOLIDAY_NOTIFICATION_TYPE: "system.holiday_unprepared" },
+    "@/lib/notifications/work": { scheduleWorkSubject: (...args) => scheduled.push(args) },
     "next/server": { NextResponse: { json: Response.json } },
     "@/lib/store-settings/server": { getStoreSettingsActor: async () => ({ actor }),
       canMutateStoreSettings: value => value.role === "owner" },
@@ -536,6 +539,7 @@ test("2027 prepare route uses only v2 and waits for the DB release safely", asyn
   assert.deepEqual(calls[3], [2027, manifest, 1, selected]);
   result = "ok";
   assert.equal((await route.POST(withPremium(selected))).status, 200);
+  assert.deepEqual(scheduled, Array.from({ length: 2 }, () => ["system.holiday_unprepared", 2027]), "a saved year only");
 });
 
 test("official review route validates source, dates and role before calling the transactional RPC", async () => {
@@ -665,7 +669,8 @@ test("BABA selection survives official review, reload and the attendance and pay
           },
         } },
       });
-      const endpoints = { ...common, "@/lib/store-settings/holidays-server": adapter };
+      const endpoints = { ...common, "@/lib/store-settings/holidays-server": adapter,
+        "@/lib/notifications/types": {}, "@/lib/notifications/work": { scheduleWorkSubject() {} } };
       const prepare = load("app/api/admin/store-settings/holidays/prepare-year/route.ts", endpoints).POST;
       const review = load("app/api/admin/store-settings/holidays/review/route.ts", endpoints).POST;
       const { GET: read, POST: toggle } = load("app/api/admin/store-settings/holidays/route.ts", endpoints);

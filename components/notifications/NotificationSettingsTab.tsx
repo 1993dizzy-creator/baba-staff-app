@@ -40,7 +40,7 @@ const TYPE_ICONS: Record<string, string> = {
   "attendance.leave_request_pending": "🗓️",
   "inventory.pos_deduction_pending": "📦",
 };
-const DOMAIN_ICONS: Record<string, string> = { attendance: "🗓️", inventory: "📦", payroll: "💵", ledger: "📒", pos: "🧾" };
+const DOMAIN_ICONS: Record<string, string> = { attendance: "🗓️", inventory: "📦", payroll: "💵", ledger: "📒", pos: "🧾", bar: "🍸", system: "🏪" };
 const typeIcon = (code: string) => TYPE_ICONS[code] ?? DOMAIN_ICONS[code.split(".")[0]] ?? "🔔";
 // 04A fixed business areas (store-wide switch first).
 const AREA_ICONS: Record<string, string> = {
