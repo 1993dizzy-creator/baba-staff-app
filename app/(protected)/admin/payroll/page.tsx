@@ -20,7 +20,6 @@ import { formatVnd } from "@/lib/payroll/payroll-page-money";
 import { sortPayrollEmployeesByHeaderAmount } from "@/lib/payroll/payroll-page-display";
 import type { PayrollOverviewEmployee } from "@/lib/payroll/overview";
 import type { PayrollOverviewProjectedSummary } from "@/lib/payroll/overview-projection";
-import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { payrollCostTableText, payrollOverviewText } from "@/lib/text/payroll-overview";
 import { attendanceText } from "@/lib/text";
 import { PayrollDashboardFilters, PayrollDashboardSummary } from "@/components/payroll/PayrollDashboardSummary";
@@ -209,11 +208,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       return [{ employee, ids: [...candidates.keys()], pending: candidates.size - stale, stale }];
     });
   }, [overview, overviewUnreliable]);
-  const extraWorkPending = extraWorkReviews.reduce((total, row) => total + row.pending, 0);
-  const extraWorkStale = extraWorkReviews.reduce((total, row) => total + row.stale, 0);
-  const extraWorkCounts = extraWorkDialogText[lang];
-  const extraWorkSummary = [[extraWorkCounts.pending, extraWorkPending] as const, [extraWorkCounts.stale, extraWorkStale] as const]
-    .filter(([, count]) => count > 0).map(([label, count]) => vi ? `${label} ${count}` : `${label} ${count}건`).join(" · ");
+  const extraWorkTotal = extraWorkReviews.reduce((total, row) => total + row.pending + row.stale, 0);
   function openExtraWork(key: string) {
     const row = extraWorkReviews.find(({ employee }) => String(employee.userId) === key);
     if (row && currentView()) setExtraWorkTarget({ view, userId: row.employee.userId, name: row.employee.name, ids: row.ids });
@@ -280,8 +275,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
     <WorkBannerGroup key={month} lang={lang} items={[
       extraWorkReviews.length > 0 && { id: "extra-work", kind: "pending",
         title: vi ? "Cần kiểm tra làm thêm giờ" : "추가근무 확인 필요",
-        count: extraWorkPending + extraWorkStale,
-        description: `${month} · ${extraWorkSummary}`,
+        count: extraWorkTotal,
         details: <ExtraWorkEmployeeList lang={l} onOpen={openExtraWork}
           rows={extraWorkReviews.map(({ employee, pending, stale }) => ({ key: String(employee.userId), name: employee.name, pending, stale }))} />,
       },

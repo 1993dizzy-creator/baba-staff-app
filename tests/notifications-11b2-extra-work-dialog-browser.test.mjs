@@ -132,14 +132,17 @@ async function shot(page, name) { if (shots) { mkdirSync(shots, { recursive: tru
 const LONG = 'Nguyễn Hoàng Thị Thanh Hằng Phương Anh';
 const team = () => { const mixed = records(3, 'Thành', 3); stale(mixed[0]); return [...records(1, 'Linh H', 1), ...records(2, LONG, 1), ...mixed, ...records(4, 'Sơn', 25)]; };
 
-for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: two columns, zero hidden, 25 records inside the window at 320/390/1280`, options, async () => {
+for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: one full-width row per employee, zero hidden, 25 records inside the window at 320/390/1280`, options, async () => {
   const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText[lang];
   try {
     for (const width of [320, 390, 1280]) {
       await start(page, { lang, width, data: team() });
       const banner = await openBanner(page, lang);
-      const names = await banner.locator('[data-extra-work-employees] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), x: Math.round(n.getBoundingClientRect().x), clipped: n.scrollWidth > n.clientWidth })));
-      assert.equal(new Set(names.map(({ x }) => x)).size, 2, 'two columns');
+      const names = await banner.locator('[data-extra-work-employees] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), lines: [...n.querySelectorAll('strong, strong + span')].map((line) => line.textContent), arrow: n.querySelectorAll('svg').length,
+        height: n.getBoundingClientRect().height, width: n.getBoundingClientRect().width, list: n.closest('ul').getBoundingClientRect().width, separated: getComputedStyle(n.parentElement).borderTopWidth, clipped: n.scrollWidth > n.clientWidth })));
+      assert.ok(names.every(({ height, width, list, arrow, lines, label }) => height >= 44 && Math.abs(width - list) < 1 && arrow === 1 && lines.join(' · ') === label), JSON.stringify(names));
+      assert.deepEqual(names.map(({ separated }) => separated), ['0px', '1px', '1px', '1px']);
+      assert.ok(!(await banner.innerText()).includes('2026-12'), 'the month is already the month of the page');
       assert.deepEqual(names.map(({ label }) => label).sort(), [`Linh H · ${t.pending} 1`, `${LONG} · ${t.pending} 1`, `Sơn · ${t.pending} 25`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
       assert.ok(names.every(({ clipped }) => !clipped));
       assert.deepEqual(await fits(page), { page: true, wide: [] });
@@ -399,6 +402,8 @@ test('notification center: employees of the open notifications only, the same wi
       assert.equal(await page.locator('[data-notification-id]').count(), 1, 'one card for the month');
       assert.deepEqual((await list.getByRole('button').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label')))).sort(),
         [`Linh H · ${t.pending} 1`, `${LONG} · ${t.pending} 1`, `Sơn · ${t.pending} 24`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
+      const rows = await list.getByRole('button').evaluateAll((nodes) => nodes.map((n) => [n.getBoundingClientRect().height >= 44, Math.abs(n.getBoundingClientRect().width - n.closest('ul').getBoundingClientRect().width) < 1]));
+      assert.ok(rows.flat().every(Boolean), 'the same full-width rows');
       assert.deepEqual(await fits(page), { page: true, wide: [] });
       await shot(page, `after-center-${lang}-${width}`);
       const before = await counts(page);

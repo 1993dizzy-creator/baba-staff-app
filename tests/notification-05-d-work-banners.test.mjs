@@ -491,9 +491,10 @@ test("payroll banner filters paid and resolved candidates, opens the shared revi
       });
       await banner.waitFor();
       assert.match(await banner.locator(".title").textContent(), lang === "ko" ? /추가근무 확인 필요 · 2건/ : /Cần kiểm tra làm thêm giờ · 2 mục/);
-      assert.match(await banner.locator(".description").textContent(), lang === "ko" ? /미검토 1건 · 재검토 1건/ : /Chưa duyệt 1 · Cần duyệt lại 1/);
+      assert.equal(await banner.locator(".description").count(), 0, "the counts are on each employee's row");
       await banner.locator('button[aria-expanded=false]').click();
       assert.equal(await banner.getByText("Paid Employee").count(), 0);
+      await banner.getByRole("button", { name: lang === "ko" ? /Fixture Employee · 미검토 1 · 재검토 1$/ : /Fixture Employee · Chưa duyệt 1 · Cần duyệt lại 1$/ }).waitFor();
       await verifyLayout(page, banner, `extra-work-${lang}-${width}`);
       await banner.getByRole("button", { name: /Fixture Employee/ }).click();
       // 11-B2: the window reads this employee's records only. Both are settled meanwhile, so the month is read once more on closing.
