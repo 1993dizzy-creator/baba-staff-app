@@ -39,6 +39,8 @@ export async function GET(request: Request) {
     // overviewPromise also rejects (same snapshotPromise, awaited inside
     // loadPayrollOverview) and this catch block returns before reaching the
     // mealAllowancePromise await at all.
+    // 동명이인 표시 이름(직원 ID별): 이미 읽은 직원 자료로만 만든다. 표시 전용이라 지급 hash가 걸린 employees[]에는 섞지 않는다.
+    let labels = new Map<number, string>();
     let mealAllowancePromise: ReturnType<typeof loadMealAllowanceCostSummary> | undefined;
     const overviewPromise=loadPayrollOverview(month,{
       onSnapshotReady:({snapshot,period})=>{
@@ -54,6 +56,7 @@ export async function GET(request: Request) {
         // this is awaited below — mealAllowancePromise itself is untouched
         // and still rejects (and is still awaited) normally.
         void mealAllowancePromise.catch(()=>undefined);
+        labels=sameNameLabels(snapshot.context.users.filter(user=>!user.is_system_account));
       },
     });
     const paymentBatchPromise=Promise.resolve(
@@ -110,10 +113,8 @@ export async function GET(request: Request) {
     const summary={...overview.summary,mealAllowanceAmount:mealAllowance.currentAmount,totalCompanyCostAmount:overview.summary.totalCompanyCostAmount+mealAllowance.currentAmount};
     const projectedSummary=overview.projectedSummary?{...overview.projectedSummary,mealAllowanceAmount:mealAllowance.projectedAmount,totalCompanyCostAmount:overview.projectedSummary.totalCompanyCostAmount+mealAllowance.projectedAmount}:null;
     const mealAllowanceEligibleUserIds=mealAllowance.eligibleUserIds;
-    // 동명이인 표시 이름: 이미 읽은 직원 자료로만 만들고, 지급 hash가 걸린 employees[]에는 섞지 않는다.
-    const labels=sameNameLabels(overview.snapshot.context.users.filter(user=>!user.is_system_account));
     const displayNames=Object.fromEntries(employees.flatMap(({userId})=>{const label=labels.get(userId);return label?[[userId,label]]:[];}));
-    return payrollJson({ok:true,month,displayNames,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null});
+    return payrollJson({ok:true,month,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null,displayNames});
   } catch {
     return payrollJson({ ok: false, code: "PAYROLL_OVERVIEW_READ_FAILED" }, 500);
   }

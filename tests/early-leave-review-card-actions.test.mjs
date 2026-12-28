@@ -36,7 +36,7 @@ function renderCards(extra = {}) {
   }).join("\n");
   return evaluate(`${styles}\nexport const cards = (${expression});`, {
     earlyLeaveReviewRecords: records, processingRecordId: null, lang: "ko", c: { minute: "분" }, t: attendanceText.ko,
-    formatVietnamTime, handleResolveEarlyLeave: () => {}, goDetailForDate: () => {}, ...extra,
+    displayNames: new Map(), formatVietnamTime, handleResolveEarlyLeave: () => {}, goDetailForDate: () => {}, ...extra,
   }).cards;
 }
 function buttons(element) {

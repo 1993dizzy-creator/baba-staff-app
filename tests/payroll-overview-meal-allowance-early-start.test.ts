@@ -115,7 +115,7 @@ test("failure contract unchanged: any thrown error (including a meal allowance r
 test("response shape and other route logic (payments, employees, summary, projectedSummary, paymentBatch) are untouched", () => {
   assert.match(
     route,
-    /return payrollJson\(\{ok:true,month,asOfDate:overview\.period\.asOfDate,future:overview\.period\.future,monthClosed:isClosedPayrollMonth\(month\),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance\.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview\.attendanceBonusEligibleUserIds,paymentBatch:run\?\?null,accountingState:accounting\?\.state\?\?null\}\);/,
+    /return payrollJson\(\{ok:true,month,asOfDate:overview\.period\.asOfDate,future:overview\.period\.future,monthClosed:isClosedPayrollMonth\(month\),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance\.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview\.attendanceBonusEligibleUserIds,paymentBatch:run\?\?null,accountingState:accounting\?\.state\?\?null,displayNames\}\);/,
   );
   assert.match(route, /const summary=\{\.\.\.overview\.summary,mealAllowanceAmount:mealAllowance\.currentAmount/);
 });

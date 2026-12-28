@@ -43,7 +43,7 @@ const stubs = new Map([
   ['server-only', {}],
   ['@/lib/supabase/server', { supabaseServer: db }],
   ['@/lib/payroll/monthly-run', { validPayrollMonth: value => /^\d{4}-\d{2}$/.test(value ?? '') ? value : null }],
-  ['@/lib/payroll/overview-server', { loadPayrollOverview: async (month, options) => { options?.onSnapshotReady?.({ snapshot: { context: {}, employees: [] }, period: {} }); current.overviews++; current.order.push('calculate'); return current.byMonth?.[month] ?? current.overview; } }],
+  ['@/lib/payroll/overview-server', { loadPayrollOverview: async (month, options) => { options?.onSnapshotReady?.({ snapshot: { context: { users: [] }, employees: [] }, period: {} }); current.overviews++; current.order.push('calculate'); return current.byMonth?.[month] ?? current.overview; } }],
   ['@/lib/payroll/meal-allowance-server', { loadMealAllowanceCostSummary: async () => ({ currentAmount: 0, projectedAmount: 0, eligibleUserIds: [], policyMissing: false }) }],
   ['@/lib/payroll/server', { requirePayrollActor: async () => current.denied ? { response: response({ ok: false }, 403) } : { actor: { id: current.actor ?? 1 }, response: null }, payrollJson: response }],
 ]);

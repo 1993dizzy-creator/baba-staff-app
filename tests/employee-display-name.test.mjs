@@ -28,6 +28,6 @@ test("without full names the ID tells them apart; on the payroll screen no furth
   assert.doesNotMatch(readFileSync("app/api/attendance/users/route.ts", "utf8"), /full_name/, "the attendance list has none: labels by ID there");
   assert.deepEqual(labels([30, "giang"], [31, "giang"], [32, "Nhon"]), { 30: "giang (#30)", 31: "giang (#31)" });
   const overview = readFileSync("app/api/admin/payroll/overview/route.ts", "utf8");
-  assert.match(overview, /sameNameLabels\(overview\.snapshot\.context\.users/);
+  assert.match(overview, /sameNameLabels\(snapshot\.context\.users/);
   assert.equal((overview.match(/\.from\("users"\)/g) ?? []).length, 0);
 });
