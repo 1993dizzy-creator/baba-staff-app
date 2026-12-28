@@ -225,7 +225,7 @@
 .inboxRegistered { display:grid; gap:8px; margin-bottom:12px; padding:10px; border:1px solid #bfdbfe; border-radius:10px; background:#f8fbff; }
 .inboxRegisteredHeader { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:4px 8px; }
 .inboxRegisteredHeader h3 { margin:0; font-size:13px; }
-.dialog .inboxRegistered button { justify-self:start; color:#1e40af; }
+.dialog .inboxRegistered > button { justify-self:stretch; text-align:center; color:#1e40af; }
 .inboxDisclosure { border-top:1px solid #e5e7eb; }
 .inboxDisclosure summary { min-height:44px; box-sizing:border-box; padding:12px 0; font-weight:600; cursor:pointer; }
 .inboxDisclosure > pre { margin:0 0 8px; }
