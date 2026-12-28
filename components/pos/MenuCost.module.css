@@ -43,7 +43,7 @@
 .list, .lines, .results, .subList, .history ul { margin: 0; padding: 0; list-style: none; }
 .list { border: 1px solid #dcdfe4; border-radius: 12px; background: #fff; overflow: hidden; }
 .list li + li { border-top: 1px solid #edf0f4; }
-.row { display: grid; grid-template-columns: 46px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; width: 100%; min-height: 46px; padding: 6px 12px; border: 0; background: none; color: #111827; text-align: left; cursor: pointer; }
+.row { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto auto; align-items: center; gap: 8px; width: 100%; min-height: 46px; padding: 6px 12px; border: 0; background: none; color: #111827; text-align: left; cursor: pointer; }
 .row:hover { background: #f9fafb; }
 .code { color: #6b7280; font-size: 12px; font-weight: 800; overflow-wrap: anywhere; }
 .rowName { font-size: 14px; line-height: 1.35; word-break: keep-all; overflow-wrap: anywhere; }
@@ -144,7 +144,7 @@
   .categories::-webkit-scrollbar { display: block; height: 8px; }
 }
 @media (max-width: 760px) {
-  .row { gap: 6px; padding: 6px 10px; }
+  .row { grid-template-columns: 50px minmax(0, 1fr) auto auto; gap: 6px; padding: 6px 10px; }
   .row .code { font-size: 11px; }
   .dialog { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
   .lines li { grid-template-columns: minmax(0, 1fr) 40px; }
