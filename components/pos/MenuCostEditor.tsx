@@ -205,19 +205,20 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
 
   // Two items can share a name; the number tells them apart.
-  const lineInfo = (item: CostInventoryItem) => [data.inventory.some((other) => other.id !== item.id && itemName(other) === itemName(item)) ? `#${item.id}` : null,
-    packageText(item) && t.package(packageText(item)!)].filter(Boolean).join(" · ");
+  const lineInfo = (item: CostInventoryItem) => [`#${item.id}`, packageText(item) ? t.package(packageText(item)!) : item.unit].join(" · ");
+  const sale = option ? null : costs.saleOf(menu);
   const lineName = (id: number, item: CostInventoryItem | null) => (item ? itemName(item) : base?.lines.find((row) => row.inventoryItemId === id)?.itemName ?? "-");
 
   return (
     <dialog ref={dialogRef} className={styles.dialog} aria-label={name} onCancel={(event) => { event.preventDefault(); leave(onClose); }}
       onClose={() => { if (dirty || busyRef.current) dialogRef.current?.showModal(); else onClose(); }}>
+      {/* That nothing is entered yet is said by the state and by the empty list. */}
       <header className={styles.dialogHeader}>
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(menu.name)}</button> : null}
           <h2>{option ? option.name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {menuTitle(menu)}</>}</h2>
           <p><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
-          {cost.reason ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
+          {cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
         <button type="button" className={styles.secondary} onClick={() => leave(onClose)}>{t.close}</button>
       </header>
@@ -246,7 +247,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                     <li key={line.inventoryItemId} data-line={line.inventoryItemId} data-issue={line.issue ?? ""}>
                       <div className={styles.lineName}>
                         <strong>{label}</strong>
-                        {item && lineInfo(item) ? <small>{lineInfo(item)}</small> : null}
+                        {item ? <small>{lineInfo(item)}</small> : null}
                       </div>
                       <div className={styles.lineInput}>
                         <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
@@ -262,7 +263,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                   );
                 })}
               </ul>
-            ) : <p className={styles.empty}>{t.noIngredients}</p>}
+            ) : adding ? null : <p className={styles.empty}>{t.noIngredients}</p>}
 
             <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); setQuery(""); }}>{adding ? t.addClose : t.add}</button>
             {adding ? (
@@ -276,7 +277,6 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                       style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
                   ))}
                 </div>
-                <p className={styles.hint}>{t.addHint}</p>
                 <ul className={styles.results}>
                   {found.slice(0, 20).map((item) => (
                     <li key={item.id}>
@@ -341,7 +341,16 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
         ) : null}
 
         <details className={styles.fold} data-fold="cost">
-          <summary>{t.costDetail} <CostValue cost={cost} t={t} caption={dirty ? t.savedBasis : optionRows.length ? t.baseCost : undefined} /></summary>
+          <summary>{option ? t.costDetail : t.info} <CostValue cost={cost} t={t} caption={dirty ? t.savedBasis : optionRows.length ? t.baseCost : undefined} /></summary>
+          {option ? null : (
+            <dl className={styles.info} data-info>
+              <div><dt>{t.posName}</dt><dd>{menu.name}</dd></div>
+              {menu.options.length ? <div><dt>{t.options}</dt><dd>{t.optionProgress(optionRows.filter((row) => row.cost.status === "verified").length, menu.options.length)}</dd></div> : null}
+              <div><dt>{t.price}</dt><dd>{menu.price > 0 ? won(menu.price) : menu.options.length ? t.optionPrice : t.free}</dd></div>
+              {data.sales ? <div><dt>{t.sales}<small>{data.salesFrom} ~ {data.salesThrough}</small></dt><dd>{!sale ? t.noSales
+                : [sale.quantity || sale.amount ? t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount)) : null, sale.uncertain ? t.saleUncertain : null].filter(Boolean).join(" · ")}</dd></div> : null}
+            </dl>
+          )}
           {t.basis[cost.basis] ? <p className={styles.hint}>{t.basis[cost.basis]}</p> : null}
           {lines.length ? (
             <ul className={styles.costLines}>
@@ -389,7 +398,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                   </li>
                 ))}
               </ul></>
-            ) : <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={() => void loadHistory()}>{t.history} · {t.version(base.version)}</button>}
+            ) : <button type="button" className={styles.historyButton} disabled={Boolean(busy)} onClick={() => void loadHistory()}>{t.history} · {t.version(base.version)}</button>}
           </section>
         ) : null}
       </div>

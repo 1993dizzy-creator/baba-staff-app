@@ -1,15 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import MenuCostEditor, { type CostTarget } from "@/components/pos/MenuCostEditor";
-import { CostValue, StatusBadge, won } from "@/components/pos/MenuCostParts";
+import { StatusBadge, won } from "@/components/pos/MenuCostParts";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
-import { createMenuCosts, menuOptions, menuStatus, type CostRecipe, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
+import { createMenuCosts, menuStatus, type CostRecipe, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
 import { menuCostText } from "@/lib/text/menu-cost";
@@ -26,8 +26,9 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
   const [category, setCategory] = useState("all");
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<MenuStatus | "all">("all");
-  const [sort, setSort] = useState<"amount" | "quantity" | "code">("amount");
-  const [opened, setOpened] = useState<number | null>(null);
+  const [sort, setSort] = useState<"amount" | "quantity" | "code">("code");
+  const [filtering, setFiltering] = useState(false);
+  const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
 
   const load = useCallback(async () => {
@@ -46,10 +47,10 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
   useEffect(() => { queueMicrotask(() => void load()); }, [load]);
 
   const costs = useMemo(() => (data ? createMenuCosts(data) : null), [data]);
+  // The POS name stays searchable next to the shorter one on screen.
   const rows = useMemo(() => costs && data ? data.menus.map((menu) => ({
-    menu, ...classifyMenu(menu.code), cost: costs.evaluate(menu.id), status: menuStatus(costs, menu), sale: costs.saleOf(menu),
-    verifiedOptions: menuOptions(costs, menu).filter((row) => row.cost.status === "verified").length,
-    text: normalizeVietnameseText([menu.name, menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
+    menu, title: menuTitle(menu), ...classifyMenu(menu.code), cost: costs.evaluate(menu.id), status: menuStatus(costs, menu), sale: costs.saleOf(menu),
+    text: normalizeVietnameseText([menu.name, menuTitle(menu), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
   })) : [], [costs, data]);
   const keyword = normalizeVietnameseText(search);
   const inPart = rows.filter((row) => row.part === part);
@@ -63,6 +64,8 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
     .filter(({ value, count }) => count > (value === part ? visible.length : 0)) : [];
   const categories = ["all", ...MENU_CATEGORIES[part], ...(inPart.some((row) => row.category === UNCLASSIFIED) ? [UNCLASSIFIED] : [])];
   const selectPart = (value: MenuPart) => { setPart(value); setCategory("all"); };
+  const selectFilter = (value: typeof filter) => { setFilter(value); setFiltering(false); filterRef.current?.focus(); };
+  const categoryName = (value: string) => (value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categories[value]}`);
   // An answer can arrive late: it never replaces a newer version.
   const saveRecipe = (recipe: CostRecipe) => setData((current) => current && {
     ...current, recipes: current.recipes.some((row) => row.id === recipe.id && row.version > recipe.version)
@@ -80,36 +83,48 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
       {!data && !failed ? <LoadingState label={t.loading} /> : null}
       {data && costs ? (
         <>
-          <div className={styles.search}>
-            <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t.search} aria-label={t.search} />
+          <div className={styles.partButtons} role="group" aria-label={t.part}>
+            {MENU_PARTS.map((value) => (
+              <button key={value} type="button" aria-pressed={part === value} data-part={value} onClick={() => selectPart(value)}
+                style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>
+                {PART_META[value].emoji} {t.parts[value]}
+              </button>
+            ))}
           </div>
-          <div className={styles.filterBox}>
-            <div className={styles.partButtons} role="group" aria-label={t.part}>
-              {MENU_PARTS.map((value) => (
-                <button key={value} type="button" aria-pressed={part === value} data-part={value} onClick={() => selectPart(value)}
-                  style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>
-                  {PART_META[value].emoji} {t.parts[value]}
+          <div key={part} className={styles.categories} role="group" aria-label={t.category}>
+            {categories.map((value) => {
+              const count = value === "all" ? inPart.length : inPart.filter((row) => row.category === value).length;
+              return (
+                <button key={value} type="button" aria-pressed={category === value} data-category={value} aria-label={`${categoryName(value)} ${count}`}
+                  onClick={(event) => { setCategory(value); event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" }); }}>
+                  {value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categoryShort[value] ?? t.categories[value]}`}
+                  <b>{count}</b>
+                </button>
+              );
+            })}
+          </div>
+          <div className={styles.searchRow}>
+            <div className={styles.search}>
+              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t.search} aria-label={t.search} />
+            </div>
+            <button ref={filterRef} type="button" className={styles.filterButton} aria-expanded={filtering} data-active={filter !== "all"} data-filter
+              aria-label={`${t.statusFilter}: ${filter === "all" ? t.allStatuses : t.status[filter]}`} onClick={() => setFiltering(!filtering)}>{t.filter}</button>
+          </div>
+          {filtering ? (
+            <div className={styles.statuses} role="group" aria-label={t.statusFilter}>
+              {(["all", ...STATUSES] as const).map((value) => (
+                <button key={value} type="button" aria-pressed={filter === value} data-filter-status={value} onClick={() => selectFilter(value)}>
+                  {value === "all" ? t.allStatuses : t.statusShort[value]} <b>{value === "all" ? inCategory.length : inCategory.filter((row) => row.status === value).length}</b>
                 </button>
               ))}
             </div>
-            <div className={styles.categories} role="group" aria-label={t.category}>
-              {categories.map((value) => (
-                <button key={value} type="button" aria-pressed={category === value} data-category={value} onClick={() => setCategory(value)}>
-                  {value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categories[value]}`}
-                  <b>{value === "all" ? inPart.length : inPart.filter((row) => row.category === value).length}</b>
-                </button>
-              ))}
-            </div>
-            <div className={styles.selects}>
-              <select value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)} aria-label={t.statusFilter}>
-                {(["all", ...STATUSES] as const).map((value) => (
-                  <option key={value} value={value}>{value === "all" ? t.allStatuses : t.status[value]} ({value === "all" ? inCategory.length : inCategory.filter((row) => row.status === value).length})</option>
-                ))}
-              </select>
-              <select value={data.sales ? sort : "code"} onChange={(event) => setSort(event.target.value as typeof sort)} aria-label={t.sort} disabled={!data.sales}>
-                <option value="amount">{t.sortAmount}</option><option value="quantity">{t.sortQuantity}</option><option value="code">{t.sortCode}</option>
-              </select>
-            </div>
+          ) : null}
+          <div className={styles.listHead}>
+            <span data-count>{category === "all" ? `${t.parts[part]} ${t.all}` : categoryName(category)} <b>{visible.length === inCategory.length ? visible.length : `${visible.length}/${inCategory.length}`}</b></span>
+            {filter !== "all" ? <button type="button" data-filter-reset aria-label={`${t.filterReset}: ${t.status[filter]}`} onClick={() => selectFilter("all")}>{t.statusShort[filter]} ×</button> : null}
+            <select value={data.sales ? sort : "code"} onChange={(event) => setSort(event.target.value as typeof sort)} aria-label={t.sort} disabled={!data.sales}>
+              <option value="code">{t.sortCode}</option><option value="amount">{t.sortAmount}</option><option value="quantity">{t.sortQuantity}</option>
+            </select>
           </div>
           {elsewhere.length ? (
             <p className={styles.elsewhere}>{t.elsewhere} {elsewhere.map(({ value, count }) => (
@@ -118,29 +133,17 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, cost, status, sale, verifiedOptions }) => (
+              {visible.map(({ menu, title, cost, status }) => (
                 <li key={menu.id}>
-                  <div className={styles.row}>
-                    <button type="button" className={styles.rowOpen} onClick={() => setTarget({ productId: menu.id, optionId: null })} data-menu={menu.id}>
-                      <span className={styles.code}>{menu.code || "-"}</span>
-                      <strong className={styles.rowName}>{menuTitle(menu)}</strong>
-                      <span className={styles.rowState}>
-                        <StatusBadge status={status} t={t} />
-                        {cost.level === "partial" || cost.level === "unavailable" ? <small>{t.costOpen[cost.level]}</small> : null}
-                      </span>
-                    </button>
-                    <button type="button" className={styles.more} aria-expanded={opened === menu.id} aria-label={`${t.info} ${menu.name}`} data-more={menu.id}
-                      onClick={() => setOpened(opened === menu.id ? null : menu.id)}>▾</button>
-                  </div>
-                  {opened === menu.id ? (
-                    <dl className={styles.info} data-info={menu.id}>
-                      <div><dt>{t.cost}</dt><dd><CostValue cost={cost} t={t} caption={menu.options.length ? t.baseCost : undefined} /></dd></div>
-                      {menu.options.length ? <div><dt>{t.options}</dt><dd>{t.optionProgress(verifiedOptions, menu.options.length)}</dd></div> : null}
-                      <div><dt>{t.price}</dt><dd>{menu.price > 0 ? won(menu.price) : menu.options.length ? t.optionPrice : t.free}</dd></div>
-                      {data.sales ? <div><dt>{t.sales}<small>{data.salesFrom} ~ {data.salesThrough}</small></dt><dd>{!sale ? t.noSales
-                        : [sale.quantity || sale.amount ? t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount)) : null, sale.uncertain ? t.saleUncertain : null].filter(Boolean).join(" · ")}</dd></div> : null}
-                    </dl>
-                  ) : null}
+                  <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })} data-menu={menu.id}>
+                    <span className={styles.code}>{menu.code || "-"}</span>
+                    <strong className={styles.rowName}>{title}
+                      {/* "Not registered" already says that the cost is not known. Every other state does not. */}
+                      {status !== "none" && (cost.level === "partial" || cost.level === "unavailable") ? <small>{t.costOpen[cost.level]}</small> : null}
+                    </strong>
+                    <StatusBadge status={status} t={t} short />
+                    <span className={styles.arrow} aria-hidden="true">›</span>
+                  </button>
                 </li>
               ))}
             </ul>
