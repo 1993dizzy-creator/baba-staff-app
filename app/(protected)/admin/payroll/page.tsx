@@ -29,6 +29,8 @@ import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXP
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, pendingExtraWork, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewLines } from "@/lib/payroll/review-lines";
 import { PayrollReviewList } from "@/components/payroll/PayrollReviewList";
+import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
+import { singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 
 type InsuranceSummary = { totalPreInsurancePayoutAmount:number; totalEmployeeInsuranceDeductionAmount:number; totalEmployeePitDeductionAmount:number; totalCompanyPitAmount:number; totalAdvanceAmount:number; totalNetAmount:number; totalEmployerInsuranceAmount:number; directorInsuranceAmount:number; totalInsuranceRemittanceAmount:number; totalCompanyCostAmount:number; mealAllowanceAmount:number };
 type ProjectedSummaryWithMeal = PayrollOverviewProjectedSummary & { mealAllowanceAmount:number };
@@ -145,11 +147,15 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       if (!superseded()) setLoading(false);
     }
   }, [currentView, month, monthWrites, overviewText.loadError]);
+  /** The month whose one extra work is being approved from the banner: its last list stays on screen, locked, until it is read again. */
+  const [approving, setApproving] = useState<typeof view | null>(null);
+  const approval = useExtraWorkApproval({ lang: l, request: requestWrite, isCurrent: currentView, after: () => refresh() });
   useLayoutEffect(() => {
     activeView.current = view;
     const controller = new AbortController();
     setOverview(null);
     setExpandedUserId(null);
+    setApproving(null);
     void refresh(controller.signal);
     return () => {
       activeView.current = null;
@@ -196,8 +202,11 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const extraWork = useMemo(() => overview && pendingExtraWork(overview), [overview]);
   function openExtraWork(employee: { userId: number; name: string }) {
     const row = overviewUnreliable ? undefined : extraWork?.get(employee.userId);
-    if (row && currentView()) setExtraWorkTarget({ view, userId: row.userId, name: reviewName(employee), ids: row.rows.map(({ attendanceRecordId }) => attendanceRecordId) });
+    if (!row || !currentView()) return;
+    approval.clear();
+    setExtraWorkTarget({ view, userId: row.userId, name: reviewName(employee), ids: row.rows.map(({ attendanceRecordId }) => attendanceRecordId) });
   }
+  const approvingHere = approving === view && approval.busyId !== null;
   const reviewTitle = vi ? "Cần kiểm tra lương" : "급여 검토 필요";
   const reviewUnavailable = vi ? "Chưa thể tổng hợp việc kiểm tra lương" : "급여 검토 업무 집계 확인 불가";
   const reviewPeople = (count: number) => vi ? `${count} người` : `${count}명`;
@@ -208,9 +217,16 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   const reviewList = ({ rows, commonTax }: ReviewWorkResult) => {
     // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
     const ownRows = rows.map(({ employee, codes, dates }) => {
+      const name = reviewName(employee);
+      // One extra work decided for the first time can be approved here. After the accounting confirmation it takes the window.
+      const work = employee.accounting?.status === "confirmed" ? null : directExtraWork(extraWork?.get(employee.userId)?.rows ?? [], month);
+      const text = work && singleExtraWorkText(work, l);
       const lines = payrollReviewLines({ userId: employee.userId, month, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)), dates,
         extraWorkCount: extraWork?.get(employee.userId)?.rows.length ?? 0, extraWorkStale: extraWork?.get(employee.userId)?.stale, lang: l });
-      return { userId: employee.userId, name: reviewName(employee), lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork",
+      return { userId: employee.userId, name, lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork", disabled: approvingHere,
+        ...(target === "extraWork" && work && text ? { label: `${text.when} · ${text.amount}`, shown: [text.when, text.amount],
+          aside: <ExtraWorkApproveButton name={name} work={work} lang={l} busy={approval.busyId === work.attendanceRecordId} disabled={overviewUnreliable || approvingHere}
+            onApprove={() => { if (overviewUnreliable || !currentView()) return; setApproving(view); void approval.approve(name, work); }} /> } : null),
         onOpen: target === "extraWork" ? () => openExtraWork(employee) : target === "card" ? () => openEmployeeReview(employee.userId) : undefined })) };
     }).filter(row => row.lines.length > 0);
     const listed = new Set(ownRows.map(row => row.userId));
@@ -257,7 +273,9 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       key={writeKey} storageScope={writeKey} month={month} employees={overview.employees} lang={lang}
       locked={overviewUnreliable} refresh={refresh} requestWrite={requestWrite} />}
     <WorkBannerGroup key={month} lang={lang} items={[
-      !overviewUnreliable && (reviewWork
+      // While one is approved here, the last list stays in place without its count, which is not known then.
+      overviewUnreliable && approvingHere && monthReview ? { id: "payroll-review", kind: "pending", title: reviewTitle, details: reviewList(monthReview) }
+      : !overviewUnreliable && (reviewWork
         ? { id: "payroll-review", kind: "pending", title: reviewTitle, count: reviewWork.rows.length, countSuffix: vi ? " người" : "명",
           description: reviewWork.rows.some(row => row.taxReview) ? (vi ? "Thuế chưa xác định, không phải 0₫." : "확인 전 세액은 0₫이 아니라 미확정입니다.") : undefined,
           details: reviewList(reviewWork) }
@@ -265,6 +283,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         : { id: "payroll-review", kind: "info", title: reviewUnavailable, details: extraWork && extraWork.size > 0 ? reviewList({ commonTax: [], rows: listedEmployees.filter(({ userId }) => extraWork.has(userId))
           .map(employee => ({ employee, codes: new Set(["PART_TIME_EXTRA_WORK_REVIEW_REQUIRED"]), dates: new Map(), taxReview: false })) }) : undefined }),
     ]} />
+    {approving === view && <ExtraWorkApprovalResult result={approval.result} />}
     {extraWorkTarget?.view === view && <ExtraWorkReviewDialog key={extraWorkTarget.userId} lang={l} name={extraWorkTarget.name} userId={extraWorkTarget.userId} month={month}
       ids={extraWorkTarget.ids} request={requestWrite} isCurrent={currentView}
       onClose={({ savedIds, unsettled }) => { setExtraWorkTarget(null); if (savedIds.length > 0 || unsettled) void refresh(); }} />}

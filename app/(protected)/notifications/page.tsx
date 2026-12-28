@@ -388,7 +388,7 @@ function NotificationCenter() {
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
-                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} lang={lang} more={nextBeforeId !== null} state={extraWork} onOpen={setExtraWorkGroup} /> : null}
+                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} lang={lang} more={nextBeforeId !== null} fresh={state === "ready"} state={extraWork} onOpen={setExtraWorkGroup} /> : null}
               </li>
             );
           })}

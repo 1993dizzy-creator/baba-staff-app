@@ -13,6 +13,9 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RECORDS = 100;
 
 export type { ExtraWorkReview };
+/** The values a decision is sent with, and those that tell what became of it. */
+export type SentExtraWork = Pick<ExtraWorkReview, "attendanceRecordId" | "userId" | "month" | "sourceHash" | "decisionId">;
+export type DecidedExtraWork = SentExtraWork & Pick<ExtraWorkReview, "status" | "decidedByMe">;
 export type ExtraWorkRequest = (url: string, init: RequestInit) => Promise<Response>;
 /** `changed`: the server proved that the record or its decision is another one now; any other refusal is a reason to stop. */
 export type ExtraWorkOutcome = Exclude<ReviewOutcome, { kind: "refused" }> | { kind: "refused"; message: string | null; changed: boolean };
@@ -56,14 +59,14 @@ export function lostDecision(attendanceRecordId: number): LostDecision | null {
  * window (a decision carries no mark of its request), so it is never counted as the success of the request.
  * `other`: another decision, another administrator, a cancelled one or another source.
  */
-export function lostVerdict(sent: LostDecision, review: ExtraWorkReview): "open" | "recorded" | "other" {
+export function lostVerdict(sent: LostDecision, review: DecidedExtraWork): "open" | "recorded" | "other" {
   if (review.userId !== sent.userId || review.month !== sent.month || review.sourceHash !== sent.sourceHash) return "other";
   if (review.decisionId === sent.decisionId) return "open";
   return review.status === sent.decision && review.decidedByMe === true ? "recorded" : "other";
 }
 
 /** `locked`: no decision about it for now. `free`: may be chosen again, still without knowing about the first one. */
-export function unconfirmedState(review: ExtraWorkReview): "locked" | "free" | null {
+export function unconfirmedState(review: DecidedExtraWork): "locked" | "free" | null {
   const sent = lostDecision(review.attendanceRecordId);
   if (!sent || sent.over || lostVerdict(sent, review) !== "open") return null;
   return sent.free ? "free" : "locked";
@@ -114,7 +117,7 @@ export async function readExtraWorkReviews(subjects: number[]): Promise<ExtraWor
 }
 
 /** The hash and the active decision shown on the card go along: the server refuses when either has changed. */
-export async function decideExtraWork(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi",
+export async function decideExtraWork(review: SentExtraWork, decision: "approved" | "rejected", lang: "ko" | "vi",
   request?: ExtraWorkRequest): Promise<ExtraWorkOutcome> {
   const { attendanceRecordId, userId, month, sourceHash, decisionId } = review;
   const userKey = readCachedUserKey();
@@ -133,7 +136,7 @@ export async function decideExtraWork(review: ExtraWorkReview, decision: "approv
   return outcome;
 }
 
-async function sendDecision(review: ExtraWorkReview, decision: "approved" | "rejected", lang: "ko" | "vi",
+async function sendDecision(review: SentExtraWork, decision: "approved" | "rejected", lang: "ko" | "vi",
   request: ExtraWorkRequest = attendanceFetch): Promise<ExtraWorkOutcome> {
   const t = extraWorkReviewText[lang];
   try {

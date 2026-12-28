@@ -2,7 +2,9 @@
 
 import type { CSSProperties } from "react";
 import { useDirectReviews, type ReviewSource } from "@/components/notifications/AttendanceReviewPanel";
+import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { ExtraWorkEmployeeList } from "@/components/payroll/ExtraWorkEmployeeList";
+import { singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 import { notificationCardText } from "@/lib/notifications/card";
 import { readCachedUserKey } from "@/lib/notifications/client";
 import { extraWorkSubject, readExtraWorkReviews, type ExtraWorkReview, type ExtraWorkReviews } from "@/lib/notifications/extra-work-review";
@@ -24,11 +26,15 @@ export type ExtraWorkGroup = { key: string; userId: number; month: string; name:
  * records of these notifications are offered, never the employee's other extra work. The page owns the window, so a
  * list refresh meanwhile cannot take it away.
  */
-export function ExtraWorkReviewPanel({ items, lang, more, state, onOpen }: {
-  items: readonly NotificationItem[]; lang: Lang; /** Older notifications are not loaded yet. */ more: boolean;
+export function ExtraWorkReviewPanel({ items, lang, more, fresh, state, onOpen }: {
+  items: readonly NotificationItem[]; lang: Lang; /** Older notifications are not loaded yet. */ more: boolean; /** The list itself was read without a failure. */ fresh: boolean;
   state: ReturnType<typeof useExtraWorkReviews>; onOpen: (group: ExtraWorkGroup) => void;
 }) {
   const t = extraWorkDialogText[lang];
+  const approval = useExtraWorkApproval({ lang, after: ({ attendanceRecordId }, { kind }) => {
+    const event = [...groups.values()].flatMap((group) => group.events.get(attendanceRecordId) ?? []);
+    state.settle(kind === "saved" ? event : [], kind !== "saved");
+  } });
   const read = state.loaded?.userKey === readCachedUserKey() ? state.loaded : null;
   const loaded = read?.reviews ?? null;
   const groups = new Map<string, ExtraWorkGroup>();
@@ -50,17 +56,24 @@ export function ExtraWorkReviewPanel({ items, lang, more, state, onOpen }: {
     group.events.set(subject, item.id);
     groups.set(key, group);
   }
-  const rows = [...groups.values()].map(({ key, name, reviews }) => {
+  const locked = state.loading || !fresh || approval.busyId !== null;
+  const rows = [...groups.values()].map(({ key, name, month, reviews }) => {
     const stale = reviews.filter((review) => review.status === "stale").length;
-    return { key, name, stale, pending: reviews.length - stale };
+    // Older notifications of this month are not loaded yet: this employee may have more than the one shown.
+    const work = more ? null : directExtraWork(reviews, month);
+    const text = work && singleExtraWorkText(work, lang);
+    return { key, name, stale, pending: reviews.length - stale, single: work && text && { lines: [text.when, text.amount],
+      approve: <ExtraWorkApproveButton name={name} work={work} lang={lang} busy={approval.busyId === work.attendanceRecordId} disabled={locked}
+        onApprove={() => void approval.approve(name, work)} /> } };
   }).sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
   // The stored text of these notifications (employee and date) stays readable.
   const lines = (list: NotificationItem[]) => <ul style={styles.lines}>{list.map((item) =>
     <li key={item.id}>{notificationCardText(item, lang).detail}</li>)}</ul>;
 
   return <div data-extra-work-review style={styles.panel} aria-busy={state.loading}>
-    {rows.length > 0 ? <ExtraWorkEmployeeList rows={rows} lang={lang} disabled={state.loading}
+    {rows.length > 0 ? <ExtraWorkEmployeeList rows={rows} lang={lang} disabled={state.loading || approval.busyId !== null}
       onOpen={(key) => { const group = groups.get(key); if (group) onOpen(group); }} /> : null}
+    <ExtraWorkApprovalResult result={approval.result} />
     {unread.length > 0 ? <>
       <div style={styles.failed}>
         <span role="status" style={styles.note}>{state.loading || !state.loaded ? t.loading : t.loadFailed}</span>

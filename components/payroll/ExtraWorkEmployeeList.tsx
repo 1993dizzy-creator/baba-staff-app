@@ -1,10 +1,11 @@
 "use client";
 
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { reviewChevron, reviewRowStyles } from "@/components/payroll/PayrollReviewList";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 
-export type ExtraWorkEmployeeRow = { key: string; name: string; pending: number; stale: number };
+export type ExtraWorkEmployeeRow = { key: string; name: string; pending: number; stale: number;
+  /** The only extra work of this employee: its own values instead of the count, and its approval beside the row. */ single?: { lines: readonly string[]; approve: ReactNode } | null };
 
 /** Employees with extra work to decide, as in PayrollReviewList: one full-width row each, the name over its counts. */
 export function ExtraWorkEmployeeList({ rows, lang, disabled = false, onOpen }: {
@@ -12,13 +13,14 @@ export function ExtraWorkEmployeeList({ rows, lang, disabled = false, onOpen }: 
 }) {
   const t = extraWorkDialogText[lang];
   return <ul data-extra-work-employees style={styles.list}>{rows.map((row, index) => {
-    const counts = [row.pending > 0 && `${t.pending} ${row.pending}`, row.stale > 0 && `${t.stale} ${row.stale}`].filter(Boolean).join(" · ");
-    return <li key={row.key} style={index > 0 ? styles.next : styles.item}>
-      <button type="button" style={reviewRowStyles.move} disabled={disabled} aria-haspopup="dialog" aria-label={`${row.name} · ${counts}`} onClick={() => onOpen(row.key)}>
-        <span style={reviewRowStyles.copy}><strong style={reviewRowStyles.name}>{row.name}</strong><span style={reviewRowStyles.reason}>{counts}</span></span>
+    const lines = row.single?.lines ?? [[row.pending > 0 && `${t.pending} ${row.pending}`, row.stale > 0 && `${t.stale} ${row.stale}`].filter(Boolean).join(" · ")];
+    return <li key={row.key} style={index > 0 ? styles.next : styles.item}><div style={reviewRowStyles.beside}>
+      <button type="button" style={reviewRowStyles.move} disabled={disabled} aria-haspopup="dialog" aria-label={`${row.name} · ${lines.join(" · ")}`} onClick={() => onOpen(row.key)}>
+        <span style={reviewRowStyles.copy}><strong style={reviewRowStyles.name}>{row.name}</strong>{lines.map(line => <span key={line} style={reviewRowStyles.reason}>{line}</span>)}</span>
         {reviewChevron}
       </button>
-    </li>;
+      {row.single?.approve}
+    </div></li>;
   })}</ul>;
 }
 

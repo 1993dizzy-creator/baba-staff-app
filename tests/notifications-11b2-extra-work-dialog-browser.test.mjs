@@ -57,7 +57,7 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
     const overview = (month) => ({ ok: true, month, future: false, monthClosed: false, paymentBatch: null, employees: month !== '2026-12' ? [] : [...new Set(srv.records.map((r) => r.userId))].map((userId) => {
       const own = srv.records.filter((r) => r.userId === userId);
       return { userId, name: own[0].name, username: 'u' + userId, part: 'hall', role: 'staff', calculationStatus: 'calculable', contract: { payType: 'hourly', calculationBasis: 'attendance' },
-        payment: null, warningCodes: [], tax: { status: 'not_applicable', warningCodes: [] }, amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 }, partTimeExtraWork: own };
+        payment: null, warningCodes: [], tax: { status: 'not_applicable', warningCodes: [] }, amounts: { combinedSalary: 1, currentAmount: 1, netPayoutAmount: 1 }, partTimeExtraWork: own, accounting: srv.accounting?.[userId] };
     }) });
     window.fetch = async (url, init) => {
       const method = init?.method ?? 'GET';
@@ -66,7 +66,7 @@ async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', 
       if (url.startsWith('/api/admin/payroll/overview')) return json(overview(url.slice(-7)));
       if (url === '/api/notifications/summary') return json({ ok: true, available: true, unreadCount: 0, openCount: srv.items.length });
       if (url.startsWith('/api/notifications?') && srv.denied) return json({ ok: false }, 403);
-      if (url.startsWith('/api/notifications?')) return json({ ok: true, available: true, items: srv.items, nextBeforeId: null });
+      if (url.startsWith('/api/notifications?')) return json({ ok: true, available: true, items: srv.items, nextBeforeId: srv.more ?? null });
       if (method === 'GET') {
         if (srv.readFails > 0) { srv.readFails -= 1; return json({ ok: false }, 500); }
         const ids = new URL(url, location.origin).searchParams.get('attendanceIds').split(',').map(Number);
@@ -130,6 +130,10 @@ const fits = (page) => page.evaluate(() => {
 });
 async function shot(page, name) { if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: `${shots}/${name}.png` }); } }
 const LONG = 'Nguyễn Hoàng Thị Thanh Hằng Phương Anh';
+/** The labels of a row with a single first-time extra work of the first day: the approval and the way to the window. */
+const when = (lang, day = 1) => `${lang === 'ko' ? `12/${day}` : `${day}/12`} · 18:00~00:45`;
+const extra = (lang, minutes = 45) => (lang === 'ko' ? `추가근무 +${minutes}분` : `Làm thêm +${minutes} phút`);
+const one = (lang, name) => [`${name} · ${when(lang)} · ${extra(lang)}`, `${extraWorkDialogText[lang].approve} · ${name} · ${when(lang)} · ${extra(lang)}`];
 const team = () => { const mixed = records(3, 'Thành', 3); stale(mixed[0]); return [...records(1, 'Linh H', 1), ...records(2, LONG, 1), ...mixed, ...records(4, 'Sơn', 25)]; };
 
 for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: one full-width row per employee, zero hidden, 25 records inside the window at 320/390/1280`, options, async () => {
@@ -138,11 +142,11 @@ for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: one fu
     for (const width of [320, 390, 1280]) {
       await start(page, { lang, width, data: team() });
       const banner = await openBanner(page, lang);
-      const names = await banner.locator('[data-review-user] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), lines: [...n.querySelectorAll('strong, strong + span')].map((line) => line.textContent), arrow: n.querySelectorAll('svg').length,
-        height: n.getBoundingClientRect().height, width: n.getBoundingClientRect().width, list: n.closest('ul').getBoundingClientRect().width, clipped: n.scrollWidth > n.clientWidth })));
-      assert.ok(names.every(({ height, width, list, arrow, lines, label }) => height >= 44 && Math.abs(width - list) < 1 && arrow === 1 && lines.join(' · ') === label), JSON.stringify(names));
+      const names = await banner.locator('[data-review-user] button').evaluateAll((nodes) => nodes.map((n) => ({ label: n.getAttribute('aria-label'), lines: [...n.querySelectorAll('strong, strong ~ span')].map((line) => line.textContent), arrow: n.querySelectorAll('svg').length,
+        height: n.getBoundingClientRect().height, width: n.getBoundingClientRect().width, own: 'extraWorkApprove' in n.dataset, beside: n.parentElement.querySelector(':scope > [data-extra-work-approve]')?.getBoundingClientRect().width ?? null, list: n.closest('ul').getBoundingClientRect().width, clipped: n.scrollWidth > n.clientWidth })));
+      assert.ok(names.every(({ height, width, own, beside, list, arrow, lines, label }) => height >= 44 && (own || (Math.abs(width + (beside === null ? 0 : beside + 8) - list) < 1 && arrow === 1 && lines.join(' · ') === label))), JSON.stringify(names));
       assert.ok(!(await banner.innerText()).includes('2026-12'), 'the month is already the month of the page');
-      assert.deepEqual(names.map(({ label }) => label).sort(), [`Linh H · ${t.reason(1)}`, `${LONG} · ${t.reason(1)}`, `Sơn · ${t.reason(25)}`, `Thành · ${t.reason(3)} (${lang === 'ko' ? '재검토' : 'cần duyệt lại'} 1)`].sort());
+      assert.deepEqual(names.map(({ label }) => label).sort(), [...one(lang, 'Linh H'), ...one(lang, LONG), `Sơn · ${t.reason(25)}`, `Thành · ${t.reason(3)} (${lang === 'ko' ? '재검토' : 'cần duyệt lại'} 1)`].sort());
       assert.ok(names.every(({ clipped }) => !clipped));
       assert.deepEqual(await fits(page), { page: true, wide: [] });
       await shot(page, `after-banner-${lang}-${width}`);
@@ -400,8 +404,9 @@ test('notification center: employees of the open notifications only, the same wi
       await list.waitFor();
       assert.equal(await page.locator('[data-notification-id]').count(), 1, 'one card for the month');
       assert.deepEqual((await list.getByRole('button').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label')))).sort(),
-        [`Linh H · ${t.pending} 1`, `${LONG} · ${t.pending} 1`, `Sơn · ${t.pending} 24`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
-      const rows = await list.getByRole('button').evaluateAll((nodes) => nodes.map((n) => [n.getBoundingClientRect().height >= 44, Math.abs(n.getBoundingClientRect().width - n.closest('ul').getBoundingClientRect().width) < 1]));
+        [...one(lang, 'Linh H'), ...one(lang, LONG), `Sơn · ${t.pending} 24`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
+      const rows = await list.locator('li').evaluateAll((nodes) => nodes.map((n) => { const size = [...n.querySelectorAll('button')].map((b) => b.getBoundingClientRect());
+        return [size.every(({ height }) => height >= 44), Math.abs(size.reduce((sum, { width }) => sum + width, 8 * (size.length - 1)) - n.closest('ul').getBoundingClientRect().width) < 1]; }));
       assert.ok(rows.flat().every(Boolean), 'the same full-width rows');
       assert.deepEqual(await fits(page), { page: true, wide: [] });
       await shot(page, `after-center-${lang}-${width}`);
@@ -421,7 +426,7 @@ test('notification center: employees of the open notifications only, the same wi
       await page.waitForFunction((n) => window.srv.log.filter((r) => r.url.startsWith('/api/notifications?')).length === n, before.list + 1);
       await page.waitForFunction(() => !document.querySelector('[data-extra-work-employees]').textContent.includes('Sơn'));
       assert.deepEqual(await counts(page), { ...before, posts: 24, list: before.list + 1, summary: before.summary + 1 });
-      assert.equal(await list.getByRole('button').count(), 3);
+      assert.equal(await list.locator('li').count(), 3);
     }
   } finally { await fixture.close(); }
 });
@@ -450,7 +455,7 @@ test('notification center: a changed record and a failed read stay open; the win
     await decide(page, 401, 'rejected');
     await row(page, 401).getByText(t.decided.rejected).waitFor();
     await page.keyboard.press('Escape');
-    await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1`).waitFor();
+    await page.locator('[data-extra-work-approve="400"]').waitFor();
 
     await start(page, { path: '/notifications', data, items, readFails: 1 });
     await page.getByText(t.loadFailed).waitFor();
@@ -570,5 +575,159 @@ test('notification center: ended notifications and a lost permission stop a runn
     await release();
     await page.waitForTimeout(100);
     assert.equal((await counts(page)).posts, 1, 'nothing more without permission');
+  } finally { await fixture.close(); }
+});
+
+// BABA-NOTIFICATION-11-B3-C-PAYROLL-UX: a single first-time extra work is approved from its row, on both screens.
+const approveOf = (page, id) => page.locator(`[data-extra-work-approve="${id}"]`);
+const approval = (page) => page.locator('[data-extra-work-approval]');
+/** Two targets side by side, each at least 44px high, neither over the other. */
+const targets = (page, id) => approveOf(page, id).evaluate((node) => {
+  const own = node.getBoundingClientRect(); const row = node.previousElementSibling.getBoundingClientRect();
+  return { high: own.height >= 44 && row.height >= 44, apart: row.right <= own.left && own.right <= innerWidth && !node.previousElementSibling.contains(node) };
+});
+
+for (const lang of ['ko', 'vi']) {
+  test(`${lang}: a single extra work is approved from its row on both screens at 320, 390 and 1280px`, options, async () => {
+    const t = extraWorkDialogText[lang];
+    for (const [entry, stubs, path] of [[PAYROLL, payrollStubs, '/admin/payroll'], [CENTER, centerStubs, '/notifications']]) {
+      const center = path === '/notifications';
+      const fixture = await maintenanceFixture(entry, stubs, { css }); const { page } = fixture;
+      try {
+        for (const width of [320, 390, 1280]) {
+          const data = team();
+          await start(page, { lang, width, path, data, items: center ? data.map((r, i) => notification(r, 1000 - i)) : [] });
+          if (!center) await openBanner(page, lang);
+          await approveOf(page, 100).waitFor();
+          assert.equal(await page.locator('[data-extra-work-approve]').count(), 2, 'not for several or one to decide again');
+          assert.deepEqual(await targets(page, 200), { high: true, apart: true });
+          assert.equal(await approveOf(page, 100).innerText(), t.approve);
+          assert.ok((await approveOf(page, 100).locator('xpath=..').innerText()).includes(`${when(lang)}\n${extra(lang)}`));
+          assert.deepEqual(await fits(page), { page: true, wide: [] });
+          await shot(page, `single-${center ? 'center' : 'payroll'}-${lang}-${width}`);
+          // The row itself still opens the window, with rejection and the evidence.
+          await approveOf(page, 100).locator('xpath=preceding-sibling::button').click();
+          await row(page, 100).waitFor();
+          await button(page, t.rejectSelected).waitFor();
+          await page.keyboard.press('Escape');
+          await dialog(page).waitFor({ state: 'detached' });
+          const before = await counts(page);
+          await approveOf(page, 100).click();
+          await approval(page).getByText(t.approved).waitFor();
+          await approveOf(page, 100).waitFor({ state: 'detached' });
+          assert.equal(await dialog(page).count(), 0);
+          assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body), [{ month: '2026-12', attendanceRecordId: 100, decision: 'approved', sourceHash: HASH, expected: { decisionId: null } }]);
+          await page.waitForFunction((n) => window.srv.log.filter((r) => r.url === '/api/notifications/summary').length > n, before.summary);
+          await page.waitForTimeout(60);
+          const after = await counts(page);
+          assert.deepEqual([after.posts - before.posts, after.reads - before.reads, after.overview - before.overview, after.list - before.list, after.summary - before.summary], center ? [1, 0, 0, 1, 1] : [1, 0, 1, 0, 1]);
+          if (!center) assert.match(await page.locator('[data-work-banner="pending"] .title').innerText(), lang === 'ko' ? /3명/ : /3 người/);
+          await shot(page, `single-done-${center ? 'center' : 'payroll'}-${lang}-${width}`);
+        }
+      } finally { await fixture.close(); }
+    }
+  });
+}
+
+test('payroll: a single approval is sent once, locks the list, and only a confirmed answer reads as approved', options, async () => {
+  const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const two = () => [...records(1, 'Linh', 1), ...records(2, 'An', 1), ...records(3, 'Bình', 2)];
+  try {
+    await start(page, { data: two(), hold: true });
+    const banner = await openBanner(page, 'ko');
+    await approveOf(page, 100).evaluate((node) => { node.click(); node.click(); });
+    await page.waitForFunction(() => window.srv.held.length === 1);
+    await approveOf(page, 100).getByText(t.working).waitFor();
+    assert.equal(await approveOf(page, 200).isDisabled(), true);
+    assert.equal(await banner.getByRole('button', { name: /^Bình/ }).isDisabled(), true);
+    assert.equal(await approval(page).count(), 0, 'nothing is claimed before the answer');
+    await approveOf(page, 200).evaluate((node) => node.click());
+    await page.evaluate(() => { window.srv.hold = false; window.srv.held.shift()(); });
+    await approval(page).getByText(t.approved).waitFor();
+    assert.equal((await counts(page)).posts, 1);
+
+    for (const [script, text] of [['changed', t.changed], ['paid', t.paid], ['locked', t.unavailable], ['unavailable', t.unavailable], ['lost', t.unknown], ['never', t.unknown]]) {
+      await start(page, { data: two() });
+      await openBanner(page, 'ko');
+      await page.evaluate((script) => { window.srv.script[100] = script; }, script);
+      await approveOf(page, 100).click();
+      await approval(page).getByText(text).waitFor();
+      assert.equal(await approval(page).getAttribute('data-extra-work-approval'), 'error', script);
+      assert.ok(!(await approval(page).innerText()).includes(t.approved), script);
+      await page.waitForFunction(() => window.srv.log.filter((r) => r.url.includes('/overview')).length === 2);
+      await page.waitForFunction(() => !document.querySelector('[data-extra-work-approve="200"]').disabled);
+      assert.equal((await counts(page)).posts, 1, `${script}: never sent again by itself`);
+      if (script === 'changed') assert.ok((await approveOf(page, 100).getAttribute('aria-label')).includes(extra('ko', 55)), 'the values read again');
+      if (script === 'never') {
+        assert.equal(await approveOf(page, 100).count(), 0, 'not known whether it was saved: through the window only');
+        await page.getByRole('button', { name: /^Linh/ }).click();
+        await row(page, 100).getByText(t.unconfirmedRow).waitFor();
+        assert.equal(await checkbox(page, 100).count(), 0);
+      }
+    }
+  } finally { await fixture.close(); }
+});
+
+test('payroll: another month or account ends the wait; a paid, accounting-confirmed or repeated decision has no direct approval', options, async () => {
+  const fixture = await maintenanceFixture(PAYROLL, payrollStubs, { css }); const { page } = fixture;
+  try {
+    for (const leave of [
+      () => { window.qa.query = 'month=2026-11'; window.qa.setQuery(window.qa.query); },
+      () => { localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'owner' })); window.dispatchEvent(new Event('baba_user_updated')); },
+    ]) {
+      await start(page, { data: records(1, 'Linh', 1), hold: true });
+      await openBanner(page, 'ko');
+      await approveOf(page, 100).click();
+      await page.waitForFunction(() => window.srv.held.length === 1);
+      await page.evaluate(leave);
+      await page.waitForFunction(() => window.srv.log.filter((r) => r.url.includes('/overview')).length === 2);
+      await page.evaluate(() => window.srv.held.shift()());
+      await page.waitForTimeout(100);
+      assert.equal(await approval(page).count(), 0, 'a late answer is not shown for another month or account');
+      assert.equal((await counts(page)).posts, 1);
+    }
+    const data = [...records(1, 'Linh', 1), stale(records(2, 'An', 1)[0]), ...records(3, 'Bình', 1)];
+    data[2].sourceHash = 'short';
+    await start(page, { data });
+    await page.evaluate(() => { window.srv.accounting = { 1: { status: 'confirmed' } }; window.dispatchEvent(new Event('x')); window.qa.query = 'month=2026-11'; window.qa.setQuery(window.qa.query); });
+    await page.waitForFunction(() => window.srv.log.some((r) => r.url.endsWith('2026-11')));
+    await page.evaluate(() => { window.qa.query = 'month=2026-12'; window.qa.setQuery(window.qa.query); });
+    await page.waitForFunction(() => window.srv.log.filter((r) => r.url.endsWith('2026-12')).length === 2);
+    const banner = await openBanner(page, 'ko');
+    assert.equal(await banner.locator('li[data-review-user]').count(), 3);
+    assert.equal(await page.locator('[data-extra-work-approve]').count(), 0);
+    assert.equal(await banner.locator('[data-review-user] button[aria-haspopup=dialog]').count(), 3, 'the window stays the way');
+  } finally { await fixture.close(); }
+});
+
+test('notification center: another administrator, a lost answer and unloaded notifications', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture; const t = extraWorkDialogText.ko;
+  const begin = async (more = null) => {
+    const data = records(1, 'Linh', 1);
+    await start(page, { path: '/notifications', data, items: data.map((r) => notification(r, 1000)) });
+    await approveOf(page, 100).waitFor();
+    if (more) { await page.evaluate((more) => { window.srv.more = more; }, more); await page.evaluate(() => document.querySelector('[data-refresh]').click()); }
+  };
+  try {
+    // Rejected by another administrator between the read and the tap: refused, and never turned into an approval.
+    await begin();
+    await page.evaluate(() => Object.assign(window.srv.records[0], { status: 'rejected', decisionId: 5, previousDecision: 'rejected', decidedByMe: false }));
+    await approveOf(page, 100).click();
+    await approval(page).getByText(t.changed).waitFor();
+    await approveOf(page, 100).waitFor({ state: 'detached' });
+    assert.deepEqual(await page.evaluate(() => [window.srv.records[0].status, window.srv.records[0].decisionId]), ['rejected', 5]);
+    assert.equal((await counts(page)).posts, 1);
+
+    await begin();
+    await page.evaluate(() => { window.srv.script[100] = 'never'; });
+    await approveOf(page, 100).click();
+    await approval(page).getByText(t.unknown).waitFor();
+    await approveOf(page, 100).waitFor({ state: 'detached' });
+    assert.equal(await page.locator('[data-notification-id="1000"]').count(), 1, 'the notification is not taken away');
+    assert.equal((await counts(page)).posts, 1);
+
+    await begin(999);
+    await approveOf(page, 100).waitFor({ state: 'detached' });
+    await page.locator('[data-extra-work-employees]').getByText(`${t.pending} 1`).waitFor();
   } finally { await fixture.close(); }
 });
