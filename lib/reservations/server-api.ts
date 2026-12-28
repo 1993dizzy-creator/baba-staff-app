@@ -146,17 +146,29 @@ export async function reservationsApi(req: Request, context: ReservationContext 
       const data = await call("reservation_inbox_get_v1", { ...actor, p_inbox_id: id });
       const item = inboxDto(data.item, true);
       const linkedReservations: ReservationDetail[] = [];
+      let linkedTablesIncomplete = false;
       // Phase 1 permits at most one; keep reads bounded even if legacy rows violate that policy.
       const reservationId = item.reservationIds[0];
       if (!item.piiPurged && reservationId !== undefined) {
-        const linked = await call("reservation_get_v1", { ...actor, p_reservation_id: reservationId, p_reveal_contact: false });
-        if (record(linked.reservation).piiPurged === true) {
+        const linked = await call("reservation_get_v1", { ...actor, p_reservation_id: reservationId, p_reveal_contact: false })
+          .catch((error: unknown) => {
+            if (error instanceof ApiError && error.code === "not_found") return null;
+            throw error;
+          });
+        const rawReservation = record(linked?.reservation);
+        if (rawReservation.piiPurged === true) {
           return reply({ ok: true, item: { ...inboxDto(data.item), reservationSummary: { piiPurged: true } },
             linkedReservations, processingHistoryAvailable: false });
         }
-        linkedReservations.push(detailDto(linked, p));
+        if (linked) {
+          const detail = detailDto(linked, p);
+          linkedReservations.push(detail);
+          linkedTablesIncomplete = !Array.isArray(rawReservation.tables)
+            || rawReservation.tables.length !== detail.reservation.tables.length;
+        }
       }
-      return reply({ ok: true, item, linkedReservations, processingHistoryAvailable: false });
+      return reply({ ok: true, item, linkedReservations, processingHistoryAvailable: false,
+        ...(linkedTablesIncomplete ? { linkedTablesIncomplete } : {}) });
     }
     if (action === "reprocess") {
       const allowed = parseAllowedGroupIds(process.env.ZALO_BOT_WEBHOOK_POC_ALLOWED_GROUP_IDS);

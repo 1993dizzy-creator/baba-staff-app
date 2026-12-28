@@ -26,7 +26,7 @@ export type ReservationDetail = { reservation: Reservation; events: ReservationE
 export type ReservationList = { items: Reservation[]; today: string; permissions: ReservationPermissions; tables: ReservationTable[];
   summary: { total: number; pending: number; guests: number }; truncated: boolean };
 export type InboxReservationSummary = { piiPurged: true } | {
-  customerName: string; reservedAt: string; partySize: number; status: ReservationStatus; tableIds: string[];
+  customerName: string; reservedAt: string; businessDate: string; partySize: number; status: ReservationStatus; tableIds: string[];
 };
 export type InboxCandidateSummary = {
   customerName: string | null; visitDate: string | null; visitTime: string | null; partySize: number | null;
@@ -37,4 +37,5 @@ export type InboxItem = { id: number; status: InboxStatus; quarantineReason: str
   messageAt: string | null; receivedAt: string; businessDate: string; deliveryCount: number;
   payloadMismatchCount: number; reprocessCount: number; piiPurged: boolean; reservationIds: number[];
   reviewNote?: string | null; reservationSummary?: InboxReservationSummary; candidateSummary?: InboxCandidateSummary };
-export type InboxDetail = { item: InboxItem; linkedReservations: ReservationDetail[]; processingHistoryAvailable: false };
+export type InboxDetail = { item: InboxItem; linkedReservations: ReservationDetail[];
+  linkedTablesIncomplete?: boolean; processingHistoryAvailable: false };

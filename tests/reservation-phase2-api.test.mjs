@@ -296,6 +296,12 @@ test('Inbox lists current reservation facts in one RPC and supports the pre-migr
     assert.deepEqual((await read()).candidateSummary, {
       customerName: '김민수', visitDate: '2026-12-26', visitTime: '20:00', partySize: 2, requestedTables: ['BAR1', 'BAR2'],
     });
+    for (const prefix of ['예약 문의?', '예약 변경', '예약 취소', '일반 대화']) {
+      assert.equal(dto.inboxListDto({ id: 10, status: 'received',
+        messageText: `${prefix}\n예약자: 김민수, 2026-12-26 20:00 2명` }).candidateSummary, undefined);
+    }
+    assert.equal(dto.inboxListDto({ id: 11, status: 'quarantined',
+      messageText: '신규 예약\n예약자: 김민수, 2026-12-26 20:00 2명' }).candidateSummary, undefined);
     const booking = await create(db, payload({ sourceInboxId: msg.inboxId }));
     const id = booking.id;
     assert.equal((await read()).reservationSummary, undefined);
@@ -306,12 +312,13 @@ test('Inbox lists current reservation facts in one RPC and supports the pre-migr
     assert.equal((await read()).candidateSummary, undefined);
     assert.deepEqual((await read()).reservationSummary.tableIds, []);
     const edited = (await h.request('update', { id, method: 'PATCH', body: {
-      expectedVersion: booking.version, customerName: 'Synthetic changed name', partySize: 5, reservedAt: '2026-12-26T20:40:00+07:00',
+      expectedVersion: booking.version, customerName: 'Synthetic changed name', partySize: 5, reservedAt: '2026-12-27T02:59:00+07:00',
     } })).body.reservation;
     const tableId = policy.reservationTables.find(t => t.name === '4').id;
     const assigned = (await h.request('assign', { id, body: { expectedVersion: edited.version, tableId } })).body.reservation;
     assert.deepEqual((await read()).reservationSummary, {
-      customerName: edited.customerName, reservedAt: edited.reservedAt, partySize: 5, status: assigned.status, tableIds: [tableId],
+      customerName: edited.customerName, reservedAt: edited.reservedAt, businessDate: '2026-12-26',
+      partySize: 5, status: assigned.status, tableIds: [tableId],
     });
     const released = await h.request('release', { id, body: {
       expectedVersion: assigned.version, linkId: assigned.tables[0].linkId, reason: 'synthetic release',
@@ -342,6 +349,21 @@ test('Inbox lists current reservation facts in one RPC and supports the pre-migr
     h.calls.length = 0;
     assert.equal((await h.request('inboxList', { query })).response.status, 403);
     assert.equal(h.calls.length, 0);
+    login(h, 4, 'leader');
+    h.setOverride(name => ({ error: null, data: name === 'reservation_inbox_get_v1'
+      ? { status: 'ok', item: { id: msg.inboxId, status: 'linked', reservationIds: [id] } }
+      : { status: 'not_found' } }));
+    h.calls.length = 0;
+    const missing = await h.request('inboxDetail', { id: msg.inboxId });
+    assert.equal(missing.response.status, 200);
+    assert.deepEqual(missing.body.linkedReservations, []);
+    assert.deepEqual(h.calls.map(([name]) => name), ['reservation_inbox_get_v1', 'reservation_get_v1']);
+    h.setOverride(name => ({ error: null, data: name === 'reservation_inbox_get_v1'
+      ? { status: 'ok', item: { id: msg.inboxId, status: 'linked', reservationIds: [id] } }
+      : { status: 'ok', reservation: { ...edited, tables: [{ linkId: 1, tableId: 'unknown' }] } } }));
+    const unmapped = await h.request('inboxDetail', { id: msg.inboxId });
+    assert.equal(unmapped.body.linkedTablesIncomplete, true);
+    assert.deepEqual(unmapped.body.linkedReservations[0].reservation.tables, []);
   } finally {
     await db.close();
     if (old === undefined) delete process.env.BABA_SESSION_SECRET;

@@ -36,7 +36,7 @@ begin
         when i.status <> 'linked' or i.pii_purged_at is not null or r.id is null then null
         when r.pii_purged_at is not null then jsonb_build_object('piiPurged', true)
         else jsonb_build_object(
-          'customerName', r.customer_name, 'reservedAt', r.reserved_at,
+          'customerName', r.customer_name, 'reservedAt', r.reserved_at, 'businessDate', r.business_date,
           'partySize', r.party_size, 'status', r.status,
           'tableIds', coalesce((
             select jsonb_agg(l.table_id order by l.table_id)

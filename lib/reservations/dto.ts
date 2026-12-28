@@ -1,4 +1,4 @@
-import { isTableId } from "./policy.ts";
+import { isDateKey, isTableId } from "./policy.ts";
 import { reservationStatuses, inboxStatuses, type Reservation, type ReservationDetail, type ReservationPermissions,
   type InboxItem, type InboxReservationSummary } from "./types.ts";
 import { analyzeZaloReservation } from "./zalo-candidate.ts";
@@ -96,10 +96,10 @@ function inboxReservationSummary(value: unknown): InboxReservationSummary | unde
   if (r.piiPurged === true) return { piiPurged: true };
   const customerName = text(r.customerName), reservedAt = text(r.reservedAt), partySize = number(r.partySize);
   const status = reservationStatuses.find(s => s === r.status);
-  if (!customerName?.trim() || !reservedAt || !Number.isFinite(Date.parse(reservedAt))
+  if (!customerName?.trim() || !reservedAt || !Number.isFinite(Date.parse(reservedAt)) || !isDateKey(r.businessDate)
     || partySize === null || partySize < 1 || partySize > 200 || !status
     || !Array.isArray(r.tableIds) || !r.tableIds.every(isTableId)) return;
-  return { customerName, reservedAt, partySize, status, tableIds: r.tableIds };
+  return { customerName, reservedAt, businessDate: r.businessDate, partySize, status, tableIds: r.tableIds };
 }
 
 export function inboxListDto(value: unknown): InboxItem {
@@ -112,8 +112,8 @@ export function inboxListDto(value: unknown): InboxItem {
   if (item.status === "received" && !item.reservationIds.length) {
     const messageText = text(record(value).messageText);
     if (messageText?.trim()) {
-      const { candidate, tables } = analyzeZaloReservation({ ...item, messageText });
-      if ("fields" in candidate) item.candidateSummary = {
+      const { intent, candidate, tables } = analyzeZaloReservation({ ...item, messageText });
+      if (intent === "new" && "fields" in candidate) item.candidateSummary = {
         ...candidate.fields, requestedTables: tables.unsafe ? [] : tables.tableNames.length ? tables.tableNames : tables.bar ? ["BAR"] : [],
       };
     }
