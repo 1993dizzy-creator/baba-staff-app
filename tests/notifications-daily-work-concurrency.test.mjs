@@ -69,5 +69,18 @@ test('keeping and holiday work on real PostgreSQL', { timeout: 170_000 }, async 
       await admin.query('update notification_private.daily_work_scans set scanned_for = scanned_for - 1'); await drain();
       assert.equal((await one(`select count(*)::int n from notification_private.notifications where type_code = $1 and subject_id = '9001' and status = 'open'`, [KEEPING])).n, 1);
     });
+    await t.test('first activation, two sweeps and a write path at once: every existing one once, none missed', async () => {
+      const ids = [9101,9102,9103,9104,9105,9106,9107,9108,9109,9110];
+      await admin.query(`update notification_private.policies set enabled = false where type_code = '${KEEPING}'; delete from notification_private.daily_work_scans where type_code = '${KEEPING}';
+        alter table public.bar_keepings disable trigger user; insert into public.bar_keepings(id,expires_at,created_at) overriding system value select g,current_date - 5,now() - interval '90 days' from generate_series(9101,9110) g;
+        alter table public.bar_keepings enable trigger user`);
+      for (const id of ids.slice(0, 5)) assert.equal((await sync(a, KEEPING, id)).results[0].status, 'disabled');
+      await admin.query(`update notification_private.policies set enabled = true,updated_at = now() where type_code = '${KEEPING}'`);
+      const c = await cluster.connect();
+      const run = async conn => { for (let i = 0; i < 40; i += 1) { const items = (await candidates(conn)).items.filter(x => x.type === KEEPING); if (!items.length) return; for (const x of items) await sync(conn, x.type, x.subject); } };
+      await Promise.all([run(a), run(b), (async () => { for (const id of [...ids, ...ids]) await sync(c, KEEPING, id); })()]);
+      await run(a);
+      assert.deepEqual(await one(`select count(*)::int n,count(distinct subject_id)::int subjects,count(*) filter (where status = 'open')::int open from notification_private.notifications where type_code = $1 and subject_id::int between 9101 and 9110`, [KEEPING]), { n: 10, subjects: 10, open: 10 });
+    });
   } finally { await cluster.stop(); }
 });

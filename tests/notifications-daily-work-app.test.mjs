@@ -42,32 +42,58 @@ test('an older DB without the types still serves every other type, and an older 
   assert.ok(Object.values(app.WORK_GROUPS).flat().every(type => type !== KEEPING && type !== HOLIDAY), 'never named in a group request');
 });
 
-test('BAR action route: only a saved change of the date, the product or the status', async t => {
+test('BAR action route: one RPC only when the saved change can matter to the expiry work', async t => {
   t.mock.method(console, 'error');
-  const scheduled = []; let answer = { status: 'ok', version: 2 };
-  const query = { select: () => query, eq: () => query, maybeSingle: async () => ({ data: { status: 'active', zone_code: 'A1' }, error: null }) };
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2028-06-10T05:00:00Z') });
+  const DUE = { expires_at: '2028-06-24', stored_at: '2028-03-24' }, LATER = { expires_at: '2028-06-25', stored_at: '2028-03-25' };
+  let current; const scheduled = []; let answer = { status: 'ok', version: 2 };
+  const query = { select: () => query, eq: () => query, maybeSingle: async () => ({ data: { status: 'active', zone_code: 'A1', liquor_name: 'QA', ...current }, error: null }) };
   const { POST } = loadTs('app/api/bar/keepings/[id]/actions/route.ts', {
     'next/server': { NextResponse: { json: (body, init) => Response.json(body, init) } },
     '@/lib/bar/permissions': { canManageBarKeeping: () => true, canReactivateBarKeeping: () => true, canEditClosedBarKeeping: () => true },
     '@/lib/bar/server-auth': { getBarServerActor: async () => ({ actor: { id: 1 } }) }, '@/lib/bar/keeping': keeping,
     '@/lib/bar/keeping-server': { cleanId: Number, cleanVersion: Number, cleanText: v => v ?? null, cleanDate: v => v, cleanDateTime: v => v, cleanPercent: v => v,
       validKeepingZone: async () => true, resolveKeepingLiquor: async () => ({ liquorName: 'QA', liquorSource: 'external', inventoryItemId: null }), removeKeepingFiles: async () => ({}) },
-    '@/lib/bar/keeping-reactivate-request': { KEEPING_REACTIVATE_RPC: 'r', parseReactivateActionForm: async () => ({ ok: true, version: 1, payload: {}, detail: null, thumbnail: null, rpc: 'r' }) },
+    '@/lib/bar/keeping-reactivate-request': { KEEPING_REACTIVATE_RPC: 'r', parseReactivateActionForm: async () => ({ ok: true, version: 1, payload: { stored_at: current.next }, detail: null, thumbnail: null, rpc: 'r' }) },
     '@/lib/supabase/server': { supabaseServer: { from: () => query, rpc: async () => ({ data: answer, error: null }) } },
     '@/lib/notifications/types': types, '@/lib/notifications/work': { scheduleWorkSubject: (...args) => scheduled.push(args) },
   });
   const send = async (action, payload = {}) => { const body = new FormData(); body.set('action', action); body.set('version', '1'); body.set('payload', JSON.stringify(payload));
     return (await POST(new Request('http://localhost/', { method: 'POST', body }), { params: Promise.resolve({ id: '5' }) })).status; };
-  const update = { customerName: 'x', storedAt: '2028-01-01' }, used = { usedAt: '2028-01-01T00:00:00Z' };
-  for (const [action, payload, expected] of [['update', update, 1], ['close', { closeReason: 'finished', closedAt: 'x' }, 1], ['reactivate', {}, 1],
-    ['use', { ...used, remainingPercent: 0, finish: true }, 1], ['use', { ...used, remainingPercent: 0 }, 0], ['correct_remaining', { remainingPercent: 0 }, 0], ['move', { zoneCode: 'B1' }, 0]]) {
-    scheduled.length = 0; assert.equal(await send(action, payload), 200, action);
-    assert.deepEqual(scheduled, expected ? [[KEEPING, 5]] : [], `${action} ${JSON.stringify(payload)}`);
+  const update = { customerName: 'x' }, used = { usedAt: '2028-01-01T00:00:00Z' };
+  const close = { closeReason: 'finished', closedAt: 'x' }, finish = { ...used, remainingPercent: 0, finish: true }, move = { ...update, zoneCode: 'B1' };
+  for (const [state, action, payload, expected] of [
+    // Customer, contact or note only: never, also while it is due.
+    [DUE, 'update', { ...update, storedAt: DUE.stored_at }, 0], [LATER, 'update', { ...update, storedAt: LATER.stored_at }, 0], [DUE, 'update_with_move', { ...move, storedAt: DUE.stored_at }, 0],
+    // Another product: only while it is due.
+    [{ ...DUE, liquor_name: 'Old' }, 'update', { ...update, storedAt: DUE.stored_at }, 1], [{ ...LATER, liquor_name: 'Old' }, 'update', { ...update, storedAt: LATER.stored_at }, 0],
+    // Another date: out of the range, into it, or far from it.
+    [DUE, 'update', { ...update, storedAt: '2028-06-01' }, 1], [DUE, 'update_with_move', { ...move, storedAt: '2028-06-01' }, 1], [LATER, 'update', { ...update, storedAt: '2028-03-20' }, 1], [LATER, 'update', { ...update, storedAt: '2028-06-01' }, 0],
+    [DUE, 'close', close, 1], [LATER, 'close', close, 0], [{ expires_at: null, stored_at: '2028-06-01' }, 'close', close, 1], [{ expires_at: 'infinity', stored_at: '2028-06-01' }, 'close', close, 1],
+    [DUE, 'use', finish, 1], [LATER, 'use', finish, 0], [DUE, 'use', { ...used, remainingPercent: 0 }, 0], [DUE, 'correct_remaining', { remainingPercent: 0 }, 0], [DUE, 'move', { zoneCode: 'B1' }, 0],
+    [{ ...DUE, status: 'closed', next: '2028-03-01' }, 'reactivate', {}, 1], [{ ...DUE, status: 'closed', next: '2028-06-10' }, 'reactivate', {}, 0]]) {
+    current = state; scheduled.length = 0; assert.equal(await send(action, payload), 200, action);
+    assert.deepEqual(scheduled, expected ? [[KEEPING, 5]] : [], `${action} ${JSON.stringify([state, payload])}`);
   }
   scheduled.length = 0; answer = { status: 'conflict', version: 3 };
-  assert.equal(await send('update', update), 409); assert.deepEqual(scheduled, []);
+  current = DUE; assert.equal(await send('close', close), 409); assert.deepEqual(scheduled, []);
   for (const [file, count] of [['app/api/bar/keepings/route.ts', 1], ['app/api/bar/keepings/[id]/route.ts', 1], ['app/api/admin/store-settings/holidays/prepare-year/route.ts', 3]])
     assert.equal(readFileSync(file, 'utf8').split('scheduleWorkSubject(').length - 1, count, file);
+});
+
+test('a stored date is skipped only when three months later cannot be in the range (every day of four years)', () => {
+  const day = n => new Date(Date.UTC(2027, 0, 1) + n * 86_400_000).toISOString().slice(0, 10);
+  let skipped = 0;
+  for (let n = 0; n < 1461; n += 1) {
+    const stored = day(n), [y, m, d] = stored.split('-').map(Number);
+    const expires = new Date(Date.UTC(y, m + 2, Math.min(d, new Date(Date.UTC(y, m + 3, 0)).getUTCDate()))).toISOString().slice(0, 10);
+    for (const after of [0, 70, 73, 74, 75, 76, 77, 78, 79, 80, 100]) {
+      const may = keeping.keepingStoredDateMayBeDue(stored, day(n + after));
+      if (keeping.keepingExpiryDue(expires, day(n + after))) assert.ok(may, stored + ' + ' + after); else if (!may) skipped += 1;
+    }
+  }
+  assert.ok(skipped > 1461 * 3);
+  for (const bad of [null, undefined, '', 'infinity']) assert.equal(keeping.keepingStoredDateMayBeDue(bad), true);
 });
 
 test('card: expired, today, days left, no usable date; the state is of today, not of the event', t => {

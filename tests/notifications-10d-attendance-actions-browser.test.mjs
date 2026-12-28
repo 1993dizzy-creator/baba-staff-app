@@ -13,7 +13,6 @@ const stubs = {
   '@/components/Container': 'module.exports=({children})=>require("react").createElement("main",{style:{padding:12,maxWidth:720,margin:"0 auto",fontFamily:"sans-serif"}},children);',
   '@/components/notifications/PushDeviceSettings': 'module.exports=()=>null;',
   '@/components/notifications/NotificationRefreshButton': 'exports.NotificationRefreshButton=props=>require("react").createElement("button",props,"R");',
-  '@/components/work-banner/AdminWork': 'exports.useAdminWorkScope=()=>null;exports.notificationWorkHref="/notifications?view=work";exports.AdminWork=()=>null;',
   '@/lib/auth/client-session': 'exports.attendanceFetch=(...args)=>window.qa.fetch(...args);',
   '@/components/attendance/useMonthlyAttendanceSummary': 'exports.invalidateMonthlyAttendanceSummary=month=>{(window.qa.invalidated??=[]).push(month);};',
 };
@@ -227,5 +226,94 @@ test('network loss, refusal, failed read, already handled and user switch never 
     await reply(page, API, { ok: true, ...reviews });
     await page.waitForTimeout(100);
     assert.equal(await panel(page).getByRole('button', { name: t.useRaw }).count(), 0);
+  } finally { await fixture.close(); }
+});
+
+// Single center: one list at every address, the keeping / holiday cards, and a whole card as the target.
+const hubItem = (id, typeCode, ko, vi, href, extra = {}) => ({ id, typeCode, domain: 'system', severity: 'normal',
+  titleKo: ko[0], bodyKo: ko[1], titleVi: vi[0], bodyVi: vi[1], subjectType: 'x', subjectId: String(id), href, status: 'open',
+  firstObservedAt: '2026-12-28T01:00:00Z', lastObservedAt: '2026-12-28T01:00:00Z', resolvedAt: null, readAt: null, ...extra });
+const keepingItem = (id, name, date, extra) => hubItem(id, 'bar.keeping_expiry',
+  ['BAR 키핑 만료 확인', `${name} · ${date}\n키핑 만료일을 확인해 주세요.`], ['Kiểm tra hạn lưu giữ tại BAR', `${name} · ${date}\nVui lòng kiểm tra hạn lưu giữ.`], `/bar/keeping/${id}`, extra);
+const LONG_NAME = 'Glenfiddich 18 Years Small Batch Reserve Single Malt Scotch Whisky 700ml';
+const hubItems = [
+  keepingItem(1, LONG_NAME, '2026-12-27'), keepingItem(2, 'Macallan 12', '2026-12-28'), keepingItem(3, 'Hennessy VSOP', '2027-01-11'), keepingItem(4, 'Jameson', '-'),
+  hubItem(5, 'system.holiday_unprepared', ['공휴일 미준비', '2027년 BABA 공휴일이 저장되지 않았습니다.\n점포설정에서 공휴일을 준비해 주세요.'],
+    ['Chưa chuẩn bị ngày lễ', 'Chưa lưu ngày lễ BABA năm 2027.\nVui lòng chuẩn bị ngày lễ trong cài đặt cửa hàng.'], '/admin/settings/store?tab=holidays&year=2027', { severity: 'warning' }),
+  hubItem(6, 'partner.supplier_registration_pending', ['거래처 등록대기', 'Công ty TNHH Thực phẩm An Liên · 거래처 등록을 확인해 주세요.'],
+    ['Nhà cung cấp chờ đăng ký', 'Công ty TNHH Thực phẩm An Liên · Vui lòng kiểm tra đăng ký.'], '/admin/ledger/settings?tab=partners&view=pending'),
+  hubItem(7, 'system.unknown', ['안내', '연결 화면 없음'], ['Thông báo', 'Không có màn hình'], null),
+  keepingItem(8, 'Absolut', '2026-12-20', { status: 'resolved', resolvedAt: '2026-12-28T02:00:00Z' }),
+];
+async function openHub(page, { lang, width, query = '', next = null }) {
+  await page.setViewportSize({ width, height: 800 });
+  await page.reload();
+  await page.clock.setFixedTime(new Date('2026-12-28T12:00:00+07:00'));
+  await page.evaluate(([lang, query]) => {
+    localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
+    Object.assign(window.qa, { lang, query, pathname: '/notifications', pushed: [] });
+    window.qa.router.push = href => window.qa.pushed.push(href);
+    window.fetch = window.qa.fetch;
+    window.mount();
+  }, [lang, query]);
+  await reply(page, '/api/notifications?', { ok: true, available: true, items: hubItems, nextBeforeId: next });
+  await page.locator('[data-notification-id]').first().waitFor();
+}
+
+test('single center in KO/VI at 320, 390 and 1280 px: the same list at both addresses, new types, no overflow, cards of 44 px or more', options, async () => {
+  const fixture = await maintenanceFixture('app/(protected)/notifications/page.tsx', stubs);
+  const { page } = fixture;
+  try {
+    mkdirSync('.local', { recursive: true });
+    const shots = mkdtempSync('.local/notification-center-');
+    for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
+      const seen = [];
+      for (const query of ['', 'view=work']) {
+        await openHub(page, { lang, width, query });
+        if (!query) await page.screenshot({ path: `${shots}/center-${lang}-${width}.png`, fullPage: true });
+        assert.equal(await page.locator('nav button').count(), 3, 'all / open / resolved');
+        assert.equal(await page.locator('nav a, [data-work-banner]').count(), 0);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        assert.ok((await page.locator('[data-notification-id]').evaluateAll(cards => cards.map(card => card.getBoundingClientRect().height))).every(height => height >= 44));
+        assert.equal(await page.evaluate(() => window.qa.requests.filter(r => /work-summary|leave-pending-summary/.test(r.url)).length), 0);
+        seen.push(await page.locator('ul').innerText());
+      }
+      assert.equal(seen[0], seen[1]);
+      const detail = id => page.locator(`[data-notification-id="${id}"] [data-notification-detail]`).innerText();
+      assert.equal(await detail(1), lang === 'ko' ? `${LONG_NAME} · 26-12-27 · 만료` : `${LONG_NAME} · 27/12/2026 · Đã hết hạn`);
+      assert.match(await detail(2), lang === 'ko' ? /오늘 만료$/ : /Hết hạn hôm nay$/);
+      assert.match(await detail(3), lang === 'ko' ? /14일 남음$/ : /còn 14 ngày$/);
+      assert.match(await detail(4), lang === 'ko' ? /만료일 확인 필요$/ : /Cần kiểm tra hạn$/);
+      assert.match(await detail(5), /2027/);
+    }
+  } finally { await fixture.close(); }
+});
+
+test('a touch anywhere on a card opens it once, also touched twice or on two cards; no link, no action; next page by its last id', options, async () => {
+  const fixture = await maintenanceFixture('app/(protected)/notifications/page.tsx', stubs);
+  const { page } = fixture;
+  try {
+    const pushed = count => page.waitForFunction(count => window.qa.pushed.length === count, count).then(() => page.evaluate(() => window.qa.pushed));
+    const opened = () => reads(page, '/nothing').then(() => page.evaluate(() => window.qa.requests.filter(r => r.url.includes('/api/notifications/read')).length));
+    const answer = () => reply(page, '/api/notifications/read', { ok: true }, { method: 'POST' });
+    await openHub(page, { lang: 'ko', width: 320, next: 8 });
+    const part = (id, name) => page.locator(`[data-notification-id="${id}"] [data-notification-${name}]`);
+    await part(7, 'title').click();
+    assert.equal(await opened(), 0);
+    await part(1, 'detail').dblclick();
+    await part(2, 'title').click();
+    assert.equal(await opened(), 1, 'one at a time');
+    await answer();
+    assert.deepEqual(await pushed(1), ['/bar/keeping/1']);
+    await part(3, 'status').click(); await answer();
+    assert.equal((await pushed(2))[1], '/bar/keeping/3');
+    await page.locator('[data-notification-id="5"] button').click(); await answer();
+    assert.equal((await pushed(3))[2], '/admin/settings/store?tab=holidays&year=2027', 'the arrow opens it once too');
+    assert.equal(await opened(), 3);
+    await page.locator('ul + button').click();
+    assert.match(await page.evaluate(() => window.qa.requests.filter(r => r.url.includes('/api/notifications?')).at(-1).url), /[?&]before=8(&|$)/);
+    await reply(page, '/api/notifications?', { ok: true, available: true, items: [keepingItem(9, 'Next', '2026-12-28')], nextBeforeId: null });
+    await page.locator('[data-notification-id="9"]').waitFor();
+    assert.equal(await page.locator('[data-notification-id]').count(), 9);
   } finally { await fixture.close(); }
 });

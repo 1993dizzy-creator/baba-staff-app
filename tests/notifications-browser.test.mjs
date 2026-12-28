@@ -143,13 +143,11 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
     const fits = async (page, label) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), label + ' horizontal overflow');
     const headerHeight = page => page.evaluate(() => document.querySelector('header').getBoundingClientRect().height);
 
-    await t.test('work hub route, tabs, history navigation and one read per explicit entry at 320px', async () => {
+    await t.test('admin home opens the one center at its earlier address, without tabs or a work detail read, at 320px', async () => {
       for (const lang of ['ko', 'vi']) {
         const { page, context } = await open(U.owner, { lang, width: 320, path: '/login', clock: true });
         try {
           const labels = notificationHubText[lang];
-          const leaveDetail = '/attendance/leave?date=2026-12-09&recordId=44';
-          const holidays = '/admin/settings/store?tab=holidays&year=2027';
           let workReads = 0, leaveReads = 0;
           await page.clock.setFixedTime(new Date('2026-12-13T12:00:00+07:00'));
           await page.route(/\/api\/admin\/work-summary(?:\?details=1)?$/, route => {
@@ -170,23 +168,13 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
             return route.fulfill({ json: { ok: true, pendingCount: 2, oldestWorkDate: '2026-12-09', oldestRecordId: 44 } });
           });
           const region = page.getByRole('region', { name: labels.work });
-          const nav = page.getByRole('navigation', { name: labels.navigation });
-          const workTab = nav.getByRole('link', { name: labels.work });
-          const historyTab = nav.getByRole('link', { name: labels.history });
-          const hold = page.locator(`a[href="${holidays}"]`);
-          const leave = page.locator(`a[href="${leaveDetail}"]`);
-          const expand = async link => {
-            const banner = region.locator('[data-work-banner]').filter({ has: link });
-            await banner.locator('button[aria-expanded="false"]').press('Enter');
-            await link.waitFor();
-          };
           await page.goto(origin + '/admin');
           await region.getByText(lang === 'ko' ? '확인 필요' : 'Cần kiểm tra', { exact: true }).waitFor();
           await region.getByRole('status').filter({ hasText: lang === 'ko' ? '일부 미확인' : 'Chưa xác nhận một số mục' }).waitFor();
           const mainCounts = region.getByRole('listitem');
           await mainCounts.nth(1).waitFor();
-          assert.deepEqual(await mainCounts.locator(':scope > span:not([class])').allTextContents(), ['2', '4']);
-          assert.equal(await region.getByRole('link').count(), 1);
+          assert.deepEqual(await mainCounts.locator(':scope > * > span:not([class])').allTextContents(), ['2', '4']);
+          assert.equal(await region.getByRole('link').count(), 4, 'leave, supplier, holidays and the center');
           assert.equal(await region.locator('[data-work-banner], [aria-expanded]').count(), 0);
           await fits(page, `admin-work-summary-${lang}`);
           assert.equal(workReads, 1);
@@ -196,58 +184,19 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
           assert.equal(await hubLink.locator('svg[aria-hidden="true"]').count(), 1);
           await hubLink.press('Enter');
           await page.waitForURL('**/notifications?view=work');
-          await expand(hold);
-          await expand(leave);
-          await expand(page.locator('a[href="/admin/ledger/settings?tab=partners&view=pending"]'));
-          assert.equal(await workTab.getAttribute('aria-current'), 'page');
-          assert.equal(workReads, 2);
-          assert.equal(leaveReads, leaveAtMain + 1);
-          assert.equal(await page.locator(`a[href="${leaveDetail}"]`).count(), 1);
-          assert.equal(await page.getByTestId('notification-badge').textContent(), '34');
-          assert.equal(await region.getByRole('button', { name: /업무 화면에서 확인|Xem tại màn hình nghiệp vụ/ }).count(), 0);
-          assert.equal(await region.locator('a[href="/admin/sales"], a[href="/admin/ledger/entries"], a[href="/admin/users"]').count(), 0);
-          await fits(page, `work-hub-${lang}`);
+          await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
+          await page.locator('main li').first().waitFor();
+          assert.equal(await region.count(), 0);
+          assert.equal(await page.locator('main nav a, [data-work-banner]').count(), 0);
+          await fits(page, `notification-center-${lang}`);
           const poll = page.waitForResponse('**/api/notifications/summary');
           await page.clock.fastForward(120_001);
           await poll;
-          assert.equal(workReads, 2);
-
-          const documentToken = await page.evaluate(() => {
-            const token = crypto.randomUUID();
-            window.qaNotificationsDocument = token;
-            return token;
-          });
-          await historyTab.click();
-          await page.waitForURL('**/notifications');
-          await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
-          await page.locator('main li').first().waitFor();
-          assert.equal(await page.evaluate(() => window.qaNotificationsDocument), documentToken);
-          assert.equal(await leave.count(), 0);
-          assert.equal(await page.locator('[data-work-banner]').count(), 0);
-          await fits(page, `notification-history-${lang}`);
-          assert.equal(await historyTab.getAttribute('aria-current'), 'page');
-          assert.equal(workReads, 2);
-          assert.equal(leaveReads, leaveAtMain + 1);
-
-          await page.goBack();
-          await page.waitForURL('**/notifications?view=work');
-          await expand(hold);
-          assert.equal(workReads, 3);
-          const bellDocument = page.waitForRequest(request =>
-            request.isNavigationRequest() && new URL(request.url()).pathname === '/notifications');
           await bell(page, lang).click();
-          await bellDocument;
           await page.waitForURL('**/notifications');
-          await page.getByRole('heading', { name: notificationText[lang].title, exact: true }).waitFor();
           await page.locator('main li').first().waitFor();
-          assert.equal(workReads, 3);
-
-          await page.goto(origin + '/notifications?view=work');
-          await expand(hold);
-          assert.equal(workReads, 4);
-          await hold.click();
-          await page.waitForURL(`**${holidays}`);
-          assert.equal(workReads, 4);
+          assert.equal(workReads, 1);
+          assert.equal(leaveReads, leaveAtMain);
         } finally { await context.close(); }
       }
       const staff = await open(U.staffNullPart);
@@ -259,7 +208,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         });
         await staff.page.goto(origin + '/notifications?view=work');
         await staff.page.getByText(notificationText.ko.empty, { exact: true }).waitFor();
-        assert.equal(await staff.page.getByRole('navigation', { name: notificationHubText.ko.navigation }).count(), 0);
+        assert.equal(await staff.page.locator('main nav a').count(), 0);
         assert.equal(workReads, 0);
       } finally { await staff.context.close(); }
     });

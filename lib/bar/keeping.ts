@@ -50,6 +50,17 @@ export function keepingExpiryWindow(today = vietnamToday()) {
   return { today, through: end.toISOString().slice(0, 10) };
 }
 
+/** The range of the BAR expiry work, as in the DB (keeping_expiry_due): expired, within 14 days, or no usable date. */
+export function keepingExpiryDue(expiresAt: string | null | undefined, today = vietnamToday()) {
+  return !expiresAt || expiresAt <= keepingExpiryWindow(today).through || expiresAt > KEEPING_MAX_EXPIRY_DATE;
+}
+
+/** The DB stores the expiry as three months (at least 89 days) after this date: false only when it cannot be due yet. */
+export function keepingStoredDateMayBeDue(storedAt: string | null | undefined, today = vietnamToday()) {
+  const days = keepingRemainingDays(storedAt ?? null, today);
+  return days === null || days + 89 <= KEEPING_EXPIRY_WARNING_DAYS;
+}
+
 function calendarTime(value: string | null) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value < KEEPING_MIN_EXPIRY_DATE) return NaN;
   const time = Date.parse(`${value}T00:00:00Z`);

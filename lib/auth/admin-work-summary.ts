@@ -1,11 +1,10 @@
 import { keepingExpiryWindow, vietnamToday } from "@/lib/bar/keeping";
 import { canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { getBusinessDate } from "@/lib/common/business-time";
-import { readWorkDetails, type WorkDetail } from "./work-summary-details";
 
 export const adminWorkRoles = ["owner", "master", "manager", "leader"] as const;
 
-export type WorkCount = { status: "ready"; count: number; checkedAt: string; items?: WorkDetail[] }
+export type WorkCount = { status: "ready"; count: number; checkedAt: string }
   | { status: "failed" | "forbidden" | "out-of-season" | "incomplete" };
 
 export function adminWorkDates(now = new Date()) {
@@ -62,10 +61,9 @@ function parseWork(value: unknown, available: boolean, offSeason: boolean, key: 
   if (offSeason) return { status: value.status === "out-of-season" ? "out-of-season" : "failed" };
   if (value.status === "ready" && typeof value.count === "number" && Number.isSafeInteger(value.count) &&
     value.count >= 0 && (!holiday || value.count <= 1) && isoInstant(value.checkedAt)) {
-    const items = holiday ? undefined : readWorkDetails(value.items, value.count, key);
     // A previous server version may still return a prepared year as an official review task.
     return { status: "ready", count: holiday && value.holidayReview === true ? 0 : value.count,
-      checkedAt: value.checkedAt, ...(items && { items }) };
+      checkedAt: value.checkedAt };
   }
   return { status: holiday && value.status === "incomplete" ? "incomplete" : "failed" };
 }

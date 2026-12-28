@@ -1,7 +1,7 @@
 import { NextRequest,NextResponse } from "next/server";
 import { canEditClosedBarKeeping,canManageBarKeeping,canReactivateBarKeeping } from "@/lib/bar/permissions";
 import { getBarServerActor } from "@/lib/bar/server-auth";
-import { isKeepingCloseReason } from "@/lib/bar/keeping";
+import { isKeepingCloseReason,keepingExpiryDue,keepingStoredDateMayBeDue } from "@/lib/bar/keeping";
 import { cleanDate,cleanDateTime,cleanId,cleanPercent,cleanText,cleanVersion,removeKeepingFiles,resolveKeepingLiquor,uploadKeepingFiles,validKeepingZone } from "@/lib/bar/keeping-server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { KEEPING_NOTIFICATION_TYPE } from "@/lib/notifications/types";
@@ -14,7 +14,7 @@ export async function POST(request:NextRequest,context:Context){
   let uploaded:{imagePath:string;thumbnailPath:string}|null=null;
   try{const {actor,response}=await getBarServerActor();if(response||!actor)return response;if(!canManageBarKeeping(actor))return forbidden();
     const id=cleanId((await context.params).id);if(!id)return bad("Invalid keeping id");const form=await request.formData();const action=String(form.get("action")??"");if(!ACTIONS.has(action))return bad("Invalid action");
-    const {data:current,error:currentError}=await supabaseServer.from("bar_keepings").select("status,image_path,thumbnail_path,zone_code").eq("id",id).maybeSingle();if(currentError)throw currentError;if(!current)return NextResponse.json({ok:false,error:"Keeping not found"},{status:404});
+    const {data:current,error:currentError}=await supabaseServer.from("bar_keepings").select("status,image_path,thumbnail_path,zone_code,expires_at,stored_at,liquor_name").eq("id",id).maybeSingle();if(currentError)throw currentError;if(!current)return NextResponse.json({ok:false,error:"Keeping not found"},{status:404});
     if(action==="reactivate"&&!canReactivateBarKeeping(actor))return forbidden();if(current.status==="closed"&&action==="replace_photo"&&!canEditClosedBarKeeping(actor))return forbidden();if(current.status==="closed"&&!new Set(["replace_photo","reactivate"]).has(action))return conflict("Invalid state");
     let version:number;let payload:Record<string,unknown>;let detail:FormDataEntryValue|null;let thumb:FormDataEntryValue|null;let mutationRpc:string=KEEPING_REACTIVATE_RPC;
     if(action==="reactivate"){
@@ -32,10 +32,20 @@ export async function POST(request:NextRequest,context:Context){
     const rpc=action==="update_with_move"?"bar_update_and_move_keeping":mutationRpc;const {data,error}=await supabaseServer.rpc(rpc,{p_id:id,p_expected_version:version,...(action==="update_with_move"?{p_update_payload:payload.update,p_move_payload:payload.move}:{p_action:action,p_payload:payload}),p_actor_user_id:actor.id});if(error)throw error;
     if(data?.status!=="ok"){if(uploaded)await removeKeepingFiles([uploaded.imagePath,uploaded.thumbnailPath],"KEEPING_ACTION_COMPENSATION");if(data?.status==="conflict")return NextResponse.json({ok:false,error:"Another user updated this keeping",code:"VERSION_CONFLICT",version:data.version},{status:409});if(["invalid_state","same_zone"].includes(data?.status))return conflict("Invalid keeping state");return bad("Invalid action data");}
     uploaded=null;if(payload.image_path)await removeKeepingFiles([data.old_image_path,data.old_thumbnail_path],"KEEPING_OLD_PHOTO_CLEANUP");
-    // Only what can change the expiry work: the date, the product or the status.
-    if(action==="update"||action==="update_with_move"||action==="close"||action==="reactivate"||payload.finish===true)scheduleWorkSubject(KEEPING_NOTIFICATION_TYPE,id);
+    if(changesExpiryWork(action,payload,current))scheduleWorkSubject(KEEPING_NOTIFICATION_TYPE,id);
     return NextResponse.json({ok:true,version:data.version});
   }catch(error){if(uploaded)await removeKeepingFiles([uploaded.imagePath,uploaded.thumbnailPath],"KEEPING_ACTION_COMPENSATION");console.error("[KEEPING_ACTION_ERROR]",error);return NextResponse.json({ok:false,error:"Failed to update keeping"},{status:500});}}
+
+/** Only what can change the expiry work of this keeping; a missed case is still marked by the DB and found by the next cron. */
+function changesExpiryWork(action:string,payload:Record<string,unknown>,current:{status:string;expires_at:string|null;stored_at:string|null;liquor_name:string}){
+  const due=current.status==="active"&&keepingExpiryDue(current.expires_at);
+  if(action==="close"||payload.finish===true)return due;
+  const next=(action==="update_with_move"?payload.update:payload) as {stored_at?:string;liquor_name?:string};
+  if(action==="reactivate")return keepingStoredDateMayBeDue(next.stored_at??current.stored_at);
+  if(action!=="update"&&action!=="update_with_move"||current.status!=="active")return false;
+  if(next.stored_at!==current.stored_at)return due||keepingStoredDateMayBeDue(next.stored_at);
+  return due&&next.liquor_name!==current.liquor_name;
+}
 
 async function validate(action:string,raw:Record<string,unknown>,currentZone:string,allowClosed:boolean):Promise<Record<string,unknown>|null>{
   if(action==="update_with_move"){const update=await validate("update",raw,currentZone,allowClosed),move=await validate("move",raw,currentZone,allowClosed);return update&&move?{update,move}:null;}

@@ -132,103 +132,50 @@ test("current holiday alerts stay active all year and both years share one bound
   assert.deepEqual(failedSummary.currentHoliday, { status: "failed" });
 });
 
-test("opt-in details reuse the four reads, keep exact totals and expose only permitted work", async t => {
+test("the summary is counts only, also for an older client that still asks for details", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse(at) });
   const api = settingsApi();
   api.tables.business_partner_supplier_aliases = Array.from({ length: 10 }, (_, index) => ({
-    id: index + 1, supplier_name: `Alias ${index + 1}`, status: "pending",
-    last_seen_at: "2026-12-01", business_partner_id: index === 0 ? null : 90,
+    id: index + 1, supplier_name: `Alias ${index + 1}`, status: "pending", last_seen_at: "2026-12-01", business_partner_id: null,
   }));
-  api.tables.ledger_reserve_scheduled_allocations = [
-    { id: 26, reserve_plan_id: 91, scheduled_month: "2026-12-01", planned_amount: 500, status: "pending" },
-    { id: 27, reserve_plan_id: 91, scheduled_month: "2027-01-01", planned_amount: 500, status: "pending" },
-  ];
-  api.tables.bar_keepings = [
-    { id: 31, customer_name: "Customer", liquor_name: "Product", expires_at: null, status: "active" },
-    { id: 32, customer_name: "Closed", liquor_name: "Product", expires_at: null, status: "closed" },
-  ];
-  api.tables.store_holiday_calendars = [{ year: 2027, country_code: "VN" }];
-  api.tables.store_holidays = [{ id: 1, calendar_year: 2027 }];
-  const response = await api.request(path + "?details=1");
-  const payload = await response.json();
-  const { work: details } = payload;
-  assert.equal(response.status, 200);
-  assert.equal(details.supplier.count, 10);
-  assert.equal(details.supplier.items.length, 8);
-  assert.deepEqual(details.supplier.items.slice(0, 2), [
-    { kind: "supplier", id: 1, name: "Alias 1", unlinked: true },
-    { kind: "supplier", id: 2, name: "Alias 2", unlinked: false },
-  ]);
-  assert.deepEqual(details.reserves.items, [
-    { kind: "reserves", id: 26, name: api.tables.ledger_reserve_plans[0].name, month: "2026-12-01", amount: 500 },
-  ]);
-  assert.deepEqual(details.bar.items, [
-    { kind: "bar", id: 31, name: "Customer", product: "Product", expiresAt: null },
-  ]);
-  assert.equal(details.holidays.count, 0);
-  assert.equal(details.holidays.items, undefined);
+  const payload = await (await api.request(path + "?details=1")).json();
+  assert.equal(payload.work.supplier.count, 10);
+  assert.doesNotMatch(JSON.stringify(payload), /items|Alias/);
   assert.equal(api.calls.length, 4);
-  assert.ok(api.calls.every(call => call.rows <= 8));
-  assert.deepEqual(api.rpcs, []);
-
   const { parseAdminWorkSummary } = loadTs("lib/auth/admin-work-summary.ts", {
     "@/lib/bar/keeping": await import("../lib/bar/keeping.ts"),
     "@/lib/bar/permissions": await import("../lib/bar/permissions.ts"),
     "@/lib/common/business-time": await import("../lib/common/business-time.ts"),
-    "./work-summary-details": await import("../lib/auth/work-summary-details.ts"),
   });
-  const parsed = parseAdminWorkSummary(payload);
-  assert.deepEqual(parsed?.work, details);
-  const countsOnly = await (await api.request(path)).json();
-  assert.equal(parseAdminWorkSummary(countsOnly)?.work.holidays.count, 0);
-  assert.equal(countsOnly.work.supplier.items, undefined);
-
-  payload.work.supplier.holidayReview = true;
-  payload.work.holidays.items = details.supplier.items.slice(0, 1);
-  Object.assign(payload.work.holidays, { count: 1, holidayReview: true, holidayDifference: true });
-  const mismatched = parseAdminWorkSummary(payload);
-  assert.equal(mismatched?.work.supplier.holidayReview, undefined);
-  assert.equal(mismatched?.work.holidays.items, undefined);
-  assert.equal(mismatched?.work.holidays.count, 0);
-
+  assert.deepEqual(parseAdminWorkSummary(payload)?.work, payload.work);
+  Object.assign(payload.work.holidays, { status: "ready", count: 1, checkedAt: at, holidayReview: true });
+  payload.work.supplier.items = [{ id: 1 }];
+  const old = parseAdminWorkSummary(payload);
+  assert.equal(old?.work.supplier.items, undefined);
   const restricted = settingsApi({ actor: { id: 5, role: "leader", part: "bar" } });
   const body = await (await restricted.request(path + "?details=1")).json();
-  assert.deepEqual(body.work.supplier, { status: "forbidden" });
-  assert.deepEqual(body.work.reserves, { status: "forbidden" });
+  assert.deepEqual([body.work.supplier, body.work.reserves], [{ status: "forbidden" }, { status: "forbidden" }]);
   assert.ok(!restricted.calls.some(call => call.table === "business_partner_supplier_aliases" ||
     call.table === "ledger_reserve_scheduled_allocations"));
 });
 
-test("leave details keep the same count and scope and batch names for the limited rows", async () => {
+test("the leave summary is one limited read without employee names", async () => {
   const reads = [];
   let role = "owner";
-  let nameError = null;
-  const rows = Array.from({ length: 10 }, (_, index) => ({
-    id: index + 1, work_date: `2026-12-${index + 10}`, user_id: index % 2 === 0 ? 21 : 22,
-  }));
   const supabaseServer = { from(table) {
     const read = { table };
     reads.push(read);
     const query = {
-      select(columns, options) { Object.assign(read, { columns, options }); return query; },
-      eq(column, value) { read.eq = [column, value]; return query; },
-      or(filter) { read.filter = filter; return query; },
-      order() { return query; },
+      select(columns) { read.columns = columns; return query; },
+      eq() { return query; }, or() { return query; }, order() { return query; },
       limit(limit) { read.limit = limit; return query; },
-      in(column, values) { read.in = [column, values]; return query; },
-      abortSignal() { return query; },
-      then(resolve) {
-        return resolve(table === "users"
-          ? { data: [{ id: 21, name: "Tester" }], error: nameError }
-          : { count: rows.length, data: rows.slice(0, read.limit), error: null });
-      },
+      then(resolve) { return resolve({ count: 10, data: [{ id: 1, work_date: "2026-12-10" }], error: null }); },
     };
     return query;
   } };
   const { GET } = loadTs("app/api/attendance/leave-pending-summary/route.ts", {
     "@/lib/attendance/api-policy": await import("../lib/attendance/api-policy.ts"),
     "@/lib/attendance/status": await import("../lib/attendance/status.ts"),
-    "@/lib/auth/work-summary-details": await import("../lib/auth/work-summary-details.ts"),
     "@/lib/attendance/server-api": {
       requireAttendanceActor: async () => ({ ok: true, actor: { role } }),
       attendanceJson: (body, status = 200) => Response.json(body, { status }),
@@ -236,30 +183,12 @@ test("leave details keep the same count and scope and batch names for the limite
     "@/lib/supabase/server": { supabaseServer },
     "@/lib/notifications/leave-pending": { scheduleLeaveNotificationRecovery() {} },
   });
-  const request = (query = "") => GET(new Request("http://localhost/api/attendance/leave-pending-summary" + query));
-  const summary = await (await request()).json();
-  assert.equal(summary.pendingCount, 10);
-  assert.equal(summary.oldestRecordId, 1);
-  assert.equal(summary.items, undefined);
-  assert.equal(reads.length, 1);
-  assert.equal(reads[0].limit, 1);
-  const detail = await (await request("?details=1")).json();
-  assert.equal(detail.pendingCount, summary.pendingCount);
-  assert.equal(detail.oldestRecordId, summary.oldestRecordId);
-  assert.equal(detail.items.length, 8);
-  assert.equal(reads[1].limit, 8);
-  assert.equal(reads[0].filter, reads[1].filter);
-  assert.deepEqual(reads[2].in, ["id", [21, 22]]);
-  assert.equal(detail.items[0].name, "Tester");
-  assert.equal(detail.items[1].name, null);
-  nameError = { code: "TEST" };
-  const partial = await (await request("?details=1")).json();
-  assert.equal(partial.pendingCount, 10);
-  assert.equal(partial.items, undefined);
+  const summary = await (await GET(new Request("http://localhost/api/attendance/leave-pending-summary?details=1"))).json();
+  assert.deepEqual(summary, { ok: true, pendingCount: 10, hasPending: true, oldestWorkDate: "2026-12-10", oldestRecordId: 1 });
+  assert.deepEqual(reads, [{ table: "attendance_records", columns: "id,work_date", limit: 1 }]);
   role = "staff";
-  const before = reads.length;
-  assert.equal((await request("?details=1")).status, 403);
-  assert.equal(reads.length, before);
+  assert.equal((await GET(new Request("http://localhost/x"))).status, 403);
+  assert.equal(reads.length, 1);
 });
 
 test("pending partner details match the exact summary beyond a server row cap", async () => {

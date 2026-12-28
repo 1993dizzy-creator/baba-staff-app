@@ -12,9 +12,12 @@
 -- * Time alone starts this work, once a day at most. The first full sweep of a business day (the existing 03:17 cron;
 --   a later one if it failed) compares the source with the known work once and leaves marks for the differences only.
 --   Between days nothing is scanned: every change of a source row leaves its own mark in its own transaction.
--- * Occurrence, resolution, recurrence, retry, push and the no-backfill rule are the common ones (work_sync_one):
---   work that began before the type was turned on is recorded and never notified.
--- * A change inside the range updates the text of the open event: no new event, no new push.
+-- * Occurrence, resolution, recurrence, retry and push are the common ones (work_sync_one). One difference: what is
+--   already work when a type is turned on for the first time is taken into the center once ('adopt' marks of its first
+--   scan), also if a write had recorded it as 'disabled' before. It keeps its real fact time, so nothing that began
+--   more than an hour ago is pushed. Turning the type off and on again later takes nothing over.
+-- * A change inside the range updates the text of the open event: no new event, no new push. If the mark of that
+--   change was lost, the next daily scan sees the different text and repairs it.
 -- * At most 5 of these are handed out per candidate request, so the other types keep their places.
 begin;
 set local lock_timeout = '5s';
@@ -35,7 +38,11 @@ insert into notification_private.type_push_areas(type_code,area_code,requires_oc
   ('bar.keeping_expiry','BAR',true),
   ('system.holiday_unprepared','STORE',true);
 
--- The business day each type was last compared with its source.
+-- 'adopt': work found by the first scan of a type (see above).
+alter table notification_private.work_marks drop constraint work_marks_edge_check;
+alter table notification_private.work_marks add constraint work_marks_edge_check check (edge in ('open','clear','change','adopt'));
+
+-- The business day each type was last compared with its source. No row: never yet since its first activation.
 create table notification_private.daily_work_scans (
   type_code text primary key references notification_private.types(code),
   scanned_for date not null
@@ -156,17 +163,20 @@ create trigger holiday_unprepared_mark_update after update of country_code,baba_
 for each row when (old.country_code is distinct from new.country_code or old.baba_selection is distinct from new.baba_selection)
 execute function notification_private.daily_work_mark();
 
--- What the source of one type says is work today. Each type reads only its own tables.
+-- What the source of one type says is work now. Each type reads only its own tables. A scan repeated between midnight
+-- and 03:00 leaves out what only starts at 03:00.
 create function notification_private.daily_work_source(p_type text, p_today date) returns table(id bigint, since timestamptz)
 language plpgsql stable security definer set search_path = pg_catalog, public as $$
 begin
   if p_type = 'bar.keeping_expiry' then
     return query select b.id,notification_private.keeping_expiry_since(b.expires_at,b.created_at) from public.bar_keepings b
-      where b.status = 'active' and notification_private.keeping_expiry_due(b.expires_at,p_today);
+      where b.status = 'active' and notification_private.keeping_expiry_due(b.expires_at,p_today)
+        and notification_private.keeping_expiry_since(b.expires_at,b.created_at) <= now();
   elsif p_type = 'system.holiday_unprepared' then
     return query select y.year,e.occurred_at
       from generate_series(extract(year from p_today)::bigint,extract(year from p_today)::bigint + 1) y(year)
-      cross join lateral notification_private.holiday_unprepared_eval(y.year) e where e.state = 'open';
+      cross join lateral notification_private.holiday_unprepared_eval(y.year) e
+      where e.state = 'open' and e.occurred_at <= now();
   end if;
 end $$;
 
@@ -174,9 +184,9 @@ end $$;
 -- undone as a whole, reported, and tried again by the next full sweep; it never fails the candidate request.
 create function notification_private.daily_work_scan(p_day date) returns void
 language plpgsql security definer set search_path = pg_catalog, public set lock_timeout = '100ms' as $$
-declare v_type text; v_policy_at timestamptz; v_today date := (now() at time zone 'Asia/Ho_Chi_Minh')::date;
+declare v_type text; v_policy_at timestamptz; v_first boolean; v_today date := (now() at time zone 'Asia/Ho_Chi_Minh')::date;
 begin
-  for v_type,v_policy_at in select p.type_code,p.updated_at from notification_private.policies p
+  for v_type,v_policy_at,v_first in select p.type_code,p.updated_at,d.type_code is null from notification_private.policies p
       left join notification_private.daily_work_scans d on d.type_code = p.type_code
       where p.enabled and p.type_code in ('bar.keeping_expiry','system.holiday_unprepared')
         and (d.scanned_for is null or d.scanned_for < p_day) order by p.type_code loop
@@ -189,14 +199,22 @@ begin
       insert into notification_private.work_marks(type_code,subject_id,edge)
       select v_type,x.subject_id,
         -- In range again although it was resolved after it last entered: it re-entered since (its own mark was lost).
-        case when x.due and x.cleared_at >= x.since and x.cleared_at >= v_policy_at then 'open' else 'change' end
+        case when v_first and x.due and not x.created then 'adopt'
+          when x.due and x.cleared_at >= x.since and x.cleared_at >= v_policy_at then 'open' else 'change' end
       from (
-        select coalesce(k.id,s.subject_id) subject_id,k.id is not null due,s.cleared_at,coalesce(s.active,false) active,k.since
+        select coalesce(k.id,s.subject_id) subject_id,k.id is not null due,s.cleared_at,k.since,
+          coalesce(s.active,false) active,coalesce(s.active and s.state = 'created',false) created,s.notification_id
         from notification_private.daily_work_source(v_type,v_today) k
-        full join (select w.subject_id,w.active,w.cleared_at from notification_private.work_subjects w where w.type_code = v_type) s
+        full join (select w.subject_id,w.active,w.cleared_at,w.state,w.notification_id from notification_private.work_subjects w where w.type_code = v_type) s
           on s.subject_id = k.id
       ) x
-      where x.due <> x.active
+      where v_first and x.due and not x.created
+        or (x.due <> x.active
+          -- The open card says something else than its source: the mark of that change was lost.
+          or x.due and x.created and exists (select 1 from notification_private.notifications n
+            cross join lateral notification_private.work_eval(v_type,x.subject_id) e
+            where n.id = x.notification_id and n.status = 'open' and e.state = 'open'
+              and (n.body_ko is distinct from e.payload->>'bodyKo' or n.body_vi is distinct from e.payload->>'bodyVi')))
         and not exists (select 1 from notification_private.work_marks m where m.type_code = v_type and m.subject_id = x.subject_id)
       order by x.subject_id;
     exception when others then
@@ -228,6 +246,30 @@ begin
   end if;
 
   if p_type = 'payroll.extra_work_review' then$new$),
+    ('notification_private.work_sync_one(text,bigint)',
+      $old$  v_reason text;
+begin$old$,
+      $new$  v_reason text;
+  v_adopt boolean := false;
+begin$new$),
+    ('notification_private.work_sync_one(text,bigint)',
+      $old$    -- The current occurrence ended between two sweeps$old$,
+      $new$    -- Already work when its type was turned on for the first time, perhaps recorded as 'disabled' before.
+    if w.state = 'open' and p_type in ('bar.keeping_expiry','system.holiday_unprepared') then
+      v_adopt := exists (select 1 from notification_private.work_marks m where m.id = any(coalesce(v_ids,'{}')) and m.edge = 'adopt');
+      if v_adopt and s.active and s.state = 'disabled' then s.active := false; end if;
+    end if;
+    -- The current occurrence ended between two sweeps$new$),
+    ('notification_private.work_sync_one(text,bigint)',
+      $old$      if v_reason is not null then$old$,
+      $new$      if v_adopt and v_reason is not null and v_reason <> 'no_fact_time' then
+        select enabled,revision,updated_at into v_policy from notification_private.policies
+          where type_code = p_type for share nowait;
+        if v_policy.enabled then v_reason := null;
+        -- Turned off again before it was taken over: the next activation is still the first one.
+        else delete from notification_private.daily_work_scans where type_code = p_type; end if;
+      end if;
+      if v_reason is not null then$new$),
     ('notification_private.work_sync_one(text,bigint)',
       $old$    elsif coalesce(s.active,false) then
 $old$,

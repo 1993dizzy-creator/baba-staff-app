@@ -1,8 +1,8 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { CSSProperties, MouseEvent } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties } from "react";
+import { useRouter } from "next/navigation";
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
@@ -11,9 +11,8 @@ import { ExtraWorkReviewPanel, useExtraWorkReviews, type ExtraWorkGroup } from "
 import ExtraWorkReviewDialog, { type ExtraWorkDialogResult } from "@/components/payroll/ExtraWorkReviewDialog";
 import PushWorkIcon from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
-import { AdminWork, notificationWorkHref, useAdminWorkScope } from "@/components/work-banner/AdminWork";
 import { useLanguage } from "@/lib/language-context";
-import { notificationDetailText, notificationHubText, notificationText } from "@/lib/text/notifications";
+import { notificationDetailText, notificationText } from "@/lib/text/notifications";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { notificationCardText } from "@/lib/notifications/card";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
@@ -80,79 +79,12 @@ function formatTime(value: string, lang: "ko" | "vi") {
   return lang === "vi" ? `${parts.day}/${parts.month} ${time}` : `${parts.month}.${parts.day} ${time}`;
 }
 
+/** One center for every address of this page: the earlier "?view=work" shows the same list. */
 export default function NotificationsPage() {
-  return <Suspense fallback={null}><NotificationHub /></Suspense>;
+  return <Container><NotificationCenter /></Container>;
 }
 
-const VIEW_COMMIT_TIMEOUT_MS = 2000;
-
-function NotificationHub() {
-  const { lang } = useLanguage();
-  const params = useSearchParams();
-  const workScope = useAdminWorkScope();
-  const showWork = workScope !== null && params?.get("view") === "work";
-  const t = notificationHubText[lang];
-  const committedView = useRef(showWork);
-  const pendingView = useRef<{ href: string; work: boolean; timeout: number } | null>(null);
-  const cancelView = useCallback(() => {
-    if (!pendingView.current) return;
-    window.clearTimeout(pendingView.current.timeout);
-    pendingView.current = null;
-  }, []);
-
-  useEffect(() => {
-    committedView.current = showWork;
-    if (workScope === null || pendingView.current?.work === showWork) cancelView();
-  }, [cancelView, showWork, workScope]);
-
-  useEffect(() => {
-    window.addEventListener("popstate", cancelView);
-    return () => {
-      window.removeEventListener("popstate", cancelView);
-      cancelView();
-    };
-  }, [cancelView]);
-
-  function switchView(event: MouseEvent<HTMLAnchorElement>, work: boolean) {
-    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    const href = event.currentTarget.href;
-    const from = window.location.href;
-    if (new URL(href).pathname !== window.location.pathname) return;
-    event.preventDefault();
-    if (pendingView.current?.href === href) return;
-    const urlShowsWork = new URL(from).searchParams.get("view") === "work";
-    if (showWork === work && urlShowsWork === work) return;
-    cancelView();
-
-    pendingView.current = { href, work, timeout: window.setTimeout(() => {
-      pendingView.current = null;
-      // Reuse the entry created by pushState. A later navigation owns any other URL.
-      if (window.location.href === href) {
-        if (committedView.current !== work) window.location.replace(href);
-      }
-      else if (window.location.href === from) window.location.assign(href);
-    }, VIEW_COMMIT_TIMEOUT_MS) };
-    // These two views use the same mounted route. Avoid a server component request from an older PWA shell.
-    try {
-      window.history.pushState(null, "", href);
-    } catch {
-      cancelView();
-      window.location.assign(href);
-    }
-  }
-
-  return <Container>
-    {workScope !== null && <nav style={styles.views} aria-label={t.navigation}>
-      <a href={notificationWorkHref} aria-current={showWork ? "page" : undefined} onClick={event => switchView(event, true)}
-        style={{ ...styles.view, ...(showWork ? styles.viewActive : null) }}>{t.work}</a>
-      <a href="/notifications" aria-current={showWork ? undefined : "page"} onClick={event => switchView(event, false)}
-        style={{ ...styles.view, ...(!showWork ? styles.viewActive : null) }}>{t.history}</a>
-    </nav>}
-    {showWork ? <AdminWork lang={lang} hub /> : <NotificationHistory />}
-  </Container>;
-}
-
-function NotificationHistory() {
+function NotificationCenter() {
   const { lang } = useLanguage();
   const t = notificationText[lang];
   const router = useRouter();
@@ -421,14 +353,16 @@ function NotificationHistory() {
             const resolved = item.status === "resolved";
             const extraWorkItems = extraWorkSubject(item) !== null ? extraWorkGroups.get(item.href ?? "") : undefined;
             if (extraWorkItems && extraWorkItems[0].id !== item.id) return null;
+            // The whole card is the button's target. The extra-work card has its own rows.
+            const openCard = extraWorkItems || !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
             const month = extraWorkItems ? /[?&]month=(\d{4}-\d{2})(?:&|$)/.exec(item.href ?? "")?.[1] : undefined;
             const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].count(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             return (
               <li key={extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
-                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(detail ? styles.cardDetail : null) }}
-                onClick={detail ? (event) => { if (!(event.target as Element).closest("button")) openDetail(item); } : undefined}>
+                data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(openCard ? styles.cardOpens : null) }}
+                onClick={openCard && ((event) => { if (!(event.target as Element).closest("button")) openCard(); })}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
                     <PushWorkIcon code={item.typeCode} color={tone.color} />
@@ -477,12 +411,6 @@ function NotificationHistory() {
 }
 
 const styles = {
-  views: { display: "flex", gap: 4, padding: 4, marginBottom: 12, border: "1px solid #e2e8f0", borderRadius: 12, background: "#f8fafc" },
-  view: {
-    flex: 1, minWidth: 0, padding: "8px 6px", borderRadius: 8, textAlign: "center",
-    color: "#475569", fontSize: 14, fontWeight: 650, overflowWrap: "anywhere", textDecoration: "none",
-  },
-  viewActive: { color: "#111827", background: "#fff", boxShadow: "0 1px 3px rgba(15,23,42,0.12)", fontWeight: 800 },
   headerRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
   headerActions: { display: "flex", flexWrap: "wrap", gap: 8 },
   title: { margin: 0, fontSize: 20, fontWeight: 800, color: "#111827" },
@@ -509,7 +437,7 @@ const styles = {
   cardResolved: { background: "#f8fafc" },
   // 10E: the extra work decision sits under the same slim card row.
   cardDirect: { flexWrap: "wrap" },
-  cardDetail: { cursor: "pointer" },
+  cardOpens: { minHeight: 44, cursor: "pointer" },
   emphasis: { color: "#dc2626", fontWeight: 750 },
   side: { flex: "none", width: 44, display: "flex", flexDirection: "column", alignItems: "center", gap: 2 },
   icon: {

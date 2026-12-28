@@ -1,20 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { LeavePendingProvider, useAdminLeavePendingWork } from "@/components/attendance/LeavePendingBanner";
-import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { invalidateAdminWorkHistory, readAdminWorkHistory } from "@/lib/auth/admin-work-history";
 import { adminWorkDates, adminWorkKeys, parseAdminWorkSummary, type AdminWorkSummary } from "@/lib/auth/admin-work-summary";
 import { readWorkBannerIdentity, readWorkBannerScope, subscribeWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { canManageBarKeeping, normalizeBarPermissionValue } from "@/lib/bar/permissions";
-import { KEEPING_MAX_EXPIRY_DATE, keepingExpiryState } from "@/lib/bar/keeping";
-import type { WorkDetail } from "@/lib/auth/work-summary-details";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
 import { canAccessAdmin, getUser, isAdmin } from "@/lib/supabase/auth";
 import { notificationHubText } from "@/lib/text/notifications";
-import { WorkBanner, type WorkBannerContent } from "./WorkBanner";
-import { WorkDetailLine, WorkDetailMore } from "./WorkDetailLine";
+import type { WorkBannerContent } from "./WorkBanner";
 import { workIcons, workSheetCheck, workSheetOutline } from "./WorkIcons";
 import styles from "./WorkBanner.module.css";
 
@@ -35,52 +31,41 @@ function readAdminWorkScope() {
   return user && canAccessAdmin(user) && user.is_active !== false && user.app_login_enabled !== false ? scope : null;
 }
 
-export function useAdminWorkScope() {
+function useAdminWorkScope() {
   return useSyncExternalStore(subscribeWorkBannerScope, readAdminWorkScope, () => null);
 }
 
-export function AdminWork({ lang, hub = false }: { lang: keyof typeof copy; hub?: boolean }) {
-  const headingId = useId();
-  const [refreshRevision, setRefreshRevision] = useState(0);
+/**
+ * The work summary of the admin home, read from the work itself. Every count opens the screen of that work, so it stays
+ * reachable when its notification is off, was never created or is not meant for this user.
+ */
+export function AdminWork({ lang }: { lang: keyof typeof copy }) {
   const scope = useAdminWorkScope();
   const user = scope === null ? null : getUser();
   if (scope === null || !user) return null;
-
   const admin = isAdmin(user);
-
-  const links = {
-    supplier: admin ? ledgerSettingsHref("partners", "pending") : null,
-    // The existing session returns an active actor without an is_active field.
-    // This is link visibility only; the BAR endpoint authorizes every read.
-    bar: canManageBarKeeping({ ...user, is_active: true }) ? "/bar/keeping" : null,
-    reserves: admin ? ledgerSettingsHref("reserves") : null,
+  const links: WorkLinks = {
+    supplier: admin ? ledgerSettingsHref("partners", "pending") : undefined,
+    reserves: admin ? ledgerSettingsHref("reserves") : undefined,
+    // Link visibility only (the session has no is_active field); the BAR endpoint authorizes every read.
+    bar: canManageBarKeeping({ ...user, is_active: true }) ? "/bar/keeping" : undefined,
   };
-  return <LeavePendingProvider refreshRevision={refreshRevision} includeDetails={hub}>
-    <AdminWorkSection key={scope} scope={scope} headingId={headingId} lang={lang} hub={hub} links={links}
-      refreshRevision={refreshRevision} refresh={() => setRefreshRevision(value => value + 1)} />
+  return <LeavePendingProvider>
+    <AdminWorkSection key={scope} scope={scope} lang={lang} links={links} />
   </LeavePendingProvider>;
 }
 
-export const notificationWorkHref = "/notifications?view=work";
-
-type WorkLink = "supplier" | "reserves" | "bar";
+/** The center is one page now; it answers this earlier address too, which older app shells still use. */
+const notificationWorkHref = "/notifications?view=work";
 
 const summaryCopy = {
   ko: {
-    confirmed: (count: number) => `처리 필요 확인 · ${count}개 유형`,
     attention: "확인 필요",
     clear: "확인 필요 없음",
     partial: "일부 미확인",
     readFailed: "조회 실패",
     loading: "업무 확인 중",
-    failed: "업무를 확인할 수 없습니다.",
-    incomplete: "공휴일 원본이 불완전합니다.",
-    unread: "날짜 범위가 변경되었습니다. 메인에 다시 들어오면 확인합니다.",
     forbidden: "업무를 조회할 권한이 없습니다.",
-    unchecked: "업무 변경 중에는 결과를 확정할 수 없습니다. 메인에 다시 들어오면 확인합니다.",
-    previous: "마지막 확인",
-    open: "상세 보기",
-    refresh: "업무현황 새로고침",
     bar: "BAR 키핑 확인",
     holiday: "공휴일 미준비",
     holidayStatus: "공휴일 준비 상태",
@@ -88,20 +73,12 @@ const summaryCopy = {
     units: { supplier: "개 별칭", reserves: "건 예정 배정", bar: "건 키핑", holidays: "개 연도" },
   },
   vi: {
-    confirmed: (count: number) => `Đã xác nhận cần xử lý · ${count} loại`,
     attention: "Cần kiểm tra",
     clear: "Không cần kiểm tra",
     partial: "Chưa xác nhận một số mục",
     readFailed: "Không tải được",
     loading: "Đang kiểm tra công việc",
-    failed: "Không thể kiểm tra công việc.",
-    incomplete: "Dữ liệu gốc về ngày lễ chưa đầy đủ.",
-    unread: "Khoảng ngày đã thay đổi. Quay lại trang chính để kiểm tra.",
     forbidden: "Bạn không có quyền xem công việc.",
-    unchecked: "Chưa thể xác nhận trong lúc cập nhật. Quay lại trang chính để kiểm tra.",
-    previous: "Lần kiểm tra gần nhất",
-    open: "Xem chi tiết",
-    refresh: "Tải lại tình trạng công việc",
     bar: "Kiểm tra hồ sơ lưu giữ tại BAR",
     holiday: "Chưa chuẩn bị ngày lễ",
     holidayStatus: "Tình trạng chuẩn bị ngày lễ",
@@ -110,56 +87,15 @@ const summaryCopy = {
   },
 } as const;
 
-const detailCopy = {
-  ko: {
-    unlinked: "거래처 미연결", reviewRegistration: "등록 검토 필요", missingPlan: "준비금명 확인 불가", expired: "만료",
-    expires: "만료 예정", checkExpiry: "만료일 확인 필요", detailError: "업무 목록을 확인하지 못했습니다.",
-    all: "전체 보기", open: "확인",
-  },
-  vi: {
-    unlinked: "Chưa liên kết nhà cung cấp", reviewRegistration: "Cần xem xét đăng ký", missingPlan: "Chưa xác định tên quỹ", expired: "Đã hết hạn",
-    expires: "Sắp hết hạn", checkExpiry: "Cần kiểm tra hạn lưu giữ", detailError: "Không tải được danh sách công việc.",
-    all: "Xem tất cả", open: "Xem",
-  },
-};
-
-function AdminWorkDetails({ items, lang, today, href }: { items: WorkDetail[]; lang: keyof typeof copy; today: string; href: string }) {
-  const t = detailCopy[lang];
-  const locale = lang === "ko" ? "ko-KR" : "vi-VN";
-  const month = new Intl.DateTimeFormat(locale, { year: "numeric", month: "long", timeZone: "UTC" });
-  const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone: "UTC" });
-  const money = new Intl.NumberFormat(locale, { style: "currency", currency: "VND" });
-  return <ul data-work-detail="list">{items.map(item => {
-    const itemHref = item.kind === "supplier" ? `/admin/partners/candidates/${item.id}`
-      : item.kind === "bar" ? `/bar/keeping/${item.id}` : href;
-    let description = null;
-    if (item.kind === "reserves") description = `${month.format(new Date(item.month))} · ${money.format(item.amount)}`;
-    if (item.kind === "bar") {
-      const expiry = keepingExpiryState(item.expiresAt, today);
-      const expiryText = !item.expiresAt || item.expiresAt > KEEPING_MAX_EXPIRY_DATE || expiry.remainingDays === null
-        ? t.checkExpiry : `${expiry.isExpired ? t.expired : t.expires} · ${date.format(new Date(item.expiresAt))}`;
-      description = `${item.product} · ${expiryText}`;
-    }
-    return <li key={item.id} data-work-detail="item">
-      <WorkDetailLine href={itemHref} label={t.open}>
-        <strong>{item.name ?? t.missingPlan}</strong>
-        {item.kind === "supplier" && <>{" · "}{item.unlinked ? t.unlinked : t.reviewRegistration}</>}
-        {description && <div data-work-detail="meta">{description}</div>}
-      </WorkDetailLine>
-    </li>;
-  })}</ul>;
-}
-
-type SummaryRead = { result?: AdminWorkSummary; previous?: AdminWorkSummary; status: "ready" | "loading" | "failed" | "forbidden" | "unchecked" };
+type SummaryRead = { result?: AdminWorkSummary; status: "ready" | "loading" | "failed" | "forbidden" | "unchecked" };
 const summaryKeys = ["currentHoliday", ...adminWorkKeys] as const;
 type SummaryKey = typeof summaryKeys[number];
-type SummaryRow = { key: SummaryKey; work: WorkBannerContent; href?: string | null; unconfirmed?: boolean };
+type SummaryRow = { key: SummaryKey; work?: Pick<WorkBannerContent, "title" | "count" | "countSuffix">; unconfirmed?: boolean };
 
-function useAdminWorkSummary(scope: string, refreshRevision: number, includeDetails: boolean) {
+function useAdminWorkSummary(scope: string) {
   const [read, setRead] = useState<SummaryRead>({ status: "loading" });
   useEffect(() => {
     let controller = new AbortController();
-    if (refreshRevision > 0) setRead(current => ({ status: "loading", result: current.result }));
     const identity = readWorkBannerIdentity();
     const current = (signal: AbortSignal) => !signal.aborted &&
       readAdminWorkScope() === scope && readWorkBannerIdentity() === identity;
@@ -167,7 +103,7 @@ function useAdminWorkSummary(scope: string, refreshRevision: number, includeDeta
       if (!current(signal)) return;
       const history = readAdminWorkHistory(scope);
       try {
-        const response = await fetch(`/api/admin/work-summary${includeDetails ? "?details=1" : ""}`, { cache: "no-store", signal });
+        const response = await fetch("/api/admin/work-summary", { cache: "no-store", signal });
         if (!current(signal)) return;
         if (response.status === 401 || response.status === 403) {
           invalidateAdminWorkHistory();
@@ -194,14 +130,11 @@ function useAdminWorkSummary(scope: string, refreshRevision: number, includeDeta
           setRead({ status: "unchecked" });
           return;
         }
-        const previous = history.previous();
-        history.remember(body);
-        setRead({ status: "ready", result: body, previous });
+        setRead({ status: "ready", result: body });
       } catch {
         if (current(signal)) {
-          const previous = history.previous();
           invalidateAdminWorkHistory();
-          setRead({ status: "failed", previous });
+          setRead({ status: "failed" });
         }
       }
     }
@@ -227,7 +160,7 @@ function useAdminWorkSummary(scope: string, refreshRevision: number, includeDeta
       window.removeEventListener("pagehide", suspend);
       window.removeEventListener("pageshow", restore);
     };
-  }, [scope, refreshRevision, includeDetails]);
+  }, [scope]);
   return read;
 }
 
@@ -251,25 +184,19 @@ function useAdminWorkDates() {
   return dates;
 }
 
-function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision, refresh }: {
-  scope: string;
-  headingId: string;
-  lang: keyof typeof copy;
-  hub: boolean;
-  refreshRevision: number;
-  refresh: () => void;
-  links: Record<WorkLink, string | null>;
-}) {
+function WorkTarget({ href, children }: { href?: string; children: ReactNode }) {
+  return href ? <Link className={styles.mainTarget} href={href} prefetch={false}>{children}</Link>
+    : <span className={styles.mainTarget}>{children}</span>;
+}
+
+type WorkLinks = Record<"supplier" | "reserves" | "bar", string | undefined>;
+
+function AdminWorkSection({ scope, lang, links }: { scope: string; lang: keyof typeof copy; links: WorkLinks }) {
   const t = copy[lang];
   const status = summaryCopy[lang];
-  const leave = useAdminLeavePendingWork(lang, hub);
-  const read = useAdminWorkSummary(scope, refreshRevision, hub);
+  const leave = useAdminLeavePendingWork(lang);
+  const read = useAdminWorkSummary(scope);
   const dates = useAdminWorkDates();
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const expansion = (key: string) => ({
-    open: expanded[key] === true,
-    toggle: () => setExpanded(current => ({ ...current, [key]: !current[key] })),
-  });
   const currentYear = Number(dates.bar.today.slice(0, 4));
   const currentHolidayFrom = (summary: AdminWorkSummary | undefined) =>
     summary?.dates.holidayYear === currentYear ? summary.work.holidays : summary?.currentHoliday;
@@ -287,111 +214,69 @@ function AdminWorkSection({ scope, headingId, lang, hub, links, refreshRevision,
     const current = key === "currentHoliday";
     const holiday = current || key === "holidays";
     const item = current ? currentHolidayFrom(read.result ?? undefined) : read.result?.work[key];
-    const prior = current ? currentHolidayFrom(read.previous ?? undefined) : read.previous?.work[key];
     const holidayYear = current ? currentYear : dates.holidayYear;
     const title = holiday ? `${status.holidayStatus} · ${holidayYear}` : key === "bar" ? status.bar : t[key];
-    const previous = read.previous && prior?.status === "ready" && dateMatches(key, read.previous) &&
-      (item?.status === "failed" || read.status === "failed")
-      ? <div data-work-detail="meta">{status.previous} · <time dateTime={prior.checkedAt}>{new Intl.DateTimeFormat(lang, {
-        timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short",
-      }).format(new Date(prior.checkedAt))}</time> · {prior.count}{status.units[holiday ? "holidays" : key]}</div> : null;
-    if (!item) return previous && { key, work: { kind: "follow-up", title, description: previous } };
-    if (item.status === "forbidden" || item.status === "out-of-season") return null;
-    if (hub && read.status === "loading") {
-      return item.status === "ready" && item.count === 0 ? null
-        : { key, work: { kind: "info", title, description: status.loading } };
-    }
-    const holidayReadOnly = holiday && read.result?.holidayAccess === "read";
-    if (read.result && !dateMatches(key, read.result)) {
-      return { key, unconfirmed: true, work: { kind: "info", title, description: status.unread } };
-    }
-    if (item.status !== "ready") {
-      return { key, unconfirmed: true, work: { kind: "follow-up", title,
-        description: <>{item.status === "incomplete" ? status.incomplete : status.failed}{previous}</> } };
-    }
-    const holidayMissing = holiday && item.count > 0;
-    const href = holiday ? `/admin/settings/store?tab=holidays&year=${holidayYear}` : links[key];
-    const showDetails = hub && !holiday && item.count > 0 && href;
-    return { key, href, work: {
-      kind: item.count === 0 || holidayMissing && holidayReadOnly ? "info" : "pending",
-      title: holidayMissing
-        ? `${status.holiday} · ${holidayYear}${holidayReadOnly ? ` · ${status.readOnly}` : ""}` : title,
+    if (!item || item.status === "forbidden" || item.status === "out-of-season") return null;
+    if (read.result && !dateMatches(key, read.result) || item.status !== "ready") return { key, unconfirmed: true };
+    const readOnly = holiday && read.result?.holidayAccess === "read";
+    return { key, work: {
+      title: holiday && item.count > 0
+        ? `${status.holiday} · ${holidayYear}${readOnly ? ` · ${status.readOnly}` : ""}` : title,
       count: item.count, countSuffix: status.units[holiday ? "holidays" : key],
-      details: showDetails ? <>
-        {item.items ? <AdminWorkDetails items={item.items} lang={lang} today={dates.bar.today} href={href} />
-          : detailCopy[lang].detailError}
-        <WorkDetailMore href={href} label={detailCopy[lang].all} lang={lang}
-          total={item.count} shown={item.items?.length} />
-      </> : undefined,
     } };
   });
   const confirmedTypes = (leave?.kind === "pending" ? 1 : 0) +
-    rows.filter(row => row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work.kind === "pending").length;
+    rows.filter(row => row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work?.count).length;
   const hasUnconfirmedWork = read.status !== "ready" || (leave !== null && leave.count == null) || rows.some(row => row?.unconfirmed);
-  const showCount = confirmedTypes > 0 || !hasUnconfirmedWork;
-  if (!hub) {
-    const missingHolidays = rows.filter(row => row && (row.key === "currentHoliday" || row.key === "holidays") && row.work.count === 1);
-    const workCounts = rows.flatMap<{ key: keyof typeof workIcons; title: string; count: number; countSuffix?: string }>(row =>
-      row && row.key !== "holidays" && row.key !== "currentHoliday" && row.work.kind === "pending" && row.work.count != null
-        ? [{ key: row.key, title: row.work.title, count: row.work.count, countSuffix: row.work.countSuffix }]
-        : []);
-    if (leave?.kind === "pending" && leave.count != null) {
-      workCounts.unshift({ key: "leave", title: leave.title, count: leave.count, countSuffix: leave.countSuffix });
-    }
-    const allClear = confirmedTypes === 0 && !hasUnconfirmedWork && missingHolidays.length === 0;
-    const leaveLoading = leave?.readStatus === "loading";
-    const partial = read.status === "unchecked" || rows.some(row => row?.unconfirmed) ||
-      (leave !== null && leave.count == null && !leaveLoading);
-    const readNotice = read.status === "failed" ? status.readFailed
-      : read.status === "forbidden" ? status.forbidden
-      : read.status === "loading" ? status.loading
-      : partial ? status.partial : leaveLoading ? status.loading : null;
-    return <section aria-label={notificationHubText[lang].work} className={`${styles.card} ${styles.mainCard}`}>
-      <p className={allClear ? `${styles.mainLabel} ${styles.mainClear}` : styles.mainLabel}>
-        {allClear ? status.clear : status.attention}
-      </p>
-      {!allClear && <div className={styles.mainDetail}>
-        {workCounts.length > 0 && <ul className={styles.mainCounts} role="list">
-          {workCounts.map(({ key, title, count, countSuffix }) => <li key={key}
-            className={styles.mainCountItem} data-attention={key === "leave" || key === "reserves" ? true : undefined}
-            title={`${title} · ${count}${countSuffix ?? ""}`}>
-            <svg className={styles.mainWorkIcon} width="17" height="17" viewBox="0 0 24 24" fill="none"
-              stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              {workIcons[key]}
-            </svg>
-            <span className={styles.srOnly}>{title} · </span>
-            <span>{count}</span>
-            <span className={styles.srOnly}>{countSuffix}</span>
-          </li>)}
-        </ul>}
-        {missingHolidays.map(row => row && <p key={row.key} className={styles.mainStatus}>{row.work.title}</p>)}
-        {readNotice && <p className={styles.mainStatus} role="status">{readNotice}</p>}
-      </div>}
-      <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}
-        aria-label={notificationHubText[lang].openWork} title={notificationHubText[lang].openWork}>
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d={`${workSheetOutline}M8 11h8${workSheetCheck}`} />
-          <rect x="9" y="4" width="6" height="4" rx="1" fill="currentColor" stroke="none" />
-        </svg>
-      </Link>
-    </section>;
+  const missingHolidays = rows.filter(row => row && (row.key === "currentHoliday" || row.key === "holidays") && row.work?.count === 1);
+  const workCounts = rows.flatMap<{ key: keyof typeof workIcons; title: string; count: number; countSuffix?: string; href?: string }>(row =>
+    row?.work?.count && row.key !== "holidays" && row.key !== "currentHoliday"
+      ? [{ key: row.key, title: row.work.title, count: row.work.count, countSuffix: row.work.countSuffix, href: links[row.key] }]
+      : []);
+  if (leave?.kind === "pending" && leave.count != null) {
+    workCounts.unshift({ key: "leave", title: leave.title, count: leave.count, countSuffix: leave.countSuffix, href: leave.href });
   }
-  return <section aria-labelledby={headingId} className={styles.card}>
-    <header className={`${styles.cardHeader} ${styles.hubHeader}`}>
-      <h1 id={headingId}>{notificationHubText[lang].work}</h1>
-      {showCount && read.status !== "loading" && leave?.readStatus !== "loading" && <p>{status.confirmed(confirmedTypes)}</p>}
-      <NotificationRefreshButton className={styles.refresh} aria-label={status.refresh} title={status.refresh}
-        disabled={read.status === "loading" || leave?.readStatus === "loading"} onClick={refresh} />
-    </header>
-    {leave && leave.count !== 0 && <WorkBanner row lang={lang} {...leave} expansion={expansion("leave")}
-      icon={leave.count != null ? workIcons.leave : undefined} />}
-    {read.status !== "ready" && <WorkBanner row lang={lang} kind={read.status === "loading" ? "info" : "follow-up"} title={status[read.status]} />}
-    {rows.map(row => row && row.work.count !== 0 && <WorkBanner key={row.key} row lang={lang} {...row.work}
-      expansion={expansion(row.key)}
-      icon={row.work.count != null ? workIcons[row.key === "currentHoliday" ? "holidays" : row.key] : undefined}
-      sideAction={row.key !== "holidays" && row.key !== "currentHoliday" ? row.work.sideAction : row.href && <Link href={row.href} prefetch={false} aria-label={`${status.open} · ${row.work.title}`}>
-        {status.open} <span aria-hidden="true">›</span>
-      </Link>} />)}
+  const allClear = confirmedTypes === 0 && !hasUnconfirmedWork && missingHolidays.length === 0;
+  const leaveLoading = leave?.readStatus === "loading";
+  const partial = read.status === "unchecked" || rows.some(row => row?.unconfirmed) ||
+    (leave !== null && leave.count == null && !leaveLoading);
+  const readNotice = read.status === "failed" ? status.readFailed
+    : read.status === "forbidden" ? status.forbidden
+    : read.status === "loading" ? status.loading
+    : partial ? status.partial : leaveLoading ? status.loading : null;
+  return <section aria-label={notificationHubText[lang].work} className={`${styles.card} ${styles.mainCard}`}>
+    <p className={allClear ? `${styles.mainLabel} ${styles.mainClear}` : styles.mainLabel}>
+      {allClear ? status.clear : status.attention}
+    </p>
+    {!allClear && <div className={styles.mainDetail}>
+      {workCounts.length > 0 && <ul className={styles.mainCounts} role="list">
+        {workCounts.map(({ key, title, count, countSuffix, href }) => <li key={key}
+          className={styles.mainCountItem} data-attention={key === "leave" || key === "reserves" ? true : undefined}
+          title={`${title} · ${count}${countSuffix ?? ""}`}>
+          <WorkTarget href={href}>
+          <svg className={styles.mainWorkIcon} width="17" height="17" viewBox="0 0 24 24" fill="none"
+            stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {workIcons[key]}
+          </svg>
+          <span className={styles.srOnly}>{title} · </span>
+          <span>{count}</span>
+          <span className={styles.srOnly}>{countSuffix}</span>
+          </WorkTarget>
+        </li>)}
+      </ul>}
+      {missingHolidays.map(row => row && <p key={row.key} className={styles.mainStatus}>
+        <Link className={styles.mainTarget} href={`/admin/settings/store?tab=holidays&year=${row.key === "currentHoliday" ? currentYear : dates.holidayYear}`}
+          prefetch={false}>{row.work?.title}</Link>
+      </p>)}
+      {readNotice && <p className={styles.mainStatus} role="status">{readNotice}</p>}
+    </div>}
+    <Link className={styles.hubLink} href={notificationWorkHref} prefetch={false}
+      aria-label={notificationHubText[lang].openWork} title={notificationHubText[lang].openWork}>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d={`${workSheetOutline}M8 11h8${workSheetCheck}`} />
+        <rect x="9" y="4" width="6" height="4" rx="1" fill="currentColor" stroke="none" />
+      </svg>
+    </Link>
   </section>;
 }

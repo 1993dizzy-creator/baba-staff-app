@@ -35,7 +35,7 @@ async function setup({ on = [KEEPING, HOLIDAY], push = false, now = NIGHT, since
   return { db, rows, rpc, candidates, sync, cron, events, add, quiet, list };
 }
 
-test('installed OFF; it refuses a second run; what began while OFF is never notified after ON', async () => {
+test('installed OFF; it refuses a second run; the first activation takes over what is already work, once, without push', async () => {
   const s = await setup({ on: [] });
   assert.deepEqual((await s.rows(`select type_code t,enabled,in_app_enabled app,push_enabled push,revision from notification_private.policies where type_code = any($1) order by 1`, [[KEEPING, HOLIDAY]])),
     [KEEPING, HOLIDAY].map(t => ({ t, enabled: false, app: true, push: false, revision: 1 })));
@@ -43,9 +43,27 @@ test('installed OFF; it refuses a second run; what began while OFF is never noti
   await s.quiet(() => s.add(1, '2028-06-01'));
   assert.deepEqual((await s.candidates()).items, [], 'OFF: nothing is scanned');
   assert.equal((await s.rows('select count(*)::int n from notification_private.daily_work_scans'))[0].n, 0);
-  await turnOn(s.db, KEEPING, NIGHT);
-  assert.deepEqual(await s.cron(), [[1, 'disabled']]);
-  assert.deepEqual(await s.events(KEEPING), []);
+  // While OFF a write path had recorded one as 'disabled'; one was closed again; one has an unhandled mark; one is not due.
+  await s.quiet(async () => { await s.add(2, '2028-06-20'); await s.add(3, '2028-06-20'); await s.add(5, '2028-08-20'); });
+  assert.equal((await s.sync(KEEPING, 2)).status, 'disabled'); assert.equal((await s.sync(KEEPING, 3)).status, 'disabled');
+  await s.db.exec("update public.bar_keepings set status = 'closed' where id = 3"); await s.add(4, '2028-06-21');
+  assert.deepEqual((await s.rows('select subject_id::int id from notification_private.work_subjects where type_code = $1 and active and state = $2 order by 1', [KEEPING, 'disabled'])).map(r => r.id), [2, 3]);
+  await setClock(s.db, at('2028-06-10', '17:05'));
+  await turnOn(s.db, KEEPING, at('2028-06-10', '17:00'), true);
+  await s.db.exec(`update notification_private.push_scopes set push_enabled = true`);
+  // A write decided between the activation and the first scan is not left out either.
+  assert.equal((await s.sync(KEEPING, 1)).status, 'disabled');
+  assert.deepEqual((await s.cron()).sort(), [[1, 'created'], [2, 'created'], [3, 'cleared'], [4, 'created']]);
+  const taken = await s.rows('select subject_id::int id, status, occurred_at < $2::timestamptz as before from notification_private.notifications where type_code = $1 order by 1', [KEEPING, at('2028-06-10', '16:05')]);
+  assert.deepEqual(taken.slice(0, 2), [{ id: 1, status: 'open', before: true }, { id: 2, status: 'open', before: true }], 'the real fact time');
+  for (const e of await s.rows('select dedupe_key key, subject_id subject, occurred_at at from notification_private.notifications where type_code = $1 and subject_id <> $2', [KEEPING, '4']))
+    assert.equal((await s.rows('select notification_private.work_push_current($1,$2,$3,$4) ok', [KEEPING, e.key, e.subject, e.at]))[0].ok, false, 'never pushed');
+  // Nothing twice: the same day, the next day, or after OFF and ON.
+  assert.deepEqual(await s.cron(), []); await setClock(s.db, at('2028-06-11')); assert.deepEqual(await s.cron(), []);
+  await s.db.query('update notification_private.policies set enabled = false where type_code = $1', [KEEPING]);
+  await s.quiet(() => s.add(6, '2028-06-12'));
+  await setClock(s.db, at('2028-06-12')); await turnOn(s.db, KEEPING, at('2028-06-12', '03:10')); assert.deepEqual(await s.cron(), [[6, 'disabled']], 'only the first activation');
+  assert.equal((await s.events(KEEPING)).length, 3);
   await assert.rejects(s.db.exec(DAILY_WORK_MIGRATION)); await s.db.exec('rollback');
 });
 
@@ -114,6 +132,48 @@ test('a lost mark is repaired by the next daily scan, in both directions', async
   await s.quiet(() => s.db.exec(`update public.bar_keepings set status = 'active' where id = 1`));
   await turnOn(s.db, KEEPING, at('2028-06-13', '20:00')); await setClock(s.db, at('2028-06-14'));
   assert.deepEqual(await s.cron(), [[1, 'disabled']]);
+});
+
+test('turned off before everything was taken over: the next activation is still the first', async () => {
+  const s = await setup({ on: [] }); await s.quiet(async () => { for (let i = 1; i <= 7; i += 1) await s.add(i, '2028-06-15'); });
+  await turnOn(s.db, KEEPING, NIGHT);
+  const first = (await s.candidates()).items; assert.equal(first.length, 5); for (const i of first) assert.equal((await s.sync(KEEPING, i.subject)).status, 'created');
+  await s.db.query('update notification_private.policies set enabled = false where type_code = $1', [KEEPING]);
+  assert.equal((await s.sync(KEEPING, 6)).status, 'disabled');
+  await setClock(s.db, at('2028-06-10', '18:00')); await turnOn(s.db, KEEPING, at('2028-06-10', '17:59'));
+  assert.deepEqual((await s.cron()).sort(), [[6, 'created'], [7, 'created']]);
+  assert.deepEqual((await s.events(KEEPING)).map(e => e.subject).sort(), [1, 2, 3, 4, 5, 6, 7]);
+});
+
+test('a lost change mark: the next daily scan repairs the text of the same event', async () => {
+  const s = await setup(); await s.add(1, '2028-06-12'); await s.add(2, '2028-06-13'); await s.cron();
+  const before = await s.events(KEEPING);
+  await s.quiet(() => s.db.exec("update public.bar_keepings set liquor_name = 'QA Rum', expires_at = '2028-06-20' where id = 1"));
+  await setClock(s.db, at('2028-06-11', '01:30')); assert.deepEqual(await s.cron(), [], 'scanned for this business day already');
+  await setClock(s.db, at('2028-06-11')); assert.deepEqual(await s.cron(), [[1, 'observed']], 'only the one that differs');
+  const after = await s.events(KEEPING);
+  assert.equal(after[0].ko.split('\n')[0], 'QA Rum · 2028-06-20'); assert.deepEqual(after.map(e => [e.id, e.key, e.status]), before.map(e => [e.id, e.key, e.status])); assert.equal(after[1].ko, before[1].ko);
+  await setClock(s.db, at('2028-06-12')); assert.deepEqual(await s.cron(), []);
+});
+
+test('midnight to 03:00: a scan that failed all day and is repeated then takes the missed day, not the next one', async () => {
+  const s = await setup(); await s.cron();
+  await s.quiet(async () => { await s.add(1, '2028-06-25'); await s.add(2, '2028-06-26'); });
+  await s.db.exec('alter table public.bar_keepings rename to bar_keepings_away');
+  for (const time of ['03:17', '17:00', '23:59']) { await setClock(s.db, at('2028-06-11', time)); assert.deepEqual(await s.cron(), [], time); }
+  await s.db.exec('alter table public.bar_keepings_away rename to bar_keepings');
+  // 26 June is 14 days away since midnight, but its business day starts at 03:00.
+  await setClock(s.db, at('2028-06-12', '01:30')); assert.deepEqual(await s.cron(), [[1, 'created']]);
+  await setClock(s.db, at('2028-06-12', '02:59')); assert.deepEqual(await s.cron(), []);
+  await setClock(s.db, at('2028-06-12')); assert.deepEqual(await s.cron(), [[2, 'created']]);
+  // Entered by a write at 01:00: decided then, and not again at 03:17.
+  await setClock(s.db, at('2028-06-13', '01:00')); await s.add(3, '2028-06-27'); assert.deepEqual(await s.cron(), [[3, 'created']]);
+  await setClock(s.db, at('2028-06-13')); assert.deepEqual(await s.cron(), []);
+  assert.equal((await s.events(KEEPING)).length, 3);
+  // The same for 1 November.
+  await setClock(s.db, at('2028-10-31')); await s.cron();
+  await s.db.exec('update notification_private.daily_work_scans set scanned_for = scanned_for - 1'); await setClock(s.db, at('2028-11-01', '01:30'));
+  assert.deepEqual((await s.cron()).filter(x => x[0] > 2000), []); await setClock(s.db, at('2028-11-01')); assert.deepEqual((await s.cron()).filter(x => x[0] > 2000), [[2029, 'created']]);
 });
 
 test('the scan: one failure leaves the other type and the request alone and is repeated; the others keep their places', async t => {

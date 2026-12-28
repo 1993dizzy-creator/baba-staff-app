@@ -59,21 +59,6 @@
 .details [data-work-detail="item"] { display: grid; min-width: 0; gap: 8px; }
 .details [data-work-detail="item"] + [data-work-detail="item"] { border-top: 1px solid var(--banner-border); padding-top: 8px; }
 .details [data-work-detail="meta"] { font-size: .75rem; font-variant-numeric: tabular-nums; }
-.detailLine {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 4px 10px;
-  overflow-wrap: anywhere;
-}
-.detailLine > a { padding: 4px 6px; font-size: .75rem; font-weight: 650; }
-.detailMore {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--banner-border);
-}
-.detailMore > .detailLine { width: 100%; }
-.detailLine time { white-space: nowrap; }
 .details [data-work-detail="heading"] { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
 .details [data-work-detail="metrics"] { display: grid; gap: 4px; margin: 0; }
 .details [data-work-detail="metrics"] > div {
@@ -109,17 +94,6 @@
   border-radius: 14px;
   background: #fff;
 }
-.cardHeader {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 4px 12px;
-  padding: 12px;
-  color: #0f172a;
-}
-.cardHeader h1 { margin: 0; font-size: 1.125rem; }
-.cardHeader p { margin: 0; color: #475569; font-size: .8125rem; }
 .mainCard {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr) 38px;
@@ -152,6 +126,19 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+.mainTarget {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+}
+a.mainTarget { text-decoration: underline; text-underline-offset: 3px; }
+a.mainTarget:focus-visible { outline: 2px solid #0f172a; outline-offset: 2px; }
 .mainWorkIcon { flex: none; color: #64748b; }
 .mainCountItem[data-attention] .mainWorkIcon { color: #b45309; }
 .mainStatus { margin: 0; color: #475569; font-size: .75rem; overflow-wrap: anywhere; }
@@ -171,14 +158,3 @@
 .row:last-child { border-radius: 0 0 13px 13px; }
 .row[data-work-banner="info"] { --banner-bg: #fff; }
 .row .count { font-weight: 650; }
-
-.hubHeader {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 36px;
-  align-items: center;
-}
-.hubHeader p { grid-row: 2; }
-.refresh {
-  grid-area: 1 / 2 / 3 / 3;
-  margin-inline-start: auto;
-}
