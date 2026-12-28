@@ -342,6 +342,8 @@ function LedgerEntriesContent() {
   const [investmentsVersion,bumpInvestmentsVersion]=useReducer((version:number)=>version+1,0);
   const [inventoryWorkRevision, refreshInventoryWork] = useReducer((version: number) => version + 1, 0);
   const projectionDetailsRef = useRef<HTMLDetailsElement>(null);
+  // Settles when the latest load() has its ledger and month-close answers, or gave up.
+  const coreReadRef = useRef<Promise<void> | null>(null);
   const [cancelledVersion, setCancelledVersion] = useState(0);
   // Collapsed-header summary (mode=summary), loaded with the page. A reducer keeps the
   // existing useState order intact.
@@ -385,6 +387,8 @@ function LedgerEntriesContent() {
       if (!signal) refreshInventoryWork();
       editRefreshControllerRef.current?.abort();
       const requestSequence = ++loadRequestSequenceRef.current;
+      let coreSettled = () => {};
+      coreReadRef.current = new Promise<void>(resolve => { coreSettled = resolve; });
       if (!silent) setLoading(true);
       setError("");
       try {
@@ -426,6 +430,7 @@ function LedgerEntriesContent() {
           fetch(`/api/admin/ledger/month-close?month=${requestedMonth}&mode=status`, { cache: "no-store", signal }),
         ]);
         const [ledgerBody, closeBody] = await Promise.all([ledgerResponse.json(), closeResponse.json()]);
+        coreSettled();
         if (!ledgerResponse.ok || !closeResponse.ok)
           throw new Error(ledgerBody.code ?? closeBody.code ?? "LOAD_FAILED");
         // Stale-response guard: this response is applied only if (a) its own fetch
@@ -457,6 +462,7 @@ function LedgerEntriesContent() {
           );
         return null;
       } finally {
+        coreSettled();
         if (!silent && !signal?.aborted && requestSequence === loadRequestSequenceRef.current) setLoading(false);
       }
     },
@@ -1042,7 +1048,7 @@ function LedgerEntriesContent() {
             <p>{vi ? "Giao dịch gốc / hoàn chi: " : "원본 / 역분개 거래: "}{data.payrollPaymentGroupIssues.map(issue => `#${issue.originalTransactionId ?? "?"} / #${issue.reversalTransactionId ?? "?"}`).join(", ")}</p>
           </section>
         ) : null}
-        <InventoryWorkBanner month={month} revision={inventoryWorkRevision} lang={lang} />
+        <InventoryWorkBanner month={month} revision={inventoryWorkRevision} coreRead={coreReadRef} lang={lang} />
         {data && data.month === month && data.inventoryProjectionIssues?.length ? (
           <details ref={projectionDetailsRef}>
             <summary>{vi ? "Chi tiết điều chỉnh phiếu nhập" : "입고 정정 상세"}</summary>
