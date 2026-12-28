@@ -42,7 +42,7 @@ function fixture({ entries = [], selected = { id: 'entry-81', transactionId: 81,
     return { ok: !((ledger && fail) || (payables && failPayables)), async json() { return body; } };
   }
   const bindings = {
-    month, vi: false, selected, editViewRef: view, editRefreshControllerRef: controller, loadRequestSequenceRef: sequence,
+    month, vi: false, selected, editViewRef: view, editRefreshControllerRef: controller, loadRequestSequenceRef: sequence, coreReadRef: { current: null },
     setLoading: value => events.loading.push(value), setError: value => events.errors.push(value),
     setData: value => events.data.push(value), setPayables: value => events.payables.push(value),
     setMonthCloseState() {}, setInvestmentSummary() {}, bumpInvestmentsVersion() { events.invalidations++; },
