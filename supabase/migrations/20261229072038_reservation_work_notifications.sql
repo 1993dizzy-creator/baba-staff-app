@@ -312,6 +312,56 @@ returns boolean language sql stable set search_path = pg_catalog as $$
       and notification_private.can_see(t.access_roles,p.enabled,p.in_app_enabled,p.rules,p_user,p_role,p_part))
 $$;
 
+-- Freeze the covering registration and policy at daily resolution. The registration may
+-- already have closed in the same sweep, or in an earlier attempt if this closure retried.
+create function notification_private.reservation_daily_resolution_evidence(p_id bigint)
+returns jsonb language sql stable set search_path = pg_catalog as $$
+  select jsonb_build_object('newRegistrationId',n.id,'newPolicyRevision',p.revision,
+    'newPolicyAuditId',case when a.revision = p.revision then a.id end)
+  from notification_private.notifications d
+  join notification_private.work_subjects s on s.type_code = 'reservations.zalo_registered'
+    and s.subject_id = case when d.subject_id ~ '^[1-9][0-9]{0,15}$' then d.subject_id::bigint end
+  join notification_private.notifications n on n.id = s.notification_id
+  join notification_private.policies p on p.type_code = s.type_code and p.enabled and p.in_app_enabled
+  left join lateral (
+    select a.id,a.revision from notification_private.policy_audit a
+    where a.type_code = s.type_code order by a.id desc limit 1
+  ) a on true
+  where d.id = p_id and d.type_code = 'reservations.due_today'
+    and reservation_private.business_date(n.occurred_at) = reservation_private.business_date(d.occurred_at)
+    and n.first_observed_at <= d.first_observed_at
+    and (n.resolved_at is null or n.resolved_at >= d.last_observed_at)
+$$;
+
+-- Only unread shadow recipients reach this check. Preserve legitimate daily history if
+-- the registration did not cover this recipient at closure or during an earlier APP policy.
+create function notification_private.reservation_daily_closed_covered(
+  p_evidence jsonb,p_opened timestamptz,p_closed timestamptz,p_user bigint,p_role text,p_part text
+) returns boolean language sql stable set search_path = pg_catalog as $$
+  select exists (
+    select 1 from notification_private.notifications n
+    join notification_private.recipients r on r.notification_id = n.id and r.user_id = p_user
+    join notification_private.types t on t.code = n.type_code
+    join notification_private.policies p on p.type_code = t.code
+    left join notification_private.policy_audit a on a.id =
+      case when p_evidence->>'newPolicyAuditId' ~ '^[1-9][0-9]{0,17}$' then (p_evidence->>'newPolicyAuditId')::bigint end
+      and a.type_code = t.code and to_jsonb(a.revision) = p_evidence->'newPolicyRevision'
+    where n.id = case when p_evidence->>'newRegistrationId' ~ '^[1-9][0-9]{0,15}$'
+      then (p_evidence->>'newRegistrationId')::bigint end
+      and n.type_code = 'reservations.zalo_registered'
+      and case when to_jsonb(p.revision) = p_evidence->'newPolicyRevision'
+        then notification_private.can_see(t.access_roles,p.enabled,p.in_app_enabled,p.rules,p_user,p_role,p_part)
+        else notification_private.can_see(t.access_roles,(a.after_policy->>'enabled')::boolean,
+          (a.after_policy->>'inAppEnabled')::boolean,a.after_policy->'rules',p_user,p_role,p_part) end
+      and not exists (
+        select 1 from notification_private.policy_audit h where h.type_code = t.code and h.id <= a.id
+          and h.revision > n.policy_revision and h.changed_at >= p_opened and h.changed_at <= p_closed
+          and not notification_private.can_see(t.access_roles,(h.before_policy->>'enabled')::boolean,
+            (h.before_policy->>'inAppEnabled')::boolean,h.before_policy->'rules',p_user,p_role,p_part)
+      )
+  )
+$$;
+
 -- Extend the existing functions in place so their signatures and ACLs stay intact.
 do $patch$
 declare change record; definition text;
@@ -353,6 +403,10 @@ begin
     return query select * from notification_private.reservation_work_eval(p_type,p_subject); return;
   end if;
   if p_type = 'bar.keeping_expiry' then$new$),
+    ('notification_private.work_close(text,bigint,timestamptz)',
+      $old$    'work_no_longer_pending',null);$old$,
+      $new$    'work_no_longer_pending',case when p_type = 'reservations.due_today'
+      then notification_private.reservation_daily_resolution_evidence(s.notification_id) end);$new$),
     ('notification_private.work_sync_one(text,bigint)',
       $old$  v_adopt boolean := false;
 begin$old$,
@@ -389,7 +443,8 @@ begin$new$),
       and reservation_private.business_date(s.occurred_at) = v_day then
       -- Re-entry on the same business day reopens its original card, retaining recipients and read state.
       update notification_private.notifications set status = 'open', resolved_at = null, resolution_reason = null,
-        resolution_evidence = null, body_ko = w.payload->>'bodyKo',body_vi = w.payload->>'bodyVi'
+        resolution_evidence = null, last_observed_at = greatest(last_observed_at,now()),
+        body_ko = w.payload->>'bodyKo',body_vi = w.payload->>'bodyVi'
         where id = s.notification_id;
       update notification_private.work_subjects set active = true, cleared_at = null
         where type_code = p_type and subject_id = p_subject;
@@ -485,25 +540,29 @@ end
 $patch$;
 
 -- Apply the same recipient-specific check to list, badge, read and notification links.
--- The CASE guards existing types from the reservation lookup. Resolved history stays readable.
+-- The CASE guards existing types from the reservation lookup.
 do $visibility$
 declare change record; definition text; anchor text; gate text;
 begin
   for change in select * from (values
-    ('public.notification_list_v1(bigint,text,bigint,integer)','n','v_actor',1),
-    ('public.notification_unread_count_v1(bigint)','n','v_actor',2),
-    ('public.notification_mark_read_v1(bigint,bigint)','n','v_actor',1),
-    ('public.notification_mark_all_read_v1(bigint,bigint)','n','v_actor',1),
-    ('public.notification_push_open_v1(bigint,bigint)','n','v_actor',1),
-    ('public.notification_push_claim_v1(bigint,integer,integer)','nn','a',2)
-  ) p(signature,event_alias,actor_alias,expected) loop
+    ('public.notification_list_v1(bigint,text,bigint,integer)','n','v_actor','r',1),
+    ('public.notification_unread_count_v1(bigint)','n','v_actor','r',2),
+    ('public.notification_mark_read_v1(bigint,bigint)','n','v_actor','r',1),
+    ('public.notification_mark_all_read_v1(bigint,bigint)','n','v_actor','r',1),
+    ('public.notification_push_open_v1(bigint,bigint)','n','v_actor','r',1),
+    ('public.notification_push_claim_v1(bigint,integer,integer)','nn','a','rr',2)
+  ) p(signature,event_alias,actor_alias,recipient_alias,expected) loop
     definition := replace(pg_get_functiondef(to_regprocedure(change.signature)),chr(13),'');
     anchor := format('notification_private.pos_inventory_event_allowed(%1$s.id, %1$s.type_code, %2$s.role, %2$s.part)',
       change.event_alias,change.actor_alias);
     gate := format($gate$(%3$s and case when %1$s.type_code = 'reservations.due_today' and %1$s.status = 'open'
       then reservation_private.business_date(%1$s.occurred_at) = reservation_private.business_date(now())
         and not notification_private.reservation_daily_covered(%1$s.subject_id,%2$s.id,%2$s.role,%2$s.part)
-      else true end)$gate$,change.event_alias,change.actor_alias,anchor);
+      when %1$s.type_code = 'reservations.due_today' and %4$s.read_at is null
+        and %1$s.resolution_evidence ? 'newRegistrationId'
+      then not notification_private.reservation_daily_closed_covered(%1$s.resolution_evidence,
+        %1$s.first_observed_at,%1$s.resolved_at,%2$s.id,%2$s.role,%2$s.part)
+      else true end)$gate$,change.event_alias,change.actor_alias,anchor,change.recipient_alias);
     if definition is null or length(definition)-length(replace(definition,anchor,'')) <> change.expected * length(anchor) then
       raise exception 'Unexpected reservation visibility baseline: %',change.signature;
     end if;
@@ -523,6 +582,8 @@ revoke all on function
   notification_private.reservation_row_mark(),
   notification_private.reservation_work_scan_day(date),
   notification_private.reservation_work_eval(text,bigint),
-  notification_private.reservation_daily_covered(text,bigint,text,text)
+  notification_private.reservation_daily_covered(text,bigint,text,text),
+  notification_private.reservation_daily_resolution_evidence(bigint),
+  notification_private.reservation_daily_closed_covered(jsonb,timestamptz,timestamptz,bigint,text,text)
 from public,anon,authenticated,service_role;
 commit;

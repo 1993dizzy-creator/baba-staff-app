@@ -64,6 +64,7 @@ create function public.qa_now() returns timestamptz language sql stable security
 as 'select coalesce(at,pg_catalog.now()) from public.qa_clock';
 alter table notification_private.work_marks alter column marked_at set default public.qa_now();
 alter table notification_private.notifications alter column first_observed_at set default public.qa_now(), alter column last_observed_at set default public.qa_now();
+alter table notification_private.policy_audit alter column changed_at set default public.qa_now();
 alter table reservation_private.reservations alter column created_at set default public.qa_now();
 alter table reservation_private.reservation_events alter column created_at set default public.qa_now();
 alter table reservation_private.inbox alter column received_at set default public.qa_now();
@@ -529,6 +530,72 @@ test('Phase D isolated PostgreSQL: contracts, work lifecycle, concurrent deliver
     assert.deepEqual((await event(TODAY,booking.id)).map(item=>item.id),[d.id]);
     assert.deepEqual((await event(NEW,booking.id)).map(item=>item.id),[n.id]);
     assert.equal((await rows('select count(*)::int n from notification_private.push_deliveries where notification_id=$1',[d.id]))[0].n,0);
+  });
+
+  await t.test('FIX-02: closure keeps hidden unread daily cards out of history and preserves displayed cards', async () => {
+    const day = '2028-06-14';
+    const list = async (user,filter) => (await rpc(service,'notification_list_v1',[user,filter,null,50])).items.map(n=>n.id);
+    const counts = user => rpc(service,'notification_unread_count_v1',[user]);
+    const newPolicy = async (enabled, userIds) => {
+      const [{revision}] = await rows('select revision from notification_private.policies where type_code=$1',[NEW]);
+      const result = await rpc(service,'notification_policy_update_v1',[2,NEW,revision,
+        JSON.stringify({enabled,inAppEnabled:enabled,pushEnabled:false,rules:{groups:[],userIds}})]);
+      assert.equal(result.status,'ok');
+    };
+    await setClock(db,at('11:00',day));
+    await setPolicy(TODAY,true,true,false,at('10:59',day));
+    await newPolicy(true,[2,8]);
+    await setClock(db,at('11:01',day));
+    const saved = await auto(data('fix02-closed-hidden',{message_at:at('11:01',day)}),at('19:00',day),service,{tableNames:['3']});
+    const visit = await byInbox(saved.inboxId);
+    await sync(TODAY,visit.id);
+    const [n] = await event(NEW,visit.id), [d] = await event(TODAY,visit.id);
+    assert.ok((await list(2,'unread')).includes(n.id));
+    for (const filter of ['all','open','unread','resolved']) assert.ok(!(await list(2,filter)).includes(d.id),filter);
+    assert.ok((await list(9,'open')).includes(d.id));
+    assert.equal((await rpc(service,'notification_mark_read_v1',[9,d.id])).status,'ok');
+    const readAt = async user => (await rows('select read_at from notification_private.recipients where user_id=$1 and notification_id=$2',[user,d.id]))[0].read_at;
+    const originalRead = await readAt(9);
+    assert.ok(originalRead);
+    // An earlier eligible fallback period for just one user survives as unread history.
+    await setClock(db,at('11:02',day));
+    await newPolicy(true,[2]);
+    assert.ok((await list(8,'unread')).includes(d.id));
+    await setClock(db,at('11:03',day));
+    await newPolicy(true,[2,8]);
+    assert.ok(!(await list(8,'open')).includes(d.id));
+    const before = await counts(2);
+    await setClock(db,at('11:04',day));
+    assert.equal((await rpc(service,'reservation_transition_v1',[9,visit.id,1,'cancelled','offline'])).status,'ok');
+    await sync(TODAY,visit.id);
+    assert.deepEqual((await event(TODAY,visit.id)).map(row=>[row.id,row.status]),[[d.id,'resolved']]);
+    assert.ok((await list(2,'resolved')).includes(n.id));
+    for (const filter of ['all','unread','resolved']) assert.ok(!(await list(2,filter)).includes(d.id),filter);
+    const after = await counts(2);
+    assert.equal(after.unreadCount,before.unreadCount);
+    assert.equal(after.openCount,before.openCount-1);
+    assert.ok((await list(8,'unread')).includes(d.id));
+    assert.ok((await list(9,'resolved')).includes(d.id));
+    assert.ok(!(await list(9,'unread')).includes(d.id));
+    assert.deepEqual(await readAt(9),originalRead);
+    assert.equal(await readAt(2),null);
+    assert.equal((await rpc(service,'notification_mark_read_v1',[2,d.id])).status,'not_found');
+    assert.equal((await rpc(service,'notification_push_open_v1',[2,d.id])).status,'not_found');
+
+    await setClock(db,at('11:05',day));
+    await newPolicy(false,[2,8]);
+    assert.ok(!(await list(2,'resolved')).includes(d.id),'later policy changes cannot unhide a closed shadow card');
+    const off = await auto(data('fix02-off-fallback',{message_at:at('11:05',day)}),at('20:00',day),service,{tableNames:['3']});
+    const fallback = await byInbox(off.inboxId);
+    await sync(TODAY,fallback.id);
+    assert.deepEqual(await event(NEW,fallback.id),[]);
+    const [fallbackCard] = await event(TODAY,fallback.id);
+    assert.ok((await list(2,'unread')).includes(fallbackCard.id));
+    assert.equal((await rpc(service,'reservation_transition_v1',[9,fallback.id,1,'cancelled','offline'])).status,'ok');
+    await sync(TODAY,fallback.id);
+    await newPolicy(true,[2,8]);
+    assert.ok((await list(2,'resolved')).includes(fallbackCard.id));
+    assert.ok((await list(2,'unread')).includes(fallbackCard.id));
   });
 
   const newOnMs = await timings(() => sweep());
