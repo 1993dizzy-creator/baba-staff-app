@@ -42,12 +42,14 @@ async function installPartners(db) {
   await db.exec(schedule.slice(schedule.indexOf('alter function public.business_partner_update_v4'), schedule.indexOf('grant execute on function public.business_partner_update_v4')));
   await db.exec(`grant execute on function ${updateSignature} to service_role;
     insert into business_partners(id,name,payment_mode) values (7001,'Supplier A','immediate'),(7002,'Supplier B','immediate');
+    update business_partners set payment_mode='postpaid',settlement_mode='scheduled',
+      settlement_rule='weekly',settlement_days=array[3] where id=7001;
     update inventory set supplier_partner_id=7001 where id=1;`);
 }
 
-const edit = (db, { name = 'Supplier A Updated', days = [3], actor = 1, fund = null } = {}) =>
+const edit = (db, { name = 'Supplier A', memo = 'fixture', days = [3], actor = 1, fund = null } = {}) =>
   rpc(db, 'business_partner_update_v4',
-    [7001, name, 'other', 'postpaid', 'scheduled', 'weekly', null, fund, null, null, null, 'fixture', true, null, actor, days]);
+    [7001, name, 'other', 'postpaid', 'scheduled', 'weekly', null, fund, null, null, null, memo, true, null, actor, days]);
 
 async function lockWait(db, client, blocker) {
   for (let i = 0; i < 35; i++) {
@@ -84,7 +86,7 @@ test('partner metadata edits do not block inventory FK checks under the real glo
         const first = await item(db, 1);
         const second = await item(db, 2);
         await partner.query('begin');
-        assert.equal((await edit(partner, { name: trial % 2 ? 'Supplier A' : 'Supplier A Updated' })).status, 'updated');
+        assert.equal((await edit(partner, { memo: trial % 2 ? 'First memo' : 'Second memo' })).status, 'updated');
         const start = performance.now();
         const release = delay(120).then(() => partner.query('commit'));
         const main = save(writer, Number(first.quantity) + 1, { id: 1, expected: first })
@@ -168,7 +170,53 @@ test('partner metadata edits do not block inventory FK checks under the real glo
       await writer.query('commit');
       assert.equal((await next).status, otherId === 1 ? 'inventory_conflict' : 'ok');
     }
-    console.log(JSON.stringify({ partnerHoldMs: 120, baseline, patched, rollbackAndReplay: true }));
+
+    // A writer already holds the supplier FK lock. Queue two partner editors
+    // while the first editor upgrades, then vary whether that upgrade commits.
+    await partner.query("set statement_timeout='5s'");
+    await other.query("set statement_timeout='5s'");
+    const upgradeResults = [];
+    for (const resolution of ['commit', 'rollback']) {
+      const name = 'Second committed edit';
+      const before = await item(db, 1);
+      const [auditStart] = await rows(db, 'select max(id) id from business_partner_audit_logs');
+      await writer.query('begin');
+      assert.equal((await save(writer, Number(before.quantity) + 1, { expected: before })).status, 'ok');
+      await partner.query('begin');
+      const policyEdit = edit(partner, { name, days: [4], memo: 'First concurrent editor' });
+      policyEdit.catch(() => {});
+      assert.equal(await lockWait(db, partner, writer), 'transactionid');
+      await other.query('begin');
+      const secondDays = resolution === 'commit' ? [4] : [3];
+      const queuedEdit = edit(other, { name, days: secondDays, memo: 'Queued concurrent editor' });
+      queuedEdit.catch(() => {});
+      await lockWait(db, other, partner);
+
+      await writer.query('commit');
+      assert.equal((await policyEdit).status, 'updated');
+      await lockWait(db, other, partner);
+      await partner.query(resolution);
+      assert.equal((await queuedEdit).status, 'updated');
+      const visible = await item(db, 1);
+      try {
+        await writer.query("set statement_timeout='500ms'");
+        assert.equal((await save(writer, Number(visible.quantity) + 1, { expected: visible })).status, 'ok');
+      } finally {
+        await other.query('commit');
+        await writer.query('reset statement_timeout');
+      }
+
+      const history = await rows(db, `select before_snapshot->'settlement_days' as before_days,
+        after_snapshot->'settlement_days' as after_days, after_snapshot->>'memo' as memo
+        from business_partner_audit_logs where id>$1 order by id`, [auditStart.id]);
+      assert.deepEqual(history, resolution === 'commit'
+        ? [{ before_days: [3], after_days: [4], memo: 'First concurrent editor' },
+          { before_days: [4], after_days: [4], memo: 'Queued concurrent editor' }]
+        : [{ before_days: [3], after_days: [3], memo: 'Queued concurrent editor' }]);
+      upgradeResults.push({ resolution, history });
+      await edit(partner, { name, days: [3] });
+    }
+    console.log(JSON.stringify({ partnerHoldMs: 120, baseline, patched, rollbackAndReplay: true, upgradeResults }));
   } finally {
     await cluster.stop();
   }
