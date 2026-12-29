@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const REVIEW = 'ledger.inventory_purchase_review';
 const r = async (c, sql, args) => (await c.query(sql, args)).rows;
@@ -21,10 +21,11 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
     await admin.query(RETIRE_PENDING_MIGRATION);
     await admin.query(LEDGER_SOURCE_TABLES);
     await admin.query(SHEET_REVIEW_MIGRATION);
+    await admin.query(SHEET_REVIEW_NET_MIGRATION);
     await admin.query(`update notification_private.policies set enabled = true where type_code='${REVIEW}';
       ${agePolicySql(REVIEW, '20 days')}
       update notification_private.work_runtime set sheet_review_from = now() - interval '20 days';`);
-    const [{ d }] = await r(admin, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '27 hours')::date::text d");
+    const [{ d }] = await r(admin, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '29 hours')::date::text d");
     const started = Date.now(), at = minutes => new Date(started - minutes * 60_000).toISOString();
     const run = (runId, minutes, keys) => ({ runId, businessDateFrom: d, businessDateTo: d, finishedAt: at(minutes),
       areas: ['purchase'], steps: Object.fromEntries(['sheet', 'app', 'postCheck'].map(s => [s, { status: 'ok', checkedAt: at(minutes), ref: `evidence-${s}`, count: 5 }])),

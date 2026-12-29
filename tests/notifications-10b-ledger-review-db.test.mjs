@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const REVIEW = 'ledger.inventory_purchase_review';
 const OWNER = 2, MASTER = 8, MANAGER = 9;
@@ -41,10 +41,10 @@ const statuses = result => { assert.equal(result.status, 'ok', JSON.stringify(re
 const FP = 'a'.repeat(32);
 const AREAS = ['purchase', 'expense', 'income', 'sales', 'card', 'payroll', 'transfer', 'recurring'];
 
-/** Dates and times relative to the database clock: d = the last finished business day, prev = the one before. */
+/** Dates and times relative to the database clock: d = the last business day finished two hours ago or more (runs here are up to 95 minutes old), prev = the one before. */
 async function clock(db) {
-  const { d, prev, now } = await one(db, `select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '27 hours')::date::text d,
-    ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '51 hours')::date::text prev, now() now`);
+  const { d, prev, now } = await one(db, `select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '29 hours')::date::text d,
+    ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '53 hours')::date::text prev, now() now`);
   const base = new Date(now).getTime();
   return { d, prev, at: minutes => new Date(base - minutes * 60_000).toISOString() };
 }
@@ -82,7 +82,7 @@ const payment = async (db, id, { payables, account = 'store_cash', ...rest }) =>
 
 /** Purchases 720 / 721 (Won Mart, booked 200,000 / 300,000, unpaid) and confirmed entries of every other area. */
 const TX = { expense: 9101, income: 9102, sales: 9103, card: 9104, payroll: 9105, transfer: 9106, recurring: 9107, twice: 9108, twice2: 9109, only: 9110, half: 9111 };
-async function fixture({ enabled = true, push = false } = {}) {
+async function fixture({ enabled = true, push = false, net = true } = {}) {
   const db = await refineFixture();
   await db.exec(RETIRE_PENDING_MIGRATION);
   // The ledger fixture predates the production rule for sales and recognition entries.
@@ -91,6 +91,7 @@ async function fixture({ enabled = true, push = false } = {}) {
     alter table ledger_transactions add constraint ledger_transaction_recognition_policy check (
       (type in ('income','expense','sales','expense_recognition')) = (recognition_month is not null and category_id is not null));`);
   await db.exec(SHEET_REVIEW_MIGRATION);
+  if (net) await db.exec(SHEET_REVIEW_NET_MIGRATION);
   const { d, prev } = await clock(db);
   await db.exec(`insert into inventory_logs(id,item_id,item_name,item_name_vi,category,unit,change_quantity,new_purchase_price,new_supplier,business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id)
     values (720,1,'QA 맥주','QA Bia','Drinks','can',10,20000,'Won Mart','${d}','quick_save','purchase',10,1),(721,1,'QA 맥주','QA Bia','Drinks','can',15,20000,'Won Mart','${d}','quick_save','purchase',10,1)`);
@@ -630,4 +631,125 @@ scenario('the documented example is accepted as written (12/22 repair cost), and
   assert.equal(sheetAccount, 'store_cash');
   next.items = [{ ...known, ...shift(resolution, 20) }];
   assert.deepEqual(statuses(await publish(db, next)), ['resolved']);
+});
+
+/** Production entries of notifications #43 (case 9) and #49 (case 12), on this database's calendar. */
+const SHEET = 'sheet-entry:1BRT2ul07GftjqVPwcIf35o3LDJ6RjPIdWL_YeiRqDx4:20261201';
+const POS_LINES = {
+  43: { pos: 6623, name: 'cash', account: 'store_cash', app: 1809400, sheet: 2044600, also: [6686, 6687, 6689] },
+  49: { pos: 6652, name: 'other', account: 'cho_personal_custody', app: 2514000, sheet: 2820000, also: [6690, 6691] },
+};
+const manual = (db, c, id, type, name, amount, accounts, extra = {}) => entry(db, id, { type, amount, accounts, date: c.d, category: 1, sourceKey: `${SHEET}:${c.d}:${name}`, ...extra });
+const posLine = async (db, c, { pos, name, account, app, sheet }, minutes = 90) => {
+  await entry(db, pos, { type: 'sales', source: 'pos_sales_daily_payment', sourceKey: `pos:${c.d}:${name}`, amount: app, category: 1, accounts: { [account]: app }, date: c.d, ago: 4320 });
+  assert.deepEqual(statuses(await publish(db, run(c, minutes, [netItem(c, POS_LINES[name === 'cash' ? 43 : 49], { status: 'mismatch', also: [], app })]))), ['created']);
+};
+const netItem = (c, line, { status = 'matched', also = line.also, app = line.sheet, sheet = line.sheet, account = line.account, date = c.d, ...extra } = {}) => ({
+  sourceKey: `pos:${c.d}:${line.name}`, fingerprint: FP, area: 'sales', businessDate: c.d, status,
+  relation: { kind: 'ledger_transaction', id: line.pos, ...(also.length ? { also } : {}) },
+  compared: { amount: { sheet, app }, account: { sheet: account, app: account }, businessDate: { sheet: date, app: date } }, ...extra });
+const supplements = async (db, c) => {
+  await cancel(db, TX.income); // the fixture's own 90,000 cash income would be a twin of 6686
+  await manual(db, c, 6686, 'income', 'income-cash-20-sap-den', 90000, { store_cash: 90000 });
+  await manual(db, c, 6687, 'transfer', 'custody-bar4-receipt-9747-cash-to-cho', 217800, { store_cash: -217800, cho_personal_custody: 217800 });
+  await manual(db, c, 6689, 'income', 'income-cash-20-table18-receipt-9740-extra', 363000, { store_cash: 363000 });
+  await manual(db, c, 6690, 'income', 'income-cho-20-ga-xao-phomai-mang-ve', 320000, { cho_personal_custody: 320000 });
+  await manual(db, c, 6691, 'balance_adjustment', 'balance-cho-table1-receipt-9762-actual-settlement', 14000, { cho_personal_custody: -14000 });
+};
+const REFUSED = [{ index: 0, reason: 'relation_area' }];
+
+scenario('net match: #43 (cash 2,044,600) and #49 (Cho 2,820,000) could not be confirmed; now both resolve and nothing else changes', { net: false }, async (db, c) => {
+  await posLine(db, c, POS_LINES[43], 95); await posLine(db, c, POS_LINES[49], 94);
+  await supplements(db, c);
+  const both = minutes => run(c, minutes, [netItem(c, POS_LINES[43]), netItem(c, POS_LINES[49])]);
+  assert.deepEqual((await publish(db, both(60))).errors, [0, 1].map(index => ({ index, reason: 'relation_area' })), 'before the migration');
+  const acl = () => one(db, "select proacl::text acl,provolatile,prosecdef,proconfig::text cfg,(select count(*)::int from pg_proc x where x.proname like 'ledger_sheet_review%') n from pg_proc where proname='ledger_sheet_review_item'");
+  const before = await untouched(db), rights = await acl(), list = await events(db);
+  await db.exec(SHEET_REVIEW_NET_MIGRATION);
+  assert.deepEqual([await acl(), await events(db), await untouched(db)], [rights, list, before], 'installing it decides nothing');
+  await assert.rejects(db.exec(SHEET_REVIEW_NET_MIGRATION), /Unexpected notification baseline/); await db.exec('rollback');
+  // An incomplete run still reaches no money conclusion.
+  for (const step of ['sheet', 'app', 'pos', 'postCheck']) assert.deepEqual(await publish(db, { ...both(55), steps: { ...okSteps(c, 55), [step]: { status: 'not_run' } } }), { status: 'incomplete', missing: [step] });
+  assert.deepEqual(statuses(await publish(db, both(50))), ['resolved', 'resolved']);
+  assert.deepEqual((await events(db)).map(e => [e.status, e.resolution_reason]), [['resolved', 'sheet_match_confirmed'], ['resolved', 'sheet_match_confirmed']]);
+  assert.deepEqual(await untouched(db), before);
+  assert.deepEqual((await rows(db, 'select entries::text e from notification_private.ledger_sheet_review_cases order by id')).map(x => x.e), ['{6623,6686,6687,6689}', '{6652,6690,6691}']);
+  // Reported again: accepted. A supplement now belongs to this line and to no other.
+  assert.deepEqual(statuses(await publish(db, both(45))), ['already_matched', 'already_matched']);
+  assert.deepEqual(reasons(await publish(db, run(c, 44, [mismatch(c, 'income', { amount: { sheet: 1, app: 90000 } }, tx(6686))]))), [['held', 'entry_in_use']]);
+  // Undone afterwards: the same case opens again, on the account of the line only, and closes again.
+  await cancel(db, 6686);
+  const cash = Number((await one(db, "select sum(m.amount) b from ledger_movements m join ledger_transactions t on t.id=m.transaction_id join ledger_fund_accounts f on f.id=m.fund_account_id where f.code='store_cash' and t.status='confirmed' and t.business_date<=$1", [c.d])).b);
+  const undone = netItem(c, POS_LINES[43], { status: 'mismatch', also: [6687, 6689], app: 1954600 });
+  assert.deepEqual(statuses(await publish(db, run(c, 40, [undone], { areas: [...AREAS, 'account'], accounts: [{ code: 'store_cash', sheet: cash + 90000, app: cash, explained: 90000 }] }))), ['created']);
+  assert.match((await events(db)).at(-1).body_ko, /시트 2,044,600₫ \/ APP 1,954,600₫ · 차액 \+90,000₫$/);
+  await manual(db, c, 6700, 'income', 'income-cash-20-sap-den-v2', 90000, { store_cash: 90000 });
+  assert.deepEqual(statuses(await publish(db, run(c, 35, [netItem(c, POS_LINES[43], { also: [6687, 6689, 6700] })]))), ['resolved']);
+});
+
+scenario('net match: 12/23 lines corrected through the existing pos adjustment keys', {}, async (db, c) => {
+  await posLine(db, c, POS_LINES[43]);
+  await manual(db, c, 6504, 'balance_adjustment', '', 42900, { store_cash: -42900 }, { sourceKey: `sheet-recon:${c.d}:pos-manual-confirmed:receipt:9653:rev2:cash:v1` });
+  const change = { change: { kind: 'sheet', changedAt: c.at(70), ref: 'sheet2026:rev-95' } };
+  assert.deepEqual(statuses(await publish(db, run(c, 50, [netItem(c, POS_LINES[43], { also: [6504], sheet: 1766500, app: 1766500, ...change })]))), ['resolved']);
+});
+
+scenario('net match: anything else stays unresolved', {}, async (db, c) => {
+  const line = POS_LINES[43];
+  await posLine(db, c, line, 95); await posLine(db, c, POS_LINES[49], 94);
+  await supplements(db, c);
+  const send = (minutes, item) => publish(db, run(c, minutes, [item], { businessDateFrom: c.prev }));
+  const state = async () => JSON.stringify([(await events(db)).map(e => [e.id, e.status, e.seen]), await rows(db, 'select * from notification_private.ledger_sheet_review_cases order by id')]);
+  const before = await state();
+  let minute = 80;
+  const held = async (reason, item) => { assert.deepEqual(reasons(await send(--minute, item)), [reason], JSON.stringify(item)); };
+  const refused = async (why, item) => { const r = await send(--minute, item); assert.deepEqual(r.errors, REFUSED, why + JSON.stringify(r)); };
+  // Amount.
+  await held(['held', 'app_value_amount'], netItem(c, line, { also: [6686, 6689] }));
+  await held(['held', 'app_value_amount'], netItem(c, line, { also: [6686, 6687] }));
+  await held(['unproven', 'sheet_change_unproven'], netItem(c, line, { also: [6686, 6689], sheet: 2262400, app: 2262400 }));
+  assert.deepEqual((await send(--minute, netItem(c, line, { sheet: 2044601 }))).errors, [{ index: 0, reason: 'match_unproven' }]);
+  // Account, business day, the POS entry of the case, the area.
+  await refused('other account', netItem(c, line, { account: 'cho_personal_custody', sheet: 217800, app: 217800 }));
+  await refused('other day stated', { ...netItem(c, line), businessDate: c.prev, sourceKey: `pos:${c.d}:cash` });
+  await refused('the supplement first', netItem(c, { ...line, pos: 6686 }, { also: [6623, 6687, 6689] }));
+  await refused('the POS entry of another case', netItem(c, { ...line, pos: 6652 }, { also: [6686, 6687, 6689] }));
+  await refused('no case', { ...netItem(c, line), sourceKey: `pos:${c.d}:cash-other` });
+  await refused('income case', { ...netItem(c, line), area: 'income' });
+  await refused('difference with new entries', netItem(c, line, { status: 'mismatch', sheet: 2044600, app: 1954600, also: [6687, 6689] }));
+  // Entries that do not belong to it: each replaces 6686 (90,000), so that the sum itself would be right.
+  const wrong = [
+    ['cho income', 'income', 'income-cho-x', 90000, { cho_personal_custody: 90000 }],
+    ['another day', 'income', 'income-cash-a', 90000, { store_cash: 90000 }, { date: c.prev }],
+    ['key of another day', 'income', '', 90000, { store_cash: 90000 }, { sourceKey: `${SHEET}:${c.prev}:income-cash-b` }],
+    ['no sheet key', 'income', '', 90000, { store_cash: 90000 }, { sourceKey: 'qa-manual-income-9801' }],
+    ['not manual', 'income', 'income-cash-c', 90000, { store_cash: 90000 }, { source: 'pos_sales_daily_payment' }],
+    ['a real transfer', 'transfer', 'transfer-cho-to-cash-explicit', 90000, { store_cash: 90000, cho_personal_custody: -90000 }],
+    ['an expense', 'expense', 'income-cash-d', 90000, { store_cash: 90000 }],
+    ['another POS line', 'sales', 'income-cash-e', 90000, { store_cash: 90000 }],
+    ['amount and movement differ', 'income', 'income-cash-f', 80000, { store_cash: 90000 }],
+    ['split over two accounts', 'income', 'income-cash-g', 90000, { store_cash: 90000, baba_corporate_bank: 5 }],
+    ['cancelled', 'income', 'income-cash-h', 90000, { store_cash: 90000 }, { status: 'cancelled' }],
+  ];
+  let id = 9800;
+  for (const [why, type, name, amount, accounts, extra] of wrong) {
+    await manual(db, c, ++id, type, name, amount, accounts, extra);
+    await refused(why, netItem(c, line, { also: [id, 6687, 6689] }));
+  }
+  assert.deepEqual((await send(--minute, netItem(c, line, { also: [6686, 6686, 6687, 6689] }))).errors, [{ index: 0, reason: 'relation' }]);
+  // Booked before the case, or not the only one like it.
+  await manual(db, c, 9820, 'income', 'income-cash-older', 90000, { store_cash: 90000 }, { ago: 4000 });
+  await held(['unproven', 'entry_unlinked'], netItem(c, line, { also: [9820, 6687, 6689] }));
+  await held(['unproven', 'entry_ambiguous'], netItem(c, line));
+  for (const other of [9820, ...Array.from({ length: id - 9800 }, (_, i) => 9801 + i)]) await cancel(db, other);
+  // Reversed in the ledger: no longer in force.
+  await entry(db, 9830, { type: 'income', source: 'ledger_correction', of: 6686, amount: 90000, sign: -1, category: 1, date: c.d, accounts: { store_cash: -90000 } });
+  await refused('reversed', netItem(c, line));
+  await cancel(db, 9830);
+  assert.equal(await state(), before, 'nothing above changed a case or a notification');
+  // One entry for two lines of one run: the first keeps it.
+  await manual(db, c, 9840, 'transfer', 'custody-shared', 306000, { store_cash: -306000, cho_personal_custody: 306000 });
+  const both = [netItem(c, line), netItem(c, POS_LINES[49], { also: [6687, 9840], sheet: 3037800, app: 3037800, change: { kind: 'sheet', changedAt: c.at(12), ref: 'sheet2026:rev-96' } })];
+  assert.deepEqual(reasons(await publish(db, run(c, 10, both))), [['resolved', null], ['unproven', 'entry_in_use']]);
+  assert.deepEqual((await events(db)).map(e => e.status), ['resolved', 'open']);
 });

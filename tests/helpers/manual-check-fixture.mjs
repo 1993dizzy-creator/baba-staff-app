@@ -31,7 +31,7 @@ export async function manualCheckFixture({ Database, migrate = true, policies = 
     alter table ledger_transactions drop constraint ledger_transaction_recognition_policy;
     update public.ledger_fund_accounts set display_name = '개인(Cho)' where code = 'cho_personal_custody';
     update public.ledger_fund_accounts set display_name = '매장 현금' where code = 'store_cash';`);
-  const { d, now } = await one(db, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '27 hours')::date::text d, now() now");
+  const { d, now } = await one(db, "select ((now() at time zone 'Asia/Ho_Chi_Minh') - interval '29 hours')::date::text d, now() now");
   const at = minutes => new Date(new Date(now).getTime() - minutes * 60_000).toISOString();
   await db.exec('set session_replication_role = replica;' + [[TX.cash, 'store_cash', 6182900], [TX.cho, 'cho_personal_custody', 1374400]].map(([id, account, amount]) => `
     insert into ledger_transactions(id,operation_id,type,occurred_at,business_date,amount,economic_effect_sign,status,source_type,source_key,created_by,confirmed_by,recognition_month,category_id,created_at) overriding system value

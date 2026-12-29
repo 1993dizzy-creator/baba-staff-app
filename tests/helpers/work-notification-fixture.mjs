@@ -14,6 +14,8 @@ export const REFINE_MIGRATION = read(REFINE_MIGRATION_FILE);
 /** 10A, on top of 09-EXPANSION-REFINE: purchase_pending retired, then the ledger comparison source (10B, on hold). */
 export const RETIRE_PENDING_MIGRATION = read('20261223110500_retire_inventory_purchase_pending_notification.sql');
 export const SHEET_REVIEW_MIGRATION = read('20261223111500_ledger_sheet_review_notifications.sql');
+/** 10B-LEDGER-MATCH-FIX-01: a POS line corrected with entries of other types, by its net movement. */
+export const SHEET_REVIEW_NET_MIGRATION = read('20261229202246_ledger_sheet_review_net_match.sql');
 /** Ledger tables the comparison source verifies against and the ledger test fixture lacks: their real definitions. */
 const tableOf = (file, table) => read(file).replaceAll('\r', '').match(new RegExp(`create table public\\.${table} ?\\([\\s\\S]*?\\n\\);`))[0];
 export const LEDGER_SOURCE_TABLES = [['202608210006_add_ledger_card_settlements.sql', 'ledger_card_reconciliations'],

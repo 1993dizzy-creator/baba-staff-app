@@ -8,7 +8,7 @@ import { dirname, resolve } from 'node:path';
 import { runInThisContext } from 'node:vm';
 import ts from 'typescript';
 import { refineFixture } from './work-refine-fixture.mjs';
-import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION } from './work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION } from './work-notification-fixture.mjs';
 
 const read = file => readFileSync('supabase/migrations/' + file, 'utf8').replaceAll('\r', '');
 export const EXTRA_WORK_MIGRATION = read('20261224065000_payroll_extra_work_review_notification.sql');
@@ -22,7 +22,7 @@ const fn = name => settings.match(new RegExp(`create or replace function public\
 export async function extraWorkFixture({ Database, migrate = true, precise = migrate } = {}) {
   const db = await refineFixture({ Database });
   await db.exec(LEDGER_SOURCE_TABLES.replaceAll('create table public.', 'create table if not exists public.'));
-  await db.exec(RETIRE_PENDING_MIGRATION); await db.exec(SHEET_REVIEW_MIGRATION);
+  await db.exec(RETIRE_PENDING_MIGRATION); await db.exec(SHEET_REVIEW_MIGRATION); await db.exec(SHEET_REVIEW_NET_MIGRATION);
   await db.exec(`
     alter table public.users add column if not exists is_system_account boolean not null default false, add column if not exists payroll_eligible_override boolean,
       add column if not exists hire_date date, add column if not exists termination_date date, add column if not exists birth_date date,

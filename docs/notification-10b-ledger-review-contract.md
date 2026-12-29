@@ -93,6 +93,27 @@
 예: 원금 36,000₫, APP 지급 27,000₫, 시트 지급 30,000₫ → `amount` 36,000/36,000, `paymentStatus` partial/partial,
 `allocation` 30,000/27,000, `sheetAccount` store_cash → 계좌 영향 −3,000₫.
 
+### 다른 유형의 전표로 보완한 POS 매출 (`20261229202246`, 운영 적용 후)
+
+POS 전표 한 건을 수입·수납계좌 정정·잔액 조정 전표로 바로잡은 경우, 아래를 모두 만족할 때만 `amount`를 **그 사건 계좌의
+부호 포함 순이동액**으로 확인한다. 하나라도 어긋나면 종전처럼 회차가 `relation_area`로 거부된다.
+
+- 이미 있는 `sales` 사건이고 영업일과 계좌가 같다. `relation.id`는 그 사건의 원본 POS 전표, `also`는 보완 전표 전부다.
+- 새 보완 전표는 열린 사건을 `matched`로 해결할 때만 받는다. `mismatch`로는 이미 그 사건에 속한 전표만 적을 수 있다.
+- 보완 전표는 유효한 수동 전표이고, 같은 영업일에 전액이 그 계좌에서 움직였으며, `sourceKey`가 다음 형식이다.
+
+| 유형 | `sourceKey` |
+|---|---|
+| 수입 | `sheet-entry:<파일>:<탭 8자리>:<영업일>:income-…` |
+| 잔액 조정 | `sheet-entry:…:<영업일>:balance-…` 또는 `sheet-recon:<영업일>:pos-cash:…` / `pos-manual-confirmed:…` |
+| 이체 (수납계좌 정정만) | `sheet-entry:…:<영업일>:custody-…`. 실제 이체(`transfer-…`)는 별도 시트 거래이므로 받지 않는다 |
+
+```text
+sourceKey pos:2026-12-27:cash · relation { kind: ledger_transaction, id: 6623, also: [6686, 6687, 6689] }
+amount 2044600 / 2044600 · account store_cash / store_cash · businessDate 2026-12-27 / 2026-12-27
+1,809,400 + 90,000 - 217,800 + 363,000 = 2,044,600
+```
+
 불완전 회차는 열린 사건에 자동 기표 상태만 더한다. 기존 금액·전표·계좌 근거는 바꾸지 않는다.
 
 ## 게시자가 지킬 것
