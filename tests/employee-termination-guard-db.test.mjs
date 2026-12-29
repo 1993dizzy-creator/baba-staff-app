@@ -379,6 +379,37 @@ test('rehire: every single month counts, and a moved hire date, a changed role o
   await reset();
 });
 
+test('rehire: only the months from August 2026 on are asked for, and that limit holds for nothing else', async () => {
+  await reset();
+  const joined = async (hire, last, options) => { const person = await employee(options); await db.query('update users set hire_date=$2 where id=$1', [person.id, hire]); await attend(db, person.id, last); await terminate(api, person.id, last, { hire }); return person.id; };
+  const unpaid = (id, detail) => refused(rehire(api, id, today), /REHIRE_PREVIOUS_PAYROLL_UNPAID/, detail);
+  const months = monthsFrom(MONTH, lastMonth()), names = months.map((month) => month.slice(0, 7)).slice(0, 6).join(', ');
+  // Employed before August only, by date, work and contract: rehired without any record of a payment.
+  const past = await joined('2026-03-16', '2026-07-31', { active: false }); await rehire(api, past, today);
+  assert.deepEqual([await user(past), await actions(past)], [{ hire_date: today, termination_date: null, is_active: true }, ['terminated', 'rehired']]);
+  // One day into August is August.
+  const edge = await joined('2026-03-16', '2026-08-01', { active: false }); await unpaid(edge, '2026-08');
+  // Employed across the limit: every month from August on, and none before it.
+  const across = await joined('2025-08-13', lastDay()); await unpaid(across, names);
+  for (const month of months.slice(1)) await settle(across, month);
+  await unpaid(across, '2026-08'); await settle(across, MONTH, false); await unpaid(across, '2026-08'); // completed without this employee
+  await settle(across, MONTH);
+  await db.query("update payroll_payment_batches set status='paying', completed_by=null, completed_at=null, target_employee_count=2 where payroll_month=$1", [MONTH]);
+  await unpaid(across, '2026-08'); // paid, but the batch is still open
+  await db.query("update payroll_payment_batches set status='completed', completed_by=1, completed_at=now(), target_employee_count=1 where payroll_month=$1", [MONTH]);
+  const stored = await rows('select * from payroll_employee_payments order by id');
+  await rehire(api, across, today);
+  assert.deepEqual([await actions(across), await rows('select * from payroll_employee_payments order by id')], [['terminated', 'rehired'], stored]);
+  await settle(edge, MONTH); await rehire(api, edge, today);
+  // A settled earlier month still locks its employed days, and a rehire still may not begin in it.
+  await reset(); await settle(past, '2026-07-01');
+  const july = await employee({ active: false }); await db.query("update users set hire_date='2026-03-16' where id=$1", [july.id]);
+  await refused(terminate(api, july.id, '2026-07-30', { hire: '2026-03-16' }), /TERMINATION_PAYROLL_LOCKED/, '2026-07');
+  await reset(); await terminate(api, july.id, '2026-06-30', { hire: '2026-03-16' }); await settle(past, '2026-07-01');
+  await refused(rehire(api, july.id, '2026-07-10'), /TERMINATION_PAYROLL_LOCKED/, '2026-07');
+  await reset();
+});
+
 test('a cancellation, a correction or a new hire date cannot replace the rehire', async () => {
   const manage = { source: 'employee_management' }, last = day(today, -3), back = day(today, -1);
   const required = (promise) => refused(promise, /REHIRE_REQUIRED/), hire = (client, id, date) => update(client, id, { hire_date: date });

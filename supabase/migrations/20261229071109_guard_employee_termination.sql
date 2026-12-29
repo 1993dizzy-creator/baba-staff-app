@@ -159,6 +159,8 @@ begin
     -- calculated from would be gone.
     -- Besides the stored dates, real work and pay contracts name the months, so that a hire date moved beforehand hides
     -- none. A contract stays open after a termination: it only counts from the latest rehire on.
+    -- The payroll of this application begins with August 2026 (Owner, 2026-12-29): earlier months have no record here and
+    -- are not asked for.
     -- An account that payroll never pays (the rule of lib/payroll/eligibility.ts) and that has no contract owes nothing.
     select string_agg(to_char(m, 'YYYY-MM'), ', ' order by m) into v_detail from (
       select m from (
@@ -172,7 +174,7 @@ begin
               from public.employee_termination_audit_logs l where l.user_id = new.id and l.action = 'rehired'))::timestamp),
             least(c.effective_to - 1, old.termination_date)::timestamp, interval '1 month') g
           where c.user_id = new.id) months
-      where not exists (select 1 from public.payroll_employee_payments p join public.payroll_payment_batches b on b.id = p.payroll_batch_id
+      where m >= date '2026-08-01' and not exists (select 1 from public.payroll_employee_payments p join public.payroll_payment_batches b on b.id = p.payroll_batch_id
           where b.payroll_month = m and b.status = 'completed' and p.user_id = new.id and p.payment_status = 'paid')
         and (coalesce(old.payroll_eligible_override, old.role not in ('owner', 'master'))
           or exists (select 1 from public.payroll_contract_versions c where c.user_id = new.id))
