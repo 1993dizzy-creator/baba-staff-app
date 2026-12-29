@@ -10,7 +10,7 @@ import {
   evaluateLines, isUnitChoice, menuOptions, menuStatus, metricOf, pricesAsVerified, unitChoices,
   type CostInventoryItem, type CostLineInput, type CostRecipe, type MenuCostData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
-import { ingredientPart, menuTitle } from "@/lib/pos/menu-part";
+import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
 import type { MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
@@ -40,7 +40,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const cost = costs.evaluate(target.productId, target.optionId);
   const stored = costs.recipeOf(target.productId, target.optionId);
   const isSet = !option && costs.isSet(menu.id);
-  const name = option ? option.name : menu.name;
+  const title = menuTitle(menu, lang), name = option ? nameIn(option.name, lang) : title;
   const itemName = (item: CostInventoryItem) => (lang === "vi" ? item.nameVi || item.name : item.name || item.nameVi) || "-";
 
   // The version this draft started from. A later one saved by someone else must not be overwritten unseen.
@@ -192,8 +192,9 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const own = costs.mappingLines(target.productId, target.optionId);
   const sources = data.recipes.filter((recipe) => recipe.lines.length && recipe.id !== base?.id).map((recipe) => {
     const from = costs.menuById.get(recipe.productId);
-    const optionName = recipe.optionId ? from?.options.find((row) => row.id === recipe.optionId)?.name ?? recipe.optionId : null;
-    return { key: String(recipe.id), label: [from?.name ?? `#${recipe.productId}`, optionName].filter(Boolean).join(" · "), lines: recipe.lines, near: from?.category === menu.category };
+    const optionName = recipe.optionId ? nameIn(from?.options.find((row) => row.id === recipe.optionId)?.name ?? recipe.optionId, lang) : null;
+    const fromName = from ? [from.code ? `[${from.code}]` : "", menuTitle(from, lang)].filter(Boolean).join(" ") : `#${recipe.productId}`;
+    return { key: String(recipe.id), label: [fromName, optionName].filter(Boolean).join(" · "), lines: recipe.lines, near: from?.category === menu.category };
   }).toSorted((a, b) => Number(b.near) - Number(a.near) || a.label.localeCompare(b.label));
   const copy = (key: string) => {
     const from = key === "own" ? own : sources.find((row) => row.key === key)?.lines;
@@ -215,8 +216,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
       {/* That nothing is entered yet is said by the state and by the empty list. */}
       <header className={styles.dialogHeader}>
         <div>
-          {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(menu.name)}</button> : null}
-          <h2>{option ? option.name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {menuTitle(menu)}</>}</h2>
+          {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(title)}</button> : null}
+          <h2>{option ? name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {title}</>}</h2>
           <p><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
           {cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
@@ -228,12 +229,13 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
           <section>
             <h3>{t.children}</h3><p className={styles.hint}>{t.setNotice}</p>
             <ul className={styles.subList}>
-              {cost.children.map((child, index) => (
-                <li key={index}>
-                  <span><strong>{child.name}</strong> × {amount(child.quantity)}{child.cost ? null : <small className={styles.issue}>{t.unknownChild}</small>}</span>
+              {cost.children.map((child, index) => {
+                const linked = child.productId === null ? undefined : costs.menuById.get(child.productId);
+                return <li key={index}>
+                  <span>{linked?.code ? <span className={styles.code}>{linked.code}</span> : null} <strong>{linked ? menuTitle({ ...linked, name: child.name }, lang) : nameIn(child.name, lang)}</strong> × {amount(child.quantity)}{child.cost ? null : <small className={styles.issue}>{t.unknownChild}</small>}</span>
                   {child.cost ? <><CostValue cost={child.cost} t={t} /><button type="button" className={styles.secondary} onClick={() => onOpen({ productId: child.productId!, optionId: null })}>{t.open}</button></> : null}
-                </li>
-              ))}
+                </li>;
+              })}
             </ul>
           </section>
         ) : (
@@ -320,7 +322,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             <ul className={styles.subList}>
               {optionRows.map((row) => (
                 <li key={row.option.id}>
-                  <span><strong>{row.option.name}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)}` : ""}</small></span>
+                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)}` : ""}</small></span>
                   <CostValue cost={row.cost} t={t} /><StatusBadge status={row.cost.status} t={t} cost={row.cost} />
                   <button type="button" className={styles.secondary} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>{t.open}</button>
                 </li>
