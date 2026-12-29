@@ -106,10 +106,13 @@ try {
   // Lost responses are checked with read-only item/audit requests. No replay.
   await page.goto(base+'/inventory?itemId=1');
   for(const mode of ['committed500','lost','timeout']){
-   await open(String(item.quantity+1));failureMode=mode;const before=writes.length;
+   await open(String(item.quantity+1));failureMode=mode;const before=writes.length, readsBefore=reads.length;
    await save().evaluate(button=>{button.click();button.click();});
    await page.getByTestId('quick-purchase-delta').waitFor({state:'hidden'});
-   assert.equal(writes.length,before+1);assert.ok(reads.some(url=>url.includes('saveCheck=true')));
+   assert.equal(writes.length,before+1);
+   const confirmationReads=reads.slice(readsBefore).filter(url=>url.includes('saveCheck=true')||url.includes('itemOnly=true'));
+   assert.equal(confirmationReads.length,1);
+   assert.ok(confirmationReads[0].includes('saveCheck=true'));
    failureMode=null;
   }
   // No audit proof / failed lookup: keep the supplier, amount and quantity draft,
