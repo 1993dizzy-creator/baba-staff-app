@@ -205,3 +205,39 @@ test('the calendar tells a same-named employee apart by the label of the list it
     assert.equal(await f.page.getByText('(Nguyễn)').count(), 0);
   } finally { await f.close(); }
 });
+
+test('the title and the termination window show the whole name; without the list the ID goes with it, KO/VI at 320 and 390 px', options, async () => {
+  const real = { ...stubs }; delete real['@/components/employee/EmployeeNameWithLevel'];
+  const f = await maintenanceFixture('app/(protected)/admin/payroll/attendance/[userId]/page.tsx', real, { css: '*{box-sizing:border-box}' });
+  const { page } = f, shots = '.local/employee-display-ux-fix01/shots'; mkdirSync(shots, { recursive: true });
+  const long = 'Nguyễn Hoàng Phương Trinh Bảo', shown = person({ name: long, hire_date: '2026-03-01', levelInfo: { eligible: true, level: 2 } });
+  const answer = (part, body, status = 200) => page.evaluate(({ part, body, status }) => { for (const r of window.qa.requests) if (!r.done && r.url.includes(part)) { r.done = true; r.resolve(Response.json(body, { status })); } }, { part, body, status });
+  const list = { ok: true, users: [shown, { ...shown, id: 31 }] };
+  try {
+    for (const lang of ['ko', 'vi']) for (const width of [320, 390]) for (const [kind, name] of [['same-name', `${long} (Nguyễn)`], ['single', long], ['failed', `${long} (#1)`], ['no-labels', `${long} (#1)`], ['late', `${long} (#1)`]]) {
+      const where = `${kind} ${lang} ${width}`;
+      await page.setViewportSize({ width, height: 844 }); await page.reload();
+      await page.evaluate((lang) => { window.qa.lang = lang; window.qa.query = 'month=2026-12&date=2026-12-20'; window.mount(); }, lang);
+      await page.waitForFunction(() => window.qa.requests.length >= 4);
+      await answer('/records?', { ok: true, records: [] }); await answer('mode=admin_user_month', { ok: true, user: shown }); await answer('/settings', { ok: true, settings: { unauthorized_absence_penalty_days: 1 } });
+      if (kind === 'same-name') await answer('mode=month', { ...list, displayNames: { 1: `${long} (Nguyễn)`, 31: `${long} (Trần)` } });
+      if (kind === 'single') await answer('mode=month', { ...list, displayNames: {} });
+      if (kind === 'failed') await answer('mode=month', { ok: false }, 500);
+      if (kind === 'no-labels') await answer('mode=month', list);
+      const title = page.getByText(name, { exact: true }).first(); await title.waitFor();
+      const whole = (node) => { const box = node.getBoundingClientRect(), range = document.createRange(); range.selectNodeContents(node); const text = range.getBoundingClientRect(), style = getComputedStyle(node);
+        return node.scrollWidth <= node.clientWidth + 1 && text.right <= box.right + 1 && text.bottom <= box.bottom + 1 && style.whiteSpace === 'normal' && box.right <= innerWidth; };
+      assert.equal(await title.evaluate(whole), true, `${where}: the title is not cut`);
+      await page.evaluate(() => Promise.all(document.getAnimations().map((item) => item.finished.catch(() => {}))));
+      await page.screenshot({ path: `${shots}/title-${kind}-${lang}-${width}.png` });
+      await page.getByRole('button', { name: lang === 'ko' ? '퇴사 처리' : 'Xử lý nghỉ việc', exact: true }).click();
+      const box = page.getByRole('dialog'), text = await box.innerText();
+      assert.equal(await box.getByText(name, { exact: true }).count(), 1, `${where}: the same name in the window`); assert.equal(text.split(name).length - 1, 2, `${where}: and in its confirmation`);
+      await page.evaluate(() => Promise.all(document.getAnimations().map((item) => item.finished.catch(() => {}))));
+      await page.screenshot({ path: `${shots}/window-${kind}-${lang}-${width}.png` });
+      if (kind === 'late') { await answer('mode=month', { ...list, displayNames: {} }); await box.getByText(long, { exact: true }).waitFor(); assert.equal((await page.locator('body').innerText()).includes('(#1)'), false, 'the ID leaves once the name is known to be the only one'); }
+      assert.equal(await box.evaluate((node) => [node, ...node.querySelectorAll('*')].some((n) => { const r = n.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth; })), false, `${where}: nothing leaves the window`);
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 4, `${where}: the same four reads`);
+    }
+  } finally { await f.close(); }
+});

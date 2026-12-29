@@ -246,7 +246,7 @@ export default function AttendanceUserDetailPage() {
     const navigationMonth = getMonthRange(currentMonth).startText.slice(0, 7);
     const scope = `${userId}:${navigationMonth}`;
     const scopeRef = useRef(scope);
-    const [staffNavigation, setStaffNavigation] = useState<{ month: string; ids: number[]; names: Record<number, string> }>({ month: "", ids: [], names: {} });
+    const [staffNavigation, setStaffNavigation] = useState<{ month: string; ids: number[]; names: Record<number, string> | null }>({ month: "", ids: [], names: null });
     // Do not navigate using a previous month's list while the new list is loading.
     const staffIds = staffNavigation.month === navigationMonth ? staffNavigation.ids : [];
     const pageRef = useRef<HTMLDivElement>(null);
@@ -264,7 +264,7 @@ export default function AttendanceUserDetailPage() {
                     month: navigationMonth,
                     ids: (result.users as UserRow[]).filter((employee) => !isAdmin(employee)).sort(compareAttendanceStaff).map((employee) => Number(employee.id)),
                     // Same-named employees by ID, made on the server from every employee.
-                    names: result.displayNames ?? {},
+                    names: result.displayNames ?? null,
                 });
             }
         }).catch(() => { /* Keep the detail usable if the navigation list fails. */ });
@@ -606,6 +606,10 @@ export default function AttendanceUserDetailPage() {
     const terminationDate = isDateKey(user?.termination_date) && !(user?.hire_date && user.termination_date < user.hire_date) ? user.termination_date : null;
 
     const loadedEmployee = !isLoading && !loadError && loadedScope === scope && user && Number.isSafeInteger(userId) && Number(user.id) === userId ? user : null;
+    // One name for the title and the termination window. Until the list says whether the name is shared, the ID goes with it.
+    const nameOf = (employee: UserRow) => staffNavigation.names
+        ? staffNavigation.names[Number(employee.id)] || employee.name || "-"
+        : `${employee.name || "-"} (#${employee.id})`;
     const canTerminate = loadedEmployee !== null && !loadedEmployee.termination_date && loadedEmployee.is_active === true && !isAdmin(loadedEmployee);
 
     return (
@@ -635,7 +639,7 @@ export default function AttendanceUserDetailPage() {
                 <div style={headerTopRowStyle}>
                     <button type="button" aria-label={lang === "ko" ? "이전 직원" : "Nhân viên trước"} disabled={previousId === null || isLoading || isSaving} onClick={() => void navigateStaff("previous")} style={{ ...calendarMonthButtonStyle, flexShrink: 0, opacity: previousId === null ? 0.35 : 1 }}>‹</button>
                     <div style={headerIdentityStyle}>
-                        <EmployeeNameWithLevel name={(user && staffNavigation.names[Number(user.id)]) || user?.name || "-"} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                        <EmployeeNameWithLevel name={user ? nameOf(user) : "-"} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                         <div style={userMetaStyle}>
                             {user?.role
                                 ? getEmployeeRoleLabel(user.role, lang)
@@ -716,7 +720,7 @@ export default function AttendanceUserDetailPage() {
                         onCancelLeave={handleCancelLeave}
                         onUnauthorizedAbsence={handleUnauthorizedAbsence}
                         unauthorizedAbsencePenaltyDays={unauthorizedAbsencePenaltyDays}
-                        displayNames={staffNavigation.names}
+                        displayNames={staffNavigation.names ?? {}}
                     />
                     </fieldset>
 
@@ -727,7 +731,7 @@ export default function AttendanceUserDetailPage() {
             {terminateOpen && user && (canTerminate || isSaving) && (
                 <TerminateEmployeeModal
                     key={scope}
-                    name={staffNavigation.names[Number(user.id)] || user.name || "-"}
+                    name={nameOf(user)}
                     hireDate={user.hire_date ?? null}
                     initialDate={selectedDate}
                     today={getVietnamDateKey()}
@@ -1555,6 +1559,9 @@ const userNameStyle: CSSProperties = {
     fontSize: 17,
     fontWeight: 900,
     color: "#111827",
+    // A long name wraps: cutting it would hide the part that tells same-named employees apart.
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
 };
 
 const userMetaStyle: CSSProperties = {

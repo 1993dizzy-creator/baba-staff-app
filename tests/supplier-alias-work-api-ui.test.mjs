@@ -186,7 +186,7 @@ test("supplier settings cards: push channel once the DB has it, pending before; 
           code,domain:"partner",accessRoles:["owner","master"],defaultSeverity:"normal",
           enabled:true,inAppEnabled:true,pushEnabled:false,rules:{groups:[{roles:["owner","master"],parts:[]}],userIds:[]},
           revision:1,matchedUserIds:[2],
-        })),staff:[{id:2,name:"Owner",role:"owner",part:null},{id:30,name:"giang",role:"staff",part:"hall"},{id:33,name:"giang",role:"staff",part:"hall"}],audit:[],
+        })),staff:[{id:2,name:"Owner",role:"owner",part:null},{id:30,name:"giang",role:"master",part:null},{id:33,name:"giang",role:"master",part:null}],audit:[],
         pushScopes:{available:true,scopes:areas.map(code=>({code,pushEnabled:true,revision:1})),
           typeAreas:codes.map(typeCode=>({typeCode,areaCode:installed?"PARTNER":null})),audit:[]}};
       },{lang,codes:[typeCode,paymentType],areas:["ALL",...types.NOTIFICATION_PUSH_AREAS],installed});
@@ -203,6 +203,7 @@ test("supplier settings cards: push channel once the DB has it, pending before; 
         const body=card.getByTestId("notification-body");
         await body.getByText(text.typeTriggers[code],{exact:true}).waitFor();
         assert.equal(await body.getByRole("switch",{name:text.inApp,exact:true}).isChecked(),true,label);
+        assert.equal(await body.getByTestId("recipient-preview").textContent(),"Owner, giang (#30), giang (#33)",`${label}: same-named staff by ID`);
         const push=body.getByRole("switch",{name:text.push,exact:true});
         assert.equal(await push.count(),installed?1:0,label);
         if (installed) assert.equal(await push.isChecked(),false,"registered OFF");

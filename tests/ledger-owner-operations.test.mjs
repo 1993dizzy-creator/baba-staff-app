@@ -176,16 +176,17 @@ test('composition start month uses persisted active participant effective_from',
 });
 test('recovery sheet uses current capacity and has no month selector',()=>{
   let slot=0;const elements=[];
-  const current={owners:[{participantId:20,userId:7,name:'Cho',cumulativeInvested:100,recoveryPaid:20,cashUnrecovered:80,recoveryAllocated:20,unrecoveredForAllocation:80,pureProfitAllocated:0,pureProfitPaid:0,unpaidSettlement:0}],policy:null,accounts:[],settlements:[],recoveryCapacity:{totalInvested:100,totalCashUnrecoveredInvestment:80,totalUnallocatedUnrecoveredInvestment:80,safeCashCapacity:50,recommendedMaxRecovery:50},participantUser:{'20':7}};
+  const current={owners:[{participantId:20,userId:7,name:'Cho',cumulativeInvested:100,recoveryPaid:20,cashUnrecovered:80,recoveryAllocated:20,unrecoveredForAllocation:80,pureProfitAllocated:0,pureProfitPaid:0,unpaidSettlement:0},...[30,33].map(userId=>({participantId:userId,userId,name:'giang',cumulativeInvested:0,recoveryPaid:0,cashUnrecovered:0,recoveryAllocated:0,unrecoveredForAllocation:0,pureProfitAllocated:0,pureProfitPaid:0,unpaidSettlement:0}))],policy:null,accounts:[],settlements:[],recoveryCapacity:{totalInvested:100,totalCashUnrecoveredInvestment:80,totalUnallocatedUnrecoveredInvestment:80,safeCashCapacity:50,recommendedMaxRecovery:50},participantUser:{'20':7}};
   const states={0:current,1:'recovery'};
   const react={...React,useState(initial){const index=slot++;return[Object.hasOwn(states,index)?states[index]:typeof initial==='function'?initial():initial,()=>{}]},useCallback:fn=>fn,useMemo:fn=>fn(),useEffect:()=>{}};
   const h=React.createElement;
   const jsx=require('react/jsx-runtime');
   const tracked={...jsx,...Object.fromEntries(['jsx','jsxs'].map(name=>[name,(type,props,...rest)=>{elements.push({type,props});return jsx[name](type,props,...rest)}]))};
-  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'@/lib/common/employee-display-name':{sameNameLabels:()=>new Map()},'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
+  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'@/lib/common/employee-display-name':require('../lib/common/employee-display-name.ts'),'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
   const html=renderToStaticMarkup(h(pageModule.default));
   assert.match(html,/총 투자금[^<]*<\/span><strong>100 ₫/);
   assert.match(html,/회수 가능 최대[^<]*<\/span><strong>50 ₫/);
   assert.doesNotMatch(html,/정산 기준 마감월/);
+  assert.ok(html.includes('giang (#30)')&&html.includes('giang (#33)')&&!html.includes('Cho (#'),'same-named owners by ID');
   assert.ok(!elements.some(item=>item.type==='select'&&item.props.value==='2026-08'));
 });
