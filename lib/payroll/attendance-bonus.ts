@@ -32,6 +32,18 @@ export function selectAttendanceBonusEligibilityAt(
     .sort((a, b) => b.effectiveMonth.localeCompare(a.effectiveMonth) || b.revision - a.revision)[0] ?? null;
 }
 
+/** For the icon only, never for a payment: a target whose month can no longer reach the policy's minimum is not shown as one.
+ *  Without a policy or a count nothing is certain, so the target stays. */
+export function isAttendanceBonusIconTarget(input: {
+  eligibility: AttendanceBonusEligibilityVersion | null;
+  policy: AttendanceBonusPolicyVersion | null;
+  attainableWorkDays: number | undefined;
+}) {
+  const { eligibility, policy, attainableWorkDays } = input;
+  return eligibility?.isEligible === true &&
+    (!policy || attainableWorkDays === undefined || attainableWorkDays >= policy.minimumActualWorkdays);
+}
+
 export function shouldShowAttendancePerfectScoreBadge(
   isEligible: boolean,
   perfectAttendanceCurrent: boolean,

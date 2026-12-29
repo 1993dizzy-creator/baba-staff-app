@@ -7,7 +7,7 @@ import { buildPayrollOverviewProjectedSummary } from "@/lib/payroll/overview-pro
 import { loadMonthlyAttendanceStandings } from "@/lib/attendance/monthly-standing-server";
 import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContextsRead } from "@/lib/attendance/early-leave-review-server";
 import { loadAttendanceBonusVersions } from "@/lib/payroll/attendance-bonus-server";
-import { qualifiesForAttendanceBonus, selectAttendanceBonusEligibilityAt, selectAttendanceBonusPolicyAt } from "@/lib/payroll/attendance-bonus";
+import { isAttendanceBonusIconTarget, qualifiesForAttendanceBonus, selectAttendanceBonusEligibilityAt, selectAttendanceBonusPolicyAt } from "@/lib/payroll/attendance-bonus";
 import { isClosedPayrollMonth } from "@/lib/payroll/payment-period";
 import type { PayrollStoreSettingTimelineRead } from "@/lib/payroll/store-setting-timeline";
 import { PAYROLL_RUN_ENGINE_VERSION } from "@/lib/payroll/monthly-run";
@@ -90,7 +90,7 @@ export async function loadPayrollOverview(month: string,options?:{userId?:number
     const standing=attendanceStanding.standings.get(employee.userId);
     const attendanceUser=attendanceUsersById.get(employee.userId);
     const eligibility=selectAttendanceBonusEligibilityAt(bonusVersions.eligibilityByUser.get(employee.userId)??[],month);
-    if(eligibility?.isEligible===true)attendanceBonusEligibleUserIds.push(employee.userId);
+    if(isAttendanceBonusIconTarget({eligibility,policy:bonusPolicy,attainableWorkDays:attendanceStanding.attainableWorkDays.get(employee.userId)}))attendanceBonusEligibleUserIds.push(employee.userId);
     if(standing&&bonusPolicy&&qualifiesForAttendanceBonus({monthClosed:isClosedPayrollMonth(month),attendanceTrackingEnabled:attendanceUser?.attendance_tracking_enabled===true,policy:bonusPolicy,eligibility,standing})){
       employee.items.push({itemType:"automatic",category:"attendance_bonus",direction:"addition",amount:bonusPolicy.bonusAmount,originalAmount:bonusPolicy.bonusAmount,businessDate:null,description:"개근 보너스",taxTreatment:"taxable_compensation",taxReviewCode:null,sourceSnapshot:{policyVersionId:bonusPolicy.id,policyRevision:bonusPolicy.revision,eligibilityVersionId:eligibility?.id??null,eligibilityRevision:eligibility?.revision??null,payrollMonth:month,policyEffectiveMonth:bonusPolicy.effectiveMonth,eligibilityEffectiveMonth:eligibility?.effectiveMonth??null,minimumActualWorkdays:bonusPolicy.minimumActualWorkdays,allowedLateCount:bonusPolicy.allowedLateCount,allowedEarlyLeaveCount:bonusPolicy.allowedEarlyLeaveCount,bonusAmount:bonusPolicy.bonusAmount,actualWorkDays:standing.actualWorkDays,lateCount:standing.lateCount,earlyLeaveCount:standing.earlyLeaveCount,unauthorizedAbsenceCount:standing.unauthorizedAbsenceCount,blockingCount:standing.blockingCount,engineVersion:PAYROLL_RUN_ENGINE_VERSION}});
     }

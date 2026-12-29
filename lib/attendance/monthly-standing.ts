@@ -44,6 +44,18 @@ export function resolveAttendanceStoreClosed(input: {
   return input.weeklyStoreClosed && !input.babaPremiumHoliday;
 }
 
+function isWorkedDay({ exempt, hasSchedule, approvedLeave, facts }: MonthlyAttendanceStandingDay) {
+  return !exempt && hasSchedule && !approvedLeave && facts !== null && facts.actualMinutes !== null && facts.actualMinutes > 0 &&
+    facts.attendanceStatus !== "leave" && facts.attendanceStatus !== "unresolved";
+}
+
+/** The most days an employee can still have worked by the end of the month: the days worked and every employed day whose business
+ *  day is not completed yet, each date once (today is an open date, checked out or not). Display only: kept apart from the
+ *  standing, which is part of the payment snapshot and its hash. */
+export function countAttainableWorkDays(days: readonly MonthlyAttendanceStandingDay[], openDates: readonly string[]) {
+  return new Set([...days.filter(isWorkedDay).map((day) => day.date), ...openDates]).size;
+}
+
 export function evaluateMonthlyAttendanceStanding(input: {
   attendanceTrackingEnabled: boolean;
   days: readonly MonthlyAttendanceStandingDay[];
@@ -70,9 +82,7 @@ export function evaluateMonthlyAttendanceStanding(input: {
     if (facts.lateMinutes > 0) lateCount += 1;
     if (facts.earlyLeaveMinutes > 0) earlyLeaveCount += 1;
     if (facts.attendanceStatus === "unauthorized_absence") unauthorizedAbsenceCount += 1;
-    const worked = facts.actualMinutes !== null && facts.actualMinutes > 0 &&
-      facts.attendanceStatus !== "leave" && facts.attendanceStatus !== "unresolved";
-    if (worked) seenWorkedDates.add(day.date);
+    if (isWorkedDay(day)) seenWorkedDates.add(day.date);
     const blockingWarnings = new Set([
       "MISSING_CHECK_IN",
       "MISSING_CHECK_OUT",

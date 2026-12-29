@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createApp, createDatabase, settingVersion } from './helpers/request-read-fixture.mjs';
+import { attendanceBonusProgressIcon, shouldShowAttendancePerfectScoreBadge } from '../lib/payroll/attendance-bonus.ts';
+import { payrollApplicabilityIcons } from '../lib/payroll/applicability-icons.ts';
 
 const SETTINGS = 'store_setting_versions', EARLY = 'attendance_early_leave_contexts_v1';
 const plain = value => JSON.parse(JSON.stringify(value, (_, item) => item instanceof Map ? [...item] : item));
@@ -21,7 +23,7 @@ const contextsOf = (attendance, start, end, userId) => attendance.filter(row => 
     normalCheckoutThresholdAt: `${row.work_date}T18:00:00+00:00`, earlyLeaveSelection: selection, earlyLeaveReviewRequired: raw > 10 && selection === null };
 });
 
-function fixture({ now, versions = VERSIONS(), earlyLeaveContexts, root, ...options }) {
+function fixture({ now, versions = VERSIONS(), earlyLeaveContexts, root, stubs, ...options }) {
   const people = [[1, 'monthly', 'minute', 9000000], [2, 'monthly', 'fixed_monthly', 12000000], [3, 'hourly', 'minute', 30000], [4, 'monthly', 'minute', 8000000]];
   const attendance = []; let id = 0;
   for (let date = '2026-10-01'; date <= '2026-12-12'; date = addDay(date)) for (const [userId] of people) {
@@ -56,7 +58,7 @@ function fixture({ now, versions = VERSIONS(), earlyLeaveContexts, root, ...opti
     store_business_date_for_timestamp_v1: ({ p_timestamp }) => new Date(Date.parse(p_timestamp) + 4 * 36e5).toISOString().slice(0, 10),
     [EARLY]: earlyLeaveContexts ?? (({ p_start, p_end, p_user_id }) => contextsOf(attendance, p_start, p_end, p_user_id)), payroll_first_month_policies_v1: () => [],
   }, ...options });
-  const load = createApp({ db, root, now: () => now });
+  const load = createApp({ db, root, stubs, now: () => now });
   return { db, tables, load, overview: (month, opts) => load('lib/payroll/overview-server.ts').loadPayrollOverview(month, opts) };
 }
 const NOW = '2026-12-13T20:00:00+07:00';
@@ -177,4 +179,52 @@ test('03:00 Vietnam boundary at the month turn moves the calculation range and t
     assert.deepEqual(f.db.calls.filter(call => call.name === SETTINGS).map(call => call.filters[1]), last ? [`effective_from_business_date.lte.${last}`] : []);
     await assertSameAsIndependentLoaders({ now }, month);
   }
+});
+
+/** What the five screens show for employee 1, from the real routes and loader. Days not named in `worked` are approved leave. */
+async function bonusIcons({ now, month = '2026-12', worked, last = 31, minimum = 26, eligible = true, user = {}, late = [] }) {
+  const f = fixture({ now, versions: [settingVersion(1, '2026-07-01', { late: 0, early: 0 })], earlyLeaveContexts: () => [],
+    stubs: { '@/lib/attendance/server-api': { requireAttendanceActor: async () => ({ ok: true, actor: { id: 1 } }), attendanceJson: (body, status = 200) => ({ body, status }) } } });
+  const policy = f.tables.payroll_attendance_bonus_policy_versions[0]; Object.assign(policy, { minimum_actual_workdays: minimum, allowed_late_count: 0, allowed_early_leave_count: 0 });
+  f.tables.payroll_attendance_bonus_eligibility_versions[0].is_eligible = eligible; Object.assign(f.tables.users[0], user);
+  f.tables.attendance_records.splice(0, Infinity, ...Array.from({ length: last }, (_, index) => {
+    const date = `${month}-${String(index + 1).padStart(2, '0')}`, work = worked.includes(index + 1), minutes = late.includes(index + 1) ? 12 : 0;
+    return { id: index + 1, user_id: 1, status: work ? 'done' : 'leave', work_date: date, approval_status: work ? null : 'approved', note: null, updated_at: 'x', check_in_at: work ? `${date}T09:${String(minutes).padStart(2, '0')}:00Z` : null,
+      check_out_at: work ? `${date}T18:00:00Z` : null, late_minutes: minutes, early_leave_minutes: 0, work_minutes: work ? 540 - minutes : 0 };
+  }));
+  const get = async (route, query) => { const { body } = await f.load(`app/api/attendance/${route}/route.ts`).GET({ url: `http://localhost/?month=${month}${query}` }); assert.equal(body.ok, true); return body.summaries ? body.summaries.find(row => row.userId === 1) : body; };
+  const admin = await get('monthly-summary', ''), today = await get('monthly-summary', '&scope=staff_current'), self = await get('payroll-summary', ''), overview = await f.overview(month);
+  const employee = overview.employees.find(row => row.userId === 1), show = row => shouldShowAttendancePerfectScoreBadge(row.attendanceBonusEligible, row.perfectAttendanceCurrent);
+  const payroll = payrollApplicabilityIcons({ employee, month, future: overview.period.future, monthClosed: month < now.slice(0, 7), attendanceBonusEligible: overview.attendanceBonusEligibleUserIds.includes(1), mealAllowanceEligible: false, lang: 'ko' });
+  return { admin: attendanceBonusProgressIcon(admin.attendanceBonusEligible, admin.perfectAttendanceCurrent), leave: show(admin), today: show(today), self: show(self), payroll: payroll.some(icon => icon.key === 'attendance'),
+    paid: employee.automaticIncentives.filter(item => item.category === 'attendance_bonus').map(item => item.amount), standing: Object.keys(employee.attendanceStanding).sort() };
+}
+const range = (from, to) => Array.from({ length: Math.max(0, to - from + 1) }, (_, index) => from + index);
+const SHOWN = { admin: 'perfect', leave: true, today: true, self: true, payroll: true }, HIDDEN = { admin: null, leave: false, today: false, self: false, payroll: false };
+const eve = day => `2026-12-${String(day).padStart(2, '0')}T20:00:00+07:00`; // the evening of a business day that is still open
+
+for (const [label, input, expected, paid = []] of [
+  ['2 days worked, 29 on leave', { now: eve(30), worked: [1, 2] }, HIDDEN],
+  ['the minimum can still be reached', { now: eve(13), worked: range(1, 12), last: 12 }, SHOWN],
+  ['exactly the minimum when every day left is worked', { now: eve(13), worked: range(6, 12), last: 12 }, SHOWN],
+  ['one day short even when every day left is worked', { now: eve(13), worked: range(7, 12), last: 12 }, HIDDEN],
+  ['today already checked out is not counted twice: exact', { now: eve(13), worked: range(6, 13), last: 13 }, SHOWN],
+  ['today already checked out is not counted twice: one short', { now: eve(13), worked: range(7, 13), last: 13 }, HIDDEN],
+  ['02:59 still belongs to the open day', { now: '2026-12-14T02:59:59+07:00', worked: range(6, 12), last: 12 }, SHOWN],
+  ['the minimum is the policy, not 26', { now: eve(30), worked: [1, 2], minimum: 4 }, SHOWN],
+  ['a known last day leaves too few days', { now: eve(13), worked: range(1, 12), last: 12, user: { termination_date: '2026-12-25' } }, HIDDEN],
+  ['not a target', { now: eve(13), worked: range(1, 12), last: 12, eligible: false }, HIDDEN],
+  ['a late day keeps the eligible mark of the admin list as before', { now: eve(13), worked: range(1, 12), last: 12, late: [5] }, { ...HIDDEN, admin: 'eligible' }],
+  ['a finished month that met the conditions', { now: '2027-01-05T20:00:00+07:00', worked: range(1, 26) }, SHOWN, [300000]],
+  ['a finished month one day short', { now: '2027-01-05T20:00:00+07:00', worked: range(1, 25) }, HIDDEN],
+]) test(`attendance bonus icon on the five screens: ${label}`, async () => {
+  const { paid: amounts, standing, ...icons } = await bonusIcons(input);
+  assert.deepEqual(icons, expected); assert.deepEqual(amounts, paid);
+  // The standing is part of the payment snapshot and its hash: nothing may be added to it.
+  assert.deepEqual(standing, ['actualWorkDays', 'blockingCount', 'blockingReasons', 'earlyLeaveCount', 'lateCount', 'perfectAttendanceCurrent', 'unauthorizedAbsenceCount']);
+});
+
+test('attendance bonus icon: a future month shows none on the month screens', async () => {
+  const icons = await bonusIcons({ now: '2026-11-13T20:00:00+07:00', worked: [], last: 0 });
+  assert.deepEqual([icons.leave, icons.self, icons.payroll, icons.admin], [false, false, false, 'eligible']);
 });

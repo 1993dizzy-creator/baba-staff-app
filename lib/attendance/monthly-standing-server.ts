@@ -1,7 +1,7 @@
 import "server-only";
 import { loadEarlyLeaveReviewContexts, type EarlyLeaveReviewContextsRead } from "./early-leave-review-server";
 
-import { classifyMonthlyAttendanceDay, evaluateMonthlyAttendanceStanding, resolveAttendanceStoreClosed, type MonthlyAttendanceStanding } from "./monthly-standing";
+import { classifyMonthlyAttendanceDay, countAttainableWorkDays, evaluateMonthlyAttendanceStanding, resolveAttendanceStoreClosed, type MonthlyAttendanceStanding } from "./monthly-standing";
 import { supabaseServer } from "@/lib/supabase/server";
 import { normalizeAttendanceDayFacts } from "@/lib/payroll/attendance-facts";
 import { mapSchedule } from "@/lib/payroll/db-mappers";
@@ -27,6 +27,8 @@ export async function loadMonthlyAttendanceStandings(
   asOfDate: string;
   users: MonthlyStandingUser[];
   standings: Map<number, MonthlyAttendanceStanding>;
+  /** By user ID, for the bonus icon only (countAttainableWorkDays). */
+  attainableWorkDays: Map<number, number>;
 }> {
   const period = options?.period ?? await resolvePayrollOverviewPeriod(month);
   const allDates = payrollMonthDates(month);
@@ -89,10 +91,14 @@ export async function loadMonthlyAttendanceStandings(
     list.push(schedule); schedulesByUser.set(schedule.userId, list);
   }
   const standings = new Map<number, MonthlyAttendanceStanding>();
+  const attainableWorkDays = new Map<number, number>();
+  // Not completed yet, whatever staffCurrent already reads of today.
+  const openDates = allDates.filter((date) => period.calculationEndDate === null || date > period.calculationEndDate);
   for (const user of users) {
+    const isEmployed = (date: string) => (!user.hire_date || date >= user.hire_date) && (!user.termination_date || date <= user.termination_date);
     const userSchedules = schedulesByUser.get(Number(user.id)) ?? [];
     const standingDays = dates.map((date) => {
-      const employed = (!user.hire_date || date >= user.hire_date) && (!user.termination_date || date <= user.termination_date);
+      const employed = isEmployed(date);
       const scheduleMatches = userSchedules.filter((row) => row.effectiveFrom <= date && (!row.effectiveTo || row.effectiveTo > date));
       const schedule = scheduleMatches.length === 1 ? scheduleMatches[0] : null;
       const record = recordsByUserDate.get(`${user.id}:${date}`) ?? null;
@@ -111,7 +117,8 @@ export async function loadMonthlyAttendanceStandings(
       });
       return { date, facts, ...classification, approvedLeave: record?.status === "leave" && record.approval_status === "approved", completedBusinessDay: !options?.staffCurrent || date < currentBusinessDate };
     });
+    attainableWorkDays.set(Number(user.id), countAttainableWorkDays(standingDays, openDates.filter(isEmployed)));
     standings.set(Number(user.id), evaluateMonthlyAttendanceStanding({ attendanceTrackingEnabled: user.attendance_tracking_enabled === true, days: standingDays, allowZeroWorkDays: options?.staffCurrent === true }));
   }
-  return { asOfDate: options?.staffCurrent ? lastDate ?? period.asOfDate : period.asOfDate, users, standings };
+  return { asOfDate: options?.staffCurrent ? lastDate ?? period.asOfDate : period.asOfDate, users, standings, attainableWorkDays };
 }

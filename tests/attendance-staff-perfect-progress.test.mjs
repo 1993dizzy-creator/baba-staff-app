@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { createHash } from "node:crypto";
 import { isAttendanceAdminRole, resolveAttendanceRecordsPolicy } from "../lib/attendance/api-policy.ts";
-import { evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed } from "../lib/attendance/monthly-standing.ts";
+import { countAttainableWorkDays, evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed } from "../lib/attendance/monthly-standing.ts";
 import { normalizeAttendanceDayFacts } from "../lib/payroll/attendance-facts.ts";
 import { getPayrollOverviewPeriod } from "../lib/payroll/overview-period.ts";
 import { getBusinessDate } from "../lib/common/business-time.ts";
@@ -56,7 +56,7 @@ function standingLoader({ records = [], normalizedIds = [], period = getPayrollO
   const { loadMonthlyAttendanceStandings } = loadModule("lib/attendance/monthly-standing-server.ts", {
     "server-only": {},
     "./early-leave-review-server": { loadEarlyLeaveReviewContexts: async () => new Map() },
-    "./monthly-standing": { evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed },
+    "./monthly-standing": { countAttainableWorkDays, evaluateMonthlyAttendanceStanding, classifyMonthlyAttendanceDay, resolveAttendanceStoreClosed },
     "@/lib/supabase/server": { supabaseServer },
     "@/lib/payroll/attendance-facts": { normalizeAttendanceDayFacts },
     "@/lib/payroll/db-mappers": { mapSchedule: (row) => row },

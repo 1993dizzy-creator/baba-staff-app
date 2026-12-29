@@ -15,7 +15,7 @@ test("monthly standing accepts a resolved period while preserving the existing f
   assert.match(standing, /options\?: \{ period\?: PayrollOverviewPeriod; userId\?: number; attendancePromise\?: Promise<\{ data: AttendanceRow\[\] \| null; error: unknown \}>; settingTimelineRead\?: PayrollStoreSettingTimelineRead; earlyLeaveContextsRead\?: EarlyLeaveReviewContextsRead; staffCurrent\?: boolean \}/);
   assert.match(standing, /const period = options\?\.period \?\? await resolvePayrollOverviewPeriod\(month\)/);
   assert.match(standing, /const calculationEndDate = options\?\.staffCurrent && currentBusinessDate\.startsWith\(`\$\{month\}-`\)\s*\? currentBusinessDate : period\.calculationEndDate/);
-  assert.match(standing, /return \{ asOfDate: options\?\.staffCurrent \? lastDate \?\? period\.asOfDate : period\.asOfDate, users, standings \}/);
+  assert.match(standing, /return \{ asOfDate: options\?\.staffCurrent \? lastDate \?\? period\.asOfDate : period\.asOfDate, users, standings, attainableWorkDays \}/);
 });
 
 test("payroll overview overlaps adjustments with period resolution and shares that period", () => {
