@@ -2517,6 +2517,7 @@ function ManualEntrySheet({
     investmentAccounts = accounts.filter((row) => row.is_business_fund && ["cash", "bank", "personal_custody"].includes(row.type)),
     selectedPartner = data.partners.find((row) => String(row.id) === partnerId),
     employeeGroups = groupPayrollAdvanceEmployees(employees ?? []),
+    advanceEmployee = employees?.find((row) => String(row.userId) === employeeId),
     partText = adminUsersText[lang];
   // 👥 가불 looks like an expense category but is saved as a payroll advance
   // (payroll_payment + payroll adjustment), never as a P&L expense.
@@ -2889,7 +2890,7 @@ function ManualEntrySheet({
                     {employeeGroups.map((group) => (
                       <optgroup key={group.part} label={group.part === "owner" ? (vi ? partText.ownerGroup : "Owner") : partText[`${group.part}Group`]}>
                         {group.employees.map((employee) => (
-                          <option key={employee.userId} value={employee.userId}>{employee.name}</option>
+                          <option key={employee.userId} value={employee.userId}>{employee.label ?? employee.name}</option>
                         ))}
                       </optgroup>
                     ))}
@@ -3136,7 +3137,7 @@ function ManualEntrySheet({
         )}
         {lookAlike ? <SeparateAdvanceCheck ids={lookAlike.ids} checked={lookAlike.separate} disabled={saving} vi={vi} onChange={separate => setAdvanceLookAlike({ ...lookAlike, separate })} /> : null}
         {payrollAdvance || sheetAdvancePending ? <SheetPayrollAdvance vi={vi} disabled={saving} onActive={setSheetAdvanceActive} onBusy={setSaving}
-          draft={payrollAdvance ? { userId: Number(employeeId) || null, employee: employees?.find(row => String(row.userId) === employeeId)?.name ?? "",
+          draft={payrollAdvance ? { userId: Number(employeeId) || null, employee: advanceEmployee?.label ?? advanceEmployee?.name ?? "",
             amount: parseLedgerAmount(amount), accountId: Number(fromAccountId) || null, date: occurredDate, time: occurredTime, memo } : null}
           onRecorded={record => onSaved(`👥 ${vi ? "Bút toán" : "전표"} #${record.transactionId} · ${vi ? "Điều chỉnh lương" : "급여조정"} #${record.payrollAdjustmentId}`)} /> : null}
         {(fixedEligible || pending) ? <section className={styles.manualFull}>

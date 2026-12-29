@@ -19,7 +19,6 @@ import {
 import { attendanceFetch } from "@/lib/auth/client-session";
 import { invalidateMonthlyAttendanceSummary } from "@/components/attendance/useMonthlyAttendanceSummary";
 import Link from "next/link";
-import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { isDateKey } from "@/lib/employment/eligibility";
 import EmployeeNameWithLevel from "@/components/employee/EmployeeNameWithLevel";
 import PayrollModal from "@/components/payroll/PayrollModal";
@@ -264,8 +263,8 @@ export default function AttendanceUserDetailPage() {
                 setStaffNavigation({
                     month: navigationMonth,
                     ids: (result.users as UserRow[]).filter((employee) => !isAdmin(employee)).sort(compareAttendanceStaff).map((employee) => Number(employee.id)),
-                    // Full names are not part of this list, so the same names are told apart by ID.
-                    names: Object.fromEntries(sameNameLabels(result.users as UserRow[])),
+                    // Same-named employees by ID, made on the server from every employee.
+                    names: result.displayNames ?? {},
                 });
             }
         }).catch(() => { /* Keep the detail usable if the navigation list fails. */ });
@@ -670,8 +669,8 @@ export default function AttendanceUserDetailPage() {
                         {terminationDate ? `${user?.hire_date ? " · " : ""}${lang === "vi" ? "Nghỉ việc" : "퇴사"} ${terminationDate} (${lang === "vi" ? "ngày làm việc cuối cùng" : "마지막 재직일"})` : ""}</span>
                     {/* Only for the employee that was really read, not for whatever the address says. */}
                     {!isSaving && loadedEmployee && <span style={employmentActionsStyle}>
-                    {canTerminate && <button type="button" onClick={() => { setTerminateError(""); setTerminateFor(scope); }} style={{ ...employmentLinkStyle, ...terminateButtonStyle }}>{lang === "vi" ? "Xử lý nghỉ việc" : "퇴사 처리"}</button>}
-                    <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentLinkStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"} ›</Link></span>}
+                    {canTerminate && <button type="button" onClick={() => { setTerminateError(""); setTerminateFor(scope); }} style={terminateButtonStyle}>{lang === "vi" ? "Xử lý nghỉ việc" : "퇴사 처리"}</button>}
+                    <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentButtonStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"}</Link></span>}
                 </div>}
             </div>
 
@@ -717,6 +716,7 @@ export default function AttendanceUserDetailPage() {
                         onCancelLeave={handleCancelLeave}
                         onUnauthorizedAbsence={handleUnauthorizedAbsence}
                         unauthorizedAbsencePenaltyDays={unauthorizedAbsencePenaltyDays}
+                        displayNames={staffNavigation.names}
                     />
                     </fieldset>
 
@@ -960,7 +960,9 @@ function RecordDetailPanel({
     onCancelLeave,
     onUnauthorizedAbsence,
     unauthorizedAbsencePenaltyDays,
+    displayNames,
 }: {
+    displayNames: Record<number, string>;
     selectedDate: string;
     record: AttendanceRecord | null;
     workStartTime: string | null;
@@ -1156,6 +1158,7 @@ function RecordDetailPanel({
                                 record={record}
                                 isSaving={isSaving}
                                 penaltyDays={unauthorizedAbsencePenaltyDays}
+                                displayNames={displayNames}
                                 onCancel={(reason) => onUnauthorizedAbsence("cancel_unauthorized_absence", reason)}
                             />
                         ) : null}
@@ -1434,11 +1437,13 @@ function UnauthorizedAbsenceDetail({
     record,
     isSaving,
     penaltyDays,
+    displayNames,
     onCancel,
 }: {
     record: AttendanceRecord;
     isSaving: boolean;
     penaltyDays: number | null;
+    displayNames: Record<number, string>;
     onCancel: (reason: string) => void;
 }) {
     const { lang } = useLanguage();
@@ -1457,7 +1462,7 @@ function UnauthorizedAbsenceDetail({
             <strong>{t.unauthorizedAbsenceTitle}</strong>
             <div>{t.unauthorizedAbsenceCurrentPolicy.replace("{days}", penaltyDays === null ? "-" : String(penaltyDays))}</div>
             <div>{t.unauthorizedAbsenceReason}: {audit?.reason || record.note || "-"}</div>
-            <div>{t.unauthorizedAbsenceActor}: {audit?.actorName || (audit ? `#${audit.actorUserId}` : "-")}</div>
+            <div>{t.unauthorizedAbsenceActor}: {(audit && displayNames[audit.actorUserId]) || audit?.actorName || (audit ? `#${audit.actorUserId}` : "-")}</div>
             <div>{t.unauthorizedAbsenceProcessedAt}: {audit?.createdAt ? new Date(audit.createdAt).toLocaleString(lang === "vi" ? "vi-VN" : "ko-KR", { timeZone: "Asia/Ho_Chi_Minh" }) : "-"}</div>
             <div style={actionRowStyle}>
                 <button type="button" style={secondaryActionButtonStyle} disabled={isSaving} onClick={() => setIsCancelOpen(true)}>
@@ -1805,6 +1810,7 @@ const employmentRowStyle: CSSProperties = {
     flexWrap: "wrap",
     gap: 8,
     minWidth: 0,
+    marginTop: 6,
 };
 
 const employmentTextStyle: CSSProperties = {
@@ -1819,28 +1825,32 @@ const employmentActionsStyle: CSSProperties = {
     display: "flex",
     flexWrap: "wrap",
     justifyContent: "flex-end",
-    gap: 14,
-    flexShrink: 0,
+    gap: 8,
     marginLeft: "auto",
 };
 
-const terminateButtonStyle: CSSProperties = {
-    padding: 0,
-    border: 0,
-    color: "#b91c1c",
-    background: "#ffffff",
-    cursor: "pointer",
-};
-
-const employmentLinkStyle: CSSProperties = {
-    flexShrink: 0,
+const employmentButtonStyle: CSSProperties = {
+    boxSizing: "border-box",
     minHeight: 44,
     display: "inline-flex",
     alignItems: "center",
+    justifyContent: "center",
+    padding: "6px 12px",
+    border: "1px solid #d1d5db",
+    borderRadius: 10,
+    background: "#ffffff",
     fontSize: 13,
     fontWeight: 700,
-    color: "#1d4ed8",
+    lineHeight: 1.3,
+    color: "#374151",
     textDecoration: "none",
+    cursor: "pointer",
+};
+
+const terminateButtonStyle: CSSProperties = {
+    ...employmentButtonStyle,
+    border: "1px solid #dc2626",
+    color: "#b91c1c",
 };
 
 const calendarWarningIconStyle: CSSProperties = {

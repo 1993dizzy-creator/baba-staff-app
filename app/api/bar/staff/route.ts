@@ -3,6 +3,7 @@ import { isBarColorKey } from "@/lib/bar/colors";
 import { canAssignBarZone, normalizeBarPermissionValue } from "@/lib/bar/permissions";
 import { getBarServerActor } from "@/lib/bar/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getVietnamDateKey } from "@/lib/employment/termination-policy";
 import { applyEmployeeLevelProgramVersion, loadEmployeeLevelProgramVersions, withEmployeeLevelInfo, type EmployeeLevelUser } from "@/lib/employee-level/server";
 
@@ -21,13 +22,15 @@ export async function GET() {
     const colorByUser = new Map((profiles ?? []).map((profile) => [Number(profile.user_id), isBarColorKey(profile.color_key) ? profile.color_key : null]));
     const levelAsOfDate = getVietnamDateKey();
     const versions = await loadEmployeeLevelProgramVersions((users ?? []).map((user) => Number(user.id)), levelAsOfDate);
+    // Told apart from every active employee read here; this screen has no permission for full names.
+    const labels = sameNameLabels((users ?? []).filter((user) => !user.is_system_account), { fullName: false });
     const staff = (users ?? [])
       .filter((user) => normalizeBarPermissionValue(user.part) === "bar")
       .map((user) => {
         const levelInfo = withEmployeeLevelInfo(applyEmployeeLevelProgramVersion(user as EmployeeLevelUser, versions.get(Number(user.id))), levelAsOfDate).levelInfo;
         return {
           id: Number(user.id),
-          name: user.name || user.full_name || user.username,
+          name: labels.get(Number(user.id)) ?? (user.name || user.full_name || user.username),
           role: user.role,
           part: user.part,
           colorKey: colorByUser.get(Number(user.id)) ?? null,

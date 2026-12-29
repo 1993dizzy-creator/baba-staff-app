@@ -138,7 +138,10 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       }
       // Same-named employees carry their label on this screen; requests and calculations only use the ID.
       shownSeqRef.current = seq;
-      setOverview({ ...data, employees: data.employees.map(employee => ({ ...employee, name: data.displayNames?.[employee.userId] ?? employee.name })) });
+      const label = (id: number | null | undefined) => id ? data.displayNames?.[id] : undefined;
+      setOverview({ ...data, employees: data.employees.map(employee => ({ ...employee, name: label(employee.userId) ?? employee.name,
+        payment: employee.payment?.paid_actor && label(employee.payment.paid_by)
+          ? { ...employee.payment, paid_actor: { ...employee.payment.paid_actor, name: label(employee.payment.paid_by)! } } : employee.payment })) });
       if (!writes.pending && writes.needsRead) {
         writes.needsRead = false;
         notifyMonthWrites(writes);

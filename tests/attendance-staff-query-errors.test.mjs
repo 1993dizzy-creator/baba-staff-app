@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
 import test from 'node:test';
+import { attendanceText } from '../lib/text/attendance.ts';
 import { maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
 
 const options={skip:!process.env.PLAYWRIGHT_MODULE_PATH};
@@ -162,4 +164,25 @@ test('staff keeps the real attendanceFetch 401 flow: bilingual alert, session re
     assert.equal(await page.evaluate(()=>localStorage.getItem('baba_user')),null);
     assert.equal(await page.evaluate(()=>sessionStorage.getItem('baba_session_return_path')),'/attendance/staff?fixture=1');
   } finally {await f.close();}
+});
+
+test('today: same-named employees are told apart in the list and the action window, KO/VI at 320, 390 and 1280 px', options, async () => {
+  const stubs = { ...attendanceStubs }; delete stubs['@/components/employee/EmployeeNameWithLevel'];
+  const f = await maintenanceFixture('app/(protected)/attendance/staff/page.tsx', stubs, { css: '*{box-sizing:border-box}' });
+  const long = 'Nguyễn Hoàng Phương Trinh Bảo', row = (id, name) => ({ ...user, id, name, username: `u${id}` });
+  const displayNames = { 30: 'giang (Nguyễn)', 33: 'giang (Hà)', 41: 'An (#41)', 51: `${long} (Trần)` };
+  try {
+    const { page } = f; mkdirSync('.local/employee-display-ux/shots', { recursive: true });
+    for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
+      await page.setViewportSize({ width, height: 844 }); await mount(page, lang);
+      await settle(page, 'users', 0, { ...users([row(30, 'giang'), row(33, 'giang'), row(41, 'An'), row(51, long), row(70, 'Nhon')]), displayNames }); await settle(page, 'records', 0, records());
+      for (const name of [...Object.values(displayNames), 'Nhon']) await page.getByText(name, { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${lang} ${width}`);
+      await page.getByRole('button').filter({ hasText: 'giang (Hà)' }).click();
+      await page.getByRole('button', { name: attendanceText[lang].updateCheckIn, exact: true }).click();
+      assert.equal(await page.getByText('giang (Hà)', { exact: true }).count(), 2, 'the row and its window');
+      await page.screenshot({ path: `.local/employee-display-ux/shots/today-${lang}-${width}.png` });
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 2, 'nothing more is read or sent');
+    }
+  } finally { await f.close(); }
 });

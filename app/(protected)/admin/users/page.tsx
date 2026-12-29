@@ -16,6 +16,7 @@ import {
   getEmployeeRoleRank,
   isEditableEmployeeRole,
 } from "@/lib/common/roles";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { GENDER_VALUES, getGenderLabel } from "@/lib/common/genders";
 import { useLanguage } from "@/lib/language-context";
 import { getUser, isAdmin } from "@/lib/supabase/auth";
@@ -429,12 +430,15 @@ function UserNav({ active }: { active: "list" | "create" }) {
 
 function UserCard({
   user,
+  nameLabels,
   onSave,
   onRehire,
   isSaving,
   payroll,
 }: {
   user: UserRow;
+  /** Same-named employees by ID (display only; the form edits the stored names). */
+  nameLabels: ReadonlyMap<number, string>;
   onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft, terminationReason?: string) => Promise<boolean>;
   onRehire: (user: UserRow, rehireDate: string, levelEnabled: boolean, salaryRaiseEnabled: boolean | null) => void;
   isSaving: boolean;
@@ -458,7 +462,7 @@ function UserCard({
   // 근무·급여를 한 번 펼친 뒤에만 이 직원의 계약·복리후생 상태를 조회한다(다시 접어도 결과는 유지).
   const [workVisited, setWorkVisited] = useState(initialFocus === "payroll");
 
-  const displayName = user.name || user.full_name || user.username;
+  const displayName = nameLabels.get(Number(user.id)) ?? (user.name || user.full_name || user.username);
   const isMasterUser = user.role === "master";
   const age = getAge(user.birth_date);
   const isAdminGroupUser = isOwnerGroupUser(user);
@@ -864,6 +868,7 @@ function UserCard({
       {sheetView && typeof document !== "undefined" ? (
         <PayrollSettingSheet
           user={user}
+          nameLabels={nameLabels}
           text={text}
           lang={lang}
           view={sheetView}
@@ -874,7 +879,7 @@ function UserCard({
           onUnsavedChange={payroll.setUnsaved}
         />
       ) : null}
-      {isEditing && levelModalOpen ? <LevelSettingsModal user={user} draft={draft} initial={levelDraft} text={text} onCancel={() => { setLevelModalOpen(false); focusLevelOpener(); }} onApply={value => { setLevelDraft(value); setLevelModalOpen(false); focusLevelOpener(); }} /> : null}
+      {isEditing && levelModalOpen ? <LevelSettingsModal user={user} label={nameLabels.get(Number(user.id))} draft={draft} initial={levelDraft} text={text} onCancel={() => { setLevelModalOpen(false); focusLevelOpener(); }} onApply={value => { setLevelDraft(value); setLevelModalOpen(false); focusLevelOpener(); }} /> : null}
     </article>
   );
 }
@@ -1130,8 +1135,8 @@ const SHEET_TITLES: Record<PayrollSheetView, { emoji: string; title: "payrollCon
  * 저장 확인 대기·중복 저장 차단이 그대로 적용된다. 보험·세금·식대·개근 카드는 계약 모달에 나오지 않고,
  * 설정 모달에는 그 설정 카드 하나만 마운트·조회된다. 계약은 카드의 usePayrollContracts를 공유한다.
  */
-function PayrollSettingSheet({ user, text, lang, view, request, contracts, onClose, onFinish, onUnsavedChange }: {
-  user: UserRow; text: AdminUsersPageText; lang: "ko" | "vi"; view: PayrollSheetView; request: PayrollSettingFormRequest | null;
+function PayrollSettingSheet({ user, nameLabels, text, lang, view, request, contracts, onClose, onFinish, onUnsavedChange }: {
+  user: UserRow; nameLabels: ReadonlyMap<number, string>; text: AdminUsersPageText; lang: "ko" | "vi"; view: PayrollSheetView; request: PayrollSettingFormRequest | null;
   contracts: PayrollContractsController; onClose: () => void; onFinish: (result: PayrollSettingFormResult) => void;
   onUnsavedChange: (state: PayrollUnsavedState) => void;
 }) {
@@ -1140,7 +1145,7 @@ function PayrollSettingSheet({ user, text, lang, view, request, contracts, onClo
     id: Number(user.id), name: user.name || user.full_name, username: user.username, role: user.role,
     attendanceTrackingEnabled: user.attendance_tracking_enabled !== false, levelInfo: user.levelInfo,
   }), [user]);
-  const name = user.name || user.full_name || user.username;
+  const name = nameLabels.get(Number(user.id)) ?? (user.name || user.full_name || user.username);
   const meta = SHEET_TITLES[view];
   // 복리후생 설정 모달은 카드가 하단에 취소·저장 한 세트를 그린다(이 footer 칸에 portal). 계약 모달과
   // 회사 공통으로 관리하는 법인장 보험(폼 없음)은 닫기만 둔다.
@@ -1157,6 +1162,7 @@ function PayrollSettingSheet({ user, text, lang, view, request, contracts, onClo
   >
     <EmployeePayrollSettingsPanel
       user={panelUser}
+      nameLabels={nameLabels}
       lang={lang}
       contracts={contracts}
       summaryReference={resolveSettingsSummaryReference(null, today)}
@@ -1180,8 +1186,8 @@ function Toggle({ label, checked, disabled, onChange }: { label: string; checked
   </button>;
 }
 
-function LevelSettingsModal({ user, draft, initial, text, onCancel, onApply }: {
-  user: UserRow; draft: UserRow; initial: LevelPolicyDraft; text: AdminUsersPageText;
+function LevelSettingsModal({ user, label, draft, initial, text, onCancel, onApply }: {
+  user: UserRow; label?: string; draft: UserRow; initial: LevelPolicyDraft; text: AdminUsersPageText;
   onCancel: () => void; onApply: (value: LevelPolicyDraft) => void;
 }) {
   const { lang } = useLanguage();
@@ -1265,7 +1271,8 @@ function LevelSettingsModal({ user, draft, initial, text, onCancel, onApply }: {
     : displayInfo.eligible ? text.highestLevel : "-";
   const amount = (value: number) => value.toLocaleString("vi-VN") + "₫";
 
-  const employeeName = draft.name || draft.full_name || user.username;
+  // A name typed but not saved yet is shown as typed; the label belongs to the saved one.
+  const employeeName = (draft.name === user.name && draft.full_name === user.full_name && label) || draft.name || draft.full_name || user.username;
   // 상단 상태 줄: 실제 적용 중인 정책(타일과 같은 levelBenefitStatus)과 예약(켜기/끄기)을 따로 보여 준다.
   const levelStatus = levelBenefitStatus(user);
   const readOnly = Boolean(user.termination_date);
@@ -1592,6 +1599,9 @@ function AdminUsersContent() {
       ).length,
     [users]
   );
+  // 동명이인 표시 이름(ID별): 필터·파트·재직 여부와 무관하게 전체 직원 기준. 입력칸과 저장값은 원본 이름을 쓴다.
+  const nameLabels = useMemo(() => sameNameLabels(users.filter((user) => !user.is_system_account)
+    .map((user) => ({ ...user, id: Number(user.id) }))), [users]);
   // 파트별 목록 접힘 상태. 사용자가 바꾼 값만 기억해 재조회·저장 후에도 유지한다(목록 데이터와 분리).
   const [groupOpenOverrides, setGroupOpenOverrides] = useState<Partial<Record<UserGroupKey, boolean>>>({});
   // 급여설정에서 ?userId=로 돌아온 직원의 그룹은 (사장·비활성이어도) 처음에 펼친다.
@@ -1771,6 +1781,7 @@ function AdminUsersContent() {
             key={group.key}
             groupKey={group.key}
             users={group.users}
+            nameLabels={nameLabels}
             text={text}
             onSave={saveUser}
             onRehire={rehireUser}
@@ -1788,6 +1799,7 @@ function AdminUsersContent() {
 function UserGroup({
   groupKey,
   users,
+  nameLabels,
   text,
   onSave,
   onRehire,
@@ -1798,6 +1810,7 @@ function UserGroup({
 }: {
   groupKey: UserGroupKey;
   users: UserRow[];
+  nameLabels: ReadonlyMap<number, string>;
   text: AdminUsersPageText;
   onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft, terminationReason?: string) => Promise<boolean>;
   onRehire: (user: UserRow, rehireDate: string, levelEnabled: boolean, salaryRaiseEnabled: boolean | null) => void;
@@ -1837,6 +1850,7 @@ function UserGroup({
           <UserCard
             key={user.id}
             user={user}
+            nameLabels={nameLabels}
             onSave={onSave}
             onRehire={onRehire}
             isSaving={savingId === user.id}
@@ -1955,8 +1969,9 @@ const styles = {
   },
   rowName: {
     minWidth: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
+    // A long name wraps: cutting it would hide the part that tells same-named employees apart.
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
     fontSize: 13,
     fontWeight: 700,
     color: "#111827",

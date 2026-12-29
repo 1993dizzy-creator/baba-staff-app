@@ -8,6 +8,7 @@ import PartnerSettingsPanel from "@/components/partners/PartnerSettingsPanel";
 import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { getBusinessDate } from "@/lib/common/business-time";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { isAdmin } from "@/lib/supabase/auth";
 import { useLanguage } from "@/lib/language-context";
 import { LEDGER_SETTINGS_TABS, ledgerSettingsHref, ledgerSettingsTabText, parseLedgerSettingsTab, parsePartnerSettingsView, type LedgerSettingsTab } from "@/lib/partners/settings-view";
@@ -134,9 +135,10 @@ function LedgerSettingsContent() {
   const activeAccountCount = userFundAccounts.filter(row => row.is_active).length;
   const inactiveAccountCount = userFundAccounts.length - activeAccountCount;
   const displayedAccounts = [...userFundAccounts].sort((left, right) => (ACCOUNT_UI[left.code]?.order ?? 999) - (ACCOUNT_UI[right.code]?.order ?? 999));
+  const ownerLabels = sameNameLabels((owners?.users ?? []).map(user => ({ ...user, name: user.name ?? null })));
   const ownerUserName = (userId: number) => {
     const user = owners?.users.find(item => item.id === userId);
-    return user?.name ?? user?.full_name ?? user?.username ?? copy.userFallback(userId);
+    return ownerLabels.get(userId) ?? user?.name ?? user?.full_name ?? user?.username ?? copy.userFallback(userId);
   };
   const ownerRateTotal = owners?.participants.reduce((total, participant) => total + (Number(rates[participant.id]) || 0), 0) ?? 0;
   // Same conversion the save sends; the server requires the rates to sum to exactly 1.000000.
@@ -151,7 +153,7 @@ function LedgerSettingsContent() {
     <label className={styles.editorField}><span>{owners?.participants.length ? copy.participantChangeMonth : copy.participantStartMonth}</span><input className={styles.input} type="month" value={participantEffectiveMonth} onChange={event => setParticipantEffectiveMonth(event.target.value)} /></label>
     {!owners?.participants.length ? <p className={styles.mutedHelp}>{copy.participantStartHelp}</p> : null}
     <div className={styles.editorLabelRow}><span>{copy.selectInvestors}</span><small>{copy.selectedOfThree(selectedUsers.length)}</small></div>
-    <div className={styles.ownerChoiceGrid}>{owners?.users.map(user => { const selected = selectedUsers.includes(String(user.id)); return <label className={`${styles.ownerChip} ${selected ? styles.ownerChipActive : ""}`} key={user.id}><input className={styles.visuallyHidden} type="checkbox" checked={selected} onChange={event => setSelectedUsers(event.target.checked ? [...selectedUsers, String(user.id)] : selectedUsers.filter(id => id !== String(user.id)))} /><span aria-hidden>{selected ? "✓" : ""}</span><span>{user.name ?? user.full_name ?? user.username ?? copy.userFallback(user.id)}</span></label>; })}</div>
+    <div className={styles.ownerChoiceGrid}>{owners?.users.map(user => { const selected = selectedUsers.includes(String(user.id)); return <label className={`${styles.ownerChip} ${selected ? styles.ownerChipActive : ""}`} key={user.id}><input className={styles.visuallyHidden} type="checkbox" checked={selected} onChange={event => setSelectedUsers(event.target.checked ? [...selectedUsers, String(user.id)] : selectedUsers.filter(id => id !== String(user.id)))} /><span aria-hidden>{selected ? "✓" : ""}</span><span>{ownerUserName(user.id)}</span></label>; })}</div>
     <button className={`${styles.primary} ${styles.ownerAction}`} disabled={working || selectedUsers.length !== 3 || !participantEffectiveMonth} onClick={() => void mutate("/api/admin/ledger/owners", { action: "participants", effectiveMonth: `${participantEffectiveMonth}-01`, rows: selectedUsers.map((userId, index) => ({ userId: Number(userId), isEligible: true, sortOrder: index + 1 })) })}>{copy.saveParticipants}</button>
   </div>;
   return <Container noPaddingTop><main className={styles.page}>

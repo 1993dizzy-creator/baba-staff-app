@@ -186,7 +186,7 @@ test("supplier settings cards: push channel once the DB has it, pending before; 
           code,domain:"partner",accessRoles:["owner","master"],defaultSeverity:"normal",
           enabled:true,inAppEnabled:true,pushEnabled:false,rules:{groups:[{roles:["owner","master"],parts:[]}],userIds:[]},
           revision:1,matchedUserIds:[2],
-        })),staff:[{id:2,name:"Owner",role:"owner",part:null}],audit:[],
+        })),staff:[{id:2,name:"Owner",role:"owner",part:null},{id:30,name:"giang",role:"staff",part:"hall"},{id:33,name:"giang",role:"staff",part:"hall"}],audit:[],
         pushScopes:{available:true,scopes:areas.map(code=>({code,pushEnabled:true,revision:1})),
           typeAreas:codes.map(typeCode=>({typeCode,areaCode:installed?"PARTNER":null})),audit:[]}};
       },{lang,codes:[typeCode,paymentType],areas:["ALL",...types.NOTIFICATION_PUSH_AREAS],installed});

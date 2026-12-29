@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import ChevronIcon from "@/components/ChevronIcon";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { getPartMeta } from "@/lib/common/parts";
 import { notificationSettingsText } from "@/lib/text/notifications";
@@ -74,6 +75,11 @@ const toDraft = (type: NotificationTypePolicy, scopes: NotificationPushScopes): 
   userIds: [...(type.rules.userIds ?? [])],
   baseRevision: type.revision,
 });
+/** The settings payload has no full names, so same-named people are told apart by ID. Saving sends user IDs only. */
+const withStaffLabels = (staff: NotificationStaff[]) => {
+  const labels = sameNameLabels(staff);
+  return staff.map((member) => ({ ...member, name: labels.get(member.id) ?? member.name }));
+};
 const ruleKey = (draft: Draft) => JSON.stringify([
   draft.enabled, draft.inAppEnabled, draft.pushEnabled ?? null,
   recipientRulesKey(draft),
@@ -182,7 +188,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
 
       savedRef.current = nextSaved;
       setTypes(nextTypes);
-      setStaff(Array.isArray(json.staff) ? json.staff : []);
+      setStaff(withStaffLabels(Array.isArray(json.staff) ? json.staff : []));
       setAudit(Array.isArray(json.audit) ? json.audit : []);
       setScopeReadFailed(scopeFailed);
       scopesRef.current = shownScopes;

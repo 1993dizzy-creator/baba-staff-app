@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import Container from "@/components/Container";
 import { BarSheet } from "@/components/bar/keeping/KeepingUi";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { allocateOwnerRecoveryPool } from "@/lib/ledger/owner-recovery-core";
 import styles from "./owners.module.css";
@@ -68,7 +69,8 @@ export default function OwnerSettlementsPage(){
   async function confirmRecovery(){if(await mutate({action:"confirm_recovery",requestedPool:pool}))closeSheet()}
   async function savePayment(){if(await mutate({action:"pay",allocationId:paymentAllocationId,amount:payment.amount,fundAccountId:Number(payment.accountId),paidAt:timestamp(payment.paidAt),memo:payment.memo.trim()||null}))setPaymentAllocationId(null)}
 
-  const owners=useMemo(()=>currentData?.owners??[],[currentData]);
+  // Owners who share a name are told apart by ID; the saves only send participant IDs.
+  const owners=useMemo(()=>{const rows=currentData?.owners??[],labels=sameNameLabels(rows.map(row=>({id:row.userId,name:row.name})));return rows.map(row=>({...row,name:labels.get(row.userId)??row.name}))},[currentData]);
   const recentSettlements=(currentData?.settlements??[]).filter(row=>row.status!=="draft").slice(0,5);
   const totals={invested:owners.reduce((sum,owner)=>sum+Number(owner.cumulativeInvested),0),recovered:owners.reduce((sum,owner)=>sum+Number(owner.recoveryPaid),0),unrecovered:owners.reduce((sum,owner)=>sum+Number(owner.cashUnrecovered),0)};
   const selectedOwner=owners.find(owner=>owner.participantId===ownerId);

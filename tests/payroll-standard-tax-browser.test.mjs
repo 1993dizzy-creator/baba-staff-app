@@ -239,3 +239,12 @@ test('detail TNCN card: only an employee without any profile gets the standard c
     assert.equal(await page.getByRole('radio', { name: '표준 자격 확인' }).count(), 0);
   } finally { await f.close(); }
 });
+
+test('the accounting name starts from the stored name; the label of a same-named employee is never put into it', options, async () => {
+  const f = await card();
+  try {
+    await start(f.page, { props: { userId: 30, employeeName: 'giang', displayName: 'giang (Nguyễn)' } });
+    const texts = f.page.locator('input:not([type=checkbox]):not([type=radio])'); await texts.first().waitFor();
+    assert.equal((await texts.evaluateAll((nodes) => nodes.map((n) => n.value))).some((value) => value.includes('(')), false);
+  } finally { await f.close(); }
+});

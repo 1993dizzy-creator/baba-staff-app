@@ -75,7 +75,7 @@ async function start(page, { lang, width, role, query }) {
   await page.setViewportSize({ width, height: 850 });
   await page.reload();
   await page.evaluate(({ lang, role, query }) => {
-    localStorage.setItem("baba_user", JSON.stringify({ id: 9, role }));
+    localStorage.setItem("baba_user", JSON.stringify({ id: 9, role, is_active: true }));
     window.qa.lang = lang;
     window.qa.query = query;
     window.qa.router.push = url => { window.qa.pushed = url; };
@@ -608,4 +608,81 @@ test("employee settings use one opened employee's effective records and keep app
   } finally {
     await fixture.close();
   }
+});
+
+const SHOTS = ".local/employee-display-ux/shots", WIDE = "Nguyễn Hoàng Phương Trinh Bảo";
+const sizes = ["ko", "vi"].flatMap(lang => [320, 390, 1280].map(width => [lang, width]));
+const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+
+test("employee management: same-named employees are told apart and no label is cut, KO/VI at 320, 390 and 1280 px", options, async () => {
+  const real = { ...stubs }; delete real["@/components/employee/EmployeeNameWithLevel"];
+  const fixture = await maintenanceFixture("app/(protected)/admin/users/page.tsx", { ...real,
+    "@/components/payroll/EmployeePayrollSettingsPanel": "module.exports=()=>null; module.exports.isDirectorManagedInsurance=()=>false;",
+    "@/components/payroll/useEmployeeBenefitStatus": 'exports.useEmployeeBenefitStatus=()=>({status:()=>({state:"loading"}),reload:()=>{}});' }, { css: css + "*{box-sizing:border-box}" });
+  const row = (id, name, full_name, extra = {}) => ({ id, name, full_name, username: `u${id}`, part: "hall", role: "staff", birth_date: null, hire_date: "2020-01-01", termination_date: null,
+    is_active: true, is_system_account: false, attendance_tracking_enabled: true, payroll_eligible_override: null, levelInfo: { eligible: false, displayLabel: null }, ...extra });
+  const users = [row(30, "giang", "Nguyễn Thị Giang"), row(33, "giang", "Hà Thị Giang"), row(41, "An", "Lê Văn An"), row(42, "An", "Lê Thị An"), row(51, WIDE, `Trần ${WIDE}`), row(52, WIDE, null), row(70, "Nhon", null)];
+  try {
+    const { page } = fixture; mkdirSync(SHOTS, { recursive: true });
+    for (const [lang, width] of sizes) {
+      await start(page, { lang, width, role: "owner", query: "" });
+      await answer(page, "/api/admin/users", { ok: true, users });
+      for (const name of ["giang (Nguyễn)", "giang (Hà)", "An (Lê Văn An)", "An (Lê Thị An)", `${WIDE} (Trần)`, `${WIDE} (#52)`, "Nhon"]) {
+        const shown = page.getByText(name, { exact: true }).first(); await shown.waitFor();
+        assert.equal(await shown.evaluate(n => getComputedStyle(n).display !== "inline" && n.scrollWidth > n.clientWidth + 1), false, `${lang} ${width} ${name} is cut`);
+      }
+      assert.ok(await fits(page), `${lang} ${width}`);
+      await page.screenshot({ path: `${SHOTS}/users-${lang}-${width}.png`, fullPage: true });
+    }
+  } finally { await fixture.close(); }
+});
+
+test("past payroll run: same-named employees by stored ID in the list, differences and audit; the stored records stay as they are", options, async () => {
+  const fixture = await maintenanceFixture("components/payroll/PayrollRunLedgerView.tsx", { "./PartTimeExtraWorkSection.module.css": "module.exports={};" }, { css: "*{box-sizing:border-box}" });
+  const paid = (id, user_id, employee_name, difference_amount) => ({ id, user_id, employee_name, part_snapshot: "hall", position_snapshot: null, payment_status: "paid", calculated_net_amount: 5000000,
+    actual_paid_amount: 5000000 + difference_amount, difference_amount, difference_reason: difference_amount ? "QA" : null, payment_date: "2026-11-10", fund_account_id: 1, paid_at: "2026-11-10T05:00:00Z", calculation_snapshot: {}, paid_actor: null });
+  const employees = [paid(1, 30, "giang", 100000), paid(2, 33, "giang", 200000), paid(3, 70, "Nhon", 0), paid(4, 51, WIDE, 0), paid(5, 52, WIDE, 0)];
+  const ledger = { runId: "1", run: { id: 1, payroll_month: "2026-10-01", status: "completed", target_employee_count: 5, paid_employee_count: 5, calculated_net_total: 25000000, actual_paid_total: 25300000,
+    difference_total: 300000, employee_insurance_total: 0, employer_insurance_total: 0 }, employees, allocations: [], residuals: [], fundAccounts: [{ id: 1, code: "store_cash", display_name: "Cash" }],
+    audit: [{ id: 1, action: "employee_paid", reason: null, created_at: "2026-11-10T05:00:00Z", employee_payment_id: 2, after_snapshot: { user_id: 33, employee_name: "giang" } }], mealAllowanceEligibleUserIds: [] };
+  try {
+    const { page } = fixture; mkdirSync(SHOTS, { recursive: true });
+    for (const [lang, width] of sizes) {
+      await page.setViewportSize({ width, height: 850 }); await page.reload();
+      await page.evaluate(([ledger, lang]) => { window.qa.ledger = ledger; window.qa.before = JSON.stringify(ledger); window.mount({ ledger, lang }); }, [ledger, lang]);
+      const panel = page.getByRole("tabpanel"), tabs = page.getByRole("tab"); await panel.waitFor();
+      for (const group of await panel.locator("button[aria-expanded=false]").all()) await group.click();
+      let text = await panel.innerText();
+      for (const name of ["giang (#30)", "giang (#33)", "Nhon", `${WIDE} (#51)`, `${WIDE} (#52)`]) assert.ok(text.includes(name), `${lang} ${width} ${name}`);
+      assert.ok(await fits(page), `${lang} ${width}`);
+      await page.screenshot({ path: `${SHOTS}/payroll-run-${lang}-${width}.png`, fullPage: true });
+      await tabs.nth(1).click(); text = await panel.innerText();
+      assert.ok(text.includes("giang (#30)") && text.includes("giang (#33)"));
+      await tabs.nth(2).click(); assert.ok((await panel.innerText()).includes("giang (#33)"));
+      assert.equal(await page.evaluate(() => JSON.stringify(window.qa.ledger) === window.qa.before && window.qa.requests.length === 0), true);
+    }
+  } finally { await fixture.close(); }
+});
+
+test("BAR zone: the assignee keeps the label of the staff list, KO/VI at 320, 390 and 1280 px", options, async () => {
+  const fixture = await maintenanceFixture("app/(protected)/bar/page.tsx", {
+    "@/lib/supabase/auth": stubs["@/lib/supabase/auth"], "@/lib/styles/ui": 'module.exports=require("../lib/styles/ui");',
+    "@/lib/bar/client-auth": "exports.fetchBarApi=(...args)=>window.qa.fetch(...args);exports.handleBarApiUnauthorized=async()=>false;",
+    "@/components/bar/BarZoneMap": 'module.exports=({onSelect})=>require("react").createElement("button",{id:"zone",onClick:()=>onSelect({code:"A1",kind:"storage"})},"A1");',
+    "@/components/bar/BarZoneMapModal": "module.exports=()=>null;", "@/components/bar/BarZoneOverviewLogs": "module.exports=()=>null;", "@/components/bar/BarZoneEditModal": "module.exports=()=>null;",
+  }, { css: "*{box-sizing:border-box}" });
+  const levelInfo = { eligible: false, level: null };
+  const zone = { id: 1, code: "A1", kind: "storage", selectableForKeeping: false, noteKo: null, noteVi: null, imagePath: null, imageUrl: null, imageUpdatedAt: null, activeKeepingCount: 0,
+    assignee: { id: 33, name: "giang", isActive: true, colorKey: "blue", levelInfo }, isActive: true, version: 1, updatedAt: "2026-12-01T00:00:00Z" };
+  try {
+    const { page } = fixture; mkdirSync(SHOTS, { recursive: true });
+    for (const [lang, width] of sizes) {
+      await start(page, { lang, width, role: "owner", query: "" });
+      await answer(page, "/api/bar/zones", { ok: true, zones: [zone] });
+      await answer(page, "/api/bar/staff", { ok: true, staff: [{ id: 33, name: "giang (Hà)", role: "staff", part: "bar", colorKey: null, levelInfo }] });
+      await page.locator("#zone").click(); await page.getByText("giang (Hà)", { exact: true }).waitFor();
+      assert.ok(await fits(page), `${lang} ${width}`);
+      await page.screenshot({ path: `${SHOTS}/bar-${lang}-${width}.png` });
+    }
+  } finally { await fixture.close(); }
 });

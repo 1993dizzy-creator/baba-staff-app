@@ -122,6 +122,7 @@ export default function AttendanceStaffPage() {
   const c = commonText[lang];
 
   const [users, setUsers] = useState<UserRow[]>([]);
+  const [displayNames, setDisplayNames] = useState<Record<string, string>>({}); // same-named employees by ID
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [summaryRevision, setSummaryRevision] = useState("");
   const [readyRecordsContext, setReadyRecordsContext] = useState<string | null>(null);
@@ -146,7 +147,7 @@ export default function AttendanceStaffPage() {
   const [retryBusy, setRetryBusy] = useState(false);
   const canManage = isAdmin(loginUser);
   const isMountedRef = useRef(true);
-  const usersRequestRef = useRef<Promise<UserRow[]> | null>(null);
+  const usersRequestRef = useRef<Promise<{ users: UserRow[]; displayNames: Record<string, string> }> | null>(null);
   const recordsRequestsRef = useRef(
     new Map<string, Promise<StaffAttendanceResponse>>()
   );
@@ -216,15 +217,16 @@ export default function AttendanceStaffPage() {
         if (!res.ok || !result?.ok) {
           throw new Error(result?.message || "ATTENDANCE_USERS_REQUEST_FAILED");
         }
-        return (result.users || []) as UserRow[];
+        return { users: (result.users || []) as UserRow[], displayNames: (result.displayNames ?? {}) as Record<string, string> };
       });
       usersRequestRef.current = request;
     }
 
     try {
-      const userData = await request;
+      const { users: userData, displayNames: names } = await request;
       if (isMountedRef.current) {
         setUsers(userData.filter((user) => !isAdmin(user)));
+        setDisplayNames(names);
         setUsersLoadFailed(false);
       }
     } catch (error) {
@@ -645,7 +647,7 @@ export default function AttendanceStaffPage() {
                         style={staffSummaryButtonStyle}
                       >
                         <div style={staffLeftStyle}>
-                          <EmployeeNameWithLevel name={user.name} levelInfo={user.levelInfo} lang={lang} style={staffNameContainerStyle} nameStyle={staffNameStyle} showDisabledBadge />
+                          <EmployeeNameWithLevel name={displayNames[user.id] ?? user.name} levelInfo={user.levelInfo} lang={lang} style={staffNameContainerStyle} nameStyle={staffNameStyle} showDisabledBadge />
                           <span style={staffRoleStyle} title={user.role ? getEmployeeRoleLabel(user.role, lang) : user.username}>
                             {user.role ? getEmployeeRoleLabel(user.role, lang) : user.username}
                           </span>
@@ -826,7 +828,7 @@ export default function AttendanceStaffPage() {
         <div style={modalOverlayStyle}>
           <div style={modalBoxStyle}>
             <div style={modalTitleStyle}>
-              <EmployeeNameWithLevel name={manualModal.user.name} levelInfo={manualModal.user.levelInfo} lang={lang} nameStyle={modalTitleStyle} showDisabledBadge />{" "}
+              <EmployeeNameWithLevel name={displayNames[manualModal.user.id] ?? manualModal.user.name} levelInfo={manualModal.user.levelInfo} lang={lang} nameStyle={modalTitleStyle} showDisabledBadge />{" "}
               {manualModal.type === "check_in"
                 ? t.checkInProcess
                 : manualModal.type === "check_out"
@@ -1192,6 +1194,7 @@ const staffCardStyle: CSSProperties = {
   border: "1px solid #e5e7eb",
   borderRadius: 12,
   padding: "9px 10px",
+  minWidth: 0,
 };
 
 const staffSummaryButtonStyle: CSSProperties = {
@@ -1227,7 +1230,9 @@ const staffNameStyle: CSSProperties = {
   fontSize: 13,
   fontWeight: 800,
   color: "#111827",
-  whiteSpace: "nowrap",
+  // A long name wraps: cutting it would hide the part that tells same-named employees apart.
+  whiteSpace: "normal",
+  overflowWrap: "anywhere",
 };
 
 const staffNameContainerStyle: CSSProperties = {

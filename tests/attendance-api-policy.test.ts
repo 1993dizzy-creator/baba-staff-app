@@ -124,7 +124,9 @@ test("routes use the server actor and check logs never use request identity", ()
   }
   assert.match(users, /attendanceJson/);
   assert.match(records, /attendanceJson/);
-  assert.doesNotMatch(users, /password|gender|full_name/);
+  assert.doesNotMatch(users, /password|gender/);
+  // The full name only makes the labels of same-named employees and is taken off every row (employee-display-name-api.test.mjs).
+  assert.match(users, /listed\.map\(\(\{ full_name: _privateFullName, \.\.\.user \}\)/);
   assert.match(users, /hire_date,termination_date,is_system_account/);
   assert.match(users, /birth_date/);
   assert.match(records, /resolveAttendanceRecordsPolicy/);

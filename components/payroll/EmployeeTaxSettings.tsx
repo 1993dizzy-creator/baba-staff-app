@@ -33,8 +33,9 @@ function taxFormBaseline(setting: PayrollTaxSettingVersion | null, employeeName:
   };
 }
 
-export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistoryStateChange, onDirtyChange, formRequest, onFormFinish, actionsTarget }: {
-  userId: number; employeeName: string; vi: boolean; onHistoryStateChange?: (state: SettingHistoryState<PayrollTaxSettingVersion>) => void; onDirtyChange?: (dirty: boolean) => void;
+export default function EmployeeTaxSettings({ userId, employeeName, displayName, vi, onHistoryStateChange, onDirtyChange, formRequest, onFormFinish, actionsTarget }: {
+  /** employeeName is the stored name (the default accounting name); displayName only tells same-named employees apart here. */
+  userId: number; employeeName: string; displayName?: string; vi: boolean; onHistoryStateChange?: (state: SettingHistoryState<PayrollTaxSettingVersion>) => void; onDirtyChange?: (dirty: boolean) => void;
   /** /admin/users 설정 모달: 조회가 끝나면 폼을 바로 열고 enable 값으로 미리 채운다(그 값이 미저장 판정 기준). */
   formRequest?: PayrollSettingFormRequest | null;
   /** 모달 모드에서 폼 저장 완료(재조회 후) 또는 취소를 알린다. */
@@ -271,7 +272,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, vi, onHistor
       <button type="button" style={s.secondary} onClick={() => { resetForm(current); setFormOpen(true); }}>{vi ? "Thay đổi cài đặt TNCN" : "TNCN 설정 변경"}</button>
     </div>
     {current ? <div style={s.current}>
-      <Summary label={vi ? "Nhân viên" : "직원"} value={employeeName} />
+      <Summary label={vi ? "Nhân viên" : "직원"} value={displayName ?? employeeName} />
       <Summary label={vi ? "Chế độ" : "적용 방식"} value={modeLabel} />
       <Summary label={vi ? "Tên kế toán/TNCN" : "회계/TNCN 명의"} value={current.accountingName ?? "—"} />
       <Summary label={vi ? "Người phụ thuộc" : "부양가족"} value={String(current.dependentCount)} />

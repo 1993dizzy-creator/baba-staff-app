@@ -35,17 +35,18 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
   const valid = allowed(date);
   const ready = valid && confirmed && !isSaving;
   return (
-    <PayrollModal title={t.title} closeLabel={t.close} onClose={onClose} footer={(
+    <PayrollModal title={t.title} closeLabel={t.close} onClose={onClose} sheetStyle={styles.sheet} footer={(
       <div style={styles.actions}>
         <button type="button" style={styles.secondary} disabled={isSaving} onClick={onClose}>{t.close}</button>
         <button type="button" style={{ ...styles.primary, opacity: ready ? 1 : 0.45 }} disabled={!ready} onClick={() => onConfirm(date, reason.trim())}>{isSaving ? t.saving : t.save}</button>
       </div>
     )}>
-      <div style={styles.field}><span style={styles.label}>{t.employee}</span><strong style={styles.name}>{name}</strong></div>
-      <label style={styles.field}>
+      <div style={styles.body}>
+      <div style={styles.row}><span style={styles.label}>{t.employee}</span><strong style={styles.name}>{name}</strong></div>
+      <label style={styles.row}>
         <span style={styles.label}>{t.lastDay}</span>
-        <input type="date" value={date} min={hireDate ?? undefined} max={today} disabled={isSaving} onChange={(event) => { setDate(event.target.value); setConfirmed(false); }} style={styles.input} />
-        {!valid && <span style={styles.error}>{t.range}</span>}
+        <input type="date" value={date} min={hireDate ?? undefined} max={today} disabled={isSaving} onChange={(event) => { setDate(event.target.value); setConfirmed(false); }} style={{ ...styles.input, ...styles.date }} />
+        {!valid && <span style={{ ...styles.error, flexBasis: "100%" }}>{t.range}</span>}
       </label>
       <div style={styles.notice}><span>{t.notice}</span><span>{t.login}</span></div>
       <label style={styles.field}>
@@ -57,20 +58,25 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
         <span>{t.confirm.replace("{name}", () => name).replace("{date}", date)}</span>
       </label>}
       {error && <div role="alert" style={styles.error}>{error}</div>}
+      </div>
     </PayrollModal>
   );
 }
 
-const button: CSSProperties = { minHeight: 44, padding: "8px 16px", borderRadius: 999, border: "1px solid #d1d5db", background: "#ffffff", color: "#374151", fontSize: 13, fontWeight: 800, cursor: "pointer" };
+const button: CSSProperties = { minHeight: 44, padding: "7px 16px", borderRadius: 10, border: "1px solid #d1d5db", background: "#ffffff", color: "#374151", fontSize: 13, fontWeight: 800, cursor: "pointer" };
 const styles = {
   actions: { display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 },
   secondary: button,
   primary: { ...button, border: "1px solid #b91c1c", background: "#b91c1c", color: "#ffffff" },
-  field: { display: "grid", gap: 5, minWidth: 0 },
+  sheet: { maxWidth: 440 },
+  body: { display: "grid", gap: 9, minWidth: 0, margin: "-6px 0 -8px" },
+  row: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "4px 10px", minWidth: 0 },
+  field: { display: "grid", gap: 4, minWidth: 0 },
   label: { fontSize: 12, fontWeight: 800, color: "#374151" },
-  name: { fontSize: 16, overflowWrap: "anywhere" },
-  input: { ...ui.input, minWidth: 0, minHeight: 44, padding: "8px 10px", borderRadius: 9, fontSize: 16 },
-  notice: { display: "grid", gap: 4, padding: "10px 12px", borderRadius: 9, background: "#f3f4f6", fontSize: 12, lineHeight: 1.5, color: "#374151" },
-  confirm: { display: "flex", alignItems: "flex-start", gap: 8, minHeight: 44, boxSizing: "border-box", padding: "10px 12px", border: "1px solid #fecaca", borderRadius: 9, background: "#fef2f2", fontSize: 13, fontWeight: 700, lineHeight: 1.5, color: "#991b1b", overflowWrap: "anywhere", cursor: "pointer" },
+  name: { minWidth: 0, fontSize: 15, overflowWrap: "anywhere" },
+  input: { ...ui.input, minWidth: 0, minHeight: 44, padding: "6px 10px", borderRadius: 9, fontSize: 16 },
+  date: { width: "auto", flex: "0 1 160px" },
+  notice: { display: "grid", gap: 3, padding: "8px 10px", borderRadius: 9, background: "#f3f4f6", fontSize: 12, lineHeight: 1.4, color: "#374151" },
+  confirm: { display: "flex", alignItems: "flex-start", gap: 8, minHeight: 44, boxSizing: "border-box", padding: "8px 10px", border: "1px solid #fecaca", borderRadius: 9, background: "#fef2f2", fontSize: 13, fontWeight: 700, lineHeight: 1.4, color: "#991b1b", overflowWrap: "anywhere", cursor: "pointer" },
   error: { fontSize: 12, fontWeight: 700, lineHeight: 1.5, color: "#b91c1c", overflowWrap: "anywhere" },
 } satisfies Record<string, CSSProperties>;

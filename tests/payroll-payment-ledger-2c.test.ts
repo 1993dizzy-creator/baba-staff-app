@@ -62,7 +62,7 @@ test("snapshot summary only reads verified fields and never invents values", () 
 
 test("ledger page: stored totals, review only when differences exist, raw snapshot preserved", () => {
   // 차액은 "차액 검토" 탭에서만 목록으로 보고, 배치 차액 합계는 저장값을 그대로 쓴다(개별 값을 다시 더하지 않음).
-  assert.match(detail, /\{tab==="differences"&&<DifferencePanel rows=\{differenceRows\} storedDifferenceTotal=\{Number\(run\.difference_total\)\}/);
+  assert.match(detail, /\{tab==="differences"&&<DifferencePanel rows=\{differenceRows\} labels=\{labels\} storedDifferenceTotal=\{Number\(run\.difference_total\)\}/);
   assert.match(detail, /if\(rows\.length===0\)return <p style=\{styles\.stateBox\}>/);
   assert.match(detail, /"차액"\} value=\{signedVnd\(amount\(run\.difference_total\)\)\}/);
   assert.doesNotMatch(detailView, /reduce\([^)]*difference_amount/);
@@ -110,7 +110,7 @@ test("compact ledger: spinner loading, stored totals, cost details folded, one e
   assert.match(detail, /<button type="button" style=\{styles\.rowButton\} aria-haspopup="dialog" onClick=\{onOpen\}>/);
   assert.match(detail, /onOpen=\{\(\)=>setSelectedId\(employee\.id\)\}/);
   assert.match(detail, /\{selected&&<EmployeeSheet employee=\{selected\}/);
-  assert.match(detail, /<PayrollModal title=\{employee\.employee_name\} closeLabel=\{vi\?"Đóng":"닫기"\} onClose=\{onClose\}/);
+  assert.match(detail, /<PayrollModal title=\{name\} closeLabel=\{vi\?"Đóng":"닫기"\} onClose=\{onClose\}/);
   // 지급완료 배지는 반복하지 않는다: 지급이면 금액, 미지급이면 상태만(0원을 지급처럼 보이지 않도록)
   assert.match(detail, /\{paid\?<b style=\{styles\.rowAmount\}>\{formatVnd\(employee\.actual_paid_amount\?\?0\)\}<\/b>:<span style=\{styles\.unpaid\}>/);
   // 2026-11-16 3차: 지급내역 목록은 1,000₫ 이상 차액만 배지로(표시 정책). 차액 검토 탭·직원 상세에는 모든 차액 그대로.

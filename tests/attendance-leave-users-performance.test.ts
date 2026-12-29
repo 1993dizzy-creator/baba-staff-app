@@ -43,7 +43,7 @@ test("users loading ignores stale month results, errors, and completion", () => 
     (loadUsers.match(/requestSequence === usersRequestSequenceRef\.current/g) ?? []).length,
     3,
   );
-  assert.match(loadUsers, /requestSequence === usersRequestSequenceRef\.current[\s\S]*?setUsers\(data\)/);
+  assert.match(loadUsers, /requestSequence === usersRequestSequenceRef\.current[\s\S]*?setUsers\(data\.users\)/);
   assert.match(loadUsers, /requestSequence === usersRequestSequenceRef\.current[\s\S]*?setFeedback\(/);
   assert.match(loadUsers, /finally[\s\S]*?requestSequence === usersRequestSequenceRef\.current[\s\S]*?setIsLoadingUsers\(false\)/);
 });

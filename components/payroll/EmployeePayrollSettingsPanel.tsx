@@ -125,6 +125,7 @@ function salaryInputLabel(lang: PayrollUiLang, payType: string) {
 
 export default function EmployeePayrollSettingsPanel({
   user,
+  nameLabels,
   lang,
   contracts: contractsSource,
   summaryReference,
@@ -142,6 +143,8 @@ export default function EmployeePayrollSettingsPanel({
   actionsTarget,
 }: {
   user: EmployeePayrollPanelUser;
+  /** Same-named employees by ID: display only, never the accounting name or a request value. */
+  nameLabels?: ReadonlyMap<number, string>;
   lang: PayrollUiLang;
   /** usePayrollContracts(user.id)의 결과. 화면이 계약 조회를 소유하고 요약과 편집이 공유한다. */
   contracts: PayrollContractsController;
@@ -490,7 +493,7 @@ export default function EmployeePayrollSettingsPanel({
         {showIdentity ? <div style={s.summaryHeader}>
           <div style={s.summaryIdentity}>
             <EmployeeNameWithLevel
-              name={selected.name ?? selected.username}
+              name={nameLabels?.get(selected.id) ?? selected.name ?? selected.username}
               levelInfo={selected.levelInfo}
               lang={lang}
               showDisabledBadge
@@ -578,7 +581,7 @@ export default function EmployeePayrollSettingsPanel({
         </div> : null}
         <details style={s.details}>
           <summary>{vi ? `Lịch sử hợp đồng ${contracts.length} mục` : `계약 이력 ${contracts.length}건`}</summary>
-          {contracts.map((contract, index) => <ContractCard key={contract.id} contract={contract} previous={contracts[index + 1] ?? null} vi={vi} />)}
+          {contracts.map((contract, index) => <ContractCard key={contract.id} contract={contract} previous={contracts[index + 1] ?? null} nameLabels={nameLabels} vi={vi} />)}
         </details>
       </section> : null}
 
@@ -605,7 +608,7 @@ export default function EmployeePayrollSettingsPanel({
       </div> : null}
 
       {!only || only === "tax" ? <div id={anchor("tax")} style={s.anchorTarget}>
-        <EmployeeTaxSettings key={`tax-${selected.id}`} userId={selected.id} employeeName={selected.name ?? selected.username} vi={vi} onHistoryStateChange={setTaxHistoryState} onDirtyChange={cardDirtyReporters.tax} formRequest={only === "tax" ? formRequest : undefined} onFormFinish={only === "tax" ? onFormFinish : undefined} actionsTarget={only === "tax" ? actionsTarget : undefined} />
+        <EmployeeTaxSettings key={`tax-${selected.id}`} userId={selected.id} employeeName={selected.name ?? selected.username} displayName={nameLabels?.get(selected.id)} vi={vi} onHistoryStateChange={setTaxHistoryState} onDirtyChange={cardDirtyReporters.tax} formRequest={only === "tax" ? formRequest : undefined} onFormFinish={only === "tax" ? onFormFinish : undefined} actionsTarget={only === "tax" ? actionsTarget : undefined} />
       </div> : null}
 
       {!only || only === "meal" ? <div id={anchor("meal")} style={s.anchorTarget}>
@@ -726,10 +729,10 @@ export default function EmployeePayrollSettingsPanel({
     </div>
   );
 }
-function ContractCard({ contract, previous, vi }: { contract: Contract; previous: Contract | null; vi: boolean }) {
+function ContractCard({ contract, previous, nameLabels, vi }: { contract: Contract; previous: Contract | null; nameLabels?: ReadonlyMap<number, string>; vi: boolean }) {
   const before = previous?.fixedRaiseAmount ?? 0;
   const corrections = (contract.auditLogs ?? []).filter((audit) => audit.action === "corrected");
-  const userLabel = (name: string | null | undefined, id: number | null | undefined) => name || `${vi ? "Người dùng" : "사용자"} #${id}`;
+  const userLabel = (name: string | null | undefined, id: number | null | undefined) => nameLabels?.get(Number(id)) || name || `${vi ? "Người dùng" : "사용자"} #${id}`;
   return (
     <article style={s.contract}>
       <b>{vi ? `Lần thay đổi ${contract.revision}` : `변경번호 ${contract.revision}`}</b>

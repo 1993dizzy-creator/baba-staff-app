@@ -34,7 +34,7 @@ test("contract modal: no inner title, combined salary first, register as the mai
   assert.match(page, /<ContractSummary contract=\{current\}/);
   // history stays a closed <details> with the audit records, shared by both screens
   assert.match(section, /<details style=\{s\.details\}>\n\s+<summary>\{vi \? `Lịch sử hợp đồng/);
-  assert.match(section, /<ContractCard key=\{contract\.id\} contract=\{contract\} previous=\{contracts\[index \+ 1\] \?\? null\} vi=\{vi\} \/>/);
+  assert.match(section, /<ContractCard key=\{contract\.id\} contract=\{contract\} previous=\{contracts\[index \+ 1\] \?\? null\} nameLabels=\{nameLabels\} vi=\{vi\} \/>/);
 });
 
 test("contract overview: combined, type · start date, then base / fixed / level raise with the same numbers as before", () => {

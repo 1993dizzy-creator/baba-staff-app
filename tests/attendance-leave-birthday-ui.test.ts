@@ -64,7 +64,7 @@ test("the shared birthday map retains all eligible users for selected-date names
   assert.match(birthdayBlock, /const birthdayUsers = usersByDate\.get\(birthdayDate\) \?\? \[\];/);
   assert.match(birthdayBlock, /birthdayUsers\.push\(user\);/);
   assert.match(page, /const selectedBirthdayUsers = birthdayUsersByDate\.get\(selectedDate\) \?\? \[\];/);
-  assert.match(page, /selectedBirthdayUsers\.map\(\(user\) => user\.name\)\.join\(", "\)/);
+  assert.match(page, /selectedBirthdayUsers\.map\(\(user\) => displayNames\[normalizeId\(user\.id\)\] \?\? user\.name\)\.join\(", "\)/);
 });
 
 test("selected-date display uses MM-DD only while all internal selectedDate lookups keep YYYY-MM-DD", () => {
@@ -78,6 +78,6 @@ test("selected header can show holiday and one or multiple birthday names in the
   const header = page.slice(page.indexOf("<div style={selectedDateHeaderStyle}>"), page.indexOf("{isInitialLoading ? ("));
   assert.match(header, /selectedHoliday \|\| selectedBirthdayUsers\.length > 0/);
   assert.match(header, /selectedHoliday && selectedBirthdayUsers\.length > 0 \? <span>·<\/span> : null/);
-  assert.match(header, /🎂 \{selectedBirthdayUsers\.map\(\(user\) => user\.name\)\.join\(", "\)\}/);
+  assert.match(header, /🎂 \{selectedBirthdayUsers\.map\(\(user\) => displayNames\[normalizeId\(user\.id\)\] \?\? user\.name\)\.join\(", "\)\}/);
   assert.match(page, /const selectedDateIndicatorsStyle: CSSProperties = \{[\s\S]*?flexWrap: "wrap"/);
 });

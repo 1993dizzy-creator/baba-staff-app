@@ -99,8 +99,12 @@ test('ordinary advance form: look-alike sheet advance and an unknown sheet reque
       accounts: [{ id: 1, code: 'store_cash', type: 'cash', display_name: 'CASH', is_active: true, is_business_fund: true, balance: 0 }], categories: [], partners: [], entries: [] });
     await answer(`/api/admin/ledger/month-close?month=${month}&mode=status`, { month, state: 'open' }); await answer(`/api/admin/ledger/investments?month=${month}&mode=summary`, { month, configured: false });
     await page.getByRole('button', { name: vi ? /Thêm/ : /추가/ }).first().click(); const dialog = page.getByRole('dialog');
-    await dialog.locator('[data-manual-field=expense-category]').selectOption('__payroll_advance__'); await answer(ordinary, { ok: true, employees: [{ userId: 24, name: 'Cô thêm', part: 'kitchen' }] });
-    await dialog.locator('[data-manual-field=employee] option[value="24"]').waitFor({ state: 'attached' }); await dialog.locator('[data-manual-field=employee]').selectOption('24'); await dialog.locator('[data-manual-field=amount]').fill('1500000');
+    await dialog.locator('[data-manual-field=expense-category]').selectOption('__payroll_advance__'); await answer(ordinary, { ok: true, employees: [{ userId: 24, name: 'Cô thêm', part: 'kitchen' }, { userId: 30, name: 'giang', part: 'hall', label: 'giang (Nguyễn)' }, { userId: 33, name: 'giang', part: 'hall', label: 'giang (Hà)' }] });
+    await dialog.locator('[data-manual-field=employee] option[value="24"]').waitFor({ state: 'attached' });
+    // Told apart in the selection; the suggested memo keeps the stored name.
+    assert.deepEqual((await dialog.locator('[data-manual-field=employee] option').allInnerTexts()).filter(name => name.startsWith('giang')), ['giang (Hà)', 'giang (Nguyễn)'].sort((a, b) => a.includes('Nguyễn') ? -1 : 1));
+    await dialog.locator('[data-manual-field=employee]').selectOption('30'); assert.equal(await dialog.locator('input, textarea').evaluateAll(nodes => nodes.some(n => n.value.includes('giang') && !n.value.includes('('))), true);
+    await dialog.locator('[data-manual-field=employee]').selectOption('24'); await dialog.locator('[data-manual-field=amount]').fill('1500000');
     await dialog.locator('[data-manual-field=expense-account]').selectOption('1');
     return { dialog, save: dialog.locator('button[form=manual-ledger-entry]') };
   };

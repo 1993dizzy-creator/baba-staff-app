@@ -31,8 +31,13 @@ test("the family name is shown with capitals, and one typed without accents is n
   assert.deepEqual(labels([1, "An", "Do Van An"], [2, "An", "Đỗ Văn An"]), { 1: "An (#1)", 2: "An (#2)" });
 });
 
+test("whoever may not see full names gets the family name where it is enough and the ID otherwise, never the full name", () => {
+  const rows = [{ id: 1, name: "An", full_name: "Lê Văn An" }, { id: 2, name: "An", full_name: "Lê Thị An" }, { id: 3, name: "An", full_name: "Võ An" }, { id: 4, name: "An", full_name: null },
+    { id: 5, name: null, full_name: "Đỗ Secret", username: "x" }, { id: 6, name: "x", full_name: "Lý X" }];
+  assert.deepEqual(Object.fromEntries(sameNameLabels(rows, { fullName: false })), { 1: "An (#1)", 2: "An (#2)", 3: "An (Võ)", 4: "An (#4)", 5: "x (Đỗ)", 6: "x (Lý)" });
+});
+
 test("without full names the ID tells them apart; on the payroll screen no further employee is read", () => {
-  assert.doesNotMatch(readFileSync("app/api/attendance/users/route.ts", "utf8"), /full_name/, "the attendance list has none: labels by ID there");
   assert.deepEqual(labels([30, "giang"], [31, "giang"], [32, "Nhon"]), { 30: "giang (#30)", 31: "giang (#31)" });
   const overview = readFileSync("app/api/admin/payroll/overview/route.ts", "utf8");
   assert.match(overview, /sameNameLabels\(snapshot\.context\.users/);

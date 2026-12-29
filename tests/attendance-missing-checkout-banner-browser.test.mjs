@@ -129,3 +129,30 @@ test('detail, automatic correction and orphan deletion: same confirmation, reque
       { action: 'delete_orphan_record', attendance_id: 4, user_id: 104, work_date: '2026-12-22', lang: 'ko' }]);
   } finally { await fixture.close(); }
 });
+
+test('same-named employees keep one label in the list and in the review of someone outside the month, KO/VI at 320, 390 and 1280 px', options, async () => {
+  const real = { ...stubs }; delete real['@/components/employee/EmployeeNameWithLevel'];
+  const fixture = await maintenanceFixture('app/(protected)/admin/payroll/attendance/page.tsx', real, { css: css + '*{box-sizing:border-box}' });
+  const { page } = fixture, long = 'Nguyễn Hoàng Phương Trinh Bảo';
+  const row = (id, name) => ({ id, name, username: `u${id}`, role: 'staff', part: 'hall', is_active: true, birth_date: '2000-01-02', levelInfo: { eligible: true, level: 2 } });
+  const users = [row(30, 'giang'), row(33, 'giang'), row(41, 'An'), row(51, long), row(52, long), row(61, 'Tú'), row(70, 'Nhon')];
+  const displayNames = { 30: 'giang (Nguyễn)', 33: 'giang (Hà)', 41: 'An (Lê Văn An)', 42: 'An (Lê Thị An)', 51: `${long} (Nguyễn)`, 52: `${long} (Trần)`, 61: 'Tú (#61)' };
+  try {
+    mkdirSync('.local/employee-display-ux/shots', { recursive: true });
+    for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
+      await page.setViewportSize({ width, height: 900 }); await page.reload();
+      await page.evaluate((lang) => { localStorage.setItem('baba_user', JSON.stringify({ id: 9, role: 'owner' })); window.qa.lang = lang; window.qa.query = 'month=2026-12'; window.fetch = window.qa.fetch; window.mount(); }, lang);
+      await answer(page, ADMIN, { ok: true, unresolvedOpenRecords: [{ ...record(1, { name: 'An', is_active: false }), user_id: 42 }], earlyLeaveReviewRecords: [{ ...early, user_id: 30 }] });
+      await answer(page, '/api/attendance/users', { ok: true, users, displayNames });
+      await answer(page, '/api/attendance/records', { ok: true, records: [] });
+      const banner = page.locator('[data-work-banner="pending"]'); await banner.locator('button[aria-expanded=false]').click();
+      await banner.getByText('giang (Nguyễn)', { exact: true }).waitFor(); assert.match(await banner.innerText(), /An \(Lê Thị An\) · /);
+      const list = await page.locator('#root').innerText();
+      for (const { id, name } of users) assert.match(list, new RegExp(`${(displayNames[id] ?? name).replace(/[()]/g, '\\$&')} \\(\\d+\\)`), `${lang} ${width}: the label, then the age`);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${lang} ${width}`);
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('button[aria-expanded] span')].some((n) => /\(\d+\)$/.test(n.textContent) && n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).display !== 'inline')), false, 'no label is cut');
+      assert.equal(await page.evaluate(() => window.qa.requests.length), 3, 'the same three reads');
+      await page.screenshot({ path: `.local/employee-display-ux/shots/attendance-list-${lang}-${width}.png`, fullPage: true });
+    }
+  } finally { await fixture.close(); }
+});

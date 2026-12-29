@@ -94,6 +94,14 @@ const AUDIT_LABELS: Record<string, [string, string]> = {
   special_settlement_applied: ["특별 정산 기록(정정본 실지급)", "Ghi nhận quyết toán đặc biệt"],
 };
 export function payrollAuditLabel(action: string, vi: boolean) { const label = AUDIT_LABELS[action]; return label ? label[vi ? 1 : 0] : action; }
+/** 감사 로그 대상 직원 ID(지급 당시 스냅샷의 user_id). 화면에서 동명이인을 구분할 때만 쓴다. */
+export function payrollAuditEmployeeId(entry: PayrollAuditEntry): number | null {
+  for (const snapshot of [entry.after_snapshot, entry.before_snapshot]) {
+    const id = snapshot && typeof snapshot === "object" && "employee_name" in snapshot ? Number((snapshot as { user_id?: unknown }).user_id) : NaN;
+    if (Number.isSafeInteger(id) && id > 0) return id;
+  }
+  return null;
+}
 /** 감사 로그 대상 직원명: 지급 당시 스냅샷의 employee_name만 쓴다(없으면 null). */
 export function payrollAuditEmployeeName(entry: PayrollAuditEntry): string | null {
   for (const snapshot of [entry.after_snapshot, entry.before_snapshot]) {

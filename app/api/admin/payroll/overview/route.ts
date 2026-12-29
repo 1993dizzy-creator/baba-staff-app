@@ -113,7 +113,7 @@ export async function GET(request: Request) {
     const summary={...overview.summary,mealAllowanceAmount:mealAllowance.currentAmount,totalCompanyCostAmount:overview.summary.totalCompanyCostAmount+mealAllowance.currentAmount};
     const projectedSummary=overview.projectedSummary?{...overview.projectedSummary,mealAllowanceAmount:mealAllowance.projectedAmount,totalCompanyCostAmount:overview.projectedSummary.totalCompanyCostAmount+mealAllowance.projectedAmount}:null;
     const mealAllowanceEligibleUserIds=mealAllowance.eligibleUserIds;
-    const displayNames=Object.fromEntries(employees.flatMap(({userId})=>{const label=labels.get(userId);return label?[[userId,label]]:[];}));
+    const displayNames=Object.fromEntries(employees.flatMap(({userId,payment})=>[userId,Number(payment?.paid_by)].flatMap(id=>{const label=labels.get(id);return label?[[id,label]]:[];})));
     return payrollJson({ok:true,month,asOfDate:overview.period.asOfDate,future:overview.period.future,monthClosed:isClosedPayrollMonth(month),employees,summary,projectedSummary,mealAllowancePolicyMissing:mealAllowance.policyMissing,mealAllowanceEligibleUserIds,attendanceBonusEligibleUserIds:overview.attendanceBonusEligibleUserIds,paymentBatch:run??null,accountingState:accounting?.state??null,displayNames});
   } catch {
     return payrollJson({ ok: false, code: "PAYROLL_OVERVIEW_READ_FAILED" }, 500);

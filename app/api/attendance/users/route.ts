@@ -6,6 +6,7 @@ import {
 import { supabaseServer } from "@/lib/supabase/server";
 import { getAttendanceWorkDate } from "@/lib/attendance/time";
 import { isAttendanceAdminRole, parsePositiveUserId } from "@/lib/attendance/api-policy";
+import { sameNameLabels } from "@/lib/common/employee-display-name";
 import {
   isEmployedOn,
   shouldIncludeLeaveMonthlyEmployee,
@@ -16,6 +17,8 @@ import { applyEmployeeLevelProgramVersion, loadEmployeeLevelProgramVersions, wit
 const BASE_USER_FIELDS =
   "id,username,name,role,is_active,part,position,work_start_time,work_end_time,hire_date,termination_date,is_system_account,level_program_enabled,level_base_date_override,level_base_mode,attendance_tracking_enabled";
 const USER_FIELDS_WITH_BIRTH_DATE = `${BASE_USER_FIELDS},birth_date`;
+// The full name only makes the labels of same-named employees here; it never leaves this route as a field.
+const LIST_USER_FIELDS = `${USER_FIELDS_WITH_BIRTH_DATE},full_name`;
 type AttendanceUserRow = EmployeeLevelUser & {
   id: number;
   is_active: boolean;
@@ -100,7 +103,7 @@ export async function GET(request: Request) {
     }
     const usersQuery = supabaseServer
       .from("users")
-      .select(USER_FIELDS_WITH_BIRTH_DATE)
+      .select(LIST_USER_FIELDS)
       .eq("is_system_account", false)
       .order("part", { ascending: true })
       .order("position", { ascending: true })
@@ -129,24 +132,29 @@ export async function GET(request: Request) {
       );
     }
 
-    const rows = (data ?? []) as unknown as AttendanceUserRow[];
+    const listed = (data ?? []) as unknown as (AttendanceUserRow & { name: string | null; username: string | null; full_name?: string | null })[];
+    // By ID from every employee read, so a label does not change with the month or the filter. Only owner/master may
+    // see full names (as in employee management); they also get the labels of people outside this list, for open reviews.
+    const labels = sameNameLabels(listed, { fullName: canViewFullBirthDate });
+    const displayNamesOf = (users: readonly { id: number }[]) => Object.fromEntries(
+      canViewFullBirthDate ? labels : [...labels].filter(([id]) => users.some((user) => Number(user.id) === id)),
+    );
+    const rows = listed.map(({ full_name: _privateFullName, ...user }): AttendanceUserRow => {
+      void _privateFullName;
+      return user;
+    });
     const levelAsOfDate = getAttendanceWorkDate();
     if (mode === "current") {
       const date = levelAsOfDate;
       // 근태 신규 처리 대상 목록(출근명부·근태현황·관리자 대상자 선택)이므로 근태
       // 미사용 직원은 여기서 제외한다. 과거 기록 조회는 mode=month가 별도로 처리한다.
-      return attendanceJson({
-        ok: true,
-        users: await serializeUsers(
-          rows.filter(
-            (user) =>
-              user.is_active === true &&
-              user.attendance_tracking_enabled === true &&
-              isEmployedOn(user, date)
-          ),
-          date
-        ),
-      });
+      const users = rows.filter(
+        (user) =>
+          user.is_active === true &&
+          user.attendance_tracking_enabled === true &&
+          isEmployedOn(user, date)
+      );
+      return attendanceJson({ ok: true, users: await serializeUsers(users, date), displayNames: displayNamesOf(users) });
     }
     const attendanceResult = leaveIdsResult ?? await supabaseServer
       .from("attendance_records")
@@ -159,7 +167,8 @@ export async function GET(request: Request) {
     const includeEmployee = mode === "leave_month"
       ? shouldIncludeLeaveMonthlyEmployee
       : shouldIncludeMonthlyEmployee;
-    return attendanceJson({ ok: true, users: await serializeUsers(rows.filter(user => includeEmployee(user, month!, recordedIds.has(Number(user.id)))), last) });
+    const users = rows.filter(user => includeEmployee(user, month!, recordedIds.has(Number(user.id))));
+    return attendanceJson({ ok: true, users: await serializeUsers(users, last), displayNames: displayNamesOf(users) });
   } catch (err) {
     console.error("attendance users exception:", err);
     return attendanceJson(

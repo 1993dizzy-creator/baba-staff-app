@@ -1,4 +1,5 @@
 import { isPayrollEligible, type PayrollEligibilityUser } from "../payroll/eligibility.ts";
+import { sameNameLabels } from "../common/employee-display-name.ts";
 import { getPartKey, type PartValue } from "../common/parts.ts";
 
 // Input contract for POST /api/admin/ledger/payroll-advances. The employee is
@@ -75,10 +76,12 @@ export type PayrollAdvanceEmployeeRow = PayrollEligibilityUser & {
   part: string | null;
 };
 
-export function payrollAdvanceEmployees(rows: readonly PayrollAdvanceEmployeeRow[]) {
+/** `label` only tells same-named employees apart in the selection; the memo and the request keep `name` and the ID. */
+export function payrollAdvanceEmployees(rows: readonly PayrollAdvanceEmployeeRow[]): { userId: number; name: string; part: string | null; label?: string }[] {
+  const labels = sameNameLabels(rows);
   return rows
     .filter(row => row.is_active && row.attendance_tracking_enabled === true && isPayrollEligible(row))
-    .map(row => ({ userId: Number(row.id), name: (row.name?.trim() || row.full_name?.trim() || row.username), part: row.part }))
+    .map(row => ({ userId: Number(row.id), name: (row.name?.trim() || row.full_name?.trim() || row.username), part: row.part, ...(labels.has(Number(row.id)) && { label: labels.get(Number(row.id)) }) }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

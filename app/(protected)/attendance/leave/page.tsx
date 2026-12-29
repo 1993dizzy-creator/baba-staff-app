@@ -80,7 +80,9 @@ type Holiday = {
   internalPayMultiplier: number | null;
 };
 
-const usersRequests = new Map<string, Promise<UserRow[]>>();
+type LeaveUsers = { users: UserRow[]; displayNames: Record<string, string> };
+
+const usersRequests = new Map<string, Promise<LeaveUsers>>();
 const leaveRecordRequests = new Map<string, Promise<AttendanceRecord[]>>();
 const holidayRequests = new Map<string, Promise<Holiday[]>>();
 
@@ -98,9 +100,10 @@ function requestUsers(date: Date) {
         throw new Error(result?.message || "USERS_REQUEST_FAILED");
       }
       // 사장급(owner/master)은 휴무 관리 대상 직원 목록에서 제외한다.
-      return ((result.users || []) as UserRow[]).filter(
-        (user) => !isOwnerOrMasterRole(user.role)
-      );
+      return {
+        users: ((result.users || []) as UserRow[]).filter((user) => !isOwnerOrMasterRole(user.role)),
+        displayNames: (result.displayNames ?? {}) as Record<string, string>,
+      };
     })
     .finally(() => {
       if (usersRequests.get(requestKey) === request) usersRequests.delete(requestKey);
@@ -258,6 +261,7 @@ function AttendanceLeaveCalendar() {
   const [calendarDate, setCalendarDate] = useState(initialCalendarDate);
   const perfectSummary = useMonthlyAttendanceSummary(formatDateKey(calendarDate).slice(0, 7));
   const [users, setUsers] = useState<UserRow[]>([]);
+  const [displayNames, setDisplayNames] = useState<Record<string, string>>({}); // same-named employees by ID
   const [leaveRecords, setLeaveRecords] = useState<AttendanceRecord[]>([]);
   const [holidays, setHolidays] = useState<Holiday[]>([]);
   const [selectedDate, setSelectedDate] = useState(initialSelectedDate);
@@ -336,7 +340,8 @@ function AttendanceLeaveCalendar() {
         mountedRef.current &&
         requestSequence === usersRequestSequenceRef.current
       ) {
-        setUsers(data);
+        setUsers(data.users);
+        setDisplayNames(data.displayNames);
       }
     } catch (error) {
       console.error("fetch users error:", error);
@@ -1034,7 +1039,7 @@ function AttendanceLeaveCalendar() {
                   )}
                   {selectedHoliday && selectedBirthdayUsers.length > 0 ? <span>·</span> : null}
                   {selectedBirthdayUsers.length > 0 ? (
-                    <span>🎂 {selectedBirthdayUsers.map((user) => user.name).join(", ")}</span>
+                    <span>🎂 {selectedBirthdayUsers.map((user) => displayNames[normalizeId(user.id)] ?? user.name).join(", ")}</span>
                   ) : null}
                 </span>
               )}
@@ -1077,7 +1082,7 @@ function AttendanceLeaveCalendar() {
                         >
                           {meta.emoji}
                         </span>
-                        <EmployeeNameWithLevel name={`${index + 1}. ${user.name}`} levelInfo={user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                        <EmployeeNameWithLevel name={`${index + 1}. ${displayNames[normalizeId(user.id)] ?? user.name}`} levelInfo={user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                         <span style={userMetaStyle}><AttendancePerfectScoreBadge eligible={perfectSummary.get(Number(user.id))?.attendanceBonusEligible===true} show={perfectSummary.get(Number(user.id))?.perfectAttendanceCurrent===true} vi={lang==="vi"}/></span>
                       </div>
 
@@ -1198,7 +1203,7 @@ function AttendanceLeaveCalendar() {
 
                   {group.items.map((item) => (
                     <div key={item.user.id} style={summaryRowStyle}>
-                      <EmployeeNameWithLevel name={item.user.name} levelInfo={item.user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                      <EmployeeNameWithLevel name={displayNames[normalizeId(item.user.id)] ?? item.user.name} levelInfo={item.user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                       <span style={userMetaStyle}>
                         <AttendancePerfectScoreBadge eligible={perfectSummary.get(Number(item.user.id))?.attendanceBonusEligible===true} show={perfectSummary.get(Number(item.user.id))?.perfectAttendanceCurrent===true} vi={lang==="vi"}/>
                       </span>

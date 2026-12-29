@@ -182,7 +182,7 @@ test('recovery sheet uses current capacity and has no month selector',()=>{
   const h=React.createElement;
   const jsx=require('react/jsx-runtime');
   const tracked={...jsx,...Object.fromEntries(['jsx','jsxs'].map(name=>[name,(type,props,...rest)=>{elements.push({type,props});return jsx[name](type,props,...rest)}]))};
-  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
+  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'@/lib/common/employee-display-name':{sameNameLabels:()=>new Map()},'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
   const html=renderToStaticMarkup(h(pageModule.default));
   assert.match(html,/총 투자금[^<]*<\/span><strong>100 ₫/);
   assert.match(html,/회수 가능 최대[^<]*<\/span><strong>50 ₫/);

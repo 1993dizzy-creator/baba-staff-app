@@ -15,11 +15,12 @@ const alike = (a: string, b: string) => same(a) === same(b) || (bare(a) === bare
  * result: "giang (Nguyễn)" by family name, the full name where the family name is shared too, and "giang (#30)"
  * where neither tells them apart. A display label, never the stored name. Employees who left count as well, so that
  * a label does not depend on the month or a filter.
+ * fullName: false is for people who may not see full names: the family name where it is enough, otherwise the ID.
  */
-export function sameNameLabels(employees: readonly NamedEmployee[]): Map<number, string> {
+export function sameNameLabels(employees: readonly NamedEmployee[], { fullName = true }: { fullName?: boolean } = {}): Map<number, string> {
   const groups = new Map<string, Map<number, { name: string; full: string }>>();
   for (const { id, name, full_name, username } of employees) {
-    const shown = name || full_name || username;
+    const shown = name || (fullName ? full_name : null) || username;
     if (!shown || !same(shown)) continue;
     const group = groups.get(same(shown)) ?? new Map<number, { name: string; full: string }>();
     group.set(Number(id), { name: shown, full: words(full_name).join(" ") });
@@ -32,7 +33,7 @@ export function sameNameLabels(employees: readonly NamedEmployee[]): Map<number,
     const alone = (read: (full: string) => string, full: string) => read(full) !== ""
       && [...group.values()].filter(other => alike(read(other.full), read(full))).length === 1;
     for (const [id, { name, full }] of group) {
-      labels.set(id, `${name} (${alone(family, full) ? capitals(family(full)) : alone(value => value, full) && same(full) !== same(name) ? capitals(full) : `#${id}`})`);
+      labels.set(id, `${name} (${alone(family, full) ? capitals(family(full)) : fullName && alone(value => value, full) && same(full) !== same(name) ? capitals(full) : `#${id}`})`);
     }
   }
   return labels;
