@@ -8,6 +8,9 @@ export type CostInventoryItem = {
   nameVi: string | null;
   code: string | null;
   part: string | null;
+  // As filed on the stock screen. For the ingredient list only.
+  category?: string | null;
+  categoryVi?: string | null;
   unit: string;
   price: number | null;
   contentQuantity: number | null;

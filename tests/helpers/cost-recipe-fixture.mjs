@@ -11,7 +11,7 @@ export const MIGRATION = readFileSync('supabase/migrations/20261226160234_pos_co
 const BASE = `
   create table users(id bigint primary key, username text, name text, role text, is_active boolean not null);
   create table inventory(id bigint primary key, item_name text not null, item_name_vi text, code text, part text not null, unit text not null, quantity numeric not null default 5,
-    purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true);
+    purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true, category text, category_vi text);
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
   create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
   create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
@@ -25,6 +25,7 @@ const BASE = `
   insert into users values(1,'own','Owner','owner',true),(2,'lead','Leader','leader',true),(3,'st','Staff','staff',true),(4,'old','Old','manager',false),(5,'mas','Master','master',true),(6,'man','Manager','manager',true),(7,'ex','Ex','owner',false);
   insert into inventory(id,item_name,code,part,unit,purchase_price,package_content_quantity,package_content_unit,is_active) values
     (1,'진','Y1','bar','Chai',380000,700,'ml',true),(2,'밀가루',null,'kitchen','Kg',25000,null,null,true),(3,'파슬리',null,'kitchen','Kg',null,null,null,true),(4,'파슬리',null,'kitchen','Gói',90000,220,'g',true),(5,'구형',null,'kitchen','Kg',1000,null,null,false),(6,'생맥주','L3','hall','Keg',2350000,20000,'ml',true);
+  update inventory set category = '진', category_vi = 'Gin' where id = 1;
   insert into inventory_price_logs(item_id,new_price,business_date,changed_at) values(1,350000,'2026-10-01','2026-10-01'),(1,380000,'2026-12-01','2026-12-01'),(2,20000,'2026-12-02','2026-12-02');
   insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000},{"Id":"ice","Description":"Ice","Price":0},{"Id":"gone","Description":"Gone","Price":0,"InActive":true}]}]}'),
     (3,'p3','CB1','Set',690000,'{"Children":[{"Id":"p1","Code":"A1","Name":"Pizza","Quantity":1}]}'),(4,'p4','L3','Sapporo',70000,'{}');
