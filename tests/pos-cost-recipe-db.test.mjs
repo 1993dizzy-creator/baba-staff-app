@@ -21,6 +21,7 @@ const as = async (id, role, work) => { hooks.actor = { id, role }; try { return 
 test('without the migration: the screen data loads as estimates, saving is refused, nothing breaks', async () => {
   const loaded = await body(await listRoute.GET());
   assert.equal(loaded.http, 200); assert.equal(loaded.data.storage, 'missing'); assert.equal(loaded.data.sales, null); assert.equal(loaded.data.menus.length, 4); assert.equal(loaded.data.mappings.length, 5);
+  assert.deepEqual(loaded.data.inventory.slice(0, 2).map(i => [i.id, i.category, i.categoryVi, i.unit, i.price]), [[1, '진', 'Gin', 'Chai', 380000], [2, null, null, 'Kg', 25000]]);
   assert.deepEqual([await save(1, [L(2, 100, 'g')])].map(r => [r.http, r.code]), [[503, 'COST_STORAGE_MISSING']]); assert.equal((await none(2, 'ice')).code, 'COST_STORAGE_MISSING');
 });
 

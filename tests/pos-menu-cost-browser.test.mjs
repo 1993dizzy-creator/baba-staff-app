@@ -6,6 +6,7 @@ import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
 import { menuCostText } from '../lib/text/menu-cost.ts';
 import { classifyMenu, menuTitle } from '../lib/pos/menu-part.ts';
 import { POS_MENU_NAMES } from './helpers/pos-menu-names.mjs';
+import { stockItems } from './helpers/inventory-stock.mjs';
 
 const css = 'body{margin:0;font-family:Arial,sans-serif} *{box-sizing:border-box} button,input,select{font-family:inherit}\n' + readFileSync('components/pos/MenuCost.module.css', 'utf8');
 const cssModule = 'module.exports=new Proxy({}, {get:(_,key)=>key==="__esModule"?false:key});';
@@ -267,5 +268,50 @@ test('switching the language keeps the draft, the choices and the place, and ask
     await page.getByRole('searchbox', { name: vi.search }).fill(''); await page.locator('[data-category=CB]').click(); await row(page, 4).click(); const set = async () => (await d.locator('li').allInnerTexts()).map(x => x.replace(/\s+/g, ' '));
     let rows = await set(); assert.ok(rows[0].startsWith('A2 Gorgonzola (L) × 1') && rows[1].startsWith('Canh × 1'), String(rows)); await shot(page, 'fix04-set-vi'); await to('ko'); await d.getByText('어묵탕').waitFor(); rows = await set(); assert.ok(rows[0].startsWith('A2 고르곤졸라 (L) × 1'), String(rows)); await shot(page, 'fix04-set-ko');
     assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.length]), [['/api/admin/pos/menu-costs'], 0]);
+  } finally { await f.close(); }
+});
+
+for (const [lang, width] of [['ko', 320], ['ko', 390], ['ko', 1280], ['vi', 320], ['vi', 390], ['vi', 1280]]) test(`ingredients by part and category, without numbers: ${lang} ${width}px`, async () => {
+  const f = await fixture(), t = menuCostText[lang], name = `fix05-${lang}-${width}`, stock = stockItems();
+  try {
+    const page = await open(f, { lang, width, data: { ...DATA, mappings: [], inventory: [...stock, item(7, '비활성', 'Ngừng', 'Kg', 1000, { isActive: false, part: 'kitchen', category: '채소', categoryVi: 'Rau củ' }), item(8, '분류 없음', 'Không loại', 'Kg', 1000, { category: null, categoryVi: '' })] } }); await (await see(page, 5)).click(); const d = page.getByRole('dialog');
+    const header = await d.locator('header').evaluate(n => ({ height: n.getBoundingClientRect().height, color: getComputedStyle(n).backgroundColor })); assert.ok(header.height <= 64, String(header.height)); assert.equal(header.color, 'rgb(32, 38, 49)');
+    const x = await d.getByRole('button', { name: t.close, exact: true }).boundingBox(); assert.ok(x.width >= 44 && x.height >= 44); assert.equal(await d.locator('header').innerText().then(v => v.replace(/\s+/g, ' ')), `A2 ${lang === 'ko' ? '고르곤졸라' : 'Gorgonzola'} (L) ${t.status.none} ${t.perUnit}`);
+    const top = s => d.locator(s).first().evaluate(n => n.getBoundingClientRect().top), tops = []; for (const s of ['.sectionHead', '[data-item-part]', '[data-item-category]', '[data-add] input', '[data-item]']) tops.push(await top(s)); assert.deepEqual(tops, tops.toSorted((a, b) => a - b)); assert.ok(tops[4] < 320, 'the list starts in the upper half');
+    const items = () => d.locator('[data-item]').evaluateAll(n => n.map(x => Number(x.dataset.item))), counts = () => d.locator('[data-item-category]').evaluateAll(n => n.map(x => Number(x.querySelector('b').innerText))), scope = () => d.locator('[data-scope]').innerText(), pressed = () => d.locator('[data-item-category][aria-pressed=true]').getAttribute('data-item-category');
+    for (const [part, total] of [['kitchen', 293], ['hall', 29], ['bar', 173], ['etc', 75]]) {
+      await d.locator(`[data-item-part=${part}]`).click(); const [all, ...each] = await counts(); assert.equal(all, total); assert.equal(each.reduce((a, b) => a + b), total); assert.equal(await pressed(), 'all'); assert.ok((await scope()).startsWith(`${t.parts[part]} · ${t.all}`)); await shot(page, `${name}-${part}`);
+      await d.locator('[data-item-category]').last().click(); assert.notEqual(await pressed(), 'all'); assert.equal((await scope()).split(' ').at(-1), String(each.at(-1)));
+    }
+    await d.locator('[data-item-part=bar]').click(); const none = d.locator('[data-item-category="-"]'); await none.click(); assert.deepEqual(await items(), [8]); assert.ok((await none.innerText()).startsWith(t.noCategory)); assert.ok((await d.locator('[data-item="8"]').innerText()).includes(t.noCategory));
+    const none44 = await none.evaluate(n => { const a = n.getBoundingClientRect(), b = n.parentElement.getBoundingClientRect(); return a.left >= b.left - 1 && a.right <= b.right + 1; }); assert.ok(none44, 'the chosen chip is scrolled into sight');
+    // Everything can be reached without typing.
+    await d.locator('[data-item-part=kitchen]').click(); assert.equal((await items()).length, 20); assert.ok((await d.locator('[data-more]').innerText()).includes('273')); while (await d.locator('[data-more]').count()) await d.locator('[data-more]').click(); assert.deepEqual(await items(), stock.filter(i => i.part === 'kitchen').map(i => i.id));
+    await d.locator('[data-item-category="조미료"]').click(); assert.equal((await items()).length, 20, 'another choice starts at the top'); await d.locator('[data-more]').click(); assert.equal((await items()).length, 40);
+    // Search: in a category only there, otherwise in every part.
+    const find = d.getByRole('searchbox'); await find.fill('1'); const inside = await items(); assert.ok(inside.length > 1 && inside.every(id => stock.find(i => i.id === id).category === '조미료')); assert.ok((await find.getAttribute('placeholder')).includes(lang === 'ko' ? '조미료' : 'Gia vị'));
+    await d.locator('[data-scope-reset]').click(); assert.equal(await find.inputValue(), '1'); assert.ok((await scope()).startsWith(t.everyPart)); await find.fill('whisky 2'); assert.ok((await items()).every(id => stock.find(i => i.id === id).part === 'bar')); assert.ok((await d.locator('[data-item]').first().innerText()).includes(t.parts.bar), 'which part it is in');
+    const hall = stock.find(i => i.part === 'hall'); await find.fill(`#${hall.id}`); assert.deepEqual(await items(), [hall.id], 'the number still finds it'); await shot(page, `${name}-search`);
+    await find.fill(''); await d.locator('[data-item-category="채소"]').click(); const cheap = stock.find(i => i.price === null); assert.ok((await d.locator(`[data-item="${cheap.id}"]`).innerText()).includes(t.issue.missing_price));
+    await d.locator(`[data-item="${stock[0].id}"]`).click(); await d.locator(`[data-line="${stock[0].id}"] input:focus`).waitFor(); await page.keyboard.type('250'); await shot(page, `${name}-added`); assert.equal((await d.locator(`[data-line="${stock[0].id}"] .lineName`).innerText()).replace(/\n/g, '|'), lang === 'ko' ? '양파|채소 · Kg' : 'Hành tây|Rau củ · Kg');
+    await d.getByRole('button', { name: t.add, exact: true }).click(); assert.equal(await pressed(), '채소', 'the next one is usually next to it'); assert.equal(await d.locator(`[data-item="${stock[0].id}"]`).isDisabled(), true);
+    await d.locator('[data-fold=cost] summary').click(); assert.doesNotMatch(await d.innerText(), /#\d/); await d.getByRole('button', { name: t.save, exact: true }).click(); await d.getByText(t.saved(1)).waitFor();
+    assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.map(s => s.body.lines)]), [['/api/admin/pos/menu-costs'], [[{ inventoryItemId: stock[0].id, quantity: 250, unit: 'g' }]]]);
+  } finally { await f.close(); }
+});
+
+test('two items of one name keep their own number, and the language keeps the category and the search', async () => {
+  const f = await fixture(), ko = menuCostText.ko, vi = menuCostText.vi, d = f.page.getByRole('dialog');
+  try {
+    const bottle = (id, code, price) => item(id, '로쿠 진', 'Roku Gin', 'Chai', price, { code, category: '진', categoryVi: 'Gin', contentQuantity: 700, contentUnit: 'ml' });
+    const page = await open(f, { data: { ...DATA, inventory: [bottle(141, 'PC', 750000), bottle(142, 'Y1', 720000), item(76, '파슬리', 'Mùi tây', 'Kg', 90000, { part: 'kitchen', category: '허브', categoryVi: 'Rau thơm' }), item(648, '파슬리', 'Pasley rubbed', 'Gói', 200000, { part: 'kitchen', category: '기타', categoryVi: 'Khác', contentQuantity: 220, contentUnit: 'g' }),
+      item(901, '설탕', 'Đường', 'Kg', 100, { part: 'kitchen', category: '조미료', categoryVi: 'Gia vị' }), item(902, '설탕', 'Đường trắng', 'Kg', 200, { part: 'kitchen', category: '조미료', categoryVi: 'Gia vị' })] } });
+    await (await see(page, 2)).click(); const text = id => d.locator(`[data-item="${id}"]`).innerText().then(v => v.replace(/\s+/g, ' ')); const find = d.getByRole('searchbox');
+    await find.fill('로쿠'); assert.deepEqual([await text(141), await text(142)], ['로쿠 진 PC · BAR · 진 · 700ml/Chai', '로쿠 진 Y1 · BAR · 진 · 700ml/Chai']); await find.fill('파슬리'); assert.deepEqual([await text(76), await text(648)], ['파슬리 주방 · 허브 · Kg', '파슬리 주방 · 기타 · 220g/Gói']);
+    await find.fill('설탕'); const same = [await text(901), await text(902)]; assert.ok(same.every(v => v.includes(ko.sameShown))); assert.notEqual(same[0], same[1]); await shot(page, 'fix05-same-name');
+    await find.fill(''); await d.locator('[data-item-category="진"]').click(); await find.fill('y1'); await d.locator('[data-item="142"]').click(); await d.locator('[data-line="142"] input').fill('45'); assert.equal(await d.locator('[data-line="141"]').count(), 0);
+    await d.getByRole('button', { name: ko.add, exact: true }).click(); await find.fill('roku'); await page.evaluate(() => { window.qa.lang = 'vi'; window.mount(); }); await d.locator('[data-item-category="진"]').getByText('Gin').waitFor();
+    assert.deepEqual([await d.locator('[data-item-category][aria-pressed=true]').getAttribute('data-item-category'), await find.inputValue(), await d.locator('[data-line="142"] input').inputValue()], ['진', 'roku', '45']); await shot(page, 'fix05-switch-vi');
+    await d.getByRole('button', { name: vi.save, exact: true }).click(); await d.getByText(vi.saved(1)).waitFor(); assert.deepEqual(await page.evaluate(() => [window.sent[0].body.lines, window.gets.length]), [[{ inventoryItemId: 142, quantity: 45, unit: 'ml' }], 1]);
   } finally { await f.close(); }
 });

@@ -46,7 +46,7 @@ async function readContext(from: string, through: string): Promise<Context | nul
 type InventoryRow = {
   id: number; item_name: string | null; item_name_vi: string | null; code: string | null; part: string | null;
   unit: string | null; purchase_price: number | string | null; package_content_quantity: number | string | null;
-  package_content_unit: string | null; is_active: boolean;
+  package_content_unit: string | null; is_active: boolean; category?: string | null; category_vi?: string | null;
 };
 type MappingRow = {
   id: number; pos_product_id: number | null; target_type: string; pos_option_id: string | null; mapping_type: string;
@@ -67,7 +67,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       .select("id, pos_item_id, item_code, item_name, item_name_vi, category_name, unit_price, is_active, raw_json")
       .eq("source", "cukcuk").eq("is_active", true).order("id").range(from, to)),
     readAll<InventoryRow>((from, to) => supabaseServer.from("inventory")
-      .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active")
+      .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active, category, category_vi")
       .order("id").range(from, to)),
     readAll<MappingRow>((from, to) => supabaseServer.from("pos_item_mappings")
       .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit")
@@ -108,7 +108,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
     })),
     inventory: inventory.map((item) => ({
       id: Number(item.id), name: item.item_name?.trim() || null, nameVi: item.item_name_vi?.trim() || null, code: item.code?.trim() || null,
-      part: item.part, unit: item.unit ?? "", price: nullableNumber(item.purchase_price),
+      part: item.part, category: item.category ?? null, categoryVi: item.category_vi ?? null, unit: item.unit ?? "", price: nullableNumber(item.purchase_price),
       contentQuantity: nullableNumber(item.package_content_quantity), contentUnit: item.package_content_unit,
       isActive: item.is_active === true, priceDate: priceDates.get(Number(item.id)) ?? null,
     })),

@@ -10,6 +10,7 @@ import {
   evaluateLines, isUnitChoice, menuOptions, menuStatus, metricOf, pricesAsVerified, unitChoices,
   type CostInventoryItem, type CostLineInput, type CostRecipe, type MenuCostData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
+import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
 import type { MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
@@ -30,6 +31,8 @@ const toDraft = (lines: CostLineInput[]): DraftLine[] =>
 const toInput = (lines: DraftLine[]): CostLineInput[] => lines.map((line) => ({ ...line, quantity: toNumber(line.quantity) }));
 // The note of a confirmation is its reason, not a note for a recipe written later.
 const noteOf = (recipe: CostRecipe | null) => (recipe?.kind === "recipe" ? recipe.note ?? "" : "");
+// How many ingredients are listed at once, and how many more each time.
+const PAGE = 20, MORE = 50;
 const packageText = (item: CostInventoryItem) =>
   item.contentQuantity && item.contentUnit ? `${amount(item.contentQuantity)}${item.contentUnit}/${item.unit}` : null;
 
@@ -49,6 +52,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const [note, setNote] = useState(noteOf(stored));
   const [query, setQuery] = useState("");
   const [part, setPart] = useState<string>(() => ingredientPart(menu.code));
+  const [category, setCategory] = useState("all");
+  const [shown, setShown] = useState(PAGE);
   // Open at once where the first step is to add something; a menu with options may need nothing of its own.
   const [adding, setAdding] = useState(() => !stored?.lines.length && !(menu.options.length && !target.optionId));
   const addedRef = useRef<number | null>(null);
@@ -179,13 +184,20 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const noneText = t.confirmNone[option ? "option" : "product"];
   const used = new Set(lines.map((line) => line.inventoryItemId));
   const keyword = normalizeVietnameseText(query);
-  // Without a search the chosen part, with one every part and the chosen part first.
-  const found = adding ? data.inventory.filter((item) => item.isActive && (keyword || item.part === part)
+  const activeItems = useMemo(() => data.inventory.filter((item) => item.isActive), [data.inventory]);
+  const categories = useMemo(() => ingredientCategories(activeItems, part, lang).map((row) => ({ ...row, label: row.label || t.noCategory })), [activeItems, part, lang, t]);
+  // Fresh data may no longer have the chosen category.
+  const chosen = categories.find((row) => row.key === category) ?? null;
+  const place = `${t.parts[part]} · ${chosen?.label ?? t.all}`;
+  // In a category only what is filed there. Otherwise the chosen part, and with a search every part, the chosen one first.
+  const found = adding ? activeItems.filter((item) => (chosen ? item.part === part && ingredientCategoryKey(item) === chosen.key : keyword || item.part === part)
     && normalizeVietnameseText(`${item.name ?? ""} ${item.nameVi ?? ""} ${item.code ?? ""} #${item.id}`).includes(keyword))
     .toSorted((a, b) => Number(b.part === part) - Number(a.part === part)) : [];
+  const find = (text: string) => { setQuery(text); setShown(PAGE); };
+  const go = (nextPart: string, nextCategory: string) => { setPart(nextPart); setCategory(nextCategory); setShown(PAGE); };
   const add = (item: CostInventoryItem) => {
     const metric = unitChoices(item).find((unit) => unit === "g" || unit === "ml");
-    edit([...lines, { inventoryItemId: item.id, quantity: "", unit: metric ?? item.unit }]); setQuery(""); setAdding(false); addedRef.current = item.id;
+    edit([...lines, { inventoryItemId: item.id, quantity: "", unit: metric ?? item.unit }]); find(""); setAdding(false); addedRef.current = item.id;
   };
 
   // Copy sources: this menu's own stock link first, then recipes of the same category.
@@ -205,8 +217,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const optionRows = option || isSet ? [] : menuOptions(costs, menu);
   const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
 
-  // Two items can share a name; the number tells them apart.
-  const lineInfo = (item: CostInventoryItem) => [`#${item.id}`, packageText(item) ? t.package(packageText(item)!) : item.unit].join(" · ");
+  // Two items can share a name. Code, part, category, package or unit tell them apart; where even these are
+  // the same, the other name and the price are added and it is said. The number of an item is never shown.
+  const describe = (item: CostInventoryItem, withPart = false) => [item.code, withPart && item.part ? t.parts[item.part] ?? item.part : null,
+    ingredientCategoryKey(item) === NO_CATEGORY ? t.noCategory : ingredientCategoryLabel(item, lang), packageText(item) ?? item.unit].filter(Boolean).join(" · ");
+  const lookOf = (item: CostInventoryItem) => `${itemName(item)}|${describe(item, true)}`;
+  const looks = new Map<string, number>();
+  for (const item of activeItems) looks.set(lookOf(item), (looks.get(lookOf(item)) ?? 0) + 1);
+  const itemInfo = (item: CostInventoryItem, withPart = false) => ((looks.get(lookOf(item)) ?? 0) < 2 ? describe(item, withPart)
+    : [describe(item, true), lang === "vi" ? item.name : item.nameVi, item.price ? won(item.price) : null, t.sameShown].filter(Boolean).join(" · "));
   const sale = option ? null : costs.saleOf(menu);
   const lineName = (id: number, item: CostInventoryItem | null) => (item ? itemName(item) : base?.lines.find((row) => row.inventoryItemId === id)?.itemName ?? "-");
 
@@ -218,10 +237,12 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(title)}</button> : null}
           <h2>{option ? name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {title}</>}</h2>
-          <p><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
+          <p className={styles.state}><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
           {cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
-        <button type="button" className={styles.secondary} onClick={() => leave(onClose)}>{t.close}</button>
+        <button type="button" className={styles.closeButton} aria-label={t.close} title={t.close} onClick={() => leave(onClose)}>
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M4 4l12 12M16 4L4 16" /></svg>
+        </button>
       </header>
 
       <div className={styles.dialogBody}>
@@ -240,7 +261,45 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
           </section>
         ) : (
           <section>
-            <h3>{t.ingredients} <b>{lines.length}</b></h3>
+            <div className={styles.sectionHead}>
+              <h3>{t.ingredients} <b>{lines.length}</b></h3>
+              <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>{adding ? t.addClose : t.add}</button>
+            </div>
+            {adding ? (
+              <div className={styles.addPanel} data-add>
+                <div className={styles.partButtons} role="group" aria-label={t.part}>
+                  {INVENTORY_PART_VALUES.map((value) => (
+                    <button key={value} type="button" aria-pressed={part === value} data-item-part={value} onClick={() => go(value, "all")}
+                      style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
+                  ))}
+                </div>
+                <div key={part} className={styles.categories} role="group" aria-label={t.category}>
+                  {[{ key: "all", label: t.all, count: activeItems.filter((item) => item.part === part).length }, ...categories].map((row) => (
+                    <button key={row.key} type="button" aria-pressed={(chosen?.key ?? "all") === row.key} data-item-category={row.key}
+                      onClick={(event) => { go(part, row.key); event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" }); }}>{row.label}<b>{row.count}</b></button>
+                  ))}
+                </div>
+                <div className={styles.search}>
+                  <input type="search" value={query} onChange={(event) => find(event.target.value)} placeholder={chosen ? t.searchIn(place) : t.addSearch} aria-label={t.addSearch} />
+                </div>
+                <p className={styles.scope}>
+                  <span data-scope>{keyword && !chosen ? t.everyPart : place} <b>{found.length}</b></span>
+                  {chosen ? <button type="button" className={styles.link} data-scope-reset onClick={() => go(part, "all")}>{t.showAll}</button> : null}
+                </p>
+                <ul className={styles.results}>
+                  {found.slice(0, shown).map((item) => (
+                    <li key={item.id}>
+                      <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id}>
+                        <span><strong>{itemName(item)}</strong><small>{itemInfo(item, Boolean(keyword) && !chosen)}</small></span>
+                        <span>{used.has(item.id) ? t.added : item.price ? null : t.issue.missing_price}</span>
+                      </button>
+                    </li>
+                  ))}
+                  {found.length > shown ? <li><button type="button" className={styles.more} data-more onClick={() => setShown(shown + MORE)}>{t.more(found.length - shown)}</button></li> : null}
+                  {!found.length ? <li className={styles.hint}>{t.noItems}</li> : null}
+                </ul>
+              </div>
+            ) : null}
             {lines.length ? (
               <ul className={styles.lines}>
                 {evaluated.lines.map((line, index) => {
@@ -249,7 +308,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                     <li key={line.inventoryItemId} data-line={line.inventoryItemId} data-issue={line.issue ?? ""}>
                       <div className={styles.lineName}>
                         <strong>{label}</strong>
-                        {item ? <small>{lineInfo(item)}</small> : null}
+                        {item ? <small>{itemInfo(item)}</small> : null}
                       </div>
                       <div className={styles.lineInput}>
                         <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
@@ -266,33 +325,6 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                 })}
               </ul>
             ) : adding ? null : <p className={styles.empty}>{t.noIngredients}</p>}
-
-            <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); setQuery(""); }}>{adding ? t.addClose : t.add}</button>
-            {adding ? (
-              <div className={styles.filterBox} data-add>
-                <div className={styles.search}>
-                  <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t.addSearch} aria-label={t.addSearch} />
-                </div>
-                <div className={styles.partButtons} role="group" aria-label={t.part}>
-                  {INVENTORY_PART_VALUES.map((value) => (
-                    <button key={value} type="button" aria-pressed={part === value} data-item-part={value} onClick={() => setPart(value)}
-                      style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
-                  ))}
-                </div>
-                <ul className={styles.results}>
-                  {found.slice(0, 20).map((item) => (
-                    <li key={item.id}>
-                      <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id}>
-                        <span><strong>{itemName(item)}</strong><small>{[`#${item.id}`, item.code, item.part ? t.parts[item.part] ?? item.part : null, packageText(item) ?? item.unit].filter(Boolean).join(" · ")}</small></span>
-                        <span>{used.has(item.id) ? t.added : item.price ? null : t.issue.missing_price}</span>
-                      </button>
-                    </li>
-                  ))}
-                  {found.length > 20 ? <li className={styles.hint}>{t.more(found.length - 20)}</li> : null}
-                  {!found.length ? <li className={styles.hint}>{t.noItems}</li> : null}
-                </ul>
-              </div>
-            ) : null}
           </section>
         )}
 
@@ -359,7 +391,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
               {evaluated.lines.map((line) => (
                 <li key={line.inventoryItemId} data-cost-line={line.inventoryItemId}>
                   <span><strong>{lineName(line.inventoryItemId, line.item)}</strong>
-                    <small>{[`#${line.inventoryItemId}`, line.item?.code, [Number.isFinite(line.quantity) ? `${amount(line.quantity)} ${line.unit}` : null,
+                    <small>{[line.item?.code, [Number.isFinite(line.quantity) ? `${amount(line.quantity)} ${line.unit}` : null,
                       line.item && line.managedQuantity !== null && metricOf(line.unit) && line.unit !== line.item.unit ? t.converted(`${amount(line.managedQuantity)} ${line.item.unit}`) : null].filter(Boolean).join(" ")].filter(Boolean).join(" · ")}</small>
                     {line.item?.price ? <small>{t.unitPrice(won(line.item.price), line.item.unit)} · {line.item.priceDate ? t.priceDate(line.item.priceDate) : t.noPriceDate}</small> : null}</span>
                   <strong>{line.cost === null ? "-" : won(line.cost)}</strong>
