@@ -97,7 +97,7 @@
 .lines .issue { grid-column: 1 / -1; }
 .sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 52px; }
 .sectionHead h3 { margin: 0; }
-.addButton { min-height: 44px; padding: 8px 14px; border: 1px solid #cfd5de; border-radius: 8px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
+.addButton { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 8px 14px; border: 1px solid #cfd5de; border-radius: 8px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
 /* The ingredient search. It shares the part buttons and chips of the menu list, but not its page edge. */
 .addPanel { margin-bottom: 10px; }
 .addPanel .partButtons button { min-height: 44px; }
@@ -113,7 +113,11 @@
 .results .hint { padding: 8px 10px; margin: 0; }
 .results button { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; min-height: 44px; padding: 6px 10px; border: 0; background: none; color: inherit; font-size: 13px; text-align: left; }
 .results button:disabled { opacity: 0.5; }
-.results span:last-child { flex: 0 0 auto; color: #8a5200; font-size: 12px; }
+.results button[data-added] { opacity: 1; }
+.results button[data-added] > span:first-child { opacity: 0.5; }
+.mark { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; color: #8a5200; font-size: 12px; }
+.mark svg { flex: 0 0 auto; color: #245f78; }
+.results button[data-added] .mark, .results button[data-added] .mark svg { color: #1f6b45; }
 .results strong, .results small { display: block; overflow-wrap: anywhere; }
 .results small { color: #667085; font-size: 11px; }
 .field { display: grid; gap: 4px; margin-top: 10px; color: #475467; font-size: 12px; font-weight: 700; }
