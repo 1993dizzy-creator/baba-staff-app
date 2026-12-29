@@ -83,6 +83,13 @@ function leaveStateConflict(lang: "ko" | "vi") {
   }, { status: 409 });
 }
 
+/** The database refuses a new record after the last employed day. */
+function afterTerminationResponse(error: { message?: string }, lang: "ko" | "vi") {
+  return error.message?.includes("ATTENDANCE_AFTER_TERMINATION")
+    ? NextResponse.json({ ok: false, code: "ATTENDANCE_AFTER_TERMINATION", message: lang === "vi" ? "Ngày này sau ngày nghỉ việc." : "퇴사일 이후 날짜입니다." }, { status: 409 })
+    : null;
+}
+
 /** 10D: what the administrator saw is no longer the current record or policy. Nothing is saved. */
 function reviewChanged(lang: "ko" | "vi") {
   return NextResponse.json({ ok: false, code: "REVIEW_CHANGED", message: lang === "vi"
@@ -1025,6 +1032,8 @@ async function handlePost(req: Request) {
           .single();
 
       if (error) {
+        const afterTermination = afterTerminationResponse(error, lang);
+        if (afterTermination) return afterTermination;
         return NextResponse.json(
           {
             ok: false,
@@ -1324,6 +1333,8 @@ async function handlePost(req: Request) {
           .maybeSingle();
 
       if (error) {
+        const afterTermination = afterTerminationResponse(error, lang);
+        if (afterTermination) return afterTermination;
         return NextResponse.json(
           {
             ok: false,
@@ -1638,6 +1649,8 @@ async function handlePost(req: Request) {
           .single();
 
       if (error) {
+        const afterTermination = afterTerminationResponse(error, lang);
+        if (afterTermination) return afterTermination;
         return NextResponse.json(
           {
             ok: false,

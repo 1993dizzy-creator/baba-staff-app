@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { requireRole } from "@/lib/auth/server-auth";
 import { isDateKey, validateEmploymentDates } from "@/lib/employment/eligibility";
-import { enforceTerminationAccountPolicy, getVietnamDateKey } from "@/lib/employment/termination-policy";
+import { enforceTerminationAccountPolicy, getVietnamDateKey, readTerminationExpected, terminationFailure, terminationFailureCode } from "@/lib/employment/termination-policy";
 import { isPayrollOwnerRole } from "@/lib/payroll/eligibility";
 import { getEmployeeRoleRank, toLegacyEmployeePosition } from "@/lib/common/roles";
 import { isMasterGeneralEditBlocked, isPayrollOverrideOnlyUpdate } from "@/lib/employee/profile-update-policy";
@@ -342,7 +342,12 @@ export async function PATCH(req: Request) {
       );
     }
 
-    const inputUpdates = (body.updates || {}) as JsonObject;
+    // The attendance calendar only names the last employed day; everything else about the employee stays as it is.
+    const isTerminate = body.action === "terminate";
+    if (isTerminate && (body.confirmed !== true || !isDateKey(body.terminationDate))) {
+      return NextResponse.json({ ok: false, code: "TERMINATION_INVALID", error: lang === "vi" ? "Vui lòng chọn ngày làm việc cuối cùng và xác nhận nghỉ việc." : "마지막 재직일을 선택하고 퇴사를 확인해주세요." }, { status: 400 });
+    }
+    const inputUpdates = (isTerminate ? { termination_date: body.terminationDate } : body.updates || {}) as JsonObject;
     const isCancelTermination = body.action === "cancel_termination";
     if (body.action === "rehire") {
       const rehireDate = body.rehireDate;
@@ -425,6 +430,17 @@ export async function PATCH(req: Request) {
         { ok: false, error: "User not found" },
         { status: 404 }
       );
+    }
+
+    // Every change of the termination date is compared with the dates its sender saw, here and again under the row lock.
+    const changesTermination = isTerminate
+      || (Object.prototype.hasOwnProperty.call(update, "termination_date") && update.termination_date !== target.termination_date);
+    const terminationExpected = readTerminationExpected(body.terminationExpected);
+    if (changesTermination && (!terminationExpected
+      || terminationExpected.hireDate !== target.hire_date || terminationExpected.terminationDate !== target.termination_date
+      || (isTerminate && (target.termination_date !== null || target.is_active !== true)))) {
+      const failure = terminationFailure("TERMINATION_STALE", lang);
+      return NextResponse.json(failure.body, { status: failure.status });
     }
 
     if (isCancelTermination) {
@@ -539,13 +555,13 @@ export async function PATCH(req: Request) {
     const currentVersion = versions.get(Number(id));
     let levelProgramEnabled = currentVersion?.enabled
       ?? isEmployeeLevelEligibleRole(resultingRole, target.level_program_enabled);
-    if (Object.prototype.hasOwnProperty.call(body, "levelProgramEnabled")) {
+    if (!isTerminate && Object.prototype.hasOwnProperty.call(body, "levelProgramEnabled")) {
       if (typeof body.levelProgramEnabled !== "boolean") {
         return policyResponse("INVALID_LEVEL_PROGRAM_SETTING", lang);
       }
       levelProgramEnabled = body.levelProgramEnabled;
     }
-    const requestedEffectiveFrom = normalizeText(body.levelEffectiveFrom);
+    const requestedEffectiveFrom = isTerminate ? "" : normalizeText(body.levelEffectiveFrom);
     const nextMonth = nextMonthStart(today);
     if (requestedEffectiveFrom) {
       if (requestedEffectiveFrom !== nextMonth) {
@@ -561,13 +577,22 @@ export async function PATCH(req: Request) {
     const comparisonVersion = currentVersion;
     const comparisonEnabled = comparisonVersion?.enabled
       ?? isEmployeeLevelEligibleRole(resultingRole, target.level_program_enabled);
+    const comparisonBaseDateMode = comparisonVersion?.baseDateMode
+      ?? (isEmployeeLevelMonthBaseMode(target.level_base_mode)
+        ? target.level_base_mode
+        : target.level_base_date_override ? "override" : "hire_date");
+    const comparisonBaseDateOverride = comparisonBaseDateMode === "override" || comparisonBaseDateMode === "override_month"
+      ? comparisonVersion?.baseDate ?? target.level_base_date_override
+      : null;
     // Legacy modes are internal compatibility for unchanged profile saves only.
-    const requestedBaseDateMode = body.levelBaseDateMode;
+    const requestedBaseDateMode = isTerminate ? comparisonBaseDateMode : body.levelBaseDateMode;
     if (!isEmployeeLevelBaseMode(requestedBaseDateMode)) {
       return policyResponse("INVALID_BASE_DATE", lang);
     }
     let requestedBaseDateOverride: string | null = null;
-    if (requestedBaseDateMode === "override") {
+    if (isTerminate) {
+      requestedBaseDateOverride = comparisonBaseDateOverride;
+    } else if (requestedBaseDateMode === "override") {
       requestedBaseDateOverride = normalizeText(body.levelBaseDateOverride);
       if (!requestedBaseDateOverride || !isDateKey(requestedBaseDateOverride)) {
         return policyResponse("INVALID_BASE_DATE", lang);
@@ -577,13 +602,6 @@ export async function PATCH(req: Request) {
       if (!isEmployeeLevelBaseMonth(baseMonth)) return policyResponse("INVALID_BASE_MONTH", lang);
       requestedBaseDateOverride = `${baseMonth}-01`;
     }
-    const comparisonBaseDateMode = comparisonVersion?.baseDateMode
-      ?? (isEmployeeLevelMonthBaseMode(target.level_base_mode)
-        ? target.level_base_mode
-        : target.level_base_date_override ? "override" : "hire_date");
-    const comparisonBaseDateOverride = comparisonBaseDateMode === "override" || comparisonBaseDateMode === "override_month"
-      ? comparisonVersion?.baseDate ?? target.level_base_date_override
-      : null;
     const comparisonSalaryRaiseEnabled = comparisonVersion?.salaryRaiseEnabled !== false;
     const baseUsesOverride = requestedBaseDateMode === "override" || requestedBaseDateMode === "override_month";
     // hire_month: the month stored on the version vs the month the (edited) hire date gives.
@@ -597,7 +615,7 @@ export async function PATCH(req: Request) {
     if (hireMonthChanged && body.levelPolicyEdit !== true) {
       return NextResponse.json({ ok: false, code: "LEVEL_BASE_MONTH_REVIEW_REQUIRED", error: lang === "vi" ? "Ngày vào làm mới làm thay đổi tháng mốc. Kiểm tra tháng mốc trong thiết lập cấp, bấm 'Áp dụng', rồi bấm Lưu ở thông tin nhân viên để lưu chính thức." : "입사일 변경으로 기준월이 달라집니다. 레벨 설정에서 기준월을 확인한 후 '적용'을 누르고, 직원 상세에서 최종 저장해주세요." }, { status: 400 });
     }
-    const salaryRaiseEnabled = levelProgramEnabled && (settingsChanged || body.levelPolicyEdit === true)
+    const salaryRaiseEnabled = levelProgramEnabled && (settingsChanged || (!isTerminate && body.levelPolicyEdit === true))
       ? true : comparisonSalaryRaiseEnabled;
     const levelPolicyChanged = settingsChanged || comparisonSalaryRaiseEnabled !== salaryRaiseEnabled;
     if (levelPolicyChanged && !isEmployeeLevelMonthBaseMode(requestedBaseDateMode)) {
@@ -652,7 +670,18 @@ export async function PATCH(req: Request) {
       return policyResponse("TERMINATED_EMPLOYEE_READ_ONLY", lang, 409);
     }
 
-    const { data, error } = await supabaseServer.rpc(
+    // An unchanged termination date is not sent: it must not undo a termination saved since the row was read.
+    if (changesTermination) {
+      update.termination_context = {
+        expectedHireDate: terminationExpected?.hireDate ?? null,
+        expectedTerminationDate: terminationExpected?.terminationDate ?? null,
+        source: isTerminate ? "attendance_calendar" : "employee_management",
+        reason: nullableText(body.terminationReason)?.slice(0, 500) ?? null,
+      };
+    } else {
+      delete update.termination_date;
+    }
+    const save = () => supabaseServer.rpc(
       "employee_update_profile_and_level_v11",
       {
         p_user_id: id,
@@ -669,8 +698,19 @@ export async function PATCH(req: Request) {
         p_actor_username: auth.actor.username,
       }
     );
+    let { data, error } = await save();
+    // A payroll or attendance write of a moment held the month: nothing was saved, so asking again is safe.
+    for (let retry = 0; retry < 2 && changesTermination && error?.message?.includes("TERMINATION_BUSY"); retry += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      ({ data, error } = await save());
+    }
 
     if (error) {
+      const terminationCode = changesTermination ? terminationFailureCode(error.message) : null;
+      if (terminationCode) {
+        const failure = terminationFailure(terminationCode, lang, error.details);
+        return NextResponse.json(failure.body, { status: failure.status });
+      }
       if (/LEVEL_POLICY_STALE|LEVEL_POLICY_SCHEDULED_CHANGE_EXISTS/.test(error.message ?? "")) {
         return NextResponse.json({ ok: false, code: error.message.includes("LEVEL_POLICY_STALE") ? "LEVEL_POLICY_STALE" : "LEVEL_POLICY_SCHEDULED_CHANGE_EXISTS",
           error: lang === "vi" ? "Chính sách đã thay đổi hoặc có lịch mới. Tải lại thông tin nhân viên trước khi lưu." : "레벨 정책이 변경되었거나 예약이 추가되었습니다. 직원 정보를 새로 불러온 뒤 저장해주세요." }, { status: 409 });

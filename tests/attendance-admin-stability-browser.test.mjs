@@ -156,7 +156,8 @@ test('months before stay as they were, later months are after it, rehired or emp
     // Rehired: the stored date is cleared. One before the current employment, or a broken one, marks nothing.
     for (const shown of [person({ hire_date: '2026-12-10' }), person({ hire_date: '2026-12-10', termination_date: '2026-11-05' }), person({ termination_date: 'x' }), person()]) {
       assert.deepEqual(await marks({ shown, records: [dayRecord(5), dayRecord(12)] }), [[], 0]);
-      assert.equal(await page.getByText('퇴사').count(), 0);
+      // The termination button of an employed person is not a mark.
+      assert.equal(await page.locator('[data-employment], [data-employment-day]').filter({ hasText: '퇴사' }).count(), 0);
       await page.getByRole('link', { name: /재직관리/ }).waitFor();
     }
     // Not read, or another employee's: there is nobody to lead to.

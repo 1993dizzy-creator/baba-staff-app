@@ -435,7 +435,7 @@ function UserCard({
   payroll,
 }: {
   user: UserRow;
-  onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft) => Promise<boolean>;
+  onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft, terminationReason?: string) => Promise<boolean>;
   onRehire: (user: UserRow, rehireDate: string, levelEnabled: boolean, salaryRaiseEnabled: boolean | null) => void;
   isSaving: boolean;
   payroll: PayrollSectionControl;
@@ -525,6 +525,8 @@ function UserCard({
   const inactiveWithoutTermination = !isMasterUser && user.is_active === false && !user.termination_date;
   const reactivating = inactiveWithoutTermination && !draft.termination_date && draft.is_active === true;
 
+  const [terminationReason, setTerminationReason] = useState("");
+
   function cancelEdit() {
     if (isSaving || savePending.current) return;
     if (payrollOpen && !payroll.setOpen(user.id, false)) return;
@@ -559,6 +561,7 @@ function UserCard({
                 if (!isEditing) {
                   setDraft(user);
                   setLevelDraft(initialLevelPolicyDraft(user));
+                  setTerminationReason("");
                   setBasicOpen(false);
                   setWorkOpen(false);
                 }
@@ -682,6 +685,11 @@ function UserCard({
             <span style={styles.fieldNotice}>
               {text.terminationDeactivationNotice}
             </span>
+          ) : null}
+          {(draft.termination_date || null) !== (user.termination_date || null) ? (
+            <Field label={text.terminationReason}>
+              <input value={terminationReason} maxLength={500} onChange={(event) => setTerminationReason(event.target.value)} style={styles.input} />
+            </Field>
           ) : null}
           {/* 입사일을 바꿔도 이미 저장된 계약·식대·개근 보너스 적용일은 자동으로 바꾸지 않는다(안내만). */}
           {(draft.hire_date || null) !== (user.hire_date || null) ? (
@@ -838,7 +846,7 @@ function UserCard({
                 if (savePending.current || isSaving || levelModalOpen) return;
                 savePending.current = true;
                 try {
-                  if (await onSave(user, draft, levelDraft)) {
+                  if (await onSave(user, draft, levelDraft, terminationReason.trim())) {
                     // 급여·복리후생에 저장하지 않은 입력이 있으면 상세를 닫지 않아 입력을 보존한다.
                     if (payrollOpen && hasPayrollUnsaved(payroll.unsaved())) return;
                     if (payrollOpen) payroll.setOpen(user.id, false);
@@ -1606,7 +1614,7 @@ function AdminUsersContent() {
     [users]
   );
 
-  async function saveUser(original: UserRow, draft: UserRow, requestedLevelDraft: LevelPolicyDraft) {
+  async function saveUser(original: UserRow, draft: UserRow, requestedLevelDraft: LevelPolicyDraft, terminationReason = "") {
     // Basic saves always preserve the current policy, including any future reservation.
     const levelDraft = levelDraftChanged(original, requestedLevelDraft, draft.hire_date)
       ? requestedLevelDraft
@@ -1674,6 +1682,9 @@ function AdminUsersContent() {
           lang,
           id: original.id,
           updates,
+          // The server refuses to change the termination date when these are no longer the stored dates.
+          terminationExpected: { hireDate: original.hire_date || null, terminationDate: original.termination_date || null },
+          terminationReason: terminationReason || null,
           levelProgramEnabled: levelDraft.included,
           levelBaseDateMode: levelDraft.baseDateMode,
           levelBaseDateOverride: levelDraft.baseDateMode === "override" ? levelDraft.baseDateOverride : null,
@@ -1788,7 +1799,7 @@ function UserGroup({
   groupKey: UserGroupKey;
   users: UserRow[];
   text: AdminUsersPageText;
-  onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft) => Promise<boolean>;
+  onSave: (user: UserRow, draft: UserRow, levelDraft: LevelPolicyDraft, terminationReason?: string) => Promise<boolean>;
   onRehire: (user: UserRow, rehireDate: string, levelEnabled: boolean, salaryRaiseEnabled: boolean | null) => void;
   savingId: number | string | null;
   payroll: PayrollSectionControl;
