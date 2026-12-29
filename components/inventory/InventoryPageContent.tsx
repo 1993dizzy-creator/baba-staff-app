@@ -2447,6 +2447,8 @@ export default function InventoryPageContent({ embeddedItemId, onClose, onBusyCh
         }));
         setQuantityDrafts(current => ({ ...current, [intent.itemId]: String(intent.payload.quantity) }));
         closeQuickSaveModal();
+        // A confirmed saveCheck already returned the same item row as itemOnly.
+        if (outcome.item) return;
         // One-item refresh is independent of save completion. Do not await global
         // stock, POS enrichment or recent-log panels before releasing the button.
         void fetchInventoryApi(`/api/inventory/items?itemId=${intent.itemId}&itemOnly=true`, { cache: "no-store", signal: AbortSignal.timeout(8_000) })
