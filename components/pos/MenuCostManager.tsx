@@ -47,11 +47,11 @@ export default function MenuCostManager({ onDirtyChange }: { onDirtyChange?: (di
   useEffect(() => { queueMicrotask(() => void load()); }, [load]);
 
   const costs = useMemo(() => (data ? createMenuCosts(data) : null), [data]);
-  // The POS name stays searchable next to the shorter one on screen.
+  // The POS name and both languages stay searchable, whichever is on screen.
   const rows = useMemo(() => costs && data ? data.menus.map((menu) => ({
-    menu, title: menuTitle(menu), ...classifyMenu(menu.code), cost: costs.evaluate(menu.id), status: menuStatus(costs, menu), sale: costs.saleOf(menu),
-    text: normalizeVietnameseText([menu.name, menuTitle(menu), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
-  })) : [], [costs, data]);
+    menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code), cost: costs.evaluate(menu.id), status: menuStatus(costs, menu), sale: costs.saleOf(menu),
+    text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
+  })) : [], [costs, data, lang]);
   const keyword = normalizeVietnameseText(search);
   const inPart = rows.filter((row) => row.part === part);
   const inCategory = inPart.filter((row) => category === "all" || row.category === category);
