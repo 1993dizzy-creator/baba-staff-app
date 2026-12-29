@@ -5,6 +5,7 @@ import { supabaseServer } from "@/lib/supabase/server";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { buildZaloInboxPlan, parseAllowedGroupIds } from "@/lib/zalo/webhook-poc";
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 import { defaultReservationDurationMinutes, permissions, reservationTables, isId, isVersion, isReservableTableId, isDateKey, dateRange } from "./policy.ts";
 import { record, reservationDto, detailDto, inboxDto, inboxListDto } from "./dto.ts";
 import { inboxStatuses, reservationStatuses, type ReservationDetail } from "./types.ts";
@@ -107,6 +108,7 @@ async function call(fn: string, args: Record<string, unknown>) {
 }
 
 export async function reservationsApi(req: Request, context: ReservationContext | undefined, action: ReservationAction) {
+  const startedAt = Date.now();
   try {
     const auth = await getAuthenticatedActor();
     if (!auth.ok) return reply({ ok: false, code: auth.code }, auth.status);
@@ -186,6 +188,7 @@ export async function reservationsApi(req: Request, context: ReservationContext 
     if (action === "dismiss") {
       if (typeof raw.note !== "string" || raw.note.length > 500) return invalid();
       const data = await call("reservation_inbox_dismiss_v1", { ...actor, p_inbox_id: id, p_note: raw.note });
+      scheduleWorkNotificationSweep({ group: "reservations", startedAt });
       return reply({ ok: true, item: inboxDto(data.item, true) });
     }
     let data: Record<string, unknown>;
@@ -225,6 +228,7 @@ export async function reservationsApi(req: Request, context: ReservationContext 
         data = await call("reservation_release_table_v1", { ...common, p_link_id: raw.linkId, p_reason: raw.reason });
       }
     }
+    if (data.duplicateRequest !== true) scheduleWorkNotificationSweep({ group: "reservations", startedAt });
     return reply({ ok: true, reservation: reservationDto(data.reservation, p), duplicateRequest: data.duplicateRequest === true });
   } catch (error) {
     if (error instanceof ApiError) return reply({ ok: false, code: error.code, ...error.metadata }, error.status);

@@ -148,9 +148,9 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
       sync: { status: 'ok', results: [{ type: 'partner.supplier_payment_unconfirmed', status: 'resolved' }] } }] } }),
     notification_work_release_v1: () => ({ data: { status: 'ok', again: false } }),
   } });
-  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'extraWork', 'inventory', 'purchase', 'payable']);
+  assert.deepEqual(Object.keys(module.WORK_GROUPS), ['attendance', 'extraWork', 'inventory', 'purchase', 'payable', 'reservations']);
   assert.ok(module.WORK_GROUPS.inventory.includes('partner.supplier_payment_unconfirmed'), 'receiving also finds payments that reached 24 hours');
-  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 6);
+  assert.equal(new Set(Object.values(module.WORK_GROUPS).flat()).size, 9);
   assert.ok(!Object.values(module.WORK_GROUPS).flat().includes('ledger.inventory_purchase_pending'), '10A: retired');
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
   module.scheduleWorkNotificationSweep({ group: 'inventory' });
@@ -173,6 +173,23 @@ test('schedule: targets run on their own (never queued behind or dropped with a 
   module.scheduleWorkNotificationSweep({ force: true });
   await after[5]();
   assert.deepEqual([calls.at(-1).args.p_types, calls.at(-1).args.p_force, calls.at(-1).args.p_lease], [null, true, null]);
+});
+
+test('reservation sweep backs off on the old DB without pausing the existing groups', async () => {
+  const clock = { now: Date.now() };
+  const { module, calls, after } = workModule({
+    clock,
+    candidates: (_round, args) => ({ data: args.p_types?.[0] === 'reservations.zalo_registered'
+      ? { status: 'invalid_input' } : { status: 'ok', items: [] } }),
+    sync: () => { throw Error('no candidate'); },
+  });
+  module.scheduleWorkNotificationSweep({ group: 'reservations' });
+  await after[0]();
+  module.scheduleWorkNotificationSweep({ group: 'reservations' });
+  assert.equal(after.length, 1);
+  module.scheduleWorkNotificationSweep({ group: 'attendance' });
+  await after[1]();
+  assert.deepEqual(calls.map(call=>call.args.p_types[0]), ['reservations.zalo_registered','attendance.early_leave_review']);
 });
 
 test('routes: sweep only after a successful write, with their group; the summary read has none', () => {

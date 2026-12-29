@@ -2,7 +2,7 @@ import "server-only";
 import { after } from "next/server";
 import { supabaseServer } from "@/lib/supabase/server";
 import { dispatchPushDeliveries, PUSH_LIMITS } from "./push/server.ts";
-import { EXTRA_WORK_NOTIFICATION_TYPE, isWorkNotification, type HOLIDAY_NOTIFICATION_TYPE, type KEEPING_NOTIFICATION_TYPE } from "./types.ts";
+import { EXTRA_WORK_NOTIFICATION_TYPE, RESERVATION_WORK_TYPES, isWorkNotification, type HOLIDAY_NOTIFICATION_TYPE, type KEEPING_NOTIFICATION_TYPE } from "./types.ts";
 
 // BABA-NOTIFICATION-09-EXPANSION(-FIX/-FINAL/-REFINE): bounded synchronization of the DB-decided work types
 // (20261221150929, 20261222083500, 20261223110500). Only existing paths run it, after their own response: the existing POS / reserve
@@ -53,6 +53,7 @@ export const WORK_GROUPS = {
   inventory: ["inventory.low_stock", "ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
   purchase: ["ledger.inventory_purchase_review", "partner.supplier_payment_unconfirmed"],
   payable: ["partner.supplier_payment_unconfirmed"],
+  reservations: RESERVATION_WORK_TYPES,
 } as const;
 export type WorkGroup = keyof typeof WORK_GROUPS;
 /** Subjects a successful write resolved, by the identifiers it already has (see notification_work_sync_targets_v1). */
@@ -69,6 +70,7 @@ const MISSING = new Set(["PGRST202", "42883", "3F000", "42P01"]);
 let missingUntil = 0;
 /** A DB before 20261224065000 refuses a request naming the extra-work type: it is left out, the others run as before. */
 let extraWorkMissingUntil = 0;
+let reservationMissingUntil = 0;
 const supportedTypes = (types: readonly string[] | null, at: number) =>
   types && at < extraWorkMissingUntil ? types.filter((type) => type !== EXTRA_WORK_NOTIFICATION_TYPE) : types;
 type RunState = { startedAt: number; again: boolean };
@@ -134,6 +136,9 @@ export async function sweepWorkNotifications({ deadlineMs, force, types: request
       summary.rounds = 0;
       continue;
     }
+    if (!error && data?.status === "invalid_input" && types === RESERVATION_WORK_TYPES) {
+      reservationMissingUntil = now() + WORK_SYNC_LIMITS.missingBackoffMs;
+    }
     if (error || data?.status !== "ok") {
       if (error && MISSING.has(error.code ?? "")) missingUntil = now() + WORK_SYNC_LIMITS.missingBackoffMs;
       else if (error) console.warn("[WORK_NOTIFICATION_CANDIDATES]", { code: error.code });
@@ -147,6 +152,7 @@ export async function sweepWorkNotifications({ deadlineMs, force, types: request
     if (items.length === 0) { summary.complete = true; break; }
     for (const { type, subject } of items) {
       if (remaining() < 250) break;
+      if (seen.has(`${type}:${subject}`)) continue;
       seen.add(`${type}:${subject}`);
       try {
         const { data: result, error: syncError } = await supabaseServer.rpc("notification_work_sync_v1", {
@@ -306,7 +312,7 @@ export function scheduleWorkNotificationSweep({ force = false, group, targets, s
   force?: boolean; group?: WorkGroup; targets?: WorkTargets; /** Request start (Date.now()), if earlier. */ startedAt?: number;
 } = {}) {
   const requestStartedAt = Math.min(Date.now(), Number.isFinite(startedAt) ? startedAt! : Infinity);
-  if (requestStartedAt < missingUntil) return;
+  if (requestStartedAt < missingUntil || (group === "reservations" && requestStartedAt < reservationMissingUntil)) return;
   const types = force || !group ? null : WORK_GROUPS[group] ?? null;
   if (!force && !types) return;
   const deadlineAt = requestStartedAt + (force ? WORK_SYNC_LIMITS.cronTotalMs : WORK_SYNC_LIMITS.writeTotalMs);

@@ -19,7 +19,9 @@ test('confirmation API uses real signed-session authentication and final RPC for
       const r=await create(db); const h=authHarness(); let calls=0;
       if(check==='forged') h.setToken('forged');
       else if(check) { h.setActor(check); h.sign(check.id); }
-      const api=loadTs(PATH,{'next/server':nextMock,'@/lib/auth/server-auth':h.auth,'@/lib/supabase/server':{supabaseServer:{
+      const scheduled=[];
+      const api=loadTs(PATH,{'next/server':nextMock,'@/lib/auth/server-auth':h.auth,
+        '@/lib/notifications/work':{scheduleWorkNotificationSweep: input=>scheduled.push(input.group)},'@/lib/supabase/server':{supabaseServer:{
         rpc:async (name,args)=> { calls++; assert.equal(args.p_actor_user_id,check.id); assert.equal(args.p_to_status,'confirmed');
           return {data:await rpc(db,name,[args.p_actor_user_id,args.p_reservation_id,args.p_expected_version,args.p_to_status,args.p_reason]),error:null}; }
       }}});
@@ -27,6 +29,7 @@ test('confirmation API uses real signed-session authentication and final RPC for
       const allowed=check && typeof check==='object' && check.is_active!==false && check.app_login_enabled!==false;
       assert.equal(response.status,allowed?200:401,JSON.stringify(check));
       assert.equal(calls,allowed?1:0);
+      assert.deepEqual(scheduled,allowed?['reservations']:[]);
       assert.equal(response.headers.get('Cache-Control'),'private, no-store');
       if(allowed) {
         const body=await response.json();
@@ -44,6 +47,7 @@ test('confirmation HTTP rejects missing/NULL/noninteger/string versions; maps co
   const answer={data:{status:'ok',reservation:{id:1,status:'confirmed',version:2,confirmedBy:5,confirmedAt:'2026-11-15T12:00:00Z',
     customerContact:'SYNTHETIC-PRIVATE',note:'SYNTHETIC-PRIVATE'}},error:null};
   const api=loadTs(PATH,{'next/server':nextMock,'@/lib/auth/server-auth':{getAuthenticatedActor:async()=>({ok:true,actor:{id:5}})},
+    '@/lib/notifications/work':{scheduleWorkNotificationSweep:()=>{}},
     '@/lib/supabase/server':{supabaseServer:{rpc:async()=>{calls++;return answer;}}}});
   for(const body of [{},{expectedVersion:null},{expectedVersion:0},{expectedVersion:-1},{expectedVersion:1.5},
     {expectedVersion:'1'},{expectedVersion:2147483647},[],null,'{bad']) {

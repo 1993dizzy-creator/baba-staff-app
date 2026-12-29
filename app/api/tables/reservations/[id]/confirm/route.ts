@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedActor } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
+import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
 
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
@@ -9,6 +10,7 @@ const reply = (body: unknown, status: number) => NextResponse.json(body, { statu
 // Confirmation is the only write opened to all five active staff roles. The RPC
 // rechecks live users flags and authorizes this exact transition under a row lock.
 export async function POST(req: Request, context: { params: Promise<{ id: string }> }) {
+  const startedAt = Date.now();
   try {
     const auth = await getAuthenticatedActor();
     if (!auth.ok) return reply({ ok: false, code: auth.code }, auth.status);
@@ -46,6 +48,7 @@ export async function POST(req: Request, context: { params: Promise<{ id: string
       || !Number.isSafeInteger(r.confirmedBy) || typeof r.confirmedAt !== "string") {
       return reply({ ok: false, code: "RESERVATIONS_UNAVAILABLE" }, 503);
     }
+    scheduleWorkNotificationSweep({ group: "reservations", startedAt });
     return reply({ ok: true, reservation: { id: r.id, status: r.status, version: r.version,
       confirmedBy: r.confirmedBy, confirmedAt: r.confirmedAt } }, 200);
   } catch {

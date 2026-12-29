@@ -1,9 +1,9 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useLanguage } from "@/lib/language-context";
 import { getBusinessDate } from "@/lib/common/business-time";
-import { monthWindow } from "@/lib/reservations/policy";
+import { isId, monthWindow } from "@/lib/reservations/policy";
 import { reservationStatuses, type Reservation, type ReservationList, type ReservationTableReview } from "@/lib/reservations/types";
 import { reservationText } from "@/lib/text/reservations";
 import { tablesHomeText } from "@/lib/text/tables-home";
@@ -17,6 +17,19 @@ import { useTablesReadContext } from "../TablesReadProvider";
 import tableStyles from "../tables.module.css";
 
 type Modal = { kind: "detail"; id: number; partial?: boolean; review?: ReservationTableReview } | { kind: "form"; existing?: Reservation };
+type DetailLink = { kind: "reservation" | "inbox"; id: number };
+
+function ReservationDetailLink({ onOpen }: { onOpen: (link: DetailLink) => void }) {
+  const query = useSearchParams();
+  const reservation = query.get("reservationId"), inbox = query.get("inboxId");
+  useEffect(() => {
+    const value = reservation ?? inbox;
+    if (value && !(reservation && inbox) && /^[1-9]\d*$/.test(value) && isId(Number(value))) {
+      onOpen({ kind: reservation ? "reservation" : "inbox", id: Number(value) });
+    }
+  }, [reservation, inbox, onOpen]);
+  return null;
+}
 export default function ReservationsPage() {
   const { scope } = useTablesReadContext();
   return scope === null ? null : <ReservationsContent key={scope} />;
@@ -32,6 +45,14 @@ function ReservationsContent() {
   const [status, setStatus] = useState("");
   const [data, setData] = useState<ReservationList | null>(null);
   const [modal, setModal] = useState<Modal | null>(null);
+  const [inboxDetailId, setInboxDetailId] = useState<number | undefined>();
+  const openDetailLink = useCallback(({ kind, id }: DetailLink) => {
+    if (kind === "inbox") {
+      setTab("inbox"); setModal(null); setInboxDetailId(id);
+    } else {
+      setTab("today"); setInboxDetailId(undefined); setModal({ kind: "detail", id });
+    }
+  }, []);
   const [settledKey, setSettledKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
@@ -117,7 +138,9 @@ function ReservationsContent() {
     </div> : null}
     {expiredToday && !loading && !error ? <p role="status">{tablesHomeText[lang].reservationsStale}</p> : null}
     {currentData?.truncated ? <p className={styles.notice}>{t.limited}</p> : null}
+    <Suspense fallback={null}><ReservationDetailLink onOpen={openDetailLink} /></Suspense>
     {tab === "inbox" && data ? <ReservationInbox key={lang} t={t} lang={lang} today={today} allowed={data.permissions.inbox} refreshKey={refreshKey} parentLoading={loading}
+      detailLinkId={inboxDetailId} onDetailLinkOpened={() => setInboxDetailId(undefined)}
       canRegister={data.permissions.manage} tables={data.tables} onSaved={saved} onReservation={select} onUnauthorized={unauthorized} /> : <>
       {tab === "schedule" ? <section className={styles.schedule}>
         <div className={styles.filters}><label>{t.date}<input type="month" value={month} onChange={e => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { setMonth(e.target.value); setDay(null); } }} /></label>

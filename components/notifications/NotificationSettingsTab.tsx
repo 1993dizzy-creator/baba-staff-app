@@ -15,7 +15,7 @@ import {
   previewRecipients,
   recipientRulesKey,
 } from "@/lib/notifications/rules";
-import { configuredPushCounts, isNotificationActivationReady, isPushChannelReady, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
+import { configuredPushCounts, DAILY_RESERVATION_NOTIFICATION_TYPE, isNotificationActivationReady, isPushChannelReady, NOTIFICATION_PUSH_AREAS, NOTIFICATION_TYPE_AREAS } from "@/lib/notifications/types";
 import type {
   NotificationPolicyAudit,
   NotificationPushScope,
@@ -403,7 +403,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
         const draft = drafts[type.code];
         if (!draft) return null;
         const rules = { groups: draft.groups, userIds: draft.userIds };
-        const recipients = previewRecipients(rules, type.accessRoles, staff);
+        const recipients = previewRecipients(rules, type.accessRoles, staff, type.code);
         const recipientCount = recipients.length;
         const message = messages[type.code];
         const dirty = !sameSettings(draft, saved[type.code]);
@@ -505,7 +505,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                     {typeof draft.pushEnabled === "boolean" ? (
                       <div style={styles.checkRow}>
                         <NotificationSwitch on={draft.enabled && draft.pushEnabled} aria-label={t.push} style={styles.channelSwitch}
-                          disabled={!draft.enabled} paused={pushPaused} data-stored={draft.pushEnabled}
+                          disabled={!draft.enabled || type.code === DAILY_RESERVATION_NOTIFICATION_TYPE} paused={pushPaused} data-stored={draft.pushEnabled}
                           onClick={() => update(type.code, (d) => ({ ...d, pushEnabled: !d.pushEnabled }))} />
                         <span style={draft.enabled ? undefined : styles.channelOff}>{t.push}</span>
                       </div>

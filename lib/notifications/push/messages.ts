@@ -9,6 +9,14 @@ export const PUSH_PAYLOAD_VERSION = 1 as const;
 // the app itself is identified by the OS (app name and icon), so no "BABA ·" prefix. The body is one
 // fixed, generic action sentence per type (still no names, amounts or receipt data).
 const TYPE_TEXT: Record<string, { ko: { name: string; body: string }; vi: { name: string; body: string } }> = {
+  "reservations.zalo_registered": {
+    ko: { name: "신규 예약 등록", body: "새로 등록된 예약을 확인해 주세요." },
+    vi: { name: "Đã đăng ký đặt bàn mới", body: "Vui lòng xem đặt bàn vừa được đăng ký." },
+  },
+  "reservations.inbox_review": {
+    ko: { name: "예약 확인 필요", body: "Zalo 수신함에서 예약 요청을 확인해 주세요." },
+    vi: { name: "Cần kiểm tra đặt bàn", body: "Vui lòng kiểm tra yêu cầu trong hộp thư Zalo." },
+  },
   "attendance.leave_request_pending": {
     ko: { name: "휴무 신청", body: "새로운 휴무 신청을 확인해 주세요." },
     vi: { name: "Đơn xin nghỉ", body: "Vui lòng kiểm tra đơn xin nghỉ mới." },

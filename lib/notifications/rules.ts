@@ -1,3 +1,5 @@
+import { isReservationNotification } from "./types.ts";
+
 // Recipient rule contract shared by the settings UI preview and tests. The DB function
 // notification_private.rules_match is the authority; this mirror must stay identical
 // (tests/notifications-db.test.mjs compares both on the same matrix).
@@ -57,10 +59,12 @@ export function matchesRecipientRules(rules: NotificationRules, subject: RuleSub
 }
 
 /** Matches the type ceiling too, i.e. what the DB fan-out would select for an active account. */
-export function previewRecipients<T extends RuleSubject>(rules: NotificationRules, accessRoles: readonly string[], staff: T[]) {
+export function previewRecipients<T extends RuleSubject>(rules: NotificationRules, accessRoles: readonly string[], staff: T[], typeCode = "") {
   return staff.filter((member) => {
     const role = norm(member.role);
-    return role !== null && accessRoles.includes(role) && matchesRecipientRules(rules, member);
+    return role !== null && accessRoles.includes(role)
+      && (!isReservationNotification(typeCode) || role === "owner" || role === "master" || norm(member.part) === "hall")
+      && matchesRecipientRules(rules, member);
   });
 }
 

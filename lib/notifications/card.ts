@@ -9,6 +9,7 @@
 // the DB when the event was written: null = not known (shown as such), absent = an older DB (nothing is claimed).
 
 import { KEEPING_MAX_EXPIRY_DATE, keepingExpiryState, vietnamToday } from "../bar/keeping.ts";
+import { isReservationNotification } from "./types.ts";
 import type { NotificationDetail } from "./types";
 
 export type CardLang = "ko" | "vi";
@@ -259,6 +260,7 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   const body = lang === "vi" ? item.bodyVi : item.bodyKo;
   if (typeof body !== "string") return null;
   const lines = body.split("\n");
+  if (isReservationNotification(item.typeCode)) return { label: title, detail: body };
   if (item.typeCode === "partner.supplier_payment_unconfirmed" && title === SUPPLIER_PAYMENT.title[lang]) {
     return lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] && SUPPLIER_PAYMENT.first[lang].test(lines[0])
       ? { label: LABELS.supplierPaymentGroup[lang], detail: lines[0] } : null;

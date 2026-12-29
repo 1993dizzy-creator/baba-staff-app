@@ -197,6 +197,9 @@ export const notificationSettingsText = {
     tab: "알림설정",
     intro: "알림 유형별로 받을 사람을 정합니다. 업무 화면에 접근할 수 없는 직원에게는 설정과 관계없이 표시되지 않습니다.",
     typeNames: {
+      "reservations.zalo_registered": "신규 예약 등록",
+      "reservations.due_today": "당일 예약",
+      "reservations.inbox_review": "예약 확인 필요",
       "sales.payment_mismatch": "POS 결제 불일치",
       "sales.business_day_close_blocked": "영업 마감 확인 필요",
       "partner.supplier_registration_pending": "거래처 등록대기",
@@ -217,6 +220,9 @@ export const notificationSettingsText = {
     } as Record<string, string>,
     trigger: "발생 조건",
     typeTriggers: {
+      "reservations.zalo_registered": "Zalo에서 자동 등록된 예약을 알립니다. 등록 영업일이 끝나거나 예약이 도착·완료·취소·노쇼로 바뀌면 해결됩니다.",
+      "reservations.due_today": "현재 영업일의 미도착 예약을 알립니다. 영업일은 오전 3시에 바뀌며 푸시는 사용하지 않습니다.",
+      "reservations.inbox_review": "자동 등록되지 않은 신규 요청이나 변경·취소 요청을 알립니다. 수신함에서 연결 등록하거나 처리하면 해결됩니다.",
       "sales.payment_mismatch": "취소되지 않은 결제 완료 POS 영수증의 결제 합계나 수단별 금액이 확인된 금액과 다를 때 발생합니다.",
       "sales.business_day_close_blocked": "미결제 영수증으로 영업 마감이 막히거나, 마감 후 결제 금액이 바뀌거나 마감 금액과 장부 반영액이 다를 때 발생합니다.",
       "partner.supplier_registration_pending": "등록된 거래처에 연결되지 않은 공급처 이름이 신규 등록 대기 또는 재검토 대기로 들어갈 때 발생합니다.",
@@ -324,6 +330,9 @@ export const notificationSettingsText = {
     tab: "Thông báo",
     intro: "Chọn người nhận cho từng loại thông báo. Nhân viên không có quyền vào màn hình nghiệp vụ sẽ không thấy, dù cài đặt thế nào.",
     typeNames: {
+      "reservations.zalo_registered": "Đã đăng ký đặt bàn mới",
+      "reservations.due_today": "Đặt bàn trong ngày",
+      "reservations.inbox_review": "Cần kiểm tra đặt bàn",
       "sales.payment_mismatch": "Thanh toán POS không khớp",
       "sales.business_day_close_blocked": "Cần kiểm tra chốt ngày",
       "partner.supplier_registration_pending": "Nhà cung cấp chờ đăng ký",
@@ -344,6 +353,9 @@ export const notificationSettingsText = {
     } as Record<string, string>,
     trigger: "Khi nào phát sinh",
     typeTriggers: {
+      "reservations.zalo_registered": "Thông báo khi yêu cầu từ Zalo được tự động đăng ký. Mục này kết thúc khi hết ngày đăng ký hoặc khi khách đến, hoàn tất, hủy hay không đến.",
+      "reservations.due_today": "Thông báo đặt bàn trong ngày kinh doanh mà khách chưa đến. Ngày kinh doanh đổi lúc 3 giờ sáng. Loại này chỉ hiện trong ứng dụng.",
+      "reservations.inbox_review": "Thông báo yêu cầu mới chưa tự đăng ký hoặc yêu cầu đổi, hủy. Mục này kết thúc khi yêu cầu được liên kết với đặt bàn hoặc được xử lý trong hộp thư.",
       "sales.payment_mismatch": "Phát sinh khi tổng thanh toán hoặc số tiền theo từng phương thức của hóa đơn POS đã thanh toán và còn hiệu lực lệch với số tiền đã xác minh.",
       "sales.business_day_close_blocked": "Phát sinh khi còn hóa đơn chưa thanh toán làm chặn chốt ngày, số tiền thanh toán thay đổi sau khi chốt hoặc số tiền đã chốt lệch với sổ sách.",
       "partner.supplier_registration_pending": "Phát sinh khi tên nhà cung cấp chưa liên kết với hồ sơ đã đăng ký được đưa vào hàng chờ đăng ký hoặc chờ xem xét lại.",
