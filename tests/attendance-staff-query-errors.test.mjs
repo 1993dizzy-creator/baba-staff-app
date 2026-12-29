@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
 import { attendanceText } from '../lib/text/attendance.ts';
-import { maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
+import { assertNameMarks, maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
 
 const options={skip:!process.env.PLAYWRIGHT_MODULE_PATH};
 const user={id:'1',name:'Fixture Employee',username:'fixture',role:'staff',part:'bar',position:null,is_active:true,work_start_time:null,work_end_time:null,levelInfo:null};
@@ -172,7 +172,7 @@ test('today: same-named employees are told apart in the list and the action wind
   const long = 'Nguyễn Hoàng Phương Trinh Bảo', row = (id, name) => ({ ...user, id, name, username: `u${id}` });
   const displayNames = { 30: 'giang (Nguyễn)', 33: 'giang (Hà)', 41: 'An (#41)', 51: `${long} (Trần)` };
   try {
-    const { page } = f; mkdirSync('.local/employee-display-ux/shots', { recursive: true });
+    const { page } = f; mkdirSync('.local/employee-display-ux-fix02/shots', { recursive: true });
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       await page.setViewportSize({ width, height: 844 }); await mount(page, lang);
       await settle(page, 'users', 0, { ...users([row(30, 'giang'), row(33, 'giang'), row(41, 'An'), row(51, long), row(70, 'Nhon')]), displayNames }); await settle(page, 'records', 0, records());
@@ -181,7 +181,8 @@ test('today: same-named employees are told apart in the list and the action wind
       await page.getByRole('button').filter({ hasText: 'giang (Hà)' }).click();
       await page.getByRole('button', { name: attendanceText[lang].updateCheckIn, exact: true }).click();
       assert.equal(await page.getByText('giang (Hà)', { exact: true }).count(), 2, 'the row and its window');
-      await page.screenshot({ path: `.local/employee-display-ux/shots/today-${lang}-${width}.png` });
+      await assertNameMarks(page, Object.values(displayNames), `${lang} ${width}`);
+      await page.screenshot({ path: `.local/employee-display-ux-fix02/shots/today-${lang}-${width}.png` });
       assert.equal(await page.evaluate(() => window.qa.requests.length), 2, 'nothing more is read or sent');
     }
   } finally { await f.close(); }

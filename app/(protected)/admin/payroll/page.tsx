@@ -28,6 +28,7 @@ import { PayrollStatusTotals } from "@/components/payroll/PayrollStatusTotals";
 import { buildPayrollDashboardSummary, countPayrollDashboardFilters, DEFAULT_EXPANDED_PAYROLL_PARTS, expandedPartsForPayrollFilter, matchesPayrollDashboardFilter, uniquePayrollEmployees, type PayrollDashboardFilter } from "@/lib/payroll/payroll-dashboard";
 import { collectPayrollReviewWork, isCommonPayrollTaxReview, pendingExtraWork, PAYROLL_WRITE_INPUT_ERRORS, type PayrollOverviewWrite } from "@/lib/payroll/review-work";
 import { payrollReviewLines } from "@/lib/payroll/review-lines";
+import EmployeeName from "@/components/employee/EmployeeName";
 import { PayrollReviewList } from "@/components/payroll/PayrollReviewList";
 import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { shownExtraWork, singleExtraWorkText } from "@/lib/payroll/extra-work-single";
@@ -221,6 +222,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
   // People who share a name are told apart by employee ID.
   const reviewName = ({ userId, name }: { userId: number; name: string }) =>
     overview?.employees.some(row => row.name === name && row.userId !== userId) ? `${name} (#${userId})` : name;
+  const nameMarked = (employee: { userId: number; name: string }) => Boolean(overview?.displayNames?.[employee.userId]) || reviewName(employee) !== employee.name;
   const reviewCardLabel = vi ? "Xem hồ sơ lương" : "급여 카드 보기";
   const reviewList = ({ rows, commonTax }: ReviewWorkResult) => {
     // A policy error is stated once with everyone it affects; only employees with a reason of their own get a row.
@@ -234,7 +236,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         && (overview?.paymentBatch ? employee.payment?.payment_status === "unpaid" : employee.payment === null) ? directExtraWork(own, month) : null;
       const lines = payrollReviewLines({ userId: employee.userId, month, codes: [...codes].filter(code => !isCommonPayrollTaxReview(code)), dates,
         extraWorkCount: extraWork?.get(employee.userId)?.rows.length ?? 0, extraWorkStale: extraWork?.get(employee.userId)?.stale, lang: l });
-      return { userId: employee.userId, name, lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork", disabled: approvingHere,
+      return { userId: employee.userId, name, nameMarked: nameMarked(employee), lines: lines.map(({ key, label, href, target }) => ({ key, label, href, dialog: target === "extraWork", disabled: approvingHere,
         ...(target === "extraWork" && text ? { label: `${text.when} · ${text.amount}`, shown: [text.when, text.amount],
           aside: work && <ExtraWorkApproveButton name={name} work={work} lang={l} busy={approval.busyId === work.attendanceRecordId} disabled={overviewUnreliable || approvingHere}
             onApprove={() => { setApproving(view); void approval.approve(name, work, { userKey: String(accountId), after: () => refresh(),
@@ -249,8 +251,8 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
         </div>
         <span>{reviewLabel(l, code)}</span>
         <div data-work-detail="meta" style={reviewStyles.names}>{rows.filter(row => row.codes.has(code)).map(({ employee }) =>
-          <span key={employee.userId}>{listed.has(employee.userId) ? reviewName(employee) : <button type="button" style={reviewStyles.nameButton}
-            aria-label={`${reviewName(employee)} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}>{reviewName(employee)}</button>}</span>)}</div>
+          <span key={employee.userId}>{listed.has(employee.userId) ? <EmployeeName name={reviewName(employee)} marked={nameMarked(employee)} /> : <button type="button" style={reviewStyles.nameButton}
+            aria-label={`${reviewName(employee)} · ${reviewCardLabel}`} onClick={() => openEmployeeReview(employee.userId)}><EmployeeName name={reviewName(employee)} marked={nameMarked(employee)} /></button>}</span>)}</div>
       </li>)}
     </PayrollReviewList>;
   };
@@ -307,7 +309,7 @@ function PayrollOverview({ scope, accountId }: { scope: string; accountId: numbe
       {error&&overview?<div role="alert" style={styles.error}><span>{error} {vi?"Dữ liệu bên dưới là lần tải trước, có thể chưa phải mới nhất. Tạm khóa thao tác chi trả lương.":"아래 자료는 마지막으로 조회된 자료로 최신이 아닐 수 있습니다. 급여 지급 조작은 잠시 중지됩니다."}</span><button type="button" style={styles.retryButton} disabled={loading} onClick={()=>void refresh()}>{vi?"Tải lại":"다시 조회"}</button></div>:loading&&overview?<div role="status" style={styles.refreshing}>{vi?"Đang tải dữ liệu mới nhất…":"최신 자료를 조회하는 중입니다…"}</div>:null}
       {loading&&!overview?<LoadingState label={overviewText.loading} variant="page"/>:error&&!overview?<div role="alert" style={styles.error}><span>{error}</span><button type="button" style={styles.retryButton} disabled={loading} onClick={()=>void refresh()}>{vi?"Tải lại":"다시 조회"}</button></div>:groups.length===0?<div style={styles.state}>{overviewText.empty}</div>:visibleGroups.length===0?<div style={styles.state}>{filter==="review"&&!reviewWork?reviewUnavailable:vi?"Không có nhân viên phù hợp với bộ lọc.":"선택한 조건에 해당하는 직원이 없습니다."}</div>:visibleGroups.map(group=><section key={group.part} style={styles.partGroup}>
         <button type="button" aria-expanded={expandedParts.has(group.part)} aria-controls={`payroll-part-${encodeURIComponent(group.part)}`} onClick={()=>togglePart(group.part)} style={{...styles.partTitle,width:"100%",minHeight:36,textAlign:"left",cursor:"pointer",borderTopWidth:0,borderRightWidth:0,borderBottomWidth:0,borderLeftWidth:4,borderLeftStyle:"solid",color:group.meta.color,background:group.meta.bg,borderLeftColor:group.meta.border}}><span>{group.meta.emoji}</span><span>{partLabel(l,group.part)}</span><span style={styles.partCount}>{filter==="all"?group.listed.length:`${group.visibleEmployees.length} / ${group.listed.length}`}</span><span aria-hidden="true">{expandedParts.has(group.part)?"⌃":"⌄"}</span></button>
-        <div id={`payroll-part-${encodeURIComponent(group.part)}`} hidden={!expandedParts.has(group.part)}><EmployeeLevelDisabledBadgeScope><div style={styles.staffList}>{group.visibleEmployees.map(employee=><CompensationCard key={employee.userId} employee={employee} expanded={expandedUserId===employee.userId} toggle={()=>setExpandedUserId(expandedUserId===employee.userId?null:employee.userId)} lang={lang} month={month} asOfDate={overview?.asOfDate} future={overview?.future===true} monthClosed={overview?.monthClosed===true} refresh={refresh} requestWrite={requestWrite} currentView={currentView} paymentLocked={overviewUnreliable} mealAllowanceEligible={mealAllowanceEligibleUserIds.has(employee.userId)} attendanceBonusEligible={attendanceBonusEligibleUserIds.has(employee.userId)}/>)}</div></EmployeeLevelDisabledBadgeScope></div>
+        <div id={`payroll-part-${encodeURIComponent(group.part)}`} hidden={!expandedParts.has(group.part)}><EmployeeLevelDisabledBadgeScope><div style={styles.staffList}>{group.visibleEmployees.map(employee=><CompensationCard key={employee.userId} employee={employee} nameMarked={Boolean(overview?.displayNames?.[employee.userId])} expanded={expandedUserId===employee.userId} toggle={()=>setExpandedUserId(expandedUserId===employee.userId?null:employee.userId)} lang={lang} month={month} asOfDate={overview?.asOfDate} future={overview?.future===true} monthClosed={overview?.monthClosed===true} refresh={refresh} requestWrite={requestWrite} currentView={currentView} paymentLocked={overviewUnreliable} mealAllowanceEligible={mealAllowanceEligibleUserIds.has(employee.userId)} attendanceBonusEligible={attendanceBonusEligibleUserIds.has(employee.userId)}/>)}</div></EmployeeLevelDisabledBadgeScope></div>
         {group.part!=="owner"&&<CombinedPartTotal employees={group.employees} lang={lang} partName={partLabel(l,group.part)} future={overview?.future===true}/>}
       </section>)}
     </section>

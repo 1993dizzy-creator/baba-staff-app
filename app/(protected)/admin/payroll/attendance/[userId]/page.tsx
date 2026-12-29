@@ -610,6 +610,7 @@ export default function AttendanceUserDetailPage() {
     const nameOf = (employee: UserRow) => staffNavigation.names
         ? staffNavigation.names[Number(employee.id)] || employee.name || "-"
         : `${employee.name || "-"} (#${employee.id})`;
+    const nameMarked = (employee: UserRow) => !staffNavigation.names || Boolean(staffNavigation.names[Number(employee.id)]);
     const canTerminate = loadedEmployee !== null && !loadedEmployee.termination_date && loadedEmployee.is_active === true && !isAdmin(loadedEmployee);
 
     return (
@@ -639,7 +640,7 @@ export default function AttendanceUserDetailPage() {
                 <div style={headerTopRowStyle}>
                     <button type="button" aria-label={lang === "ko" ? "이전 직원" : "Nhân viên trước"} disabled={previousId === null || isLoading || isSaving} onClick={() => void navigateStaff("previous")} style={{ ...calendarMonthButtonStyle, flexShrink: 0, opacity: previousId === null ? 0.35 : 1 }}>‹</button>
                     <div style={headerIdentityStyle}>
-                        <EmployeeNameWithLevel name={user ? nameOf(user) : "-"} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                        <EmployeeNameWithLevel name={user ? nameOf(user) : "-"} marked={user !== null && nameMarked(user)} levelInfo={user?.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                         <div style={userMetaStyle}>
                             {user?.role
                                 ? getEmployeeRoleLabel(user.role, lang)
@@ -732,6 +733,7 @@ export default function AttendanceUserDetailPage() {
                 <TerminateEmployeeModal
                     key={scope}
                     name={nameOf(user)}
+                    nameMarked={nameMarked(user)}
                     hireDate={user.hire_date ?? null}
                     initialDate={selectedDate}
                     today={getVietnamDateKey()}

@@ -467,7 +467,6 @@ function UserCard({
   const age = getAge(user.birth_date);
   const isAdminGroupUser = isOwnerGroupUser(user);
   const positionText = getEmployeeRoleLabel(user.role, lang);
-  const nameText = `${displayName}${age ? ` (${age})` : ""}`;
   // 근무시간이 저장되지 않은 직원(근태 미사용 등)은 "---" 자리 표시 없이 비워 둔다.
   const workTime = !isAdminGroupUser && !user.termination_date && (user.work_start_time || user.work_end_time) ? formatWorkTime(user) : "";
   const workDuration = workTime ? workDurationLabel(user, text) : "";
@@ -549,7 +548,7 @@ function UserCard({
       <div style={styles.rowMain}>
         <div style={styles.rowText}>
           <span style={styles.rowTitle}>
-            <EmployeeNameWithLevel name={nameText} levelInfo={user.levelInfo} lang={lang} nameStyle={styles.rowName} showDisabledBadge />
+            <EmployeeNameWithLevel name={displayName} marked={nameLabels.has(Number(user.id))} suffix={age ? ` (${age})` : ""} levelInfo={user.levelInfo} lang={lang} nameStyle={styles.rowName} showDisabledBadge />
             <span style={styles.rowPosition}> · {positionText}</span>
           </span>
         </div>

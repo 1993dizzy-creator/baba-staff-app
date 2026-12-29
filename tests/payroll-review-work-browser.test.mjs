@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import test from "node:test";
-import { maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
+import { assertNameMarks, maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 
 const css = ["components/work-banner/WorkBanner.module.css", "components/payroll/PartTimeExtraWorkSection.module.css"]
   .map(file => readFileSync(file, "utf8")).join("\n");
@@ -50,8 +50,8 @@ const review = (extra = {}) => employee(41, "Review Employee", {
 const snapshot = (employees, monthValue = month, fields = {}) =>
   ({ ok: true, month: monthValue, future: false, monthClosed: true, employees, paymentBatch: null, ...fields });
 
-async function run(callback, lang = "ko") {
-  const { page, close } = await maintenanceFixture("app/(protected)/admin/payroll/page.tsx", stubs, { css });
+async function run(callback, lang = "ko", replaced = stubs) {
+  const { page, close } = await maintenanceFixture("app/(protected)/admin/payroll/page.tsx", replaced, { css });
   try {
     await page.setViewportSize({ width: 320, height: 820 });
     await page.clock.setFixedTime(new Date("2026-12-10T06:00:00Z"));
@@ -700,6 +700,7 @@ test("same-named employees keep one label in the banner, cards and window under 
     await reply(0, snapshot(rows, month, { displayNames: { 30: "giang (Nguyễn)", 31: "giang (Hà)", 33: "An (Lê Văn An)" } }));
     await banner.locator("button[aria-expanded]").click();
     assert.deepEqual(await banner.locator("li[data-review-user] strong").allTextContents(), ["giang (Nguyễn)", "Nhon", "An (Lê Văn An)"]);
+    await assertNameMarks(page, ["giang (Nguyễn)", "An (Lê Văn An)"], "review list");
     const card = userId => page.locator("article").filter({ has: page.locator(`#payroll-review-${userId}`) });
     const filters = page.getByRole("group", { name: "직원 필터" }).getByRole("button");
     await page.getByRole("button", { name: /홀.*4/ }).click();
@@ -711,4 +712,26 @@ test("same-named employees keep one label in the banner, cards and window under 
     await page.getByRole("dialog").getByText(/^An \(Lê Văn An\) · /).first().waitFor();
     assert.equal(await count() <= 2, true, "the month, and the window's own read");
   });
+});
+
+test("payroll list: only the same-name part is smaller, never the age, and an ordinary length is not cut, KO/VI at 320 and 390 px", { skip }, async () => {
+  const real = { ...stubs }; delete real["@/components/employee/EmployeeNameWithLevel"];
+  const long = "Nguyễn Hoàng Phương Trinh Bảo", extra = { birthDate: "2000-01-02", levelInfo: { eligible: true, level: 2 } };
+  const labels = { 30: "giang (Nguyễn)", 31: "giang (#31)", 33: `${long} (Trần)` };
+  for (const lang of ["ko", "vi"]) await run(async ({ page, request, reply }) => {
+    await request(0, overviewUrl());
+    await reply(0, snapshot([employee(30, "giang", extra), employee(31, "giang", extra), employee(32, "Nhon", extra), employee(33, long, extra)], month, { displayNames: labels }));
+    await page.locator('button[aria-controls="payroll-part-hall"]').click();
+    for (const width of [320, 390]) {
+      await page.setViewportSize({ width, height: 820 });
+      await assertNameMarks(page, Object.values(labels), `${lang} ${width}`);
+      // The card keeps one line, so a very long name still ends in an ellipsis there, as before.
+      for (const name of [labels[30], labels[31], "Nhon"]) {
+        const shown = page.getByText(`${name} (26)`, { exact: true }).first(); await shown.waitFor();
+        assert.equal(await shown.evaluate(n => n.scrollWidth > n.clientWidth + 1 || n.getBoundingClientRect().right > innerWidth), false, `${lang} ${width} ${name}`);
+      }
+      mkdirSync(".local/employee-display-ux-fix02/shots", { recursive: true });
+      await page.screenshot({ path: `.local/employee-display-ux-fix02/shots/payroll-list-${lang}-${width}.png`, fullPage: true });
+    }
+  }, lang, real);
 });

@@ -59,6 +59,7 @@ export function payrollReviewAnchorId(userId: number) {
 
 export function CompensationCard({
   employee,
+  nameMarked,
   expanded,
   toggle,
   lang,
@@ -85,6 +86,8 @@ export function CompensationCard({
   requestWrite: PayrollOverviewWrite;
   currentView: () => boolean;
   paymentLocked?: boolean;
+  /** See EmployeeName. */
+  nameMarked?: boolean;
   mealAllowanceEligible?: boolean;
   attendanceBonusEligible?: boolean;
 }) {
@@ -157,7 +160,9 @@ export function CompensationCard({
       <button style={s.head} onClick={toggle} aria-expanded={expanded}>
         <span style={s.identity}>
           <EmployeeNameWithLevel
-            name={`${employee.name}${employeeAge === null ? "" : ` (${employeeAge})`}`}
+            name={employee.name}
+            marked={nameMarked}
+            suffix={employeeAge === null ? "" : ` (${employeeAge})`}
             levelInfo={employee.levelInfo}
             lang={lang}
             nameStyle={s.name}

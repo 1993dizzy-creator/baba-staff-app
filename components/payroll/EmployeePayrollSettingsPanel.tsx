@@ -494,6 +494,7 @@ export default function EmployeePayrollSettingsPanel({
           <div style={s.summaryIdentity}>
             <EmployeeNameWithLevel
               name={nameLabels?.get(selected.id) ?? selected.name ?? selected.username}
+              marked={nameLabels?.has(selected.id)}
               levelInfo={selected.levelInfo}
               lang={lang}
               showDisabledBadge

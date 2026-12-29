@@ -8,6 +8,7 @@ import PartnerSettingsPanel from "@/components/partners/PartnerSettingsPanel";
 import { WorkBanner } from "@/components/work-banner/WorkBanner";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
 import { getBusinessDate } from "@/lib/common/business-time";
+import EmployeeName from "@/components/employee/EmployeeName";
 import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { isAdmin } from "@/lib/supabase/auth";
 import { useLanguage } from "@/lib/language-context";
@@ -153,7 +154,7 @@ function LedgerSettingsContent() {
     <label className={styles.editorField}><span>{owners?.participants.length ? copy.participantChangeMonth : copy.participantStartMonth}</span><input className={styles.input} type="month" value={participantEffectiveMonth} onChange={event => setParticipantEffectiveMonth(event.target.value)} /></label>
     {!owners?.participants.length ? <p className={styles.mutedHelp}>{copy.participantStartHelp}</p> : null}
     <div className={styles.editorLabelRow}><span>{copy.selectInvestors}</span><small>{copy.selectedOfThree(selectedUsers.length)}</small></div>
-    <div className={styles.ownerChoiceGrid}>{owners?.users.map(user => { const selected = selectedUsers.includes(String(user.id)); return <label className={`${styles.ownerChip} ${selected ? styles.ownerChipActive : ""}`} key={user.id}><input className={styles.visuallyHidden} type="checkbox" checked={selected} onChange={event => setSelectedUsers(event.target.checked ? [...selectedUsers, String(user.id)] : selectedUsers.filter(id => id !== String(user.id)))} /><span aria-hidden>{selected ? "✓" : ""}</span><span>{ownerUserName(user.id)}</span></label>; })}</div>
+    <div className={styles.ownerChoiceGrid}>{owners?.users.map(user => { const selected = selectedUsers.includes(String(user.id)); return <label className={`${styles.ownerChip} ${selected ? styles.ownerChipActive : ""}`} key={user.id}><input className={styles.visuallyHidden} type="checkbox" checked={selected} onChange={event => setSelectedUsers(event.target.checked ? [...selectedUsers, String(user.id)] : selectedUsers.filter(id => id !== String(user.id)))} /><span aria-hidden>{selected ? "✓" : ""}</span><span><EmployeeName name={ownerUserName(user.id)} marked={ownerLabels.has(user.id)} /></span></label>; })}</div>
     <button className={`${styles.primary} ${styles.ownerAction}`} disabled={working || selectedUsers.length !== 3 || !participantEffectiveMonth} onClick={() => void mutate("/api/admin/ledger/owners", { action: "participants", effectiveMonth: `${participantEffectiveMonth}-01`, rows: selectedUsers.map((userId, index) => ({ userId: Number(userId), isEligible: true, sortOrder: index + 1 })) })}>{copy.saveParticipants}</button>
   </div>;
   return <Container noPaddingTop><main className={styles.page}>
@@ -188,7 +189,7 @@ function LedgerSettingsContent() {
             </div>
             {policyEditorOpen && owners.participants.length ? <div id="owner-policy-editor" className={styles.settingEditor}>
             <label className={styles.editorField}><span>{copy.applyMonth}</span><input className={styles.input} type="month" value={policyEffectiveMonth} onChange={event => setPolicyEffectiveMonth(event.target.value)} /></label>
-            <div className={styles.ownerRateList}>{owners.participants.map(row => <label className={styles.ownerRateRow} key={row.id}><span>{ownerUserName(row.user_id)}</span><span className={styles.rateInput}><input className={styles.input} inputMode="decimal" value={rates[row.id] ?? ""} onChange={event => setRates({ ...rates, [row.id]: event.target.value })} /><span>%</span></span></label>)}</div>
+            <div className={styles.ownerRateList}>{owners.participants.map(row => <label className={styles.ownerRateRow} key={row.id}><span><EmployeeName name={ownerUserName(row.user_id)} marked={ownerLabels.has(row.user_id)} /></span><span className={styles.rateInput}><input className={styles.input} inputMode="decimal" value={rates[row.id] ?? ""} onChange={event => setRates({ ...rates, [row.id]: event.target.value })} /><span>%</span></span></label>)}</div>
             <div className={styles.rateTotal}><span>{copy.profitShareTotal}</span><strong className={ownerRateTotalValid ? undefined : styles.rateTotalInvalid}>{copy.rateTotalOf(percentFormat.format(ownerRateTotal))}</strong></div>
             {!ownerRateTotalValid ? <p className={styles.rateTotalHint} role="status">{copy.rateMustBe100}</p> : null}
             <p className={styles.mutedHelp}>{copy.profitShareHelp}</p>

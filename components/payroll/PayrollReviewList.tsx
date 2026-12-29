@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import EmployeeName from "@/components/employee/EmployeeName";
 import type { CSSProperties, ReactNode } from "react";
 
-export type PayrollReviewRow = { userId: number; name: string; lines: { key: string; label: string; href: string | null; onOpen?: () => void; dialog?: boolean; disabled?: boolean;
+export type PayrollReviewRow = { userId: number; name: string; /** See EmployeeName. */ nameMarked?: boolean; lines: { key: string; label: string; href: string | null; onOpen?: () => void; dialog?: boolean; disabled?: boolean;
   /** Lines shown instead of the label, and what stands beside the row as a target of its own. */ shown?: readonly string[]; aside?: ReactNode }[] };
 type Line = PayrollReviewRow["lines"][number];
 
@@ -24,10 +25,10 @@ const Reason = ({ line }: { line: Line }) => (line.shown ?? [line.label]).map(te
 export function PayrollReviewList({ rows, children }: { rows: readonly PayrollReviewRow[]; children?: ReactNode }) {
   return <ul data-work-detail="list" style={styles.list}>
     {children}
-    {rows.map(({ userId, name, lines }) => <li key={userId} data-work-detail="item" data-review-user={userId} style={styles.row}>
+    {rows.map(({ userId, name, nameMarked, lines }) => <li key={userId} data-work-detail="item" data-review-user={userId} style={styles.row}>
       {lines.length === 1
-        ? <Move line={lines[0]} name={name}><strong style={styles.name}>{name}</strong><Reason line={lines[0]} /></Move>
-        : <><strong style={styles.name}>{name}</strong>
+        ? <Move line={lines[0]} name={name}><strong style={styles.name}><EmployeeName name={name} marked={nameMarked} /></strong><Reason line={lines[0]} /></Move>
+        : <><strong style={styles.name}><EmployeeName name={name} marked={nameMarked} /></strong>
           <ul style={styles.reasons}>{lines.map(line => <li key={line.key}><Move line={line} name={name}><Reason line={line} /></Move></li>)}</ul></>}
     </li>)}
   </ul>;

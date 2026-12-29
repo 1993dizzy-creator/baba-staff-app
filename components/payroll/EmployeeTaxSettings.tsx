@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import type { PayrollTaxBurdenMode, PayrollTaxInsuranceDeductionMode, PayrollTaxMode, PayrollTaxSettingVersion } from "@/lib/payroll/tax";
+import EmployeeName from "@/components/employee/EmployeeName";
 import EmployeeSettingCard from "@/components/payroll/EmployeeSettingCard";
 import { BenefitChoice, BenefitField, BenefitModalActions, BenefitStatusLine, m } from "@/components/payroll/BenefitModalParts";
 import StandardTaxFields from "@/components/payroll/StandardTaxFields";
@@ -272,7 +273,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, displayName,
       <button type="button" style={s.secondary} onClick={() => { resetForm(current); setFormOpen(true); }}>{vi ? "Thay đổi cài đặt TNCN" : "TNCN 설정 변경"}</button>
     </div>
     {current ? <div style={s.current}>
-      <Summary label={vi ? "Nhân viên" : "직원"} value={displayName ?? employeeName} />
+      <Summary label={vi ? "Nhân viên" : "직원"} value={<EmployeeName name={displayName ?? employeeName} marked={Boolean(displayName)} />} />
       <Summary label={vi ? "Chế độ" : "적용 방식"} value={modeLabel} />
       <Summary label={vi ? "Tên kế toán/TNCN" : "회계/TNCN 명의"} value={current.accountingName ?? "—"} />
       <Summary label={vi ? "Người phụ thuộc" : "부양가족"} value={String(current.dependentCount)} />
@@ -298,7 +299,7 @@ export default function EmployeeTaxSettings({ userId, employeeName, displayName,
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) { return <label style={s.field}><span>{label}</span>{children}</label>; }
-function Summary({ label, value }: { label: string; value: string }) { return <div style={s.summary}><span>{label}</span><b>{value}</b></div>; }
+function Summary({ label, value }: { label: string; value: ReactNode }) { return <div style={s.summary}><span>{label}</span><b>{value}</b></div>; }
 
 const s = {
   card:{padding:13,border:"1px solid #e5e7eb",borderRadius:14,background:"#fff",display:"grid",gap:9,minWidth:0},head:{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8,flexWrap:"wrap"},title:{margin:0,fontSize:15,fontWeight:900},help:{margin:"3px 0 0",color:"#6b7280",fontSize:12,lineHeight:1.4},current:{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(130px, 1fr))",gap:6,padding:"8px 9px",borderRadius:9,background:"#f8fafc",fontSize:12},summary:{display:"grid",gap:3,minWidth:0},empty:{margin:0,padding:"10px 11px",border:"1px dashed #d1d5db",borderRadius:10,color:"#9a3412",fontSize:12},form:{display:"grid",gap:8,paddingTop:8,borderTop:"1px solid #e5e7eb"},field:{display:"grid",gap:5,fontSize:13,fontWeight:700},input:{width:"100%",minHeight:40,padding:8,border:"1px solid #d1d5db",borderRadius:9},textarea:{width:"100%",minHeight:72,padding:8,border:"1px solid #d1d5db",borderRadius:9,resize:"vertical"},actions:{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8},primary:{minHeight:38,padding:"7px 10px",border:0,borderRadius:9,background:"#111827",color:"#fff",fontSize:13,fontWeight:800},secondary:{minHeight:36,padding:"7px 10px",border:"1px solid #d1d5db",borderRadius:9,background:"#fff",color:"#111827",fontSize:13,fontWeight:800},error:{margin:0,padding:"8px 9px",borderRadius:9,background:"#fef2f2",color:"#b91c1c",fontSize:12},details:{paddingTop:8,borderTop:"1px solid #e5e7eb",fontSize:12},history:{display:"grid",gap:3,padding:"8px 9px",marginTop:5,border:"1px solid #e5e7eb",borderRadius:9,fontSize:12},

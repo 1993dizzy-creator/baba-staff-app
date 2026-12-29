@@ -1082,7 +1082,7 @@ function AttendanceLeaveCalendar() {
                         >
                           {meta.emoji}
                         </span>
-                        <EmployeeNameWithLevel name={`${index + 1}. ${displayNames[normalizeId(user.id)] ?? user.name}`} levelInfo={user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                        <EmployeeNameWithLevel name={`${index + 1}. ${displayNames[normalizeId(user.id)] ?? user.name}`} marked={Boolean(displayNames[normalizeId(user.id)])} levelInfo={user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                         <span style={userMetaStyle}><AttendancePerfectScoreBadge eligible={perfectSummary.get(Number(user.id))?.attendanceBonusEligible===true} show={perfectSummary.get(Number(user.id))?.perfectAttendanceCurrent===true} vi={lang==="vi"}/></span>
                       </div>
 
@@ -1203,7 +1203,7 @@ function AttendanceLeaveCalendar() {
 
                   {group.items.map((item) => (
                     <div key={item.user.id} style={summaryRowStyle}>
-                      <EmployeeNameWithLevel name={displayNames[normalizeId(item.user.id)] ?? item.user.name} levelInfo={item.user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
+                      <EmployeeNameWithLevel name={displayNames[normalizeId(item.user.id)] ?? item.user.name} marked={Boolean(displayNames[normalizeId(item.user.id)])} levelInfo={item.user.levelInfo} lang={lang} nameStyle={userNameStyle} showDisabledBadge />
                       <span style={userMetaStyle}>
                         <AttendancePerfectScoreBadge eligible={perfectSummary.get(Number(item.user.id))?.attendanceBonusEligible===true} show={perfectSummary.get(Number(item.user.id))?.perfectAttendanceCurrent===true} vi={lang==="vi"}/>
                       </span>

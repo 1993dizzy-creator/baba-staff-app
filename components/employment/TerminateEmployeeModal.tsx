@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type CSSProperties } from "react";
+import EmployeeName from "@/components/employee/EmployeeName";
 import PayrollModal from "@/components/payroll/PayrollModal";
 import { isDateKey } from "@/lib/employment/eligibility";
 import { ui } from "@/lib/styles/ui";
@@ -22,8 +23,8 @@ const text = {
   },
 };
 
-export default function TerminateEmployeeModal({ name, hireDate, initialDate, today, isSaving, error, lang, onClose, onConfirm }: {
-  name: string; hireDate: string | null; initialDate: string; today: string; isSaving: boolean; error: string;
+export default function TerminateEmployeeModal({ name, nameMarked, hireDate, initialDate, today, isSaving, error, lang, onClose, onConfirm }: {
+  name: string; nameMarked: boolean; hireDate: string | null; initialDate: string; today: string; isSaving: boolean; error: string;
   lang: "ko" | "vi"; onClose: () => void; onConfirm: (date: string, reason: string) => void;
 }) {
   const t = text[lang];
@@ -42,7 +43,7 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
       </div>
     )}>
       <div style={styles.body}>
-      <div style={styles.row}><span style={styles.label}>{t.employee}</span><strong style={styles.name}>{name}</strong></div>
+      <div style={styles.row}><span style={styles.label}>{t.employee}</span><strong style={styles.name}><EmployeeName name={name} marked={nameMarked} /></strong></div>
       <label style={styles.row}>
         <span style={styles.label}>{t.lastDay}</span>
         <input type="date" value={date} min={hireDate ?? undefined} max={today} disabled={isSaving} onChange={(event) => { setDate(event.target.value); setConfirmed(false); }} style={{ ...styles.input, ...styles.date }} />

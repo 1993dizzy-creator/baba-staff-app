@@ -29,9 +29,11 @@ type Text = {
   viewAllLogs: string;
 };
 
-export default function BarZoneDetail({ zone, data, lang, text, canEdit, onEdit, editButtonRef, recentLogsRefreshKey }: {
+export default function BarZoneDetail({ zone, data, assigneeMarked, lang, text, canEdit, onEdit, editButtonRef, recentLogsRefreshKey }: {
   zone: BarZoneDefinition | null;
   data: BarZoneRecord | null;
+  /** See EmployeeName. */
+  assigneeMarked?: boolean;
   lang: "ko" | "vi";
   text: Text;
   canEdit: boolean;
@@ -108,7 +110,7 @@ export default function BarZoneDetail({ zone, data, lang, text, canEdit, onEdit,
           {data?.assignee ? (
             <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, color: "#374151", fontSize: 13, lineHeight: 1.4 }}>
               <span style={{ color: "#6b7280", fontSize: 11, fontWeight: 700 }}>{text.assignee}</span>
-              <EmployeeNameWithLevel name={data.assignee.name} levelInfo={data.assignee.levelInfo} lang={lang} nameStyle={{ fontWeight: 700 }} />
+              <EmployeeNameWithLevel name={data.assignee.name} marked={assigneeMarked} levelInfo={data.assignee.levelInfo} lang={lang} nameStyle={{ fontWeight: 700 }} />
               {!data.assignee.isActive ? <span style={{ padding: "3px 7px", borderRadius: 999, background: "#fee2e2", color: "#991b1b", fontSize: 10, fontWeight: 700 }}>{text.inactiveEmployee}</span> : null}
             </div>
           ) : null}

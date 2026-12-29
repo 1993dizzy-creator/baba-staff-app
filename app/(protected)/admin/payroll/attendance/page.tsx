@@ -15,6 +15,7 @@ import { getPartMeta, getPartKey } from "@/lib/common/parts";
 import { getEmployeeRoleLabel, getEmployeeRoleRank } from "@/lib/common/roles";
 import { attendanceFetch } from "@/lib/auth/client-session";
 import { LEAVE_WORK_CHANGED } from "@/lib/attendance/leave-state";
+import EmployeeName from "@/components/employee/EmployeeName";
 import EmployeeNameWithLevel from "@/components/employee/EmployeeNameWithLevel";
 import type { EmployeeLevelInfo } from "@/lib/employee-level/types";
 import { getNextLevelSchedule } from "@/lib/employee-level/next-level-schedule";
@@ -168,13 +169,7 @@ function getUnresolvedDisplayName(
         return t.orphanRecordLabel.replace("{id}", String(record.user_id));
     }
 
-    const baseName = displayName || record.user.name || record.user.username || `#${record.user_id}`;
-
-    if (record.user.is_active === false) {
-        return `${baseName} · ${t.inactiveUserSuffix}`;
-    }
-
-    return baseName;
+    return displayName || record.user.name || record.user.username || `#${record.user_id}`;
 }
 
 function formatElapsedSince(
@@ -615,7 +610,7 @@ function AttendanceOverview() {
                         {earlyLeaveReviewRecords.map(record => <div key={record.id} style={unresolvedItemStyle}>
                             <div style={unresolvedItemTopRowStyle}>
                                 <div style={earlyLeaveNameScheduleStyle}>
-                                    <span style={unresolvedItemNameStyle}>{displayNames[record.user_id] || record.user?.name || record.user?.username || `#${record.user_id}`}</span>
+                                    <span style={unresolvedItemNameStyle}><EmployeeName name={displayNames[record.user_id] || record.user?.name || record.user?.username || `#${record.user_id}`} marked={Boolean(displayNames[record.user_id])} /></span>
                                     <span style={unresolvedItemMetaStyle}>
                                         · {record.effectiveScheduleStart && record.effectiveScheduleEnd ? `${record.effectiveScheduleStart}~${record.effectiveScheduleEnd}` : "-"}
                                     </span>
@@ -668,7 +663,8 @@ function AttendanceOverview() {
                                                     color: isOrphan || isInactive ? "#9ca3af" : unresolvedItemNameStyle.color,
                                                 }}
                                             >
-                                                {getUnresolvedDisplayName(record, displayNames[record.user_id], t)}
+                                                <EmployeeName name={getUnresolvedDisplayName(record, displayNames[record.user_id], t)} marked={Boolean(record.user && displayNames[record.user_id])} />
+                                                {record.user?.is_active === false && ` · ${t.inactiveUserSuffix}`}
                                             </span>
                                             <time style={unresolvedItemDateStyle} dateTime={record.work_date}>{record.work_date}</time>
                                         </div>
@@ -806,7 +802,7 @@ function AttendanceOverview() {
                                                 aria-expanded={isExpanded}
                                             >
                                                 <div style={staffLeftStyle}>
-                                                    <EmployeeNameWithLevel name={`${displayNames[user.id] ?? user.name}${age ? ` (${age})` : ""}`} levelInfo={user.levelInfo} lang={lang} nameStyle={staffNameStyle} showDisabledBadge />
+                                                    <EmployeeNameWithLevel name={displayNames[user.id] ?? user.name} marked={Boolean(displayNames[user.id])} suffix={age ? ` (${age})` : ""} levelInfo={user.levelInfo} lang={lang} nameStyle={staffNameStyle} showDisabledBadge />
                                                     <AttendanceBonusProgressBadge eligible={perfectSummary.get(user.id)?.attendanceBonusEligible===true} perfectAttendanceCurrent={perfectSummary.get(user.id)?.perfectAttendanceCurrent===true} vi={lang==="vi"}/>
                                                     <span style={staffSeparatorStyle}>·</span>
                                                     <span style={staffMetaStyle}>

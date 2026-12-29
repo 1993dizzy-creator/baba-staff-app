@@ -34,9 +34,10 @@ function renderCards(extra = {}) {
     assert.ok(declarationStart >= 0, name);
     return page.slice(declarationStart, declarationEnd);
   }).join("\n");
+  const { default: EmployeeName } = evaluate(readFileSync("components/employee/EmployeeName.tsx", "utf8"), {});
   return evaluate(`${styles}\nexport const cards = (${expression});`, {
     earlyLeaveReviewRecords: records, processingRecordId: null, lang: "ko", c: { minute: "분" }, t: attendanceText.ko,
-    displayNames: new Map(), formatVietnamTime, handleResolveEarlyLeave: () => {}, goDetailForDate: () => {}, ...extra,
+    EmployeeName, displayNames: new Map(), formatVietnamTime, handleResolveEarlyLeave: () => {}, goDetailForDate: () => {}, ...extra,
   }).cards;
 }
 function buttons(element) {

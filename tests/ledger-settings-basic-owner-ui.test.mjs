@@ -93,7 +93,7 @@ test('D: 사장 정산 keeps the 4 KPIs and replaces nested accordions with view
   // 이익 배분 비율: summary/미설정, [설정|변경], per-person % inputs, thin total row, save only at exactly 100%.
   assert.match(owner, /<strong>\{policySummary \?\? copy\.notSet\}<\/strong>/);
   assert.match(owner, /\{policyEditorOpen \? copy\.close : owners\.policy \? copy\.change : copy\.setup\}/);
-  assert.match(owner, /owners\.participants\.map\(row => <label className=\{styles\.ownerRateRow\} key=\{row\.id\}><span>\{ownerUserName\(row\.user_id\)\}<\/span><span className=\{styles\.rateInput\}><input/);
+  assert.match(owner, /owners\.participants\.map\(row => <label className=\{styles\.ownerRateRow\} key=\{row\.id\}><span><EmployeeName name=\{ownerUserName\(row\.user_id\)\} marked=\{ownerLabels\.has\(row\.user_id\)\} \/><\/span><span className=\{styles\.rateInput\}><input/);
   assert.match(owner, /copy\.rateTotalOf\(percentFormat\.format\(ownerRateTotal\)\)/);
   assert.match(owner, /disabled=\{working \|\| !policyEffectiveMonth \|\| !ownerRateTotalValid\}/);
   assert.match(owner, /lines: owners\.participants\.map\(row => \(\{ participantId: row\.id, rate: toRate\(rates\[row\.id\] \?\? "0"\) \}\)\), note: "Owner settlement policy"/);

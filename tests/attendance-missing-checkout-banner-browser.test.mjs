@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { attendanceStubs, maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
+import { assertNameMarks, attendanceStubs, maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
 import { attendanceText } from '../lib/text/attendance.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
@@ -138,7 +138,7 @@ test('same-named employees keep one label in the list and in the review of someo
   const users = [row(30, 'giang'), row(33, 'giang'), row(41, 'An'), row(51, long), row(52, long), row(61, 'Tú'), row(70, 'Nhon')];
   const displayNames = { 30: 'giang (Nguyễn)', 33: 'giang (Hà)', 41: 'An (Lê Văn An)', 42: 'An (Lê Thị An)', 51: `${long} (Nguyễn)`, 52: `${long} (Trần)`, 61: 'Tú (#61)' };
   try {
-    mkdirSync('.local/employee-display-ux/shots', { recursive: true });
+    mkdirSync('.local/employee-display-ux-fix02/shots', { recursive: true });
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       await page.setViewportSize({ width, height: 900 }); await page.reload();
       await page.evaluate((lang) => { localStorage.setItem('baba_user', JSON.stringify({ id: 9, role: 'owner' })); window.qa.lang = lang; window.qa.query = 'month=2026-12'; window.fetch = window.qa.fetch; window.mount(); }, lang);
@@ -147,12 +147,13 @@ test('same-named employees keep one label in the list and in the review of someo
       await answer(page, '/api/attendance/records', { ok: true, records: [] });
       const banner = page.locator('[data-work-banner="pending"]'); await banner.locator('button[aria-expanded=false]').click();
       await banner.getByText('giang (Nguyễn)', { exact: true }).waitFor(); assert.match(await banner.innerText(), /An \(Lê Thị An\) · /);
+      await assertNameMarks(page, Object.values(displayNames), `${lang} ${width}`); // never the age of an ordinary name
       const list = await page.locator('#root').innerText();
       for (const { id, name } of users) assert.match(list, new RegExp(`${(displayNames[id] ?? name).replace(/[()]/g, '\\$&')} \\(\\d+\\)`), `${lang} ${width}: the label, then the age`);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${lang} ${width}`);
       assert.equal(await page.evaluate(() => [...document.querySelectorAll('button[aria-expanded] span')].some((n) => /\(\d+\)$/.test(n.textContent) && n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).display !== 'inline')), false, 'no label is cut');
       assert.equal(await page.evaluate(() => window.qa.requests.length), 3, 'the same three reads');
-      await page.screenshot({ path: `.local/employee-display-ux/shots/attendance-list-${lang}-${width}.png`, fullPage: true });
+      await page.screenshot({ path: `.local/employee-display-ux-fix02/shots/attendance-list-${lang}-${width}.png`, fullPage: true });
     }
   } finally { await fixture.close(); }
 });

@@ -182,11 +182,11 @@ test('recovery sheet uses current capacity and has no month selector',()=>{
   const h=React.createElement;
   const jsx=require('react/jsx-runtime');
   const tracked={...jsx,...Object.fromEntries(['jsx','jsxs'].map(name=>[name,(type,props,...rest)=>{elements.push({type,props});return jsx[name](type,props,...rest)}]))};
-  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'@/lib/common/employee-display-name':require('../lib/common/employee-display-name.ts'),'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
+  const pageModule=load('app/(protected)/admin/ledger/owners/page.tsx',{react,'@/components/employee/EmployeeName':load('components/employee/EmployeeName.tsx',{'react/jsx-runtime':jsx},true),'@/lib/common/employee-display-name':require('../lib/common/employee-display-name.ts'),'react/jsx-runtime':tracked,'next/link':{default:({children,...props})=>h('a',props,children)},'@/components/Container':{default:({children})=>h('div',null,children)},'@/components/bar/keeping/KeepingUi':{BarSheet:({children,title,footer})=>h('section',{'aria-label':title},children,footer)},'@/lib/common/business-time':{getBusinessDate:()=> '2026-09-16'},'@/lib/ledger/owner-recovery-core':require('../lib/ledger/owner-recovery-core.ts'),'./owners.module.css':{default:new Proxy({},{get:(_,key)=>key})}},true);
   const html=renderToStaticMarkup(h(pageModule.default));
   assert.match(html,/총 투자금[^<]*<\/span><strong>100 ₫/);
   assert.match(html,/회수 가능 최대[^<]*<\/span><strong>50 ₫/);
   assert.doesNotMatch(html,/정산 기준 마감월/);
-  assert.ok(html.includes('giang (#30)')&&html.includes('giang (#33)')&&!html.includes('Cho (#'),'same-named owners by ID');
+  assert.ok([30,33].every(id=>new RegExp(`giang <span style="font-size:0.78em;font-weight:500">\\(#${id}\\)</span>`).test(html))&&/<span>Cho<\/span>/.test(html),'same-named owners by ID');
   assert.ok(!elements.some(item=>item.type==='select'&&item.props.value==='2026-08'));
 });

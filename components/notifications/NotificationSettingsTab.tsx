@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import ChevronIcon from "@/components/ChevronIcon";
+import EmployeeName from "@/components/employee/EmployeeName";
 import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { getPartMeta } from "@/lib/common/parts";
@@ -76,9 +77,10 @@ const toDraft = (type: NotificationTypePolicy, scopes: NotificationPushScopes): 
   baseRevision: type.revision,
 });
 /** The settings payload has no full names, so same-named people are told apart by ID. Saving sends user IDs only. */
-const withStaffLabels = (staff: NotificationStaff[]) => {
+type LabelledStaff = NotificationStaff & { nameMarked: boolean };
+const withStaffLabels = (staff: NotificationStaff[]): LabelledStaff[] => {
   const labels = sameNameLabels(staff);
-  return staff.map((member) => ({ ...member, name: labels.get(member.id) ?? member.name }));
+  return staff.map((member) => ({ ...member, name: labels.get(member.id) ?? member.name, nameMarked: labels.has(member.id) }));
 };
 const ruleKey = (draft: Draft) => JSON.stringify([
   draft.enabled, draft.inAppEnabled, draft.pushEnabled ?? null,
@@ -110,7 +112,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
   const t = notificationSettingsText[lang];
   const [state, setState] = useState<LoadState>("loading");
   const [types, setTypes] = useState<NotificationTypePolicy[]>([]);
-  const [staff, setStaff] = useState<NotificationStaff[]>([]);
+  const [staff, setStaff] = useState<LabelledStaff[]>([]);
   const [audit, setAudit] = useState<NotificationPolicyAudit[]>([]);
   const [saved, setSaved] = useState<Record<string, Draft>>({});
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -675,7 +677,7 @@ function AccountNotificationSettings({ lang, accountScope }: { lang: Lang; accou
                                   userIds: d.userIds.includes(member.id) ? d.userIds.filter((id) => id !== member.id) : [...d.userIds, member.id],
                                 }))}
                               />
-                              <span style={styles.personName}>{member.name}</span>
+                              <span style={styles.personName}><EmployeeName name={member.name} marked={member.nameMarked} /></span>
                               <span style={styles.personMeta}>
                                 {inCeiling ? `${roleLabel(member.role ?? "")} · ${partLabel(member.part)}` : t.noAccess}
                               </span>

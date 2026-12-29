@@ -647,7 +647,7 @@ export default function AttendanceStaffPage() {
                         style={staffSummaryButtonStyle}
                       >
                         <div style={staffLeftStyle}>
-                          <EmployeeNameWithLevel name={displayNames[user.id] ?? user.name} levelInfo={user.levelInfo} lang={lang} style={staffNameContainerStyle} nameStyle={staffNameStyle} showDisabledBadge />
+                          <EmployeeNameWithLevel name={displayNames[user.id] ?? user.name} marked={Boolean(displayNames[user.id])} levelInfo={user.levelInfo} lang={lang} style={staffNameContainerStyle} nameStyle={staffNameStyle} showDisabledBadge />
                           <span style={staffRoleStyle} title={user.role ? getEmployeeRoleLabel(user.role, lang) : user.username}>
                             {user.role ? getEmployeeRoleLabel(user.role, lang) : user.username}
                           </span>
@@ -828,7 +828,7 @@ export default function AttendanceStaffPage() {
         <div style={modalOverlayStyle}>
           <div style={modalBoxStyle}>
             <div style={modalTitleStyle}>
-              <EmployeeNameWithLevel name={displayNames[manualModal.user.id] ?? manualModal.user.name} levelInfo={manualModal.user.levelInfo} lang={lang} nameStyle={modalTitleStyle} showDisabledBadge />{" "}
+              <EmployeeNameWithLevel name={displayNames[manualModal.user.id] ?? manualModal.user.name} marked={Boolean(displayNames[manualModal.user.id])} levelInfo={manualModal.user.levelInfo} lang={lang} nameStyle={modalTitleStyle} showDisabledBadge />{" "}
               {manualModal.type === "check_in"
                 ? t.checkInProcess
                 : manualModal.type === "check_out"

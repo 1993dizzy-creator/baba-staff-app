@@ -6,6 +6,7 @@
 //   → 차콜 탭(지급내역 / 차액 검토 / 감사 이력) → 행 펼침(핵심) → 상세 보기 → 고급 감사자료 → 원본 JSON
 import { useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import PayrollModal from "@/components/payroll/PayrollModal";
+import EmployeeName from "@/components/employee/EmployeeName";
 import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getEmployeeRoleLabel } from "@/lib/common/roles";
 import { formatVnd } from "@/lib/payroll/payroll-page-money";
@@ -204,7 +205,7 @@ function PaymentsPanel({ledger,labels,month,outflows,counts,lang}:{ledger:Payrol
           <span style={styles.partName}>{partLabel(lang,group.part)} · {narrowed?`${rows.length}/${group.count}`:group.count}{vi?" người":"명"}{group.unpaidCount>0?<small style={styles.partUnpaid}>{vi?` · chưa trả ${group.unpaidCount}`:` · 미지급 ${group.unpaidCount}`}</small>:null}</span>
           <span style={styles.partTotal}><b data-testid="run-ledger-part-total">{formatVnd(group.paidTotal)}</b><span aria-hidden="true" style={styles.chevron}>{open?"▴":"▾"}</span></span>
         </button>
-        {open&&<ul id={listId} style={styles.partRows}>{rows.map(employee=><EmployeeRow key={employee.id} employee={employee} name={shownName(employee,labels)} splitCount={outflows.linesByPayment.get(employee.id)?.length??0} mismatched={mismatched.has(employee.id)} onOpen={()=>setSelectedId(employee.id)} lang={lang}/>)}</ul>}
+        {open&&<ul id={listId} style={styles.partRows}>{rows.map(employee=><EmployeeRow key={employee.id} employee={employee} name={shownName(employee,labels)} nameMarked={labels.has(Number(employee.user_id))} splitCount={outflows.linesByPayment.get(employee.id)?.length??0} mismatched={mismatched.has(employee.id)} onOpen={()=>setSelectedId(employee.id)} lang={lang}/>)}</ul>}
       </section>})}</div>}
     {selected&&<EmployeeSheet employee={selected} name={shownName(selected,labels)} month={month} lines={outflows.linesByPayment.get(selected.id)??[]} mismatched={mismatched.has(selected.id)} accounts={ledger.fundAccounts} mealAllowanceEligible={mealAllowanceEligibleSet.has(selected.user_id)} onClose={()=>setSelectedId(null)} lang={lang}/>}
   </>;
@@ -212,14 +213,14 @@ function PaymentsPanel({ledger,labels,month,outflows,counts,lang}:{ledger:Payrol
 
 // 직원 행(한 줄 기본): 이름(+매니저·리더만 보조 표기) · 실지급액. 미지급은 상태로 표시(0원처럼 보이지 않게).
 // 둘째 줄은 예외만: 1,000₫ 이상 차액, 분할 지급, 분할 불일치. 소액 반올림 차액은 목록에서 숨긴다(차액 검토·상세에는 그대로).
-function EmployeeRow({employee,name,splitCount,mismatched,onOpen,lang}:{employee:PayrollRunEmployee;name:string;splitCount:number;mismatched:boolean;onOpen:()=>void;lang:Lang}){
+function EmployeeRow({employee,name,nameMarked,splitCount,mismatched,onOpen,lang}:{employee:PayrollRunEmployee;name:string;nameMarked:boolean;splitCount:number;mismatched:boolean;onOpen:()=>void;lang:Lang}){
   const vi=lang==="vi";const paid=employee.payment_status==="paid";const difference=Number(employee.difference_amount??0);
   const role=responsibleRoleOf(employee.position_snapshot);
   const showDifference=paid&&showsDifferenceBadgeInList(difference);
   const split=splitCount>1;const flags=showDifference||split||mismatched;
   return <li style={styles.rowItem} data-testid="run-ledger-employee">
     <button type="button" style={styles.rowButton} aria-haspopup="dialog" onClick={onOpen}>
-      <span style={styles.rowLine}><span style={styles.nameWrap}><b style={styles.name}>{name}</b>{role?<small style={styles.roleTag}>{getEmployeeRoleLabel(role,lang)}</small>:null}</span><span style={styles.rowEnd}>{paid?<b style={styles.rowAmount}>{formatVnd(employee.actual_paid_amount??0)}</b>:<span style={styles.unpaid}>{vi?"Chưa trả":"미지급"}</span>}<span aria-hidden="true" style={styles.chevron}>›</span></span></span>
+      <span style={styles.rowLine}><span style={styles.nameWrap}><b style={styles.name}><EmployeeName name={name} marked={nameMarked}/></b>{role?<small style={styles.roleTag}>{getEmployeeRoleLabel(role,lang)}</small>:null}</span><span style={styles.rowEnd}>{paid?<b style={styles.rowAmount}>{formatVnd(employee.actual_paid_amount??0)}</b>:<span style={styles.unpaid}>{vi?"Chưa trả":"미지급"}</span>}<span aria-hidden="true" style={styles.chevron}>›</span></span></span>
       {flags&&<span style={styles.rowFlags} data-testid="run-ledger-employee-flags">{showDifference?<span style={styles.rowDifference}>{vi?"Chênh lệch ":"차액 "}{signedVnd(difference)}</span>:null}{split?<span style={styles.splitBadge}>{vi?`Chia ${splitCount} khoản`:`분할 ${splitCount}건`}</span>:null}{mismatched?<span style={styles.alertChip}>!</span>:null}</span>}
     </button>
   </li>;
@@ -288,7 +289,7 @@ function DifferencePanel({rows,labels,storedDifferenceTotal,vi}:{rows:Difference
     {digest.commonLead&&<p style={styles.commonLead} data-testid="run-ledger-common-reason"><b>{vi?"Lý do chung: ":"공통 사유: "}</b>{digest.commonLead}</p>}
     <ul style={styles.rows}>{sorted.map((row,index)=>{const open=openId===row.employee.id;const panelId=`payroll-ledger-difference-${row.employee.id}`;const note=digest.notes[index];const minor=isMinorDifference(row.differenceAmount);return <li key={row.employee.id} style={styles.rowItem} data-testid="run-ledger-difference">
       <button type="button" style={styles.rowButton} aria-expanded={open} aria-controls={panelId} onClick={()=>setOpenId(current=>current===row.employee.id?null:row.employee.id)}>
-        <span style={styles.rowLine}><b style={styles.name}>{shownName(row.employee,labels)}</b><b style={minor?{...styles.differenceValue,...styles.minorValue}:styles.differenceValue} data-minor={minor?"true":"false"}>{signedVnd(row.differenceAmount)}</b></span>
+        <span style={styles.rowLine}><b style={styles.name}><EmployeeName name={shownName(row.employee,labels)} marked={labels.has(Number(row.employee.user_id))}/></b><b style={minor?{...styles.differenceValue,...styles.minorValue}:styles.differenceValue} data-minor={minor?"true":"false"}>{signedVnd(row.differenceAmount)}</b></span>
         <span style={styles.rowLine}><small style={styles.meta}>{row.calculatedAmount===null?"—":formatVnd(row.calculatedAmount)} → {row.actualAmount===null?"—":formatVnd(row.actualAmount)}</small><span aria-hidden="true" style={styles.chevron}>{open?"▴":"▾"}</span></span>
         {row.reason===null?<small style={styles.missingReason}>{vi?"Chưa ghi lý do":"사유 미기록"}</small>:note?<small style={styles.noteClamp}>{note}</small>:null}
       </button>
@@ -303,7 +304,7 @@ function AuditPanel({audit,labels,vi,lang}:{audit:PayrollAuditEntry[];labels:Nam
   const[openId,setOpenId]=useState<number|null>(null);
   if(audit.length===0)return <p style={styles.stateBox}>{vi?"Không có lịch sử kiểm toán.":"감사 이력이 없습니다."}</p>;
   return <ul style={styles.rows}>{audit.map(entry=>{const name=labels.get(payrollAuditEmployeeId(entry)??0)??payrollAuditEmployeeName(entry);const open=openId===entry.id;const panelId=`payroll-ledger-audit-${entry.id}`;
-    const head:ReactNode=<><span style={styles.rowLine}><b style={styles.name}>{payrollAuditLabel(entry.action,vi)}{name?` · ${name}`:""}</b><span aria-hidden="true" style={styles.chevron}>{open?"▴":"▾"}</span></span><small style={styles.meta}>{vi?"APP ghi nhận ":"APP 기록 "}{formatAppRecordedAt(entry.created_at,lang)}</small></>;
+    const head:ReactNode=<><span style={styles.rowLine}><b style={styles.name}>{payrollAuditLabel(entry.action,vi)}{name?<> · <EmployeeName name={name} marked={labels.has(payrollAuditEmployeeId(entry)??0)}/></>:null}</b><span aria-hidden="true" style={styles.chevron}>{open?"▴":"▾"}</span></span><small style={styles.meta}>{vi?"APP ghi nhận ":"APP 기록 "}{formatAppRecordedAt(entry.created_at,lang)}</small></>;
     const raw={action:entry.action,before_snapshot:entry.before_snapshot??null,after_snapshot:entry.after_snapshot??null};
     return <li key={entry.id} style={styles.rowItem} data-testid="run-ledger-audit">
       <button type="button" style={styles.rowButton} aria-expanded={open} aria-controls={panelId} onClick={()=>setOpenId(current=>current===entry.id?null:entry.id)}>{head}</button>

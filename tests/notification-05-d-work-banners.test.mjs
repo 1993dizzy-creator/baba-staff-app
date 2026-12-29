@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import test from "node:test";
-import { attendanceStubs, maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
+import { assertNameMarks, attendanceStubs, maintenanceFixture } from "./non-ledger-maintenance-browser.mjs";
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const css = readFileSync("components/work-banner/WorkBanner.module.css", "utf8");
@@ -610,7 +610,7 @@ test("employee settings use one opened employee's effective records and keep app
   }
 });
 
-const SHOTS = ".local/employee-display-ux/shots", WIDE = "Nguyễn Hoàng Phương Trinh Bảo";
+const SHOTS = ".local/employee-display-ux-fix02/shots", WIDE = "Nguyễn Hoàng Phương Trinh Bảo";
 const sizes = ["ko", "vi"].flatMap(lang => [320, 390, 1280].map(width => [lang, width]));
 const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
 
@@ -631,6 +631,7 @@ test("employee management: same-named employees are told apart and no label is c
         const shown = page.getByText(name, { exact: true }).first(); await shown.waitFor();
         assert.equal(await shown.evaluate(n => getComputedStyle(n).display !== "inline" && n.scrollWidth > n.clientWidth + 1), false, `${lang} ${width} ${name} is cut`);
       }
+      await assertNameMarks(page, ["giang (Nguyễn)", "giang (Hà)", "An (Lê Văn An)", "An (Lê Thị An)", `${WIDE} (Trần)`, `${WIDE} (#52)`], `${lang} ${width}`);
       assert.ok(await fits(page), `${lang} ${width}`);
       await page.screenshot({ path: `${SHOTS}/users-${lang}-${width}.png`, fullPage: true });
     }
@@ -654,6 +655,7 @@ test("past payroll run: same-named employees by stored ID in the list, differenc
       for (const group of await panel.locator("button[aria-expanded=false]").all()) await group.click();
       let text = await panel.innerText();
       for (const name of ["giang (#30)", "giang (#33)", "Nhon", `${WIDE} (#51)`, `${WIDE} (#52)`]) assert.ok(text.includes(name), `${lang} ${width} ${name}`);
+      await assertNameMarks(page, ["giang (#30)", "giang (#33)", `${WIDE} (#51)`, `${WIDE} (#52)`], `${lang} ${width}`);
       assert.ok(await fits(page), `${lang} ${width}`);
       await page.screenshot({ path: `${SHOTS}/payroll-run-${lang}-${width}.png`, fullPage: true });
       await tabs.nth(1).click(); text = await panel.innerText();
@@ -681,6 +683,7 @@ test("BAR zone: the assignee keeps the label of the staff list, KO/VI at 320, 39
       await answer(page, "/api/bar/zones", { ok: true, zones: [zone] });
       await answer(page, "/api/bar/staff", { ok: true, staff: [{ id: 33, name: "giang (Hà)", role: "staff", part: "bar", colorKey: null, levelInfo }] });
       await page.locator("#zone").click(); await page.getByText("giang (Hà)", { exact: true }).waitFor();
+      await assertNameMarks(page, ["giang (Hà)"], `${lang} ${width}`);
       assert.ok(await fits(page), `${lang} ${width}`);
       await page.screenshot({ path: `${SHOTS}/bar-${lang}-${width}.png` });
     }

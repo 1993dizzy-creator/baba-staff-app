@@ -75,6 +75,16 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
   }
 }
 
+/** The parts that tell same-named employees apart: 75-80 % of the name's size, Medium, right behind a name that keeps its own style. */
+export async function assertNameMarks(page, names, where) {
+  const marks = await page.evaluate(() => [...document.querySelectorAll('span[style*="0.78em"]')].filter(n => n.getClientRects().length).map(n => {
+    const mark = getComputedStyle(n), name = getComputedStyle(n.parentElement), box = n.getBoundingClientRect();
+    return { name: n.previousSibling.textContent.replace(/^\d+\. /, '') + n.textContent, ratio: parseFloat(mark.fontSize) / parseFloat(name.fontSize), weight: mark.fontWeight, inside: box.left >= 0 && box.right <= innerWidth };
+  }));
+  assert.deepEqual([...new Set(marks.map(mark => mark.name))].sort(), [...names].sort(), `${where}: only the marked names`);
+  for (const { name, ratio, weight, inside } of marks) assert.ok(ratio >= 0.75 && ratio <= 0.8 && weight === '500' && inside, `${where}: ${name} ${ratio} ${weight} ${inside}`);
+}
+
 export const attendanceStubs = {
   '@/components/Container': 'module.exports=({children})=>children;',
   '@/components/LoadingState': 'module.exports=()=>null;',

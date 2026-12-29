@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
+import { assertNameMarks, maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
 
 const options={skip:!process.env.PLAYWRIGHT_MODULE_PATH};
 const holiday=date=>({id:1,holidayDate:date,nameKo:'공휴일',nameVi:'Ngày lễ',internalPayMultiplier:2});
@@ -54,7 +54,7 @@ test('leave: same-named employees are told apart on the day, in the summary and 
   const users=[row(30,'giang'),row(33,'giang'),row(41,'An'),row(51,long),row(70,'Nhon')],displayNames={30:'giang (Nguyễn)',33:'giang (Hà)',41:'An (#41)',51:`${long} (Trần)`};
   const records=[30,41,51,70].map(id=>({id,user_id:id,work_date:'2026-10-01',status:'leave',note:null,approval_status:'approved',approved_by:null,approved_at:null,created_at:null}));
   try {
-    const {page}=f;mkdirSync('.local/employee-display-ux/shots',{recursive:true});
+    const {page}=f;mkdirSync('.local/employee-display-ux-fix02/shots',{recursive:true});
     for(const lang of ['ko','vi'])for(const width of [320,390,1280]){
       await page.setViewportSize({width,height:844});await page.reload();
       await page.evaluate(({lang,users,displayNames,records})=>{window.qa.lang=lang;window.qa.query='month=2026-10';window.qa.urls=[];
@@ -62,8 +62,9 @@ test('leave: same-named employees are told apart on the day, in the summary and 
       await page.getByText('🎂 giang (Hà)',{exact:true}).waitFor();const shown=await page.locator('#root').innerText();
       for(const name of ['giang (Nguyễn)','An (#41)',`${long} (Trần)`,'Nhon'])assert.equal(shown.split(name).length-1,2,`${lang} ${width} ${name}: the day and the summary`);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,`${lang} ${width}`);
+      await assertNameMarks(page,['giang (Nguyễn)','An (#41)',`${long} (Trần)`],`${lang} ${width}`);
       assert.equal(await page.evaluate(()=>window.qa.urls.length),3,'users, leave records and holidays, as before');
-      await page.screenshot({path:`.local/employee-display-ux/shots/leave-${lang}-${width}.png`,fullPage:true});
+      await page.screenshot({path:`.local/employee-display-ux-fix02/shots/leave-${lang}-${width}.png`,fullPage:true});
     }
   } finally {await f.close();}
 });

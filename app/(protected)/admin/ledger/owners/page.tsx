@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import Container from "@/components/Container";
 import { BarSheet } from "@/components/bar/keeping/KeepingUi";
+import EmployeeName from "@/components/employee/EmployeeName";
 import { sameNameLabels } from "@/lib/common/employee-display-name";
 import { getBusinessDate } from "@/lib/common/business-time";
 import { allocateOwnerRecoveryPool } from "@/lib/ledger/owner-recovery-core";
@@ -70,7 +71,7 @@ export default function OwnerSettlementsPage(){
   async function savePayment(){if(await mutate({action:"pay",allocationId:paymentAllocationId,amount:payment.amount,fundAccountId:Number(payment.accountId),paidAt:timestamp(payment.paidAt),memo:payment.memo.trim()||null}))setPaymentAllocationId(null)}
 
   // Owners who share a name are told apart by ID; the saves only send participant IDs.
-  const owners=useMemo(()=>{const rows=currentData?.owners??[],labels=sameNameLabels(rows.map(row=>({id:row.userId,name:row.name})));return rows.map(row=>({...row,name:labels.get(row.userId)??row.name}))},[currentData]);
+  const owners=useMemo(()=>{const rows=currentData?.owners??[],labels=sameNameLabels(rows.map(row=>({id:row.userId,name:row.name})));return rows.map(row=>({...row,name:labels.get(row.userId)??row.name,nameMarked:labels.has(row.userId)}))},[currentData]);
   const recentSettlements=(currentData?.settlements??[]).filter(row=>row.status!=="draft").slice(0,5);
   const totals={invested:owners.reduce((sum,owner)=>sum+Number(owner.cumulativeInvested),0),recovered:owners.reduce((sum,owner)=>sum+Number(owner.recoveryPaid),0),unrecovered:owners.reduce((sum,owner)=>sum+Number(owner.cashUnrecovered),0)};
   const selectedOwner=owners.find(owner=>owner.participantId===ownerId);
@@ -95,7 +96,7 @@ export default function OwnerSettlementsPage(){
     <section className={styles.summary} aria-label="투자금 요약"><Figure label="총 투자금" value={totals.invested}/><Figure label="회수 완료" value={totals.recovered}/><Figure label="미회수 투자금" value={totals.unrecovered}/></section>
     <section className={styles.section}><h2>사장별 현황</h2>{owners.length?<div className={styles.ownerList}>{owners.map(owner=>{
       const rate=currentData?.policy?.lines.find(line=>Number(line.participant_id)===owner.participantId)?.settlement_rate;
-      return <button type="button" className={styles.ownerCard} key={owner.participantId} onClick={()=>{setOwnerId(owner.participantId);setSheet("owner")}}><span className={styles.ownerName}>{owner.name}<i aria-hidden>›</i></span><span>누적 투자금 <b>{money(owner.cumulativeInvested)}</b></span><span>회수 완료 <b>{money(owner.recoveryPaid)}</b></span><span>미회수 <b>{money(owner.cashUnrecovered)}</b></span><span>이익 배분 비율 <b>{rate?percent(rate):"-"}</b></span></button>})}</div>:<p className={styles.empty}>설정된 투자자가 없습니다.</p>}</section>
+      return <button type="button" className={styles.ownerCard} key={owner.participantId} onClick={()=>{setOwnerId(owner.participantId);setSheet("owner")}}><span className={styles.ownerName}><span><EmployeeName name={owner.name} marked={owner.nameMarked}/></span><i aria-hidden>›</i></span><span>누적 투자금 <b>{money(owner.cumulativeInvested)}</b></span><span>회수 완료 <b>{money(owner.recoveryPaid)}</b></span><span>미회수 <b>{money(owner.cashUnrecovered)}</b></span><span>이익 배분 비율 <b>{rate?percent(rate):"-"}</b></span></button>})}</div>:<p className={styles.empty}>설정된 투자자가 없습니다.</p>}</section>
     <div className={styles.actions}><button type="button" className={styles.primary} onClick={openInvestment} disabled={!owners.length}>+ 투자금 등록</button><button type="button" className={styles.secondary} onClick={openRecovery} disabled={!recoveryCapacity||Number(recoveryCapacity.totalInvested)<=0||Number(recoveryCapacity.totalCashUnrecoveredInvestment)<=0}>투자금 회수</button></div>
     {recoveryCapacity&&Number(recoveryCapacity.totalInvested)===0?<p className={styles.empty}>먼저 초기 투자금을 등록해주세요.</p>:null}
     {recoveryCapacity&&Number(recoveryCapacity.totalInvested)>0&&Number(recoveryCapacity.totalCashUnrecoveredInvestment)===0?<p className={styles.notice}>투자금 회수가 완료되었습니다. 이후 이익 배분은 별도 정산합니다.</p>:null}

@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, type CSSProperties, type ReactNode } from "react";
+import EmployeeName from "@/components/employee/EmployeeName";
 import EmployeeLevelBadge from "@/components/employee/EmployeeLevelBadge";
 import type { EmployeeLevelInfo } from "@/lib/employee-level/types";
 
@@ -12,6 +13,8 @@ export function EmployeeLevelDisabledBadgeScope({ children }: { children: ReactN
 
 export default function EmployeeNameWithLevel({
   name,
+  marked,
+  suffix,
   levelInfo,
   lang,
   className,
@@ -20,6 +23,10 @@ export default function EmployeeNameWithLevel({
   showDisabledBadge = false,
 }: {
   name: string;
+  /** The name carries a same-name mark (see EmployeeName). */
+  marked?: boolean;
+  /** Follows the name in its own style, e.g. the age. */
+  suffix?: string;
   levelInfo?: EmployeeLevelInfo | null;
   lang: "ko" | "vi";
   className?: string;
@@ -60,7 +67,7 @@ export default function EmployeeNameWithLevel({
           ...nameStyle,
         }}
       >
-        {name}
+        <EmployeeName name={name} marked={marked} />{suffix}
       </span>
     </span>
   );

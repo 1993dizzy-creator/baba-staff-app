@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
-import { maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
+import { assertNameMarks, maintenanceFixture, attendanceStubs } from './non-ledger-maintenance-browser.mjs';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
 const user = { id: 1, name: 'Fixture Employee', role: 'staff', part: 'bar', work_start_time: '16:00', work_end_time: '01:00', levelInfo: null };
@@ -209,7 +209,7 @@ test('the calendar tells a same-named employee apart by the label of the list it
 test('the title and the termination window show the whole name; without the list the ID goes with it, KO/VI at 320 and 390 px', options, async () => {
   const real = { ...stubs }; delete real['@/components/employee/EmployeeNameWithLevel'];
   const f = await maintenanceFixture('app/(protected)/admin/payroll/attendance/[userId]/page.tsx', real, { css: '*{box-sizing:border-box}' });
-  const { page } = f, shots = '.local/employee-display-ux-fix01/shots'; mkdirSync(shots, { recursive: true });
+  const { page } = f, shots = '.local/employee-display-ux-fix02/shots'; mkdirSync(shots, { recursive: true });
   const long = 'Nguyễn Hoàng Phương Trinh Bảo', shown = person({ name: long, hire_date: '2026-03-01', levelInfo: { eligible: true, level: 2 } });
   const answer = (part, body, status = 200) => page.evaluate(({ part, body, status }) => { for (const r of window.qa.requests) if (!r.done && r.url.includes(part)) { r.done = true; r.resolve(Response.json(body, { status })); } }, { part, body, status });
   const list = { ok: true, users: [shown, { ...shown, id: 31 }] };
@@ -228,6 +228,7 @@ test('the title and the termination window show the whole name; without the list
       const whole = (node) => { const box = node.getBoundingClientRect(), range = document.createRange(); range.selectNodeContents(node); const text = range.getBoundingClientRect(), style = getComputedStyle(node);
         return node.scrollWidth <= node.clientWidth + 1 && text.right <= box.right + 1 && text.bottom <= box.bottom + 1 && style.whiteSpace === 'normal' && box.right <= innerWidth; };
       assert.equal(await title.evaluate(whole), true, `${where}: the title is not cut`);
+      await assertNameMarks(page, name === long ? [] : [name], where); assert.deepEqual(await title.evaluate((n) => [getComputedStyle(n).fontSize, getComputedStyle(n).fontWeight]), ['17px', '900'], where);
       await page.evaluate(() => Promise.all(document.getAnimations().map((item) => item.finished.catch(() => {}))));
       await page.screenshot({ path: `${shots}/title-${kind}-${lang}-${width}.png` });
       await page.getByRole('button', { name: lang === 'ko' ? '퇴사 처리' : 'Xử lý nghỉ việc', exact: true }).click();
@@ -235,6 +236,7 @@ test('the title and the termination window show the whole name; without the list
       assert.equal(await box.getByText(name, { exact: true }).count(), 1, `${where}: the same name in the window`); assert.equal(text.split(name).length - 1, 2, `${where}: and in its confirmation`);
       await page.evaluate(() => Promise.all(document.getAnimations().map((item) => item.finished.catch(() => {}))));
       await page.screenshot({ path: `${shots}/window-${kind}-${lang}-${width}.png` });
+      assert.equal(await box.locator('strong span').count(), name === long ? 0 : 1, `${where}: marked in the window too`);
       if (kind === 'late') { await answer('mode=month', { ...list, displayNames: {} }); await box.getByText(long, { exact: true }).waitFor(); assert.equal((await page.locator('body').innerText()).includes('(#1)'), false, 'the ID leaves once the name is known to be the only one'); }
       assert.equal(await box.evaluate((node) => [node, ...node.querySelectorAll('*')].some((n) => { const r = n.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth; })), false, `${where}: nothing leaves the window`);
       assert.equal(await page.evaluate(() => window.qa.requests.length), 4, `${where}: the same four reads`);
