@@ -65,6 +65,21 @@ language sql immutable set search_path = pg_catalog as $$
 $$;
 revoke all on function employee_termination_private.employed_days(date, date, date) from public, anon, authenticated, service_role;
 
+-- A hire date moved behind a last day of the same employment - the stored one, or one that was corrected or cancelled
+-- since the latest rehire - is a rehire without its checks.
+create function employee_termination_private.hire_passes_last_day(p_user bigint, p_old_hire date, p_new_hire date, p_last date) returns boolean
+language sql stable set search_path = pg_catalog, public as $$
+  select exists (
+    select 1 from (
+      select p_last d
+      union all
+      select unnest(array[l.previous_termination_date, l.next_termination_date]) from public.employee_termination_audit_logs l
+        where l.user_id = p_user and l.id > coalesce((select max(x.id) from public.employee_termination_audit_logs x
+          where x.user_id = p_user and x.action = 'rehired'), 0)) days
+    where d >= coalesce(p_old_hire, '-infinity') and d < p_new_hire)
+$$;
+revoke all on function employee_termination_private.hire_passes_last_day(bigint, date, date, date) from public, anon, authenticated, service_role;
+
 -- 3. The check -------------------------------------------------------------------------
 -- After the update, so that the row that is really stored is checked and recorded, once. A refusal undoes everything.
 -- The caller already holds the user row, while payroll and attendance writers take the month lock first and the user
@@ -106,36 +121,64 @@ begin
     raise exception 'REHIRE_DATE_NOT_AFTER_TERMINATION' using errcode = '22023';
   end if;
 
-  -- From the first day whose employment changes. The hire date may be changed by the same save.
+  -- Clearing the last day continues the same employment. Together with another hire date it would be a rehire without
+  -- the checks of a rehire.
+  if not v_rehired and old.hire_date is distinct from new.hire_date and (new.termination_date is null
+      or employee_termination_private.hire_passes_last_day(new.id, old.hire_date, new.hire_date, old.termination_date)) then
+    raise exception 'REHIRE_REQUIRED' using errcode = '22023';
+  end if;
+
+  -- The months from the first day whose employment changes (the hire date may be changed by the same save), and the
+  -- earlier months of this employee that are not completed yet: a confirmation or a payment there compares the employee
+  -- row, so it must not be stored from the values before this change while this change is being saved.
   v_first := case
     when v_rehired then least(old.termination_date, new.hire_date)
     when old.hire_date is distinct from new.hire_date then least(coalesce(old.hire_date, '-infinity'), coalesce(new.hire_date, '-infinity'),
       least(old.termination_date, new.termination_date) + 1)
     else least(old.termination_date, new.termination_date) + 1 end;
-  v_month := date_trunc('month', greatest(v_first, date '2020-01-01'))::date;
-  while v_month <= greatest(v_today, v_first) loop
+  for v_month in
+    select m::date from generate_series(
+        date_trunc('month', greatest(least(v_first, old.hire_date, new.hire_date), date '2020-01-01')::timestamp),
+        greatest(v_today, v_first)::timestamp, interval '1 month') m
+      where m::date >= date_trunc('month', greatest(v_first, date '2020-01-01')::timestamp)::date or (m::date < date_trunc('month', v_today::timestamp)::date
+        and not exists (select 1 from public.payroll_payment_batches b where b.payroll_month = m::date and b.status = 'completed'))
+      order by m
+  loop
     if not pg_try_advisory_xact_lock(82118, extract(year from v_month)::integer * 100 + extract(month from v_month)::integer) then
       raise exception 'TERMINATION_BUSY' using errcode = '55000';
     end if;
-    v_month := (v_month + interval '1 month')::date;
   end loop;
   if not pg_try_advisory_xact_lock(82119, new.id::integer) then
     raise exception 'TERMINATION_BUSY' using errcode = '55000';
   end if;
 
   if v_rehired then
-    -- The administrator confirms that the previous employment is fully paid. A payroll that shows the opposite refuses it:
-    -- a payment batch still in progress without this employee, or a confirmation that was not paid.
+    -- Every month of the previous employment must have a paid payroll of this very employee. A completed batch, a
+    -- confirmation or the administrator's word is not a payment, and a month without any record is not known to be paid.
+    -- The batch must be completed as well: until then the payment can still be cancelled, and the employment it was
+    -- calculated from would be gone.
+    -- Besides the stored dates, real work and pay contracts name the months, so that a hire date moved beforehand hides
+    -- none. A contract stays open after a termination: it only counts from the latest rehire on.
+    -- An account that payroll never pays (the rule of lib/payroll/eligibility.ts) and that has no contract owes nothing.
     select string_agg(to_char(m, 'YYYY-MM'), ', ' order by m) into v_detail from (
-      select b.payroll_month m from public.payroll_payment_batches b
-        where b.status <> 'completed' and not exists (select 1 from public.payroll_employee_payments p
-          where p.payroll_batch_id = b.id and p.user_id = new.id and p.payment_status = 'paid')
-      union
-      select c.payroll_month from public.payroll_accounting_confirmations c
-        where c.user_id = new.id and c.ended_at is null and c.paid_payment_id is null) s
-      where employee_termination_private.employed_days(m, coalesce(old.hire_date, '-infinity'), old.termination_date) is not null;
-    if v_detail is not null then
-      raise exception 'REHIRE_PREVIOUS_PAYROLL_UNPAID' using errcode = '55000', detail = v_detail;
+      select m from (
+        select g::date m from generate_series(date_trunc('month', old.hire_date::timestamp), old.termination_date::timestamp, interval '1 month') g
+        union
+        select date_trunc('month', a.work_date::timestamp)::date from public.attendance_records a
+          where a.user_id = new.id and a.check_in_at is not null and a.work_date <= old.termination_date
+        union
+        select g::date from public.payroll_contract_versions c
+          cross join lateral generate_series(date_trunc('month', greatest(c.effective_from, (select max(l.next_hire_date)
+              from public.employee_termination_audit_logs l where l.user_id = new.id and l.action = 'rehired'))::timestamp),
+            least(c.effective_to - 1, old.termination_date)::timestamp, interval '1 month') g
+          where c.user_id = new.id) months
+      where not exists (select 1 from public.payroll_employee_payments p join public.payroll_payment_batches b on b.id = p.payroll_batch_id
+          where b.payroll_month = m and b.status = 'completed' and p.user_id = new.id and p.payment_status = 'paid')
+        and (coalesce(old.payroll_eligible_override, old.role not in ('owner', 'master'))
+          or exists (select 1 from public.payroll_contract_versions c where c.user_id = new.id))
+      order by m limit 6) unpaid;
+    if v_detail is not null or old.hire_date is null then
+      raise exception 'REHIRE_PREVIOUS_PAYROLL_UNPAID' using errcode = '55000', detail = coalesce(v_detail, '');
     end if;
   end if;
 
@@ -178,8 +221,24 @@ create trigger users_guard_termination after update on public.users
   for each row when (old.termination_date is distinct from new.termination_date)
   execute function public.users_guard_termination_v1();
 
+-- The same in several saves: the hire date alone cannot move behind a last day, also not after its cancellation.
+-- Any other change of a hire date is as before.
+create function public.users_guard_rehire_by_hire_date_v1() returns trigger
+language plpgsql security definer set search_path = pg_catalog, public as $$
+begin
+  if employee_termination_private.hire_passes_last_day(new.id, old.hire_date, new.hire_date, old.termination_date) then
+    raise exception 'REHIRE_REQUIRED' using errcode = '22023';
+  end if;
+  return null;
+end $$;
+revoke all on function public.users_guard_rehire_by_hire_date_v1() from public, anon, authenticated, service_role;
+create trigger users_guard_rehire_by_hire_date after update on public.users
+  for each row when (old.hire_date is distinct from new.hire_date and old.termination_date is not distinct from new.termination_date)
+  execute function public.users_guard_rehire_by_hire_date_v1();
+
 -- 4. A record that is being added while the termination is saved ------------------------
--- Waits for the termination and then sees its date. Existing records and corrections of them are not affected.
+-- Waits for the termination and then sees its date. Corrections of existing records are not affected, unless they leave
+-- a record without a check-out that had one, or that was no work yet.
 create function public.attendance_guard_termination_v1() returns trigger
 language plpgsql security definer set search_path = pg_catalog, public as $$
 declare v_last date;
@@ -188,8 +247,9 @@ begin
   if new.work_date > v_last then
     raise exception 'ATTENDANCE_AFTER_TERMINATION' using errcode = '55000';
   end if;
-  -- A check-in that was sent before the termination: nobody could check out any more.
-  if tg_op = 'INSERT' and v_last is not null and new.check_in_at is not null and new.check_out_at is null then
+  -- Newly without a check-out: nobody could check out any more. One that already was stays correctable.
+  if v_last is not null and new.check_in_at is not null and new.check_out_at is null
+    and (tg_op = 'INSERT' or old.user_id <> new.user_id or old.check_in_at is null or old.check_out_at is not null) then
     raise exception 'ATTENDANCE_OPEN_AFTER_TERMINATION' using errcode = '55000';
   end if;
   return new;
@@ -198,8 +258,9 @@ revoke all on function public.attendance_guard_termination_v1() from public, ano
 -- By name this runs before attendance_records_paid_early_leave_source_lock: the user row first, as a check-in does.
 create trigger attendance_records_guard_termination_insert before insert on public.attendance_records
   for each row execute function public.attendance_guard_termination_v1();
-create trigger attendance_records_guard_termination_move before update of work_date, user_id on public.attendance_records
-  for each row when (old.work_date is distinct from new.work_date or old.user_id is distinct from new.user_id)
+create trigger attendance_records_guard_termination_update before update on public.attendance_records
+  for each row when (old.work_date is distinct from new.work_date or old.user_id is distinct from new.user_id
+    or (new.check_in_at is not null and new.check_out_at is null and (old.check_in_at is null or old.check_out_at is not null)))
   execute function public.attendance_guard_termination_v1();
 
 -- 5. Who, why and what was seen -----------------------------------------------------------

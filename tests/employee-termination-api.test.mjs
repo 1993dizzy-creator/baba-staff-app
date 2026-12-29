@@ -1,4 +1,4 @@
-// BABA-NOTIFICATION-11-B3-C-RETIRE-SAFE-FIX-01: the real PATCH handler of /api/admin/users with an in-memory database
+// BABA-NOTIFICATION-11-B3-C-RETIRE-SAFE-FIX-01, -FIX-02: the real PATCH handler of /api/admin/users with an in-memory database
 // boundary, and the real payroll calculation before and after a termination. No environment and no remote client.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -160,6 +160,39 @@ test('rehire keeps its request and explains the new refusals', async () => {
     assert.deepEqual([result.status, result.body.code, calls.length], [status, code, 1]);
   }
   const other = api({ target, answers: [failure('REHIRE_NOT_ALLOWED')] }); assert.equal((await quiet(() => other.send(body))).status, 500);
+});
+
+test('employee management explains a hire date that would replace a rehire, with or without a changed last day', async () => {
+  const updates = { name: 'Edited', hire_date: '2025-11-10', termination_date: null, work_start_time: '16:00', work_end_time: '01:00' }, texts = [];
+  for (const lang of ['ko', 'vi']) {
+    const { send, calls } = api({ answers: [failure('REHIRE_REQUIRED')] }), result = await send({ updates, levelProgramEnabled: true, levelBaseDateMode: 'hire_month', levelBaseDateOverride: null, lang });
+    assert.deepEqual([result.status, result.body.code, calls.length], [400, 'REHIRE_REQUIRED', 1]); texts.push(result.body.error);
+  }
+  assert.notEqual(texts[0], texts[1]);
+  // Another failure of a save without a changed last day is answered as before.
+  const other = api({ answers: [failure('TERMINATION_BUSY')] }), result = await quiet(() => other.send({ updates, levelProgramEnabled: true, levelBaseDateMode: 'hire_month', levelBaseDateOverride: null }));
+  assert.deepEqual([result.status, other.calls.length], [500, 1]);
+});
+
+test('attendance: clearing or cancelling a check-out after the last day answers with the existing explanation', async () => {
+  const record = { id: 12, user_id: 5, work_date: '2026-09-10', status: 'done', check_in_at: '2026-09-10T09:00:00Z', check_out_at: '2026-09-10T18:00:00Z', late_minutes: 0, early_leave_minutes: 0, work_minutes: 540, note: null, approval_status: 'approved', updated_at: '2026-09-10T18:00:00Z' };
+  const requests = { update_record: { attendance_id: 12, clear_check_out: true }, cancel_check_out: {} };
+  for (const [action, more] of Object.entries(requests)) for (const message of ['ATTENDANCE_OPEN_AFTER_TERMINATION', 'fetch failed']) for (const lang of ['ko', 'vi']) {
+    const writes = [], audits = [], error = { message };
+    const db = { rpc: async (name, args) => { writes.push([name, args.p_action]); return { data: null, error }; }, from(table) {
+      let patch; const answer = () => patch ? { data: null, error } : { data: table === 'users' ? { id: 5, role: 'staff', attendance_tracking_enabled: true } : table === 'attendance_records' ? record : [], error: null };
+      const query = new Proxy({}, { get: (_, key) => key === 'then' ? (done) => Promise.resolve(answer()).then(done) : key === 'update' ? (value) => { patch = value; writes.push([table, value.check_out_at]); return query; } : key === 'single' || key === 'maybeSingle' ? async () => answer() : () => query });
+      return query;
+    } };
+    const { POST } = loader(new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) }, after() {} }], ['@/lib/supabase/server', { supabaseServer: db }],
+      ['@/lib/attendance/server-api', { requireAttendanceActor: async () => ({ ok: true, actor: { id: 1, role: 'owner' } }) }], ['@/lib/attendance/audit-log', { recordAttendanceAuditLog: async (row) => audits.push(row) }],
+      ['@/lib/attendance/policy-resolution-adapter', { resolveAttendanceRecordPolicy: async () => ({ status: 'working', lateMinutes: 0, earlyLeaveMinutes: 0 }) }],
+      ['@/lib/notifications/work', { scheduleWorkNotificationSweep() {}, syncWorkSubject: async () => {} }], ['@/lib/notifications/leave-pending', { scheduleLeaveNotification() {} }]]))('app/api/attendance/admin/route.ts');
+    const response = await quiet(() => POST(new Request('http://fixture/api/attendance/admin', { method: 'POST', body: JSON.stringify({ action, user_id: 5, work_date: '2026-09-10', lang, ...more }) }))), body = await response.json();
+    assert.deepEqual(writes, [action === 'update_record' ? ['attendance_records', null] : ['attendance_admin_cancel_record_v1', 'cancel_check_out']]); assert.equal(audits.length, 0);
+    if (message === 'fetch failed') assert.deepEqual([response.status, body.code === 'ATTENDANCE_OPEN_AFTER_TERMINATION'], [500, false]);
+    else assert.deepEqual([response.status, body.code, body.message], [409, message, lang === 'vi' ? 'Nhân viên đã nghỉ việc. Vui lòng nhập cả giờ ra.' : '퇴사 처리된 직원입니다. 퇴근시간까지 함께 입력해주세요.']);
+  }
 });
 
 // What the accounting confirmation is compared with before a payment: the real calculation of a month that is already over.

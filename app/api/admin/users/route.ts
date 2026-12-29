@@ -719,8 +719,8 @@ export async function PATCH(req: Request) {
     }
 
     if (error) {
-      const terminationCode = changesTermination ? terminationFailureCode(error.message) : null;
-      if (terminationCode) {
+      const terminationCode = terminationFailureCode(error.message);
+      if (terminationCode && (changesTermination || terminationCode === "REHIRE_REQUIRED")) {
         const failure = terminationFailure(terminationCode, lang, error.details);
         return NextResponse.json(failure.body, { status: failure.status });
       }

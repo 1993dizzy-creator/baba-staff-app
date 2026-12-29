@@ -865,6 +865,8 @@ async function handlePost(req: Request) {
         : await supabaseServer.rpc("attendance_admin_cancel_record_v1", { ...args, p_action: action });
 
       if (cancellationError) {
+        const afterTermination = afterTerminationResponse(cancellationError, lang);
+        if (afterTermination) return afterTermination;
         console.error("[attendance-admin] cancel RPC failed", {
           action,
           targetUserId,
