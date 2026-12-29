@@ -35,6 +35,10 @@ const noteOf = (recipe: CostRecipe | null) => (recipe?.kind === "recipe" ? recip
 const PAGE = 20, MORE = 50;
 const packageText = (item: CostInventoryItem) =>
   item.contentQuantity && item.contentUnit ? `${amount(item.contentQuantity)}${item.contentUnit}/${item.unit}` : null;
+// Only a sign: the button around it says what it does.
+const Icon = ({ d }: { d: string }) => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
+);
 
 export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, onClose, onSaved, onReload, onDirtyChange }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -262,8 +266,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
         ) : (
           <section>
             <div className={styles.sectionHead}>
-              <h3>{t.ingredients} <b>{lines.length}</b></h3>
-              <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>{adding ? t.addClose : t.add}</button>
+              <h3>{t.ingredients(lines.length)}</h3>
+              <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>{adding ? <>{t.addOpen}<Icon d="M3 10l5-5 5 5" /></> : t.add}</button>
             </div>
             {adding ? (
               <div className={styles.addPanel} data-add>
@@ -289,9 +293,9 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                 <ul className={styles.results}>
                   {found.slice(0, shown).map((item) => (
                     <li key={item.id}>
-                      <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id}>
+                      <button type="button" disabled={used.has(item.id) || Boolean(busy)} onClick={() => add(item)} data-item={item.id} data-added={used.has(item.id) || undefined}>
                         <span><strong>{itemName(item)}</strong><small>{itemInfo(item, Boolean(keyword) && !chosen)}</small></span>
-                        <span>{used.has(item.id) ? t.added : item.price ? null : t.issue.missing_price}</span>
+                        <span className={styles.mark}>{used.has(item.id) ? t.added : item.price ? null : t.issue.missing_price}<Icon d={used.has(item.id) ? "M3 8.5l3.5 3.5L13 4.5" : "M8 3v10M3 8h10"} /></span>
                       </button>
                     </li>
                   ))}

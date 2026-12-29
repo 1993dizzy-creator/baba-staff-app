@@ -300,6 +300,24 @@ for (const [lang, width] of [['ko', 320], ['ko', 390], ['ko', 1280], ['vi', 320]
   } finally { await f.close(); }
 });
 
+for (const [lang, width] of [['ko', 320], ['ko', 390], ['ko', 1280], ['vi', 320], ['vi', 390], ['vi', 1280]]) test(`a plus on every ingredient, a check once added, and the count above: ${lang} ${width}px`, async () => {
+  const f = await fixture(), t = menuCostText[lang], name = `fix06-${lang}-${width}`, d = f.page.getByRole('dialog'), PLUS = 'M8 3v10M3 8h10', CHECK = 'M3 8.5l3.5 3.5L13 4.5';
+  try {
+    const long = item(9, '유기농 이탈리아산 방울토마토 냉장 특대 포장 긴 이름 품목', 'Cà chua bi hữu cơ nhập khẩu Ý loại lớn đóng gói lạnh', 'Kg', null, { part: 'kitchen' }), page = await open(f, { lang, width, data: { ...DATA, inventory: [...DATA.inventory, long] } }); await (await see(page, 5)).click();
+    const head = d.locator('.sectionHead'), toggle = head.getByRole('button'), icon = id => d.locator(`[data-item="${id}"] svg path`).evaluateAll(n => n.map(x => x.getAttribute('d'))), count = n => head.getByRole('heading', { name: lang === 'ko' ? `재료 ${n}개` : `${n} nguyên liệu`, exact: true }).waitFor();
+    const opened = async yes => { assert.equal(await toggle.getAttribute('aria-expanded'), String(yes)); await head.getByRole('button', { name: yes ? lang === 'ko' ? '재료 선택' : 'Chọn nguyên liệu' : t.add, exact: true }).waitFor(); assert.equal(await toggle.locator('svg').count(), yes ? 1 : 0); assert.equal(await d.locator('[data-add]').count(), yes ? 1 : 0); assert.ok((await head.boundingBox()).height <= 52.5, 'one line'); };
+    await count(0); await opened(true); await toggle.click(); await opened(false); await toggle.click(); await opened(true);
+    for (const id of [3, 4, 5, 9]) assert.deepEqual(await icon(id), [PLUS]); assert.equal(await d.locator('[data-item] button, [data-item] [role=button]').count(), 0); assert.ok((await d.locator('[data-item="9"]').innerText()).includes(t.issue.missing_price));
+    // Name, warning and icon keep apart, inside the row.
+    const apart = () => d.locator('[data-item]').evaluateAll(n => n.every(row => { const r = row.getBoundingClientRect(), [text, mark] = [...row.children].map(x => x.getBoundingClientRect()), svg = row.querySelector('svg').getBoundingClientRect(); return text.right <= mark.left && mark.right <= r.right && svg.width === 16 && row.scrollWidth <= row.clientWidth && r.height >= 44; })); assert.ok(await apart()); await shot(page, `${name}-0`);
+    // The icon itself is part of the row: one press, also a double one, adds one line.
+    await d.locator('[data-item-category]').last().click(); const chip = await d.locator('[data-item-category][aria-pressed=true]').getAttribute('data-item-category'); await d.locator('[data-item="3"] svg').dblclick(); await d.locator('[data-line="3"]').waitFor(); await count(1); await opened(false); assert.equal(await d.locator('[data-line]').count(), 1); await d.locator('[data-line="3"] input').fill('0.2');
+    await toggle.click(); assert.equal(await d.locator('[data-item-category][aria-pressed=true]').getAttribute('data-item-category'), chip); assert.deepEqual(await icon(3), [CHECK]); const added = d.locator('[data-item="3"]'); assert.ok((await added.innerText()).includes(t.added)); assert.equal(await added.isDisabled(), true); await added.click({ force: true }); await added.evaluate(n => n.click()); await count(1); assert.ok(await apart()); await shot(page, `${name}-1`);
+    await d.locator('[data-item="9"]').click(); await count(2); assert.deepEqual(await d.locator('[data-line] input').evaluateAll(n => n.map(x => x.value)), ['0.2', '']); await d.getByRole('button', { name: `${t.remove} ${lang === 'ko' ? long.name : long.nameVi}` }).click(); await count(1); await toggle.click(); assert.deepEqual(await icon(9), [PLUS], 'free again');
+    assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.length]), [['/api/admin/pos/menu-costs'], 0]);
+  } finally { await f.close(); }
+});
+
 test('two items of one name keep their own number, and the language keeps the category and the search', async () => {
   const f = await fixture(), ko = menuCostText.ko, vi = menuCostText.vi, d = f.page.getByRole('dialog');
   try {
