@@ -74,10 +74,12 @@ function InboxFacts({ visit, partySize, tableNames, tableText, requested, t }: {
   </span>;
 }
 
-export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, parentLoading, onSaved, onReservation, onUnauthorized }: {
+export default function ReservationInbox({ t, lang, today, allowed, canRegister, tables, refreshKey, parentLoading, onSaved, onReservation, onUnauthorized,
+  detailLinkId, onDetailLinkOpened }: {
   t: ReservationCopy; lang: "ko" | "vi"; today: string; allowed: boolean; canRegister: boolean; parentLoading: boolean;
   tables: ReservationTable[]; onSaved: (id: number, partial: boolean, review?: ReservationTableReview) => void;
   refreshKey: number; onReservation: (id: number) => void; onUnauthorized: () => void;
+  detailLinkId?: number; onDetailLinkOpened: () => void;
 }) {
   const [{ from, to }, setRange] = useState({ from: today, to: today });
   const [draftRange, setDraftRange] = useState<{ from: string; to: string } | null>(null);
@@ -124,7 +126,7 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
   }, [allowed, from, to, status, requestKey, t, onUnauthorized]);
   useEffect(() => { void load(); return () => request.current?.abort(); }, [load]);
   useEffect(() => () => detailRequest.current?.abort(), []);
-  async function open(id: number) {
+  const open = useCallback(async (id: number) => {
     detailRequest.current?.abort(); const controller = new AbortController(); detailRequest.current = controller;
     setBusy(true); setError("");
     try {
@@ -133,7 +135,12 @@ export default function ReservationInbox({ t, lang, today, allowed, canRegister,
     } catch (e) { if (!controller.signal.aborted) {
       if (e instanceof ReservationRequestError && e.status === 401) onUnauthorized(); else setError(errorText(e, t));
     } } finally { if (!controller.signal.aborted) setBusy(false); }
-  }
+  }, [onUnauthorized, t]);
+  useEffect(() => {
+    if (!allowed || detailLinkId === undefined) return;
+    void open(detailLinkId);
+    onDetailLinkOpened();
+  }, [allowed, detailLinkId, onDetailLinkOpened, open]);
   async function act(action: "dismiss" | "reprocess") {
     if (!detail || lock.current) return; lock.current = true; setBusy(true); setError("");
     try {

@@ -12,13 +12,17 @@ export const runtime = "nodejs";
 // (requires the reservation inbox migration and a non-empty group allowlist).
 // ZALO_RESERVATION_AUTO_REGISTER_FROM is an optional UTC activation instant for new deliveries.
 // The DB client is loaded lazily so observe mode keeps working without DB configuration.
-const persistToInbox = createZaloInboxPersist(
-  async () => (await import("@/lib/supabase/server")).supabaseServer as unknown as InboxRpcClient,
-  () => process.env.ZALO_RESERVATION_AUTO_REGISTER_FROM,
-  openOrdersScope,
-);
-
 export async function POST(req: Request) {
+  const startedAt = Date.now();
+  const persistToInbox = createZaloInboxPersist(
+    async () => (await import("@/lib/supabase/server")).supabaseServer as unknown as InboxRpcClient,
+    () => process.env.ZALO_RESERVATION_AUTO_REGISTER_FROM,
+    openOrdersScope,
+    async () => {
+      const { scheduleWorkNotificationSweep } = await import("@/lib/notifications/work");
+      scheduleWorkNotificationSweep({ group: "reservations", startedAt });
+    },
+  );
   return handleZaloWebhook(
     req,
     {

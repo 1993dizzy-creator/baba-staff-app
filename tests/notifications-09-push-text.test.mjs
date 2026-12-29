@@ -6,10 +6,16 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
-import { MANUAL_CHECK_TYPES, NOTIFICATION_TYPE_AREAS, RETIRED_NOTIFICATION_TYPES } from '../lib/notifications/types.ts';
+import { DAILY_RESERVATION_NOTIFICATION_TYPE, MANUAL_CHECK_TYPES, NOTIFICATION_TYPE_AREAS, RETIRED_NOTIFICATION_TYPES } from '../lib/notifications/types.ts';
 
 const messages = loadTs('lib/notifications/push/messages.ts', {});
 const EXPECTED = {
+  'reservations.zalo_registered': {
+    ko: ['신규 예약 등록','새로 등록된 예약을 확인해 주세요.'],
+    vi: ['Đã đăng ký đặt bàn mới','Vui lòng xem đặt bàn vừa được đăng ký.'] },
+  'reservations.inbox_review': {
+    ko: ['예약 확인 필요','Zalo 수신함에서 예약 요청을 확인해 주세요.'],
+    vi: ['Cần kiểm tra đặt bàn','Vui lòng kiểm tra yêu cầu trong hộp thư Zalo.'] },
   'bar.keeping_expiry': { ko: ['BAR 키핑 만료', '만료일 확인이 필요한 키핑이 있습니다.'], vi: ['Hạn lưu giữ tại BAR', 'Có hồ sơ lưu giữ cần kiểm tra hạn.'] },
   'system.holiday_unprepared': { ko: ['공휴일 미준비', '저장되지 않은 BABA 공휴일을 준비해 주세요.'], vi: ['Chưa chuẩn bị ngày lễ', 'Vui lòng chuẩn bị ngày lễ BABA chưa được lưu.'] },
   'attendance.leave_request_pending': {
@@ -54,9 +60,9 @@ const EXPECTED = {
     vi: ['Duyệt làm thêm giờ', 'Có giờ làm thêm cần duyệt hoặc từ chối.'] },
 };
 
-test('09-A-3/UI-FINAL/09-EXPANSION payload: all 15 active types show only the short business type as the title, KO/VI, same safe contract', () => {
-  const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).sort();
-  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort(), 'exactly the 15 active types');
+test('Push-capable types keep short, generic KO/VI text and the safe payload contract', () => {
+  const pushTypes = Object.keys(NOTIFICATION_TYPE_AREAS).filter(type=>type!==DAILY_RESERVATION_NOTIFICATION_TYPE).sort();
+  assert.deepEqual(pushTypes, Object.keys(EXPECTED).sort());
   for (const [typeCode, langs] of Object.entries(EXPECTED)) {
     for (const lang of ['ko', 'vi']) {
       const p = messages.buildPushPayload({ notificationId: 42, typeCode, lang, openCount: 3 });
@@ -79,7 +85,8 @@ test('09-A-3/UI-FINAL/09-EXPANSION payload: all 15 active types show only the sh
   assert.deepEqual(['ko', 'vi'].map(lang => { const p = messages.buildPushPayload({ notificationId: 1, typeCode: 'system.unknown', lang }); return [p.title, p.body]; }), [
     ['BABA 알림', '새 업무 알림이 있습니다. 앱에서 확인해주세요.'],
     ['Thông báo BABA', 'Có thông báo công việc mới. Mở ứng dụng để xem.']]);
-  assert.equal(pushTypes.length, 15);
+  assert.equal(pushTypes.length, 17);
+  assert.equal(NOTIFICATION_TYPE_AREAS[DAILY_RESERVATION_NOTIFICATION_TYPE], 'SALES');
   assert.deepEqual([...RETIRED_NOTIFICATION_TYPES], ['sales.pos_unpaid_long', 'ledger.inventory_purchase_pending']);
   assert.equal(NOTIFICATION_TYPE_AREAS['partner.supplier_payment_unconfirmed'], 'PARTNER');
 });

@@ -18,6 +18,11 @@ export const EXTRA_WORK_NOTIFICATION_TYPE = "payroll.extra_work_review";
 /** 20261228134928: an active keeping that expired, expires within 14 days or has no usable date; a year without saved BABA holidays. */
 export const KEEPING_NOTIFICATION_TYPE = "bar.keeping_expiry";
 export const HOLIDAY_NOTIFICATION_TYPE = "system.holiday_unprepared";
+export const DAILY_RESERVATION_NOTIFICATION_TYPE = "reservations.due_today";
+export const RESERVATION_WORK_TYPES = [
+  "reservations.zalo_registered", DAILY_RESERVATION_NOTIFICATION_TYPE, "reservations.inbox_review",
+] as const;
+export const isReservationNotification = (code: string) => (RESERVATION_WORK_TYPES as readonly string[]).includes(code);
 /**
  * 09-EXPANSION-REFINE: a retired type is never configured, created or pushed. Its past notifications and
  * audit stay readable (labels are kept). The DB enforces the same (types.retired_at, 20261222083500 and
@@ -33,6 +38,7 @@ export const WORK_NOTIFICATION_TYPES = [
   "attendance.early_leave_review", "attendance.missing_checkout",
   "ledger.inventory_purchase_review", "inventory.low_stock", SUPPLIER_PAYMENT_NOTIFICATION_TYPE,
   EXTRA_WORK_NOTIFICATION_TYPE, KEEPING_NOTIFICATION_TYPE, HOLIDAY_NOTIFICATION_TYPE,
+  ...RESERVATION_WORK_TYPES,
 ] as const;
 export const isWorkNotification = (typeCode: string) => (WORK_NOTIFICATION_TYPES as readonly string[]).includes(typeCode);
 export const isSalesWorkNotification = (typeCode: string) =>
@@ -133,6 +139,9 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   [EXTRA_WORK_NOTIFICATION_TYPE]: "PAYROLL",
   [KEEPING_NOTIFICATION_TYPE]: "BAR",
   [HOLIDAY_NOTIFICATION_TYPE]: "STORE",
+  "reservations.zalo_registered": "SALES",
+  "reservations.due_today": "SALES",
+  "reservations.inbox_review": "SALES",
 };
 
 export type NotificationPushScope = {

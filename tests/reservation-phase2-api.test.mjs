@@ -23,6 +23,7 @@ function harness(db) {
   const h=authHarness();const calls=[];let override;
   const api=loadTs('lib/reservations/server-api.ts',{'server-only':{},'next/server':nextMock,'@/lib/auth/server-auth':h.auth,
     '@/lib/pos/cukcuk/open-orders-scope':{openOrdersScope:()=>`${'a'.repeat(64)}:branch-fixture`},
+    '@/lib/notifications/work':{scheduleWorkNotificationSweep:()=>{}},
     '@/lib/common/business-time':time,'@/lib/zalo/webhook-poc':zalo,'./policy.ts':policy,'./dto.ts':dto,'./types.ts':types,
     '@/lib/supabase/server':{supabaseServer:{rpc:async(name,args)=>{
       calls.push([name,args]);
