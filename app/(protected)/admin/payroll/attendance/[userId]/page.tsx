@@ -485,14 +485,18 @@ export default function AttendanceUserDetailPage() {
             attendance_id: selectedRecord.id, expected_version: selectedRecord.leave_state_version ?? null }, t.leaveCancelDone);
     };
 
-    const [terminateOpen, setTerminateOpen] = useState(false);
+    // The employee and month the window was opened for: another one never takes over its date and confirmation.
+    const [terminateFor, setTerminateFor] = useState("");
+    const terminateOpen = terminateFor === scope;
+    // Coming back to the same employee does not open it again.
+    useEffect(() => () => setTerminateFor(""), [scope]);
     const [terminateError, setTerminateError] = useState("");
-    // Whether the date is stored, when the answer of the save itself did not arrive. Asked only then.
+    // What is stored, when the answer of the save itself did not arrive. Asked only then; the save is never sent again.
     const readTerminated = async (date: string): Promise<boolean | null> => {
         try {
             const response = await attendanceFetch(`/api/attendance/users?mode=admin_user_month&month=${date.slice(0, 7)}&user_id=${encodeURIComponent(String(userId))}`);
             const result = await response.json();
-            return response.ok && result.ok && result.user ? result.user.termination_date === date : null;
+            return response.ok && result.ok && result.user && Number(result.user.id) === userId ? result.user.termination_date === date && result.user.is_active === false : null;
         } catch {
             return null;
         }
@@ -506,35 +510,39 @@ export default function AttendanceUserDetailPage() {
         setMessage("");
         setTerminateError("");
         try {
-            let saved: boolean | null = null;
+            let outcome: "saved" | "refused" | "outdated" | "unknown" = "unknown";
             let error = "";
             try {
                 const response = await attendanceFetch("/api/admin/users", {
-                    method: "PATCH", headers: { "Content-Type": "application/json" },
+                    method: "PATCH", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(30_000),
                     body: JSON.stringify({ action: "terminate", id: userId, lang, terminationDate: date, confirmed: true, terminationReason: reason || null,
-                        terminationExpected: { hireDate: user.hire_date ?? null, terminationDate: user.termination_date ?? null } }),
+                        terminationExpected: { hireDate: user.hire_date ?? null, terminationDate: user.termination_date ?? null, isActive: user.is_active, role: user.role } }),
                 });
                 const result = await response.json();
-                if (response.ok && result.ok) saved = true;
-                // An answer with a code or below 500 says that nothing was saved. Outdated dates may be this very save, sent twice.
-                else if ((result.code || response.status < 500) && result.code !== "TERMINATION_STALE") saved = false;
+                if (response.ok && result.ok) outcome = "saved";
+                // An answer with a code or below 500 says that this request saved nothing.
+                else if (result.code === "TERMINATION_STALE") outcome = "outdated";
+                else if (result.code || response.status < 500) outcome = "refused";
                 error = typeof result.error === "string" && result.code ? result.error : "";
-            } catch { /* The answer is unknown; the stored date decides. */ }
-            const refused = saved === false;
-            if (saved === null) saved = await readTerminated(date);
+            } catch { /* The answer is unknown. */ }
             if (scopeRef.current !== mutationScope) return;
-            if (refused) {
+            if (outcome === "refused") {
                 setTerminateError(error || (lang === "vi" ? "Chưa lưu được. Vui lòng thử lại." : "저장되지 않았습니다. 다시 시도해주세요."));
                 return;
             }
-            if (!saved) {
-                // The shown dates may be outdated: read them again before anything else is tried.
-                setTerminateOpen(false);
+            if (outcome !== "saved") {
+                const stored = outcome === "unknown" ? await readTerminated(date) : null;
+                if (scopeRef.current !== mutationScope) return;
+                // Read again before anything else is tried. A stored date does not say who saved it.
+                setTerminateFor("");
+                invalidateMonthlyAttendanceSummary(date.slice(0, 7));
                 await fetchDetail();
-                if (scopeRef.current === mutationScope) setMessage(error || (lang === "vi" ? "Không xác nhận được kết quả lưu nên đã tải lại. Vui lòng kiểm tra ngày nghỉ việc." : "저장 결과를 확인하지 못해 다시 조회했습니다. 퇴사일 표시를 확인해주세요."));
+                if (scopeRef.current === mutationScope) setMessage(outcome === "outdated" ? error
+                    : stored ? (lang === "vi" ? `Không nhận được phản hồi khi lưu. Hiện đang lưu ngày làm việc cuối cùng là ${date}. Vui lòng kiểm tra lại.` : `저장 응답을 받지 못했습니다. 현재 마지막 재직일이 ${date}로 저장되어 있으니 확인해주세요.`)
+                    : (lang === "vi" ? "Cần kiểm tra kết quả lưu: không nhận được phản hồi. Vui lòng tải lại và xem ngày nghỉ việc trước khi thử lại." : "저장 결과 확인 필요: 응답을 받지 못했습니다. 다시 시도하기 전에 새로 조회해 퇴사일을 확인해주세요."));
                 return;
             }
-            setTerminateOpen(false);
+            setTerminateFor("");
             invalidateMonthlyAttendanceSummary(date.slice(0, 7));
             const done = lang === "vi" ? "Đã xử lý nghỉ việc." : "퇴사 처리했습니다.";
             setSelectedDate(date);
@@ -662,7 +670,7 @@ export default function AttendanceUserDetailPage() {
                         {terminationDate ? `${user?.hire_date ? " · " : ""}${lang === "vi" ? "Nghỉ việc" : "퇴사"} ${terminationDate} (${lang === "vi" ? "ngày làm việc cuối cùng" : "마지막 재직일"})` : ""}</span>
                     {/* Only for the employee that was really read, not for whatever the address says. */}
                     {!isSaving && loadedEmployee && <span style={employmentActionsStyle}>
-                    {canTerminate && <button type="button" onClick={() => { setTerminateError(""); setTerminateOpen(true); }} style={{ ...employmentLinkStyle, ...terminateButtonStyle }}>{lang === "vi" ? "Xử lý nghỉ việc" : "퇴사 처리"}</button>}
+                    {canTerminate && <button type="button" onClick={() => { setTerminateError(""); setTerminateFor(scope); }} style={{ ...employmentLinkStyle, ...terminateButtonStyle }}>{lang === "vi" ? "Xử lý nghỉ việc" : "퇴사 처리"}</button>}
                     <Link href={`/admin/users?userId=${encodeURIComponent(String(userId))}`} prefetch={false} style={employmentLinkStyle}>{lang === "vi" ? "Quản lý làm việc" : "재직관리"} ›</Link></span>}
                 </div>}
             </div>
@@ -718,6 +726,7 @@ export default function AttendanceUserDetailPage() {
             {/* Outside the swiped page, so that it stays over the whole screen. */}
             {terminateOpen && user && (canTerminate || isSaving) && (
                 <TerminateEmployeeModal
+                    key={scope}
                     name={staffNavigation.names[Number(user.id)] || user.name || "-"}
                     hireDate={user.hire_date ?? null}
                     initialDate={selectedDate}
@@ -725,7 +734,7 @@ export default function AttendanceUserDetailPage() {
                     isSaving={isSaving}
                     error={terminateError}
                     lang={lang}
-                    onClose={() => { if (!savingRef.current) setTerminateOpen(false); }}
+                    onClose={() => { if (!savingRef.current) setTerminateFor(""); }}
                     onConfirm={(date, reason) => void handleTerminate(date, reason)}
                 />
             )}
@@ -1793,11 +1802,13 @@ const employmentRowStyle: CSSProperties = {
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
+    flexWrap: "wrap",
     gap: 8,
     minWidth: 0,
 };
 
 const employmentTextStyle: CSSProperties = {
+    flex: "1 1 120px",
     minWidth: 0,
     fontSize: 11,
     color: "#6b7280",
@@ -1808,11 +1819,14 @@ const employmentActionsStyle: CSSProperties = {
     display: "flex",
     flexWrap: "wrap",
     justifyContent: "flex-end",
-    gap: 6,
+    gap: 14,
     flexShrink: 0,
+    marginLeft: "auto",
 };
 
 const terminateButtonStyle: CSSProperties = {
+    padding: 0,
+    border: 0,
     color: "#b91c1c",
     background: "#ffffff",
     cursor: "pointer",

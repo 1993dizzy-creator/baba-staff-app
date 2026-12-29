@@ -30,10 +30,10 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
   const allowed = (value: string) => isDateKey(value) && value <= today && (!hireDate || value >= hireDate);
   const [date, setDate] = useState(allowed(initialDate) ? initialDate : today);
   const [reason, setReason] = useState("");
-  // The confirmation belongs to one date: choosing another date asks again.
-  const [confirmedDate, setConfirmedDate] = useState("");
+  // The confirmation belongs to one date: choosing another date, or the same one again, asks again.
+  const [confirmed, setConfirmed] = useState(false);
   const valid = allowed(date);
-  const ready = valid && confirmedDate === date && !isSaving;
+  const ready = valid && confirmed && !isSaving;
   return (
     <PayrollModal title={t.title} closeLabel={t.close} onClose={onClose} footer={(
       <div style={styles.actions}>
@@ -44,7 +44,7 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
       <div style={styles.field}><span style={styles.label}>{t.employee}</span><strong style={styles.name}>{name}</strong></div>
       <label style={styles.field}>
         <span style={styles.label}>{t.lastDay}</span>
-        <input type="date" value={date} min={hireDate ?? undefined} max={today} disabled={isSaving} onChange={(event) => setDate(event.target.value)} style={styles.input} />
+        <input type="date" value={date} min={hireDate ?? undefined} max={today} disabled={isSaving} onChange={(event) => { setDate(event.target.value); setConfirmed(false); }} style={styles.input} />
         {!valid && <span style={styles.error}>{t.range}</span>}
       </label>
       <div style={styles.notice}><span>{t.notice}</span><span>{t.login}</span></div>
@@ -53,7 +53,7 @@ export default function TerminateEmployeeModal({ name, hireDate, initialDate, to
         <input value={reason} maxLength={500} disabled={isSaving} onChange={(event) => setReason(event.target.value)} style={styles.input} />
       </label>
       {valid && <label style={styles.confirm}>
-        <input type="checkbox" checked={confirmedDate === date} disabled={isSaving} onChange={(event) => setConfirmedDate(event.target.checked ? date : "")} />
+        <input type="checkbox" checked={confirmed} disabled={isSaving} onChange={(event) => setConfirmed(event.target.checked)} />
         <span>{t.confirm.replace("{name}", () => name).replace("{date}", date)}</span>
       </label>}
       {error && <div role="alert" style={styles.error}>{error}</div>}

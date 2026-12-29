@@ -68,14 +68,14 @@ export function enforceTerminationAccountPolicy({
   return { ok: true, update: enforcedUpdate };
 }
 
-export type TerminationExpected = { hireDate: string | null; terminationDate: string | null };
+export type TerminationExpected = { hireDate: string | null; terminationDate: string | null; isActive: boolean; role: string };
 
-/** The dates the sender saw; null when they were not sent (a page older than this check). */
+/** The employment the sender saw; null when they were not sent (a page older than this check). */
 export function readTerminationExpected(value: unknown): TerminationExpected | null {
   if (!value || typeof value !== "object") return null;
-  const { hireDate, terminationDate } = value as Record<string, unknown>;
+  const { hireDate, terminationDate, isActive, role } = value as Record<string, unknown>;
   const valid = (date: unknown): date is string | null => date === null || (typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date));
-  return valid(hireDate) && valid(terminationDate) ? { hireDate, terminationDate } : null;
+  return valid(hireDate) && valid(terminationDate) && typeof isActive === "boolean" && typeof role === "string" ? { hireDate, terminationDate, isActive, role } : null;
 }
 
 // One table for the calendar and the employee management page. {detail}: the months or dates the database named.
@@ -87,6 +87,9 @@ const TERMINATION_FAILURES: Record<string, { status: number; ko: string; vi: str
   TERMINATION_ATTENDANCE_AFTER: { status: 409, ko: "마지막 재직일 이후 근태·휴무 기록이 있습니다. 날짜와 기록을 먼저 확인해주세요. ({detail})", vi: "Có chấm công hoặc ngày nghỉ sau ngày làm việc cuối cùng. Vui lòng kiểm tra ngày và dữ liệu trước. ({detail})" },
   TERMINATION_DATE_IN_FUTURE: { status: 400, ko: "마지막 재직일은 오늘 이후 날짜로 설정할 수 없습니다.", vi: "Ngày làm việc cuối cùng không thể sau ngày hôm nay." },
   TERMINATION_DATE_BEFORE_HIRE_DATE: { status: 400, ko: "마지막 재직일은 입사일보다 빠를 수 없습니다.", vi: "Ngày làm việc cuối cùng không thể sớm hơn ngày vào làm." },
+  TERMINATION_NOT_ALLOWED: { status: 403, ko: "대표·마스터 계정은 퇴사 처리할 수 없습니다.", vi: "Không thể xử lý nghỉ việc cho tài khoản chủ hoặc master." },
+  REHIRE_DATE_NOT_AFTER_TERMINATION: { status: 400, ko: "복귀일은 이전 퇴사일 다음날부터 선택할 수 있습니다. 퇴사를 잘못 처리했다면 퇴사 처리 취소를 이용해주세요.", vi: "Ngày làm lại phải sau ngày nghỉ việc trước đó. Nếu xử lý nghỉ việc nhầm, vui lòng dùng chức năng hủy nghỉ việc." },
+  REHIRE_PREVIOUS_PAYROLL_UNPAID: { status: 409, ko: "이전 근무분의 급여가 아직 지급 완료되지 않아 복귀 처리할 수 없습니다. ({detail})", vi: "Lương của thời gian làm việc trước chưa được thanh toán xong nên chưa thể cho làm lại. ({detail})" },
   // The database does not have the protected save yet and refused the whole request.
   TERMINATION_NOT_READY: { status: 503, ko: "퇴사 처리 보호 기능이 아직 적용되지 않아 저장하지 않았습니다. 관리자에게 문의해주세요.", vi: "Chức năng bảo vệ khi xử lý nghỉ việc chưa được áp dụng nên chưa lưu. Vui lòng liên hệ quản trị viên." },
 };

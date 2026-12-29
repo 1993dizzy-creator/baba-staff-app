@@ -378,6 +378,11 @@ export async function PATCH(req: Request) {
         p_previous_level: previousInfo.level,
         p_salary_raise_enabled: typeof rehireSalaryRaise === "boolean" ? rehireSalaryRaise : null,
       });
+      const rehireFailureCode = terminationFailureCode(error?.message);
+      if (rehireFailureCode) {
+        const failure = terminationFailure(rehireFailureCode, lang, error?.details);
+        return NextResponse.json(failure.body, { status: failure.status });
+      }
       if (error) throw new Error(`Failed to rehire user: ${error.message}`);
       const [versions, nextVersions, mealAllowanceEligibility] = await Promise.all([
         loadEmployeeLevelProgramVersions([Number(id)], today),
@@ -432,12 +437,17 @@ export async function PATCH(req: Request) {
       );
     }
 
-    // Every change of the termination date is compared with the dates its sender saw, here and again under the row lock.
+    // Every change of the termination date is compared with the employment its sender saw, here and again under the row lock.
     const changesTermination = isTerminate
       || (Object.prototype.hasOwnProperty.call(update, "termination_date") && update.termination_date !== target.termination_date);
     const terminationExpected = readTerminationExpected(body.terminationExpected);
+    if (isTerminate && (target.is_system_account || isPayrollOwnerRole(target.role))) {
+      const failure = terminationFailure("TERMINATION_NOT_ALLOWED", lang);
+      return NextResponse.json(failure.body, { status: failure.status });
+    }
     if (changesTermination && (!terminationExpected
       || terminationExpected.hireDate !== target.hire_date || terminationExpected.terminationDate !== target.termination_date
+      || terminationExpected.isActive !== target.is_active || terminationExpected.role !== target.role
       || (isTerminate && (target.termination_date !== null || target.is_active !== true)))) {
       const failure = terminationFailure("TERMINATION_STALE", lang);
       return NextResponse.json(failure.body, { status: failure.status });
@@ -675,6 +685,8 @@ export async function PATCH(req: Request) {
       update.termination_context = {
         expectedHireDate: terminationExpected?.hireDate ?? null,
         expectedTerminationDate: terminationExpected?.terminationDate ?? null,
+        expectedIsActive: terminationExpected?.isActive ?? null,
+        expectedRole: terminationExpected?.role ?? null,
         source: isTerminate ? "attendance_calendar" : "employee_management",
         reason: nullableText(body.terminationReason)?.slice(0, 500) ?? null,
       };
@@ -685,7 +697,8 @@ export async function PATCH(req: Request) {
       "employee_update_profile_and_level_v11",
       {
         p_user_id: id,
-        p_updates: { ...update, position: derivedPosition },
+        // The calendar's termination leaves the legacy position alone too.
+        ...(isTerminate ? { p_updates: update } : { p_updates: { ...update, position: derivedPosition } }),
         p_level_program_enabled: levelProgramEnabled,
         p_effective_from: levelPolicyChanged ? levelEffectiveFrom : null,
         p_base_date_mode: requestedBaseDateMode,

@@ -1682,8 +1682,8 @@ function AdminUsersContent() {
           lang,
           id: original.id,
           updates,
-          // The server refuses to change the termination date when these are no longer the stored dates.
-          terminationExpected: { hireDate: original.hire_date || null, terminationDate: original.termination_date || null },
+          // The server refuses to change the termination date when these are no longer the stored values.
+          terminationExpected: { hireDate: original.hire_date || null, terminationDate: original.termination_date || null, isActive: original.is_active, role: original.role },
           terminationReason: terminationReason || null,
           levelProgramEnabled: levelDraft.included,
           levelBaseDateMode: levelDraft.baseDateMode,

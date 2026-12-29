@@ -83,8 +83,11 @@ function leaveStateConflict(lang: "ko" | "vi") {
   }, { status: 409 });
 }
 
-/** The database refuses a new record after the last employed day. */
+/** The database refuses a new record after the last employed day, and one without a check-out once the employment has ended. */
 function afterTerminationResponse(error: { message?: string }, lang: "ko" | "vi") {
+  if (error.message?.includes("ATTENDANCE_OPEN_AFTER_TERMINATION")) {
+    return NextResponse.json({ ok: false, code: "ATTENDANCE_OPEN_AFTER_TERMINATION", message: lang === "vi" ? "Nhân viên đã nghỉ việc. Vui lòng nhập cả giờ ra." : "퇴사 처리된 직원입니다. 퇴근시간까지 함께 입력해주세요." }, { status: 409 });
+  }
   return error.message?.includes("ATTENDANCE_AFTER_TERMINATION")
     ? NextResponse.json({ ok: false, code: "ATTENDANCE_AFTER_TERMINATION", message: lang === "vi" ? "Ngày này sau ngày nghỉ việc." : "퇴사일 이후 날짜입니다." }, { status: 409 })
     : null;
