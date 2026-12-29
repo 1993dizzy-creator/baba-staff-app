@@ -107,6 +107,7 @@ test('Phase D isolated PostgreSQL: contracts, work lifecycle, concurrent deliver
   const event = (type,id) => rows(`select id::int,status,body_ko,body_vi,href,occurred_at from notification_private.notifications
     where type_code=$1 and subject_id=$2 order by id`,[type,String(id)]);
   const recipients = async id => (await rows('select user_id::int from notification_private.recipients where notification_id=$1 order by user_id',[id])).map(row=>row.user_id);
+  const openCards = async user => (await rpc(service,'notification_list_v1',[user,'open',null,50])).items.map(n=>n.id);
   const setPolicy = (type, enabled, app, push, since = at('01:00')) => db.query(`update notification_private.policies
     set enabled=$2,in_app_enabled=$3,push_enabled=$4,updated_at=$5,revision=revision+1 where type_code=$1`,[type,enabled,app,push,since]);
   const timings = async fn => {
@@ -141,8 +142,11 @@ test('Phase D isolated PostgreSQL: contracts, work lifecycle, concurrent deliver
   await t.test('02:59/03:00 boundary, 03:17 seed, actual visit date and same-day return', async () => {
     assert.equal((await sweep()).items.some(x=>x.type===TODAY && x.subject===firstVisit.id),true);
     assert.equal((await sync(TODAY,firstVisit.id)).results.find(x=>x.type===TODAY).status,'created');
-    assert.match((await event(TODAY,firstVisit.id))[0].body_ko,/2028-06-10 02:50/);
+    const [early] = await event(TODAY,firstVisit.id);
+    assert.match(early.body_ko,/2028-06-10 02:50/);
+    assert.ok((await openCards(2)).includes(early.id));
     await setClock(db,at('03:00'));
+    assert.ok(!(await openCards(2)).includes(early.id),'the previous day cannot reappear before the rollover sweep');
     await sweep();
     await sync(TODAY,firstVisit.id);
     assert.equal((await event(TODAY,firstVisit.id))[0].status,'resolved');
@@ -179,7 +183,9 @@ test('Phase D isolated PostgreSQL: contracts, work lifecycle, concurrent deliver
     const [d] = await event(TODAY,reservation.id);
     assert.deepEqual(await recipients(n.id),[2]);
     assert.ok((await recipients(d.id)).includes(9));
-    assert.ok(!(await recipients(d.id)).includes(2));
+    assert.ok((await recipients(d.id)).includes(2));
+    assert.ok(!(await openCards(2)).includes(d.id));
+    assert.ok((await openCards(9)).includes(d.id));
     assert.match(n.body_ko,/21:00 · 4명\n미배정 · 확인 대기/);
     assert.match(n.body_vi,/Chưa xếp bàn · Chờ xác nhận/);
     assert.doesNotMatch(JSON.stringify(n),/SYNTHETIC-PRIVATE|offline-group/);
@@ -352,12 +358,185 @@ test('Phase D isolated PostgreSQL: contracts, work lifecycle, concurrent deliver
     assert.equal(await ready(policyClaim),false);
   });
 
+  await t.test('FIX-01-A: mark lock failures preserve writes and the existing sweep replays the exact facts', async () => {
+    const day = '2028-06-12';
+    const lock = await cluster.connect(null);
+    await setClock(db,at('10:01',day));
+    for (const type of types) await setPolicy(type,true,true,type!==TODAY,at('10:00',day));
+    await sweep(); // The seed has run before the affected writes.
+    const blocked = async fn => {
+      await lock.query('begin');
+      try {
+        await lock.query('lock table notification_private.work_marks in access exclusive mode');
+        return await fn();
+      } finally { await lock.query('rollback'); }
+    };
+    const recover = async (type,id) => {
+      for (let round=0; round<6; round+=1) {
+        const items = (await sweep()).items.filter(item=>types.includes(item.type));
+        for (const item of items) {
+          const result = await sync(item.type,item.subject);
+          assert.equal(result.status,'ok');
+          assert.ok(result.results.every(entry=>!['retry','unknown'].includes(entry.status)));
+          if (item.subject===id && (type===REVIEW ? item.type===REVIEW : [NEW,TODAY].includes(item.type))) return;
+        }
+      }
+      assert.fail(`Existing sweeps did not recover ${type}:${id}`);
+    };
+    const readEvidence = () => rows(`select type_code,subject_id::int,edge,review_intent from
+      notification_private.reservation_work_recovery order by id`);
+    // Defer three different source operations at the actual relation lock, including the automatic
+    // create event, a same-day manual booking and a classified review with its original intent.
+    const [saved,manual,review] = await blocked(async () => [
+      await auto(data('recover-auto',{message_at:at('10:01',day)}),at('19:30',day),service,{tableNames:['3']}),
+      await add(at('20:00',day)),
+      await raw(data('recover-review',{message_at:at('10:01',day),notification_review_intent:'change'})),
+    ]);
+    assert.equal(saved.status,'stored');
+    assert.equal(review.status,'stored');
+    const automatic = await byInbox(saved.inboxId);
+    assert.equal(automatic.status,'pending');
+    const evidence = await readEvidence();
+    assert.ok(evidence.some(e=>e.type_code===NEW && e.subject_id===automatic.id && e.edge==='open'));
+    assert.ok(evidence.some(e=>e.type_code===TODAY && e.subject_id===manual.id && e.edge==='open'));
+    assert.ok(evidence.some(e=>e.type_code===REVIEW && e.subject_id===review.inboxId && e.review_intent==='change'));
+    assert.equal((await rows(`select changes->>'notificationReviewIntent' intent from reservation_private.reservation_events
+      where inbox_id=$1 and event_type='inbox_received'`,[review.inboxId]))[0].intent,'change');
+    await setClock(db,at('10:02',day));
+    await recover(NEW,automatic.id);
+    await recover(TODAY,manual.id);
+    await recover(REVIEW,review.inboxId);
+    for (const [type,id] of [[NEW,automatic.id],[TODAY,manual.id],[REVIEW,review.inboxId]]) {
+      assert.deepEqual((await event(type,id)).map(n=>n.status),['open']);
+      await sync(type,id);
+      assert.equal((await event(type,id)).length,1);
+    }
+    for (const [type,id] of [[NEW,automatic.id],[REVIEW,review.inboxId]]) {
+      const [n] = await event(type,id);
+      assert.equal(n.occurred_at.toISOString(),new Date(at('10:01',day)).toISOString());
+      assert.equal((await rows('select count(*)::int n from notification_private.push_deliveries where notification_id=$1',[n.id]))[0].n,1);
+    }
+    assert.equal((await event(REVIEW,saved.inboxId)).length,0);
+    const stale = await raw(data('recover-predates-activation',{
+      message_at:at('09:59',day),notification_review_intent:'change',
+    }));
+    await sync(REVIEW,stale.inboxId);
+    assert.deepEqual(await event(REVIEW,stale.inboxId),[]);
+    const [updated,dismissed] = await blocked(async () => [
+      await rpc(service,'reservation_update_v1',[9,manual.id,manual.version,JSON.stringify({partySize:6})]),
+      await rpc(service,'reservation_inbox_dismiss_v1',[9,review.inboxId,'offline']),
+    ]);
+    assert.equal(updated.status,'ok');
+    assert.equal(dismissed.status,'ok');
+    await recover(TODAY,manual.id);
+    assert.match((await event(TODAY,manual.id))[0].body_ko,/6명/);
+    await recover(REVIEW,review.inboxId);
+    assert.deepEqual((await event(REVIEW,review.inboxId)).map(n=>n.status),['resolved']);
+    const cancellation = await blocked(()=>rpc(service,'reservation_transition_v1',[9,automatic.id,1,'cancelled','offline']));
+    assert.equal(cancellation.status,'ok');
+    await recover(NEW,automatic.id);
+    for (const type of [NEW,TODAY]) assert.deepEqual((await event(type,automatic.id)).map(n=>n.status),['resolved']);
+    assert.deepEqual(await readEvidence(),[]);
+    t.diagnostic('ACCESS EXCLUSIVE on work_marks: auto/manual/Inbox writes committed, deferred facts replayed and cleared.');
+  });
+
+  await t.test('FIX-01-B: new occurrence failure backs off for both types, then commits before per-user fallback', async () => {
+    const day = '2028-06-12';
+    await setClock(db,at('11:02',day));
+    await setPolicy(NEW,true,true,true,at('11:01',day));
+    const {inboxId} = await auto(data('retry-before-daily',{message_at:at('11:02',day)}),at('21:00',day),service,{tableNames:['3']});
+    const booking = await byInbox(inboxId);
+    const [{definition}] = await rows(`select pg_get_functiondef('notification_private.reservation_work_eval(text,bigint)'::regprocedure) definition`);
+    const injected = definition.replace("  state := 'clear';",`  if p_type = 'reservations.zalo_registered'
+      and current_setting('qa.reservation_unknown',true) = 'on' then
+      state := 'unknown'; return next; return;
+    end if;
+    state := 'clear';`);
+    assert.notEqual(injected,definition);
+    await db.query(injected);
+    try {
+      await service.query("set qa.reservation_unknown='on'");
+      const undecided = await sync(TODAY,booking.id);
+      assert.deepEqual(undecided.results.map(r=>[r.type,r.status]),[[NEW,'unknown']]);
+      assert.deepEqual(await event(TODAY,booking.id),[]);
+    } finally {
+      await service.query('reset qa.reservation_unknown');
+      await db.query(definition);
+    }
+    const lock = await cluster.connect(null);
+    await lock.query('begin');
+    try {
+      await lock.query('select 1 from notification_private.policies where type_code=$1 for update',[NEW]);
+      const failed = await sync(TODAY,booking.id);
+      assert.deepEqual(failed.results.map(r=>[r.type,r.status]),[[NEW,'retry']]);
+    } finally { await lock.query('rollback'); }
+    assert.deepEqual(await event(NEW,booking.id),[]);
+    assert.deepEqual(await event(TODAY,booking.id),[]);
+    assert.ok(!(await sweep(20,[NEW,TODAY])).items.some(item=>item.subject===booking.id));
+    await setClock(db,at('11:04',day));
+    assert.ok((await sweep(20,[NEW,TODAY])).items.some(item=>item.subject===booking.id));
+    const decision = await sync(NEW,booking.id);
+    assert.deepEqual(decision.results.map(r=>[r.type,r.status]),[[NEW,'created'],[TODAY,'created']]);
+    const [n] = await event(NEW,booking.id);
+    const [d] = await event(TODAY,booking.id);
+    assert.ok((await openCards(2)).includes(n.id));
+    assert.ok(!(await openCards(2)).includes(d.id));
+    assert.ok((await openCards(9)).includes(d.id));
+    await setPolicy(NEW,false,false,false,at('11:04',day));
+    await setClock(db,at('11:05',day));
+    const next = await auto(data('retry-policy-disabled',{message_at:at('11:05',day)}),at('21:15',day),service,{tableNames:['3']});
+    const off = await byInbox(next.inboxId);
+    await sync(TODAY,off.id);
+    assert.deepEqual(await event(NEW,off.id),[]);
+    assert.ok((await openCards(2)).includes((await event(TODAY,off.id))[0].id));
+  });
+
+  await t.test('FIX-01-C: live APP coverage switches independently without a new card, scan or Push', async () => {
+    const day = '2028-06-12';
+    const booking = await byInbox((await rows("select id::int from reservation_private.inbox where message_id='retry-before-daily'"))[0].id);
+    const [n] = await event(NEW,booking.id);
+    const [d] = await event(TODAY,booking.id);
+    const readIds = async user => (await openCards(user)).filter(id=>id===n.id || id===d.id);
+    assert.deepEqual(await readIds(2),[d.id]); // Type OFF since the preceding scenario.
+    assert.deepEqual(await readIds(9),[d.id]);
+    assert.deepEqual(await readIds(12),[]);
+    const start = (await rpc(service,'notification_unread_count_v1',[2])).openCount;
+    assert.equal((await rpc(service,'notification_mark_read_v1',[2,d.id])).status,'ok');
+    await setPolicy(NEW,true,true,true,at('11:05',day));
+    assert.deepEqual(await readIds(2),[n.id]);
+    assert.deepEqual(await readIds(9),[d.id]);
+    assert.equal((await rpc(service,'notification_unread_count_v1',[2])).openCount,start);
+    assert.equal((await rpc(service,'notification_mark_read_v1',[2,d.id])).status,'not_found');
+    assert.equal((await rpc(service,'notification_push_open_v1',[2,d.id])).status,'not_found');
+    await setPolicy(NEW,true,false,true,at('11:05',day));
+    assert.deepEqual(await readIds(2),[d.id]);
+    assert.ok((await rows('select read_at from notification_private.recipients where user_id=2 and notification_id=$1',[d.id]))[0].read_at);
+    const move = async (version,date) => (await rpc(service,'reservation_update_v1',[
+      9,booking.id,version,JSON.stringify({reservedAt:at('21:30',date)}),
+    ])).reservation;
+    const moved = await move(1,'2028-06-13');
+    await sync(TODAY,booking.id);
+    assert.deepEqual(await readIds(2),[]);
+    await move(moved.version,day);
+    await sync(TODAY,booking.id);
+    assert.deepEqual(await readIds(2),[d.id]);
+    await setPolicy(NEW,true,true,true,at('11:05',day));
+    assert.deepEqual(await readIds(2),[n.id]);
+    await db.query("update notification_private.policies set rules='{\"groups\":[],\"userIds\":[8]}' where type_code=$1",[NEW]);
+    assert.deepEqual(await readIds(2),[d.id]);
+    await db.query("update notification_private.policies set rules='{\"groups\":[],\"userIds\":[2]}' where type_code=$1",[NEW]);
+    assert.deepEqual(await readIds(2),[n.id]);
+    assert.deepEqual((await event(TODAY,booking.id)).map(item=>item.id),[d.id]);
+    assert.deepEqual((await event(NEW,booking.id)).map(item=>item.id),[n.id]);
+    assert.equal((await rows('select count(*)::int n from notification_private.push_deliveries where notification_id=$1',[d.id]))[0].n,0);
+  });
+
   const newOnMs = await timings(() => sweep());
   await db.query(`insert into reservation_private.reservations(customer_name,party_size,created_by,updated_by,reserved_at,business_date)
     select 'synthetic archive', 1, 9, 9, '2027-01-01 12:00+07'::timestamptz - (i || ' minutes')::interval, '2027-01-01'
     from generate_series(1,20000) i; analyze reservation_private.reservations;`);
   const [{ 'QUERY PLAN': plan }] = await rows(`explain (analyze,buffers,format json) select r.id
-    from reservation_private.reservations r where r.business_date = '2028-06-11'
+    from reservation_private.reservations r where r.business_date = '2028-06-12'
       and r.status in ('pending','confirmed') and r.pii_purged_at is null`);
   assert.match(JSON.stringify(plan),/reservations_business_date_idx/);
   await db.query(`insert into notification_private.work_marks(type_code,subject_id,edge)
