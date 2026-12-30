@@ -33,7 +33,8 @@ function fields(select){
 function project(row,select){
   const result={};
   for(const field of fields(select)){
-    const open=field.indexOf('(');
+    const open=field.indexOf('('),path=/^(\w+):source_snapshot->(\w+)$/.exec(field);
+    if(path){result[path[1]]=row.source_snapshot?.[path[2]]??null;continue}
     if(open<0){result[field]=row[field];continue}
     const alias=field.slice(0,open).split(':')[0],nested=field.slice(open+1,-1),value=row[alias];
     result[alias]=Array.isArray(value)?value.slice(0,alias==='allocations'?1000:Infinity).map(r=>project(r,nested)):value==null?null:project(value,nested);
@@ -50,7 +51,7 @@ function fixture(count=40,perParty=30){
       const id=party*10000+i,date=i%3===0?'2026-10-20':'2026-11-10';
       const row={id,party_id:party,original_amount:'100.125',due_date:null,status:i%4===0?'paid':'unpaid',created_at:date+'T12:00:00Z',party:{name:`Party ${party}`},expense:{id:id+1000000,type:'expense',source_type:'manual',source_key:null,business_date:date,status:i===9?'draft':'confirmed',memo:null,source_snapshot:i===8?{paymentVerification:'pending',item_name:'verify'}:{item_name:'purchase',evidence:'x'.repeat(100)}}};
       if(i===7)row.status='cancelled';
-      tables.ledger_payables.push(row);
+      tables.ledger_payables.push(row);tables.ledger_transactions.push(row.expense);
       // Some payments belong to ANOTHER party, and are allocated across parties.
       for(let j=0;j<3;j++){
         const payment={id:900000+j,type:'payable_payment',party_id:999,business_date:['2026-10-25','2026-11-15','2026-12-02'][j],status:i===6?'draft':'confirmed',source_type:'manual',source_key:null,source_snapshot:i===5?{prepayment:true}:{},amount:100000,economic_effect_sign:1,memo:'manual allocation',movements:[{amount:-100000}]};
@@ -68,7 +69,7 @@ function app(source,tables,{denied=false,errorTable=null,errorPage=0,providedCli
     const value=(r,k)=>k.split('.').reduce((v,key)=>v?.[key],r);
     const q={select(s){select=s;return q},range(a,b,options){if(!options?.referencedTable){from=a;to=b;}return q},maybeSingle(){single=true;return q},order(k,options){if(!options?.referencedTable)orders.push([k,options?.ascending!==false]);return q},
       eq(k,v){filters.push(r=>value(r,k)===v);return q},neq(k,v){filters.push(r=>value(r,k)!==v);return q},
-      lt(k,v){filters.push(r=>value(r,k)<v);return q},in(k,v){filters.push(r=>v.includes(value(r,k)));return q},
+      lt(k,v){filters.push(r=>value(r,k)<v);return q},gt(k,v){filters.push(r=>value(r,k)>v);return q},in(k,v){filters.push(r=>v.includes(value(r,k)));return q},
       then(resolve,reject){
         const error=table===errorTable&&from===errorPage?{code:'TEST_READ_ERROR'}:null;
         const all=(tables[table]??[]).filter(r=>filters.every(f=>f(r))).sort((a,b)=>{for(const [k,asc] of orders){const av=value(a,k),bv=value(b,k);if(av!==bv)return (av<bv?-1:1)*(asc?1:-1)}return 0});

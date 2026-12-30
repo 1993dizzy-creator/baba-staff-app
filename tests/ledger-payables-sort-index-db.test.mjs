@@ -3,13 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,readdirSync} from 'node:fs';
 import {PGlite} from '@electric-sql/pglite';
-import {SCHEMA,seed,dataApi,payablesRoute} from './helpers/ledger-payables-sql-fixture.mjs';
+import {OFFSET_ROUTE,SCHEMA,seed,dataApi,payablesRoute} from './helpers/ledger-payables-sql-fixture.mjs';
 
 const file=readdirSync('supabase/migrations').find(name=>name.endsWith('_ledger_payables_created_order_index.sql'));
 const MIGRATION=readFileSync('supabase/migrations/'+file,'utf8');
 const INDEX='ledger_payables_created_id_idx';
 async function request(db,query,options){
- const reads=[],route=payablesRoute(dataApi(async({text,values})=>(await db.query(text,values)).rows,read=>reads.push(read)),options);
+ const reads=[],route=payablesRoute(dataApi(async({text,values})=>(await db.query(text,values)).rows,read=>reads.push(read)),{source:OFFSET_ROUTE(),...options});
  return {...await route(query),reads,payables:reads.filter(r=>r.table==='ledger_payables')};
 }
 const eligible=async(db,where='true')=>(await db.query(`select p.id::int id from ledger_payables p join ledger_transactions t on t.id=p.expense_transaction_id

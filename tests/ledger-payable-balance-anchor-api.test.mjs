@@ -29,15 +29,15 @@ function app({missing=false,anchorError=null,later=false,backdated=false,denied=
  const tables={ledger_payables:rows,ledger_parties:[{id:5,name:'Coca-Cola'},{id:10,name:'Other'}],ledger_payable_allocations:allocations,ledger_payable_balance_anchors:[anchor],ledger_payable_anchor_settlements:converted?[{anchor_id:1,payable_id:4,transaction_id:104}]:[],ledger_transactions:[...rows.map(x=>x.expense),...(later?[payment]:[])]};
  if(periodic){tables.business_partner_ledger_parties=[{business_partner_id:5,ledger_party_id:5}];tables.business_partners=[{id:5,partner_type:'goods_supplier',payment_mode:'postpaid',settlement_mode:'scheduled',settlement_rule:'monthly_once',settlement_days:[0],default_payment_term_days:null}];}
  const client={from(table){
-  const filters=[];let from=0,to=999,single=false;
+  const filters=[],paths=[];let from=0,to=999,single=false;
   const field=(row,key)=>key.split('.').reduce((v,k)=>v?.[k],row);
-  const q={select(){return q},order(){return q},range(a,b){from=a;to=b;return q},maybeSingle(){single=true;return q},
+  const q={select(columns){for(const [,alias,key] of String(columns??'').matchAll(/(\w+):source_snapshot->(\w+)/g))paths.push([alias,key]);return q},order(){return q},range(a,b){from=a;to=b;return q},maybeSingle(){single=true;return q},
    eq(k,v){filters.push(r=>field(r,k)===v);return q},neq(k,v){filters.push(r=>field(r,k)!==v);return q},
-   lt(k,v){filters.push(r=>field(r,k)<v);return q},lte(k,v){filters.push(r=>field(r,k)<=v);return q},
+   lt(k,v){filters.push(r=>field(r,k)<v);return q},gt(k,v){filters.push(r=>field(r,k)>v);return q},lte(k,v){filters.push(r=>field(r,k)<=v);return q},
    in(k,v){filters.push(r=>v.includes(field(r,k)));return q},or(){return q},
    then(resolve,reject){
     const error=table==='ledger_payable_anchor_settlements'&&settlementMissing?{code:'PGRST205',message:"Could not find the table 'public.ledger_payable_anchor_settlements' in schema cache"}:table==='ledger_payable_balance_anchors'?(anchorError??(missing?{code:'PGRST205',message:"Could not find the table 'public.ledger_payable_balance_anchors' in schema cache"}:null)):null;
-    const data=(tables[table]??[]).filter(r=>filters.every(f=>f(r))).slice(from,to+1);
+    const data=(tables[table]??[]).filter(r=>filters.every(f=>f(r))).slice(from,to+1).map(r=>{if(!paths.length)return r;const own=x=>x?.source_snapshot?{...x,...Object.fromEntries(paths.map(([alias,key])=>[alias,x.source_snapshot[key]??null]))}:x;return {...r,expense:own(r.expense),payment:own(r.payment)}});
     return Promise.resolve({data:error?null:single?data[0]??null:data,error}).then(resolve,reject);
    }};return q;
  },rpc:async()=>({data:{},error:null})};

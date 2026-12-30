@@ -12,6 +12,59 @@ async function loadAll<T>(query:(from:number,to:number)=>PromiseLike<{data:T[]|n
   for(let from=0;;from+=1000){const result=await query(from,from+999);if(result.error)return {data:rows,error:result.error};rows.push(...result.data??[]);if((result.data?.length??0)<1000)return {data:rows,error:null}}
 }
 
+// Keyset pages: every page joins only its own rows. An offset page joins and sorts all the earlier rows again.
+async function loadAllById<T extends {id:unknown}>(query:(afterId:number)=>PromiseLike<{data:T[]|null;error:unknown}>){
+  const rows:T[]=[];
+  for(let after=0;;after=Number(rows[rows.length-1].id)){const result=await query(after);if(result.error)return {data:rows,error:result.error};rows.push(...result.data??[]);if((result.data?.length??0)<1000)return {data:rows,error:null}}
+}
+/** The evidence of the given transactions. One that cannot be found is an error, never an empty value. */
+async function loadTransactions<T extends {id:unknown}>(ids:readonly number[],query:(ids:number[])=>PromiseLike<{data:T[]|null;error:unknown}>){
+  const found=new Map<number,T>(),wanted=[...new Set(ids)];
+  for(let offset=0;offset<wanted.length;offset+=500){
+    const result=await query(wanted.slice(offset,offset+500));
+    if(result.error)return {data:found,error:result.error};
+    for(const row of result.data??[])found.set(Number(row.id),row);
+  }
+  return {data:found,error:found.size===wanted.length?null:{code:"PAYABLE_EVIDENCE_MISSING"}};
+}
+type PayableSourceRow={id:number;party_id:number;original_amount:number|string;due_date:string|null;status:string;created_at:string;party:unknown;expense:unknown};
+type PayableAllocationRow={id:number;payable_id:number;allocated_amount:number|string;created_at:string;payment:unknown};
+
+// Every payable is read (a paid one still counts in an earlier month), but of source_snapshot only the keys that the
+// calculation and 결제 미확인 use. memo and the whole snapshot follow for the rows that are returned (withEvidence).
+const SNAPSHOT_KEYS={v:"paymentVerification",o:"ownerBalanceAnchorId",n:"item_name",m:"item_name_vi",s:"supplier",q:"change_quantity",p:"purchase_price"} as const;
+async function loadPayableSources(nextMonthStart?:string):Promise<{data:PayableSourceRow[];error:unknown}>{
+  const result=await loadAllById(afterId=>{let query=supabaseServer.from("ledger_payables")
+    .select("id,party_id,original_amount,due_date,status,created_at,party:ledger_parties(name),expense:ledger_transactions!inner(id,type,source_type,source_key,business_date,status,v:source_snapshot->paymentVerification,o:source_snapshot->ownerBalanceAnchorId,n:source_snapshot->item_name,m:source_snapshot->item_name_vi,s:source_snapshot->supplier,q:source_snapshot->change_quantity,p:source_snapshot->purchase_price)")
+    .neq("status","cancelled").eq("expense.status","confirmed").gt("id",afterId);if(nextMonthStart)query=query.lt("expense.business_date",nextMonthStart);return query.order("id").range(0,999)});
+  const data=result.data.map(row=>{
+    const {id,type,source_type,source_key,business_date,status,...keys}=row.expense as unknown as {id:number;type:string;source_type:string;source_key:string|null;business_date:string;status:string}&Record<keyof typeof SNAPSHOT_KEYS,unknown>;
+    const source_snapshot=Object.fromEntries((Object.keys(SNAPSHOT_KEYS) as (keyof typeof SNAPSHOT_KEYS)[]).filter(key=>keys[key]!=null).map(key=>[SNAPSHOT_KEYS[key],keys[key]]));
+    return {...row,expense:{id,type,source_type,source_key,business_date,status,memo:null,source_snapshot}};
+  });
+  // The order of the response: newest first, then by id. Timestamps compare as text, a number would lose the microseconds.
+  data.sort((a,b)=>a.created_at===b.created_at?Number(a.id)-Number(b.id):a.created_at<b.created_at?1:-1);
+  return {data,error:result.error};
+}
+// Only a ledger correction can be a noncash adjustment (isPayableNonCashAdjustment): it alone needs its evidence.
+async function loadConfirmedAllocations():Promise<{data:PayableAllocationRow[];error:unknown}>{
+  const result=await loadAllById(afterId=>supabaseServer.from("ledger_payable_allocations")
+    .select("id,payable_id,allocated_amount,created_at,payment:ledger_transactions!inner(id,type,source_type,business_date,status,prepayment:source_snapshot->prepayment)")
+    .eq("payment.status","confirmed").gt("id",afterId).order("id").range(0,999));
+  if(result.error)return result;
+  const rows=result.data.map(row=>({...row,payment:row.payment as unknown as {id:number;type:string;source_type:string;business_date:string;status:string;prepayment:unknown}}));
+  const evidence=await loadTransactions(rows.filter(row=>row.payment.source_type==="ledger_correction").map(row=>Number(row.payment.id)),ids=>supabaseServer.from("ledger_transactions")
+    .select("id,source_key,source_snapshot,amount,economic_effect_sign,memo,movements:ledger_movements(amount)").in("id",ids));
+  return {error:evidence.error,data:rows.map(row=>{
+    const {prepayment,...payment}=row.payment;
+    return {...row,payment:{...payment,source_snapshot:prepayment===true?{prepayment}:{},...evidence.data.get(Number(payment.id))}};
+  })};
+}
+async function withEvidence<T extends {expense:{id:number;memo:string|null;source_snapshot:Record<string,unknown>|null}|null}>(rows:readonly T[]){
+  const evidence=await loadTransactions(rows.flatMap(row=>row.expense?[Number(row.expense.id)]:[]),ids=>supabaseServer.from("ledger_transactions").select("id,memo,source_snapshot").in("id",ids));
+  return {error:evidence.error,data:evidence.error?[]:rows.map(row=>{const own=row.expense&&evidence.data.get(Number(row.expense.id));return own?{...row,expense:{...row.expense,memo:own.memo as string|null,source_snapshot:own.source_snapshot as Record<string,unknown>|null}}:row})};
+}
+
 export const dynamic = "force-dynamic";
 async function getPayables(request: Request) {
   const auth = await requireLedgerActor(); if (auth.response) return auth.response;
@@ -25,22 +78,21 @@ async function getPayables(request: Request) {
   const historyPartyId=historyPartyParam===null?null:Number(historyPartyParam);
   if(historyPartyId!==null&&(month===null||!Number.isSafeInteger(historyPartyId)||historyPartyId<=0))return ledgerJson({ok:false,code:"INVALID_HISTORY_PARTY"},400);
   const emptyRows=Promise.resolve({data:[],error:null});
-  const payableRead=loadAll((from,to)=>{let query=supabaseServer.from("ledger_payables")
+  const payableRead:Promise<{data:PayableSourceRow[];error:unknown}>=historyPartyId===null?loadPayableSources(bounds?.nextMonthStart):loadAll((from,to)=>{let query=supabaseServer.from("ledger_payables")
       .select("id,party_id,original_amount,due_date,status,created_at,party:ledger_parties(name),expense:ledger_transactions!inner(id,type,source_type,source_key,business_date,status,memo,source_snapshot)")
-      .neq("status","cancelled").eq("expense.status","confirmed");if(bounds)query=query.lt("expense.business_date",bounds.nextMonthStart);if(historyPartyId!==null)query=query.eq("party_id",historyPartyId);return query.order("created_at",{ascending:false}).order("id").range(from,to)});
-  async function loadAllocations(){
-    const read=(from:number,to:number,ids?:number[])=>{
-      let query=supabaseServer.from("ledger_payable_allocations").select("id,payable_id,allocated_amount,created_at,payment:ledger_transactions!inner(id,type,source_type,source_key,source_snapshot,amount,economic_effect_sign,memo,business_date,status,movements:ledger_movements(amount))").eq("payment.status","confirmed");
-      if(ids)query=query.in("payable_id",ids);
-      return query.order("id").range(from,to);
+      .neq("status","cancelled").eq("expense.status","confirmed");if(bounds)query=query.lt("expense.business_date",bounds.nextMonthStart);query=query.eq("party_id",historyPartyId);return query.order("created_at",{ascending:false}).order("id").range(from,to)});
+  async function loadAllocations():Promise<{data:PayableAllocationRow[];error:unknown}>{
+    if(historyPartyId===null)return loadConfirmedAllocations();
+    const read=(from:number,to:number,ids:number[])=>{
+      const query=supabaseServer.from("ledger_payable_allocations").select("id,payable_id,allocated_amount,created_at,payment:ledger_transactions!inner(id,type,source_type,source_key,source_snapshot,amount,economic_effect_sign,memo,business_date,status,movements:ledger_movements(amount))").eq("payment.status","confirmed");
+      return query.in("payable_id",ids).order("id").range(from,to);
     };
-    if(historyPartyId===null)return loadAll((from,to)=>read(from,to));
     // Scope by payable IDs, never by payment.party_id: one payment can span parties.
     // Keep every payment date for the anchor/prepayment rules applied below.
     const sources=await payableRead;
     if(sources.error)return {data:[],error:sources.error};
     const ids=sources.data.filter(row=>!asOfDate||row.expense && (row.expense as unknown as {business_date:string}).business_date<=asOfDate).map(row=>Number(row.id));
-    const rows:Awaited<ReturnType<typeof read>>["data"]=[];
+    const rows:PayableAllocationRow[]=[];
     for(let offset=0;offset<ids.length;offset+=200){
       const result=await loadAll((from,to)=>read(from,to,ids.slice(offset,offset+200)));
       if(result.error)return result;
@@ -89,7 +141,9 @@ async function getPayables(request: Request) {
   const balances=calculatePayableBalances(ordinarySources,allConfirmedAllocations,month??undefined,anchorResult.data,asOfDate);
   const allocationsByPayable=new Map<number,typeof asOfAllocations>();
   for(const allocation of asOfAllocations){const list=allocationsByPayable.get(Number(allocation.payable_id))??[];list.push(allocation);allocationsByPayable.set(Number(allocation.payable_id),list)}
-  const payables=balances.payables.map(row=>({...row,allocations:(allocationsByPayable.get(Number(row.id))??[]).map(item=>({allocated_amount:item.allocated_amount}))}));
+  const returned=await withEvidence(balances.payables);
+  if(returned.error){console.error("[LEDGER_PAYABLES_GET_FAILED]",returned.error);return ledgerJson({ok:false,code:"PAYABLES_LOAD_FAILED"},500)}
+  const payables=returned.data.map(row=>({...row,allocations:(allocationsByPayable.get(Number(row.id))??[]).map(item=>({allocated_amount:item.allocated_amount}))}));
   const openByParty=new Map<number,typeof payables>();
   for(const row of payables){const id=Number(row.party_id),list=openByParty.get(id)??[];list.push(row);openByParty.set(id,list)}
   const sourceByParty=new Map<number,typeof ordinarySources[number]>();

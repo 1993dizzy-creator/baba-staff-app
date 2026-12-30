@@ -3,6 +3,7 @@
 // It is not the PostgREST binary. Shape follows production on 2026-12-24: ~3,000 payables, 27 parties,
 // ~515-byte snapshots, up to 317 payables sharing one created_at.
 import {readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import ts from 'typescript';
 import * as payables from '../../lib/ledger/payables.ts';
@@ -82,7 +83,9 @@ export function buildSql({table,select,filters,orders,from,to}){
  function level(alias,list,path){
   const columns=[],joins=[];
   for(const field of list){
-   const open=field.indexOf('(');if(open<0){columns.push(`${alias}.${q(field)}`);continue;}
+   const open=field.indexOf('('),path_=/^(\w+):(\w+)->(\w+)$/.exec(field);
+   if(path_){columns.push(`${alias}.${q(path_[2])}->'${path_[3]}' AS ${q(path_[1])}`);continue;}
+   if(open<0){columns.push(`${alias}.${q(field)}`);continue;}
    const name=field.slice(0,open).split(':')[0],inner=field.slice(0,open).includes('!inner'),[target,foreign,local]=LINK[name];
    const child=q(`${name}_${joins.length+1}_t`),result=q(`${name}_${joins.length+1}`),nested=level(child,fields(field.slice(open+1,-1)),[...path,name]);
    const own=filters.filter(f=>f[0].split('.').slice(0,-1).join('.')===[...path,name].join('.')).map(f=>condition(child,[f[0].split('.').at(-1),f[1],f[2]]));
@@ -102,24 +105,27 @@ export function dataApi(run,log=()=>{}){
  return {from(table){
   const s={table,select:'*',filters:[],orders:[],from:0,to:999};
   const b={select(v){s.select=v;return b;},range(f,t){s.from=f;s.to=t;return b;},order(c,o){s.orders.push([c,o?.ascending!==false]);return b;},
-   eq(c,v){s.filters.push([c,'=',v]);return b;},neq(c,v){s.filters.push([c,'<>',v]);return b;},lt(c,v){s.filters.push([c,'<',v]);return b;},in(c,v){s.filters.push([c,'in',v]);return b;},
+   eq(c,v){s.filters.push([c,'=',v]);return b;},neq(c,v){s.filters.push([c,'<>',v]);return b;},lt(c,v){s.filters.push([c,'<',v]);return b;},gt(c,v){s.filters.push([c,'>',v]);return b;},in(c,v){s.filters.push([c,'in',v]);return b;},
    then(ok,bad){return (async()=>{const sql=buildSql(s);const start=performance.now();
     try{const rows=await run({...sql,table});const data=JSON.parse(rows[0].body);log({table,from:s.from,data,ms:performance.now()-start,...sql});return {data,error:null};}
     catch(error){return {data:null,error:{code:error.code,message:error.message}};}})().then(ok,bad);}};
   return b;
  }};
 }
-function compile(file,deps){
- const mod={exports:{}},code=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
+function compile(file,deps,source=readFileSync(file,'utf8')){
+ const mod={exports:{}},code=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
  new Function('require','module','exports',code)(name=>{assert.ok(name in deps,name);return deps[name];},mod,mod.exports);return mod.exports;
 }
-/** The actual route handler of this checkout over `client`. */
-export function payablesRoute(client,{denied=false}={}){
+export const ROUTE='app/api/admin/ledger/payables/route.ts';
+/** The route as it was before the reads were reduced (offset pages of whole rows, sorted by created_at). */
+export const OFFSET_ROUTE=()=>execFileSync('git',['show',`5e441605b58ebe3bedcb5b03dbbe1b59ca59a0eb:${ROUTE}`],{encoding:'utf8'});
+/** The actual route handler of this checkout, or the given `source` of it, over `client`. */
+export function payablesRoute(client,{denied=false,source}={}){
  const server={'@/lib/supabase/server':{supabaseServer:client}};
  const anchors=compile('lib/ledger/payable-balance-anchor-data.ts',server);
- const route=compile('app/api/admin/ledger/payables/route.ts',{...server,'@/lib/ledger/payables':payables,'@/lib/ledger/payment-verification':verification,
+ const route=compile(ROUTE,{...server,'@/lib/ledger/payables':payables,'@/lib/ledger/payment-verification':verification,
   '@/lib/ledger/settlement-periods':settlement,'@/lib/common/business-time':businessTime,'@/lib/ledger/payable-balance-anchor-data':anchors,
   '@/lib/ledger/inventory-display':{withInventoryDisplay:async rows=>rows},
-  '@/lib/ledger/server':{requireLedgerActor:async()=>denied?{response:Response.json({ok:false},{status:403})}:{actor:{id:2}},ledgerJson:(body,status=200)=>Response.json(body,{status})}});
+  '@/lib/ledger/server':{requireLedgerActor:async()=>denied?{response:Response.json({ok:false},{status:403})}:{actor:{id:2}},ledgerJson:(body,status=200)=>Response.json(body,{status})}},source);
  return async query=>{const response=await route.GET(new Request('http://isolated/payables'+query));return {status:response.status,text:await response.text()};};
 }

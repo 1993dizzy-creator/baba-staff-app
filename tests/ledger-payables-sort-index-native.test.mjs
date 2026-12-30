@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {nativeInventoryPostgres} from './helpers/inventory-native-postgres.mjs';
-import {SCHEMA,seed,dataApi,payablesRoute} from './helpers/ledger-payables-sql-fixture.mjs';
+import {OFFSET_ROUTE,SCHEMA,seed,dataApi,payablesRoute} from './helpers/ledger-payables-sql-fixture.mjs';
 
 const MIGRATION=readFileSync('supabase/migrations/'+readdirSync('supabase/migrations').find(name=>name.endsWith('_ledger_payables_created_order_index.sql')),'utf8');
 const SETTINGS="set work_mem='2184kB';set jit=off;set random_page_cost=1.1;set effective_cache_size='384MB';set max_parallel_workers_per_gather=1;set effective_io_concurrency=0";
@@ -20,7 +20,7 @@ test('payables sort index: measured before/after',{skip:!process.env.QA_POSTGRES
   const pool=[];for(let i=0;i<6;i++){const c=await runtime.connect(db.name);await c.query(SETTINGS);pool.push(c);}
   let turn=0;const reads=[];
   const run=({text,values})=>pool[turn++%pool.length].query({name:createHash('md5').update(text).digest('hex'),text,values}).then(r=>r.rows);
-  const route=payablesRoute(dataApi(run,read=>reads.push(read)));
+  const route=payablesRoute(dataApi(run,read=>reads.push(read)),{source:OFFSET_ROUTE()});
   return {db,pool,reads,route,async close(){for(const c of pool)await c.end();await db.close();}};
  }
  // The real prepared statement: EXPLAIN EXECUTE is the only way to see the generic plan.
