@@ -10,7 +10,7 @@ import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
 import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
-import { compareDeductionLine, createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
+import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
 import { menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
@@ -84,16 +84,11 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   // The POS name and both languages stay searchable, whichever is on screen.
   const rows = useMemo(() => costs && data && deduction ? data.menus.map((menu) => {
     const status = menuStatus(costs, menu);
-    const recipeDiff = [null, ...menu.options.map((option) => option.id)].some((optionId) => {
-      const recipe = costs.recipeOf(menu.id, optionId), connection = deduction.target(menu, optionId);
-      return connection.status === "recipe" && recipe?.kind === "recipe" && connection.active.some((row) =>
-        compareDeductionLine(row, recipe.lines.find((line) => line.inventoryItemId === row.inventoryItemId), costs.itemById.get(row.inventoryItemId)) !== "unchanged");
-    });
     return {
-      menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code), cost: costs.evaluate(menu.id),
+      menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code),
       status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
       deductionStatus: unconfirmed.has(menu.id) ? "unknown" as const : deduction.statusFor(menu),
-      recipeDiff: !unconfirmed.has(menu.id) && recipeDiff, showCostWarning: status !== "none", sale: costs.saleOf(menu),
+      sale: costs.saleOf(menu),
       text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
     };
   }) : [], [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
@@ -131,24 +126,25 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
       {failed ? (
         <div className={styles.error} role="alert">{t.loadFailed} <button type="button" onClick={() => void load()}>{t.retry}</button></div>
       ) : null}
-      {!data && !failed ? <LoadingState label={t.loading} /> : null}
+      {!data && !failed ? <div className={styles.initialLoading}><LoadingState label={t.loading} /></div> : null}
       {data && costs && deduction ? (
         <>
-          <div className={styles.partButtons} role="group" aria-label={t.part}>
+          <div className={styles.menuParts} role="group" aria-label={t.part}>
             {MENU_PARTS.map((value) => (
               <button key={value} type="button" aria-pressed={part === value} data-part={value} onClick={() => selectPart(value)}
-                style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>
+                style={part === value ? { background: PART_META[value].color } : undefined}>
                 {PART_META[value].emoji} {t.parts[value]}
               </button>
             ))}
           </div>
-          <div key={part} className={styles.categories} role="group" aria-label={t.category}>
+          <div key={part} className={`${styles.categories} ${styles.menuCategories}`} role="group" aria-label={t.category}>
             {categories.map((value) => {
               const count = value === "all" ? inPart.length : inPart.filter((row) => row.category === value).length;
               return (
                 <button key={value} type="button" aria-pressed={category === value} data-category={value} aria-label={`${categoryName(value)} ${count}`}
                   onClick={(event) => { setCategory(value); event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" }); }}>
-                  {value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categoryShort[value] ?? t.categories[value]}`}
+                  {value !== "all" && value !== UNCLASSIFIED ? <span className={styles.categoryCode}>{value}</span> : null}
+                  {value === "all" ? t.all : t.categoryShort[value] ?? t.categories[value]}
                   <b>{count}</b>
                 </button>
               );
@@ -197,19 +193,15 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, title, cost, status, deductionStatus, recipeDiff, showCostWarning }) => (
+              {visible.map(({ menu, title, status, deductionStatus }) => (
                 <li key={menu.id}>
-                  <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })} data-menu={menu.id}>
-                    <span className={styles.code}>{menu.code || "-"}</span>
-                    <strong className={styles.rowName}>{title}
-                      {/* "Not registered" already says that the cost is not known. Every other state does not. */}
-                      {showCostWarning && (cost.level === "partial" || cost.level === "unavailable") ? <small>{t.costOpen[cost.level]}</small> : null}
-                    </strong>
-                    <span className={styles.rowStatuses}>
-                      {status === "unknown" ? <span className={styles.badge} data-status={status}>{d.recipeUnknown}</span> : <StatusBadge status={status} t={t} short />}
-                      <span className={styles.deductionBadge} data-deduction-status={deductionStatus}>{d.statuses[deductionStatus]}</span>
-                      {recipeDiff ? <span className={styles.issue} data-recipe-difference>{d.recipeDifference}</span> : null}
+                  <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })}
+                    data-menu={menu.id} data-deduction-status={deductionStatus}>
+                    <span className={styles.menuCode} data-long-code={(menu.code?.length ?? 0) > 3 || undefined}>
+                      <span>{menu.code || "-"}</span>
                     </span>
+                    <strong className={styles.rowName}>{title}</strong>
+                    {status === "unknown" ? <span className={styles.badge} data-status={status}>{d.recipeUnknown}</span> : <StatusBadge status={status} t={t} short />}
                     <span className={styles.arrow} aria-hidden="true">›</span>
                   </button>
                 </li>
@@ -232,7 +224,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
         </>
       ) : null}
-      <button className={styles.secondary} data-advanced type="button" onClick={() => onAdvanced()}>{d.advanced}</button>
+      {data || failed ? <button className={styles.secondary} data-advanced type="button" onClick={() => onAdvanced()}>{d.advanced}</button> : null}
     </Container>
   );
 }

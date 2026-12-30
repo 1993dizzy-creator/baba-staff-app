@@ -1,6 +1,6 @@
 const ko = {
   tabCost: "레시피 관리", tabDeduction: "POS 재고차감", tabs: "화면 구분",
-  loading: "메뉴 원가를 불러오는 중...", loadFailed: "메뉴 원가를 불러오지 못했습니다.", retry: "다시 시도",
+  loading: "메뉴를 불러오는 중...", loadFailed: "메뉴 원가를 불러오지 못했습니다.", retry: "다시 시도",
   separate: "원가 분석 전용입니다. 여기서 저장해도 재고차감 설정과 재고는 바뀌지 않습니다.",
   storageMissing: "저장 기능과 판매 순위는 DB 적용 후 사용할 수 있습니다. 지금은 기존 연결 기준 추정만 표시합니다.",
   search: "메뉴명·코드·분류 검색", sort: "정렬", sortAmount: "판매금액순", sortQuantity: "판매수량순", sortCode: "코드순",
@@ -68,7 +68,7 @@ const ko = {
 };
 const vi: typeof ko = {
   tabCost: "Quản lý công thức", tabDeduction: "Trừ kho POS", tabs: "Chọn màn hình",
-  loading: "Đang tải giá vốn món...", loadFailed: "Không tải được giá vốn món.", retry: "Thử lại",
+  loading: "Đang tải danh sách món...", loadFailed: "Không tải được giá vốn món.", retry: "Thử lại",
   separate: "Chỉ dùng để phân tích giá vốn. Lưu ở đây không thay đổi cài đặt trừ kho và tồn kho.",
   storageMissing: "Chức năng lưu và xếp hạng bán hàng dùng được sau khi áp dụng DB. Hiện chỉ hiển thị ước tính theo liên kết có sẵn.",
   search: "Tìm tên món, mã, nhóm", sort: "Sắp xếp", sortAmount: "Theo doanh số", sortQuantity: "Theo số lượng", sortCode: "Theo mã",

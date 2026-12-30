@@ -211,7 +211,7 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
       let page = await open(f,{ lang,width,data,deductionEnabled:true });
       const dialog = page.getByRole('dialog');
       const cocktail = await see(page,2);
-      assert.equal(await cocktail.locator('[data-deduction-status]').getAttribute('data-deduction-status'),'review');
+      assert.equal(await cocktail.getAttribute('data-deduction-status'),'review');
       await cocktail.click();
       assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
       await dialog.locator('[data-deduction-comparison] summary').click();
@@ -266,7 +266,7 @@ test('FIX-03 shows the stored four-decimal conversion and prevents a zero deduct
       let page = await open(f,{ lang,width,deductionEnabled:true,data:{ ...DATA,mappings:[...mappings,current],recipes:[saved(0.045,'L')] } });
       const dialog = page.getByRole('dialog');
       const menu = await see(page,2);
-      assert.equal(await menu.locator('[data-deduction-status]').getAttribute('data-deduction-status'),'recipe');
+      assert.equal(await menu.getAttribute('data-deduction-status'),'recipe');
       await menu.click();
       await dialog.locator('[data-deduction-comparison] summary').click();
       const unchanged = dialog.locator('[data-deduction-diff=unchanged]');
@@ -305,9 +305,10 @@ for (const width of [320, 390, 1280]) {
         const page = await open(f,{ width, lang, data, deductionEnabled:true }), text = menuDeductionText[lang], t = menuCostText[lang];
         const d = page.getByRole('dialog'), box = d.locator('[data-deduction-summary]'), prefix = `fix01-${lang}-${width}`;
         const row = await see(page,5);
-        assert.equal(await row.locator('[data-deduction-status]').getAttribute('data-deduction-status'),'recipe');
-        assert.equal(await row.locator('[data-recipe-difference]').innerText(),text.recipeDifference);
+        assert.equal(await row.getAttribute('data-deduction-status'),'recipe');
+        assert.ok(!(await row.innerText()).includes(text.recipeDifference));
         await shot(page,`${prefix}-list`); await row.click();
+        await box.getByText(text.recipeDifference, { exact: true }).waitFor();
         const saveConnection = d.getByRole('button',{ name:text.saveConnection, exact:true });
         const confirmChange = d.getByRole('checkbox',{ name:text.confirmChange });
         await confirmChange.waitFor();
@@ -445,7 +446,7 @@ for (const width of [320, 390, 1280]) {
         await page.evaluate(() => { window.mode = 'load-failed'; });
         await page.locator('[data-advanced-back]').click();
         await page.getByText(t.loadFailed).waitFor();
-        assert.equal(await row(page, 3).locator('[data-deduction-status]').getAttribute('data-deduction-status'), 'unknown');
+        assert.equal(await row(page, 3).getAttribute('data-deduction-status'), 'unknown');
       }
     } finally { await f.close(); }
   });
@@ -459,12 +460,12 @@ test('list: by code first, one state per menu, cost and sales inside, no zero co
     const listed = () => page.locator('[data-menu]').evaluateAll(n => n.map(x => x.dataset.menu)), pick = part => page.locator(`[data-part="${part}"]`).click(), state = async value => { await page.locator('[data-filter]').click(); await page.locator(`[data-filter-status=${value}]`).click(); };
     await pick('etc'); assert.deepEqual(await listed(), ['1', '6']); await pick('bar'); assert.deepEqual(await listed(), ['2', '3']); await pick('kitchen'); assert.deepEqual(await listed(), ['5', '4']);
     assert.deepEqual(await page.evaluate(() => { const top = s => document.querySelector(s).getBoundingClientRect().top; return [top('[data-part]'), top('[data-category]'), top('input[type=search]'), top('[data-count]'), top('[data-menu]')]; }).then(tops => tops.every((y, i) => !i || y > tops[i - 1])), true, 'part, category, search, count, list');
-    assert.equal(await page.getByLabel(t.sort).inputValue(), 'code'); assert.equal(await page.locator('[data-count]').innerText(), '주방 전체 2'); assert.equal(await row(page, 5).innerText().then(x => x.replace(/\s+/g, ' ')), 'A2 고르곤졸라 (L) 미등록 차감 연결 ›');
+    assert.equal(await page.getByLabel(t.sort).inputValue(), 'code'); assert.equal(await page.locator('[data-count]').innerText(), '주방 전체 2'); assert.equal(await row(page, 5).innerText().then(x => x.replace(/\s+/g, ' ')), 'A2 고르곤졸라 (L) 미등록 ›');
     assert.equal(await row(page, 5).evaluate(n => n.getBoundingClientRect().height >= 44 && n.getBoundingClientRect().width === n.closest('li').getBoundingClientRect().width), true, 'the whole row opens the recipe');
     assert.doesNotMatch(await page.locator('main').innerText(), /2,000₫|280,000₫|20,720,000₫/, 'amounts are one tap away');
     assert.match(await info(page, 1), /38,775₫\s*추정/); assert.match(await info(page, 5), /고르곤졸라[\s\S]*2,000₫\s*일부만 확인[\s\S]*\[A2\] Gorgonzola[\s\S]*280,000₫[\s\S]*2026-11-27 ~ 2026-12-26[\s\S]*74개 · 20,720,000₫/); assert.match(await info(page, 2), /jack's whirlwind[\s\S]*산정 불가[\s\S]*\[S3\] Rượu pha chế jack's whirlwind/);
     assert.match(await info(page, 3), /판매 연결 확인 필요/); assert.doesNotMatch(await info(page, 3), /최근 판매 없음/); await page.getByText(t.unmatched('15,150,000₫')).click(); await page.getByText(/직접 입력 메뉴 · Món nhập tay/).waitFor(); await page.getByText(t.unmatched('15,150,000₫')).click();
-    assert.match(await info(page, 6), /원가 미확인[\s\S]*무료 제공/); assert.equal(await row(page, 6).locator('[data-status]').getAttribute('data-status'), 'none'); assert.doesNotMatch(await page.locator('main').innerText(), /(^|\s)0₫/);
+    assert.match(await info(page, 6), /산정 불가[\s\S]*무료 제공/); assert.equal(await row(page, 6).locator('[data-status]').getAttribute('data-status'), 'none'); assert.doesNotMatch(await page.locator('main').innerText(), /(^|\s)0₫/);
     await state('none'); await page.locator('[data-filter]').click(); await page.locator('[data-deduction-filter]').selectOption('ignored'); assert.deepEqual(await listed(), ['6']); assert.equal(await page.locator('[data-filter-status]').count(), 0); assert.equal(await page.locator('[data-count]').innerText(), '기타 전체 1/2'); assert.equal(await page.locator('[data-filter]').getAttribute('data-active'), 'true'); await shot(page, 'fix03-ko-390-1-filtered');
     await pick('kitchen'); await page.getByText(t.empty).waitFor(); await page.locator('[data-filter-reset]').click(); await page.getByRole('button', { name: t.filterReset + ': ' + menuDeductionText.ko.statuses.ignored }).click(); assert.deepEqual(await listed(), ['5', '4']); assert.equal(await page.locator('[data-filter-reset]').count(), 0); await page.locator('[data-filter]').click(); await shot(page, 'fix03-ko-390-2-filter-open'); await page.locator('[data-filter]').click();
     const find = page.getByRole('searchbox', { name: t.search }); await find.fill('ruou pha che'); await page.getByText(t.empty).waitFor(); await page.locator('[data-elsewhere=bar]').click(); assert.deepEqual(await listed(), ['2', '3']); assert.equal(await page.locator('[data-elsewhere]').count(), 0); for (const [text, id] of [['HIGHBALL', '3'], ['t3', '3'], ['[S3] Rượu pha chế jack', '2']]) { await find.fill(text); assert.deepEqual(await listed(), [id], text); } await find.fill('');
@@ -567,14 +568,22 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280]]) test(`no a
   } finally { await f.close(); }
 });
 
-test('a verified menu whose cost can no longer be known keeps its warning on the list, also next to "excluded"', async () => {
+test('unknown costs stay visible in the detail for verified and deduction-excluded menus', async () => {
   const f = await fixture(), t = menuCostText.ko;
   try {
     const line = { inventoryItemId: 1, quantity: 45, unit: 'ml', itemName: 'Jack', itemUnit: 'Chai', itemContentQuantity: 700, itemContentUnit: 'ml', verifiedUnitPrice: 560000, verifiedManagedQuantity: 45 / 700, verifiedCost: 36000 };
     const recipe = { id: 1, kind: 'recipe', targetType: 'product', productId: 2, optionId: null, version: 1, note: null, savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-01T01:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: 36000, lines: [line] };
     let page = await open(f, { data: { ...DATA, recipes: [recipe] } }); assert.equal(await (await see(page, 2)).locator('[data-status]').innerText(), t.statusShort.verified); assert.ok(!(await row(page, 2).innerText()).includes('원가'));
-    assert.ok((await (await see(page, 6)).innerText()).includes(t.costOpen.unavailable), 'excluded is not "costs nothing"');
-    page = await open(f, { data: { ...DATA, recipes: [recipe], inventory: DATA.inventory.map(i => i.id === 1 ? { ...i, price: null } : i) } }); const text = await (await see(page, 2)).innerText(); assert.ok(text.includes(t.costOpen.unavailable) || text.includes(t.costOpen.partial), text); await shot(page, 'fix03-ko-390-3-cost-lost');
+    const excluded = await see(page, 6);
+    assert.ok(!(await excluded.innerText()).includes(t.costOpen.unavailable));
+    await excluded.click();
+    await page.getByRole('dialog').locator('[data-fold=cost] summary').getByText(t.level.unavailable, { exact: true }).waitFor();
+    page = await open(f, { data: { ...DATA, recipes: [recipe], inventory: DATA.inventory.map(i => i.id === 1 ? { ...i, price: null } : i) } });
+    await (await see(page, 2)).click();
+    const cost = page.getByRole('dialog').locator('[data-fold=cost] summary [data-level]');
+    await cost.waitFor();
+    assert.ok(['unavailable', 'partial'].includes(await cost.getAttribute('data-level')));
+    await shot(page, 'fix03-ko-390-3-cost-lost');
   } finally { await f.close(); }
 });
 
