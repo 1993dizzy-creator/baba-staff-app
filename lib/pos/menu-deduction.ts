@@ -1,4 +1,4 @@
-import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostData } from "./menu-cost.ts";
+import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostCoreData } from "./menu-cost.ts";
 import { recipeQuantity } from "./recipe-quantity.ts";
 
 export const DEDUCTION_STATUSES = ["unlinked", "recipe", "direct", "keg", "combo", "option", "ignored", "manual", "review", "unknown"] as const;
@@ -60,7 +60,7 @@ function directLine(mapping?: DeductionMapping): DeductionLine[] {
     : [];
 }
 
-export function createMenuDeduction(data: MenuCostData) {
+export function createMenuDeduction(data: MenuCostCoreData) {
   const mappings = new Map<string, DeductionMapping[]>();
   const kegs = Map.groupBy(data.kegs, (keg) => keg.productId);
   const items = new Map(data.inventory.map((item) => [item.id, item]));

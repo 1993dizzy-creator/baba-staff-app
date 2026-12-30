@@ -41,7 +41,6 @@
 .listHead > span { flex: 1 1 auto; min-width: 0; }
 .listHead b { color: #111827; }
 .listHead button { min-height: 32px; padding: 4px 10px; border: 1px solid #111827; border-radius: 999px; background: #fff; color: #111827; font-size: 12px; font-weight: 700; white-space: nowrap; cursor: pointer; }
-.listHead select { min-height: 34px; padding: 4px 0; border: 0; background: none; color: #111827; font-size: 13px; font-weight: 700; }
 .field input, .field select, .noteInput, .lineInput input, .lineInput select {
   min-width: 0; min-height: 40px; padding: 7px 10px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #111827; font-size: 16px;
 }
@@ -69,10 +68,6 @@
 .costValue small { color: #667085; font-size: 11px; white-space: nowrap; }
 .costValue { flex-wrap: wrap; }
 .costValue .past { flex-basis: 100%; text-align: right; }
-.unmatched { margin: 8px 0; padding: 8px 12px; border: 1px solid #ead6b0; border-radius: 6px; background: #fffaf0; color: #6b4a00; font-size: 12px; }
-.unmatched summary { font-weight: 700; cursor: pointer; }
-.unmatched ul { max-height: 220px; margin: 6px 0 0; padding: 0; list-style: none; overflow-y: auto; }
-.unmatched li { padding: 4px 0; overflow-wrap: anywhere; }
 .costValue[data-level="verified"] strong { color: #17603f; }
 .costValue[data-level="partial"] strong { color: #98a2b3; }
 .badge { justify-self: end; padding: 3px 8px; border-radius: 10px; background: #eef0f3; color: #475467; font-size: 11px; font-weight: 700; white-space: nowrap; }

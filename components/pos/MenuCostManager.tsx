@@ -4,12 +4,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import MenuCostEditor, { type CostTarget } from "@/components/pos/MenuCostEditor";
-import { StatusBadge, won } from "@/components/pos/MenuCostParts";
+import { StatusBadge } from "@/components/pos/MenuCostParts";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
-import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
+import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
@@ -23,7 +23,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const { lang } = useLanguage();
   const t = menuCostText[lang];
   const d = menuDeductionText[lang];
-  const [data, setData] = useState<MenuCostData | null>(null);
+  const [data, setData] = useState<MenuCostCoreData | null>(null);
   const [failed, setFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [part, setPart] = useState<MenuPart>(() => defaultMenuPart(getUser()?.part));
@@ -31,7 +31,6 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<RecipeStatus | "all">("all");
   const [deductionFilter, setDeductionFilter] = useState<DeductionStatus | "all">("all");
-  const [sort, setSort] = useState<"amount" | "quantity" | "code">("code");
   const [filtering, setFiltering] = useState(false);
   const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
@@ -44,7 +43,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     request.current = controller;
     setRefreshing(true);
     try {
-      const response = await fetchInventoryApi("/api/admin/pos/menu-costs", {
+      const response = await fetchInventoryApi("/api/admin/pos/menu-costs/core", {
         cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]),
       }, () => !controller.signal.aborted);
       const body = await response.json();
@@ -87,8 +86,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     return {
       menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code),
       status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
-      deductionStatus: unconfirmed.has(menu.id) ? "unknown" as const : deduction.statusFor(menu),
-      sale: costs.saleOf(menu),
+      deductionStatus: failed || refreshing || unconfirmed.has(menu.id) ? "unknown" as const : deduction.statusFor(menu),
       text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
     };
   }) : [], [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
@@ -98,8 +96,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const matches = rows.filter((row) => (filter === "all" || row.status === filter)
     && (deductionFilter === "all" || row.deductionStatus === deductionFilter) && row.text.includes(keyword));
   const visible = matches.filter((row) => row.part === part && (category === "all" || row.category === category)).toSorted((a, b) =>
-    (sort === "code" ? 0 : (b.sale?.[sort] ?? 0) - (a.sale?.[sort] ?? 0))
-    || (a.menu.code ?? "").localeCompare(b.menu.code ?? "", "en", { numeric: true }) || a.menu.id - b.menu.id);
+    (a.menu.code ?? "").localeCompare(b.menu.code ?? "", "en", { numeric: true }) || a.menu.id - b.menu.id);
   // A search looks at the chosen part only, so what it finds elsewhere is pointed out.
   const elsewhere = keyword ? MENU_PARTS.map((value) => ({ value, count: matches.filter((row) => row.part === value).length }))
     .filter(({ value, count }) => count > (value === part ? visible.length : 0)) : [];
@@ -117,14 +114,13 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     ...current, mappings: [...current.mappings.filter((record) =>
       record.productId !== target.productId || record.optionId !== target.optionId), ...records],
   });
-  const unmatched = costs?.unmatchedSales ?? [];
   const close = useCallback(() => setTarget(null), []);
 
   return (
     <Container noPaddingTop>
       {data?.storage === "missing" ? <p className={styles.notice} role="status">{t.storageMissing}</p> : null}
       {failed ? (
-        <div className={styles.error} role="alert">{t.loadFailed} <button type="button" onClick={() => void load()}>{t.retry}</button></div>
+        <div className={styles.error} role="alert">{data ? t.staleRead : t.loadFailed} <button type="button" onClick={() => void load()}>{t.retry}</button></div>
       ) : null}
       {!data && !failed ? <div className={styles.initialLoading}><LoadingState label={t.loading} /></div> : null}
       {data && costs && deduction ? (
@@ -182,9 +178,6 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
             <span data-count>{category === "all" ? `${t.parts[part]} ${t.all}` : categoryName(category)} <b>{visible.length === inCategory.length ? visible.length : `${visible.length}/${inCategory.length}`}</b></span>
             {filter !== "all" ? <button type="button" data-filter-reset aria-label={`${t.filterReset}: ${recipeLabel(filter)}`} onClick={() => selectFilter("all")}>{recipeLabel(filter)} ×</button> : null}
             {deductionFilter !== "all" ? <button type="button" aria-label={`${t.filterReset}: ${d.statuses[deductionFilter]}`} onClick={() => setDeductionFilter("all")}>{d.statuses[deductionFilter]} ×</button> : null}
-            <select value={data.sales ? sort : "code"} onChange={(event) => setSort(event.target.value as typeof sort)} aria-label={t.sort} disabled={!data.sales}>
-              <option value="code">{t.sortCode}</option><option value="amount">{t.sortAmount}</option><option value="quantity">{t.sortQuantity}</option>
-            </select>
           </div>
           {elsewhere.length ? (
             <p className={styles.elsewhere}>{t.elsewhere} {elsewhere.map(({ value, count }) => (
@@ -208,17 +201,9 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
               ))}
             </ul>
           ) : <p className={styles.empty}>{t.empty}</p>}
-          {unmatched.length ? (
-            <details className={styles.unmatched}>
-              <summary>{t.unmatched(won(unmatched.reduce((sum, sale) => sum + sale.amount, 0)))}</summary>
-              <p className={styles.hint}>{t.unmatchedHint}</p>
-              <ul>{unmatched.toSorted((a, b) => b.amount - a.amount).map((sale, index) => (
-                <li key={index}><span>{[t.saleKind[sale.kind], sale.code, sale.name].filter(Boolean).join(" · ")}</span> {t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount))}</li>
-              ))}</ul>
-            </details>
-          ) : null}
           {active && target && costs.menuById.has(target.productId) ? (
             <MenuCostEditor key={`${target.productId}:${target.optionId ?? ""}`} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
+              dataCurrent={!failed && !refreshing}
               onOpen={setTarget} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : null}

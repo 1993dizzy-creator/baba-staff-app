@@ -23,11 +23,13 @@ const SECRET_FIXTURE = 'fixture-only-pos-admin-secret';
 const OK = { status: 200 };
 const MAPPING_404 = { status: 404, error: 'POS mapping was not found.' };
 const KEG_400 = { status: 400, error: 'Selected inventory item is not a valid ml Keg item.' };
+const CORE = 'app/api/admin/pos/menu-costs/core/route.ts';
 const routes = [
   ['app/api/pos/products/route.ts', 'GET', SALES, OK],
   ['app/api/admin/pos/products/sync/route.ts', 'POST', SALES, OK],
   ['app/api/pos/products/rebuild-from-receipts/route.ts', 'POST', ['owner', 'master'], OK],
   ['app/api/admin/pos/mappings/route.ts', 'GET', ALL, OK],
+  [CORE, 'GET', ALL, { status: 503 }],
   ['app/api/admin/pos/mappings/route.ts', 'POST', ALL, { status: 400, error: 'posProductId and mappingType are required.' }],
   ['app/api/admin/pos/mappings/reconcile/route.ts', 'POST', ALL, OK],
   ['app/api/admin/pos/mappings/validation/route.ts', 'GET', ALL, OK],
@@ -136,7 +138,7 @@ async function call(path, method, harness, db = fakeDb()) {
   try {
     const response = await api[method](request(method), context).catch(() => Response.json({}, { status: 599 }));
     const body = await response.clone().json().catch(() => ({}));
-    return { status: response.status, error: body.error, code: body.code, body };
+    return { status: response.status, error: body.error ?? (path === CORE ? body.code : undefined), body };
   } finally { console.error = log; }
 }
 
@@ -236,14 +238,15 @@ test('product sync forwards the session user to the secret-guarded internal sync
 test('a failed session user lookup returns the JSON 500 contract with no business access and no internal sync', () => withEnv(async (fetches) => {
   const tokens = loadTs('lib/auth/session-token.ts');
   const token = tokens.createServerSessionToken(3);
-  const failingUsers = { from() { const q = { select: () => q, eq: () => q, async maybeSingle() { return { data: null, error: { message: 'users lookup unavailable' } }; } }; return q; } };
+  const failingUsers = { from() { const q = { select: () => q, eq: () => q, abortSignal: () => q, async maybeSingle() { return { data: null, error: { message: 'users lookup unavailable' } }; } }; return q; } };
   const auth = loadTs('lib/auth/server-auth.ts', { 'server-only': {}, '@/lib/auth/server-session': { readServerSession: async () => tokens.verifyServerSessionToken(token) }, '@/lib/supabase/server': { supabaseServer: failingUsers } });
   for (const [path, method] of routes) {
     const db = fakeDb(); const before = fetches.length;
     const result = await call(path, method, { auth }, db);
     assert.equal(result.status, 500, `${method} ${path} (got ${JSON.stringify(result)})`);
     assert.equal(result.body.ok, false, `${method} ${path} must answer JSON ok:false`);
-    assert.match(String(result.error), /Failed to verify authenticated actor/, `${method} ${path}`);
+    if (path === CORE) assert.equal(result.body.code, 'COST_LOAD_FAILED');
+    else assert.match(String(result.error), /Failed to verify authenticated actor/, `${method} ${path}`);
     assert.equal(db.ops.length, 0, `${method} ${path} must not touch business tables`);
     assert.equal(fetches.length, before, `${method} ${path} must not call an internal sync`);
   }
