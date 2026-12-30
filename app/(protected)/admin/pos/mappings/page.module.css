@@ -1690,3 +1690,7 @@
     width: 100%;
   }
 }
+.optionRow[data-focused-option="true"] {
+  outline: 2px solid #245f78;
+  outline-offset: -2px;
+}

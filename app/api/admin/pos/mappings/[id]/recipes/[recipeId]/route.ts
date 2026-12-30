@@ -3,10 +3,15 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   getMappingAdminActor,
   getPositiveInteger,
-  getPositiveNumber,
   getRecipeMapping,
+  isMappingWriteConflict,
+  matchesLegacyMappingExpectation,
+  mappingRecipeConflict,
+  mappingRecipeQuantityRange,
+  mutateMappingRecipe,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
+import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,8 +24,7 @@ type JsonObject = Record<string, unknown>;
 async function getAuthorizedRecipe(params: {
   mappingIdValue: string;
   recipeIdValue: string;
-}) {
-  const auth = await getMappingAdminActor();
+}, auth: Awaited<ReturnType<typeof getMappingAdminActor>>) {
   if (!auth.ok) {
     return {
       response: NextResponse.json(
@@ -81,7 +85,23 @@ async function getAuthorizedRecipe(params: {
     };
   }
 
-  return { actor, mappingId, recipe };
+  return { actor, mappingId, recipe, mapping };
+}
+
+async function prepareRecipeWrite(id: string, recipeId: string, action: "edit" | "disable" | "delete", body: JsonObject) {
+  const auth = await getMappingAdminActor();
+  if (!auth.ok) return { response: NextResponse.json({ ok: false, error: auth.code, code: auth.code }, { status: auth.status }) };
+  const parent = getPositiveInteger(id), child = getPositiveInteger(recipeId);
+  if (!parent || !child) {
+    return { response: NextResponse.json({ ok: false, error: "Invalid mapping or recipe id." }, { status: 400 }) };
+  }
+  const guarded = await mutateMappingRecipe(auth.actor.id, parent, child, action, body);
+  if (guarded?.response) return { response: guarded.response };
+  if (guarded?.result) return { response: NextResponse.json({ ok: true, ...guarded.result }) };
+  const legacy = await getAuthorizedRecipe({ mappingIdValue: id, recipeIdValue: recipeId }, auth);
+  if ("response" in legacy) return legacy;
+  if (!matchesLegacyMappingExpectation(body.expectedMapping, legacy.mapping)) return { response: mappingRecipeConflict() };
+  return legacy;
 }
 
 function hasOwn(body: JsonObject, key: string) {
@@ -137,16 +157,16 @@ export async function PATCH(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const authorization = await getAuthorizedRecipe({
-      mappingIdValue: id,
-      recipeIdValue: recipeId,
-    });
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const authorization = await prepareRecipeWrite(id, recipeId, "edit", body);
+    if ("response" in authorization) return authorization.response;
+    if (body.expectedVersion !== Number(authorization.recipe.version ?? 1)) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
 
-    const quantityPerPosUnit = hasOwn(body, "quantityPerPosUnit")
-      ? getPositiveNumber(body.quantityPerPosUnit)
-      : getPositiveNumber(authorization.recipe.quantity_per_pos_unit);
+    const quantityPerPosUnit = recipeQuantity(hasOwn(body, "quantityPerPosUnit")
+      ? body.quantityPerPosUnit
+      : authorization.recipe.quantity_per_pos_unit);
     const isRequired = hasOwn(body, "isRequired")
       ? body.isRequired === true
       : authorization.recipe.is_required !== false;
@@ -172,15 +192,7 @@ export async function PATCH(
       ? getOptionalText(body.sourcePackageContentUnit)
       : authorization.recipe.source_package_content_unit ?? null;
 
-    if (!quantityPerPosUnit) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "quantityPerPosUnit must be greater than zero.",
-        },
-        { status: 400 }
-      );
-    }
+    if (quantityPerPosUnit === null) return mappingRecipeQuantityRange();
 
     if (
       sourceQuantity === undefined ||
@@ -238,6 +250,7 @@ export async function PATCH(
 
     return NextResponse.json({ ok: true, recipe: data });
   } catch (error) {
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     if (isMissingMappingSchemaError(error)) {
       return NextResponse.json(
         {
@@ -266,12 +279,13 @@ export async function DELETE(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const authorization = await getAuthorizedRecipe({
-      mappingIdValue: id,
-      recipeIdValue: recipeId,
-    });
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const authorization = await prepareRecipeWrite(id, recipeId, body.hardDelete === true ? "delete" : "disable", body);
+    if ("response" in authorization) return authorization.response;
+    const currentVersion = Number(authorization.recipe.version ?? 1);
+    if (body.expectedVersion !== currentVersion) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
 
     if (body.hardDelete === true) {
       if (authorization.recipe.is_active === true) {
@@ -287,6 +301,7 @@ export async function DELETE(
         .eq("id", authorization.recipe.id)
         .eq("mapping_id", authorization.mappingId)
         .eq("is_active", false)
+        .eq("version", currentVersion)
         .select("id")
         .maybeSingle();
 
@@ -312,7 +327,6 @@ export async function DELETE(
       return NextResponse.json({ ok: true, recipe: authorization.recipe });
     }
 
-    const currentVersion = Number(authorization.recipe.version ?? 1);
     const { data, error } = await supabaseServer
       .from("pos_item_mapping_recipes")
       .update({
@@ -341,6 +355,7 @@ export async function DELETE(
 
     return NextResponse.json({ ok: true, recipe: data, softDeleted: true });
   } catch (error) {
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     if (isMissingMappingSchemaError(error)) {
       return NextResponse.json(
         {

@@ -15,8 +15,11 @@ const BASE = `
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
   create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
   create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
-    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz);
-  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, source_quantity numeric, source_unit text, is_active boolean not null default true);
+    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz,
+    source_package_content_quantity numeric, source_package_content_unit text, mapping_version integer default 1, pos_item_code text, pos_product_code_snapshot text);
+  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric(12,4) not null check (quantity_per_pos_unit > 0),
+    source_quantity numeric check (source_quantity > 0), source_unit text, is_active boolean not null default true,
+    source_package_content_quantity numeric check (source_package_content_quantity > 0), source_package_content_unit text, is_required boolean default true, version integer default 1);
   create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
   create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',
@@ -30,7 +33,7 @@ const BASE = `
   insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000},{"Id":"ice","Description":"Ice","Price":0},{"Id":"gone","Description":"Gone","Price":0,"InActive":true}]}]}'),
     (3,'p3','CB1','Set',690000,'{"Children":[{"Id":"p1","Code":"A1","Name":"Pizza","Quantity":1}]}'),(4,'p4','L3','Sapporo',70000,'{}');
   insert into pos_item_mappings(id,pos_product_id,target_type,pos_option_id,mapping_type,inventory_item_id) values(1,1,'product',null,'recipe',null),(2,2,'product',null,'ignore',null),(3,2,'option','jack','direct',1),(4,3,'product',null,'combo',null),(5,4,'product',null,'manual',null);
-  insert into pos_item_mapping_recipes values(1,1,2,0.2,null,null,true);
+  insert into pos_item_mapping_recipes(id,mapping_id,inventory_item_id,quantity_per_pos_unit) values(1,1,2,0.2);
   insert into inventory_keg_tracking_mappings values(1,'product',4,6,330,'ml',true);
   insert into pos_sales_receipts(id,payment_status,is_canceled,business_date) values(1,3,false,'2026-12-26'),(2,3,true,'2026-12-26'),(3,1,false,'2026-12-26'),(4,3,false,'2026-11-26'),(5,3,false,'2026-11-27');`;
 export const PROTECTED = ['inventory', 'inventory_logs', 'inventory_price_logs', 'inventory_keg_sessions', 'inventory_keg_tracking_mappings', 'pos_item_mappings', 'pos_item_mapping_recipes', 'pos_inventory_deductions', 'pos_products', 'pos_sales_receipts', 'pos_sales_receipt_lines', 'users'];
@@ -42,7 +45,7 @@ const cluster = await startPushCluster('cost-recipe', { bare: true }), { admin }
 const hooks = { calls: [], actor: { id: 1, role: 'owner' }, beforeRpc: null, afterRpc: null };
 // Just enough of PostgREST for these routes, on the service_role connection.
 function from(table) {
-  const where = [], params = []; let columns = '*', order = '', limit = '', single = false;
+  const where = [], params = []; let columns = '*', order = '', limit = '', single = false, update = null;
   const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); return api; };
   const api = {
     select(list) {
@@ -52,16 +55,29 @@ function from(table) {
       if (embedded) { const [, alias, child, inner] = embedded.match(/^(\w+):(\w+)\((.*)\)$/); columns += `,(select coalesce(json_agg(c),'[]') from (select ${names(inner)} from ${child} where version_id=${table}.id) c) as "${alias}"`; }
       return api;
     },
+    update(values) {
+      update = Object.entries(values).map(([key, value]) => {
+        params.push(value);
+        return `${key}=$${params.length}`;
+      }).join(',');
+      return api;
+    },
     eq: (key, value) => add(`${key}=?`, value), in: (key, value) => add(`${key}=any(?)`, value), is: key => { where.push(`${key} is null`); return api; }, not: key => { where.push(`${key} is not null`); return api; },
     order: (key, options) => { order = ` order by ${key}${options?.ascending === false ? ' desc' : ''}`; return api; }, limit: n => { limit = ` limit ${n}`; return api; }, range: (a, b) => { limit = ` limit ${b - a + 1} offset ${a}`; return api; },
     maybeSingle: () => { single = true; return api; },
-    then: (done, bad) => { hooks.calls.push(table); return service.query(`select ${columns} from ${table}${where.length ? ' where ' + where.join(' and ') : ''}${order}${limit}`, params)
-      .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad); },
+    then: (done, bad) => {
+      hooks.calls.push(table);
+      const filter = where.length ? ' where ' + where.join(' and ') : '';
+      const query = update ? `update ${table} set ${update}${filter} returning ${columns}` : `select ${columns} from ${table}${filter}${order}${limit}`;
+      return service.query(query, params)
+        .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad);
+    },
   };
   return api;
 }
 async function rpc(name, args, on = service) {
   hooks.calls.push(name); const keys = Object.keys(args);
+  if (hooks.unavailableRpc === name) return { data: null, error: { code: 'PGRST202', message: `Could not find function public.${name}(...)` } };
   await hooks.beforeRpc?.(name);
   try { return { data: (await on.query(`select public.${name}(${keys.map((key, i) => `${key}=>$${i + 1}`)}) r`, keys.map(key => Array.isArray(args[key]) ? JSON.stringify(args[key]) : args[key]))).rows[0].r, error: null }; }
   catch (error) { return { data: null, error: error.code === '42883' ? { code: 'PGRST202', message: `Could not find the function public.${name}(${keys}) in the schema cache` } : { code: error.code, message: error.message } }; }
@@ -71,13 +87,19 @@ async function rpc(name, args, on = service) {
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role; alter default privileges in schema public grant execute on functions to anon, authenticated, service_role; ${BASE}`);
   const service = await cluster.connect('service_role');
   const once = async (name, args) => { const result = await rpc(name, args); const hook = hooks.afterRpc; await hook?.(name); return result; };
-  const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: { from, rpc: once } }],
+  const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: {
+    from, rpc: (...args) => { const pending = once(...args); pending.abortSignal = () => pending; return pending; },
+  } }],
     ['@/lib/auth/server-auth', { requireRole: async roles => !hooks.actor ? { ok: false, status: 401, code: 'RELOGIN_REQUIRED' } : roles.includes(hooks.actor.role) ? { ok: true, actor: hooks.actor } : { ok: false, status: 403, code: 'FORBIDDEN' } }]]);
   const cache = new Map();
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
+  const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
+  const catalogRoute = load('app/api/admin/pos/mappings/route.ts', stubs, cache);
+  const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
+  const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

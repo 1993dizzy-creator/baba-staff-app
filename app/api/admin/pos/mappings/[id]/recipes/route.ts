@@ -3,12 +3,18 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   getMappingAdminActor,
   getPositiveInteger,
-  getPositiveNumber,
   getRecipeMapping,
   getSupabaseErrorCode,
   inventoryItemExists,
+  isMappingWriteConflict,
+  matchesLegacyMappingExpectation,
+  mappingRecipeConflict,
+  mappingRecipeQuantityRange,
+  mutateMappingRecipe,
+  readMappingRecipeRows,
 } from "@/lib/pos/mapping-admin";
-import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
+import { isMissingMappingSchemaError, type PosItemMappingRecipeRow } from "@/lib/pos/mapping-catalog";
+import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -17,6 +23,7 @@ const RECIPE_SELECT =
   "id, mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, is_required, version, updated_at, updated_by";
 
 type JsonObject = Record<string, unknown>;
+type RecipeWithAudit = PosItemMappingRecipeRow & { updated_at: string | null; updated_by: string | null };
 
 function hasOwn(body: JsonObject, key: string) {
   return Object.prototype.hasOwnProperty.call(body, key);
@@ -55,8 +62,8 @@ function isValidSourceRecipeInput(params: {
   );
 }
 
-async function getAuthorizedMapping(mappingIdValue: string) {
-  const auth = await getMappingAdminActor();
+async function getAuthorizedMapping(mappingIdValue: string, auth?: Awaited<ReturnType<typeof getMappingAdminActor>>) {
+  auth ??= await getMappingAdminActor();
   if (!auth.ok) {
     return {
       response: NextResponse.json(
@@ -99,16 +106,18 @@ async function getAuthorizedMapping(mappingIdValue: string) {
     };
   }
 
-  return { mappingId, actor };
+  return { mappingId, actor, mapping };
 }
 
 async function serializeRecipes(mappingId: number) {
-  const { data: recipes, error } = await supabaseServer
+  const { result: { data: recipes, error } } = await readMappingRecipeRows<RecipeWithAudit>((includeSnapshot) => supabaseServer
     .from("pos_item_mapping_recipes")
-    .select(RECIPE_SELECT)
+    .select<string, RecipeWithAudit>(
+      includeSnapshot ? `${RECIPE_SELECT}, managed_unit_snapshot` : RECIPE_SELECT,
+    )
     .eq("mapping_id", mappingId)
     .order("is_active", { ascending: false })
-    .order("id", { ascending: true });
+    .order("id", { ascending: true }));
 
   if (error) throw error;
 
@@ -149,6 +158,7 @@ async function serializeRecipes(mappingId: number) {
     mappingId: Number(recipe.mapping_id),
     inventoryItemId: Number(recipe.inventory_item_id),
     quantityPerPosUnit: Number(recipe.quantity_per_pos_unit),
+    managedUnitSnapshot: recipe.managed_unit_snapshot ?? null,
     sourceQuantity:
       recipe.source_quantity === null || recipe.source_quantity === undefined
         ? null
@@ -209,12 +219,23 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const authorization = await getAuthorizedMapping(id);
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) return NextResponse.json({ ok: false, error: auth.code, code: auth.code }, { status: auth.status });
+    const mappingId = getPositiveInteger(id);
+    if (!mappingId) return NextResponse.json({ ok: false, error: "Invalid mapping id." }, { status: 400 });
+    const guarded = await mutateMappingRecipe(auth.actor.id, mappingId, null, "add", body);
+    if (guarded?.response) return guarded.response;
+    if (guarded?.result) {
+      const recipes = await serializeRecipes(mappingId);
+      return NextResponse.json({ ok: true, ...guarded.result, recipes }, { status: guarded.result.reactivated ? 200 : 201 });
+    }
+    const authorization = await getAuthorizedMapping(id, auth);
+    if ("response" in authorization) return authorization.response;
+    if (!matchesLegacyMappingExpectation(body.expectedMapping, authorization.mapping)) return mappingRecipeConflict();
 
     const inventoryItemId = getPositiveInteger(body.inventoryItemId);
-    const quantityPerPosUnit = getPositiveNumber(body.quantityPerPosUnit);
+    const quantityPerPosUnit = recipeQuantity(body.quantityPerPosUnit);
     const sourceQuantity = getOptionalPositiveNumber(body.sourceQuantity);
     const sourceUnit = getOptionalText(body.sourceUnit);
     const sourcePackageContentQuantity = getOptionalPositiveNumber(
@@ -226,16 +247,16 @@ export async function POST(
     const isRequired = body.isRequired !== false;
     const isActive = body.isActive !== false;
 
-    if (!inventoryItemId || !quantityPerPosUnit) {
+    if (!inventoryItemId) {
       return NextResponse.json(
         {
           ok: false,
-          error:
-            "inventoryItemId and a quantityPerPosUnit greater than zero are required.",
+          error: "inventoryItemId is required.",
         },
         { status: 400 }
       );
     }
+    if (quantityPerPosUnit === null) return mappingRecipeQuantityRange();
 
     if (
       sourceQuantity === undefined ||
@@ -286,6 +307,10 @@ export async function POST(
     }
 
     const existing = existingRows?.[0];
+    if ((existing || hasOwn(body, "expectedVersion"))
+      && body.expectedVersion !== (existing ? Number(existing.version ?? 1) : null)) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
     if (existing?.is_active === true) {
       return NextResponse.json(
         {
@@ -298,7 +323,7 @@ export async function POST(
 
     const now = new Date().toISOString();
     if (existing) {
-      const { error } = await supabaseServer
+      const { data: updated, error } = await supabaseServer
         .from("pos_item_mapping_recipes")
         .update({
           quantity_per_pos_unit: quantityPerPosUnit,
@@ -326,9 +351,14 @@ export async function POST(
           updated_at: now,
           updated_by: authorization.actor.username,
         })
-        .eq("id", existing.id);
+        .eq("id", existing.id)
+        .eq("version", Number(existing.version ?? 1))
+        .eq("is_active", false)
+        .select("id")
+        .maybeSingle();
 
       if (error) throw error;
+      if (!updated) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     } else {
       const { error } = await supabaseServer
         .from("pos_item_mapping_recipes")
@@ -377,6 +407,7 @@ export async function POST(
       );
     }
 
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     console.error("[ADMIN_POS_MAPPING_RECIPES_POST_ERROR]", error);
     return NextResponse.json(
       {

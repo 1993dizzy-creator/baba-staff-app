@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
+import { readMappingRecipeRows } from "@/lib/pos/mapping-admin";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   extractProductChildren,
@@ -280,16 +281,20 @@ async function fetchRecipes(mappingIds: number[]) {
   if (mappingIds.length === 0) return [] as PosItemMappingRecipeRow[];
 
   const rows: PosItemMappingRecipeRow[] = [];
+  let withSnapshot: boolean = true;
 
   for (let offset = 0; offset < mappingIds.length; offset += 500) {
-    const { data, error } = await supabaseServer
-      .from("pos_item_mapping_recipes")
-      .select(RECIPE_SELECT)
-      .in("mapping_id", mappingIds.slice(offset, offset + 500))
-      .order("id", { ascending: true });
+    const read: Awaited<ReturnType<typeof readMappingRecipeRows<PosItemMappingRecipeRow>>> =
+      await readMappingRecipeRows<PosItemMappingRecipeRow>((includeSnapshot) => supabaseServer
+        .from("pos_item_mapping_recipes")
+        .select<string, PosItemMappingRecipeRow>(includeSnapshot ? `${RECIPE_SELECT}, managed_unit_snapshot` : RECIPE_SELECT)
+        .in("mapping_id", mappingIds.slice(offset, offset + 500))
+        .order("id", { ascending: true }), withSnapshot);
+    const { data, error } = read.result;
 
     if (error) throw error;
-    rows.push(...((data || []) as PosItemMappingRecipeRow[]));
+    withSnapshot = read.withSnapshot;
+    rows.push(...(data || []));
   }
 
   return rows;
@@ -361,6 +366,7 @@ function serializeMapping(
     sourcePackageContentUnit: mapping.source_package_content_unit ?? null,
     isActive: mapping.is_active === true,
     targetType: mapping.target_type,
+    posProductId: mapping.pos_product_id == null ? null : Number(mapping.pos_product_id),
     posOptionId: mapping.pos_option_id,
     mappingVersion: Number(mapping.mapping_version ?? 1),
     posItemCode: mapping.pos_item_code,
@@ -377,6 +383,7 @@ function serializeMapping(
       inventoryItem:
         inventoryById.get(Number(recipe.inventory_item_id)) ?? null,
       quantityPerPosUnit: Number(recipe.quantity_per_pos_unit ?? 0),
+      managedUnitSnapshot: recipe.managed_unit_snapshot ?? null,
       sourceQuantity:
         recipe.source_quantity === null || recipe.source_quantity === undefined
           ? null
@@ -625,6 +632,11 @@ export async function GET(req: Request) {
     }
 
     const searchParams = new URL(req.url).searchParams;
+    const selectedProduct = searchParams.get("productId");
+    const productId = selectedProduct === null ? null : Number(selectedProduct);
+    if (productId !== null && (!Number.isSafeInteger(productId) || productId < 1)) {
+      return NextResponse.json({ ok: false, error: "Invalid productId." }, { status: 400 });
+    }
     const statusFilter = (searchParams.get("status") || "all").trim();
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const includeOptions = searchParams.get("includeOptions") !== "false";
@@ -1049,8 +1061,9 @@ export async function GET(req: Request) {
                     : productItems.filter(
                         (item) => item.status === statusFilter
                       );
+    const scopedItems = productId === null ? allItems : allItems.filter((item) => Number(item.posProduct?.id) === productId);
     const searchedItems = search
-      ? allItems.filter((item) =>
+      ? scopedItems.filter((item) =>
           [
             item.posProduct?.itemCode,
             item.posProduct?.itemName,
@@ -1063,7 +1076,7 @@ export async function GET(req: Request) {
             .toLowerCase()
             .includes(search)
         )
-      : allItems;
+      : scopedItems;
     const summary: Record<MappingStatus, number> & {
       option_based: number;
     } = {

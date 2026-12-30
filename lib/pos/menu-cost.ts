@@ -52,6 +52,8 @@ export type CostRecipe = {
 };
 // The existing deduction settings, read only.
 export type DeductionMapping = {
+  id?: number;
+  targetType?: string;
   productId: number;
   optionId: string | null;
   type: string;
@@ -59,10 +61,29 @@ export type DeductionMapping = {
   multiplier: number;
   sourceQuantity: number | null;
   sourceUnit: string | null;
-  rows: Array<{ inventoryItemId: number; quantity: number; sourceQuantity: number | null; sourceUnit: string | null }>;
+  sourcePackageQuantity?: number | null;
+  sourcePackageUnit?: string | null;
+  active?: boolean;
+  archived?: boolean;
+  codeSnapshot?: string | null;
+  version?: number | null;
+  rows: DeductionLine[];
+};
+export type DeductionLine = {
+  id?: number;
+  managedUnitSnapshot?: string | null;
+  inventoryItemId: number;
+  quantity: number;
+  sourceQuantity: number | null;
+  sourceUnit: string | null;
+  sourcePackageQuantity?: number | null;
+  sourcePackageUnit?: string | null;
+  active?: boolean;
+  required?: boolean | null;
+  version?: number | null;
 };
 export type KegLink = { productId: number; inventoryItemId: number; quantity: number; unit: string };
-export type CostMenuOption = { id: string; name: string; group: string; price: number };
+export type CostMenuOption = { id: string; name: string; group: string; price: number; identified?: false };
 export type CostMenu = {
   id: number;
   posItemId: string | null;
@@ -87,6 +108,8 @@ export type MenuCostData = {
   sales: SaleRow[] | null;
   // Whether this user may verify. Only for what the screen offers; the server and the database decide.
   canVerify?: boolean;
+  // Present when the response includes inactive/archived settings and unresolved legacy codes.
+  deductionLegacyCodes?: string[];
 };
 // Everything sold in the period, also what no menu can be found for.
 export type SaleRow = {
@@ -259,8 +282,11 @@ export function createMenuCosts(data: MenuCostData) {
   const kegByProduct = new Map<number, KegLink[]>(), mappingByKey = new Map<string, DeductionMapping[]>();
   for (const keg of data.kegs) kegByProduct.set(keg.productId, [...(kegByProduct.get(keg.productId) ?? []), keg]);
   for (const mapping of data.mappings) {
+    if (mapping.active === false || mapping.archived) continue;
     const key = targetKey(mapping.productId, mapping.optionId);
-    mappingByKey.set(key, [...(mappingByKey.get(key) ?? []), mapping]);
+    mappingByKey.set(key, [...(mappingByKey.get(key) ?? []), {
+      ...mapping, rows: mapping.rows.filter((row) => row.active !== false),
+    }]);
   }
   const cache = new Map<string, MenuCost>();
 

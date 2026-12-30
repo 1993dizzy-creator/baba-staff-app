@@ -6,6 +6,7 @@ import {
   extractProductChildren,
   extractProductOptions,
   findProductForChild,
+  getCatalogCode,
   type PosProductRow,
 } from "@/lib/pos/mapping-catalog";
 import { addStoreDays, calculateStoreBusinessDate } from "@/lib/store-settings/business-time-core";
@@ -25,8 +26,9 @@ async function readAll<T>(page: (from: number, to: number) => Page): Promise<T[]
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await page(from, from + PAGE_SIZE - 1);
     if (error) throw error;
-    rows.push(...((data ?? []) as T[]));
-    if (!data || data.length < PAGE_SIZE) return rows;
+    if (!Array.isArray(data)) throw new Error("Missing POS menu cost page");
+    rows.push(...(data as T[]));
+    if (data.length < PAGE_SIZE) return rows;
   }
 }
 
@@ -52,10 +54,17 @@ type MappingRow = {
   id: number; pos_product_id: number | null; target_type: string; pos_option_id: string | null; mapping_type: string;
   inventory_item_id: number | null; quantity_multiplier: number | string; source_quantity: number | string | null;
   source_unit: string | null;
+  source_package_content_quantity: number | string | null; source_package_content_unit: string | null;
+  is_active: boolean; archived_at: string | null; mapping_version: number | null;
+  pos_item_code: string | null; pos_product_code_snapshot: string | null;
 };
 type RecipeRow = {
+  id: number;
+  managed_unit_snapshot?: string | null;
   mapping_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string;
   source_quantity: number | string | null; source_unit: string | null;
+  source_package_content_quantity: number | string | null; source_package_content_unit: string | null;
+  is_active: boolean; is_required: boolean | null; version: number | null;
 };
 
 // A fixed number of reads (no read per menu): five small tables and one aggregate function.
@@ -70,11 +79,13 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active, category, category_vi")
       .order("id").range(from, to)),
     readAll<MappingRow>((from, to) => supabaseServer.from("pos_item_mappings")
-      .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit")
-      .eq("is_active", true).is("archived_at", null).not("pos_product_id", "is", null).order("id").range(from, to)),
+      .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, archived_at, mapping_version, pos_item_code, pos_product_code_snapshot")
+      .order("id").range(from, to)),
     readAll<RecipeRow>((from, to) => supabaseServer.from("pos_item_mapping_recipes")
-      .select("mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit")
-      .eq("is_active", true).order("id").range(from, to)),
+      // Read the optional snapshot on either schema without a second request.
+      // Only the DTO fields below leave the server.
+      .select("*")
+      .order("id").range(from, to)),
     readAll<{ pos_product_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string; unit: string | null }>(
       (from, to) => supabaseServer.from("inventory_keg_tracking_mappings")
         .select("pos_product_id, inventory_item_id, quantity_per_pos_unit, unit")
@@ -86,12 +97,17 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
   for (const row of recipeRows) {
     const rows = rowsByMapping.get(Number(row.mapping_id)) ?? [];
     rows.push({
+      id: Number(row.id),
+      managedUnitSnapshot: row.managed_unit_snapshot ?? null,
       inventoryItemId: Number(row.inventory_item_id), quantity: Number(row.quantity_per_pos_unit),
       sourceQuantity: nullableNumber(row.source_quantity), sourceUnit: row.source_unit,
+      sourcePackageQuantity: nullableNumber(row.source_package_content_quantity), sourcePackageUnit: row.source_package_content_unit,
+      active: row.is_active === true, required: row.is_required, version: nullableNumber(row.version),
     });
     rowsByMapping.set(Number(row.mapping_id), rows);
   }
   const priceDates = new Map((context?.priceDates ?? []).map(([id, date]) => [Number(id), date]));
+  const productIds = new Set(products.map((product) => Number(product.id)));
 
   return {
     storage: context ? "ready" : "missing",
@@ -100,7 +116,10 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
       nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
       options: extractProductOptions(product).filter((option) => option.optionType === "addition" && option.isActive)
-        .map((option) => ({ id: option.id, name: option.name, group: option.groupName, price: option.unitPrice })),
+        .map((option) => ({
+          id: option.id, name: option.name, group: option.groupName, price: option.unitPrice,
+          ...(option.optionType === "addition" && !option.hasProviderId ? { identified: false as const } : {}),
+        })),
       children: extractProductChildren(product).filter((child) => child.isActive).map((child) => {
         const matches = findProductForChild(child, products);
         return { productId: matches.length === 1 ? Number(matches[0].id) : null, name: child.name, quantity: child.quantity };
@@ -112,10 +131,18 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       contentQuantity: nullableNumber(item.package_content_quantity), contentUnit: item.package_content_unit,
       isActive: item.is_active === true, priceDate: priceDates.get(Number(item.id)) ?? null,
     })),
-    mappings: mappings.map((mapping) => ({
+    deductionLegacyCodes: [...new Set(mappings
+      .filter((mapping) => !mapping.archived_at && !productIds.has(Number(mapping.pos_product_id)))
+      .map((mapping) => getCatalogCode(mapping.pos_item_code)).filter(Boolean))],
+    mappings: mappings.filter((mapping) => productIds.has(Number(mapping.pos_product_id))).map((mapping) => ({
+      id: Number(mapping.id),
+      targetType: mapping.target_type,
       productId: Number(mapping.pos_product_id), optionId: mapping.target_type === "option" ? mapping.pos_option_id : null,
       type: mapping.mapping_type, inventoryItemId: nullableNumber(mapping.inventory_item_id), multiplier: Number(mapping.quantity_multiplier),
       sourceQuantity: nullableNumber(mapping.source_quantity), sourceUnit: mapping.source_unit,
+      sourcePackageQuantity: nullableNumber(mapping.source_package_content_quantity), sourcePackageUnit: mapping.source_package_content_unit,
+      active: mapping.is_active === true, archived: mapping.archived_at != null, version: nullableNumber(mapping.mapping_version),
+      codeSnapshot: mapping.pos_product_code_snapshot,
       rows: rowsByMapping.get(Number(mapping.id)) ?? [],
     })),
     kegs: kegs.map((keg) => ({

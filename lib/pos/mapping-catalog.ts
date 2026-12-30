@@ -52,6 +52,7 @@ export type PosItemMappingRecipeRow = {
   source_unit?: string | null;
   source_package_content_quantity?: number | string | null;
   source_package_content_unit?: string | null;
+  managed_unit_snapshot?: string | null;
   is_active: boolean | null;
   is_required: boolean | null;
   version: number | null;
@@ -157,24 +158,25 @@ export function extractProductOptions(product: PosProductRow) {
       getString(category.Description) ||
       "Options";
 
-    return asObjectArray(category.Additions).map((option, optionIndex) => ({
-      id:
-        getString(option.Id) ||
-        getString(option.InventoryItemAdditionID) ||
-        `addition-${categoryIndex}-${optionIndex}`,
-      code: getString(option.Code),
-      name:
-        getString(option.Description) ||
-        getString(option.Name) ||
-        "Option",
-      groupId: categoryId,
-      groupName: categoryName,
-      optionType: "addition" as const,
-      unitPrice: getNumber(option.Price ?? option.UnitPrice),
-      isActive:
-        getBoolean(option.InActive) !== true &&
-        getBoolean(option.Inactive) !== true,
-    }));
+    return asObjectArray(category.Additions).map((option, optionIndex) => {
+      const providerId = getString(option.Id) || getString(option.InventoryItemAdditionID);
+      return {
+        id: providerId || `addition-${categoryIndex}-${optionIndex}`,
+        hasProviderId: providerId !== null,
+        code: getString(option.Code),
+        name:
+          getString(option.Description) ||
+          getString(option.Name) ||
+          "Option",
+        groupId: categoryId,
+        groupName: categoryName,
+        optionType: "addition" as const,
+        unitPrice: getNumber(option.Price ?? option.UnitPrice),
+        isActive:
+          getBoolean(option.InActive) !== true &&
+          getBoolean(option.Inactive) !== true,
+      };
+    });
   });
 
   const childOptions = extractProductChildren(product).map((child) => ({

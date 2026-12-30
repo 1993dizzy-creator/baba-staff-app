@@ -181,6 +181,9 @@ export async function POST(
     }
 
     const current = data as PosItemMappingRow;
+    if (body.expectedVersion !== Number(current.mapping_version ?? 1)) {
+      return NextResponse.json({ ok: false, error: "Mapping changed. Reload and retry.", code: "POS_DEDUCTION_CONFLICT" }, { status: 409 });
+    }
     const now = new Date().toISOString();
 
     if (action === "relink") {
@@ -404,9 +407,11 @@ export async function POST(
           archived_at: now,
           archived_by: actor.username,
           archive_reason: archiveReason,
+          mapping_version: Number(current.mapping_version ?? 1) + 1,
         })
         .eq("id", mappingId)
         .is("archived_at", null)
+        .eq("mapping_version", Number(current.mapping_version ?? 1))
         .select(MAPPING_SELECT)
         .maybeSingle();
 
@@ -437,9 +442,11 @@ export async function POST(
           archived_at: null,
           archived_by: null,
           archive_reason: null,
+          mapping_version: Number(current.mapping_version ?? 1) + 1,
         })
         .eq("id", mappingId)
         .eq("archived_at", current.archived_at)
+        .eq("mapping_version", Number(current.mapping_version ?? 1))
         .select(MAPPING_SELECT)
         .maybeSingle();
 
@@ -537,6 +544,9 @@ export async function PATCH(
     }
 
     const current = currentData as PosItemMappingRow;
+    if (body.expectedVersion !== Number(current.mapping_version ?? 1)) {
+      return NextResponse.json({ ok: false, error: "Mapping changed. Reload and retry." }, { status: 409 });
+    }
     if (current.archived_at) {
       return NextResponse.json(
         { ok: false, error: "Archived mappings cannot be edited." },
@@ -835,6 +845,7 @@ export async function DELETE(
 
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
+    const body = (await req.json().catch(() => ({}))) as JsonObject;
 
     if (!mappingId) {
       return NextResponse.json(
@@ -858,6 +869,9 @@ export async function DELETE(
     }
 
     const current = currentData as PosItemMappingRow;
+    if (body.expectedVersion !== Number(current.mapping_version ?? 1)) {
+      return NextResponse.json({ ok: false, error: "Mapping changed. Reload and retry.", code: "POS_DEDUCTION_CONFLICT" }, { status: 409 });
+    }
     if (current.archived_at) {
       return NextResponse.json(
         { ok: false, error: "Archived mappings cannot be hard deleted." },
@@ -960,6 +974,7 @@ export async function DELETE(
       .from("pos_item_mappings")
       .delete()
       .eq("id", mappingId)
+      .eq("mapping_version", Number(current.mapping_version ?? 1))
       .select("id")
       .maybeSingle();
 

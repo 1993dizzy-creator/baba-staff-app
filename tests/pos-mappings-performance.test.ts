@@ -19,7 +19,7 @@ test("mapping inventory picker skips keg progress and does not reload with statu
     /useEffect\(\(\) => \{[\s\S]*?void loadMappings\(\);[\s\S]*?\}, \[actorUsername, loadMappings\]\);/
   );
   const inventoryEffect = page.match(
-    /useEffect\(\(\) => \{[\s\S]*?void loadInventory\(\)\.catch[\s\S]*?\}, \[actorUsername, lang, loadInventory\]\);/
+    /useEffect\(\(\) => \{[\s\S]*?void loadInventory\(\)\.catch[\s\S]*?\}, \[actorUsername, loadInventory\]\);/
   );
   assert.ok(mappingEffect);
   assert.ok(inventoryEffect);
