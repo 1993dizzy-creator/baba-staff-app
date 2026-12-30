@@ -11,6 +11,8 @@ import { loadTs, authHarness, nextMock } from './helpers/sales-auth-harness.mjs'
 import { baseSql, currentNotificationMigration, openCountMigration, testTypesSql, U, payload } from './helpers/notification-fixture.mjs';
 import { LEDGER, MANAGER, MASTER, OWNER, POS, manualCheckFixture } from './helpers/manual-check-fixture.mjs';
 import * as types from '../lib/notifications/types.ts';
+import * as permissions from '../lib/bar/permissions.ts';
+import { BAR_LEADER, BAR_STAFF, HALL_LEADER, keepingCheckFixture } from './helpers/keeping-check-fixture.mjs';
 import * as rules from '../lib/notifications/rules.ts';
 
 const ORDER = {
@@ -44,7 +46,17 @@ function harness(db) {
   const h = authHarness();
   const calls = [];
   let mode = 'db';
+  const keepings = { reads: [], fail: false };
   const supabaseServer = {
+    // KEEPING-01: the one read of the customers of a page.
+    from(table) {
+      assert.equal(table, 'bar_keepings');
+      const query = { select(columns) { assert.equal(columns, 'id,customer_name'); return query; }, eq(...args) { assert.deepEqual(args, ['status', 'active']); return query; },
+        in(column, ids) { assert.equal(column, 'id'); query.ids = ids; keepings.reads.push(ids); return query; },
+        abortSignal: async () => (keepings.fail ? { data: null, error: { message: 'down' } }
+          : { data: (await db.query("select id,customer_name from public.bar_keepings where status = 'active' and id = any($1)", [query.ids])).rows, error: null }) };
+      return query;
+    },
     rpc(name, args) {
       calls.push(name);
       if (name === 'notification_upsert_v2') assert.equal(args.p_occurred_at, null, 'real-time writer sends explicit NULL');
@@ -62,7 +74,7 @@ function harness(db) {
     'server-only': {}, 'next/server': nextMock, '@/lib/auth/server-auth': h.auth,
     '@/lib/supabase/server': { supabaseServer }, './types.ts': types, './push/server.ts': { schedulePushDispatch() {} },
   });
-  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules };
+  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules, '@/lib/bar/permissions': permissions };
   const routes = {
     summary: loadTs('app/api/notifications/summary/route.ts', mocks),
     list: loadTs('app/api/notifications/route.ts', mocks),
@@ -76,7 +88,7 @@ function harness(db) {
     return { status: response.status, headers: response.headers, body: await response.json() };
   };
   return {
-    h, calls, server, send, setMode(v) { mode = v; },
+    h, calls, keepings, server, send, setMode(v) { mode = v; },
     login(id, role, extra = {}) { h.setActor({ id, role, is_active: true, app_login_enabled: true, ...extra }); h.sign(id); },
     logout() { h.setToken(undefined); },
   };
@@ -278,7 +290,7 @@ test('summary: openCount (unresolved) next to the unchanged unreadCount, one RPC
   } finally { await before.close(); await after.close(); }
 }));
 
-test('10E-UI confirmation route: session actor, two types only, forged or stale targets refused, a failure is never a success', () => withSecret(async () => {
+test('10E-UI confirmation route: session actor, ledger and POS for administrators only, forged or stale targets refused, a failure is never a success', () => withSecret(async () => {
   const f = await manualCheckFixture(), { db } = f;
   try {
     const a = harness(db);
@@ -291,7 +303,7 @@ test('10E-UI confirmation route: session actor, two types only, forged or stale 
     a.login(OWNER, 'owner');
     for (const bad of ['x', [], {}, { ...body(pos), actorId: 1 }, { ...body(pos), id: '1' }, { ...body(pos), id: -1 }, { ...body(pos), version: 'x' }, { ...body(pos), version: 'a'.repeat(33) },
       { id: pos.id, typeCode: POS }, { ...body(pos), typeCode: 'y'.repeat(2000) }]) assert.equal((await send(bad))[0], 400, JSON.stringify(bad).slice(0, 60));
-    for (const typeCode of Object.keys(types.NOTIFICATION_TYPE_AREAS).filter(c => c !== LEDGER && c !== POS)) {
+    for (const typeCode of Object.keys(types.NOTIFICATION_TYPE_AREAS).filter(c => c !== LEDGER && c !== POS && c !== types.KEEPING_NOTIFICATION_TYPE)) {
       assert.deepEqual(await send({ ...body(pos), typeCode }), [400, { ok: false, code: 'UNSUPPORTED_TYPE' }]);
     }
     assert.deepEqual(a.calls, [], 'all of that is refused before the DB');
@@ -309,5 +321,56 @@ test('10E-UI confirmation route: session actor, two types only, forged or stale 
     assert.deepEqual(await saved(), [MASTER]);
     await db.query("update notification_private.notifications set status='resolved',resolved_at=now(),resolution_reason='deduction_applied' where id=$1", [pos.id]);
     assert.deepEqual(await send(body(pos)), [409, { ok: false, code: 'ALREADY_RESOLVED' }]);
+  } finally { await db.close(); }
+}));
+
+test('KEEPING-01: a keeping is confirmed by owner, master or the BAR leader; the customer comes in one read, for those only', () => withSecret(async () => {
+  const s = await keepingCheckFixture(), { db } = s;
+  try {
+    const a = harness(db);
+    for (const id of [1, 2, 3]) { await s.add(id, '2028-06-20'); await s.sync(id); }
+    await db.exec("update public.bar_keepings set customer_name = ' QA Khách ' || id || ' '");
+    const as = { owner: () => a.login(OWNER, 'owner'), leader: () => a.login(BAR_LEADER, 'leader', { part: 'bar' }), staff: () => a.login(BAR_STAFF, 'staff', { part: 'bar' }), hall: () => a.login(HALL_LEADER, 'leader', { part: 'hall' }) };
+    const list = async (filter = 'open') => (await a.send('list', 'GET', { query: `?filter=${filter}` })).body.items.filter(i => i.typeCode === types.KEEPING_NOTIFICATION_TYPE);
+    const send = async (item, extra = {}) => { const r = await a.send('check', 'POST', { body: { id: item.id, typeCode: item.typeCode, version: item.checkVersion, ...extra } }); return [r.status, r.body.code ?? r.body.already]; };
+    as.leader();
+    const items = await list();
+    assert.deepEqual(items.map(i => i.customerName), ['QA Khách 3', 'QA Khách 2', 'QA Khách 1']); assert.equal(a.keepings.reads.length, 1, 'one read for the page');
+    assert.equal((await a.send('list', 'GET', { query: '?filter=keeping_open' })).status, 400, 'the filter of the BAR screen is not public');
+    const calls = a.calls.length;
+    for (const role of ['staff', 'hall']) { as[role](); assert.deepEqual(await send(items[0]), [403, 'FORBIDDEN'], role); }
+    assert.equal(a.calls.length, calls, 'refused before the DB');
+    for (const role of ['staff', 'hall']) { as[role](); assert.deepEqual(await list(), []); } assert.equal(a.keepings.reads.length, 1);
+    as.leader(); assert.deepEqual(await send(items[0], { typeCode: LEDGER }), [403, 'FORBIDDEN'], 'the ledger stays with owner and master');
+    assert.deepEqual(await send(items[0], { version: 'a'.repeat(32) }), [409, 'VERSION_CONFLICT']);
+    a.setMode('error'); assert.equal((await send(items[0]))[0], 503); a.setMode('db'); assert.deepEqual(await s.audit(), []);
+    assert.deepEqual(await send(items[0]), [200, false]); as.owner(); assert.deepEqual(await send(items[0]), [200, true]);
+    assert.deepEqual((await list()).map(i => i.customerName), ['QA Khách 2', 'QA Khách 1']);
+    assert.equal((await list('all')).find(i => i.id === items[0].id).customerName, 'QA Khách 3', 'confirmed, the keeping goes on');
+    // Over, gone or unreadable: no name, and the list is still served.
+    await db.exec("update public.bar_keepings set status = 'closed' where id = 2"); await s.sync(2);
+    assert.equal('customerName' in (await list('resolved')).find(i => i.subjectId === '2'), false);
+    a.keepings.fail = true; assert.deepEqual((await list()).map(i => [i.subjectId, 'customerName' in i]), [['1', false]]);
+
+    const read = await a.server.readKeepingNotifications(OWNER);
+    assert.deepEqual([read.status, [...read.items].map(([id, n]) => [id, n.expiresAt, n.checked])], ['ok', [[3, '2028-06-20', true], [1, '2028-06-20', false]]]);
+    a.setMode('error'); assert.deepEqual(await a.server.readKeepingNotifications(OWNER), { status: 'failed' });
+    a.setMode('missing'); assert.deepEqual(await a.server.readKeepingNotifications(OWNER), { status: 'unsupported' });
+    // More than one page: read to the end, in batches of 50.
+    a.setMode('db'); for (let id = 10; id < 65; id++) { await s.add(id, '2028-06-20'); await s.sync(id); }
+    const from = a.calls.length, many = await a.server.readKeepingNotifications(OWNER);
+    assert.deepEqual([many.items.size, a.calls.length - from], [57, 2]);
+  } finally { await db.close(); }
+}));
+
+test('KEEPING-01: before the migration the list, the names and the BAR screen work and nothing can be confirmed', () => withSecret(async () => {
+  const s = await keepingCheckFixture({ migrate: false }), { db } = s;
+  try {
+    const a = harness(db);
+    await s.add(1, '2028-06-20'); await s.sync(1); a.login(OWNER, 'owner');
+    const [item] = (await a.send('list', 'GET', { query: '?filter=open' })).body.items.filter(i => i.typeCode === types.KEEPING_NOTIFICATION_TYPE);
+    assert.deepEqual([item.customerName, item.checkVersion ?? null], ['QA customer', null]);
+    assert.deepEqual(await a.server.readKeepingNotifications(OWNER), { status: 'unsupported' });
+    assert.equal((await a.send('check', 'POST', { body: { id: item.id, typeCode: item.typeCode, version: 'a'.repeat(32) } })).body.ok, false);
   } finally { await db.close(); }
 }));

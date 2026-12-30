@@ -11,17 +11,17 @@ export const keepingListText = {
 export const keepingExpiryText = {
   ko: {
     expired: "만료 키핑", soon: "만료 예정 키핑",
-    expiredHelp: "보관기간이 경과한 키핑을 확인해 주세요.", soonHelp: "14일 이내 보관기간 만료 예정입니다.",
-    open: "확인", clear: "만료 필터 해제", loading: "만료 업무 확인 중…",
+    confirm: "확인", confirming: "처리 중…", moreRows: (count: number) => `${count}건 더 보기`,
+    checkFailed: "확인 처리 상태를 불러오지 못했습니다.", confirmed: "확인 처리했습니다. 키핑 보관 상태는 변경되지 않습니다.",
+    clear: "만료 필터 해제", loading: "만료 업무 확인 중…",
     unavailable: "만료 업무를 확인할 수 없습니다.", unknownDate: "만료일 확인 불가",
-    unknownHelp: (count: number) => `보관 중 ${count}건의 만료일을 확인할 수 없습니다.`,
   },
   vi: {
     expired: "Rượu giữ đã hết hạn", soon: "Rượu giữ sắp hết hạn",
-    expiredHelp: "Hãy kiểm tra rượu đã quá hạn lưu giữ.", soonHelp: "Thời hạn lưu giữ sẽ kết thúc trong vòng 14 ngày.",
-    open: "Xem", clear: "Bỏ lọc theo hạn", loading: "Đang kiểm tra hạn lưu giữ…",
+    confirm: "Đã xem", confirming: "Đang lưu…", moreRows: (count: number) => `Xem thêm ${count} mục`,
+    checkFailed: "Không thể tải trạng thái đã xác nhận.", confirmed: "Đã ghi nhận xác nhận. Tình trạng lưu giữ không thay đổi.",
+    clear: "Bỏ lọc theo hạn", loading: "Đang kiểm tra hạn lưu giữ…",
     unavailable: "Không thể kiểm tra hạn lưu giữ.", unknownDate: "Chưa rõ ngày hết hạn",
-    unknownHelp: (count: number) => `Không xác định được ngày hết hạn của ${count} chai đang giữ.`,
   },
 } as const;
 

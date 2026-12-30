@@ -5,19 +5,24 @@ import LoadingState from "@/components/LoadingState";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { KeepingListCard } from "@/components/bar/keeping/KeepingBasics";
+import { KeepingExpiryRows } from "@/components/bar/keeping/KeepingExpiryRows";
 import { primaryButtonStyle, secondaryButtonStyle } from "@/components/bar/keeping/KeepingUi";
 import { WorkBannerGroup, type WorkBannerItem } from "@/components/work-banner/WorkBannerGroup";
 import { readWorkBannerScope, useWorkBannerScope } from "@/lib/auth/work-banner-scope";
-import type { BarKeepingListItem } from "@/lib/bar/keeping-types";
+import { keepingExpiryState } from "@/lib/bar/keeping";
+import type { BarKeepingListItem, KeepingExpiryCheck, KeepingExpiryItem } from "@/lib/bar/keeping-types";
 import { fetchBarApi, handleBarApiUnauthorized } from "@/lib/bar/client-auth";
 import { useLanguage } from "@/lib/language-context";
+import { confirmNotification, refreshNotificationSummary } from "@/lib/notifications/client";
+import { KEEPING_NOTIFICATION_TYPE } from "@/lib/notifications/types";
 import { keepingExpiryText, keepingReadText, keepingText } from "@/lib/text/bar-keeping";
 import { keepingNewText } from "@/lib/text/bar-keeping-new";
+import { notificationDetailText } from "@/lib/text/notifications";
 import { ui } from "@/lib/styles/ui";
 
 type Result = { items: BarKeepingListItem[]; hasMore: boolean; nextCursor: string | null; capabilities: { manage: boolean } };
-type ExpiryWork = { expired: number; soon: number; unknown: number };
-type ExpiryFilter = "expired" | "soon";
+/** The due keepings still to be checked; the confirmed ones are left out by the server. */
+type ExpiryWork = { items: KeepingExpiryItem[]; check: KeepingExpiryCheck };
 type Counts = { active: number; closed: number };
 type CountsRead = { status: "loading" | "failed" | "forbidden" | "signed-out" }
   | { status: "ready"; counts: Counts; expiryWork?: ExpiryWork | null };
@@ -47,6 +52,9 @@ function KeepingList({ scope }: { scope: string | null }) {
   const [listFailure, setListFailure] = useState<ListFailure | null>(null);
   const [manage, setManage] = useState(false);
   const [countsRead, setCountsRead] = useState<CountsRead>({ status: "loading" });
+  const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  const confirmingRef = useRef(false);
+  const [confirmResult, setConfirmResult] = useState<{ role: "status" | "alert"; text: string } | null>(null);
   const urlSearch = params.get("q") ?? "";
   const [searchSource, setSearchSource] = useState(urlSearch);
   const [search, setSearch] = useState(urlSearch);
@@ -151,13 +159,14 @@ function KeepingList({ scope }: { scope: string | null }) {
     };
   }, [load]);
 
-  const loadCounts = useCallback(async () => {
+  /** quiet: after a confirmation, the banners stay (and stay open) while they are read again. */
+  const loadCounts = useCallback(async (quiet = false) => {
     if (readWorkBannerScope() !== scope) return;
     countsRequestRef.current?.abort();
     const controller = new AbortController();
     countsRequestRef.current = controller;
     const isCurrent = () => countsRequestRef.current === controller && !controller.signal.aborted && readWorkBannerScope() === scope;
-    setCountsRead({ status: "loading" });
+    if (!quiet) setCountsRead({ status: "loading" });
     try {
       const response = await fetchBarApi("/api/bar/keepings/counts", { cache: "no-store", signal: controller.signal });
       if (!isCurrent() || await handleBarApiUnauthorized(response)) return;
@@ -175,7 +184,7 @@ function KeepingList({ scope }: { scope: string | null }) {
       }
       const work = result.expiryWork;
       const expiryWork = !scope || work === undefined ? undefined
-        : work && [work.expired, work.soon, work.unknown].every(count => Number.isSafeInteger(count) && count >= 0) ? work : null;
+        : work && Array.isArray(result.expiryItems) ? { items: result.expiryItems, check: result.expiryCheck } : null;
       setCountsRead({ status: "ready", counts, expiryWork });
     } catch {
       if (isCurrent()) setCountsRead({ status: "failed" });
@@ -187,11 +196,26 @@ function KeepingList({ scope }: { scope: string | null }) {
     return () => countsRequestRef.current?.abort();
   }, [loadCounts]);
 
-  function openExpiry(filter: ExpiryFilter) {
-    setSearch("");
-    replace({ status: "active", sort: "expiry_soon", expiry: filter, q: null, zone: null, closeReason: null }, true);
+  /** The same confirmation as on the notification card: a record of the check, never a change of the keeping. */
+  async function confirmExpiry(item: KeepingExpiryItem) {
+    if (confirmingRef.current || !item.confirm || readWorkBannerScope() !== scope) return;
+    confirmingRef.current = true;
+    setConfirmingId(item.id);
+    setConfirmResult(null);
+    const outcome = await confirmNotification({ id: item.confirm.id, typeCode: KEEPING_NOTIFICATION_TYPE, version: item.confirm.version });
+    confirmingRef.current = false;
+    setConfirmingId(null);
+    if (readWorkBannerScope() !== scope) return;
+    if (outcome.kind === "saved") {
+      setConfirmResult({ role: "status", text: et.confirmed });
+      setCountsRead((current) => current.status === "ready" && current.expiryWork
+        ? { ...current, expiryWork: { ...current.expiryWork, items: current.expiryWork.items.filter((entry) => entry.id !== item.id) } } : current);
+    } else setConfirmResult({ role: "alert", text: notificationDetailText[lang][outcome.kind] });
+    void refreshNotificationSummary("manual");
+    void loadCounts(true);
   }
 
+  const detailSuffix = useMemo(() => queryKey ? `?from=${encodeURIComponent(`/bar/keeping?${queryKey}`)}` : "", [queryKey]);
   const workItems: WorkBannerItem[] = [];
   const counts = countsRead.status === "ready" ? countsRead.counts : null;
   const currentList = listQuery === queryKey;
@@ -199,15 +223,22 @@ function KeepingList({ scope }: { scope: string | null }) {
   const failure = currentList && !waiting ? listFailure : null;
   const expiryWork = countsRead.status === "ready" && failure?.kind !== "forbidden" ? countsRead.expiryWork : undefined;
   if (expiryWork) {
-    for (const filter of ["expired", "soon"] as const) {
-      if (expiryWork[filter] === 0) continue;
+    const groups: Record<"expired" | "soon" | "unknown", KeepingExpiryItem[]> = { expired: [], soon: [], unknown: [] };
+    for (const item of expiryWork.items) {
+      const state = keepingExpiryState(item.expiresAt);
+      groups[state.remainingDays === null ? "unknown" : state.isExpired ? "expired" : "soon"].push(item);
+    }
+    for (const group of ["expired", "soon", "unknown"] as const) {
+      if (!groups[group].length) continue;
       workItems.push({
-        id: filter, kind: "pending", title: et[filter], count: expiryWork[filter],
-        description: filter === "expired" ? et.expiredHelp : et.soonHelp,
-        sideAction: <button type="button" aria-label={`${et[filter]} · ${et.open}`} onClick={() => openExpiry(filter)} style={secondaryButtonStyle}>{et.open}</button>,
+        id: group, kind: group === "unknown" ? "follow-up" : "pending", title: group === "unknown" ? et.unknownDate : et[group], count: groups[group].length,
+        details: <KeepingExpiryRows items={groups[group]} lang={lang} busyId={confirmingId} hrefOf={(id) => `/bar/keeping/${id}${detailSuffix}`} onConfirm={(item) => void confirmExpiry(item)} />,
       });
     }
-    if (expiryWork.unknown > 0) workItems.push({ id: "unknown", kind: "follow-up", title: et.unknownDate, description: et.unknownHelp(expiryWork.unknown) });
+    // Whether some of these were confirmed already is not known: all of them stay.
+    if (expiryWork.check === "failed" && expiryWork.items.length) {
+      workItems.push({ id: "check-failure", kind: "failure", title: et.checkFailed, announce: "alert", sideAction: <button type="button" onClick={() => void loadCounts(true)} style={secondaryButtonStyle}>{t.retry}</button> });
+    }
   } else if (expiryWork === null) {
     workItems.push({ id: "expiry-failure", kind: "failure", title: et.unavailable, announce: "alert", sideAction: <button type="button" onClick={() => void loadCounts()} style={secondaryButtonStyle}>{t.retry}</button> });
   } else if (countsRead.status === "failed") {
@@ -219,7 +250,6 @@ function KeepingList({ scope }: { scope: string | null }) {
   }
 
   const empty = initialized && !waiting && !failure && items.length === 0;
-  const detailSuffix = useMemo(() => queryKey ? `?from=${encodeURIComponent(`/bar/keeping?${queryKey}`)}` : "", [queryKey]);
   const hasFilter = Boolean(urlSearch || zone || expiry);
 
   return (
@@ -248,6 +278,7 @@ function KeepingList({ scope }: { scope: string | null }) {
       {currentList && !waiting && manage ? <Link href="/bar/keeping/new" style={{ ...primaryButtonStyle, display: "block", textAlign: "center", textDecoration: "none", marginBottom: 10, fontSize: 14, fontWeight: 700, letterSpacing: "-0.2px" }}>{t.newKeeping}</Link> : null}
       <div className="bar-keeping-scroll">
       {workItems.length > 0 && <div style={{ marginBottom: 8 }}><WorkBannerGroup items={workItems} lang={lang} /></div>}
+      {confirmResult && <p role={confirmResult.role} style={{ margin: "0 0 8px", fontSize: 13, fontWeight: 700, color: confirmResult.role === "alert" ? "#b91c1c" : "#15803d" }}>{confirmResult.text}</p>}
       {expiry && <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 8, fontSize: 13 }}>
         <strong>{t.expiryFilter} · {et[expiry]}</strong>
         <button type="button" onClick={() => replace({ expiry: null }, true)} style={secondaryButtonStyle}>{et.clear}</button>

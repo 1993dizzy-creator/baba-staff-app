@@ -8,7 +8,7 @@
 // 10E-UI: a ledger review and a POS shortage also use item.detail (account, area, table, all short items), taken by
 // the DB when the event was written: null = not known (shown as such), absent = an older DB (nothing is claimed).
 
-import { KEEPING_MAX_EXPIRY_DATE, keepingExpiryState, vietnamToday } from "../bar/keeping.ts";
+import { keepingExpiryLabel } from "../bar/keeping.ts";
 import { isReservationNotification } from "./types.ts";
 import type { NotificationDetail } from "./types";
 
@@ -16,7 +16,7 @@ export type CardLang = "ko" | "vi";
 /** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. */
 export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number] };
 type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
-  detail?: NotificationDetail | null };
+  detail?: NotificationDetail | null; customerName?: string };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -73,11 +73,7 @@ const RESERVE = { title: { ko: "준비금 확정대기", vi: "Khoản dự phòn
 
 // 20261228134928. The stored text has only the expiry date: expired or not, and the days left, are those of today.
 const KEEPING = { title: { ko: "BAR 키핑 만료 확인", vi: "Kiểm tra hạn lưu giữ tại BAR" },
-  last: { ko: "키핑 만료일을 확인해 주세요.", vi: "Vui lòng kiểm tra hạn lưu giữ." },
-  state: {
-    ko: { check: "만료일 확인 필요", expired: "만료", today: "오늘 만료", left: (days: number) => `${days}일 남음` },
-    vi: { check: "Cần kiểm tra hạn", expired: "Đã hết hạn", today: "Hết hạn hôm nay", left: (days: number) => `còn ${days} ngày` },
-  } };
+  last: { ko: "키핑 만료일을 확인해 주세요.", vi: "Vui lòng kiểm tra hạn lưu giữ." } };
 const HOLIDAYS = { title: { ko: "공휴일 미준비", vi: "Chưa chuẩn bị ngày lễ" },
   first: { ko: /^\d{4}년 BABA 공휴일이 저장되지 않았습니다\.$/, vi: /^Chưa lưu ngày lễ BABA năm \d{4}\.$/ },
   last: { ko: "점포설정에서 공휴일을 준비해 주세요.", vi: "Vui lòng chuẩn bị ngày lễ trong cài đặt cửa hàng." } };
@@ -310,13 +306,8 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
       const match = title === KEEPING.title[lang] && lines.length === 2 && lines[1] === KEEPING.last[lang]
         ? /^(\S.*) · (?:(\d{4}-\d{2}-\d{2})|-)$/.exec(lines[0]) : null;
       if (!match) return null;
-      const words = KEEPING.state[lang], date = match[2];
-      const days = date && date <= KEEPING_MAX_EXPIRY_DATE ? keepingExpiryState(date, vietnamToday()).remainingDays : null;
-      if (!date || days === null) return { label: LABELS.keeping[lang], detail: `${match[1]} · ${words.check}` };
-      const shown = lang === "vi" ? longDate(date, lang) : date.slice(2);
-      // A resolved event says nothing about today.
-      const state = item.status === "resolved" ? "" : ` · ${days < 0 ? words.expired : days === 0 ? words.today : words.left(days)}`;
-      return { label: LABELS.keeping[lang], detail: `${match[1]} · ${shown}${state}` };
+      // The customer when the server could read it; a resolved event says nothing about today.
+      return { label: item.customerName || LABELS.keeping[lang], detail: `${match[1]} · ${keepingExpiryLabel(match[2], lang, { state: item.status !== "resolved" })}` };
     }
     case "system.holiday_unprepared": {
       if (title !== HOLIDAYS.title[lang] || lines.length !== 2 || !HOLIDAYS.first[lang].test(lines[0]) || lines[1] !== HOLIDAYS.last[lang]) return null;

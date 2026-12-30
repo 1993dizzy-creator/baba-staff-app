@@ -19,13 +19,15 @@ import { reviewSubject } from "@/lib/notifications/attendance-review";
 import { ExtraWorkApprovalResult, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
 import {
-  isManualCheckType,
+  isCheckWindowType,
   isSafeInternalHref,
+  KEEPING_NOTIFICATION_TYPE,
   type NotificationFilter,
   type NotificationItem,
 } from "@/lib/notifications/types";
 import {
   announceNotificationsChanged,
+  confirmNotification,
   getNotificationSummary,
   getServerNotificationSummary,
   readCachedUserKey,
@@ -66,7 +68,7 @@ const severityTone = {
   normal: { color: "#475569", background: "#f1f5f9" },
 } as const;
 /** 10E-UI: cards read (and decided) in the detail window; every other type keeps its card and its link. */
-const opensDetail = (item: NotificationItem) => isManualCheckType(item.typeCode) || reviewSubject(item) !== null;
+const opensDetail = (item: NotificationItem) => isCheckWindowType(item.typeCode) || reviewSubject(item) !== null;
 const resolvedTone = { color: "#94a3b8", background: "#f1f5f9" } as const;
 
 function formatTime(value: string, lang: "ko" | "vi") {
@@ -113,6 +115,9 @@ function NotificationCenter() {
   const [selected, setSelected] = useState<{ userKey: string | null; item: NotificationItem } | null>(null);
   const [extraWorkGroup, setExtraWorkGroup] = useState<ExtraWorkGroup | null>(null);
   const [notice, setNotice] = useState("");
+  const [checkError, setCheckError] = useState("");
+  const [checkingId, setCheckingId] = useState<number | null>(null);
+  const checkingRef = useRef(false);
   const extraWork = useExtraWorkReviews(items, summary.tick, lang);
   const approval = useExtraWorkApproval({ lang });
   const clearApproval = approval.clear;
@@ -306,10 +311,28 @@ function NotificationCenter() {
   /** Its own notification is still open on the list as last read: otherwise it ended or cannot be confirmed. */
   const extraWorkOpen = (id: number) => state === "ready" && items.some((item) => item.id === extraWorkGroup?.events.get(id) && extraWorkSubject(item) === id);
 
+  /** KEEPING-01: a keeping is confirmed on its own card; the card itself still opens the keeping. */
+  async function confirmKeeping(item: NotificationItem) {
+    const userKey = readCachedUserKey();
+    if (checkingRef.current || !item.checkVersion || userKey !== userKeyRef.current) return;
+    checkingRef.current = true;
+    setCheckingId(item.id);
+    setNotice("");
+    setCheckError("");
+    const outcome = await confirmNotification({ id: item.id, typeCode: item.typeCode, version: item.checkVersion });
+    checkingRef.current = false;
+    if (!mounted.current) return;
+    setCheckingId(null);
+    if (readCachedUserKey() !== userKey) return;
+    if (outcome.kind === "saved") { onConfirmed(item.id, outcome.check, notificationDetailText[lang].keeping.saved); return; }
+    setCheckError(notificationDetailText[lang][outcome.kind]);
+    void refreshNotificationSummary("manual");
+  }
+
   /** The server recorded the confirmation: this card is handled now; the list and the badge are then read again. */
-  function onConfirmed(id: number, check: NotificationItem["check"]) {
+  function onConfirmed(id: number, check: NotificationItem["check"], saved: string = notificationDetailText[lang].saved) {
     setSelected(null);
-    setNotice(notificationDetailText[lang].saved);
+    setNotice(saved);
     setItems((current) => (filter === "open" ? current.filter((item) => item.id !== id)
       : current.map((item) => (item.id === id ? { ...item, status: "resolved" as const, check, checkVersion: null } : item))));
     void refreshNotificationSummary("manual");
@@ -340,7 +363,7 @@ function NotificationCenter() {
             key={value}
             type="button"
             aria-pressed={filter === value}
-            onClick={() => { setNotice(""); approval.clear(); setFilter(value); }}
+            onClick={() => { setNotice(""); setCheckError(""); approval.clear(); setFilter(value); }}
             style={{ ...styles.filter, ...(filter === value ? styles.filterActive : null) }}
           >
             {t.tabs[value]}
@@ -349,6 +372,7 @@ function NotificationCenter() {
       </nav>
 
       {notice ? <p role="status" style={styles.notice}>{notice}</p> : null}
+      {checkError && state !== "denied" ? <p role="alert" style={styles.error}>{checkError}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
 
       {approval.result && ![...extraWorkGroups.keys()].some((href) => payrollMonthOf(href) === approval.result?.month) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
@@ -380,6 +404,7 @@ function NotificationCenter() {
             const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].reason(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
+            const keeping = item.typeCode === KEEPING_NOTIFICATION_TYPE ? notificationDetailText[lang].keeping : null;
             return (
               <li key={extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
                 data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(openCard ? styles.cardOpens : null) }}
@@ -388,21 +413,28 @@ function NotificationCenter() {
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
                     <PushWorkIcon code={item.typeCode} color={tone.color} />
                   </span>
-                  <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{item.check ? notificationDetailText[lang].cardChecked : t.cardStatus[item.status]}</span>
+                  <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{item.check ? keeping?.checked ?? notificationDetailText[lang].cardChecked : t.cardStatus[item.status]}</span>
                 </div>
                 <div style={styles.content}>
                   <div style={styles.topRow}>
-                    <div data-notification-title style={{ ...styles.itemTitle, color: resolved ? "#475569" : "#111827" }}>
+                    <div data-notification-title title={item.customerName} style={{ ...styles.itemTitle, ...(item.customerName ? styles.customer : null), color: resolved ? "#475569" : "#111827" }}>
                       {card.label}
                     </div>
                     <time style={styles.time} dateTime={item.firstObservedAt} title={t.occurredAt}>{formatTime(item.firstObservedAt, lang)}</time>
                   </div>
+                  <div style={keeping ? styles.keepingRow : undefined}>
                   {summaryLine ? <div data-notification-detail style={styles.detail}>{card.emphasis && card.detail
                     ? <>{card.detail.slice(0, card.emphasis[0])}<strong data-emphasis style={styles.emphasis}>{card.detail.slice(...card.emphasis)}</strong>{card.detail.slice(card.emphasis[1])}</>
                     : summaryLine}</div> : null}
+                  {keeping && !resolved && !item.check && item.checkVersion ? (
+                    <button type="button" style={{ ...styles.confirmButton, opacity: checkingId === null ? 1 : 0.55 }} aria-label={`${keeping.confirm}: ${card.label}`}
+                      disabled={checkingId !== null} onClick={() => void confirmKeeping(item)}>{checkingId === item.id ? keeping.working : keeping.confirm}</button>
+                  ) : null}
+                  </div>
+                  {keeping && item.check ? <div data-notification-check style={styles.checked}>{notificationDetailText[lang].checked(item.check.by, formatTime(item.check.at, lang))}</div> : null}
                 </div>
                 {canOpen ? (
-                  <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail ? card.label : title}`}
+                  <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail || keeping ? card.label : title}`}
                     title={detail ? notificationDetailText[lang].open : t.open} aria-haspopup={detail ? "dialog" : undefined}
                     disabled={busyId !== null} onClick={() => (detail ? openDetail(item) : void openItem(item))}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
@@ -481,6 +513,13 @@ const styles = {
     flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 28, height: 44, border: 0, borderRadius: 8, padding: 0, background: "transparent", color: "#94a3b8", cursor: "pointer",
   },
+  keepingRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 },
+  customer: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+  confirmButton: {
+    flex: "none", minWidth: 52, minHeight: 44, border: "1px solid #d1d5db", borderRadius: 10, padding: "4px 8px",
+    background: "#fff", color: "#111827", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer",
+  },
+  checked: { marginTop: 2, fontSize: 12, color: "#64748b", lineHeight: 1.4, overflowWrap: "anywhere" },
   secondaryButton: {
     border: "1px solid #d1d5db", borderRadius: 10, padding: "8px 12px", background: "#fff", color: "#111827",
     fontSize: 13, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap",

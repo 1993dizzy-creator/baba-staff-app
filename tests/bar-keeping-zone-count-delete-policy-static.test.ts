@@ -23,11 +23,13 @@ test("zone counts use one active keeping query and zone summaries are bounded th
 test("status tabs use unfiltered exact counts instead of page row lengths", () => {
   const counts = read("app/api/bar/keepings/counts/route.ts");
   const page = read("app/(protected)/bar/keeping/page.tsx");
-  const statusCounts = counts.slice(0, counts.indexOf("async function loadExpiryWork"));
+  const statusCounts = counts.slice(0, counts.indexOf("async function loadDueKeepings"));
   assert.equal((statusCounts.match(/head: true/g) ?? []).length, 2);
   assert.match(counts, /eq\("status", "active"\)/);
   assert.match(counts, /eq\("status", "closed"\)/);
-  assert.doesNotMatch(counts, /customer_name|image_path|thumbnail_path/);
+  // The due keepings name the customer (KEEPING-01); the totals and the photos stay out of it.
+  assert.doesNotMatch(statusCounts, /customer_name/);
+  assert.doesNotMatch(counts, /customer_contact|image_path|thumbnail_path/);
   assert.match(page, /fetchBarApi\("\/api\/bar\/keepings\/counts"/);
   assert.match(page, /보관 중 키핑 \$\{counts\.active\}건/);
   assert.match(page, /종료 키핑 \$\{counts\.closed\}건/);

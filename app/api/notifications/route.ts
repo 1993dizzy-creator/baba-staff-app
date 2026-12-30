@@ -1,4 +1,5 @@
-import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse } from "@/lib/notifications/server";
+import { canReactivateBarKeeping } from "@/lib/bar/permissions";
+import { notificationJson, notificationRpc, requireNotificationActor, rpcResponse, withKeepingCustomers } from "@/lib/notifications/server";
 import { isNotificationFilter } from "@/lib/notifications/types";
 
 export const dynamic = "force-dynamic";
@@ -15,6 +16,9 @@ export async function GET(request: Request) {
     const auth = await requireNotificationActor();
     if (auth.response) return auth.response;
     const outcome = await notificationRpc.list(auth.actor.id, filter, beforeRaw === null ? null : Number(beforeRaw));
+    if (outcome.kind === "ok" && outcome.data.status === "ok" && canReactivateBarKeeping({ ...auth.actor, is_active: true })) {
+      outcome.data.items = await withKeepingCustomers(outcome.data.items);
+    }
     return rpcResponse(outcome, (data) => ({ items: data.items, hasMore: data.hasMore === true, nextBeforeId: data.nextBeforeId ?? null }));
   } catch (error) {
     console.error("[NOTIFICATION_LIST_FAILED]", (error as Error)?.name);

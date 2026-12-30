@@ -49,7 +49,10 @@ export const isSalesWorkNotification = (typeCode: string) =>
  * saw it; the ledger difference or the held deduction stays exactly as it is.
  */
 export const MANUAL_CHECK_TYPES = ["ledger.inventory_purchase_review", "inventory.pos_deduction_pending"] as const;
-export const isManualCheckType = (typeCode: string) => (MANUAL_CHECK_TYPES as readonly string[]).includes(typeCode);
+/** Read and confirmed in the detail window of the center. */
+export const isCheckWindowType = (typeCode: string) => (MANUAL_CHECK_TYPES as readonly string[]).includes(typeCode);
+/** KEEPING-01: a keeping is confirmed on its card and on the BAR banner, also by the leader of BAR. */
+export const isManualCheckType = (typeCode: string) => isCheckWindowType(typeCode) || typeCode === KEEPING_NOTIFICATION_TYPE;
 
 export const NOTIFICATION_PAGE_SIZE = 30;
 export const NOTIFICATION_UNREAD_CAP = 100;
@@ -77,6 +80,8 @@ export type NotificationItem = {
   check?: { at: string; by: string } | null;
   /** Present only when this user may confirm the event as it is shown. */
   checkVersion?: string | null;
+  /** KEEPING-01: the customer of an unfinished keeping notification, read for this screen only and never stored or pushed. */
+  customerName?: string;
 };
 
 export type NotificationDetail =
@@ -90,6 +95,8 @@ export type NotificationDetail =
   }
   /** itemCount: all short items, also those not listed. */
   | { source: "pos"; table: string | null; itemCount: number | null; items: { name: string; unit: string | null; shortage: number }[] | null }
+  /** expiresAt: the date the text is about; null = no usable date. */
+  | { source: "keeping"; keepingId: number; expiresAt: string | null }
   /** Nothing could be read when the event was written. */
   | { source?: undefined };
 

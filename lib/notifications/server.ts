@@ -10,6 +10,7 @@ import {
   isNotificationId,
   isNotificationTypeCode,
   isSafeInternalHref,
+  KEEPING_NOTIFICATION_TYPE,
   type NotificationSeverity,
 } from "./types.ts";
 import { schedulePushDispatch } from "./push/server.ts";
@@ -98,6 +99,65 @@ export const notificationRpc = {
       p_actor_user_id: actorId, p_scope_code: scopeCode, p_expected_revision: expectedRevision, p_push_enabled: pushEnabled,
     }),
 };
+
+export type KeepingNotification = { id: number; expiresAt: string | null; checked: boolean; version: string | null };
+
+/**
+ * KEEPING-01: every keeping notification of this user whose work goes on, by keeping id (the DB decides which the user may
+ * see). Read to the end: an incomplete answer is "failed" and says nothing, so that nothing counts as confirmed.
+ */
+export async function readKeepingNotifications(actorId: number): Promise<
+  { status: "ok"; items: Map<number, KeepingNotification> } | { status: "unsupported" | "failed"; items?: undefined }
+> {
+  const items = new Map<number, KeepingNotification>();
+  const deadline = Date.now() + 2500;
+  let before: number | null = null;
+  for (let page = 0; page < 20; page++) {
+    const outcome = await callRpc("notification_list_v1", {
+      p_actor_user_id: actorId, p_filter: "keeping_open", p_before_id: before, p_limit: 50,
+    }, deadline - Date.now());
+    // invalid_input: the DB does not know the filter yet (before 20261230110000).
+    if (outcome.kind === "missing" || (outcome.kind === "ok" && outcome.data.status === "invalid_input")) return { status: "unsupported" };
+    if (outcome.kind === "failed" || outcome.data.status !== "ok" || !Array.isArray(outcome.data.items)) return { status: "failed" };
+    for (const item of outcome.data.items as Array<Record<string, unknown>>) {
+      const detail = item.detail as { source?: unknown; expiresAt?: unknown } | null;
+      if (item.typeCode !== KEEPING_NOTIFICATION_TYPE || !isNotificationId(item.id)) return { status: "failed" };
+      items.set(Number(item.subjectId), {
+        id: item.id, checked: Boolean(item.check), version: typeof item.checkVersion === "string" ? item.checkVersion : null,
+        expiresAt: detail?.source === "keeping" && typeof detail.expiresAt === "string" ? detail.expiresAt : null,
+      });
+    }
+    if (outcome.data.hasMore !== true) return { status: "ok", items };
+    before = Number(outcome.data.nextBeforeId);
+    if (!isNotificationId(before)) return { status: "failed" };
+  }
+  return { status: "failed" };
+}
+
+/**
+ * KEEPING-01: adds the customer to the keeping notifications of one page that are not over, in one read. The caller has
+ * checked the user. Without an answer, or when the keeping is gone, the card keeps the name of its type.
+ */
+export async function withKeepingCustomers(items: unknown): Promise<unknown> {
+  if (!Array.isArray(items)) return items;
+  const keepingId = (item: Record<string, unknown>) => (item?.typeCode === KEEPING_NOTIFICATION_TYPE && item.subjectType === "bar_keeping"
+    && !item.resolvedAt && /^[1-9]\d{0,15}$/.test(String(item.subjectId)) ? Number(item.subjectId) : null);
+  const ids = [...new Set(items.map(keepingId).filter((id) => id !== null))];
+  if (!ids.length) return items;
+  try {
+    const { data, error } = await supabaseServer.from("bar_keepings").select("id,customer_name").eq("status", "active").in("id", ids)
+      .abortSignal(AbortSignal.timeout(2000));
+    if (error || !data) throw new Error("KEEPING_CUSTOMERS");
+    const names = new Map(data.map((row) => [Number(row.id), typeof row.customer_name === "string" ? row.customer_name.trim() : ""]));
+    return items.map((item) => {
+      const customerName = names.get(keepingId(item) ?? 0);
+      return customerName ? { ...item, customerName } : item;
+    });
+  } catch {
+    console.warn("[NOTIFICATION_KEEPING_CUSTOMERS_UNAVAILABLE]");
+    return items;
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Server-internal writer contract. No route handler exposes these to the browser; business

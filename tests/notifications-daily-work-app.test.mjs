@@ -7,7 +7,7 @@ import { loadTs } from './helpers/sales-auth-harness.mjs';
 
 const types = loadTs('lib/notifications/types.ts');
 const keeping = loadTs('lib/bar/keeping.ts');
-const { notificationCardText } = loadTs('lib/notifications/card.ts', { '../bar/keeping.ts': keeping });
+const { notificationCardText } = loadTs('lib/notifications/card.ts', { '../bar/keeping.ts': keeping, './types.ts': types });
 const { buildPushPayload } = loadTs('lib/notifications/push/messages.ts');
 const { KEEPING_NOTIFICATION_TYPE: KEEPING, HOLIDAY_NOTIFICATION_TYPE: HOLIDAY } = types;
 
@@ -106,6 +106,8 @@ test('card: expired, today, days left, no usable date; the state is of today, no
   assert.deepEqual(['2028-06-10', '2028-06-11', '2028-06-12', '-'].map(d => text(d, 'vi')),
     ['Rượu · A · 10/06/2028 · Đã hết hạn', 'Rượu · A · 11/06/2028 · Hết hạn hôm nay', 'Rượu · A · 12/06/2028 · còn 1 ngày', 'Rượu · A · Cần kiểm tra hạn']);
   assert.equal(text('2028-06-10', 'ko', { status: 'resolved' }), 'Rượu · A · 28-06-10');
+  // KEEPING-01: the customer when the server gave it, otherwise the name of the type.
+  assert.deepEqual([{ customerName: 'QA Khách' }, {}, { customerName: '' }].map(x => notificationCardText(item('2028-06-10', x), 'ko').label), ['QA Khách', 'BAR - 키핑 만료', 'BAR - 키핑 만료']);
   assert.equal(notificationCardText(item('x'), 'ko').summarized, false);
   const holiday = { typeCode: HOLIDAY, status: 'open', titleKo: '공휴일 미준비', titleVi: 'Chưa chuẩn bị ngày lễ',
     bodyKo: '2029년 BABA 공휴일이 저장되지 않았습니다.\n점포설정에서 공휴일을 준비해 주세요.', bodyVi: 'Chưa lưu ngày lễ BABA năm 2029.\nVui lòng chuẩn bị ngày lễ trong cài đặt cửa hàng.' };
