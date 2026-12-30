@@ -264,7 +264,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         });
         await page.goto(origin + '/notifications');
         const card = page.locator('li').first(); await card.waitFor();
-        const label = lang === 'ko' ? '거래처 - 미납 확인 필요' : 'NCC - Cần kiểm tra công nợ';
+        const label = lang === 'ko' ? '거래처 - 결제 미확인' : 'NCC - Chưa xác nhận thanh toán';
         await card.getByText(label, { exact: true }).waitFor();
         assert.equal(await card.locator('[data-notification-detail]').innerText(),
           lang === 'ko' ? `${name} · 5건 · 3,270,000₫` : `${name} · 5 phiếu · 3,270,000₫`);

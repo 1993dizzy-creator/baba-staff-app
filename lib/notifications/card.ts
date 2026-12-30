@@ -13,8 +13,8 @@ import { isReservationNotification } from "./types.ts";
 import type { NotificationCurrent, NotificationDetail } from "./types";
 
 export type CardLang = "ko" | "vi";
-/** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. */
-export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number] };
+/** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. basis: what the present values count. */
+export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number]; basis?: string };
 type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
   detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null };
 
@@ -33,7 +33,7 @@ const LABELS = {
   ledgerReview: { ko: "장부 검토 필요", vi: "Cần kiểm tra sổ sách" },
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
-  supplierPaymentGroup: { ko: "거래처 - 미납 확인 필요", vi: "NCC - Cần kiểm tra công nợ" },
+  supplierPaymentGroup: { ko: "거래처 - 결제 미확인", vi: "NCC - Chưa xác nhận thanh toán" },
   extraWork: { ko: "급여 - 검토 필요", vi: "Lương - Cần kiểm tra" },
   keeping: { ko: "BAR - 키핑 만료", vi: "BAR - Hạn lưu giữ" },
   holidays: { ko: "점포 - 공휴일 미준비", vi: "Cửa hàng - Chưa chuẩn bị ngày lễ" },
@@ -223,14 +223,14 @@ const CURRENT_TEXT = {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)}시간${minutes % 60 ? ` ${minutes % 60}분` : ""}` : `${minutes}분`),
     early: (duration: string) => `조퇴 ${duration}`, earlyThen: (duration: string) => `알림 당시 조퇴 ${duration}`,
     unpaid: (count: number | string, amount: string) => `${count}건 · ${amount}`, unpaidThen: (count: string, amount: string) => `당시 ${count}건 · ${amount}`,
-    paid: "현재 미납 없음", unpaidUnknown: (then: string) => `현재 미납 확인 불가 (${then})`,
+    unpaidNone: "현재 확인 대상 없음", unpaidUnknown: (then: string) => `현재 확인 불가 (알림 ${then})`, unpaidBasis: "입고 후 24시간 경과 기준",
     stock: (threshold: string, quantity: string) => `부족 기준 ${threshold} / 현재 ${quantity}`, stockUnknown: "현재 재고 확인 불가",
   },
   vi: {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)} giờ${minutes % 60 ? ` ${minutes % 60} phút` : ""}` : `${minutes} phút`),
     early: (duration: string) => `Về sớm ${duration}`, earlyThen: (duration: string) => `Lúc báo: về sớm ${duration}`,
     unpaid: (count: number | string, amount: string) => `${count} phiếu · ${amount}`, unpaidThen: (count: string, amount: string) => `Lúc báo ${count} phiếu · ${amount}`,
-    paid: "Hiện không còn nợ", unpaidUnknown: (then: string) => `Chưa kiểm tra được công nợ hiện tại (${then})`,
+    unpaidNone: "Hiện không có khoản cần xác nhận", unpaidUnknown: (then: string) => `Chưa kiểm tra được hiện tại (${then})`, unpaidBasis: "Tính sau 24 giờ kể từ khi nhập hàng",
     stock: (threshold: string, quantity: string) => `Mức tối thiểu ${threshold} / hiện có ${quantity}`, stockUnknown: "Chưa kiểm tra được tồn hiện tại",
   },
 } as const;
@@ -288,7 +288,9 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     const then = words.unpaidThen(match[2], match[3]);
     const now = item.current?.kind === "supplier_payment" ? item.current : null;
     return { label: LABELS.supplierPaymentGroup[lang], detail: `${match[1]} · ${item.status !== "open" ? then : !now ? words.unpaidUnknown(then)
-      : now.count ? words.unpaid(now.count, won(now.amount)) : words.paid}` };
+      : now.count ? words.unpaid(now.count, won(now.amount)) : words.unpaidNone}`,
+      // Every purchase that is due now, also one that became due after this event: the rule is named, not "this event".
+      ...(item.status === "open" ? { basis: words.unpaidBasis } : null) };
   }
   if (item.typeCode === "ledger.inventory_purchase_review" && title === LEDGER_REVIEW.title[lang]) {
     const facts = ledgerFacts(item, lang, lines);

@@ -922,9 +922,8 @@ function LedgerEntriesContent() {
     () => new Map((data?.partners ?? []).map((partner) => [partner.ledgerPartyId, partner] as const)),
     [data?.partners],
   );
-  // ?payableParty= (a supplier payment notification): opens 미납금 현황 and that supplier's existing sheet once. Purchases
-  // whose payment is not confirmed are in "기타 · 결제 미확인"; it opens there limited to the supplier. Nothing is paid or
-  // allocated by it. After a failed read the parameter stays, so a reload of the page tries again.
+  // ?payableParty= (a supplier payment notification): opens 미납금 현황 > "기타 · 결제 미확인" limited to
+  // that supplier, once. Nothing is paid or allocated by it. After a failed read the parameter stays, so a reload of the page tries again.
   const focusPayableParty = parsePayablePartyFocus(searchParams);
   const payablePartyHandledRef = useRef("");
   const [verificationFocus, setVerificationFocus] = useState<{ month: string; scope: string; partyId: number } | null>(null);
@@ -945,17 +944,16 @@ function LedgerEntriesContent() {
     payablePartyHandledRef.current = handledKey;
     router.replace(ledgerHrefWithoutInventoryFocus(pathname, searchParams.toString()), { scroll: false });
     show();
-    const party = payableDisplay.parties.find((row) => row.partyId === focusPayableParty);
     if (payableDisplay.other?.items.some((item) => item.partyId === focusPayableParty)) {
       setVerificationFocus({ month, scope: workScope, partyId: focusPayableParty });
-    } else if (party && (party.openCount > 0 || party.closingOutstanding > 0)) {
-      setPayableParty({ ...party, viewMonth: month, workScope });
     } else {
-      const name = party?.partyName ?? (vi ? "Nhà cung cấp này" : "해당 거래처");
-      setNotice(vi ? `${name}: không có công nợ chưa thanh toán trong tháng ${month} (đã xử lý hoặc không tìm thấy).`
-        : `${name}: ${month} 기준 미납이 없습니다. 이미 처리되었거나 대상을 찾을 수 없습니다.`);
+      // The ordinary 외상 balance of the same supplier is other work: it is not opened instead.
+      const name = payableDisplay.parties.find((row) => row.partyId === focusPayableParty)?.partyName
+        ?? payables?.verification?.items.find((item) => item.partyId === focusPayableParty)?.supplierName ?? (vi ? "Nhà cung cấp này" : "해당 거래처");
+      setNotice(vi ? `${name}: không có khoản chưa xác nhận thanh toán cần kiểm tra (có thể đã được xử lý).`
+        : `${name}: 결제 미확인 대상이 없습니다. 이미 처리되었을 수 있습니다.`);
     }
-  }, [data, focusPayableParty, loading, month, pathname, payableDisplay, payablesFailed, payablesReady, payablesScope, router, searchParams, vi, workScope]);
+  }, [data, focusPayableParty, loading, month, pathname, payableDisplay, payables, payablesFailed, payablesReady, payablesScope, router, searchParams, vi, workScope]);
   function renderDateGroup(group: DateGroup) {
     const expanded =
         Boolean(search.trim()) || expandedDates.has(group.date),

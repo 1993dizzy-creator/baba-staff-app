@@ -79,7 +79,8 @@ test('KO/VI at 320, 390 and 1280 px: no visible title, tabs with the refresh but
       const text = id => page.locator(`[data-notification-id="${id}"]`).evaluate(n => [n.querySelector('[data-notification-title]').innerText, n.querySelector('[data-notification-detail]').innerText]);
       assert.deepEqual(await text(170), ko ? ['근태 - 조퇴 판정 검토', 'Uyen · 12/30 · 조퇴 4시간'] : ['Chấm công - Xét duyệt về sớm', 'Uyen · 30/12 · Về sớm 4 giờ']);
       assert.deepEqual(await text(168), ko ? ['재고 - 재고 부족', '진로 · 부족 기준 40병 / 현재 40병'] : ['Tồn kho - Tồn kho thấp', 'Jinro · Mức tối thiểu 40 Chai / hiện có 40 Chai']);
-      assert.deepEqual(await text(167), ko ? ['거래처 - 미납 확인 필요', 'Wow Spirit · 4건 · 2,953,000₫'] : ['NCC - Cần kiểm tra công nợ', 'Wow Spirit · 4 phiếu · 2,953,000₫']);
+      assert.deepEqual(await text(167), ko ? ['거래처 - 결제 미확인', 'Wow Spirit · 4건 · 2,953,000₫'] : ['NCC - Chưa xác nhận thanh toán', 'Wow Spirit · 4 phiếu · 2,953,000₫']);
+      assert.deepEqual(await page.locator('[data-notification-basis]').allInnerTexts(), [ko ? '입고 후 24시간 경과 기준' : 'Tính sau 24 giờ kể từ khi nhập hàng'], 'four due now, three when it was opened: the rule is named');
       assert.deepEqual(await text(166), ko ? ['BAR - Mr.UngJe', '조니워커 블랙 · 26-10-18 · 만료'] : ['BAR - Mr.UngJe', 'Johnnie Walker Black · 18/10/2026 · Đã hết hạn']);
       assert.equal(await page.locator('[data-extra-work-direct] > span').first().innerText(), ko ? 'Nhung · 15:55~00:52\n12/29 · 추가근무 +1시간 52분' : 'Nhung · 15:55~00:52\n29/12 · Làm thêm +1 giờ 52 phút');
       assert.equal(await page.locator('[data-extra-work-direct] svg').count(), 0, 'no arrow');

@@ -81,19 +81,29 @@ test('an unconfirmed supplier opens in its existing sheet alone, once, without s
   } finally { await fixture.close(); }
 });
 
-test('an ordinary unpaid supplier opens its own sheet; a paid, unknown or invalid one, a failed read and no permission open nothing', options, async () => {
+test('a supplier with an ordinary balance only, a paid, unknown or invalid one, a failed read and no permission open nothing', options, async () => {
   const fixture = await maintenanceFixture('app/(protected)/admin/ledger/entries/page.tsx', stubs, { css });
   const { page } = fixture;
   const settled = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   try {
-    await open(page, 'month=2026-12&payableParty=5');
-    await dialog(page).getByText('Fixture supplier').first().waitFor();
-    assert.deepEqual(await replaced(page), ['/admin/ledger/entries?month=2026-12']);
-    for (const [id, name] of [[6, 'Paid supplier'], [77, '해당 거래처']]) {
-      await open(page, `payableParty=${id}`);
-      await page.getByRole('status').filter({ hasText: `${name}: 2026-12 기준 미납이 없습니다. 이미 처리되었거나 대상을 찾을 수 없습니다.` }).waitFor();
-      assert.equal(await dialog(page).count(), 0); assert.equal(await expanded(page), 'true');
+    // 5 still has an ordinary balance, 11 only a purchase that was paid meanwhile; the other suppliers have open ones.
+    const settledItem = { ...purchase(4, 11, 'Settled supplier', '2026-12-20', 500), paidAmount: 500, remainingAmount: 0, appPaymentStatus: 'confirmed' };
+    const payables = { month: '2026-12', totalOutstanding: 100, payables: [], parties, verification: { ...verification, items: [...verification.items, settledItem] } };
+    for (const lang of ['ko', 'vi']) for (const [id, name] of [[5, 'Fixture supplier'], [6, 'Paid supplier'], [11, 'Settled supplier'], [77, lang === 'ko' ? '해당 거래처' : 'Nhà cung cấp này']]) {
+      await open(page, `month=2026-12&payableParty=${id}`, { lang, payables });
+      await page.getByRole('status').filter({ hasText: lang === 'ko' ? `${name}: 결제 미확인 대상이 없습니다. 이미 처리되었을 수 있습니다.`
+        : `${name}: không có khoản chưa xác nhận thanh toán cần kiểm tra (có thể đã được xử lý).` }).waitFor();
+      await settled();
+      assert.equal(await dialog(page).count(), 0, `${name}: neither its ordinary sheet nor another supplier's`); assert.equal(await expanded(page), 'true');
+      assert.deepEqual(await replaced(page), ['/admin/ledger/entries?month=2026-12']);
+      assert.ok(!(await requests(page, 'GET')).some(url => /payables\/\d|historyPartyId/.test(url)), 'no detail of the ordinary balance is read');
     }
+    // Another month (or Back) while the supplier is open: its sheet does not stay over the other month.
+    await open(page, 'payableParty=3');
+    await dialog(page).waitFor();
+    await page.evaluate(() => { window.qa.query = 'month=2026-11'; window.qa.setQuery(window.qa.query); });
+    await page.waitForFunction(() => window.qa.requests.some(r => r.url.includes('/payables?month=2026-11')));
+    await dialog(page).waitFor({ state: 'detached' });
     for (const query of ['payableParty=abc', 'payableParty=-3', 'payableParty=', 'month=2026-12']) {
       await open(page, query); await page.locator('.payableSummary').waitFor(); await settled();
       assert.deepEqual([await dialog(page).count(), await expanded(page), await replaced(page)], [0, 'false', []], query);

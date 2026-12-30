@@ -83,3 +83,14 @@ test('every type has one work, and only a supplier payment has a link of its own
   assert.equal(types.notificationHref({ ...supplier(1, '3&x=1'), href: '/admin/ledger/payables' }), '/admin/ledger/payables');
   assert.equal(types.notificationHref({ ...stock(1, 21), href: '/inventory?itemId=21' }), '/inventory?itemId=21');
 });
+
+test('24-hour boundary, partial, paid and cancelled purchases, against the filters that are really sent', async t => {
+  const now = Date.parse('2026-12-30T05:00:00Z'); t.mock.timers.enable({ apis: ['Date'], now });
+  const received = { 11: now - 86_400_001, 12: now - 86_400_000, 13: now - 86_399_999, 14: now - 9e7, 15: now - 9e7, 16: now - 9e7 };
+  const table = [[11, 'unpaid', 100], [12, 'unpaid', 200], [13, 'unpaid', 400], [14, 'partially_paid', 1000, [[250.5, 'confirmed']]], [15, 'paid', 5000, [[5000, 'confirmed']]], [16, 'cancelled', 7000]]
+    .map(([log, status, amount, paid]) => ({ status, row: payable(log, 3, amount, log, { paid }) }));
+  const s = setup({ business_partner_ledger_parties: links,
+    ledger_payables: query => table.filter(({ status }) => query.get('status').slice(4, -1).split(',').includes(status)).map(({ row }) => row),
+    inventory_logs: query => query.get('id').slice(4, -1).split(',').map(Number).filter(id => received[id] <= Date.parse(query.get('created_at').slice(4))).map(id => ({ id })) });
+  assert.deepEqual([...(await s.read([supplier(1, 3)])).values()], [{ kind: 'supplier_payment', count: 3, amount: 1049.5 }], 'exactly 24 hours counts, a millisecond less does not');
+});

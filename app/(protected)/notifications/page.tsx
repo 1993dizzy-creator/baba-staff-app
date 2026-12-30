@@ -464,6 +464,7 @@ function NotificationCenter() {
                       disabled={checkingId !== null} onClick={() => void confirmKeeping(item)}><span style={slimButtonStyles.face}>{checkingId === item.id ? keeping.working : keeping.confirm}</span></button>
                   ) : null}
                   </div>
+                  {card.basis ? <div data-notification-basis style={styles.basis}>{card.basis}</div> : null}
                   {keeping && item.check ? <div data-notification-check style={styles.checked}>{notificationDetailText[lang].checked(item.check.by, formatTime(item.check.at, lang))}</div> : null}
                 </div>
                 {canOpen ? (
@@ -553,6 +554,7 @@ const styles = {
     flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 28, height: 44, border: 0, borderRadius: 8, padding: 0, background: "transparent", color: "#94a3b8", cursor: "pointer",
   },
+  basis: { marginTop: 1, fontSize: 11, lineHeight: "15px", color: "#64748b" },
   customer: { display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden" },
   keepingRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 },
   checked: { marginTop: 2, fontSize: 12, color: "#64748b", lineHeight: 1.4, overflowWrap: "anywhere" },
