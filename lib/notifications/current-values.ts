@@ -81,6 +81,29 @@ const supplierPayment: Source = {
   },
 };
 
+/**
+ * UI-QA-FIX-03: when the receipts of the POS shortage events of ONE page were paid, by notification id: one read by primary
+ * key, none without such an event. The DB gives the receipt only to those who see the whole event (a part leader has none).
+ * A fact of the receipt, so also for a resolved event; null = not read, not a paid receipt, or not of the business day of the event.
+ */
+export async function readPaidTimes(value: unknown): Promise<Map<number, string | null>> {
+  const subject = subjectOf("inventory.pos_deduction_pending", "pos_receipt");
+  const items = Array.isArray(value) ? (value as NotificationItem[]).filter((item) => item && subject(item) !== null) : [];
+  const found = new Map<number, string | null>(items.map((item) => [item.id, null]));
+  if (!items.length) return found;
+  try {
+    const read = async () => rows(await supabaseServer.from("pos_sales_receipts").select("id,business_date,ref_date,payment_status")
+      .in("id", [...new Set(items.map((item) => subject(item)!))]).abortSignal(AbortSignal.timeout(LIMIT_MS)));
+    const receipts = new Map((await limited(read())).map((row) => [Number(row.id), row]));
+    for (const item of items) {
+      const row = receipts.get(subject(item)!);
+      const day = /^영업일 (\d{4}-\d{2}-\d{2}) · /.exec(item.bodyKo ?? "")?.[1];
+      if (row?.payment_status === 3 && day && row.business_date === day && Number.isFinite(Date.parse(row.ref_date ?? ""))) found.set(item.id, row.ref_date);
+    }
+  } catch { console.warn("[NOTIFICATION_PAID_TIMES_UNAVAILABLE]"); }
+  return found;
+}
+
 /** At most two seconds, whatever a read is waiting for. */
 function limited<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;

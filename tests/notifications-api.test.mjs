@@ -75,7 +75,7 @@ function harness(db) {
     '@/lib/supabase/server': { supabaseServer }, './types.ts': types, './push/server.ts': { schedulePushDispatch() {} },
   });
   // The present values have their own test (notifications-current-values).
-  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/current-values': { readCurrentValues: async () => new Map() }, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules, '@/lib/bar/permissions': permissions };
+  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/current-values': { readCurrentValues: async () => new Map(), readPaidTimes: async items => new Map(items.flatMap(i => (i.typeCode === POS ? [[i.id, i.subjectId === null ? null : `paid ${i.subjectId}`]] : []))) }, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules, '@/lib/bar/permissions': permissions };
   const routes = {
     summary: loadTs('app/api/notifications/summary/route.ts', mocks),
     list: loadTs('app/api/notifications/route.ts', mocks),
@@ -322,6 +322,11 @@ test('10E-UI confirmation route: session actor, ledger and POS for administrator
     assert.deepEqual(await saved(), [MASTER]);
     await db.query("update notification_private.notifications set status='resolved',resolved_at=now(),resolution_reason='deduction_applied' where id=$1", [pos.id]);
     assert.deepEqual(await send(body(pos)), [409, { ok: false, code: 'ALREADY_RESOLVED' }]);
+    // UI-QA-FIX-03: the list says when the receipt was paid, on the POS item alone.
+    a.login(OWNER, 'owner');
+    const listed = (await a.send('list', 'GET')).body.items;
+    assert.ok(listed.some(i => i.typeCode === POS) && listed.some(i => i.typeCode === LEDGER));
+    for (const i of listed) assert.equal(i.paidAt, i.typeCode === POS ? 'paid 9612' : undefined);
   } finally { await db.close(); }
 }));
 

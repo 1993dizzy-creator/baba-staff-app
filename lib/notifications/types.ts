@@ -84,6 +84,8 @@ export type NotificationItem = {
   customerName?: string;
   /** UI-QA: what the source of an unresolved event says now, read for this screen only; null = could not be read. */
   current?: NotificationCurrent | null;
+  /** UI-QA-FIX-03: when the POS receipt of a shortage was paid, read for this screen only; null = could not be confirmed. */
+  paidAt?: string | null;
 };
 
 export type NotificationCurrent =

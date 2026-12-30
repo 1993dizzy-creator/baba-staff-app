@@ -92,12 +92,12 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       assert.deepEqual([await detail(page, 14), await detail(page, 13), await detail(page, 6)], ko ? [
         '12/23 · 개인(Cho) · -400₫\n시트 1,374,000₫ / APP 1,374,400₫',
         '12/23 · 매장 현금 · -42,900₫\n시트 6,140,000₫ / APP 6,182,900₫',
-        '영업일 26-12-21 · BAR9\nSông Cái Floral Gin · 0.071 Chai 부족'] : [
+        '결제시각 확인 불가 · BAR9 · Sông Cái Floral Gin\n부족 0.071병 / 차감 전 0병'] : [
         '23/12 · Cho · -400₫\nSheet 1,374,000₫ / APP 1,374,400₫',
         '23/12 · Tiền mặt · -42,900₫\nSheet 6,140,000₫ / APP 6,182,900₫',
-        'Ngày KD 21/12/2026 · BAR9\nSông Cái Floral Gin · thiếu 0.071 Chai']);
+        'Chưa rõ giờ thanh toán · BAR9 · Sông Cái Floral Gin\nThiếu 0.071 Chai / Tồn trước trừ 0 Chai']);
       assert.deepEqual(await page.locator('[data-emphasis]').evaluateAll(n => n.slice(0, 3).map(x => [x.innerText, getComputedStyle(x).color])),
-        [['-400₫', RED], ['-42,900₫', RED], ['0.071 Chai', RED]], at);
+        [['-400₫', RED], ['-42,900₫', RED], [ko ? '부족 0.071병' : 'Thiếu 0.071 Chai', RED]], at);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${at} overflow`);
       await page.screenshot({ path: `${shots}/${lang}-${width}-cards.png` });
       assert.ok(await page.locator('[data-notification-detail]').evaluateAll(n => n.every(x => x.scrollWidth <= x.clientWidth + 1)), `${at} card text`);

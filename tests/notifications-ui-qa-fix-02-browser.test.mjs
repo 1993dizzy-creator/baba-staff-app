@@ -1,5 +1,5 @@
 // UI-QA-FIX-02: the real notification center page: the low stock card leads nowhere, the extra-work card is folded at first,
-// a refusal is red, and a supplier card names its one item. Deferred fake transport only. Needs PLAYWRIGHT_MODULE_PATH.
+// a refusal is red, and a supplier card names its one item. FIX-03: the POS shortage card, and what is unpaid now. Deferred fake transport only. Needs PLAYWRIGHT_MODULE_PATH.
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import test from 'node:test';
@@ -24,7 +24,12 @@ const review = (id, userId, name, businessDate = '2026-12-29') => ({ attendanceR
   scheduleStartTime: '16:00', scheduleEndTime: '23:00', scheduledMinutes: 420, candidateMinutes: 112, candidateAmount: 50000, status: 'review_required', sourceHash: 'a'.repeat(64), decisionId: null, previousDecision: null, paid: false });
 const stock = (id, extra = {}) => ({ ...base, id, typeCode: 'inventory.low_stock', domain: 'inventory', titleKo: '재고 부족', titleVi: 'Tồn kho thấp', bodyKo: '진로\n알림 시 38 Chai · 기준 40 Chai', bodyVi: 'Jinro\nLúc thông báo 38 Chai · Mức tối thiểu 40 Chai',
   subjectType: 'inventory_item', subjectId: '21', href: '/inventory?itemId=21', current: { kind: 'low_stock', quantity: 40, threshold: 40, unit: 'Chai' }, ...extra });
-const pos = { ...base, id: 150, typeCode: 'inventory.pos_deduction_pending', domain: 'inventory', titleKo: 'QA POS', titleVi: 'QA POS', bodyKo: 'x', bodyVi: 'x', subjectType: 'pos_receipt', subjectId: '1', href: '/admin/pos/receipts' };
+const pos = { ...base, id: 150, typeCode: 'inventory.pos_deduction_pending', domain: 'inventory', titleKo: '재고 부족으로 POS 영수증 미차감', titleVi: 'Hóa đơn POS chưa trừ kho do thiếu hàng', firstObservedAt: '2026-12-30T14:45:31Z', paidAt: '2026-12-30T14:30:04.377+00:00',
+  bodyKo: '영업일 2026-12-30 · 영수증 2601008426\nGlenallachie 15: 필요 1 Chai / 현재 0.71 Chai (부족 0.29 Chai) · 상품 [P16]\n재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.',
+  bodyVi: 'Ngày kinh doanh 2026-12-30 · Hóa đơn 2601008426\nGlenallachie 15: cần 1 Chai / tồn 0.71 Chai (thiếu 0.29 Chai) · Món [P16]\nVui lòng kiểm tra tồn kho và xử lý bằng cách nhập hàng hoặc tại màn hình kiểm tra trừ kho.',
+  subjectType: 'pos_receipt', subjectId: '9782', href: '/admin/sales/receipts?receiptId=9782', detail: { source: 'pos', table: '4', itemCount: 1, items: [{ name: 'Glenallachie 15', unit: 'Chai', shortage: 0.29 }] } };
+const posLong = { ...pos, id: 149, paidAt: '2026-12-29T16:58:00Z', detail: { source: 'pos', table: 'BAR9 khu sân vườn tầng hai cạnh cửa sổ', itemCount: 3, items: [LONG, 'B', 'C'].map(name => ({ name, unit: 'Chai', shortage: 0.29 })) } };
+const posOld = { ...pos, id: 148, status: 'resolved', paidAt: null, detail: null };
 const supplier = (id, party, name, current, extra = {}) => ({ ...base, id, typeCode: 'partner.supplier_payment_unconfirmed', domain: 'partner', severity: 'normal', titleKo: '거래처 결제 확인 필요', titleVi: 'Cần xác nhận thanh toán NCC',
   bodyKo: `${name} · 알림 시 3건 · 잔액 1,953,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.`, bodyVi: `${name} · Lúc báo 3 phiếu · nợ 1,953,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.`,
   subjectType: 'ledger_party', subjectId: String(party), href: '/admin/ledger/payables', current, ...extra });
@@ -53,15 +58,15 @@ const panel = page => page.locator('[data-extra-work-review]');
 const open = async page => assert.deepEqual([await toggle(page).getAttribute('aria-expanded'), await panel(page).count()], ['true', 1]);
 const folded = async page => assert.deepEqual([await toggle(page).getAttribute('aria-expanded'), await panel(page).count()], ['false', 0]);
 
-test('KO/VI at 320, 390 and 1280 px: folded extra work, a low stock card without a target, suppliers without amounts', options, async () => {
+test('KO/VI at 320, 390 and 1280 px: folded extra work, a low stock card without a target, POS shortages and suppliers', options, async () => {
   const fixture = await maintenanceFixture(PAGE, stubs, { css: 'body{margin:0}' }); const { page } = fixture, shots = process.env.KEEPING_EXPIRY_SCREENSHOTS;
   try {
     if (shots) mkdirSync(shots, { recursive: true });
     for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
       const ko = lang === 'ko', t = extraWorkDialogText[lang], where = `${lang} ${width}`;
       await start(page, { lang, width });
-      await list(page, [work(170, 3300, 'Nhung'), work(169, 3301, 'Linh'), work(168, 3302, 'Linh'), stock(160), stock(159, { current: null }), stock(158, { status: 'resolved' }), pos,
-        supplier(140, 10, 'Chợ', paid(1, { ko: '', vi: 'Đũa' })), supplier(139, 3, 'Wow Spirit', paid(4)), supplier(138, 4, 'Kim Dung Hàng Buồm', paid(1, { ko: LONG, vi: LONG })), supplier(137, 5, 'A', paid(1, { ko: '', vi: '' })),
+      await list(page, [work(170, 3300, 'Nhung'), work(169, 3301, 'Linh'), work(168, 3302, 'Linh'), stock(160), stock(159, { current: null }), stock(158, { status: 'resolved' }), pos, posLong, posOld,
+        supplier(140, 10, 'Chợ', paid(1, { ko: '', vi: 'Đũa' })), supplier(139, 3, 'Wow Spirit', { ...paid(4), amount: 2953000 }), supplier(138, 4, 'Kim Dung Hàng Buồm', paid(1, { ko: LONG, vi: LONG })), supplier(137, 5, 'A', paid(1, { ko: '', vi: '' })),
         supplier(136, 6, 'B', paid(0)), supplier(135, 7, 'C', null), supplier(134, 8, 'D', undefined, { status: 'resolved' })]);
       await reply(page, API, { ok: true, reviews: [review(3300, 301, 'Nhung'), review(3301, 302, 'Linh'), review(3302, 302, 'Linh', '2026-12-28')] });
       await toggle(page).waitFor();
@@ -99,12 +104,18 @@ test('KO/VI at 320, 390 and 1280 px: folded extra work, a low stock card without
         ? ['진로 · 부족 기준 40병 / 현재 40병', await detail(page, 159), await detail(page, 158)] : ['Jinro · Mức tối thiểu 40 Chai / hiện có 40 Chai', await detail(page, 159), await detail(page, 158)]);
       assert.match(await detail(page, 159), ko ? /현재 재고 확인 불가/ : /Chưa kiểm tra được tồn hiện tại/);
       assert.match(await detail(page, 158), ko ? /알림 시 38/ : /Lúc thông báo 38/);
-      assert.equal(await card(page, 150).getByRole('button').count(), 1);
+      // FIX-03 A: paid at, table, item; the shortage red, the stock of that moment not; the notification's own time stays.
+      for (const id of [150, 149, 148]) assert.equal(await card(page, id).getByRole('button').count(), 1);
+      assert.deepEqual([await detail(page, 150), await detail(page, 149), await detail(page, 148)], ko
+        ? ['21:30 · 4번 테이블 · Glenallachie 15\n부족 0.29병 / 차감 전 0.71병', `12/29 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} 외 2개\n부족 0.29병 / 차감 전 재고 확인 불가`, '결제시각 확인 불가 · 테이블 미확인 · Glenallachie 15\n부족 0.29병 / 차감 전 0.71병']
+        : ['21:30 · Bàn 4 · Glenallachie 15\nThiếu 0.29 Chai / Tồn trước trừ 0.71 Chai', `29/12 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} và 2 mặt hàng khác\nThiếu 0.29 Chai / Chưa rõ tồn trước khi trừ`, 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Glenallachie 15\nThiếu 0.29 Chai / Tồn trước trừ 0.71 Chai']);
+      assert.deepEqual(await card(page, 150).locator('[data-emphasis]').evaluate(n => [n.innerText, getComputedStyle(n).color]), [ko ? '부족 0.29병' : 'Thiếu 0.29 Chai', 'rgb(220, 38, 38)']);
+      assert.equal(await card(page, 150).locator('time').innerText(), ko ? '12.30 21:45' : '30/12 21:45');
 
-      // D: the item or the number of purchases; only a resolved card keeps its stored amount.
+      // D: the item or the number of purchases, with what is unpaid now; a resolved card keeps its stored amount.
       assert.deepEqual(await Promise.all([140, 139, 138, 137, 136, 135, 134].map(id => detail(page, id))), ko
-        ? ['Chợ · Đũa', 'Wow Spirit · 4건', `Kim Dung Hàng Buồm · ${LONG}`, 'A · 1건', 'B · 현재 확인 대상 없음', 'C · 현재 확인 불가 (알림 당시 3건)', 'D · 당시 3건 · 1,953,000₫']
-        : ['Chợ · Đũa', 'Wow Spirit · 4 phiếu', `Kim Dung Hàng Buồm · ${LONG}`, 'A · 1 phiếu', 'B · Hiện không có khoản cần xác nhận', 'C · Chưa kiểm tra được hiện tại (Lúc báo 3 phiếu)', 'D · Lúc báo 3 phiếu · 1,953,000₫']);
+        ? ['Chợ · Đũa · 800,000₫', 'Wow Spirit · 4건 · 2,953,000₫', `Kim Dung Hàng Buồm · ${LONG} · 800,000₫`, 'A · 1건 · 800,000₫', 'B · 현재 확인 대상 없음', 'C · 현재 확인 불가 (알림 당시 3건)', 'D · 당시 3건 · 1,953,000₫']
+        : ['Chợ · Đũa · 800,000₫', 'Wow Spirit · 4 phiếu · 2,953,000₫', `Kim Dung Hàng Buồm · ${LONG} · 800,000₫`, 'A · 1 phiếu · 800,000₫', 'B · Hiện không có khoản cần xác nhận', 'C · Chưa kiểm tra được hiện tại (Lúc báo 3 phiếu)', 'D · Lúc báo 3 phiếu · 1,953,000₫']);
       assert.equal(await page.locator('[data-notification-basis]').count(), 6);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), where);
 

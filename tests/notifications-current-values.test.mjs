@@ -26,7 +26,7 @@ function setup(answers) {
   const loaded = loadTs('lib/notifications/current-values.ts', { 'server-only': {}, './types.ts': types, '@/lib/supabase/server': { supabaseServer }, '@/lib/ledger/payables': { sumPayableAmounts },
     '@/lib/attendance/early-leave-review-server': { loadEarlyLeaveReviewContexts: async (...args) => { contexts.push(args); if (answers.early === 'fail') throw new Error('x');
       if (answers.early === 'hang') return new Promise(() => {}); return new Map((answers.early ?? []).map(c => [c.id, c])); } } });
-  return { calls, contexts, read: loaded.readCurrentValues };
+  return { calls, contexts, read: loaded.readCurrentValues, paid: loaded.readPaidTimes };
 }
 const payable = (id, party, amount, log, { partner = null, expenseParty = party, paid = [] } = {}) => ({ id, party_id: party, original_amount: amount, expense: { party_id: expenseParty, log: log === null ? null : String(log), partner },
   allocations: paid.map(([allocated_amount, status]) => ({ allocated_amount, payment: { status } })) });
@@ -72,6 +72,22 @@ test('a failed, cut or slow read is "not known" for its own type only, within tw
   const values = await setup({ business_partner_ledger_parties: links, ledger_payables: 'hang', inventory: 'hang', early: 'hang' }).read(all);
   assert.deepEqual([...values.values()], [null, null, null]);
   assert.ok(Date.now() - started < 2600);
+});
+
+test('paid times: one read by id for the POS events of the page, open or resolved; anything doubtful is null', async () => {
+  const pos = (id, receipt, extra) => item(id, 'inventory.pos_deduction_pending', 'pos_receipt', receipt, { bodyKo: '영업일 2026-12-30 · 영수증 R\nx', ...extra });
+  const row = (id, extra) => ({ id, business_date: '2026-12-30', ref_date: '2026-12-30T14:30:04.377+00:00', payment_status: 3, ...extra });
+  const s = setup({ pos_sales_receipts: [row(1), row(2, { payment_status: 4 }), row(3, { business_date: '2026-12-29' }), row(4, { ref_date: null })] });
+  // A part leader gets this event from the DB without a receipt: nothing is looked up for it.
+  const leader = pos(8, 1, { subjectType: null, subjectId: null, bodyKo: '월간매출에서 담당 파트의 재고차감 현황을 확인하세요.' });
+  const paidAt = '2026-12-30T14:30:04.377+00:00';
+  assert.deepEqual([...(await s.paid([pos(1, 1), pos(2, 2), pos(3, 3), pos(4, 4), pos(5, 5), pos(6, 1, { status: 'resolved' }), pos(7, 1, { bodyKo: '영업일 - · 영수증 R' }), leader, stock(9, 21)]))],
+    [[1, paidAt], [2, null], [3, null], [4, null], [5, null], [6, paidAt], [7, null]]);
+  assert.deepEqual(s.calls.map(c => [c.table, c.query.get('select'), c.query.get('id')]), [['pos_sales_receipts', 'id,business_date,ref_date,payment_status', 'in.(1,2,3,4,5)']]);
+  for (const items of [[leader, stock(9, 21)], [], null]) { const none = setup({}); assert.equal((await none.paid(items)).size, 0); assert.equal(none.calls.length, 0); }
+  assert.deepEqual([...(await setup({ pos_sales_receipts: 'fail' }).paid([pos(1, 1)]))], [[1, null]]);
+  const started = Date.now();
+  assert.deepEqual([...(await setup({ pos_sales_receipts: 'hang' }).paid([pos(1, 1)]))], [[1, null]]); assert.ok(Date.now() - started < 2600);
 });
 
 test('every type has one work, and only a supplier payment has a link of its own', () => {

@@ -16,7 +16,7 @@ export type CardLang = "ko" | "vi";
 /** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. basis: what the present values count. */
 export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number]; basis?: string };
 type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
-  detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null };
+  detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null; paidAt?: string | null; firstObservedAt?: string };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -62,7 +62,7 @@ const FIXED: Record<string, { label: keyof typeof LABELS; title: Record<CardLang
 const POS_SHORTAGE = {
   title: { ko: "재고 부족으로 POS 영수증 미차감", vi: "Hóa đơn POS chưa trừ kho do thiếu hàng" },
   first: { ko: /^영업일 (?:(\d{4})-(\d{2})-(\d{2})|-) · (영수증 \S.*)$/, vi: /^Ngày kinh doanh (?:(\d{4})-(\d{2})-(\d{2})|-) · (Hóa đơn \S.*)$/ },
-  item: { ko: /^(\S.*): 필요 .+ \/ 현재 .+ \(부족 ([^()]+)\)(?: · 상품 .+)?$/, vi: /^(\S.*): cần .+ \/ tồn .+ \(thiếu ([^()]+)\)(?: · Món .+)?$/ },
+  item: { ko: /^(\S.*): 필요 (.+) \/ 현재 (.+) \(부족 ([^()]+)\)(?: · 상품 .+)?$/, vi: /^(\S.*): cần (.+) \/ tồn (.+) \(thiếu ([^()]+)\)(?: · Món .+)?$/ },
   more: { ko: /^외 (\d+)개 품목$/, vi: /^và (\d+) mặt hàng khác$/ },
   noItem: { ko: "재고 부족으로 차감하지 못했습니다.", vi: "Không thể trừ kho do thiếu hàng." },
   last: { ko: "재고를 확인하고 입고 또는 재고차감 확인 화면에서 처리해 주세요.",
@@ -222,14 +222,14 @@ const CURRENT_TEXT = {
   ko: {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)}시간${minutes % 60 ? ` ${minutes % 60}분` : ""}` : `${minutes}분`),
     early: (duration: string) => `조퇴 ${duration}`, earlyThen: (duration: string) => `알림 당시 조퇴 ${duration}`,
-    unpaid: (count: number | string) => `${count}건`, unpaidThen: (count: string) => `당시 ${count}건`,
+    unpaid: (what: string, amount: string) => `${what} · ${amount}`, purchases: (count: number) => `${count}건`, unpaidThen: (count: string) => `당시 ${count}건`,
     unpaidNone: "현재 확인 대상 없음", unpaidUnknown: (then: string) => `현재 확인 불가 (알림 ${then})`, unpaidBasis: "입고 후 24시간 경과 기준",
     stock: (threshold: string, quantity: string) => `부족 기준 ${threshold} / 현재 ${quantity}`, stockUnknown: "현재 재고 확인 불가",
   },
   vi: {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)} giờ${minutes % 60 ? ` ${minutes % 60} phút` : ""}` : `${minutes} phút`),
     early: (duration: string) => `Về sớm ${duration}`, earlyThen: (duration: string) => `Lúc báo: về sớm ${duration}`,
-    unpaid: (count: number | string) => `${count} phiếu`, unpaidThen: (count: string) => `Lúc báo ${count} phiếu`,
+    unpaid: (what: string, amount: string) => `${what} · ${amount}`, purchases: (count: number) => `${count} phiếu`, unpaidThen: (count: string) => `Lúc báo ${count} phiếu`,
     unpaidNone: "Hiện không có khoản cần xác nhận", unpaidUnknown: (then: string) => `Chưa kiểm tra được hiện tại (${then})`, unpaidBasis: "Tính sau 24 giờ kể từ khi nhập hàng",
     stock: (threshold: string, quantity: string) => `Mức tối thiểu ${threshold} / hiện có ${quantity}`, stockUnknown: "Chưa kiểm tra được tồn hiện tại",
   },
@@ -245,8 +245,8 @@ const stockText = (quantity: number, unit: string, lang: CardLang) => {
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
 const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
 
-// 09-EXPANSION-REFINE: one notification per supplier. UI-QA-FIX-02: an open card names the one received item or the number
-// of purchases (the amounts are in the supplier's own window); a resolved one keeps the stored count and amount.
+// 09-EXPANSION-REFINE: one notification per supplier. UI-QA-FIX-02/03: an open card names the one received item or the number
+// of purchases, with what is unpaid of them now; a resolved one keeps the stored count and amount.
 const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "Cần xác nhận thanh toán NCC" },
   last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." },
   first: { ko: /^(\S.*) · 알림 시 (\d+)건 · 잔액 ([\d,.]+₫)$/, vi: /^(\S.*) · Lúc báo (\d+) phiếu · nợ ([\d,.]+₫)$/ } };
@@ -271,8 +271,36 @@ function posFacts(item: CardSource, lang: CardLang, lines: string[]): PosFacts |
   const moreLine = POS_SHORTAGE.more[lang].exec(rest[rest.length - 1]);
   const items = (moreLine ? rest.slice(0, -1) : rest).map((line) => POS_SHORTAGE.item[lang].exec(line));
   if (!items.length || items.some((entry) => entry === null)) return null;
-  return { ...base, items: items.map((entry) => ({ name: entry![1], quantity: entry![2] })), more: moreLine ? Number(moreLine[1]) : 0 };
+  return { ...base, items: items.map((entry) => ({ name: entry![1], quantity: entry![4] })), more: moreLine ? Number(moreLine[1]) : 0 };
 }
+/**
+ * UI-QA-FIX-03: the stock of the first short item when the shortage was found, from the stored text of the event, never the
+ * present one. null = not written, about another item, or not what the shortage was computed from (needed - stock).
+ */
+function stockBefore(short: PosFacts["items"][number], line: string | undefined, lang: CardLang): string | null {
+  const match = POS_SHORTAGE.item[lang].exec(line ?? "");
+  if (!match || match[4] !== short.quantity) return null;
+  if (match[1] !== short.name && !(match[1].endsWith("…") && short.name.startsWith(match[1].slice(0, -1)))) return null;
+  const [needed, stock, missing] = [match[2], match[3], match[4]].map((text) => /^(-?[\d,]+(?:\.\d+)?)( .+)?$/.exec(text));
+  if (!needed || !stock || !missing || needed[2] !== stock[2] || stock[2] !== missing[2]) return null;
+  const value = (part: RegExpExecArray) => Number(part[1].replaceAll(",", ""));
+  // Each is rounded to three decimals by itself.
+  return Math.abs(value(needed) - value(stock) - value(missing)) < 0.002 ? match[3] : null;
+}
+/** Bottles in Korean, as in stockText. */
+const posQuantity = (text: string, lang: CardLang) => (lang === "ko" ? text.replace(/^(-?[\d,.]+) chai$/i, "$1병") : text);
+/** The local (ICT) time; with its day when that is not the day of the notification, whose own time is on the card. */
+function paidTime(paidAt: string | null | undefined, observedAt: string | undefined, lang: CardLang): string | null {
+  const local = (value: string | null | undefined) => { const time = Date.parse(value ?? ""); return Number.isFinite(time) ? new Date(time + 7 * 60 * 60 * 1000).toISOString() : null; };
+  const paid = local(paidAt), observed = local(observedAt);
+  return paid && (observed?.slice(0, 10) === paid.slice(0, 10) ? paid.slice(11, 16) : `${dayMonth(paid.slice(0, 10), lang)} ${paid.slice(11, 16)}`);
+}
+const POS_TEXT = {
+  ko: { paidUnknown: "결제시각 확인 불가", table: (table: string) => (/^\d+$/.test(table) ? `${table}번 테이블` : table), more: (n: number) => ` 외 ${n}개`,
+    short: (quantity: string) => `부족 ${quantity}`, before: (stock: string) => `차감 전 ${stock}`, beforeUnknown: "차감 전 재고 확인 불가" },
+  vi: { paidUnknown: "Chưa rõ giờ thanh toán", table: (table: string) => (/^\d+$/.test(table) ? `Bàn ${table}` : table), more: (n: number) => ` và ${n} mặt hàng khác`,
+    short: (quantity: string) => `Thiếu ${quantity}`, before: (stock: string) => `Tồn trước trừ ${stock}`, beforeUnknown: "Chưa rõ tồn trước khi trừ" },
+} as const;
 const TABLE_UNKNOWN = { ko: "테이블 미확인", vi: "Chưa rõ bàn" } as const;
 const longDate = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}/${date.slice(0, 4)}` : date);
 
@@ -290,7 +318,7 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     const now = item.current?.kind === "supplier_payment" ? item.current : null;
     const name = now?.count === 1 && now.item ? (lang === "vi" ? now.item.vi || now.item.ko : now.item.ko || now.item.vi) : "";
     return { label: LABELS.supplierPaymentGroup[lang], detail: `${match[1]} · ${item.status !== "open" ? `${then} · ${match[3]}` : !now ? words.unpaidUnknown(then)
-      : now.count ? name || words.unpaid(now.count) : words.unpaidNone}`,
+      : now.count ? words.unpaid(name || words.purchases(now.count), won(now.amount)) : words.unpaidNone}`,
       // Every purchase that is due now, also one that became due after this event: the rule is named, not "this event".
       ...(item.status === "open" ? { basis: words.unpaidBasis } : null) };
   }
@@ -380,17 +408,20 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     }
     case "inventory.pos_deduction_pending": {
       if (title === POS_SHORTAGE.title[lang]) {
-        // 10E-UI: the table instead of the receipt number (which stays in the stored text and the audit).
+        // UI-QA-FIX-03: paid at, table, item; then the shortage and the stock it was found with. No receipt number: that stays in
+        // the stored text and the audit.
         const facts = posFacts(item, lang, lines);
         if (!facts) return null;
-        const date = !facts.date ? "-" : lang === "vi" ? longDate(facts.date, lang) : facts.date.slice(2);
-        const head = [`${lang === "vi" ? "Ngày KD" : "영업일"} ${date}`, facts.table === undefined ? null : facts.table ?? TABLE_UNKNOWN[lang]].filter(Boolean).join(" · ");
+        const words = POS_TEXT[lang];
+        const head = [paidTime(item.paidAt, item.firstObservedAt, lang) ?? words.paidUnknown, facts.table ? words.table(facts.table) : TABLE_UNKNOWN[lang]].join(" · ");
         const short = facts.items[0];
         if (!short) return { label: LABELS.pos[lang], detail: `${head}\n${POS_SHORTAGE.noItem[lang]}` };
         const more = facts.items.length - 1 + facts.more;
-        const before = `${head}\n${short.name} · ${lang === "vi" ? "thiếu " : ""}`;
-        return { label: LABELS.pos[lang], emphasis: [before.length, before.length + short.quantity.length],
-          detail: `${before}${short.quantity}${lang === "vi" ? (more ? ` · và ${more} mặt hàng khác` : "") : ` 부족${more ? ` · 외 ${more}개` : ""}`}` };
+        const before = `${head} · ${short.name}${more ? words.more(more) : ""}\n`;
+        const missing = words.short(posQuantity(short.quantity, lang));
+        const stock = stockBefore(short, lines[1], lang);
+        return { label: LABELS.pos[lang], emphasis: [before.length, before.length + missing.length],
+          detail: `${before}${missing} / ${stock === null ? words.beforeUnknown : words.before(posQuantity(stock, lang))}` };
       }
       break;
     }

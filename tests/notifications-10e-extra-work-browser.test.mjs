@@ -81,8 +81,8 @@ test('KO/VI at 320, 390 and 1280 px: values, equal buttons, POS card, no overflo
       assert.equal(await detail(page, 1), lang === 'ko' ? '2026-12 · 추가근무 검토 3건' : '2026-12 · Duyệt làm thêm giờ 3 mục');
       assert.deepEqual([await page.locator('[data-notification-id="2"]').count(), await page.locator('[data-notification-id="4"]').count()], [0, 1], 'resolved cards stay apart');
       assert.equal(await detail(page, 4), lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-22 · 45분 · 추가근무 검토' : 'Nguyễn Thị Thanh Hằng · 22/12/2026 · 45 phút · Duyệt làm thêm giờ');
-      assert.equal(await detail(page, 5), lang === 'ko' ? '영업일 26-12-22\nBia Tiger · 4 lon 부족 · 외 1개'
-        : 'Ngày KD 22/12/2026\nBia Tiger · thiếu 4 lon · và 1 mặt hàng khác');
+      assert.equal(await detail(page, 5), lang === 'ko' ? '결제시각 확인 불가 · 테이블 미확인 · Bia Tiger 외 1개\n부족 4 lon / 차감 전 1 lon'
+        : 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Bia Tiger và 1 mặt hàng khác\nThiếu 4 lon / Tồn trước trừ 1 lon');
       await page.screenshot({ path: `${shots}/${lang}-${width}-list.png`, fullPage: true });
       await openWindow(page);
       const text = `${await page.locator('[data-extra-work-summary]').innerText()} ${await row(page, 11).innerText()}`.replaceAll('.', ',');
