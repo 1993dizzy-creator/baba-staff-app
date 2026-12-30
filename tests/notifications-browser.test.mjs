@@ -267,7 +267,7 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
         const label = lang === 'ko' ? '거래처 - 결제 미확인' : 'NCC - Chưa xác nhận thanh toán';
         await card.getByText(label, { exact: true }).waitFor();
         assert.equal(await card.locator('[data-notification-detail]').innerText(),
-          lang === 'ko' ? `${name} · 5건 · 3,270,000₫` : `${name} · 5 phiếu · 3,270,000₫`);
+          lang === 'ko' ? `${name} · 5건` : `${name} · 5 phiếu`);
         const height = (await card.boundingBox()).height;
         t.diagnostic(`supplier payment card ${lang}-${width}: ${height}px`);
         assert.ok(height <= (width === 320 ? 112 : 92), `${lang}-${width} ${height}`);

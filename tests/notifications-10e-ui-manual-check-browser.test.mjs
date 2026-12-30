@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
+import { unfoldExtraWork } from './helpers/unfold-extra-work.mjs';
 import { notificationDetailText, notificationText } from '../lib/text/notifications.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
@@ -49,6 +50,7 @@ async function refreshed(page, items) {
 async function open(page, { lang = 'ko', width = 390, items }) {
   await page.setViewportSize({ width, height: 760 });
   await page.reload();
+  await page.evaluate(unfoldExtraWork);
   await page.evaluate(lang => {
     localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
     window.qa.lang = lang; window.qa.pathname = '/notifications'; window.qa.pushed = []; window.qa.router.push = href => window.qa.pushed.push(href);

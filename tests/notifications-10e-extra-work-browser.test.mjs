@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
+import { unfoldExtraWork } from './helpers/unfold-extra-work.mjs';
 import { extraWorkDialogText as extraWorkReviewText } from '../lib/text/extra-work-review.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
@@ -36,6 +37,7 @@ const list = (page, items) => reply(page, '/api/notifications?', { ok: true, ava
 async function open(page, { lang = 'ko', width = 390, items, reviews }) {
   await page.setViewportSize({ width, height: 900 });
   await page.reload();
+  await page.evaluate(unfoldExtraWork);
   await page.evaluate(lang => {
     localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
     window.qa.lang = lang; window.qa.pathname = '/notifications'; window.fetch = window.qa.fetch; window.mount();

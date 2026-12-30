@@ -222,14 +222,14 @@ const CURRENT_TEXT = {
   ko: {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)}시간${minutes % 60 ? ` ${minutes % 60}분` : ""}` : `${minutes}분`),
     early: (duration: string) => `조퇴 ${duration}`, earlyThen: (duration: string) => `알림 당시 조퇴 ${duration}`,
-    unpaid: (count: number | string, amount: string) => `${count}건 · ${amount}`, unpaidThen: (count: string, amount: string) => `당시 ${count}건 · ${amount}`,
+    unpaid: (count: number | string) => `${count}건`, unpaidThen: (count: string) => `당시 ${count}건`,
     unpaidNone: "현재 확인 대상 없음", unpaidUnknown: (then: string) => `현재 확인 불가 (알림 ${then})`, unpaidBasis: "입고 후 24시간 경과 기준",
     stock: (threshold: string, quantity: string) => `부족 기준 ${threshold} / 현재 ${quantity}`, stockUnknown: "현재 재고 확인 불가",
   },
   vi: {
     duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)} giờ${minutes % 60 ? ` ${minutes % 60} phút` : ""}` : `${minutes} phút`),
     early: (duration: string) => `Về sớm ${duration}`, earlyThen: (duration: string) => `Lúc báo: về sớm ${duration}`,
-    unpaid: (count: number | string, amount: string) => `${count} phiếu · ${amount}`, unpaidThen: (count: string, amount: string) => `Lúc báo ${count} phiếu · ${amount}`,
+    unpaid: (count: number | string) => `${count} phiếu`, unpaidThen: (count: string) => `Lúc báo ${count} phiếu`,
     unpaidNone: "Hiện không có khoản cần xác nhận", unpaidUnknown: (then: string) => `Chưa kiểm tra được hiện tại (${then})`, unpaidBasis: "Tính sau 24 giờ kể từ khi nhập hàng",
     stock: (threshold: string, quantity: string) => `Mức tối thiểu ${threshold} / hiện có ${quantity}`, stockUnknown: "Chưa kiểm tra được tồn hiện tại",
   },
@@ -245,7 +245,8 @@ const stockText = (quantity: number, unit: string, lang: CardLang) => {
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
 const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
 
-// 09-EXPANSION-REFINE: one notification per supplier; count and amount as when it was notified.
+// 09-EXPANSION-REFINE: one notification per supplier. UI-QA-FIX-02: an open card names the one received item or the number
+// of purchases (the amounts are in the supplier's own window); a resolved one keeps the stored count and amount.
 const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "Cần xác nhận thanh toán NCC" },
   last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." },
   first: { ko: /^(\S.*) · 알림 시 (\d+)건 · 잔액 ([\d,.]+₫)$/, vi: /^(\S.*) · Lúc báo (\d+) phiếu · nợ ([\d,.]+₫)$/ } };
@@ -285,10 +286,11 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     const match = lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] ? SUPPLIER_PAYMENT.first[lang].exec(lines[0]) : null;
     if (!match) return null;
     const words = CURRENT_TEXT[lang];
-    const then = words.unpaidThen(match[2], match[3]);
+    const then = words.unpaidThen(match[2]);
     const now = item.current?.kind === "supplier_payment" ? item.current : null;
-    return { label: LABELS.supplierPaymentGroup[lang], detail: `${match[1]} · ${item.status !== "open" ? then : !now ? words.unpaidUnknown(then)
-      : now.count ? words.unpaid(now.count, won(now.amount)) : words.unpaidNone}`,
+    const name = now?.count === 1 && now.item ? (lang === "vi" ? now.item.vi || now.item.ko : now.item.ko || now.item.vi) : "";
+    return { label: LABELS.supplierPaymentGroup[lang], detail: `${match[1]} · ${item.status !== "open" ? `${then} · ${match[3]}` : !now ? words.unpaidUnknown(then)
+      : now.count ? name || words.unpaid(now.count) : words.unpaidNone}`,
       // Every purchase that is due now, also one that became due after this event: the rule is named, not "this event".
       ...(item.status === "open" ? { basis: words.unpaidBasis } : null) };
   }

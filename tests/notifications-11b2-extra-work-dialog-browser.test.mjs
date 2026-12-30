@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { attendanceStubs, maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
+import { unfoldExtraWork } from './helpers/unfold-extra-work.mjs';
 import { extraWorkDialogText } from '../lib/text/extra-work-review.ts';
 
 const options = { skip: !process.env.PLAYWRIGHT_MODULE_PATH };
@@ -49,6 +50,7 @@ const stale = (record, previousDecision = 'approved') => Object.assign(record, {
 async function start(page, { lang = 'ko', width = 390, path = '/admin/payroll', items = [], data, hold = false, readFails = 0 }) {
   await page.setViewportSize({ width, height: 844 });
   await page.reload();
+  await page.evaluate(unfoldExtraWork);
   await page.evaluate(({ lang, path, items, data, hold, readFails }) => {
     localStorage.setItem('baba_user', JSON.stringify({ id: 1, role: 'owner' }));
     // The month of these records is the current one, whenever the test runs.

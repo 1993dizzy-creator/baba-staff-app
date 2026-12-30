@@ -90,7 +90,7 @@ export type NotificationCurrent =
   /** Minutes judged as early leave (after the grace time). */
   | { kind: "early_leave"; minutes: number }
   /** The unpaid purchases of this supplier that the notification is about (24 hours after receipt), never all its unpaid ones. */
-  | { kind: "supplier_payment"; count: number; amount: number }
+  | { kind: "supplier_payment"; count: number; amount: number; /** The received item, only when it is the one purchase. */ item?: { ko: string; vi: string } }
   | { kind: "low_stock"; quantity: number; threshold: number; unit: string };
 
 export type NotificationDetail =

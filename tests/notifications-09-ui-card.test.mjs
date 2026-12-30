@@ -171,10 +171,16 @@ test('09-EXPANSION work types: area label + key fact; fixed instruction line dro
   const supplier = current => both({ ...item('partner.supplier_payment_unconfirmed', '거래처 결제 확인 필요', 'Cần xác nhận thanh toán NCC',
     'Wow Spirit · 알림 시 5건 · 잔액 3,270,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.',
     'Wow Spirit · Lúc báo 5 phiếu · nợ 3,270,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.'), status: 'open', current }).map(c => c[1]);
-  assert.deepEqual(supplier({ kind: 'supplier_payment', count: 4, amount: 2953000 }), ['Wow Spirit · 4건 · 2,953,000₫', 'Wow Spirit · 4 phiếu · 2,953,000₫']);
+  assert.deepEqual(supplier({ kind: 'supplier_payment', count: 4, amount: 2953000 }), ['Wow Spirit · 4건', 'Wow Spirit · 4 phiếu']);
+  // UI-QA-FIX-02: one purchase is named by its item, in the other language when this one has none, else counted. No amount.
+  const one = item => supplier({ kind: 'supplier_payment', count: 1, amount: 800000, item });
+  assert.deepEqual(one({ ko: '젓가락', vi: 'Đũa' }), ['Wow Spirit · 젓가락', 'Wow Spirit · Đũa']);
+  assert.deepEqual(one({ ko: '', vi: 'Đũa' }), ['Wow Spirit · Đũa', 'Wow Spirit · Đũa']);
+  assert.deepEqual(one({ ko: '젓가락', vi: '' }), ['Wow Spirit · 젓가락', 'Wow Spirit · 젓가락']);
+  for (const none of [{ ko: '', vi: '' }, undefined]) assert.deepEqual(one(none), ['Wow Spirit · 1건', 'Wow Spirit · 1 phiếu']);
   assert.deepEqual(supplier({ kind: 'supplier_payment', count: 0, amount: 0 }), ['Wow Spirit · 현재 확인 대상 없음', 'Wow Spirit · Hiện không có khoản cần xác nhận']);
-  for (const unread of [null, undefined]) assert.deepEqual(supplier(unread), ['Wow Spirit · 현재 확인 불가 (알림 당시 5건 · 3,270,000₫)',
-    'Wow Spirit · Chưa kiểm tra được hiện tại (Lúc báo 5 phiếu · 3,270,000₫)']);
+  for (const unread of [null, undefined]) assert.deepEqual(supplier(unread), ['Wow Spirit · 현재 확인 불가 (알림 당시 5건)',
+    'Wow Spirit · Chưa kiểm tra được hiện tại (Lúc báo 5 phiếu)']);
   const stock = (current, status = 'open') => both({ ...item('inventory.low_stock', '재고 부족', 'Tồn kho thấp', '진로\n알림 시 38 Chai · 기준 40 Chai', 'Jinro\nLúc thông báo 38 Chai · Mức tối thiểu 40 Chai'), status, current }).map(c => c[1]);
   const low = (quantity, unit) => ({ kind: 'low_stock', quantity, threshold: 40, unit });
   assert.deepEqual(stock(low(40, 'Chai')), ['진로 · 부족 기준 40병 / 현재 40병', 'Jinro · Mức tối thiểu 40 Chai / hiện có 40 Chai']);

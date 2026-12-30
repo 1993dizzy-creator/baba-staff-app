@@ -97,7 +97,7 @@ export function ExtraWorkDecisionButtons({ name, work, lang, busy, disabled, onD
     const text = busy === decision ? t.working : decision === "approved" ? t.approve : t.reject;
     return <button key={decision} type="button" {...{ [decision === "approved" ? "data-extra-work-approve" : "data-extra-work-reject"]: work.attendanceRecordId }} disabled={disabled} aria-busy={busy === decision} aria-label={`${text} · ${name} · ${when} · ${amount}`}
       style={{ ...slimButtonStyles.target, ...(disabled ? styles.off : null) }} onClick={() => onDecide(decision)}>
-      <span style={{ ...slimButtonStyles.face, ...(decision === "approved" ? styles.primary : null) }}>{text}</span></button>;
+      <span style={{ ...slimButtonStyles.face, ...(decision === "approved" ? styles.primary : styles.refuse) }}>{text}</span></button>;
   })}</span>;
 }
 
@@ -115,6 +115,7 @@ export const slimButtonStyles = {
 const styles = {
   pair: { flex: "none", display: "inline-flex", gap: 6 },
   primary: { border: "1px solid #15803d", background: "#15803d", color: "#fff" },
+  refuse: { border: "1px solid #dc2626", background: "#dc2626", color: "#fff" },
   approve: { flex: "none", minWidth: 60, minHeight: 44, border: "1px solid #15803d", borderRadius: 10, padding: "6px 12px", background: "#15803d", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer" },
   off: { opacity: 0.55, cursor: "default" },
   result: { margin: 0, fontSize: 12.5, fontWeight: 700, lineHeight: 1.45, overflowWrap: "anywhere" },

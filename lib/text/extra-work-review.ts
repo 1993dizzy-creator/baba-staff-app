@@ -26,7 +26,7 @@ export const extraWorkDialogText = {
     recorded: "응답은 받지 못했지만 내 계정의 같은 결정이 저장되어 있습니다.", decidedByOther: "다른 관리자의 결정이 저장되어 있습니다.",
     lostChanged: "응답을 받지 못한 뒤 결정이나 근태·계약이 변경되었습니다. 현재 값을 확인해주세요.",
     listLoaded: "현재 불러온 알림 기준입니다. 더 보기로 나머지를 확인할 수 있습니다.",
-    openList: (name: string) => `${name} 추가근무 검토 열기`,
+    openList: (name: string) => `${name} 추가근무 검토 열기`, expand: "펼치기", collapse: "접기",
   },
   vi: {
     ...extraWorkReviewText.vi,
@@ -52,6 +52,6 @@ export const extraWorkDialogText = {
     recorded: "Chưa nhận được phản hồi, nhưng quyết định giống vậy của tài khoản này đã được lưu.", decidedByOther: "Đã có quyết định của quản trị viên khác.",
     lostChanged: "Sau khi mất phản hồi, quyết định hoặc chấm công, hợp đồng đã thay đổi. Vui lòng kiểm tra giá trị hiện tại.",
     listLoaded: "Chỉ tính các thông báo đã tải. Bấm xem thêm để tải phần còn lại.",
-    openList: (name: string) => `Mở duyệt làm thêm giờ của ${name}`,
+    openList: (name: string) => `Mở duyệt làm thêm giờ của ${name}`, expand: "Mở rộng", collapse: "Thu gọn",
   },
 } as const;

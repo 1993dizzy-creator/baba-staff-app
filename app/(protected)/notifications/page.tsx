@@ -49,6 +49,7 @@ type PageResult =
 // loaded again with "more". Keeps one refresh bounded while preserving the visible list and scroll.
 const MAX_REFRESH_PAGES = 5;
 const PAGE_SIZE = 30;
+const NONE: ReadonlySet<string> = new Set();
 
 async function fetchPage(filter: NotificationFilter, before: number | null, signal: AbortSignal): Promise<PageResult> {
   const query = new URLSearchParams({ filter });
@@ -121,6 +122,8 @@ function NotificationCenter() {
 
   const [selected, setSelected] = useState<{ userKey: string | null; item: NotificationItem } | null>(null);
   const [extraWorkGroup, setExtraWorkGroup] = useState<ExtraWorkGroup | null>(null);
+  /** UI-QA-FIX-02: the extra-work cards (their payroll link) that are unfolded; none at first and for another account. */
+  const [expanded, setExpanded] = useState(NONE);
   const [notice, setNotice] = useState("");
   const [checkError, setCheckError] = useState("");
   const [checkingId, setCheckingId] = useState<number | null>(null);
@@ -158,6 +161,7 @@ function NotificationCenter() {
     clearApproval();
     setSelected(null);
     setExtraWorkGroup(null);
+    setExpanded(NONE);
     setItems([]);
     setNextBeforeId(null);
     setRefreshing(false);
@@ -223,14 +227,14 @@ function NotificationCenter() {
   useEffect(() => {
     if (summary.tick === lastTickRef.current) return;
     lastTickRef.current = summary.tick;
-    if (summary.userKey !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); return; }
+    if (summary.userKey !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setItems([]); void loadFirst(filter); return; }
     void reloadLoaded(filter);
   }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded, clearApproval]);
 
   useEffect(() => {
     // Another user on this device: never show the previous user's list.
     const onUser = () => {
-      if (readCachedUserKey() !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setItems([]); void loadFirst(filter); }
+      if (readCachedUserKey() !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setItems([]); void loadFirst(filter); }
     };
     window.addEventListener("baba_user_updated", onUser);
     window.addEventListener("storage", onUser);
@@ -408,7 +412,7 @@ function NotificationCenter() {
       {checkError && state !== "denied" ? <p role="alert" style={styles.error}>{checkError}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
 
-      {approval.result && ![...extraWorkGroups].some(([href, [first]]) => payrollMonthOf(href) === approval.result?.month && shown.includes(first)) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
+      {approval.result && ![...extraWorkGroups].some(([href, [first]]) => payrollMonthOf(href) === approval.result?.month && expanded.has(href) && shown.includes(first)) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
 
       {state === "loading" ? <LoadingState label={t.loading} variant="page" /> : null}
       {state === "unavailable" ? <p style={styles.status}>{t.notInstalled}</p> : null}
@@ -427,12 +431,16 @@ function NotificationCenter() {
             const title = lang === "vi" ? item.titleVi : item.titleKo;
             const card = notificationCardText(item, lang);
             const detail = opensDetail(item);
-            const canOpen = detail || isSafeInternalHref(item.href);
+            // The low stock card is only read: it leads nowhere.
+            const readOnly = item.typeCode === "inventory.low_stock";
+            const canOpen = detail || (!readOnly && isSafeInternalHref(item.href));
             const resolved = item.status === "resolved";
             const extraWorkItems = extraWorkSubject(item) !== null ? extraWorkGroups.get(item.href ?? "") : undefined;
             if (extraWorkItems && extraWorkItems[0].id !== item.id) return null;
-            // The whole card is the button's target. The extra-work card has its own rows.
-            const openCard = extraWorkItems || !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
+            // The whole card is the button's target. The extra-work card unfolds its own rows, which are not part of that target.
+            const unfolded = extraWorkItems !== undefined && expanded.has(item.href ?? "");
+            const toggle = () => setExpanded((current) => { const next = new Set(current); if (!next.delete(item.href ?? "")) next.add(item.href ?? ""); return next; });
+            const openCard = extraWorkItems ? toggle : !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
             const month = extraWorkItems ? payrollMonthOf(item.href) : undefined;
             const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].reason(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
@@ -441,14 +449,14 @@ function NotificationCenter() {
             return (
               <li key={extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
                 data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(openCard ? styles.cardOpens : null) }}
-                onClick={openCard && ((event) => { if (!(event.target as Element).closest("button")) openCard(); })}>
+                onClick={openCard && ((event) => { if (!(event.target as Element).closest("button, [data-extra-work-review]")) openCard(); })}>
                 <div style={styles.side}>
                   <span style={{ ...styles.icon, color: tone.color, background: tone.background }} role="img" aria-label={severity} title={severity}>
                     <PushWorkIcon code={item.typeCode} color={tone.color} />
                   </span>
                   <span data-notification-status style={{ ...styles.cardStatus, color: resolved ? "#15803d" : tone.color }}>{item.check ? keeping?.checked ?? notificationDetailText[lang].cardChecked : t.cardStatus[item.status]}</span>
                 </div>
-                <div style={styles.content}>
+                <div style={readOnly ? styles.contentOnly : styles.content}>
                   <div style={styles.topRow}>
                     <div data-notification-title title={item.customerName} style={{ ...styles.itemTitle, ...(item.customerName ? styles.customer : null), color: resolved ? "#475569" : "#111827" }}>
                       {card.label}
@@ -467,7 +475,13 @@ function NotificationCenter() {
                   {card.basis ? <div data-notification-basis style={styles.basis}>{card.basis}</div> : null}
                   {keeping && item.check ? <div data-notification-check style={styles.checked}>{notificationDetailText[lang].checked(item.check.by, formatTime(item.check.at, lang))}</div> : null}
                 </div>
-                {canOpen ? (
+                {extraWorkItems ? (
+                  <button type="button" data-extra-work-toggle style={styles.toggleButton} aria-expanded={unfolded}
+                    aria-label={`${extraWorkDialogText[lang][unfolded ? "collapse" : "expand"]}: ${[card.label, summaryLine].filter(Boolean).join(" · ")}`} onClick={toggle}>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+                      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d={unfolded ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} /></svg>
+                  </button>
+                ) : canOpen ? (
                   <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail || keeping || supplierPaymentParty(item) !== null ? card.label : title}`}
                     title={detail ? notificationDetailText[lang].open : t.open} aria-haspopup={detail ? "dialog" : undefined}
                     disabled={busyId !== null} onClick={() => (detail ? openDetail(item) : void openItem(item))}>
@@ -475,7 +489,7 @@ function NotificationCenter() {
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
                 ) : null}
-                {extraWorkItems ? <ExtraWorkReviewPanel items={extraWorkItems} month={month} lang={lang} more={nextBeforeId !== null}
+                {extraWorkItems && unfolded ? <ExtraWorkReviewPanel items={extraWorkItems} month={month} lang={lang} more={nextBeforeId !== null}
                   failed={actionError !== ""} reading={refreshing || loadingMore} state={extraWork} approval={approval} isReady={canApprove} onOpen={setExtraWorkGroup} /> : null}
               </li>
             );
@@ -541,6 +555,8 @@ const styles = {
   },
   cardStatus: { maxWidth: "100%", fontSize: 10.5, fontWeight: 800, lineHeight: 1.2, textAlign: "center", wordBreak: "keep-all", overflowWrap: "anywhere" },
   content: { flex: 1, minWidth: 0, paddingTop: 2 },
+  // The room of the arrow stays, so the times of all cards are in one line.
+  contentOnly: { flex: 1, minWidth: 0, padding: "2px 36px 0 0" },
   topRow: { display: "flex", alignItems: "baseline", gap: 8, minWidth: 0 },
   // keep-all: Korean breaks between words; overflowWrap still breaks any over-long token (no clipping).
   // 09-STATUS: one weight for every card (read state is not shown).
@@ -553,6 +569,11 @@ const styles = {
   openButton: {
     flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 28, height: 44, border: 0, borderRadius: 8, padding: 0, background: "transparent", color: "#94a3b8", cursor: "pointer",
+  },
+  // 44 px to touch; it reaches over the end of the title area, which does the same.
+  toggleButton: {
+    flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "flex-end",
+    width: 44, height: 44, marginLeft: -16, border: 0, borderRadius: 8, padding: "0 5px 0 0", background: "transparent", color: "#94a3b8", cursor: "pointer",
   },
   basis: { marginTop: 1, fontSize: 11, lineHeight: "15px", color: "#64748b" },
   customer: { display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden" },

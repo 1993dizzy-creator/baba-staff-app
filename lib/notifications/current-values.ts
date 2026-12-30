@@ -66,15 +66,18 @@ const supplierPayment: Source = {
     const open = (rows(payables) as unknown as PayableRow[]).filter(({ party_id: party, expense }) => Number(expense.party_id) === Number(party) && linked.has(Number(party))
       && /^[1-9]\d{0,15}$/.test(expense.log ?? "") && (expense.partner === null || partners.has(`${party}:${expense.partner}`)));
     const logs = [...new Set(open.map(({ expense }) => Number(expense.log)))];
-    const due = new Set(!logs.length ? [] : rows(await supabaseServer.from("inventory_logs").select("id").in("id", logs).eq("reason", "purchase")
-      .is("correction_of_inventory_log_id", null).lte("created_at", new Date(Date.now() - DAY_MS).toISOString()).abortSignal(signal)).map((row) => Number(row.id)));
-    const left = new Map<number, number[]>(parties.map((party) => [party, []]));
+    const due = new Map(!logs.length ? [] : rows(await supabaseServer.from("inventory_logs").select("id,item_name,item_name_vi").in("id", logs).eq("reason", "purchase")
+      .is("correction_of_inventory_log_id", null).lte("created_at", new Date(Date.now() - DAY_MS).toISOString()).abortSignal(signal))
+      .map((row) => [Number(row.id), { ko: String(row.item_name ?? "").trim(), vi: String(row.item_name_vi ?? "").trim() }] as const));
+    const left = new Map<number, { amount: number; item: { ko: string; vi: string } }[]>(parties.map((party) => [party, []]));
     for (const row of open) {
-      if (!due.has(Number(row.expense.log))) continue;
+      const item = due.get(Number(row.expense.log));
+      if (!item) continue;
       const amount = sumPayableAmounts([row.original_amount, ...row.allocations.filter((entry) => entry.payment?.status === "confirmed").map((entry) => -Number(entry.allocated_amount))]);
-      if (amount > 0) left.get(Number(row.party_id))?.push(amount);
+      if (amount > 0) left.get(Number(row.party_id))?.push({ amount, item });
     }
-    return new Map([...left].map(([party, amounts]) => [party, { kind: "supplier_payment", count: amounts.length, amount: sumPayableAmounts(amounts) }]));
+    return new Map([...left].map(([party, own]) => [party, { kind: "supplier_payment", count: own.length, amount: sumPayableAmounts(own.map(({ amount }) => amount)),
+      ...(own.length === 1 ? { item: own[0].item } : null) }]));
   },
 };
 

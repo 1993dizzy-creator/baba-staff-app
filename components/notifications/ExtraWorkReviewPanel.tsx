@@ -95,7 +95,7 @@ export function ExtraWorkReviewPanel({ items, month, lang, more, failed, reading
 }
 
 const styles = {
-  panel: { flexBasis: "100%", minWidth: 0, display: "grid", gap: 6, padding: "6px 6px 4px 0", borderTop: "1px solid #f1f5f9" },
+  panel: { flexBasis: "100%", minWidth: 0, display: "grid", gap: 6, padding: "6px 6px 4px 0", borderTop: "1px solid #f1f5f9", cursor: "default" },
   note: { margin: 0, fontSize: 12.5, color: "#64748b", lineHeight: 1.4 },
   lines: { margin: 0, paddingLeft: 18, fontSize: 12.5, color: "#374151", lineHeight: 1.45, overflowWrap: "anywhere" },
   failed: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 },

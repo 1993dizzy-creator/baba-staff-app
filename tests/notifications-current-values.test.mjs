@@ -39,10 +39,11 @@ test('supplier: purchases received 24 hours ago with an amount left, for all sup
       payable(6, 3, 50000, 16, { paid: [[50000, 'confirmed']] }), payable(7, 3, 9, 17, { partner: '31' }), payable(8, 3, 9, 18, { expenseParty: 4 }), payable(9, 3, 9, null), payable(10, 10, 800000, 20)],
     inventory_logs: query => { assert.equal(query.get('reason'), 'eq.purchase'); assert.equal(query.get('correction_of_inventory_log_id'), 'is.null');
       const cutoff = Date.parse(query.get('created_at').replace('lte.', '')); assert.ok(Math.abs(Date.now() - 86_400_000 - cutoff) < 5000);
-      return query.get('id').slice(4, -1).split(',').map(Number).filter(id => id !== 15).map(id => ({ id })); } });
+      return query.get('id').slice(4, -1).split(',').map(Number).filter(id => id !== 15).map(id => ({ id, item_name: id === 20 ? ' ' : `KO ${id}`, item_name_vi: id === 20 ? ' Đũa ' : null })); } });
   const values = await s.read([supplier(1, 3), supplier(2, 10), supplier(3, 99), supplier(4, 3, { status: 'resolved' }), { id: 5, typeCode: 'x.y', status: 'open' }]);
-  assert.deepEqual([...values], [[1, { kind: 'supplier_payment', count: 4, amount: 2953000 }], [2, { kind: 'supplier_payment', count: 1, amount: 800000 }], [3, { kind: 'supplier_payment', count: 0, amount: 0 }]]);
+  assert.deepEqual([...values], [[1, { kind: 'supplier_payment', count: 4, amount: 2953000 }], [2, { kind: 'supplier_payment', count: 1, amount: 800000, item: { ko: '', vi: 'Đũa' } }], [3, { kind: 'supplier_payment', count: 0, amount: 0 }]]);
   assert.deepEqual(s.calls.map(c => c.table).sort(), ['business_partner_ledger_parties', 'inventory_logs', 'ledger_payables']);
+  assert.equal(s.calls.find(c => c.table === 'inventory_logs').query.get('select'), 'id,item_name,item_name_vi', 'the names come with the same read');
   const { query } = s.calls.find(c => c.table === 'ledger_payables');
   assert.deepEqual(['party_id', 'status', 'expense.status', 'expense.source_snapshot->>paymentVerification', 'expense.source_type'].map(k => query.get(k)),
     ['in.(3,10,99)', 'in.(unpaid,partially_paid)', 'eq.confirmed', 'eq.pending', 'in.(inventory_purchase_candidate,inventory_purchase_log,inventory_purchase_rebook)']);
