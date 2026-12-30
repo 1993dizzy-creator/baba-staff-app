@@ -52,6 +52,7 @@ export type PosItemMappingRecipeRow = {
   source_unit?: string | null;
   source_package_content_quantity?: number | string | null;
   source_package_content_unit?: string | null;
+  managed_unit_snapshot?: string | null;
   is_active: boolean | null;
   is_required: boolean | null;
   version: number | null;

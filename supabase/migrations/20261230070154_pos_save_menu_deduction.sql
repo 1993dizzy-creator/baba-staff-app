@@ -1,4 +1,4 @@
--- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-03
+-- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-04
 -- Save configuration only. The deduction engine, stock, costs and execution controls are untouched.
 begin;
 
@@ -481,6 +481,7 @@ declare
   v_current_package numeric;
   v_current_package_unit text;
   v_expected_item jsonb;
+  v_reconfirmed_basis jsonb;
   v_expected_package numeric;
   v_expected_package_unit text;
   v_is_required boolean;
@@ -566,7 +567,7 @@ begin
 
     v_managed_unit := v_row.managed_unit_snapshot;
     v_updates_basis := p_action = 'add' or p_change ?| array['quantityPerPosUnit','sourceQuantity','sourceUnit','sourcePackageContentQuantity','sourcePackageContentUnit'];
-    if v_updates_basis or (v_is_active and v_row.is_active is not true) then
+    if v_updates_basis or (v_is_active and (v_row.is_active is not true or v_row.managed_unit_snapshot is not null)) then
       select * into v_item from public.inventory where id = v_inventory_id for share nowait;
       if not found or (v_is_active and v_item.is_active is not true) then
         raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
@@ -581,9 +582,23 @@ begin
         or public.pos_menu_deduction_unit_key_v1(v_expected_item->>'unit') is distinct from v_managed_unit then
         raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
       end if;
-      if not v_updates_basis and v_row.managed_unit_snapshot is not null
-        and v_row.managed_unit_snapshot is distinct from v_managed_unit then
-        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      if v_row.managed_unit_snapshot is not null
+        and public.pos_menu_deduction_unit_key_v1(v_row.managed_unit_snapshot) is distinct from v_managed_unit then
+        v_reconfirmed_basis := p_change->'reconfirmedUnitBasis';
+        -- A fresh inventory read alone cannot reinterpret an existing amount.
+        -- Bind the confirmation to the old row as well as the locked current basis.
+        if jsonb_typeof(v_reconfirmed_basis) is distinct from 'object'
+          or v_reconfirmed_basis->'confirmed' is distinct from 'true'::jsonb
+          or public.pos_menu_deduction_unit_key_v1(v_reconfirmed_basis->>'previousUnit')
+            is distinct from public.pos_menu_deduction_unit_key_v1(v_row.managed_unit_snapshot)
+          or v_reconfirmed_basis->'previousQuantity' is distinct from to_jsonb(v_row.quantity_per_pos_unit)
+          or jsonb_typeof(p_change->'quantityPerPosUnit') is distinct from 'number'
+          or (v_source_qty is not null and nullif(btrim(p_change->>'sourceQuantity'), '') is null)
+          or (v_row.source_quantity is not null and v_source_qty is null and not exists (
+            select from public.pos_menu_deduction_metric_v1(v_item.unit)
+          )) then
+          raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+        end if;
       end if;
       if v_source_qty is not null then
         if jsonb_typeof(v_expected_item->'packageQuantity') is distinct from 'number'
@@ -612,11 +627,18 @@ begin
     if v_qty is null or v_qty < 0.0001 or v_qty > 99999999.9999 then
       raise exception 'POS_RECIPE_QUANTITY_RANGE' using errcode = '22023';
     end if;
+    if v_row.id is not null and v_row.managed_unit_snapshot is null
+      and (v_row.quantity_per_pos_unit, v_row.source_quantity, v_row.source_unit, v_row.source_package_content_quantity,
+        v_row.source_package_content_unit)
+      is not distinct from (v_qty, v_source_qty, v_source_unit, v_package_qty, v_package_unit) then
+      v_managed_unit := null;
+    end if;
     if v_row.id is not null and
       (v_row.quantity_per_pos_unit, v_row.source_quantity, v_row.source_unit, v_row.source_package_content_quantity,
         v_row.source_package_content_unit, v_row.is_active, v_row.is_required)
       is not distinct from (v_qty, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_is_active, v_is_required)
-      and (v_row.managed_unit_snapshot is null or v_row.managed_unit_snapshot is not distinct from v_managed_unit) then
+      and public.pos_menu_deduction_unit_key_v1(v_row.managed_unit_snapshot)
+        is not distinct from public.pos_menu_deduction_unit_key_v1(v_managed_unit) then
       return jsonb_build_object('recipe', to_jsonb(v_row), 'mappingVersion', v_parent.mapping_version);
     end if;
     if v_row.id is null then

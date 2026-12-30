@@ -57,11 +57,14 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
               ...(advancedConflict && option.id === 'jack' ? { mappingType:'recipe', mapping:{
                 id:34, mappingVersion:8, targetType:'option', posProductId:3, posOptionId:'jack', mappingType:'recipe',
                 isActive:true, inventoryItemId:null, quantityMultiplier:1,
-                recipes:[{ id:81,version:4,inventoryItemId:1,quantityPerPosUnit:0.06,isActive:true,isRequired:true,
-                  inventoryItem:{ id:1,item_name:'Jack Daniel',unit:'Chai',
+                recipes:[{ id:81,version:4,inventoryItemId:1,quantityPerPosUnit:advancedConflict === 'unit' ? 0.05 : 0.06,isActive:true,isRequired:true,
+                  inventoryItem:{ id:1,item_name:'Jack Daniel',unit:advancedConflict === 'unit' ? 'g' : 'Chai',
                     package_content_quantity:advancedConflict === 'package' ? 750 : 700,package_content_unit:'ml' },
+                  ...(advancedConflict === 'unit' ? { managedUnitSnapshot:'kg' } : {}),
                   ...(advancedConflict === 'package' ? { sourceQuantity:45,sourceUnit:'ml',sourcePackageContentQuantity:700,sourcePackageContentUnit:'ml' } : {}),
-                }],
+                }, ...(advancedConflict === 'unit' ? [{ id:82,version:4,inventoryItemId:3,quantityPerPosUnit:0.1,
+                  isActive:true,isRequired:true,managedUnitSnapshot:'kg',
+                  inventoryItem:{ id:3,item_name:'Second ingredient',unit:'Kg' } }] : [])],
               } } : {}),
             })),
           }] });
@@ -69,6 +72,13 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
       if (advancedConflict && url.includes('/mappings/34/recipes/')) {
+        if (advancedConflict === 'unit') {
+          const sibling = url.endsWith('/82');
+          return json({ ok:true,mappingVersion:9,recipe:{
+            id:sibling ? 82 : 81,version:5,inventory_item_id:sibling ? 3 : 1,quantity_per_pos_unit:body.quantityPerPosUnit,
+            managed_unit_snapshot:sibling ? 'kg' : 'g',is_active:true,is_required:true,
+          } });
+        }
         return json({ ok:false, code:'POS_DEDUCTION_CONFLICT',error:'Recipe changed. Reload and retry.' },409);
       }
       if (url.endsWith('/menu-deduction')) {
@@ -122,6 +132,63 @@ const info = async (page, id) => { const d = page.getByRole('dialog'), line = aw
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+test('FIX-04 a reopened editor leaves the amount blank and requires typing and reconfirmation in KO and VI', async () => {
+  const f = await fixture();
+  try {
+    for (const [lang,width] of [['ko',390],['vi',320]]) {
+      const text=menuDeductionText[lang];
+      const openEditor = () => open(f,{ lang,width,query:'?view=deduction&product=3&option=jack',advancedConflict:'unit' });
+      const page=await openEditor();
+      const focused=page.locator('[data-focused-option=true]');
+      await focused.locator('details.recipeManager > summary').click();
+      const row=focused.locator('.recipeRow').first();
+      const amount=row.locator('input[name=quantityPerPosUnit]');
+      const confirmation=row.getByRole('checkbox',{ name:text.confirmManagedUnitAmount });
+      const submit=row.locator('button[type=submit]');
+      await row.getByText(text.previousUnitAmount('0.05','kg'),{ exact:true }).waitFor();
+      await row.getByText(text.currentManagedUnit('g'),{ exact:true }).waitFor();
+      assert.equal(await amount.inputValue(),'');
+      assert.equal(await confirmation.isEnabled(),false);
+      await submit.click();
+      assert.deepEqual(await page.evaluate(()=>window.sent),[]);
+      await amount.scrollIntoViewIfNeeded();
+      await shot(page,`fix04-${lang}-drift-empty`);
+      await amount.fill('50');
+      await submit.click();
+      assert.deepEqual(await page.evaluate(()=>window.sent),[]);
+      await confirmation.check();
+      await amount.fill('49');
+      assert.equal(await confirmation.isChecked(),false);
+      await amount.fill('50');
+      await confirmation.check();
+      await confirmation.scrollIntoViewIfNeeded();
+      await shot(page,`fix04-${lang}-confirmed`);
+      await submit.click();
+      await row.getByText(text.previousUnitAmount('0.05','kg'),{exact:true}).waitFor({state:'detached'});
+      assert.equal(await amount.inputValue(),'50');
+      const [request] = await page.evaluate(()=>window.sent);
+      assert.equal(request.body.quantityPerPosUnit,50);
+      assert.equal(request.body.expectedInventory.unit,'g');
+      assert.deepEqual(request.body.reconfirmedUnitBasis,{ confirmed:true,previousUnit:'kg',previousQuantity:0.05 });
+      await amount.scrollIntoViewIfNeeded();
+      await shot(page,`fix04-${lang}-saved`);
+
+      await openEditor();
+      await focused.locator('details.recipeManager > summary').click();
+      await amount.fill('51');
+      await confirmation.check();
+      const sibling=focused.locator('.recipeRow').nth(1);
+      await sibling.locator('input[name=quantityPerPosUnit]').fill('0.2');
+      await sibling.locator('button[type=submit]').click();
+      await row.getByText(text.staleRecipeBasis,{exact:true}).waitFor();
+      assert.equal(await amount.inputValue(),'51','the older draft stays visible after a sibling save');
+      assert.equal(await confirmation.isDisabled(),true);
+      await submit.click();
+      assert.equal(await page.evaluate(()=>window.sent.length),1,'an old confirmation cannot target the new parent version');
+    }
+  } finally { await f.close(); }
+});
 
 test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Korean and Vietnamese', async () => {
   const f = await fixture();

@@ -19,6 +19,11 @@ export function getPositiveInteger(value: unknown) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+export function getPositiveNumber(value: unknown) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
 export function getSupabaseErrorCode(error: unknown) {
   if (!error || typeof error !== "object") return "";
   const code = (error as { code?: unknown }).code;
@@ -27,6 +32,22 @@ export function getSupabaseErrorCode(error: unknown) {
 
 export function isMappingWriteConflict(error: unknown) {
   return ["55P03", "40001", "40P01"].includes(getSupabaseErrorCode(error));
+}
+
+// Installed databases return the snapshot in the existing row read.
+// Retry only the specific missing-column error on pre-migration databases.
+type MappingRecipeRead<T> = { data: T[] | null; error: { code: string; message: string } | null };
+
+export async function readMappingRecipeRows<T>(
+  read: (withSnapshot: boolean) => PromiseLike<MappingRecipeRead<T>>,
+  withSnapshot = true,
+): Promise<{ result: MappingRecipeRead<T>; withSnapshot: boolean }> {
+  const result = await read(withSnapshot);
+  if (withSnapshot && result.error && ["42703", "PGRST204"].includes(result.error.code)
+    && /\bmanaged_unit_snapshot\b/i.test(result.error.message)) {
+    return { result: await read(false), withSnapshot: false };
+  }
+  return { result, withSnapshot };
 }
 
 export const mappingRecipeConflict = () => NextResponse.json(

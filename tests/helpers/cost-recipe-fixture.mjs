@@ -94,11 +94,12 @@ async function rpc(name, args, on = service) {
   const cache = new Map();
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
+  const catalogRoute = load('app/api/admin/pos/mappings/route.ts', stubs, cache);
   const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
   const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

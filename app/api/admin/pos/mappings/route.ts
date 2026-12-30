@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
+import { readMappingRecipeRows } from "@/lib/pos/mapping-admin";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   extractProductChildren,
@@ -280,16 +281,20 @@ async function fetchRecipes(mappingIds: number[]) {
   if (mappingIds.length === 0) return [] as PosItemMappingRecipeRow[];
 
   const rows: PosItemMappingRecipeRow[] = [];
+  let withSnapshot: boolean = true;
 
   for (let offset = 0; offset < mappingIds.length; offset += 500) {
-    const { data, error } = await supabaseServer
-      .from("pos_item_mapping_recipes")
-      .select(RECIPE_SELECT)
-      .in("mapping_id", mappingIds.slice(offset, offset + 500))
-      .order("id", { ascending: true });
+    const read: Awaited<ReturnType<typeof readMappingRecipeRows<PosItemMappingRecipeRow>>> =
+      await readMappingRecipeRows<PosItemMappingRecipeRow>((includeSnapshot) => supabaseServer
+        .from("pos_item_mapping_recipes")
+        .select<string, PosItemMappingRecipeRow>(includeSnapshot ? `${RECIPE_SELECT}, managed_unit_snapshot` : RECIPE_SELECT)
+        .in("mapping_id", mappingIds.slice(offset, offset + 500))
+        .order("id", { ascending: true }), withSnapshot);
+    const { data, error } = read.result;
 
     if (error) throw error;
-    rows.push(...((data || []) as PosItemMappingRecipeRow[]));
+    withSnapshot = read.withSnapshot;
+    rows.push(...(data || []));
   }
 
   return rows;
@@ -378,6 +383,7 @@ function serializeMapping(
       inventoryItem:
         inventoryById.get(Number(recipe.inventory_item_id)) ?? null,
       quantityPerPosUnit: Number(recipe.quantity_per_pos_unit ?? 0),
+      managedUnitSnapshot: recipe.managed_unit_snapshot ?? null,
       sourceQuantity:
         recipe.source_quantity === null || recipe.source_quantity === undefined
           ? null

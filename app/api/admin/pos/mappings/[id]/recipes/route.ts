@@ -11,8 +11,9 @@ import {
   mappingRecipeConflict,
   mappingRecipeQuantityRange,
   mutateMappingRecipe,
+  readMappingRecipeRows,
 } from "@/lib/pos/mapping-admin";
-import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
+import { isMissingMappingSchemaError, type PosItemMappingRecipeRow } from "@/lib/pos/mapping-catalog";
 import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +23,7 @@ const RECIPE_SELECT =
   "id, mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, is_required, version, updated_at, updated_by";
 
 type JsonObject = Record<string, unknown>;
+type RecipeWithAudit = PosItemMappingRecipeRow & { updated_at: string | null; updated_by: string | null };
 
 function hasOwn(body: JsonObject, key: string) {
   return Object.prototype.hasOwnProperty.call(body, key);
@@ -108,12 +110,14 @@ async function getAuthorizedMapping(mappingIdValue: string, auth?: Awaited<Retur
 }
 
 async function serializeRecipes(mappingId: number) {
-  const { data: recipes, error } = await supabaseServer
+  const { result: { data: recipes, error } } = await readMappingRecipeRows<RecipeWithAudit>((includeSnapshot) => supabaseServer
     .from("pos_item_mapping_recipes")
-    .select(RECIPE_SELECT)
+    .select<string, RecipeWithAudit>(
+      includeSnapshot ? `${RECIPE_SELECT}, managed_unit_snapshot` : RECIPE_SELECT,
+    )
     .eq("mapping_id", mappingId)
     .order("is_active", { ascending: false })
-    .order("id", { ascending: true });
+    .order("id", { ascending: true }));
 
   if (error) throw error;
 
@@ -154,6 +158,7 @@ async function serializeRecipes(mappingId: number) {
     mappingId: Number(recipe.mapping_id),
     inventoryItemId: Number(recipe.inventory_item_id),
     quantityPerPosUnit: Number(recipe.quantity_per_pos_unit),
+    managedUnitSnapshot: recipe.managed_unit_snapshot ?? null,
     sourceQuantity:
       recipe.source_quantity === null || recipe.source_quantity === undefined
         ? null
