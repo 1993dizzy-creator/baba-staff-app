@@ -3,14 +3,15 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   getMappingAdminActor,
   getPositiveInteger,
-  getPositiveNumber,
   getRecipeMapping,
   isMappingWriteConflict,
   matchesLegacyMappingExpectation,
   mappingRecipeConflict,
+  mappingRecipeQuantityRange,
   mutateMappingRecipe,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
+import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -163,9 +164,9 @@ export async function PATCH(
       return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     }
 
-    const quantityPerPosUnit = hasOwn(body, "quantityPerPosUnit")
-      ? getPositiveNumber(body.quantityPerPosUnit)
-      : getPositiveNumber(authorization.recipe.quantity_per_pos_unit);
+    const quantityPerPosUnit = recipeQuantity(hasOwn(body, "quantityPerPosUnit")
+      ? body.quantityPerPosUnit
+      : authorization.recipe.quantity_per_pos_unit);
     const isRequired = hasOwn(body, "isRequired")
       ? body.isRequired === true
       : authorization.recipe.is_required !== false;
@@ -191,15 +192,7 @@ export async function PATCH(
       ? getOptionalText(body.sourcePackageContentUnit)
       : authorization.recipe.source_package_content_unit ?? null;
 
-    if (!quantityPerPosUnit) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "quantityPerPosUnit must be greater than zero.",
-        },
-        { status: 400 }
-      );
-    }
+    if (quantityPerPosUnit === null) return mappingRecipeQuantityRange();
 
     if (
       sourceQuantity === undefined ||

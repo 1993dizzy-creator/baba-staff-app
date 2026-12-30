@@ -19,11 +19,6 @@ export function getPositiveInteger(value: unknown) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-export function getPositiveNumber(value: unknown) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-}
-
 export function getSupabaseErrorCode(error: unknown) {
   if (!error || typeof error !== "object") return "";
   const code = (error as { code?: unknown }).code;
@@ -36,6 +31,10 @@ export function isMappingWriteConflict(error: unknown) {
 
 export const mappingRecipeConflict = () => NextResponse.json(
   { ok: false, code: "POS_DEDUCTION_CONFLICT", error: "Recipe changed. Reload and retry." }, { status: 409 },
+);
+
+export const mappingRecipeQuantityRange = () => NextResponse.json(
+  { ok: false, code: "POS_RECIPE_QUANTITY_RANGE" }, { status: 422 },
 );
 
 export async function mutateMappingRecipe(
@@ -56,6 +55,9 @@ export async function mutateMappingRecipe(
   if (isMappingWriteConflict(error) || getSupabaseErrorCode(error) === "23505") return { response: mappingRecipeConflict() };
   if (getSupabaseErrorCode(error) === "42501") {
     return { response: NextResponse.json({ ok: false, error: "FORBIDDEN" }, { status: 403 }) };
+  }
+  if (error.message === "POS_RECIPE_QUANTITY_RANGE") {
+    return { response: mappingRecipeQuantityRange() };
   }
   if (["22023", "22P02", "22003"].includes(getSupabaseErrorCode(error))) {
     return { response: NextResponse.json({ ok: false, error: "Invalid recipe input." }, { status: 400 }) };

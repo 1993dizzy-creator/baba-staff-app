@@ -64,7 +64,7 @@ test('the unified read sees legacy, inactive and archived rules without changing
     assert.equal(compareDeductionLine(linked.active[0], L(2, 201, 'g'), data.inventory.find((item) => item.id === 2)), 'changed');
     assert.equal(compareDeductionLine(undefined, L(5, 1, 'Kg'), data.inventory.find((item) => item.id === 5)), 'invalid');
     const bottle = data.inventory.find((item) => item.id === 1);
-    const pour = { inventoryItemId: 1, quantity: 0.064286, sourceQuantity: 45, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: ' ML ' };
+    const pour = { inventoryItemId: 1, quantity: 0.0643, sourceQuantity: 45, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: ' ML ' };
     assert.equal(compareDeductionLine(pour, L(1, 45, 'ml'), bottle), 'unchanged');
     assert.equal(compareDeductionLine(pour, L(1, 45, 'ml'), { ...bottle, contentQuantity: 750 }), 'invalid');
     assert.deepEqual(await snapshot(), before);

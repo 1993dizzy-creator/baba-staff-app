@@ -58,7 +58,10 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
                 id:34, mappingVersion:8, targetType:'option', posProductId:3, posOptionId:'jack', mappingType:'recipe',
                 isActive:true, inventoryItemId:null, quantityMultiplier:1,
                 recipes:[{ id:81,version:4,inventoryItemId:1,quantityPerPosUnit:0.06,isActive:true,isRequired:true,
-                  inventoryItem:{ id:1,item_name:'Jack Daniel',unit:'Chai',package_content_quantity:700,package_content_unit:'ml' } }],
+                  inventoryItem:{ id:1,item_name:'Jack Daniel',unit:'Chai',
+                    package_content_quantity:advancedConflict === 'package' ? 750 : 700,package_content_unit:'ml' },
+                  ...(advancedConflict === 'package' ? { sourceQuantity:45,sourceUnit:'ml',sourcePackageContentQuantity:700,sourcePackageContentUnit:'ml' } : {}),
+                }],
               } } : {}),
             })),
           }] });
@@ -124,7 +127,7 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
   const f = await fixture();
   try {
     const common = { active:true, archived:false, version:1 };
-    const pour = { id:41, inventoryItemId:1, quantity:0.064286, sourceQuantity:45, sourceUnit:'ml',
+    const pour = { id:41, inventoryItemId:1, quantity:0.0643, sourceQuantity:45, sourceUnit:'ml',
       sourcePackageQuantity:700, sourcePackageUnit:'ml', managedUnitSnapshot:'chai', active:true, required:true, version:1 };
     const saved = (id, productId, optionId) => ({ id, productId, optionId, targetType:optionId ? 'option' : 'product',
       kind:'recipe', version:1, savedAt:'2026-12-26T10:00:00Z', lines:[{ inventoryItemId:1, quantity:0.045, unit:'L',
@@ -162,12 +165,55 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
       const amount = recipe.locator('[name=quantityPerPosUnit]');
       await amount.fill('0.075');
       await recipe.locator('button[type=submit]').click();
-      await page.getByText(text.stale,{ exact:true }).scrollIntoViewIfNeeded();
+      await page.getByText(text.staleRecipeBasis,{ exact:true }).scrollIntoViewIfNeeded();
       const [sent] = await page.evaluate(() => window.sent);
       assert.deepEqual(sent.body.expectedMapping,{ id:34,version:8,productId:3,targetType:'option',optionId:'jack' });
       assert.equal(sent.body.expectedVersion,4);
+      assert.deepEqual(sent.body.expectedInventory,{ id:1,unit:'Chai',packageQuantity:null,packageUnit:null });
       assert.equal(await amount.inputValue(),'0.075','the stale edit remains visible');
       await shot(page,`fix02-${lang}-advanced-conflict`);
+
+      page = await open(f,{ lang,width,query:'?view=deduction&product=3&option=jack',advancedConflict:'package' });
+      await focused.locator('details.recipeManager > summary').click();
+      const source = recipe.locator('input[name=sourceQuantity][type=number]');
+      assert.equal(await source.inputValue(),'','the old package amount requires a new confirmation');
+      await page.getByText(text.staleRecipeBasis,{ exact:true }).scrollIntoViewIfNeeded();
+      assert.deepEqual(await page.evaluate(() => window.sent),[]);
+      await shot(page,`fix03-${lang}-advanced-package-recheck`);
+    }
+  } finally { await f.close(); }
+});
+
+test('FIX-03 shows the stored four-decimal conversion and prevents a zero deduction in Korean and Vietnamese', async () => {
+  const f = await fixture();
+  try {
+    for (const [lang,width] of [['ko',390],['vi',320]]) {
+      const text = menuDeductionText[lang];
+      const saved = (quantity,unit) => ({ id:9,productId:2,optionId:null,targetType:'product',
+        kind:'recipe',version:1,savedAt:'2026-12-26T10:00:00Z',lines:[{ inventoryItemId:1,quantity,unit,
+          itemUnit:'Chai',itemContentQuantity:700,itemContentUnit:'ml' }] });
+      const mappings = DATA.mappings.filter(({ productId }) => productId !== 2);
+      const current = mapping(2,'recipe',{ id:12,version:1,codeSnapshot:'S3',targetType:'product',active:true,archived:false,
+        rows:[{ id:41,inventoryItemId:1,quantity:0.0643,sourceQuantity:45,sourceUnit:'ml',active:true,required:true,
+          version:1,sourcePackageQuantity:700,sourcePackageUnit:'ml',managedUnitSnapshot:'chai' }] });
+      let page = await open(f,{ lang,width,deductionEnabled:true,data:{ ...DATA,mappings:[...mappings,current],recipes:[saved(0.045,'L')] } });
+      const dialog = page.getByRole('dialog');
+      const menu = await see(page,2);
+      assert.equal(await menu.locator('[data-deduction-status]').getAttribute('data-deduction-status'),'recipe');
+      await menu.click();
+      await dialog.locator('[data-deduction-comparison] summary').click();
+      const unchanged = dialog.locator('[data-deduction-diff=unchanged]');
+      assert.match(await unchanged.innerText(),/0\.0643 Chai/);
+      await unchanged.scrollIntoViewIfNeeded();
+      await shot(page,`fix03-${lang}-four-decimal`);
+
+      page = await open(f,{ lang,width,deductionEnabled:true,data:{ ...DATA,mappings,recipes:[saved(0.02,'ml')] } });
+      await (await see(page,2)).click();
+      await dialog.locator('[data-line="1"] input[type=checkbox]').check();
+      await dialog.getByText(text.quantityRange,{ exact:true }).scrollIntoViewIfNeeded();
+      assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
+      assert.deepEqual(await page.evaluate(() => window.sent),[]);
+      await shot(page,`fix03-${lang}-zero-blocked`);
     }
   } finally { await f.close(); }
 });

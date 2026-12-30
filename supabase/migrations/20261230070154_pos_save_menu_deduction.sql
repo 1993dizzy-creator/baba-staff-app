@@ -1,6 +1,15 @@
--- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-02
+-- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-03
 -- Save configuration only. The deduction engine, stock, costs and execution controls are untouched.
 begin;
+
+do $$
+begin
+  if (select format_type(atttypid, atttypmod) from pg_attribute
+      where attrelid = 'public.pos_item_mapping_recipes'::regclass
+        and attname = 'quantity_per_pos_unit' and not attisdropped) is distinct from 'numeric(12,4)' then
+    raise exception 'POS recipe quantities require the existing numeric(12,4) column';
+  end if;
+end $$;
 
 create table public.pos_menu_deduction_changes (
   request_id uuid primary key,
@@ -98,21 +107,45 @@ as $$
 $$;
 revoke all on function public.pos_menu_deduction_metric_v1(text) from public, anon, authenticated, service_role;
 
+create function public.pos_menu_deduction_unit_key_v1(p_unit text) returns text
+language sql immutable set search_path = pg_catalog, public
+as $$
+  select case when m.factor = 1000 then case m.unit when 'g' then 'kg' else 'l' end
+    else coalesce(m.unit, nullif(lower(normalize(btrim(p_unit))), '')) end
+  from (values (1)) seed(n) left join lateral public.pos_menu_deduction_metric_v1(p_unit) m on true
+$$;
+revoke all on function public.pos_menu_deduction_unit_key_v1(text) from public, anon, authenticated, service_role;
+
+-- Use quotient/remainder so the division cannot round a near-tie before
+-- rounding the persisted numeric(12,4) amount.
+create function public.pos_recipe_quantity_round_v1(p_numerator numeric, p_denominator numeric)
+returns numeric
+language sql immutable strict set search_path = pg_catalog, public
+as $$
+  select case when p_numerator > 0 and p_denominator > 0
+    and p_numerator::text not in ('NaN','Infinity','-Infinity')
+    and p_denominator::text not in ('NaN','Infinity','-Infinity')
+    then (div(p_numerator * 10000, p_denominator)
+      + case when mod(p_numerator * 10000, p_denominator) * 2 >= p_denominator then 1 else 0 end) * 0.0001
+    end
+$$;
+revoke all on function public.pos_recipe_quantity_round_v1(numeric, numeric) from public, anon, authenticated, service_role;
+
 -- Counted units use either their own unit or a complete package basis.
 create function public.pos_menu_deduction_quantity_v1(
   p_quantity numeric, p_unit text, p_managed text, p_content_quantity numeric, p_content_unit text
 ) returns numeric
 language sql immutable set search_path = pg_catalog, public
 as $$
-  select round(case
+  select case
     when nullif(btrim(p_managed), '') is null or p_quantity is null or p_quantity::text in ('NaN','Infinity','-Infinity') or p_quantity <= 0 then null
     when m.unit is not null and c.unit is not null and p_content_quantity > 0
       and (m.unit <> c.unit or m.factor <> c.factor * p_content_quantity) then null
-    when lower(normalize(btrim(p_unit))) = lower(normalize(btrim(p_managed))) then p_quantity
-    when u.unit = m.unit then p_quantity * u.factor / m.factor
+    when lower(normalize(btrim(p_unit))) = lower(normalize(btrim(p_managed))) then public.pos_recipe_quantity_round_v1(p_quantity, 1)
+    when u.unit = m.unit then public.pos_recipe_quantity_round_v1(p_quantity * u.factor, m.factor)
     when m.unit is null and u.unit = c.unit and p_content_quantity > 0 and p_content_quantity::text not in ('NaN','Infinity','-Infinity')
-      then p_quantity * u.factor / (c.factor * p_content_quantity)
-  end, 6)
+      then public.pos_recipe_quantity_round_v1(p_quantity * u.factor, c.factor * p_content_quantity)
+  end
   from (values (1)) seed(n)
   left join lateral public.pos_menu_deduction_metric_v1(p_unit) u on true
   left join lateral public.pos_menu_deduction_metric_v1(p_managed) m on true
@@ -333,7 +366,7 @@ begin
     select l.quantity, l.unit as input_unit, l.item_unit, l.item_content_quantity, l.item_content_unit,
       i.id, i.unit, i.package_content_quantity, i.package_content_unit, i.is_active,
       input.unit as input_base, input.factor as input_factor,
-      managed.unit as managed_base, managed.factor as managed_factor,
+      managed.unit as managed_base,
       pack.unit as pack_base, pack.factor as pack_factor
     from public.pos_cost_recipe_lines l join public.inventory i on i.id = l.inventory_item_id
     left join lateral public.pos_menu_deduction_metric_v1(l.unit) input on true
@@ -348,13 +381,13 @@ begin
     if v_line.is_active is not true or v_line.item_unit is distinct from v_line.unit
       or v_line.item_content_quantity is distinct from v_line.package_content_quantity
       or v_line.item_content_unit is distinct from v_line.package_content_unit
-      or v_managed is null or v_managed <= 0 or v_managed::text in ('NaN','Infinity','-Infinity') then
+      or v_managed is null then
       raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '22023';
     end if;
-    v_managed_unit := case
-      when v_line.managed_factor = 1000 then case v_line.managed_base when 'g' then 'kg' else 'l' end
-      else coalesce(v_line.managed_base, lower(normalize(btrim(v_line.unit))))
-    end;
+    if v_managed < 0.0001 or v_managed > 99999999.9999 then
+      raise exception 'POS_RECIPE_QUANTITY_RANGE' using errcode = '22023';
+    end if;
+    v_managed_unit := public.pos_menu_deduction_unit_key_v1(v_line.unit);
     if exists (
       select from public.pos_item_mapping_recipes r
       where r.mapping_id = v_mapping.id and r.inventory_item_id = v_line.id
@@ -365,7 +398,7 @@ begin
               or r.source_package_content_quantity is distinct from v_line.package_content_quantity * v_line.pack_factor
               or lower(btrim(r.source_package_content_unit)) is distinct from v_line.pack_base
               or lower(btrim(r.source_unit)) is distinct from v_line.pack_base
-              or round(r.quantity_per_pos_unit, 6) is distinct from public.pos_menu_deduction_quantity_v1(r.source_quantity, r.source_unit,
+              or r.quantity_per_pos_unit is distinct from public.pos_menu_deduction_quantity_v1(r.source_quantity, r.source_unit,
                 v_line.unit, v_line.package_content_quantity, v_line.package_content_unit))))
     ) then
       raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '22023';
@@ -396,8 +429,8 @@ begin
         source_unit = v_source_unit, source_package_content_quantity = v_package_qty, source_package_content_unit = v_package_unit,
         managed_unit_snapshot = v_managed_unit, version = version + 1, updated_at = now(), updated_by = v_actor
       where mapping_id = v_mapping.id and inventory_item_id = v_line.id
-        and (round(quantity_per_pos_unit, 6), source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, managed_unit_snapshot)
-          is distinct from (v_managed, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_managed_unit);
+        and (quantity_per_pos_unit, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit)
+          is distinct from (v_managed, v_source_qty, v_source_unit, v_package_qty, v_package_unit);
       v_changed := v_changed or found;
     end if;
   end loop;
@@ -439,6 +472,7 @@ declare
   v_inventory_id bigint;
   v_count integer;
   v_qty numeric;
+  v_managed_qty numeric;
   v_source_qty numeric;
   v_source_unit text;
   v_package_qty numeric;
@@ -446,6 +480,9 @@ declare
   v_managed_unit text;
   v_current_package numeric;
   v_current_package_unit text;
+  v_expected_item jsonb;
+  v_expected_package numeric;
+  v_expected_package_unit text;
   v_is_required boolean;
   v_is_active boolean;
   v_updates_basis boolean;
@@ -519,8 +556,7 @@ begin
     v_source_unit := case when p_change ? 'sourceUnit' then nullif(btrim(p_change->>'sourceUnit'), '') else v_row.source_unit end;
     v_package_qty := case when p_change ? 'sourcePackageContentQuantity' then nullif(btrim(p_change->>'sourcePackageContentQuantity'), '')::numeric else v_row.source_package_content_quantity end;
     v_package_unit := case when p_change ? 'sourcePackageContentUnit' then nullif(btrim(p_change->>'sourcePackageContentUnit'), '') else v_row.source_package_content_unit end;
-    if v_qty is null or v_qty <= 0 or v_qty::text in ('NaN','Infinity','-Infinity')
-      or (num_nonnulls(v_source_qty, v_source_unit, v_package_qty, v_package_unit) <> 0
+    if (num_nonnulls(v_source_qty, v_source_unit, v_package_qty, v_package_unit) <> 0
         and (num_nonnulls(v_source_qty, v_source_unit, v_package_qty, v_package_unit) <> 4
           or v_source_qty <= 0 or v_package_qty <= 0 or v_source_qty::text in ('NaN','Infinity','-Infinity')
           or v_package_qty::text in ('NaN','Infinity','-Infinity')
@@ -532,24 +568,56 @@ begin
     v_updates_basis := p_action = 'add' or p_change ?| array['quantityPerPosUnit','sourceQuantity','sourceUnit','sourcePackageContentQuantity','sourcePackageContentUnit'];
     if v_updates_basis or (v_is_active and v_row.is_active is not true) then
       select * into v_item from public.inventory where id = v_inventory_id for share nowait;
-      if not found then raise exception 'POS_DEDUCTION_INVALID' using errcode = '22023'; end if;
-      select case when m.factor = 1000 then case m.unit when 'g' then 'kg' else 'l' end
-          else coalesce(m.unit, lower(normalize(btrim(v_item.unit)))) end,
-        pack.unit, v_item.package_content_quantity * pack.factor
-      into v_managed_unit, v_current_package_unit, v_current_package
-      from (values (1)) seed(n)
-      left join lateral public.pos_menu_deduction_metric_v1(v_item.unit) m on true
-      left join lateral public.pos_menu_deduction_metric_v1(v_item.package_content_unit) pack on true;
+      if not found or (v_is_active and v_item.is_active is not true) then
+        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      end if;
+      v_managed_unit := public.pos_menu_deduction_unit_key_v1(v_item.unit);
+      v_expected_item := p_change->'expectedInventory';
+      if jsonb_typeof(v_expected_item) is distinct from 'object'
+        or v_expected_item->'id' is distinct from to_jsonb(v_inventory_id)
+        or jsonb_typeof(v_expected_item->'unit') is distinct from 'string'
+        or nullif(v_managed_unit, '') is null
+        or (p_action = 'edit' and p_change->'expectedRecipeId' is distinct from to_jsonb(v_row.id))
+        or public.pos_menu_deduction_unit_key_v1(v_expected_item->>'unit') is distinct from v_managed_unit then
+        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      end if;
       if not v_updates_basis and v_row.managed_unit_snapshot is not null
         and v_row.managed_unit_snapshot is distinct from v_managed_unit then
         raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
       end if;
-      if v_source_qty is not null and (v_package_qty is distinct from v_current_package
-        or v_package_unit is distinct from v_current_package_unit
-        or round(v_qty, 6) is distinct from public.pos_menu_deduction_quantity_v1(v_source_qty, v_source_unit,
-          v_item.unit, v_item.package_content_quantity, v_item.package_content_unit)) then
-        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      if v_source_qty is not null then
+        if jsonb_typeof(v_expected_item->'packageQuantity') is distinct from 'number'
+          or jsonb_typeof(v_expected_item->'packageUnit') is distinct from 'string' then
+          raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+        end if;
+        select unit, v_item.package_content_quantity * factor into v_current_package_unit, v_current_package
+          from public.pos_menu_deduction_metric_v1(v_item.package_content_unit);
+        select unit, (v_expected_item->>'packageQuantity')::numeric * factor into v_expected_package_unit, v_expected_package
+          from public.pos_menu_deduction_metric_v1(v_expected_item->>'packageUnit');
+        if v_expected_package is distinct from v_current_package or v_expected_package_unit is distinct from v_current_package_unit
+          or v_package_qty is distinct from v_expected_package or v_package_unit is distinct from v_expected_package_unit then
+          raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+        end if;
+        v_managed_qty := public.pos_menu_deduction_quantity_v1(v_source_qty, v_source_unit,
+          v_item.unit, v_item.package_content_quantity, v_item.package_content_unit);
+        if v_managed_qty is not null and (v_managed_qty < 0.0001 or v_managed_qty > 99999999.9999) then
+          raise exception 'POS_RECIPE_QUANTITY_RANGE' using errcode = '22023';
+        end if;
+        if public.pos_recipe_quantity_round_v1(v_qty, 1) is distinct from v_managed_qty then
+          raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+        end if;
       end if;
+    end if;
+    v_qty := public.pos_recipe_quantity_round_v1(v_qty, 1);
+    if v_qty is null or v_qty < 0.0001 or v_qty > 99999999.9999 then
+      raise exception 'POS_RECIPE_QUANTITY_RANGE' using errcode = '22023';
+    end if;
+    if v_row.id is not null and
+      (v_row.quantity_per_pos_unit, v_row.source_quantity, v_row.source_unit, v_row.source_package_content_quantity,
+        v_row.source_package_content_unit, v_row.is_active, v_row.is_required)
+      is not distinct from (v_qty, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_is_active, v_is_required)
+      and (v_row.managed_unit_snapshot is null or v_row.managed_unit_snapshot is not distinct from v_managed_unit) then
+      return jsonb_build_object('recipe', to_jsonb(v_row), 'mappingVersion', v_parent.mapping_version);
     end if;
     if v_row.id is null then
       insert into public.pos_item_mapping_recipes(mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity,

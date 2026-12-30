@@ -3,16 +3,17 @@ import { supabaseServer } from "@/lib/supabase/server";
 import {
   getMappingAdminActor,
   getPositiveInteger,
-  getPositiveNumber,
   getRecipeMapping,
   getSupabaseErrorCode,
   inventoryItemExists,
   isMappingWriteConflict,
   matchesLegacyMappingExpectation,
   mappingRecipeConflict,
+  mappingRecipeQuantityRange,
   mutateMappingRecipe,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
+import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -229,7 +230,7 @@ export async function POST(
     if (!matchesLegacyMappingExpectation(body.expectedMapping, authorization.mapping)) return mappingRecipeConflict();
 
     const inventoryItemId = getPositiveInteger(body.inventoryItemId);
-    const quantityPerPosUnit = getPositiveNumber(body.quantityPerPosUnit);
+    const quantityPerPosUnit = recipeQuantity(body.quantityPerPosUnit);
     const sourceQuantity = getOptionalPositiveNumber(body.sourceQuantity);
     const sourceUnit = getOptionalText(body.sourceUnit);
     const sourcePackageContentQuantity = getOptionalPositiveNumber(
@@ -241,16 +242,16 @@ export async function POST(
     const isRequired = body.isRequired !== false;
     const isActive = body.isActive !== false;
 
-    if (!inventoryItemId || !quantityPerPosUnit) {
+    if (!inventoryItemId) {
       return NextResponse.json(
         {
           ok: false,
-          error:
-            "inventoryItemId and a quantityPerPosUnit greater than zero are required.",
+          error: "inventoryItemId is required.",
         },
         { status: 400 }
       );
     }
+    if (quantityPerPosUnit === null) return mappingRecipeQuantityRange();
 
     if (
       sourceQuantity === undefined ||

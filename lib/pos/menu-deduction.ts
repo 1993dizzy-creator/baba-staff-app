@@ -1,4 +1,5 @@
 import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostData } from "./menu-cost.ts";
+import { recipeQuantity } from "./recipe-quantity.ts";
 
 export const DEDUCTION_STATUSES = ["unlinked", "recipe", "direct", "keg", "combo", "option", "ignored", "manual", "review", "unknown"] as const;
 export type DeductionStatus = typeof DEDUCTION_STATUSES[number];
@@ -10,21 +11,34 @@ const metricUnit = (metric: NonNullable<ReturnType<typeof metricOf>>) => metric.
 
 export function deductionPackage(quantity: number | null, unit: string | null) {
   const metric = metricOf(unit);
-  if (!positive(quantity) || !metric || !Number.isFinite(quantity * metric.base)) return null;
-  return { quantity: quantity * metric.base, unit: metricUnit(metric) };
+  if (!positive(quantity) || !metric) return null;
+  const [digits, exponent = "0"] = String(quantity).split("e");
+  const normalized = Number(`${digits}e${Number(exponent) + (metric.base === 1000 ? 3 : 0)}`);
+  return Number.isFinite(normalized) ? { quantity: normalized, unit: metricUnit(metric) } : null;
 }
 
-function managedUnitKey(unit: string) {
+export function managedUnitKey(unit: string) {
   const metric = metricOf(unit);
   if (!metric) return unitKey(unit);
   if (metric.base === 1) return metricUnit(metric);
   return metric.kind === "mass" ? "kg" : "l";
 }
 
+export function deductionRecipeQuantity(quantity: number, unit: string, item: CostInventoryItem) {
+  if (unitKey(unit) && unitKey(unit) === unitKey(item.unit)) return recipeQuantity(quantity);
+  const used = metricOf(unit), managed = metricOf(item.unit);
+  if (!used) return null;
+  if (managed) return managed.kind === used.kind ? recipeQuantity(quantity, managed.base, used.base) : null;
+  const pack = deductionPackage(item.contentQuantity, item.contentUnit);
+  return pack?.unit === metricUnit(used) ? recipeQuantity(quantity, pack.quantity, used.base) : null;
+}
+
 function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, requirePackage = true) {
   if (!item?.isActive || !item.unit || !positive(line.quantity)) return false;
   if (line.managedUnitSnapshot != null && line.managedUnitSnapshot !== managedUnitKey(item.unit)) return false;
-  if (line.sourceQuantity == null && !line.sourceUnit && line.sourcePackageQuantity == null && !line.sourcePackageUnit) return true;
+  if (line.sourceQuantity == null && !line.sourceUnit && line.sourcePackageQuantity == null && !line.sourcePackageUnit) {
+    return !requirePackage || recipeQuantity(line.quantity) === line.quantity;
+  }
   if (!positive(line.sourceQuantity) || !line.sourceUnit) return false;
   if (requirePackage) {
     const pack = deductionPackage(item.contentQuantity, item.contentUnit);
@@ -35,6 +49,7 @@ function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, 
     if (line.sourcePackageQuantity !== item.contentQuantity
       || line.sourcePackageUnit?.trim().toLowerCase() !== item.contentUnit?.trim().toLowerCase()) return false;
   }
+  if (requirePackage) return deductionRecipeQuantity(line.sourceQuantity, line.sourceUnit, item) === line.quantity;
   const quantity = toManagedQuantity(line.sourceQuantity, line.sourceUnit, item);
   return quantity !== null && sameQuantity(quantity, line.quantity);
 }
@@ -151,12 +166,12 @@ export function compareDeductionLine(
 ): "existingOnly" | "unchanged" | "invalid" | "newLine" | "changed" {
   if (!after) return before?.active !== false && before ? "existingOnly" : "unchanged";
   if (!item?.isActive) return "invalid";
-  const quantity = toManagedQuantity(after.quantity, after.unit, item);
+  const quantity = deductionRecipeQuantity(after.quantity, after.unit, item);
   if (quantity === null || (before && before.active !== false && !matchesUnits(before, item))) return "invalid";
   if (!before || before.active === false) return "newLine";
   const usesPackage = !metricOf(item.unit) && unitKey(item.unit) !== unitKey(after.unit);
   const source = usesPackage ? deductionPackage(after.quantity, after.unit) : null;
   if (usesPackage && !source) return "invalid";
   if (source ? before.sourceQuantity !== source.quantity || before.sourceUnit !== source.unit : before.sourceQuantity != null) return "changed";
-  return sameQuantity(before.quantity, quantity) ? "unchanged" : "changed";
+  return before.quantity === quantity ? "unchanged" : "changed";
 }

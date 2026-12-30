@@ -20,7 +20,9 @@ import MenuCostManager from "@/components/pos/MenuCostManager";
 import type { CostTarget } from "@/components/pos/MenuCostEditor";
 import costStyles from "@/components/pos/MenuCost.module.css";
 import { menuDeductionText } from "@/lib/text/menu-cost";
-import { deductionPackage } from "@/lib/pos/menu-deduction";
+import { deductionPackage, managedUnitKey } from "@/lib/pos/menu-deduction";
+import { metricOf } from "@/lib/pos/menu-cost";
+import { recipeQuantity } from "@/lib/pos/recipe-quantity";
 import styles from "./page.module.css";
 
 type MappingStatus =
@@ -992,17 +994,10 @@ function getRecipeSourceInitialValue(
   packageContent: { quantity: number; unit: string }
 ) {
   const sourceQuantity = toPositiveNumber(recipe?.sourceQuantity);
-  const sourceUnit = normalizeContentUnit(recipe?.sourceUnit);
-  if (sourceQuantity && sourceUnit === packageContent.unit) {
-    return formatRecipeNumber(sourceQuantity);
-  }
-
-  const quantityPerPosUnit = toPositiveNumber(recipe?.quantityPerPosUnit);
-  if (quantityPerPosUnit) {
-    return formatRecipeNumber(quantityPerPosUnit * packageContent.quantity);
-  }
-
-  return "";
+  const previousPackage = deductionPackage(toPositiveNumber(recipe?.sourcePackageContentQuantity), recipe?.sourcePackageContentUnit ?? null);
+  return sourceQuantity && normalizeContentUnit(recipe?.sourceUnit) === packageContent.unit
+    && previousPackage?.unit === packageContent.unit && previousPackage.quantity === packageContent.quantity
+    ? String(sourceQuantity) : "";
 }
 
 function hasDirectSourceFields(mapping?: CatalogMapping | null) {
@@ -1141,33 +1136,62 @@ function DirectQuantityControls({
 
 function RecipeQuantityControls({
   inventoryItem,
+  mapping,
   recipe,
   text,
+  staleMessage,
 }: {
   inventoryItem?: InventoryItem | null;
+  mapping: CatalogMapping;
   recipe?: RecipeRow;
   text: (typeof mappingPageText)[AppLanguage];
+  staleMessage: string;
 }) {
-  const packageContent = recipe && recipe.sourceQuantity == null ? null : deductionPackage(
-    toPositiveNumber(inventoryItem?.package_content_quantity), inventoryItem?.package_content_unit ?? null,
+  const currentPackage = deductionPackage(
+    toPositiveNumber(inventoryItem?.package_content_quantity), inventoryItem?.package_content_unit ?? null
   );
-  const inventoryUnit = inventoryItem?.unit || text.recipeUnitFallback;
+  const [draft] = useState(() => {
+    const existing = recipe ?? mapping.recipes.find((row) => row.inventoryItemId === inventoryItem?.id);
+    const unit = inventoryItem?.unit || "";
+    const pack = (recipe ? recipe.sourceQuantity != null : !metricOf(unit)) ? currentPackage : null;
+    return {
+      expectedMapping: mappingExpectation(mapping),
+      expectedRecipeId: existing?.id ?? null,
+      expectedVersion: existing?.version ?? null,
+      expectedInventory: inventoryItem ? {
+        id: inventoryItem.id, unit, packageQuantity: pack?.quantity ?? null, packageUnit: pack?.unit ?? null,
+      } : null,
+      pack,
+    };
+  });
+  const packageContent = draft.pack;
+  const inventoryUnit = draft.expectedInventory?.unit || text.recipeUnitFallback;
+  const stale = Boolean(draft.expectedInventory && (draft.expectedInventory.id !== inventoryItem?.id
+    || managedUnitKey(draft.expectedInventory.unit) !== managedUnitKey(inventoryItem?.unit ?? "")
+    || (packageContent && (packageContent.quantity !== currentPackage?.quantity || packageContent.unit !== currentPackage.unit))));
   const [sourceQuantity, setSourceQuantity] = useState(() =>
     packageContent ? getRecipeSourceInitialValue(recipe, packageContent) : ""
   );
   const [directQuantity, setDirectQuantity] = useState(() =>
-    formatRecipeNumber(recipe?.quantityPerPosUnit ?? 1)
+    recipe?.sourceQuantity != null && !packageContent ? "" : formatRecipeNumber(recipe?.quantityPerPosUnit ?? 1)
   );
+  const [needsReview] = useState(() => recipe?.sourceQuantity != null && !sourceQuantity);
+  const draftFields = <>
+    <input name="recipeDraft" type="hidden" value={JSON.stringify(draft)} />
+    {stale ? <input name="recipeDraftStale" type="hidden" value="1" /> : null}
+    {stale || needsReview ? <span className={styles.recipeQuantityHint}>{staleMessage}</span> : null}
+  </>;
 
   if (!packageContent) {
     return (
       <label className={styles.recipeQuantityField}>
+        {draftFields}
         <span>{text.recipeQuantityLabel}</span>
         <div className={styles.recipeQuantityInputRow}>
           <input
             name="quantityPerPosUnit"
             type="number"
-            min="0.0001"
+            min="0"
             step="any"
             value={directQuantity}
             onChange={(event) => setDirectQuantity(event.target.value)}
@@ -1187,11 +1211,7 @@ function RecipeQuantityControls({
     );
   }
 
-  const parsedSourceQuantity = Number(sourceQuantity);
-  const quantityPerPosUnit =
-    Number.isFinite(parsedSourceQuantity) && parsedSourceQuantity > 0
-      ? normalizeRecipeQuantity(parsedSourceQuantity / packageContent.quantity)
-      : null;
+  const quantityPerPosUnit = recipeQuantity(sourceQuantity, packageContent.quantity);
   const conversionText =
     quantityPerPosUnit === null
       ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit}`
@@ -1199,12 +1219,13 @@ function RecipeQuantityControls({
 
   return (
     <label className={styles.recipeQuantityField}>
+      {draftFields}
       <span>{text.recipeUsageLabel}</span>
       <div className={styles.recipeQuantityInputRow}>
         <input
           name="sourceQuantity"
           type="number"
-          min="0.0001"
+          min="0"
           step="any"
           value={sourceQuantity}
           onChange={(event) => setSourceQuantity(event.target.value)}
@@ -1561,7 +1582,7 @@ function InventoryCombobox({
   );
 }
 
-async function getJson(response: Response, conflictMessage?: string) {
+async function getJson(response: Response, conflictMessage?: string, quantityMessage?: string) {
   const payload = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
@@ -1571,6 +1592,7 @@ async function getJson(response: Response, conflictMessage?: string) {
 
   if (!response.ok || !payload.ok) {
     if (response.status === 409 && conflictMessage && payload.code === "POS_DEDUCTION_CONFLICT") throw new Error(conflictMessage);
+    if (quantityMessage && payload.code === "POS_RECIPE_QUANTITY_RANGE") throw new Error(quantityMessage);
     throw new Error(payload.error || payload.message || `HTTP ${response.status}`);
   }
 
@@ -2301,9 +2323,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
     const inventoryItemId = Number(form.get("inventoryItemId"));
-    const quantityPerPosUnit = Number(form.get("quantityPerPosUnit"));
+    const quantityPerPosUnit = recipeQuantity(form.get("quantityPerPosUnit"));
     const recipeQuantityMode = form.get("recipeQuantityMode");
-    const sourceQuantity = Number(form.get("sourceQuantity"));
+    const sourceQuantity = String(form.get("sourceQuantity") || "");
     const sourceUnit = String(form.get("sourceUnit") || "").trim();
     const sourcePackageContentQuantity = Number(
       form.get("sourcePackageContentQuantity")
@@ -2322,18 +2344,21 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     }
 
     const isAutoQuantityMode = recipeQuantityMode === "auto";
-    if (
-      !Number.isFinite(quantityPerPosUnit) ||
-      quantityPerPosUnit <= 0
-    ) {
-      setError(pageText.recipeQuantityLabel);
+    const draft = JSON.parse(String(form.get("recipeDraft") || "null"));
+    if (form.has("recipeDraftStale") || !draft?.expectedInventory || draft.expectedMapping.id !== mappingId
+      || (!recipeId && draft.expectedInventory.id !== inventoryItemId)
+      || (recipeId && draft.expectedRecipeId !== recipeId)) {
+      setError(menuDeductionText[lang].staleRecipeBasis);
+      return;
+    }
+    if (quantityPerPosUnit === null) {
+      setError(menuDeductionText[lang].quantityRange);
       return;
     }
 
     if (isAutoQuantityMode) {
       if (
-        !Number.isFinite(sourceQuantity) ||
-        sourceQuantity <= 0 ||
+        !toPositiveNumber(sourceQuantity) ||
         !Number.isFinite(sourcePackageContentQuantity) ||
         sourcePackageContentQuantity <= 0 ||
         sourceUnit !== sourcePackageContentUnit ||
@@ -2344,10 +2369,6 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       }
     }
 
-    const currentMapping = items.flatMap((item) => [item.mapping, ...(item.options ?? []).map((option) => option.mapping)])
-      .find((mapping) => mapping?.id === mappingId);
-    if (!currentMapping) return setError(menuDeductionText[lang].stale);
-    const existingRecipe = currentMapping?.recipes.find((row) => recipeId ? row.id === recipeId : row.inventoryItemId === inventoryItemId);
     setRecipeSavingKey(savingKey);
     setError("");
     setNotice("");
@@ -2361,9 +2382,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             actorUsername,
-            expectedMapping: mappingExpectation(currentMapping),
-            expectedRecipeId: existingRecipe?.id ?? null,
-            expectedVersion: existingRecipe?.version ?? null,
+            expectedMapping: draft.expectedMapping,
+            expectedRecipeId: draft.expectedRecipeId,
+            expectedVersion: draft.expectedVersion,
+            expectedInventory: draft.expectedInventory,
             ...(recipeId ? {} : { inventoryItemId }),
             quantityPerPosUnit,
             sourceQuantity: isAutoQuantityMode ? sourceQuantity : null,
@@ -2378,7 +2400,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           }),
         }
       );
-      const payload = (await getJson(response, menuDeductionText[lang].stale)) as {
+      const payload = (await getJson(response, menuDeductionText[lang].staleRecipeBasis, menuDeductionText[lang].quantityRange)) as {
         recipe?: Record<string, unknown>;
         recipes?: Array<Partial<RecipeRow> & Record<string, unknown>>;
         mappingVersion?: number;
@@ -2673,8 +2695,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           <div className={styles.recipeRows}>
             {mapping.recipes.map((recipe) => {
               const recipeInventory =
-                recipe.inventoryItem ||
-                inventoryById.get(recipe.inventoryItemId);
+                inventoryById.get(recipe.inventoryItemId) ?? recipe.inventoryItem;
               const recipeSaving =
                 recipeSavingKey === `recipe-${recipe.id}`;
 
@@ -2698,8 +2719,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                   </div>
                   <RecipeQuantityControls
                     inventoryItem={recipeInventory}
+                    mapping={mapping}
                     recipe={recipe}
                     text={pageText}
+                    staleMessage={menuDeductionText[lang].staleRecipeBasis}
                   />
                   <label className={styles.checkboxField}>
                     <input
@@ -2765,7 +2788,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           <RecipeQuantityControls
             key={`new-${mapping.id}-${selectedRecipeInventory?.id ?? "none"}`}
             inventoryItem={selectedRecipeInventory}
+            mapping={mapping}
             text={pageText}
+            staleMessage={menuDeductionText[lang].staleRecipeBasis}
           />
           <button
             type="submit"
@@ -3754,8 +3779,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                                 recipe.quantityPerPosUnit
                               );
                               const inventoryItem =
-                                recipe.inventoryItem ||
-                                inventoryById.get(recipe.inventoryItemId);
+                                inventoryById.get(recipe.inventoryItemId) ?? recipe.inventoryItem;
                               return (
                                 !inventoryItem ||
                                 !Number.isFinite(quantityPerPosUnit) ||
@@ -3825,8 +3849,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                                   </div>
                                   <RecipeQuantityControls
                                     inventoryItem={recipeInventory}
+                                    mapping={item.mapping!}
                                     recipe={recipe}
                                     text={pageText}
+                                    staleMessage={menuDeductionText[lang].staleRecipeBasis}
                                   />
                                   <label className={styles.checkboxField}>
                                     <input
@@ -3914,7 +3940,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                                 recipeInventorySelections[item.mapping.id]
                               )
                             )}
+                            mapping={item.mapping}
                             text={pageText}
+                            staleMessage={menuDeductionText[lang].staleRecipeBasis}
                           />
                           <button
                             type="submit"

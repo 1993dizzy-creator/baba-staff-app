@@ -17,8 +17,9 @@ const BASE = `
   create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
     quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz,
     source_package_content_quantity numeric, source_package_content_unit text, mapping_version integer default 1, pos_item_code text, pos_product_code_snapshot text);
-  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, source_quantity numeric, source_unit text, is_active boolean not null default true,
-    source_package_content_quantity numeric, source_package_content_unit text, is_required boolean default true, version integer default 1);
+  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric(12,4) not null check (quantity_per_pos_unit > 0),
+    source_quantity numeric check (source_quantity > 0), source_unit text, is_active boolean not null default true,
+    source_package_content_quantity numeric check (source_package_content_quantity > 0), source_package_content_unit text, is_required boolean default true, version integer default 1);
   create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
   create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',

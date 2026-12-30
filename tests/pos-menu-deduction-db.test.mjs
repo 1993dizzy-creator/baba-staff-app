@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test, { before, after } from 'node:test';
 import { MIGRATION, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
 import { createMenuDeduction, compareDeductionLine } from '../lib/pos/menu-deduction.ts';
+import { recipeQuantity } from '../lib/pos/recipe-quantity.ts';
 
 const CLOSE = readFileSync('supabase/migrations/20261230070154_pos_save_menu_deduction.sql', 'utf8');
 const line = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
@@ -42,8 +43,11 @@ const direct = (change, actorId = 1, id = randomUUID(), client) => {
 const audit = async (productId) => (await admin.query('select * from pos_menu_deduction_changes where pos_product_id=$1 order by saved_at', [productId])).rows;
 const expectation = (mapping) => ({ id:mapping.id, version:mapping.version, productId:mapping.productId, targetType:mapping.targetType, optionId:mapping.optionId });
 async function advanced(method, parent, row, values = {}, expectedMapping = expectation(parent)) {
+  const inventoryId = values.inventoryItemId ?? row?.inventoryItemId;
+  const inventory = inventoryId && (await admin.query(`select id, unit, package_content_quantity::float8 as "packageQuantity",
+    package_content_unit as "packageUnit" from inventory where id=$1`, [inventoryId])).rows[0];
   const req = new Request('http://local/legacy', { method, body:JSON.stringify({ expectedMapping,
-    expectedVersion:row?.version ?? null, expectedRecipeId:row?.id ?? null, ...values }) });
+    expectedVersion:row?.version ?? null, expectedRecipeId:row?.id ?? null, expectedInventory:inventory, ...values }) });
   const args = { params:Promise.resolve({ id:String(parent.id), recipeId: String(row?.id) }) };
   return body(await (method === 'POST' ? fixture.legacyRecipesRoute.POST(req,args) : fixture.legacyRecipeRoute[method](req,args)));
 }
@@ -90,10 +94,12 @@ test('migration absent is fail-closed and installation grants no browser or dire
     has_function_privilege(r,'public.pos_save_menu_deduction_v1(bigint,uuid,jsonb)','execute') write_rpc,
     has_function_privilege(r,'public.pos_menu_deduction_snapshot_v1(bigint,text)','execute') read_rpc,
     has_function_privilege(r,'public.pos_admin_mutate_mapping_recipe_v1(bigint,bigint,bigint,text,jsonb)','execute') legacy_rpc,
+    has_function_privilege(r,'public.pos_recipe_quantity_round_v1(numeric,numeric)','execute') round_rpc,
+    has_function_privilege(r,'public.pos_menu_deduction_unit_key_v1(text)','execute') unit_rpc,
     has_table_privilege(r,'public.pos_menu_deduction_changes','insert') journal_write
     from unnest(array['anon','authenticated','service_role']) r`)).rows;
   assert.ok(grants.every(row => row.write_rpc === (row.r === 'service_role') && row.read_rpc === row.write_rpc
-    && row.legacy_rpc === row.write_rpc && !row.journal_write));
+    && row.legacy_rpc === row.write_rpc && !row.journal_write && !row.round_rpc && !row.unit_rpc));
 });
 
 test('explicit create converts ml and g, writes only target, and replays an exact historical result', async () => {
@@ -107,7 +113,7 @@ test('explicit create converts ml and g, writes only target, and replays an exac
   assert.equal(first.http,200,JSON.stringify(first));
   assert.equal(first.result.changed,true);
   assert.deepEqual(first.result.records[0].rows.map(r => [r.inventoryItemId,r.quantity,r.sourceQuantity,r.required]),
-    [[1,0.064286,45,true],[2,0.1,null,true]]);
+    [[1,0.0643,45,true],[2,0.1,null,true]]);
   const update = await prepare(seed);
   assert.equal((await save(update)).result.changed,false);
   const remove = { ...update, selected:[2], excludeRowIds:[update.before[0].rows[0].id] };
@@ -270,7 +276,7 @@ test('FIX-02 A preserves equivalent package bases, versions metadata-only change
   assert.equal(result.http,200,JSON.stringify(result));
   const first = await profile();
   assert.deepEqual(first.rows.map(row=>[row.quantity,row.sourceQuantity,row.sourceUnit,row.sourcePackageQuantity,row.sourcePackageUnit,row.managedUnitSnapshot]), [
-    [0.064286,45,'ml',700,'ml','chai'],[0.5,110,'g',220,'g','gói'],
+    [0.0643,45,'ml',700,'ml','chai'],[0.5,110,'g',220,'g','gói'],
   ]);
   await saveCost(1,[line(1,0.045,'L'),line(4,0.11,'kg')]);
   result = await save(await prepare(seed));
@@ -340,8 +346,115 @@ test('FIX-02 A rejects cross-dimension conversion and records metric-managed use
   assert.equal((await save(await prepare(seed))).code,'POS_DEDUCTION_ITEM_CHANGED');
   assert.equal((await read(seed.productId)).records[0].rows[0].version,managed.version);
   const bottle = { id:1,unit:'Chai',isActive:true,contentQuantity:0.7,contentUnit:'L' };
-  assert.equal(compareDeductionLine({ inventoryItemId:1,quantity:0.064286,sourceQuantity:45,sourceUnit:'ml',
+  assert.equal(compareDeductionLine({ inventoryItemId:1,quantity:0.0643,sourceQuantity:45,sourceUnit:'ml',
     sourcePackageQuantity:700,sourcePackageUnit:'ml',managedUnitSnapshot:'chai' },line(1,0.045,'L'),bottle),'unchanged');
+});
+
+test('FIX-03 PostgreSQL storage boundaries match the UI and reject zero and overflow atomically', async () => {
+  const metadata = (await admin.query(`select format_type(atttypid, atttypmod) as type from pg_attribute
+    where attrelid='pos_item_mapping_recipes'::regclass and attname='quantity_per_pos_unit'`)).rows[0];
+  assert.equal(metadata.type, 'numeric(12,4)');
+  for (const [source, pack, expected] of [
+    ['45',700,0.0643], ['0.0349',700,null], ['0.035',700,0.0001],
+    ['1.00005',1,1.0001], ['1.000049999999999999999',1,1],
+    ['99999999.99994999999',1,99999999.9999], ['99999999.99995',1,null],
+  ]) {
+    assert.equal(recipeQuantity(source,pack),expected);
+    const pg = Number((await admin.query('select pos_recipe_quantity_round_v1($1,$2) as qty',[source,pack])).rows[0].qty);
+    assert.equal(pg > 0 && pg <= 99999999.9999 ? pg : null,expected);
+  }
+  const valid = await product({ lines:[line(1,0.035,'ml')] });
+  const saved = (await save(await prepare(valid))).result.records[0];
+  assert.deepEqual([saved.rows[0].quantity,saved.rows[0].sourceQuantity],[0.0001,0.035]);
+  assert.equal((await save(await prepare(valid))).result.changed,false);
+  const historic = await product({ mapping:'recipe', lines:[line(1,45,'ml')] });
+  await admin.query(`insert into pos_item_mapping_recipes(mapping_id,inventory_item_id,quantity_per_pos_unit,source_quantity,
+    source_unit,source_package_content_quantity,source_package_content_unit) values($1,1,0.0643,45,'ml',700,'ml')`, [historic.mappingId]);
+  const historicBefore = (await read(historic.productId)).records;
+  const historicSave = await save(await prepare(historic));
+  assert.equal(historicSave.result.changed,false);
+  assert.deepEqual(historicSave.result.records,historicBefore,'no historical unit snapshot is inferred on a no-op');
+  for (const [quantity,unit,id] of [[0.02,'ml',1],[100000000,'Kg',2]]) {
+    const invalid = await product({ lines:[line(id,quantity,unit)] });
+    const before = await fixture.snapshot();
+    const answer = await save(await prepare(invalid));
+    assert.deepEqual([answer.http,answer.code],[422,'POS_RECIPE_QUANTITY_RANGE']);
+    assert.deepEqual(await fixture.snapshot(),before);
+    assert.deepEqual(await audit(invalid.productId),[]);
+  }
+
+  const direct = await product({ mapping:'recipe' });
+  const empty = (await read(direct.productId)).records[0];
+  const added = await advanced('POST',empty,null,{ inventoryItemId:2, quantityPerPosUnit:'99999999.9999' });
+  assert.equal(added.http,201);
+  const parent = (await read(direct.productId)).records[0], row = parent.rows[0];
+  assert.equal(row.quantity,99999999.9999);
+  assert.equal((await advanced('PATCH',parent,row,{ quantityPerPosUnit:'99999999.99994999' })).mappingVersion,parent.version);
+  for (const value of ['99999999.99995','0.000049999999']) {
+    const invalid = await advanced('PATCH',parent,row,{ quantityPerPosUnit:value });
+    assert.deepEqual([invalid.http,invalid.code],[422,'POS_RECIPE_QUANTITY_RANGE']);
+  }
+  assert.deepEqual((await read(direct.productId)).records[0],parent);
+});
+
+test('FIX-03 advanced API locks the draft inventory basis for edit, add and restore', async () => {
+  const seed = await product();
+  const parent = (await save(await prepare(seed))).result.records[0];
+  const [bottle, flour] = parent.rows;
+  const basis = (id, unit, packageQuantity = null, packageUnit = null) => ({ id,unit,packageQuantity,packageUnit });
+  const expectConflict = async (write) => {
+    const before = await fixture.snapshot(), journal = await audit(seed.productId);
+    const response = await write();
+    assert.deepEqual([response.http,response.code],[409,'POS_DEDUCTION_CONFLICT']);
+    assert.deepEqual(await fixture.snapshot(),before);
+    assert.deepEqual(await audit(seed.productId),journal);
+  };
+  await expectConflict(() => advanced('PATCH',parent,flour,{ quantityPerPosUnit:0.05, expectedInventory:null }));
+  await expectConflict(() => advanced('PATCH',parent,flour,{ quantityPerPosUnit:0.05, expectedInventory:basis(3,'Kg') }));
+  await expectConflict(() => advanced('PATCH',parent,flour,{ quantityPerPosUnit:0.05, expectedRecipeId:bottle.id }));
+  await admin.query("update inventory set unit='g' where id=2");
+  try {
+    await expectConflict(() => advanced('PATCH',parent,flour,{ quantityPerPosUnit:0.05, expectedInventory:basis(2,'Kg') }));
+    const fresh = await advanced('PATCH',parent,flour,{ quantityPerPosUnit:50, expectedInventory:basis(2,' GR ') });
+    assert.equal(fresh.http,200,JSON.stringify(fresh));
+    assert.deepEqual([Number(fresh.recipe.quantity_per_pos_unit),fresh.recipe.managed_unit_snapshot],[50,'g']);
+  } finally { await admin.query("update inventory set unit='Kg' where id=2"); }
+
+  const current = (await read(seed.productId)).records[0];
+  const bottleDraft = basis(1,'Chai',0.7,'Lit');
+  const packed = (quantity,pack,expectedInventory) => ({ quantityPerPosUnit:quantity, sourceQuantity:'45',
+    sourceUnit:'ml', sourcePackageContentQuantity:pack, sourcePackageContentUnit:'ml',expectedInventory });
+  assert.equal((await advanced('PATCH',current,bottle,packed(0.0643,700,bottleDraft))).mappingVersion,current.version);
+  const lock = await cluster.connect(null);
+  try {
+    await lock.query('begin');
+    await lock.query('update inventory set package_content_quantity=750 where id=1');
+    await expectConflict(() => advanced('PATCH',current,bottle,packed(0.0643,700,bottleDraft)));
+    await lock.query('commit');
+  } finally { await lock.end(); }
+  try {
+    await expectConflict(() => advanced('PATCH',current,bottle,packed(0.06,750,bottleDraft)));
+    await expectConflict(() => advanced('PATCH',current,bottle,packed(0.06,750,basis(1,'Chai'))));
+    const disabled = await advanced('DELETE',current,bottle,{ expectedInventory:null });
+    assert.equal(disabled.http,200,'disable still works with a stale package');
+    const inactive = (await read(seed.productId)).records[0];
+    await expectConflict(() => advanced('PATCH',inactive,inactive.rows[0],{ isActive:true,expectedInventory:bottleDraft }));
+    await expectConflict(() => advanced('POST',inactive,inactive.rows[0],{
+      inventoryItemId:1,...packed(0.06,750,bottleDraft),
+    }));
+    await admin.query("update inventory set unit='Box' where id=1");
+    await expectConflict(() => advanced('POST',inactive,inactive.rows[0],{
+      inventoryItemId:1,...packed(0.06,750,basis(1,'Chai',750,'ml')),
+    }));
+    const restored = await advanced('POST',inactive,inactive.rows[0],{
+      inventoryItemId:1,...packed(0.06,750,basis(1,'Box',750,'ml')),
+    });
+    assert.equal(restored.http,200,JSON.stringify(restored));
+    assert.deepEqual([restored.recipe.managed_unit_snapshot,Number(restored.recipe.source_package_content_quantity)],['box',750]);
+    const refreshed = (await read(seed.productId)).records[0];
+    await expectConflict(() => advanced('POST',refreshed,null,{ inventoryItemId:3,quantityPerPosUnit:0.2,expectedInventory:null }));
+    assert.equal((await advanced('POST',refreshed,null,{ inventoryItemId:3,quantityPerPosUnit:0.2,expectedInventory:basis(3,'kg') })).http,201);
+  } finally { await admin.query("update inventory set unit='Chai',package_content_quantity=700 where id=1"); }
 });
 
 test('FIX-02 B rejects stale parent or child across both editors and each advanced write', async () => {

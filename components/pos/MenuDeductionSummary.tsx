@@ -1,5 +1,5 @@
-import { compareDeductionLine, type DeductionStatus, type MenuDeduction } from "@/lib/pos/menu-deduction";
-import { toManagedQuantity, type CostInventoryItem, type CostLineInput } from "@/lib/pos/menu-cost";
+import { compareDeductionLine, deductionRecipeQuantity, managedUnitKey, type DeductionStatus, type MenuDeduction } from "@/lib/pos/menu-deduction";
+import type { CostInventoryItem, CostLineInput } from "@/lib/pos/menu-cost";
 import type { menuDeductionText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
@@ -80,13 +80,14 @@ export default function MenuDeductionSummary({
               <li key={index}>{text.previous} · {text.version} {mapping.version ?? text.empty} · {mapping.archived ? text.archived : mapping.active === false ? text.inactive : text.active}</li>
             ))}
             {comparison.map(({ id, rows, next, item, result }) => {
-              const managed = next && item ? toManagedQuantity(next.quantity, next.unit, item) : null;
+              const managed = next && item ? deductionRecipeQuantity(next.quantity, next.unit, item) : null;
               return (
                 <li key={id} data-deduction-diff={editable ? result : undefined}>
                   <strong>{nameOf(id, item)}</strong>
                   {rows.map(({ line, mapping }, index) => (
                     <div key={index}>
-                      {text.previous} · {amount(line.quantity)} {item?.unit ?? ""}
+                      {text.previous} · {amount(line.quantity)} {line.managedUnitSnapshot && line.managedUnitSnapshot !== managedUnitKey(item?.unit ?? "")
+                        ? line.managedUnitSnapshot : item?.unit ?? ""}
                       {line.sourceQuantity != null ? ` (${amount(line.sourceQuantity)} ${line.sourceUnit ?? ""})` : ""}
                       {line.sourcePackageQuantity != null ? ` · ${text.package} ${amount(line.sourcePackageQuantity)} ${line.sourcePackageUnit ?? ""}` : ""}
                       {line.required != null ? ` · ${line.required ? text.required : text.optional}` : ""}
@@ -96,7 +97,7 @@ export default function MenuDeductionSummary({
                   ))}
                   {editable ? <div>
                     {text.proposed} · {next ? `${Number.isFinite(next.quantity) ? amount(next.quantity) : text.empty} ${next.unit}` : text.empty}
-                    {managed !== null && next?.unit !== item?.unit ? ` (= ${amount(managed)} ${item?.unit})` : ""}
+                    {managed !== null && (next?.unit !== item?.unit || next?.quantity !== managed) ? ` (= ${amount(managed)} ${item?.unit})` : ""}
                     {item?.contentQuantity != null ? ` · ${text.package} ${amount(item.contentQuantity)} ${item.contentUnit ?? ""}` : ""}
                     {result !== "unchanged" ? <div className={styles.issue}>{text.compare[result]}</div> : null}
                   </div> : null}

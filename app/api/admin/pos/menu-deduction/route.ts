@@ -16,6 +16,7 @@ const codes: Record<string, number> = {
   POS_DEDUCTION_INVALID: 400, POS_DEDUCTION_SPECIAL: 422, POS_DEDUCTION_ITEM_CHANGED: 422,
   POS_DEDUCTION_FORBIDDEN: 403, POS_DEDUCTION_CONFLICT: 409, POS_DEDUCTION_REQUEST_CONFLICT: 409,
   POS_DEDUCTION_UNAVAILABLE: 503,
+  POS_RECIPE_QUANTITY_RANGE: 422,
 };
 const fail = (code: string, status: number) => NextResponse.json({ ok: false, code }, { status });
 const respond = (data: object) => NextResponse.json({ ok: true, ...data }, { headers: { "Cache-Control": "no-store" } });

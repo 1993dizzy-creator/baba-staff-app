@@ -13,7 +13,7 @@ import {
 } from "@/lib/pos/menu-cost";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
-import { compareDeductionLine, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
+import { compareDeductionLine, deductionRecipeQuantity, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
 import { menuDeductionText, type MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
@@ -131,12 +131,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const invalidSelection = evaluated.lines.some((line) => selected.includes(line.inventoryItemId)
     && (!line.item?.isActive || (line.issue !== null && line.issue !== "missing_price")
       || compareDeductionLine(snapshot.active.find((row) => row.inventoryItemId === line.inventoryItemId), line, line.item) === "invalid"));
+  const quantityOutOfRange = evaluated.lines.some((line) => selected.includes(line.inventoryItemId) && line.item?.isActive
+    && line.managedQuantity !== null && deductionRecipeQuantity(line.quantity, line.unit, line.item) === null);
   const disabledDeduction = !canUseDeduction ? deductionText.advancedOnly
     : deductionStatus === "unknown" || staleDeduction ? deductionText.stale
     : !base || base.kind !== "recipe" || !base.lines.length || dirty || needsResave || superseded ? deductionText.notSaved
     : deductionRead === null ? deductionText.checkState
     : deductionRead === "missing" ? deductionText.unavailable
     : !selected.length ? deductionText.emptySelection
+    : quantityOutOfRange ? deductionText.quantityRange
     : invalidSelection || excluded.some((line) => !line.id) || snapshot.lines.some((line) => line.active === false && selected.includes(line.inventoryItemId))
       ? deductionText.rejected : null;
   const deductionChange = !disabledDeduction && Array.isArray(deductionRead) && base ? {
@@ -262,7 +265,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           setConfirmedChange(null);
           setDeductionRead(body.code === "POS_DEDUCTION_UNAVAILABLE" ? "missing" : "failed");
           return setMessage({ kind: "error", reload: true, text: response.status === 409 ? deductionText.stale
-            : body.code === "POS_DEDUCTION_UNAVAILABLE" ? deductionText.unavailable : deductionText.rejected });
+            : body.code === "POS_DEDUCTION_UNAVAILABLE" ? deductionText.unavailable
+            : body.code === "POS_RECIPE_QUANTITY_RANGE" ? deductionText.quantityRange : deductionText.rejected });
         }
         result = body.result;
       } catch {
