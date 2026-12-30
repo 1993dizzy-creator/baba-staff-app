@@ -6,6 +6,9 @@ import {
   getPositiveNumber,
   getRecipeMapping,
   isMappingWriteConflict,
+  matchesLegacyMappingExpectation,
+  mappingRecipeConflict,
+  mutateMappingRecipe,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
 
@@ -20,8 +23,7 @@ type JsonObject = Record<string, unknown>;
 async function getAuthorizedRecipe(params: {
   mappingIdValue: string;
   recipeIdValue: string;
-}) {
-  const auth = await getMappingAdminActor();
+}, auth: Awaited<ReturnType<typeof getMappingAdminActor>>) {
   if (!auth.ok) {
     return {
       response: NextResponse.json(
@@ -82,7 +84,23 @@ async function getAuthorizedRecipe(params: {
     };
   }
 
-  return { actor, mappingId, recipe };
+  return { actor, mappingId, recipe, mapping };
+}
+
+async function prepareRecipeWrite(id: string, recipeId: string, action: "edit" | "disable" | "delete", body: JsonObject) {
+  const auth = await getMappingAdminActor();
+  if (!auth.ok) return { response: NextResponse.json({ ok: false, error: auth.code, code: auth.code }, { status: auth.status }) };
+  const parent = getPositiveInteger(id), child = getPositiveInteger(recipeId);
+  if (!parent || !child) {
+    return { response: NextResponse.json({ ok: false, error: "Invalid mapping or recipe id." }, { status: 400 }) };
+  }
+  const guarded = await mutateMappingRecipe(auth.actor.id, parent, child, action, body);
+  if (guarded?.response) return { response: guarded.response };
+  if (guarded?.result) return { response: NextResponse.json({ ok: true, ...guarded.result }) };
+  const legacy = await getAuthorizedRecipe({ mappingIdValue: id, recipeIdValue: recipeId }, auth);
+  if ("response" in legacy) return legacy;
+  if (!matchesLegacyMappingExpectation(body.expectedMapping, legacy.mapping)) return { response: mappingRecipeConflict() };
+  return legacy;
 }
 
 function hasOwn(body: JsonObject, key: string) {
@@ -138,12 +156,9 @@ export async function PATCH(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const authorization = await getAuthorizedRecipe({
-      mappingIdValue: id,
-      recipeIdValue: recipeId,
-    });
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const authorization = await prepareRecipeWrite(id, recipeId, "edit", body);
+    if ("response" in authorization) return authorization.response;
     if (body.expectedVersion !== Number(authorization.recipe.version ?? 1)) {
       return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     }
@@ -271,12 +286,9 @@ export async function DELETE(
 ) {
   try {
     const { id, recipeId } = await context.params;
-    const authorization = await getAuthorizedRecipe({
-      mappingIdValue: id,
-      recipeIdValue: recipeId,
-    });
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const authorization = await prepareRecipeWrite(id, recipeId, body.hardDelete === true ? "delete" : "disable", body);
+    if ("response" in authorization) return authorization.response;
     const currentVersion = Number(authorization.recipe.version ?? 1);
     if (body.expectedVersion !== currentVersion) {
       return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });

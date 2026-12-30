@@ -1,19 +1,40 @@
-import { toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostData } from "./menu-cost.ts";
+import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostData } from "./menu-cost.ts";
 
 export const DEDUCTION_STATUSES = ["unlinked", "recipe", "direct", "keg", "combo", "option", "ignored", "manual", "review", "unknown"] as const;
 export type DeductionStatus = typeof DEDUCTION_STATUSES[number];
 const keyOf = (productId: number, optionId: string | null) => JSON.stringify([productId, optionId]);
 const positive = (value: number | null): value is number => value !== null && Number.isFinite(value) && value > 0;
 const sameQuantity = (a: number, b: number) => Math.abs(a - b) <= 0.0000005;
+const unitKey = (value: string) => value.normalize("NFC").trim().toLowerCase();
+const metricUnit = (metric: NonNullable<ReturnType<typeof metricOf>>) => metric.kind === "mass" ? "g" : "ml";
 
-function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined) {
+export function deductionPackage(quantity: number | null, unit: string | null) {
+  const metric = metricOf(unit);
+  if (!positive(quantity) || !metric || !Number.isFinite(quantity * metric.base)) return null;
+  return { quantity: quantity * metric.base, unit: metricUnit(metric) };
+}
+
+function managedUnitKey(unit: string) {
+  const metric = metricOf(unit);
+  if (!metric) return unitKey(unit);
+  if (metric.base === 1) return metricUnit(metric);
+  return metric.kind === "mass" ? "kg" : "l";
+}
+
+function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, requirePackage = true) {
   if (!item?.isActive || !item.unit || !positive(line.quantity)) return false;
-  if (line.sourcePackageQuantity != null || line.sourcePackageUnit != null) {
+  if (line.managedUnitSnapshot != null && line.managedUnitSnapshot !== managedUnitKey(item.unit)) return false;
+  if (line.sourceQuantity == null && !line.sourceUnit && line.sourcePackageQuantity == null && !line.sourcePackageUnit) return true;
+  if (!positive(line.sourceQuantity) || !line.sourceUnit) return false;
+  if (requirePackage) {
+    const pack = deductionPackage(item.contentQuantity, item.contentUnit);
+    if (!pack || line.sourcePackageQuantity !== pack.quantity
+      || !line.sourcePackageUnit || unitKey(line.sourcePackageUnit) !== pack.unit
+      || unitKey(line.sourceUnit) !== pack.unit) return false;
+  } else if (line.sourcePackageQuantity != null || line.sourcePackageUnit != null) {
     if (line.sourcePackageQuantity !== item.contentQuantity
       || line.sourcePackageUnit?.trim().toLowerCase() !== item.contentUnit?.trim().toLowerCase()) return false;
   }
-  if (line.sourceQuantity == null && !line.sourceUnit) return true;
-  if (!positive(line.sourceQuantity) || !line.sourceUnit) return false;
   const quantity = toManagedQuantity(line.sourceQuantity, line.sourceUnit, item);
   return quantity !== null && sameQuantity(quantity, line.quantity);
 }
@@ -30,14 +51,17 @@ export function createMenuDeduction(data: MenuCostData) {
   const items = new Map(data.inventory.map((item) => [item.id, item]));
   const menus = new Map(data.menus.map((menu) => [menu.id, menu]));
   const staleOptions = new Set<number>();
+  const unmatchedOptionRecords = new Set<number>();
   const codes = new Set(data.deductionLegacyCodes);
   for (const mapping of data.mappings) {
     const key = keyOf(mapping.productId, mapping.optionId);
     const rows = mappings.get(key) ?? [];
     rows.push(mapping);
     mappings.set(key, rows);
-    if (!mapping.archived && mapping.optionId !== null
-      && !menus.get(mapping.productId)?.options.some((option) => option.id === mapping.optionId)) staleOptions.add(mapping.productId);
+    if (mapping.optionId !== null && !menus.get(mapping.productId)?.options.some((option) => option.id === mapping.optionId)) {
+      unmatchedOptionRecords.add(mapping.productId);
+      if (!mapping.archived) staleOptions.add(mapping.productId);
+    }
   }
 
   function target(menu: CostMenu, optionId: string | null) {
@@ -65,7 +89,7 @@ export function createMenuDeduction(data: MenuCostData) {
         status = optionId === null && menu.children.length ? "review" : "unlinked";
       } else if (mapping.type === "direct" || mapping.type === "recipe") {
         status = active.length && new Set(ids).size === ids.length
-          && active.every((line) => matchesUnits(line, items.get(line.inventoryItemId))) ? mapping.type : "review";
+          && active.every((line) => matchesUnits(line, items.get(line.inventoryItemId), mapping.type === "recipe")) ? mapping.type : "review";
       } else if (mapping.type === "combo") {
         status = optionId === null && menu.children.length ? "combo" : "review";
       } else {
@@ -98,15 +122,28 @@ export function createMenuDeduction(data: MenuCostData) {
     return options.some((option) => option.active.some((line) => baseItems.has(line.inventoryItemId))) ? "review" : "option";
   }
 
-  return { target, statusFor };
+  function canSaveOption(menu: CostMenu, optionId: string) {
+    if (!menu.code || unmatchedOptionRecords.has(menu.id) || kegs.has(menu.id)
+      || menu.options.some((option) => option.identified === false)) return false;
+    const ids = menu.options.map((option) => option.id);
+    if (!ids.includes(optionId) || new Set(ids).size !== ids.length) return false;
+    return [null, ...ids].every((id) => {
+      const { records, mapping } = target(menu, id);
+      return records.length === 1 && mapping?.active === true && mapping.codeSnapshot === menu.code
+        && (mapping.targetType === undefined || mapping.targetType === (id === null ? "product" : "option"))
+        && mapping.type === (id === optionId ? "recipe" : "ignore");
+    });
+  }
+
+  return { target, statusFor, canSaveOption };
 }
 
 export type MenuDeduction = ReturnType<typeof createMenuDeduction>;
 
 // The list and detail RPC emit the same fields; JSON key order is not a version.
 export const deductionSnapshotKey = (records: DeductionMapping[]) => JSON.stringify(records, [
-  "id", "productId", "optionId", "type", "inventoryItemId", "multiplier", "sourceQuantity", "sourceUnit",
-  "sourcePackageQuantity", "sourcePackageUnit", "active", "archived", "version", "required", "quantity", "codeSnapshot", "rows",
+  "id", "productId", "optionId", "targetType", "type", "inventoryItemId", "multiplier", "sourceQuantity", "sourceUnit",
+  "sourcePackageQuantity", "sourcePackageUnit", "managedUnitSnapshot", "active", "archived", "version", "required", "quantity", "codeSnapshot", "rows",
 ]);
 
 export function compareDeductionLine(
@@ -117,5 +154,9 @@ export function compareDeductionLine(
   const quantity = toManagedQuantity(after.quantity, after.unit, item);
   if (quantity === null || (before && before.active !== false && !matchesUnits(before, item))) return "invalid";
   if (!before || before.active === false) return "newLine";
+  const usesPackage = !metricOf(item.unit) && unitKey(item.unit) !== unitKey(after.unit);
+  const source = usesPackage ? deductionPackage(after.quantity, after.unit) : null;
+  if (usesPackage && !source) return "invalid";
+  if (source ? before.sourceQuantity !== source.quantity || before.sourceUnit !== source.unit : before.sourceQuantity != null) return "changed";
   return sameQuantity(before.quantity, quantity) ? "unchanged" : "changed";
 }

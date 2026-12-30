@@ -1,8 +1,9 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test, { before, after } from 'node:test';
 import { MIGRATION, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
+import { createMenuDeduction, compareDeductionLine } from '../lib/pos/menu-deduction.ts';
 
 const CLOSE = readFileSync('supabase/migrations/20261230070154_pos_save_menu_deduction.sql', 'utf8');
 const line = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
@@ -39,6 +40,13 @@ const direct = (change, actorId = 1, id = randomUUID(), client) => {
   return fixture.rpc(rpcName, { p_actor_id: actorId, p_request_id: id, p_change: payload }, client);
 };
 const audit = async (productId) => (await admin.query('select * from pos_menu_deduction_changes where pos_product_id=$1 order by saved_at', [productId])).rows;
+const expectation = (mapping) => ({ id:mapping.id, version:mapping.version, productId:mapping.productId, targetType:mapping.targetType, optionId:mapping.optionId });
+async function advanced(method, parent, row, values = {}, expectedMapping = expectation(parent)) {
+  const req = new Request('http://local/legacy', { method, body:JSON.stringify({ expectedMapping,
+    expectedVersion:row?.version ?? null, expectedRecipeId:row?.id ?? null, ...values }) });
+  const args = { params:Promise.resolve({ id:String(parent.id), recipeId: String(row?.id) }) };
+  return body(await (method === 'POST' ? fixture.legacyRecipesRoute.POST(req,args) : fixture.legacyRecipeRoute[method](req,args)));
+}
 const safeTables = async () => Object.fromEntries(Object.entries(await fixture.snapshot()).filter(([name]) =>
   !['pos_item_mappings','pos_item_mapping_recipes','users'].includes(name)));
 
@@ -71,13 +79,21 @@ test('migration absent is fail-closed and installation grants no browser or dire
   delete data.mappingId;
   assert.equal((await save({ ...data, before:[], excludeRowIds:[] })).code,'POS_DEDUCTION_UNAVAILABLE');
   assert.equal((await fixture.loader.loadMenuCostData()).storage,'ready');
+  const old = await product({ mapping:'recipe' });
+  const initial = (await admin.query(`insert into pos_item_mapping_recipes(mapping_id,inventory_item_id,quantity_per_pos_unit)
+    values($1,2,0.1) returning id, version`,[old.mappingId])).rows[0];
+  const oldParent = { id:old.mappingId, version:1, productId:old.productId, targetType:'product', optionId:null };
+  assert.equal((await advanced('PATCH',oldParent,initial,{ quantityPerPosUnit:0.15 })).http,200,
+    'the existing advanced editor works before migration');
   await admin.query(CLOSE);
   const grants = (await admin.query(`select r,
     has_function_privilege(r,'public.pos_save_menu_deduction_v1(bigint,uuid,jsonb)','execute') write_rpc,
     has_function_privilege(r,'public.pos_menu_deduction_snapshot_v1(bigint,text)','execute') read_rpc,
+    has_function_privilege(r,'public.pos_admin_mutate_mapping_recipe_v1(bigint,bigint,bigint,text,jsonb)','execute') legacy_rpc,
     has_table_privilege(r,'public.pos_menu_deduction_changes','insert') journal_write
     from unnest(array['anon','authenticated','service_role']) r`)).rows;
-  assert.ok(grants.every(row => row.write_rpc === (row.r === 'service_role') && row.read_rpc === row.write_rpc && !row.journal_write));
+  assert.ok(grants.every(row => row.write_rpc === (row.r === 'service_role') && row.read_rpc === row.write_rpc
+    && row.legacy_rpc === row.write_rpc && !row.journal_write));
 });
 
 test('explicit create converts ml and g, writes only target, and replays an exact historical result', async () => {
@@ -134,11 +150,8 @@ test('legacy parent/child row locks, duplicate insertion and simultaneous reques
   assert.ok(results.some(result => ['40001','55P03'].includes(result.error?.code)));
   const current = await prepare(seed);
   const recipeRow = current.before[0].rows[0];
-  const legacyPatch = async (expectedVersion) => body(await fixture.legacyRecipeRoute.PATCH(
-    new Request('http://local/legacy', { method:'PATCH', body:JSON.stringify({ expectedVersion, quantityPerPosUnit:0.08,
-      sourceQuantity:null, sourceUnit:null, sourcePackageContentQuantity:null, sourcePackageContentUnit:null }) }),
-    { params:Promise.resolve({ id:String(seed.mappingId), recipeId:String(recipeRow.id) }) },
-  ));
+  const legacyPatch = (expectedVersion, parent = current.before[0]) => advanced('PATCH',parent,recipeRow,
+    { expectedVersion, quantityPerPosUnit:0.08,sourceQuantity:null,sourceUnit:null,sourcePackageContentQuantity:null,sourcePackageContentUnit:null });
   assert.equal((await legacyPatch(undefined)).http,409,'an old editor without the displayed version must reload');
   assert.equal((await legacyPatch(0)).http,409);
   const legacy = await cluster.connect(null);
@@ -153,13 +166,13 @@ test('legacy parent/child row locks, duplicate insertion and simultaneous reques
   await legacy.query('begin');
   try {
     await legacy.query('select id from pos_item_mappings where id=$1 for update',[seed.mappingId]);
-    const latestVersion = (await read(seed.productId)).records[0].rows[0].version;
-    assert.equal((await legacyPatch(latestVersion)).http,409);
+    const locked = (await read(seed.productId)).records[0];
+    assert.equal((await legacyPatch(locked.rows[0].version,locked)).http,409);
     await assert.rejects(admin.query(`insert into pos_item_mapping_recipes(mapping_id,inventory_item_id,quantity_per_pos_unit)
       values($1,3,1)`,[seed.mappingId]),{ code:'55P03' });
   } finally { await legacy.query('rollback'); }
-  const latestVersion = (await read(seed.productId)).records[0].rows[0].version;
-  assert.equal((await legacyPatch(latestVersion)).http,200);
+  const latest = (await read(seed.productId)).records[0];
+  assert.equal((await legacyPatch(latest.rows[0].version,latest)).http,200);
   await assert.rejects(admin.query('insert into pos_item_mapping_recipes(mapping_id,inventory_item_id,quantity_per_pos_unit) values($1,1,1)',
     [seed.mappingId]),{ code:'23505' });
   const writer = await cluster.connect();
@@ -244,4 +257,208 @@ test('safe existing isolated option works; special mappings, legacy codes and in
   const set = await product({ mapping:'recipe' });
   await admin.query("update pos_item_mappings set mapping_type='combo' where id=$1",[set.mappingId]);
   assert.equal((await save(await prepare(set))).code,'POS_DEDUCTION_SPECIAL');
+});
+test('FIX-02 A preserves equivalent package bases, versions metadata-only changes and detects unit/package drift', async () => {
+  const seed = await product({ lines:[line(1,45,'ml'),line(4,110,'g')] });
+  const profile = async () => (await read(seed.productId)).records[0];
+  const saveCost = async (expectedVersion, lines) => {
+    const result = await post(fixture.listRoute,{ productId:seed.productId,optionId:null,expectedVersion,requestId:randomUUID(),note:'',lines });
+    assert.equal(result.http,200,JSON.stringify(result));
+    seed.recipeVersion = result.recipe.version;
+  };
+  let result = await save(await prepare(seed));
+  assert.equal(result.http,200,JSON.stringify(result));
+  const first = await profile();
+  assert.deepEqual(first.rows.map(row=>[row.quantity,row.sourceQuantity,row.sourceUnit,row.sourcePackageQuantity,row.sourcePackageUnit,row.managedUnitSnapshot]), [
+    [0.064286,45,'ml',700,'ml','chai'],[0.5,110,'g',220,'g','gói'],
+  ]);
+  await saveCost(1,[line(1,0.045,'L'),line(4,0.11,'kg')]);
+  result = await save(await prepare(seed));
+  assert.equal(result.result.changed,false);
+  assert.deepEqual(await profile(),first);
+  // Older stored aliases normalize to the same tuple, regardless of how they were originally entered.
+  await admin.query(`update pos_cost_recipe_lines set unit=case when inventory_item_id=1 then 'lit' else 'gr' end,
+    quantity=case when inventory_item_id=1 then 0.045 else 110 end
+    where version_id=(select id from pos_cost_recipe_versions where recipe_id=$1 and version=2)`,[seed.recipeId]);
+  assert.equal((await save(await prepare(seed))).result.changed,false);
+  await admin.query(`update pos_cost_recipe_lines set unit='lít' where inventory_item_id=1
+    and version_id=(select id from pos_cost_recipe_versions where recipe_id=$1 and version=2)`,[seed.recipeId]);
+  assert.equal((await save(await prepare(seed))).result.changed,false);
+
+  await saveCost(2,[line(1,0.7,'L'),line(4,110,'g')]);
+  assert.equal((await save(await prepare(seed))).result.changed,true);
+  const pack = await profile();
+  await saveCost(3,[line(1,1,'Chai'),line(4,110,'g')]);
+  const direct = (await save(await prepare(seed))).result.records[0];
+  assert.equal(direct.rows[0].quantity,pack.rows[0].quantity);
+  assert.equal(direct.rows[0].sourceQuantity,null);
+  assert.equal(direct.rows[0].sourcePackageQuantity,null);
+  assert.equal(direct.rows[0].managedUnitSnapshot,'chai');
+  assert.equal(direct.rows[0].version,pack.rows[0].version+1);
+  assert.equal(direct.version,pack.version+1);
+  assert.equal((await save(await prepare(seed))).result.changed,false);
+  assert.equal((await audit(seed.productId)).at(-1).result.changed,false);
+  const auditDirect = (await audit(seed.productId)).at(-2);
+  assert.equal(auditDirect.request.before[0].rows[0].sourceQuantity,700);
+  assert.equal(auditDirect.result.records[0].rows[0].sourceQuantity,null);
+
+  await saveCost(4,[line(1,0.045,'L'),line(4,110,'g')]);
+  assert.equal((await save(await prepare(seed))).result.changed,true);
+  const current = await profile();
+  const menuStatus = async () => {
+    const dto = await fixture.loader.loadMenuCostData();
+    return createMenuDeduction(dto).statusFor(dto.menus.find(menu=>menu.id===seed.productId));
+  };
+  assert.equal(await menuStatus(),'recipe');
+  await admin.query('update inventory set package_content_quantity=0.7, package_content_unit=$1 where id=1',['L']);
+  try {
+    assert.equal(await menuStatus(),'recipe','an equivalent package representation is not a drift');
+    await saveCost(5,[line(1,0.045,'L'),line(4,110,'g')]);
+    assert.equal((await save(await prepare(seed))).result.changed,false);
+    await admin.query('update inventory set package_content_quantity=0.75 where id=1');
+    assert.equal(await menuStatus(),'review');
+    const stale = await save(await prepare(seed));
+    assert.equal(stale.code,'POS_DEDUCTION_ITEM_CHANGED');
+    await saveCost(6,[line(1,45,'ml'),line(4,110,'g')]);
+    assert.equal((await save(await prepare(seed))).code,'POS_DEDUCTION_ITEM_CHANGED','saving cost again does not authorize revising the old package basis');
+    assert.deepEqual(await profile(),current);
+    await admin.query('update inventory set package_content_quantity=0.7, unit=$1 where id=1',['Box']);
+    assert.equal(await menuStatus(),'review','the denominator changed despite equivalent packaging');
+    assert.equal((await save(await prepare(seed))).code,'POS_DEDUCTION_ITEM_CHANGED');
+    assert.deepEqual(await profile(),current);
+  } finally { await admin.query('update inventory set package_content_quantity=700, package_content_unit=$1, unit=$2 where id=1',['ml','Chai']); }
+});
+
+test('FIX-02 A rejects cross-dimension conversion and records metric-managed use without a package', async () => {
+  const seed = await product({ lines:[line(2,0.1,'kg')] });
+  const first = await save(await prepare(seed));
+  assert.equal(first.http,200);
+  const managed = first.result.records[0].rows[0];
+  assert.deepEqual([managed.quantity,managed.sourceQuantity,managed.managedUnitSnapshot],[0.1,null,'kg']);
+  await admin.query(`update pos_cost_recipe_lines set unit='ml' where version_id=
+    (select id from pos_cost_recipe_versions where recipe_id=$1 and version=1)`,[seed.recipeId]);
+  assert.equal((await save(await prepare(seed))).code,'POS_DEDUCTION_ITEM_CHANGED');
+  assert.equal((await read(seed.productId)).records[0].rows[0].version,managed.version);
+  const bottle = { id:1,unit:'Chai',isActive:true,contentQuantity:0.7,contentUnit:'L' };
+  assert.equal(compareDeductionLine({ inventoryItemId:1,quantity:0.064286,sourceQuantity:45,sourceUnit:'ml',
+    sourcePackageQuantity:700,sourcePackageUnit:'ml',managedUnitSnapshot:'chai' },line(1,0.045,'L'),bottle),'unchanged');
+});
+
+test('FIX-02 B rejects stale parent or child across both editors and each advanced write', async () => {
+  const seed = await product({ mapping:'recipe' }), alternate = await product();
+  const sku = await save(await prepare(seed));
+  const opening = sku.result.records[0], oldRow = opening.rows[0];
+  await admin.query(`update pos_item_mappings set pos_product_id=$1, pos_product_code_snapshot=$2, mapping_version=mapping_version+1 where id=$3`,
+    [alternate.productId,alternate.productCode,seed.mappingId]);
+  const retargeted = (await read(alternate.productId)).records[0];
+  assert.equal(retargeted.rows[0].version,oldRow.version,'relink does not change the child version');
+  for (const [method,selected,values] of [
+    ['POST',null,{ inventoryItemId:3,quantityPerPosUnit:1 }],
+    ['PATCH',oldRow,{ quantityPerPosUnit:0.08 }],
+    ['DELETE',oldRow,{}],
+    ['DELETE',oldRow,{ hardDelete:true }],
+  ]) assert.equal((await advanced(method,opening,selected,values)).http,409);
+  assert.equal((await advanced('PATCH',retargeted,oldRow,{ quantityPerPosUnit:0.08 },
+    { ...expectation(retargeted), productId:seed.productId })).http,409,'correct version does not replace the expected target');
+  assert.deepEqual((await read(alternate.productId)).records[0],retargeted);
+
+  await admin.query(`update pos_item_mappings set pos_product_id=$1, pos_product_code_snapshot=$2, mapping_version=mapping_version+1 where id=$3`,
+    [seed.productId,seed.productCode,seed.mappingId]);
+  const before = await prepare(seed), open = before.before[0];
+  const disabled = await advanced('DELETE',open,open.rows[0]);
+  assert.equal(disabled.http,200);
+  assert.equal(disabled.mappingVersion,open.version+1);
+  assert.equal((await save(before)).code,'POS_DEDUCTION_CONFLICT','a stale aggregate request cannot overwrite an advanced disable');
+
+  let current = (await read(seed.productId)).records[0];
+  const inactive = current.rows[0];
+  await admin.query("update inventory set unit='Box' where id=1");
+  try { assert.equal((await advanced('PATCH',current,inactive,{ isActive:true })).http,409); }
+  finally { await admin.query("update inventory set unit='Chai' where id=1"); }
+  const addValues = { inventoryItemId:inactive.inventoryItemId,quantityPerPosUnit:0.06,
+    sourceQuantity:42,sourceUnit:'ml',sourcePackageContentQuantity:700,sourcePackageContentUnit:'ml' };
+  assert.equal((await advanced('POST',open,inactive,addValues)).http,409,'restore requires the current parent');
+  const locker = await cluster.connect(null);
+  await locker.query('begin');
+  try {
+    await locker.query('select id from pos_item_mappings where id=$1 for update',[seed.mappingId]);
+    assert.equal((await advanced('POST',current,inactive,addValues)).http,409);
+    assert.equal((await advanced('POST',current,null,{ inventoryItemId:3,quantityPerPosUnit:1 })).http,409);
+    assert.equal((await advanced('PATCH',current,current.rows[1],{ quantityPerPosUnit:0.2 })).http,409);
+    assert.equal((await advanced('DELETE',current,inactive,{ hardDelete:true })).http,409);
+  } finally { await locker.query('rollback'); }
+  const restored = await advanced('POST',current,inactive,addValues);
+  assert.equal(restored.http,200);
+  assert.equal(restored.reactivated,true);
+  assert.equal((await advanced('PATCH',current,current.rows[1],{ quantityPerPosUnit:0.2 })).http,409);
+  current = (await read(seed.productId)).records[0];
+  const saved = await save(await prepare(seed));
+  assert.equal(saved.http,200);
+  const updated = saved.result.records[0];
+  const untouched = current.rows[1];
+  assert.equal(updated.rows[1].version,untouched.version);
+  assert.equal((await advanced('PATCH',current,untouched,{ quantityPerPosUnit:0.25 })).http,409,'an aggregate save invalidates an advanced editor of another row');
+  assert.equal((await advanced('PATCH',updated,{ ...updated.rows[1],version:0 },{ quantityPerPosUnit:0.25 })).http,409);
+
+  const again = await advanced('DELETE',updated,updated.rows[0]);
+  assert.equal(again.http,200);
+  const now = (await read(seed.productId)).records[0];
+  const removed = await advanced('DELETE',now,now.rows[0],{ hardDelete:true });
+  assert.equal(removed.http,200);
+  const afterDelete = (await read(seed.productId)).records[0];
+  assert.equal((await advanced('POST',afterDelete,null,{ inventoryItemId:3,quantityPerPosUnit:1 })).http,201);
+  assert.equal((await save({ ...await prepare(seed),before:[afterDelete] })).code,'POS_DEDUCTION_CONFLICT');
+  const final = (await read(seed.productId)).records[0];
+  fixture.hooks.unavailableRpc = 'pos_admin_mutate_mapping_recipe_v1';
+  try {
+    assert.equal((await advanced('PATCH',final,final.rows[0],{ quantityPerPosUnit:0.19 })).http,409,
+      'a stale REST schema-cache miss cannot bypass a committed migration');
+  } finally { fixture.hooks.unavailableRpc = null; }
+  assert.deepEqual((await read(seed.productId)).records[0],final);
+  await assert.rejects(fixture.service.query('update pos_item_mapping_recipes set quantity_per_pos_unit=9 where id=$1',
+    [afterDelete.rows[0].id]),{ code:'40001' },'raw REST fallback cannot bypass the installed RPC guard');
+});
+
+test('FIX-02 C option eligibility agrees with the authoritative save for changed, missing, duplicate or inactive matches', async () => {
+  const seed = await product({ option:true, mapping:'recipe' });
+  const sibling = (await admin.query("select id from pos_item_mappings where pos_product_id=$1 and pos_option_id='ice'",[seed.productId])).rows[0].id;
+  const check = async (expected) => {
+    const data = await fixture.loader.loadMenuCostData();
+    const menu = data.menus.find(row=>row.id===seed.productId);
+    assert.equal(createMenuDeduction(data).canSaveOption(menu,'jack'),expected);
+    const result = await save(await prepare(seed));
+    assert.equal(result.http,expected ? 200 : 422,JSON.stringify(result));
+    if (!expected) assert.equal(result.code,'POS_DEDUCTION_SPECIAL');
+  };
+  await check(true);
+  const before = (await read(seed.productId,'jack')).records;
+  for (const change of [
+    "pos_product_code_snapshot='OLD'",
+    "pos_product_code_snapshot=null",
+    'is_active=false',
+    'archived_at=now()',
+    "pos_option_id='gone'",
+  ]) {
+    await admin.query('update pos_item_mappings set '+change+' where id=$1',[sibling]);
+    await check(false);
+    await admin.query("update pos_item_mappings set pos_product_code_snapshot=$2,is_active=true,archived_at=null,pos_option_id='ice' where id=$1",
+      [sibling,seed.productCode]);
+  }
+  const original = (await admin.query('select raw_json from pos_products where id=$1',[seed.productId])).rows[0].raw_json;
+  await admin.query('update pos_products set raw_json=$2 where id=$1',[seed.productId,{ AdditionCategories:[{ Additions:[{ Id:'jack' },{ Id:10 }] }] }]);
+  try { await check(false); }
+  finally { await admin.query('update pos_products set raw_json=$2 where id=$1',[seed.productId,original]); }
+
+  await admin.query('drop index pos_item_mappings_active_option_uidx');
+  let duplicateId;
+  try {
+    duplicateId = (await admin.query(`insert into pos_item_mappings(pos_product_id,target_type,pos_option_id,mapping_type,pos_product_code_snapshot,is_active)
+      values($1,'option','ice','ignore',$2,true) returning id`,[seed.productId,seed.productCode])).rows[0].id;
+    await check(false);
+  } finally {
+    if (duplicateId) await admin.query('delete from pos_item_mappings where id=$1',[duplicateId]);
+    await admin.query(`create unique index pos_item_mappings_active_option_uidx on pos_item_mappings(pos_product_id,pos_option_id)
+      where target_type='option' and is_active and archived_at is null`);
+  }
+  assert.deepEqual((await read(seed.productId,'jack')).records,before);
 });

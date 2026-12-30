@@ -52,6 +52,12 @@ function fakeDb(overrides = {}) {
   const ops = [];
   return {
     ops,
+    rpc(name) {
+      ops.push({ table: `rpc:${name}`, calls: [] });
+      return { abortSignal: async () => ({
+        data: null, error: { code: 'PGRST202', message: `Could not find function public.${name}(...) in the schema cache` },
+      }) };
+    },
     writes: () => ops.flatMap((op) => op.calls.filter(([name]) => ['insert', 'upsert', 'update', 'delete'].includes(name)).map(([name, args]) => ({ table: op.table, name, payload: args[0] }))),
     from(table) {
       const op = { table, calls: [] };

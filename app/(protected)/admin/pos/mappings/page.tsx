@@ -20,6 +20,7 @@ import MenuCostManager from "@/components/pos/MenuCostManager";
 import type { CostTarget } from "@/components/pos/MenuCostEditor";
 import costStyles from "@/components/pos/MenuCost.module.css";
 import { menuDeductionText } from "@/lib/text/menu-cost";
+import { deductionPackage } from "@/lib/pos/menu-deduction";
 import styles from "./page.module.css";
 
 type MappingStatus =
@@ -113,6 +114,7 @@ type CatalogMapping = {
   sourcePackageContentUnit?: string | null;
   isActive: boolean;
   targetType: "product" | "option";
+  posProductId: number | null;
   posOptionId: string | null;
   mappingVersion: number;
   posItemCode: string | null;
@@ -970,6 +972,11 @@ function getPackageContent(item?: InventoryItem | null) {
   return { quantity, unit };
 }
 
+function mappingExpectation(mapping: CatalogMapping) {
+  return { id: mapping.id, version: mapping.mappingVersion, productId: mapping.posProductId,
+    targetType: mapping.targetType, optionId: mapping.posOptionId };
+}
+
 function normalizeRecipeQuantity(value: number) {
   return Number(value.toFixed(6));
 }
@@ -1141,7 +1148,9 @@ function RecipeQuantityControls({
   recipe?: RecipeRow;
   text: (typeof mappingPageText)[AppLanguage];
 }) {
-  const packageContent = getPackageContent(inventoryItem);
+  const packageContent = recipe && recipe.sourceQuantity == null ? null : deductionPackage(
+    toPositiveNumber(inventoryItem?.package_content_quantity), inventoryItem?.package_content_unit ?? null,
+  );
   const inventoryUnit = inventoryItem?.unit || text.recipeUnitFallback;
   const [sourceQuantity, setSourceQuantity] = useState(() =>
     packageContent ? getRecipeSourceInitialValue(recipe, packageContent) : ""
@@ -1552,7 +1561,7 @@ function InventoryCombobox({
   );
 }
 
-async function getJson(response: Response) {
+async function getJson(response: Response, conflictMessage?: string) {
   const payload = (await response.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
@@ -1561,6 +1570,7 @@ async function getJson(response: Response) {
   };
 
   if (!response.ok || !payload.ok) {
+    if (response.status === 409 && conflictMessage && payload.code === "POS_DEDUCTION_CONFLICT") throw new Error(conflictMessage);
     throw new Error(payload.error || payload.message || `HTTP ${response.status}`);
   }
 
@@ -1820,7 +1830,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
               ? Number(recipe.source_quantity)
               : previous?.sourceQuantity ?? null,
       sourceUnit:
-        (recipe.sourceUnit as string | null | undefined) ??
+        recipe.sourceUnit === null || recipe.source_unit === null ? null :
+        (recipe.sourceUnit as string | undefined) ??
         (recipe.source_unit as string | null | undefined) ??
         previous?.sourceUnit ??
         null,
@@ -1834,7 +1845,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
               ? Number(recipe.source_package_content_quantity)
               : previous?.sourcePackageContentQuantity ?? null,
       sourcePackageContentUnit:
-        (recipe.sourcePackageContentUnit as string | null | undefined) ??
+        recipe.sourcePackageContentUnit === null || recipe.source_package_content_unit === null ? null :
+        (recipe.sourcePackageContentUnit as string | undefined) ??
         (recipe.source_package_content_unit as string | null | undefined) ??
         previous?.sourcePackageContentUnit ??
         null,
@@ -1858,15 +1870,15 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
   function withPatchedRecipes(
     item: CatalogItem,
     mappingId: number,
-    patchRecipes: (recipes: RecipeRow[]) => RecipeRow[]
+    patchRecipes: (recipes: RecipeRow[]) => RecipeRow[],
+    mappingVersion?: number,
   ): CatalogItem {
+    const patch = (mapping: CatalogMapping) => mappingVersion !== undefined && mapping.mappingVersion > mappingVersion
+      ? mapping : { ...mapping, mappingVersion: mappingVersion ?? mapping.mappingVersion, recipes: patchRecipes(mapping.recipes) };
     if (item.mapping?.id === mappingId) {
       return {
         ...item,
-        mapping: {
-          ...item.mapping,
-          recipes: patchRecipes(item.mapping.recipes),
-        },
+        mapping: patch(item.mapping),
       };
     }
 
@@ -1878,10 +1890,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       changed = true;
       return {
         ...option,
-        mapping: {
-          ...option.mapping,
-          recipes: patchRecipes(option.mapping.recipes),
-        },
+        mapping: patch(option.mapping),
       };
     });
 
@@ -1894,7 +1903,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     );
   }
 
-  function patchMappingRecipe(mappingId: number, recipe: RecipeRow) {
+  function patchMappingRecipe(mappingId: number, recipe: RecipeRow, mappingVersion?: number) {
     setItems((current) =>
       current.map((item) =>
         withPatchedRecipes(item, mappingId, (recipes) => {
@@ -1909,16 +1918,16 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
               ? normalizeRecipeRow(recipe, candidate)
               : candidate
           );
-        })
+        }, mappingVersion)
       )
     );
   }
 
-  function removeMappingRecipe(mappingId: number, recipeId: number) {
+  function removeMappingRecipe(mappingId: number, recipeId: number, mappingVersion?: number) {
     setItems((current) =>
       current.map((item) =>
         withPatchedRecipes(item, mappingId, (recipes) =>
-          recipes.filter((recipe) => recipe.id !== recipeId)
+          recipes.filter((recipe) => recipe.id !== recipeId), mappingVersion
         )
       )
     );
@@ -2335,12 +2344,13 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       }
     }
 
+    const currentMapping = items.flatMap((item) => [item.mapping, ...(item.options ?? []).map((option) => option.mapping)])
+      .find((mapping) => mapping?.id === mappingId);
+    if (!currentMapping) return setError(menuDeductionText[lang].stale);
+    const existingRecipe = currentMapping?.recipes.find((row) => recipeId ? row.id === recipeId : row.inventoryItemId === inventoryItemId);
     setRecipeSavingKey(savingKey);
     setError("");
     setNotice("");
-    const currentMapping = items.flatMap((item) => [item.mapping, ...(item.options ?? []).map((option) => option.mapping)])
-      .find((mapping) => mapping?.id === mappingId);
-    const existingRecipe = currentMapping?.recipes.find((row) => recipeId ? row.id === recipeId : row.inventoryItemId === inventoryItemId);
     try {
       const response = await fetch(
         recipeId
@@ -2351,6 +2361,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             actorUsername,
+            expectedMapping: mappingExpectation(currentMapping),
+            expectedRecipeId: existingRecipe?.id ?? null,
             expectedVersion: existingRecipe?.version ?? null,
             ...(recipeId ? {} : { inventoryItemId }),
             quantityPerPosUnit,
@@ -2366,9 +2378,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           }),
         }
       );
-      const payload = (await getJson(response)) as {
+      const payload = (await getJson(response, menuDeductionText[lang].stale)) as {
         recipe?: Record<string, unknown>;
         recipes?: Array<Partial<RecipeRow> & Record<string, unknown>>;
+        mappingVersion?: number;
       };
       if (!recipeId) {
         formElement.reset();
@@ -2379,13 +2392,13 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       }
       setValidationResult(null);
       setNotice(recipeId ? pageText.recipeUpdateSuccess : pageText.recipeAddSuccess);
-      if (payload.recipes) {
+      if (payload.recipe) {
+        patchMappingRecipe(mappingId, normalizeRecipeRow(payload.recipe), payload.mappingVersion);
+      } else if (payload.recipes) {
         replaceMappingRecipes(
           mappingId,
           payload.recipes.map((recipe) => normalizeRecipeRow(recipe))
         );
-      } else if (payload.recipe) {
-        patchMappingRecipe(mappingId, normalizeRecipeRow(payload.recipe));
       }
     } catch (saveError) {
       setError(
@@ -2422,16 +2435,17 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version }),
+          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version, expectedMapping: mappingExpectation(mapping) }),
         }
       );
-      const payload = (await getJson(response)) as {
+      const payload = (await getJson(response, menuDeductionText[lang].stale)) as {
         recipe?: Record<string, unknown>;
+        mappingVersion?: number;
       };
       setValidationResult(null);
       setNotice(pageText.recipeDisabledSuccess);
       if (payload.recipe) {
-        patchMappingRecipe(mapping.id, normalizeRecipeRow(payload.recipe, recipe));
+        patchMappingRecipe(mapping.id, normalizeRecipeRow(payload.recipe, recipe), payload.mappingVersion);
       }
     } catch (deleteError) {
       setError(
@@ -2461,16 +2475,17 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version, hardDelete: true }),
+          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version, expectedMapping: mappingExpectation(mapping), hardDelete: true }),
         }
       );
-      const payload = (await getJson(response)) as {
+      const payload = (await getJson(response, menuDeductionText[lang].stale)) as {
         deletedRecipeId?: number;
+        mappingVersion?: number;
       };
       const deletedRecipeId = Number(payload.deletedRecipeId || recipe.id);
       setValidationResult(null);
       setNotice(pageText.recipeDeletedSuccess);
-      removeMappingRecipe(mapping.id, deletedRecipeId);
+      removeMappingRecipe(mapping.id, deletedRecipeId, payload.mappingVersion);
     } catch (deleteError) {
       setError(
         deleteError instanceof Error
@@ -2665,7 +2680,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
 
               return (
                 <form
-                  key={`${recipe.id}-${recipe.version ?? 1}`}
+                  key={`${mapping.mappingVersion}-${recipe.id}-${recipe.version ?? 1}`}
                   className={`${styles.recipeRow} ${
                     recipe.isActive ? "" : styles.recipeRowInactive
                   }`}
@@ -2843,7 +2858,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername }),
+          body: JSON.stringify({ actorUsername, expectedVersion: item.mapping.mappingVersion }),
         }
       );
       await getJson(response);
@@ -2897,6 +2912,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           body: JSON.stringify({
             actorUsername,
             action,
+            expectedVersion: item.mapping.mappingVersion,
             ...(action === "relink"
               ? { targetPosProductId, approved: true }
               : {}),
@@ -2904,7 +2920,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           }),
         }
       );
-      await getJson(response);
+      await getJson(response, menuDeductionText[lang].stale);
       setEditor(null);
       setValidationResult(null);
       setNotice(pageText.actionSuccess);
@@ -3785,7 +3801,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
 
                               return (
                                 <form
-                                  key={`${recipe.id}-${recipe.version ?? 1}`}
+                                  key={`${item.mapping!.mappingVersion}-${recipe.id}-${recipe.version ?? 1}`}
                                   className={`${styles.recipeRow} ${
                                     recipe.isActive
                                       ? ""

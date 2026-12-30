@@ -121,8 +121,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     && (snapshot.records.length > 0 || deductionStatus === "unlinked")
     && new Set(snapshot.lines.map((line) => line.inventoryItemId)).size === snapshot.lines.length
     && menu.children.length === 0 && Boolean(menu.code && menu.posItemId)
-    && (option ? snapshot.mapping?.type === "recipe" && deduction.target(menu, null).status === "ignored"
-      && menu.options.every((other) => other.id === option.id || deduction.target(menu, other.id).status === "ignored") : menu.options.length === 0);
+    && (option ? deduction.canSaveOption(menu, option.id) : menu.options.length === 0);
   const searchParams = new URLSearchParams({ productId: String(target.productId) });
   if (target.optionId) searchParams.set("optionId", target.optionId);
   const deductionUrl = `/api/admin/pos/menu-deduction?${searchParams}`;

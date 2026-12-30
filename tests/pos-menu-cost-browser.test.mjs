@@ -31,9 +31,9 @@ const DATA = {
   kegs: [{ productId: 1, inventoryItemId: 6, quantity: 330, unit: 'ml' }], recipes: [],
   sales: [sale('p1', 958, 67060000), sale('p2', 30, 7500000), sale('p5', 74, 20720000), sale(null, 12, 3000000, { code: 'T3', name: 'HIGHBALL cũ' }), sale(null, 36, 12150000, { kind: 'custom', name: 'Món nhập tay' })],
 };
-async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user = null, deductionEnabled = false } = {}) {
+async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user = null, deductionEnabled = false, advancedConflict = false } = {}) {
   const { page } = f; await page.setViewportSize({ width, height: 844 }); await page.goto(new URL('/' + query, page.url()).href);
-  await page.evaluate(({ lang, data, user, deductionEnabled }) => {
+  await page.evaluate(({ lang, data, user, deductionEnabled, advancedConflict }) => {
     window.qa.lang = lang; window.user = user ?? undefined; window.db = structuredClone(data); window.sent = []; window.gets = []; window.mode = ''; window.versions = {}; window.requests = {}; window.confirmAnswer = true;
     window.deductionMode = ''; window.deductionRequests = {}; window.deductionEnabled = deductionEnabled;
     window.confirm = () => window.confirmAnswer;
@@ -52,12 +52,22 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
             status: 'ignored', validationStatus: 'normal', mappingType: 'ignore', mapping: null,
             posProduct: { id: 3, itemCode: 'T3', itemName: 'Highball', itemNameVi: 'Rượu pha chế HIGHBALL', isActive: true },
             options: window.db.menus.find(({ id }) => id === 3).options.map((option) => ({
-              optionId: option.id, optionName: option.name, groupName: option.group, status: 'unmapped', validationStatus: 'incomplete',
+              optionId: option.id, optionName: option.name, groupName: option.group,
+              status: advancedConflict && option.id === 'jack' ? 'recipe_mapped' : 'unmapped', validationStatus: 'incomplete',
+              ...(advancedConflict && option.id === 'jack' ? { mappingType:'recipe', mapping:{
+                id:34, mappingVersion:8, targetType:'option', posProductId:3, posOptionId:'jack', mappingType:'recipe',
+                isActive:true, inventoryItemId:null, quantityMultiplier:1,
+                recipes:[{ id:81,version:4,inventoryItemId:1,quantityPerPosUnit:0.06,isActive:true,isRequired:true,
+                  inventoryItem:{ id:1,item_name:'Jack Daniel',unit:'Chai',package_content_quantity:700,package_content_unit:'ml' } }],
+              } } : {}),
             })),
           }] });
         }
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
+      if (advancedConflict && url.includes('/mappings/34/recipes/')) {
+        return json({ ok:false, code:'POS_DEDUCTION_CONFLICT',error:'Recipe changed. Reload and retry.' },409);
+      }
       if (url.endsWith('/menu-deduction')) {
         if (!window.deductionEnabled) return json({ ok: false, code: 'POS_DEDUCTION_UNAVAILABLE' }, 503);
         if (window.deductionMode === 'conflict') return json({ ok:false, code:'POS_DEDUCTION_CONFLICT' }, 409);
@@ -95,7 +105,7 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
       Object.assign(recipe, { verifiedAt: '2026-12-26T11:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.shownCost, lines: recipe.lines.map(l => ({ ...l, verifiedUnitPrice: price.get(l.inventoryItemId), verifiedManagedQuantity: l.quantity / content(l), verifiedCost: price.get(l.inventoryItemId) * l.quantity / content(l) })) });
       return json({ ok: true, status: 'verified', recipe: structuredClone(recipe) }); };
     window.mount();
-  }, { lang, data, user, deductionEnabled });
+  }, { lang, data, user, deductionEnabled, advancedConflict });
   return page;
 }
 const fits = page => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('dialog[open], dialog[open] section, dialog[open] footer')].every(n => n.scrollWidth <= n.clientWidth + 1));
@@ -109,6 +119,58 @@ const info = async (page, id) => { const d = page.getByRole('dialog'), line = aw
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Korean and Vietnamese', async () => {
+  const f = await fixture();
+  try {
+    const common = { active:true, archived:false, version:1 };
+    const pour = { id:41, inventoryItemId:1, quantity:0.064286, sourceQuantity:45, sourceUnit:'ml',
+      sourcePackageQuantity:700, sourcePackageUnit:'ml', managedUnitSnapshot:'chai', active:true, required:true, version:1 };
+    const saved = (id, productId, optionId) => ({ id, productId, optionId, targetType:optionId ? 'option' : 'product',
+      kind:'recipe', version:1, savedAt:'2026-12-26T10:00:00Z', lines:[{ inventoryItemId:1, quantity:0.045, unit:'L',
+        itemUnit:'Chai',itemContentQuantity:700,itemContentUnit:'ml' }] });
+    const data = { ...DATA, recipes:[saved(9,2,null),saved(10,3,'jack')],
+      inventory:DATA.inventory.map((entry) => entry.id === 1 ? { ...entry,contentQuantity:750 } : entry),
+      mappings:[...DATA.mappings.filter(({ productId }) => productId !== 2 && productId !== 3),
+        mapping(2,'recipe',{ ...common,id:12,codeSnapshot:'S3',targetType:'product',rows:[pour] }),
+        mapping(3,'ignore',{ ...common,id:33,codeSnapshot:'T3',targetType:'product' }),
+        mapping(3,'recipe',{ ...common,id:34,codeSnapshot:'T3',targetType:'option',optionId:'jack',rows:[pour] }),
+        mapping(3,'ignore',{ ...common,id:35,codeSnapshot:'T3-OLD',targetType:'option',optionId:'jim' })] };
+    for (const [lang,width] of [['ko',390],['vi',320]]) {
+      const text = menuDeductionText[lang], t = menuCostText[lang];
+      let page = await open(f,{ lang,width,data,deductionEnabled:true });
+      const dialog = page.getByRole('dialog');
+      const cocktail = await see(page,2);
+      assert.equal(await cocktail.locator('[data-deduction-status]').getAttribute('data-deduction-status'),'review');
+      await cocktail.click();
+      assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
+      await dialog.locator('[data-deduction-comparison] summary').click();
+      await dialog.getByText(text.compare.invalid,{ exact:true }).scrollIntoViewIfNeeded();
+      await shot(page,`fix02-${lang}-package-drift`);
+      await dialog.getByRole('button',{ name:t.close,exact:true }).click();
+      await row(page,3).click();
+      await dialog.locator('li').filter({ hasText:'Jack Daniel' }).getByRole('button',{ name:t.open,exact:true }).click();
+      await dialog.getByText(text.advancedOnly,{ exact:true }).scrollIntoViewIfNeeded();
+      assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
+      assert.deepEqual(await page.evaluate(() => window.sent),[]);
+      await shot(page,`fix02-${lang}-option-blocked`);
+
+      page = await open(f,{ lang,width,query:'?view=deduction&product=3&option=jack',advancedConflict:true });
+      const focused = page.locator('[data-focused-option=true]');
+      await focused.locator('details.recipeManager > summary').click();
+      const recipe = focused.locator('.recipeRow').first();
+      const amount = recipe.locator('[name=quantityPerPosUnit]');
+      await amount.fill('0.075');
+      await recipe.locator('button[type=submit]').click();
+      await page.getByText(text.stale,{ exact:true }).scrollIntoViewIfNeeded();
+      const [sent] = await page.evaluate(() => window.sent);
+      assert.deepEqual(sent.body.expectedMapping,{ id:34,version:8,productId:3,targetType:'option',optionId:'jack' });
+      assert.equal(sent.body.expectedVersion,4);
+      assert.equal(await amount.inputValue(),'0.075','the stale edit remains visible');
+      await shot(page,`fix02-${lang}-advanced-conflict`);
+    }
+  } finally { await f.close(); }
+});
 
 for (const width of [320, 390, 1280]) {
   test(`explicit deduction save before and after at ${width}px in Korean and Vietnamese`, async () => {

@@ -76,6 +76,7 @@ function from(table) {
 }
 async function rpc(name, args, on = service) {
   hooks.calls.push(name); const keys = Object.keys(args);
+  if (hooks.unavailableRpc === name) return { data: null, error: { code: 'PGRST202', message: `Could not find function public.${name}(...)` } };
   await hooks.beforeRpc?.(name);
   try { return { data: (await on.query(`select public.${name}(${keys.map((key, i) => `${key}=>$${i + 1}`)}) r`, keys.map(key => Array.isArray(args[key]) ? JSON.stringify(args[key]) : args[key]))).rows[0].r, error: null }; }
   catch (error) { return { data: null, error: error.code === '42883' ? { code: 'PGRST202', message: `Could not find the function public.${name}(${keys}) in the schema cache` } : { code: error.code, message: error.message } }; }
@@ -93,9 +94,10 @@ async function rpc(name, args, on = service) {
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
   const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
+  const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, legacyRecipeRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

@@ -1,4 +1,4 @@
--- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-01
+-- BABA-POS-MAPPING-RENEWAL-01-P1-UNIFY-FIX-02
 -- Save configuration only. The deduction engine, stock, costs and execution controls are untouched.
 begin;
 
@@ -18,6 +18,8 @@ alter table public.pos_menu_deduction_changes enable row level security;
 revoke all on public.pos_menu_deduction_changes from public, anon, authenticated, service_role;
 grant select on public.pos_menu_deduction_changes to service_role;
 
+alter table public.pos_item_mapping_recipes add column managed_unit_snapshot text;
+
 -- Serialize legacy row edits on the parent used by the aggregate writer. NOWAIT avoids
 -- lock inversion when a legacy UPDATE already owns the child row. Deletes by FK cascade
 -- may see a deleted parent. Legacy non-cascade deletion retains its own eligibility rules.
@@ -27,6 +29,11 @@ as $$
 declare
   v_parent public.pos_item_mappings%rowtype;
 begin
+  -- A stale schema cache or an older deployed handler must not fall back to
+  -- a direct REST mutation after the guarded RPC has been installed.
+  if current_user in ('service_role', 'authenticated', 'anon', 'authenticator') then
+    raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
+  end if;
   if tg_op = 'UPDATE' and new.mapping_id is distinct from old.mapping_id then
     raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
   end if;
@@ -55,7 +62,7 @@ create function public.pos_menu_deduction_snapshot_v1(p_product_id bigint, p_opt
 language sql stable set search_path = pg_catalog, public
 as $$
   select coalesce(jsonb_agg(jsonb_build_object(
-    'id', m.id, 'productId', m.pos_product_id, 'optionId', p_option_id, 'type', m.mapping_type,
+    'id', m.id, 'productId', m.pos_product_id, 'optionId', p_option_id, 'targetType', m.target_type, 'type', m.mapping_type,
     'inventoryItemId', m.inventory_item_id, 'multiplier', m.quantity_multiplier,
     'sourceQuantity', m.source_quantity, 'sourceUnit', m.source_unit,
     'sourcePackageQuantity', m.source_package_content_quantity, 'sourcePackageUnit', m.source_package_content_unit,
@@ -66,7 +73,7 @@ as $$
         'id', r.id, 'inventoryItemId', r.inventory_item_id, 'quantity', r.quantity_per_pos_unit,
         'sourceQuantity', r.source_quantity, 'sourceUnit', r.source_unit,
         'sourcePackageQuantity', r.source_package_content_quantity, 'sourcePackageUnit', r.source_package_content_unit,
-        'active', r.is_active, 'required', r.is_required, 'version', r.version
+        'active', r.is_active, 'required', r.is_required, 'version', r.version, 'managedUnitSnapshot', r.managed_unit_snapshot
       ) order by r.id)
       from public.pos_item_mapping_recipes r where r.mapping_id = m.id
     ), '[]'::jsonb)
@@ -79,30 +86,37 @@ $$;
 revoke all on function public.pos_menu_deduction_snapshot_v1(bigint, text) from public, anon, authenticated;
 grant execute on function public.pos_menu_deduction_snapshot_v1(bigint, text) to service_role;
 
--- Same mass/volume units as menu-cost.ts. Counted units have a ratio of one
--- only when the recipe uses the inventory's own unit.
+-- Canonical mass/volume basis supported by the existing recipe editor.
+create function public.pos_menu_deduction_metric_v1(p_unit text)
+returns table(unit text, factor numeric)
+language sql immutable set search_path = pg_catalog, public
+as $$
+  select m.unit, m.factor from (values
+    ('g', 'g', 1), ('gr', 'g', 1), ('kg', 'g', 1000),
+    ('ml', 'ml', 1), ('l', 'ml', 1000), ('lít', 'ml', 1000), ('lit', 'ml', 1000)
+  ) m(alias, unit, factor) where m.alias = lower(normalize(btrim(p_unit)))
+$$;
+revoke all on function public.pos_menu_deduction_metric_v1(text) from public, anon, authenticated, service_role;
+
+-- Counted units use either their own unit or a complete package basis.
 create function public.pos_menu_deduction_quantity_v1(
   p_quantity numeric, p_unit text, p_managed text, p_content_quantity numeric, p_content_unit text
 ) returns numeric
 language sql immutable set search_path = pg_catalog, public
 as $$
-  with units(unit, kind, factor) as (values
-    ('g', 'mass', 1), ('gr', 'mass', 1), ('kg', 'mass', 1000),
-    ('ml', 'volume', 1), ('l', 'volume', 1000), ('lít', 'volume', 1000), ('lit', 'volume', 1000)
-  )
   select round(case
-    when nullif(btrim(p_managed), '') is null or p_quantity::text in ('NaN','Infinity','-Infinity') or p_quantity <= 0 then null
-    when m.kind is not null and c.kind is not null and p_content_quantity > 0
-      and (m.kind <> c.kind or m.factor <> c.factor * p_content_quantity) then null
+    when nullif(btrim(p_managed), '') is null or p_quantity is null or p_quantity::text in ('NaN','Infinity','-Infinity') or p_quantity <= 0 then null
+    when m.unit is not null and c.unit is not null and p_content_quantity > 0
+      and (m.unit <> c.unit or m.factor <> c.factor * p_content_quantity) then null
     when lower(normalize(btrim(p_unit))) = lower(normalize(btrim(p_managed))) then p_quantity
-    when u.kind = m.kind then p_quantity * u.factor / m.factor
-    when m.kind is null and u.kind = c.kind and p_content_quantity > 0 and p_content_quantity::text not in ('NaN','Infinity','-Infinity')
+    when u.unit = m.unit then p_quantity * u.factor / m.factor
+    when m.unit is null and u.unit = c.unit and p_content_quantity > 0 and p_content_quantity::text not in ('NaN','Infinity','-Infinity')
       then p_quantity * u.factor / (c.factor * p_content_quantity)
   end, 6)
   from (values (1)) seed(n)
-  left join units u on u.unit = lower(normalize(btrim(p_unit)))
-  left join units m on m.unit = lower(normalize(btrim(p_managed)))
-  left join units c on c.unit = lower(normalize(btrim(p_content_unit)))
+  left join lateral public.pos_menu_deduction_metric_v1(p_unit) u on true
+  left join lateral public.pos_menu_deduction_metric_v1(p_managed) m on true
+  left join lateral public.pos_menu_deduction_metric_v1(p_content_unit) c on true
 $$;
 revoke all on function public.pos_menu_deduction_quantity_v1(numeric, text, text, numeric, text) from public, anon, authenticated, service_role;
 
@@ -133,6 +147,7 @@ declare
   v_source_unit text;
   v_package_qty numeric;
   v_package_unit text;
+  v_managed_unit text;
   v_changed boolean := false;
   v_row_count integer;
 begin
@@ -199,7 +214,10 @@ begin
   ) or exists (select from public.inventory_keg_tracking_mappings where pos_product_id = v_product_id) then
     raise exception 'POS_DEDUCTION_SPECIAL' using errcode = '22023';
   end if;
-  select coalesce(array_agg(coalesce(nullif(btrim(o->>'Id'),''), nullif(btrim(o->>'InventoryItemAdditionID'),''))), '{}')
+  select coalesce(array_agg(coalesce(
+    case when jsonb_typeof(o->'Id') = 'string' then nullif(btrim(o->>'Id'),'') end,
+    case when jsonb_typeof(o->'InventoryItemAdditionID') = 'string' then nullif(btrim(o->>'InventoryItemAdditionID'),'') end
+  )), '{}')
     into v_options
     from jsonb_array_elements(coalesce(nullif(v_raw->'AdditionCategories', 'null'), nullif(v_raw#>'{Detail,AdditionCategories}', 'null'), '[]')) g
     cross join lateral jsonb_array_elements(coalesce(nullif(g->'Additions', 'null'), '[]')) o
@@ -232,10 +250,15 @@ begin
         and is_active and archived_at is null and mapping_type = 'ignore'
         and pos_product_code_snapshot = v_product.item_code)
       or exists (select from public.pos_item_mappings where pos_product_id = v_product_id
-        and pos_option_id <> v_option_id and (not is_active or archived_at is not null or mapping_type <> 'ignore'
-          or pos_option_id <> all(v_options)))
-      or cardinality(v_options) - 1 <> (select count(*) from public.pos_item_mappings
-        where pos_product_id = v_product_id and pos_option_id <> v_option_id) then
+        and pos_option_id <> v_option_id and (target_type <> 'option' or is_active is not true or archived_at is not null
+          or mapping_type <> 'ignore' or pos_option_id <> all(v_options)
+          or pos_product_code_snapshot is distinct from v_product.item_code))
+      or exists (
+        select from unnest(v_options) as option_id
+        where option_id <> v_option_id and
+          (select count(*) from public.pos_item_mappings
+            where pos_product_id = v_product_id and pos_option_id = option_id) <> 1
+      ) then
       raise exception 'POS_DEDUCTION_SPECIAL' using errcode = '22023';
     end if;
   elsif exists (select from public.pos_item_mappings where pos_product_id = v_product_id and target_type = 'option') then
@@ -308,8 +331,14 @@ begin
   v_row_count := 0;
   for v_line in
     select l.quantity, l.unit as input_unit, l.item_unit, l.item_content_quantity, l.item_content_unit,
-      i.id, i.unit, i.package_content_quantity, i.package_content_unit, i.is_active
+      i.id, i.unit, i.package_content_quantity, i.package_content_unit, i.is_active,
+      input.unit as input_base, input.factor as input_factor,
+      managed.unit as managed_base, managed.factor as managed_factor,
+      pack.unit as pack_base, pack.factor as pack_factor
     from public.pos_cost_recipe_lines l join public.inventory i on i.id = l.inventory_item_id
+    left join lateral public.pos_menu_deduction_metric_v1(l.unit) input on true
+    left join lateral public.pos_menu_deduction_metric_v1(i.unit) managed on true
+    left join lateral public.pos_menu_deduction_metric_v1(i.package_content_unit) pack on true
     where l.version_id = v_version_id and l.inventory_item_id = any(v_selected)
     order by i.id for share of i nowait
   loop
@@ -322,42 +351,53 @@ begin
       or v_managed is null or v_managed <= 0 or v_managed::text in ('NaN','Infinity','-Infinity') then
       raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '22023';
     end if;
+    v_managed_unit := case
+      when v_line.managed_factor = 1000 then case v_line.managed_base when 'g' then 'kg' else 'l' end
+      else coalesce(v_line.managed_base, lower(normalize(btrim(v_line.unit))))
+    end;
     if exists (
       select from public.pos_item_mapping_recipes r
       where r.mapping_id = v_mapping.id and r.inventory_item_id = v_line.id
         and (r.quantity_per_pos_unit <= 0 or r.quantity_per_pos_unit::text in ('NaN','Infinity','-Infinity')
+          or (r.managed_unit_snapshot is not null and r.managed_unit_snapshot is distinct from v_managed_unit)
           or (num_nonnulls(r.source_quantity, r.source_unit, r.source_package_content_quantity, r.source_package_content_unit) <> 0
-            and (r.source_package_content_quantity is distinct from v_line.package_content_quantity
-              or lower(btrim(r.source_package_content_unit)) is distinct from lower(btrim(v_line.package_content_unit))
+            and (num_nonnulls(r.source_quantity, r.source_unit, r.source_package_content_quantity, r.source_package_content_unit) <> 4
+              or r.source_package_content_quantity is distinct from v_line.package_content_quantity * v_line.pack_factor
+              or lower(btrim(r.source_package_content_unit)) is distinct from v_line.pack_base
+              or lower(btrim(r.source_unit)) is distinct from v_line.pack_base
               or round(r.quantity_per_pos_unit, 6) is distinct from public.pos_menu_deduction_quantity_v1(r.source_quantity, r.source_unit,
                 v_line.unit, v_line.package_content_quantity, v_line.package_content_unit))))
     ) then
       raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '22023';
     end if;
 
-    -- The legacy editor only supports source fields as a complete ml/g package
-    -- conversion. Other units are saved as an exact managed quantity.
+    -- Preserve package-dependent use in the complete g/ml tuple already
+    -- understood by the editor. The stored cost recipe keeps the entered unit.
     v_source_qty := null; v_source_unit := null; v_package_qty := null; v_package_unit := null;
-    if lower(btrim(v_line.input_unit)) in ('ml','g')
-      and lower(btrim(v_line.input_unit)) = lower(btrim(v_line.package_content_unit))
-      and v_line.package_content_quantity > 0
-      and v_managed = round(v_line.quantity / v_line.package_content_quantity, 6) then
-      v_source_qty := v_line.quantity;
-      v_source_unit := lower(btrim(v_line.input_unit));
-      v_package_qty := v_line.package_content_quantity;
-      v_package_unit := v_source_unit;
+    if v_line.managed_base is null
+      and lower(normalize(btrim(v_line.input_unit))) <> lower(normalize(btrim(v_line.unit))) then
+      if v_line.input_base is null or v_line.input_base is distinct from v_line.pack_base
+        or v_line.package_content_quantity is null or v_line.package_content_quantity <= 0 then
+        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '22023';
+      end if;
+      v_source_qty := v_line.quantity * v_line.input_factor;
+      v_source_unit := v_line.input_base;
+      v_package_qty := v_line.package_content_quantity * v_line.pack_factor;
+      v_package_unit := v_line.pack_base;
     end if;
 
     if not exists (select from public.pos_item_mapping_recipes where mapping_id = v_mapping.id and inventory_item_id = v_line.id) then
       insert into public.pos_item_mapping_recipes(mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit,
-        source_package_content_quantity, source_package_content_unit, is_active, is_required, version, updated_at, updated_by)
-      values (v_mapping.id, v_line.id, v_managed, v_source_qty, v_source_unit, v_package_qty, v_package_unit, true, true, 1, now(), v_actor);
+        source_package_content_quantity, source_package_content_unit, managed_unit_snapshot, is_active, is_required, version, updated_at, updated_by)
+      values (v_mapping.id, v_line.id, v_managed, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_managed_unit, true, true, 1, now(), v_actor);
       v_changed := true;
     else
       update public.pos_item_mapping_recipes set quantity_per_pos_unit = v_managed, source_quantity = v_source_qty,
         source_unit = v_source_unit, source_package_content_quantity = v_package_qty, source_package_content_unit = v_package_unit,
-        version = version + 1, updated_at = now(), updated_by = v_actor
-      where mapping_id = v_mapping.id and inventory_item_id = v_line.id and round(quantity_per_pos_unit, 6) is distinct from v_managed;
+        managed_unit_snapshot = v_managed_unit, version = version + 1, updated_at = now(), updated_by = v_actor
+      where mapping_id = v_mapping.id and inventory_item_id = v_line.id
+        and (round(quantity_per_pos_unit, 6), source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, managed_unit_snapshot)
+          is distinct from (v_managed, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_managed_unit);
       v_changed := v_changed or found;
     end if;
   end loop;
@@ -382,5 +422,156 @@ begin
 end $$;
 revoke all on function public.pos_save_menu_deduction_v1(bigint, uuid, jsonb) from public, anon, authenticated;
 grant execute on function public.pos_save_menu_deduction_v1(bigint, uuid, jsonb) to service_role;
+
+-- The advanced editor changes one row but uses the same parent lock and
+-- version as the aggregate writer. Old forms cannot edit a retargeted rule.
+create function public.pos_admin_mutate_mapping_recipe_v1(
+  p_actor_id bigint, p_mapping_id bigint, p_recipe_id bigint, p_action text, p_change jsonb
+) returns jsonb
+language plpgsql security definer set search_path = pg_catalog, public
+set lock_timeout = '1500ms'
+as $$
+declare
+  v_actor text;
+  v_parent public.pos_item_mappings%rowtype;
+  v_row public.pos_item_mapping_recipes%rowtype;
+  v_item public.inventory%rowtype;
+  v_inventory_id bigint;
+  v_count integer;
+  v_qty numeric;
+  v_source_qty numeric;
+  v_source_unit text;
+  v_package_qty numeric;
+  v_package_unit text;
+  v_managed_unit text;
+  v_current_package numeric;
+  v_current_package_unit text;
+  v_is_required boolean;
+  v_is_active boolean;
+  v_updates_basis boolean;
+  v_restored boolean := false;
+  v_result jsonb;
+begin
+  select username into v_actor from public.users where id = p_actor_id and is_active and app_login_enabled
+    and lower(btrim(role::text)) in ('owner','master','manager','leader') for share nowait;
+  if not found or nullif(btrim(v_actor), '') is null then
+    raise exception 'POS_DEDUCTION_FORBIDDEN' using errcode = '42501';
+  end if;
+  if p_action is null or p_action not in ('add','edit','disable','delete')
+    or jsonb_typeof(p_change) is distinct from 'object' then
+    raise exception 'POS_DEDUCTION_INVALID' using errcode = '22023';
+  end if;
+
+  select * into v_parent from public.pos_item_mappings where id = p_mapping_id for no key update nowait;
+  if not found or v_parent.archived_at is not null or v_parent.mapping_type is distinct from 'recipe'
+    or p_change->'expectedMapping' is distinct from jsonb_build_object(
+      'id', v_parent.id, 'version', v_parent.mapping_version, 'productId', v_parent.pos_product_id,
+      'targetType', v_parent.target_type, 'optionId', v_parent.pos_option_id)
+    or not (p_change ? 'expectedVersion') then
+    raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
+  end if;
+
+  if p_action = 'add' then
+    v_inventory_id := (p_change->>'inventoryItemId')::bigint;
+    if v_inventory_id is null or v_inventory_id < 1 then
+      raise exception 'POS_DEDUCTION_INVALID' using errcode = '22023';
+    end if;
+    select count(*) into v_count from public.pos_item_mapping_recipes
+      where mapping_id = p_mapping_id and inventory_item_id = v_inventory_id;
+    select * into v_row from public.pos_item_mapping_recipes
+      where mapping_id = p_mapping_id and inventory_item_id = v_inventory_id order by id limit 1 for update nowait;
+    if v_count > 1 or v_row.is_active is true
+      or p_change->'expectedRecipeId' is distinct from coalesce(to_jsonb(v_row.id), 'null'::jsonb)
+      or p_change->'expectedVersion' is distinct from coalesce(to_jsonb(v_row.version), 'null'::jsonb) then
+      raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
+    end if;
+    v_restored := v_row.id is not null;
+  else
+    select * into v_row from public.pos_item_mapping_recipes
+      where id = p_recipe_id and mapping_id = p_mapping_id for update nowait;
+    if not found or p_change->'expectedVersion' is distinct from to_jsonb(v_row.version) then
+      raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
+    end if;
+    v_inventory_id := v_row.inventory_item_id;
+  end if;
+
+  if p_action = 'delete' then
+    if v_row.is_active is true then
+      raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
+    end if;
+    delete from public.pos_item_mapping_recipes where id = v_row.id;
+    v_result := jsonb_build_object('deletedRecipeId', v_row.id);
+  elsif p_action = 'disable' then
+    if v_row.is_active is not true then
+      return jsonb_build_object('recipe', to_jsonb(v_row), 'mappingVersion', v_parent.mapping_version);
+    end if;
+    update public.pos_item_mapping_recipes set is_active = false, version = version + 1,
+      updated_at = now(), updated_by = v_actor where id = v_row.id returning * into v_row;
+    v_result := jsonb_build_object('recipe', to_jsonb(v_row), 'softDeleted', true);
+  else
+    v_qty := case when p_action = 'add' or p_change ? 'quantityPerPosUnit'
+      then (p_change->>'quantityPerPosUnit')::numeric else v_row.quantity_per_pos_unit end;
+    v_is_required := case when p_action = 'add' then p_change->'isRequired' is distinct from 'false'::jsonb
+      when p_change ? 'isRequired' then p_change->'isRequired' = 'true'::jsonb else v_row.is_required end;
+    v_is_active := case when p_action = 'add' then p_change->'isActive' is distinct from 'false'::jsonb
+      when p_change ? 'isActive' then p_change->'isActive' = 'true'::jsonb else v_row.is_active end;
+    v_source_qty := case when p_change ? 'sourceQuantity' then nullif(btrim(p_change->>'sourceQuantity'), '')::numeric else v_row.source_quantity end;
+    v_source_unit := case when p_change ? 'sourceUnit' then nullif(btrim(p_change->>'sourceUnit'), '') else v_row.source_unit end;
+    v_package_qty := case when p_change ? 'sourcePackageContentQuantity' then nullif(btrim(p_change->>'sourcePackageContentQuantity'), '')::numeric else v_row.source_package_content_quantity end;
+    v_package_unit := case when p_change ? 'sourcePackageContentUnit' then nullif(btrim(p_change->>'sourcePackageContentUnit'), '') else v_row.source_package_content_unit end;
+    if v_qty is null or v_qty <= 0 or v_qty::text in ('NaN','Infinity','-Infinity')
+      or (num_nonnulls(v_source_qty, v_source_unit, v_package_qty, v_package_unit) <> 0
+        and (num_nonnulls(v_source_qty, v_source_unit, v_package_qty, v_package_unit) <> 4
+          or v_source_qty <= 0 or v_package_qty <= 0 or v_source_qty::text in ('NaN','Infinity','-Infinity')
+          or v_package_qty::text in ('NaN','Infinity','-Infinity')
+          or v_source_unit not in ('g','ml') or v_source_unit <> v_package_unit)) then
+      raise exception 'POS_DEDUCTION_INVALID' using errcode = '22023';
+    end if;
+
+    v_managed_unit := v_row.managed_unit_snapshot;
+    v_updates_basis := p_action = 'add' or p_change ?| array['quantityPerPosUnit','sourceQuantity','sourceUnit','sourcePackageContentQuantity','sourcePackageContentUnit'];
+    if v_updates_basis or (v_is_active and v_row.is_active is not true) then
+      select * into v_item from public.inventory where id = v_inventory_id for share nowait;
+      if not found then raise exception 'POS_DEDUCTION_INVALID' using errcode = '22023'; end if;
+      select case when m.factor = 1000 then case m.unit when 'g' then 'kg' else 'l' end
+          else coalesce(m.unit, lower(normalize(btrim(v_item.unit)))) end,
+        pack.unit, v_item.package_content_quantity * pack.factor
+      into v_managed_unit, v_current_package_unit, v_current_package
+      from (values (1)) seed(n)
+      left join lateral public.pos_menu_deduction_metric_v1(v_item.unit) m on true
+      left join lateral public.pos_menu_deduction_metric_v1(v_item.package_content_unit) pack on true;
+      if not v_updates_basis and v_row.managed_unit_snapshot is not null
+        and v_row.managed_unit_snapshot is distinct from v_managed_unit then
+        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      end if;
+      if v_source_qty is not null and (v_package_qty is distinct from v_current_package
+        or v_package_unit is distinct from v_current_package_unit
+        or round(v_qty, 6) is distinct from public.pos_menu_deduction_quantity_v1(v_source_qty, v_source_unit,
+          v_item.unit, v_item.package_content_quantity, v_item.package_content_unit)) then
+        raise exception 'POS_DEDUCTION_ITEM_CHANGED' using errcode = '40001';
+      end if;
+    end if;
+    if v_row.id is null then
+      insert into public.pos_item_mapping_recipes(mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity,
+        source_unit, source_package_content_quantity, source_package_content_unit, managed_unit_snapshot,
+        is_active, is_required, version, updated_at, updated_by)
+      values (p_mapping_id, v_inventory_id, v_qty, v_source_qty, v_source_unit, v_package_qty, v_package_unit, v_managed_unit,
+        v_is_active, v_is_required, 1, now(), v_actor) returning * into v_row;
+    else
+      update public.pos_item_mapping_recipes set quantity_per_pos_unit = v_qty, source_quantity = v_source_qty,
+        source_unit = v_source_unit, source_package_content_quantity = v_package_qty, source_package_content_unit = v_package_unit,
+        managed_unit_snapshot = v_managed_unit, is_active = v_is_active, is_required = v_is_required,
+        version = version + 1, updated_at = now(), updated_by = v_actor where id = v_row.id returning * into v_row;
+    end if;
+    v_result := jsonb_build_object('recipe', to_jsonb(v_row));
+    if p_action = 'add' then v_result := v_result || jsonb_build_object('reactivated', v_restored); end if;
+  end if;
+
+  update public.pos_item_mappings set mapping_version = mapping_version + 1,
+    updated_at = now(), updated_by = v_actor where id = p_mapping_id returning * into v_parent;
+  return v_result || jsonb_build_object('mappingVersion', v_parent.mapping_version);
+end $$;
+revoke all on function public.pos_admin_mutate_mapping_recipe_v1(bigint, bigint, bigint, text, jsonb) from public, anon, authenticated;
+grant execute on function public.pos_admin_mutate_mapping_recipe_v1(bigint, bigint, bigint, text, jsonb) to service_role;
 
 commit;

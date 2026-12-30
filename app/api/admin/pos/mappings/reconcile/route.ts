@@ -246,6 +246,7 @@ export async function POST() {
             .update({
               pos_product_code_snapshot: product.item_code,
               pos_product_name_snapshot: product.item_name,
+              mapping_version: Number(mapping.mapping_version ?? 1) + Number(mapping.pos_product_code_snapshot !== product.item_code),
               last_reconciled_at: now,
               updated_at: now,
               updated_by: actor.username,

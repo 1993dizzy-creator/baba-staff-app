@@ -361,6 +361,7 @@ function serializeMapping(
     sourcePackageContentUnit: mapping.source_package_content_unit ?? null,
     isActive: mapping.is_active === true,
     targetType: mapping.target_type,
+    posProductId: mapping.pos_product_id == null ? null : Number(mapping.pos_product_id),
     posOptionId: mapping.pos_option_id,
     mappingVersion: Number(mapping.mapping_version ?? 1),
     posItemCode: mapping.pos_item_code,

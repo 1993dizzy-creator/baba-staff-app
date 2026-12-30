@@ -53,6 +53,7 @@ export type CostRecipe = {
 // The existing deduction settings, read only.
 export type DeductionMapping = {
   id?: number;
+  targetType?: string;
   productId: number;
   optionId: string | null;
   type: string;
@@ -70,6 +71,7 @@ export type DeductionMapping = {
 };
 export type DeductionLine = {
   id?: number;
+  managedUnitSnapshot?: string | null;
   inventoryItemId: number;
   quantity: number;
   sourceQuantity: number | null;
@@ -81,7 +83,7 @@ export type DeductionLine = {
   version?: number | null;
 };
 export type KegLink = { productId: number; inventoryItemId: number; quantity: number; unit: string };
-export type CostMenuOption = { id: string; name: string; group: string; price: number };
+export type CostMenuOption = { id: string; name: string; group: string; price: number; identified?: false };
 export type CostMenu = {
   id: number;
   posItemId: string | null;

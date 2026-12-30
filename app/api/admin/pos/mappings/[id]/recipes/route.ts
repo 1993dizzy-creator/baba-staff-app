@@ -8,6 +8,9 @@ import {
   getSupabaseErrorCode,
   inventoryItemExists,
   isMappingWriteConflict,
+  matchesLegacyMappingExpectation,
+  mappingRecipeConflict,
+  mutateMappingRecipe,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
 
@@ -56,8 +59,8 @@ function isValidSourceRecipeInput(params: {
   );
 }
 
-async function getAuthorizedMapping(mappingIdValue: string) {
-  const auth = await getMappingAdminActor();
+async function getAuthorizedMapping(mappingIdValue: string, auth?: Awaited<ReturnType<typeof getMappingAdminActor>>) {
+  auth ??= await getMappingAdminActor();
   if (!auth.ok) {
     return {
       response: NextResponse.json(
@@ -100,7 +103,7 @@ async function getAuthorizedMapping(mappingIdValue: string) {
     };
   }
 
-  return { mappingId, actor };
+  return { mappingId, actor, mapping };
 }
 
 async function serializeRecipes(mappingId: number) {
@@ -210,9 +213,20 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
-    const authorization = await getAuthorizedMapping(id);
-    if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const auth = await getMappingAdminActor();
+    if (!auth.ok) return NextResponse.json({ ok: false, error: auth.code, code: auth.code }, { status: auth.status });
+    const mappingId = getPositiveInteger(id);
+    if (!mappingId) return NextResponse.json({ ok: false, error: "Invalid mapping id." }, { status: 400 });
+    const guarded = await mutateMappingRecipe(auth.actor.id, mappingId, null, "add", body);
+    if (guarded?.response) return guarded.response;
+    if (guarded?.result) {
+      const recipes = await serializeRecipes(mappingId);
+      return NextResponse.json({ ok: true, ...guarded.result, recipes }, { status: guarded.result.reactivated ? 200 : 201 });
+    }
+    const authorization = await getAuthorizedMapping(id, auth);
+    if ("response" in authorization) return authorization.response;
+    if (!matchesLegacyMappingExpectation(body.expectedMapping, authorization.mapping)) return mappingRecipeConflict();
 
     const inventoryItemId = getPositiveInteger(body.inventoryItemId);
     const quantityPerPosUnit = getPositiveNumber(body.quantityPerPosUnit);
