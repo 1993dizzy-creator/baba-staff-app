@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, SHEET_REVIEW_SHARE_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const REVIEW = 'ledger.inventory_purchase_review';
 const r = async (c, sql, args) => (await c.query(sql, args)).rows;
@@ -22,6 +22,7 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
     await admin.query(LEDGER_SOURCE_TABLES);
     await admin.query(SHEET_REVIEW_MIGRATION);
     await admin.query(SHEET_REVIEW_NET_MIGRATION);
+    await admin.query(SHEET_REVIEW_SHARE_MIGRATION);
     await admin.query(`update notification_private.policies set enabled = true where type_code='${REVIEW}';
       ${agePolicySql(REVIEW, '20 days')}
       update notification_private.work_runtime set sheet_review_from = now() - interval '20 days';`);
@@ -57,6 +58,40 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
       assert.equal(await open(), 3);
     });
 
+    await t.test('one change of receiving account, three POS lines at once: each of its two movements is used once', async () => {
+      await admin.query(`alter table ledger_transactions drop constraint ledger_transaction_recognition_policy;
+        alter table ledger_transactions add constraint ledger_transaction_recognition_policy check (
+          (type in ('income','expense','sales','expense_recognition')) = (recognition_month is not null and category_id is not null));`);
+      const entry = (id, type, source, key, amount, accounts) => admin.query(`set session_replication_role = replica;
+        insert into ledger_transactions(id,operation_id,type,occurred_at,business_date,amount,economic_effect_sign,status,source_type,source_key,created_by,confirmed_by,recognition_month,category_id) overriding system value
+          values (${id},gen_random_uuid(),'${type}',now(),'${d}',${amount},1,'confirmed','${source}','${key}',1,1,${type === 'sales' ? `date_trunc('month','${d}'::date),1` : 'null,null'});
+        ${Object.entries(accounts).map(([code, value]) => `insert into ledger_movements(transaction_id,fund_account_id,amount) select ${id},id,${value} from ledger_fund_accounts where code='${code}';`).join('')}
+        set session_replication_role = origin;`);
+      const lines = [['cash', 9901, 'store_cash', 900000, 409800], ['other', 9902, 'cho_personal_custody', 100000, 590200], ['other-two', 9903, 'cho_personal_custody', 200000, 690200]];
+      const both = v => ({ sheet: v, app: v });
+      const sales = (runId, minutes, items) => ({ ...run(runId, minutes, []), areas: ['sales'],
+        steps: Object.fromEntries(['sheet', 'app', 'pos', 'postCheck'].map(s => [s, { status: 'ok', checkedAt: at(minutes), ref: `evidence-${s}`, count: 5 }])),
+        items: items.map(([name, id, account, app, sheet, also]) => ({ sourceKey: `pos:${d}:${name}`, fingerprint: 'a'.repeat(32), businessDate: d, area: 'sales', confirmedAt: at(minutes), status: also ? 'matched' : 'mismatch',
+          relation: { kind: 'ledger_transaction', id, ...(also ? { also } : {}) }, compared: { amount: { sheet, app: also ? sheet : app }, account: both(account), businessDate: both(d) } })) });
+      for (const [name, id, account, app] of lines) await entry(id, 'sales', 'pos_sales_daily_payment', `pos:${d}:${name}`, app, { [account]: app });
+      assert.deepEqual((await publish(admin, sales('parallel-lines', 19, lines))).results.map(x => x.status), ['created', 'created', 'created']);
+      await entry(9904, 'transfer', 'manual', `sheet-entry:file:20261201:${d}:custody-cash-to-cho`, 490200, { store_cash: -490200, cho_personal_custody: 490200 });
+      // Each connection reports its own line, and sends the same run again while another one is being decided.
+      const results = await Promise.all(lines.map(async (line, i) => {
+        for (let n = 0; n < 200; n++) {
+          const result = await publish(connections[i], sales(`parallel-line-${i}`, 15, [[...line, [9904]]]));
+          if (result.status !== 'busy') return result.results.map(x => [x.status, x.reason ?? null])[0];
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return ['busy', null];
+      }));
+      assert.deepEqual(results[0], ['resolved', null]);
+      assert.deepEqual(results.slice(1).sort(), [['resolved', null], ['unproven', 'entry_in_use']]);
+      assert.deepEqual(await r(admin, "select sheet_account a,count(*)::int n from notification_private.ledger_sheet_review_cases where 9904 = any(entries) group by 1 order by 1"),
+        [{ a: 'cho_personal_custody', n: 1 }, { a: 'store_cash', n: 1 }]);
+      assert.equal(await open(), 4); // three from before, and the refused line
+    });
+
     await t.test('a policy change in progress: busy, nothing half recorded; then the committed policy decides', async () => {
       const [a, b] = connections;
       await a.query('begin');
@@ -66,7 +101,7 @@ test('sheet runs on real PostgreSQL', { timeout: 120000 }, async t => {
       assert.equal((await r(admin, "select count(*)::int n from notification_private.ledger_sheet_review_cases where source_key like '%dd'"))[0].n, 0);
       await a.query('commit');
       assert.deepEqual((await publish(b, next)).results.map(x => x.status), ['disabled']);
-      assert.equal(await open(), 3);
+      assert.equal(await open(), 4);
     });
   } finally { await cluster.stop(); }
 });

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { refineFixture } from './helpers/work-refine-fixture.mjs';
-import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
+import { LEDGER_SOURCE_TABLES, RETIRE_PENDING_MIGRATION, SHEET_REVIEW_MIGRATION, SHEET_REVIEW_NET_MIGRATION, SHEET_REVIEW_SHARE_MIGRATION, agePolicySql } from './helpers/work-notification-fixture.mjs';
 
 const REVIEW = 'ledger.inventory_purchase_review';
 const OWNER = 2, MASTER = 8, MANAGER = 9;
@@ -82,7 +82,7 @@ const payment = async (db, id, { payables, account = 'store_cash', ...rest }) =>
 
 /** Purchases 720 / 721 (Won Mart, booked 200,000 / 300,000, unpaid) and confirmed entries of every other area. */
 const TX = { expense: 9101, income: 9102, sales: 9103, card: 9104, payroll: 9105, transfer: 9106, recurring: 9107, twice: 9108, twice2: 9109, only: 9110, half: 9111 };
-async function fixture({ enabled = true, push = false, net = true } = {}) {
+async function fixture({ enabled = true, push = false, net = true, share = net } = {}) {
   const db = await refineFixture();
   await db.exec(RETIRE_PENDING_MIGRATION);
   // The ledger fixture predates the production rule for sales and recognition entries.
@@ -92,6 +92,7 @@ async function fixture({ enabled = true, push = false, net = true } = {}) {
       (type in ('income','expense','sales','expense_recognition')) = (recognition_month is not null and category_id is not null));`);
   await db.exec(SHEET_REVIEW_MIGRATION);
   if (net) await db.exec(SHEET_REVIEW_NET_MIGRATION);
+  if (share) await db.exec(SHEET_REVIEW_SHARE_MIGRATION);
   const { d, prev } = await clock(db);
   await db.exec(`insert into inventory_logs(id,item_id,item_name,item_name_vi,category,unit,change_quantity,new_purchase_price,new_supplier,business_date,source,reason,purchase_supplier_partner_id,source_actor_user_id)
     values (720,1,'QA 맥주','QA Bia','Drinks','can',10,20000,'Won Mart','${d}','quick_save','purchase',10,1),(721,1,'QA 맥주','QA Bia','Drinks','can',15,20000,'Won Mart','${d}','quick_save','purchase',10,1)`);
@@ -640,9 +641,10 @@ const POS_LINES = {
   49: { pos: 6652, name: 'other', account: 'cho_personal_custody', app: 2514000, sheet: 2820000, also: [6690, 6691] },
 };
 const manual = (db, c, id, type, name, amount, accounts, extra = {}) => entry(db, id, { type, amount, accounts, date: c.d, category: 1, sourceKey: `${SHEET}:${c.d}:${name}`, ...extra });
-const posLine = async (db, c, { pos, name, account, app, sheet }, minutes = 90) => {
+const openLine = async (db, c, line, minutes = 90) => {
+  const { pos, name, account, app } = line;
   await entry(db, pos, { type: 'sales', source: 'pos_sales_daily_payment', sourceKey: `pos:${c.d}:${name}`, amount: app, category: 1, accounts: { [account]: app }, date: c.d, ago: 4320 });
-  assert.deepEqual(statuses(await publish(db, run(c, minutes, [netItem(c, POS_LINES[name === 'cash' ? 43 : 49], { status: 'mismatch', also: [], app })]))), ['created']);
+  assert.deepEqual(statuses(await publish(db, run(c, minutes, [netItem(c, line, { status: 'mismatch', also: [], app })]))), ['created']);
 };
 const netItem = (c, line, { status = 'matched', also = line.also, app = line.sheet, sheet = line.sheet, account = line.account, date = c.d, ...extra } = {}) => ({
   sourceKey: `pos:${c.d}:${line.name}`, fingerprint: FP, area: 'sales', businessDate: c.d, status,
@@ -659,7 +661,7 @@ const supplements = async (db, c) => {
 const REFUSED = [{ index: 0, reason: 'relation_area' }];
 
 scenario('net match: #43 (cash 2,044,600) and #49 (Cho 2,820,000) could not be confirmed; now both resolve and nothing else changes', { net: false }, async (db, c) => {
-  await posLine(db, c, POS_LINES[43], 95); await posLine(db, c, POS_LINES[49], 94);
+  await openLine(db, c, POS_LINES[43], 95); await openLine(db, c, POS_LINES[49], 94);
   await supplements(db, c);
   const both = minutes => run(c, minutes, [netItem(c, POS_LINES[43]), netItem(c, POS_LINES[49])]);
   assert.deepEqual((await publish(db, both(60))).errors, [0, 1].map(index => ({ index, reason: 'relation_area' })), 'before the migration');
@@ -688,7 +690,7 @@ scenario('net match: #43 (cash 2,044,600) and #49 (Cho 2,820,000) could not be c
 });
 
 scenario('net match: 12/23 lines corrected through the existing pos adjustment keys', {}, async (db, c) => {
-  await posLine(db, c, POS_LINES[43]);
+  await openLine(db, c, POS_LINES[43]);
   await manual(db, c, 6504, 'balance_adjustment', '', 42900, { store_cash: -42900 }, { sourceKey: `sheet-recon:${c.d}:pos-manual-confirmed:receipt:9653:rev2:cash:v1` });
   const change = { change: { kind: 'sheet', changedAt: c.at(70), ref: 'sheet2026:rev-95' } };
   assert.deepEqual(statuses(await publish(db, run(c, 50, [netItem(c, POS_LINES[43], { also: [6504], sheet: 1766500, app: 1766500, ...change })]))), ['resolved']);
@@ -696,7 +698,7 @@ scenario('net match: 12/23 lines corrected through the existing pos adjustment k
 
 scenario('net match: anything else stays unresolved', {}, async (db, c) => {
   const line = POS_LINES[43];
-  await posLine(db, c, line, 95); await posLine(db, c, POS_LINES[49], 94);
+  await openLine(db, c, line, 95); await openLine(db, c, POS_LINES[49], 94);
   await supplements(db, c);
   const send = (minutes, item) => publish(db, run(c, minutes, [item], { businessDateFrom: c.prev }));
   const state = async () => JSON.stringify([(await events(db)).map(e => [e.id, e.status, e.seen]), await rows(db, 'select * from notification_private.ledger_sheet_review_cases order by id')]);
@@ -747,9 +749,160 @@ scenario('net match: anything else stays unresolved', {}, async (db, c) => {
   await refused('reversed', netItem(c, line));
   await cancel(db, 9830);
   assert.equal(await state(), before, 'nothing above changed a case or a notification');
-  // One entry for two lines of one run: the first keeps it.
-  await manual(db, c, 9840, 'transfer', 'custody-shared', 306000, { store_cash: -306000, cho_personal_custody: 306000 });
-  const both = [netItem(c, line), netItem(c, POS_LINES[49], { also: [6687, 9840], sheet: 3037800, app: 3037800, change: { kind: 'sheet', changedAt: c.at(12), ref: 'sheet2026:rev-96' } })];
-  assert.deepEqual(reasons(await publish(db, run(c, 10, both))), [['resolved', null], ['unproven', 'entry_in_use']]);
-  assert.deepEqual((await events(db)).map(e => e.status), ['resolved', 'open']);
+  // One income for two lines of one run: the first keeps it. (A change of receiving account: see the shared custody tests.)
+  const second = { pos: 9841, name: 'extra', account: 'store_cash', app: 100000, sheet: 190000, also: [6686] };
+  await openLine(db, c, second, 12);
+  assert.deepEqual(reasons(await publish(db, run(c, 10, [netItem(c, line), netItem(c, second)]))), [['resolved', null], ['unproven', 'entry_in_use']]);
+  assert.deepEqual((await events(db)).map(e => e.status), ['resolved', 'open', 'open']);
+});
+
+/** Production entries of notifications #63 (case 22) and #64 (case 23): 6707 moved receipt 9771 from cash to Cho. */
+const CASH_LINE = { pos: 6692, name: 'cash', account: 'store_cash', app: 2554600, sheet: 2745200, also: [6707, 6709] };
+const CHO_LINE = { pos: 6695, name: 'other', account: 'cho_personal_custody', app: 2078800, sheet: 3031000, also: [6707, 6708] };
+const custody = (db, c, id, name) => manual(db, c, id, 'transfer', name, 490200, { store_cash: -490200, cho_personal_custody: 490200 });
+const sharedLines = async (db, c) => {
+  await openLine(db, c, CASH_LINE, 95); await openLine(db, c, CHO_LINE, 94);
+  await custody(db, c, 6707, 'custody-table1-receipt-9771-cash-to-cho');
+  await manual(db, c, 6708, 'income', 'income-cho-20-table1-receipt-9771-extra', 462000, { cho_personal_custody: 462000 });
+  await manual(db, c, 6709, 'income', 'income-cash-20-table4-receipt-9772-extra', 680800, { store_cash: 680800 });
+};
+const caseRows = db => rows(db, 'select source_key,active,generation,entries::text e from notification_private.ledger_sheet_review_cases order by id');
+const sendAt = async (db, c, minutes, ...items) => reasons(await publish(db, run(c, minutes, items)));
+const RESOLVED = ['resolved', null], IN_USE = ['unproven', 'entry_in_use'];
+
+scenario('shared custody: #63 resolved and #64 entry_in_use before; now #64 resolves on its own movement and nothing else changes', { share: false }, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE), netItem(c, CHO_LINE)), [RESOLVED, IN_USE]);
+  const acl = () => one(db, "select proacl::text acl,provolatile,prosecdef,proconfig::text cfg,(select count(*)::int from pg_proc x where x.proname like 'ledger_sheet_review%') n from pg_proc where proname='ledger_sheet_review_identity'");
+  const before = await untouched(db), rights = await acl(), list = await events(db), cases = await caseRows(db);
+  await db.exec(SHEET_REVIEW_SHARE_MIGRATION);
+  assert.deepEqual([await acl(), await events(db), await untouched(db), await caseRows(db)], [rights, list, before, cases], 'installing it decides nothing');
+  await assert.rejects(db.exec(SHEET_REVIEW_SHARE_MIGRATION), /Unexpected notification baseline/); await db.exec('rollback');
+  assert.deepEqual(await sendAt(db, c, 70, netItem(c, CHO_LINE)), [RESOLVED]);
+  const after = await events(db);
+  assert.deepEqual(after.map(e => [e.status, e.resolution_reason]), [['resolved', 'sheet_match_confirmed'], ['resolved', 'sheet_match_confirmed']]);
+  assert.deepEqual(after[0], list[0], '#63 is not touched');
+  assert.deepEqual((await caseRows(db)).map(x => x.e), ['{6692,6707,6709}', '{6695,6707,6708}']);
+  assert.deepEqual(await sendAt(db, c, 60, netItem(c, CHO_LINE), netItem(c, CASH_LINE)), [['already_matched', null], ['already_matched', null]]);
+  assert.equal((await events(db)).length, 2);
+  assert.deepEqual(await untouched(db), before);
+});
+
+for (const [name, order] of [['one run, cash first', [[CASH_LINE, CHO_LINE]]], ['one run, Cho first', [[CHO_LINE, CASH_LINE]]],
+  ['two runs, cash first', [[CASH_LINE], [CHO_LINE]]], ['two runs, Cho first', [[CHO_LINE], [CASH_LINE]]]]) {
+  scenario(`shared custody: ${name}`, {}, async (db, c) => {
+    await sharedLines(db, c);
+    let minutes = 80;
+    for (const lines of order) assert.deepEqual(await sendAt(db, c, minutes -= 10, ...lines.map(l => netItem(c, l))), lines.map(() => RESOLVED));
+    assert.deepEqual((await events(db)).map(e => e.status), ['resolved', 'resolved']);
+  });
+}
+
+scenario('shared custody: cancelled, both lines open again and close with the entry booked instead', {}, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE), netItem(c, CHO_LINE)), [RESOLVED, RESOLVED]);
+  await cancel(db, 6707);
+  assert.equal((await publish(db, run(c, 75, [netItem(c, CHO_LINE)]))).status, 'invalid_items', 'a cancelled entry confirms nothing');
+  assert.deepEqual(await sendAt(db, c, 70, netItem(c, CASH_LINE, { status: 'mismatch', also: [6709], app: 3235400 }),
+    netItem(c, CHO_LINE, { status: 'mismatch', also: [6708], app: 2540800 })), [['created', null], ['created', null]]);
+  await custody(db, c, 6710, 'custody-table1-receipt-9771-cash-to-cho-v2');
+  assert.deepEqual(await sendAt(db, c, 60, netItem(c, CHO_LINE, { also: [6710, 6708] })), [RESOLVED]);
+  assert.deepEqual(await sendAt(db, c, 50, netItem(c, CASH_LINE, { also: [6710, 6709] })), [RESOLVED]);
+  assert.deepEqual((await caseRows(db)).map(x => [x.active, x.generation, x.e]), [[false, 2, '{6692,6709,6710}'], [false, 2, '{6695,6708,6710}']]);
+});
+
+scenario('shared custody: reversed in part, then in full: a line opens again although both hold the entry', {}, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE), netItem(c, CHO_LINE)), [RESOLVED, RESOLVED]);
+  const reverse = (id, amount) => entry(db, id, { type: 'transfer', source: 'ledger_correction', of: 6707, amount, sign: -1, date: c.d, accounts: { store_cash: amount, cho_personal_custody: -amount } });
+  await reverse(6711, 90200);
+  await cancel(db, CASH_LINE.pos); // what happened to the other line does not hide this one
+  assert.deepEqual(await sendAt(db, c, 70, netItem(c, CHO_LINE, { status: 'mismatch', app: 2940800 })), [['created', null]]);
+  await reverse(6712, 400000);
+  assert.deepEqual(await sendAt(db, c, 60, netItem(c, CHO_LINE, { status: 'mismatch', also: [6708], app: 2540800 })), [['observed', null]]);
+  assert.deepEqual((await caseRows(db)).map(x => x.e), ['{6692,6707,6709}', '{6695,6708}']);
+});
+
+scenario('shared custody: a third case, the same account and other areas still find it in use', {}, async (db, c) => {
+  await sharedLines(db, c);
+  const cash2 = { pos: 9851, name: 'cash-two', account: 'store_cash', app: 600000, sheet: 109800, also: [6707] };
+  const cho2 = { pos: 9852, name: 'cho-two', account: 'cho_personal_custody', app: 100000, sheet: 590200, also: [6707] };
+  const bank = { pos: 9853, name: 'bank', account: 'baba_corporate_bank', app: 100000, sheet: 590200, also: [6707] };
+  await openLine(db, c, cash2, 92); await openLine(db, c, cho2, 91); await openLine(db, c, bank, 90);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE)), [RESOLVED]);
+  // The cash movement is used once; the Cho movement is still free, and also used once.
+  assert.deepEqual(await sendAt(db, c, 78, netItem(c, cash2)), [IN_USE]);
+  assert.deepEqual(await sendAt(db, c, 76, netItem(c, CHO_LINE), netItem(c, cho2)), [RESOLVED, IN_USE]);
+  assert.deepEqual(await sendAt(db, c, 74, netItem(c, cash2)), [IN_USE]);
+  assert.deepEqual((await publish(db, run(c, 72, [netItem(c, bank)]))).errors, REFUSED);
+  assert.deepEqual(await sendAt(db, c, 70, mismatch(c, 'transfer', { amount: { sheet: 1, app: 490200 } }, tx(6707))), [['held', 'entry_in_use']]);
+  // The other supplements stay with one line.
+  assert.deepEqual(await sendAt(db, c, 68, netItem(c, { ...cash2, sheet: 1280800, also: [6709] }, { change: { kind: 'sheet', changedAt: c.at(69), ref: 'sheet2026:rev-97' } })), [IN_USE]);
+  assert.deepEqual((await caseRows(db)).map(x => x.active), [false, false, true, true, true]);
+});
+
+scenario('shared custody: held by a transfer case first, no POS line can take it', {}, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, mismatch(c, 'transfer', { amount: { sheet: 1, app: 490200 } }, tx(6707))), [['created', null]]);
+  assert.deepEqual(await sendAt(db, c, 70, netItem(c, CASH_LINE), netItem(c, CHO_LINE)), [IN_USE, IN_USE]);
+});
+
+scenario('shared custody: a false or incomplete statement changes nothing', {}, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE)), [RESOLVED]);
+  const before = JSON.stringify([await events(db), await caseRows(db)]);
+  assert.deepEqual(await sendAt(db, c, 78, netItem(c, CHO_LINE, { also: [6707] })), [['held', 'app_value_amount']]);
+  assert.deepEqual((await publish(db, run(c, 76, [netItem(c, CHO_LINE, { status: 'mismatch', sheet: 3031001 })]))).errors, REFUSED);
+  assert.equal((await publish(db, run(c, 74, [netItem(c, CHO_LINE)], { steps: { pos: { status: 'not_run' } } }))).status, 'incomplete');
+  assert.equal(JSON.stringify([await events(db), await caseRows(db)]), before);
+});
+
+/** The identity function itself, past the item checks that refuse most of these first. */
+scenario('shared custody: identity verifies the ledger and the recorded cases, not the item', {}, async (db, c) => {
+  await sharedLines(db, c);
+  assert.deepEqual(await sendAt(db, c, 80, netItem(c, CASH_LINE)), [RESOLVED]);
+  const good = { key: `pos:${c.d}:other`, area: 'sales', from: c.d, to: c.d, status: 'matched', sheetAccount: 'cho_personal_custody',
+    entries: [6695, 6707, 6708], linked: [], compared: netItem(c, CHO_LINE).compared };
+  const identity = async (o = {}, key = good.key) => (await one(db, `select notification_private.ledger_sheet_review_identity(
+    (select x from notification_private.ledger_sheet_review_cases x where x.source_key=$1),$2::jsonb) r`, [key, JSON.stringify({ ...good, ...o })])).r;
+  assert.equal(await identity(), null);
+  assert.equal(await identity({}, 'no-such-case'), 'entry_in_use');
+  for (const o of [{ status: 'mismatch' }, { area: 'transfer' }, { from: c.prev }, { sheetAccount: 'store_cash' }, { linked: [6707] },
+    { entries: [6695, 6708], linked: [6707] }, { entries: [6695, 6707, 6708, 6709] }]) assert.equal(await identity(o), 'entry_in_use', JSON.stringify(o));
+  // Each change alone makes it an ordinary entry again; undone by the rollback.
+  const cases = 'update notification_private.ledger_sheet_review_cases set';
+  const mine = `where source_key='pos:${c.d}:other'`, other = `where source_key='pos:${c.d}:cash'`;
+  const fund = code => `(select id from ledger_fund_accounts where code='${code}')`;
+  const move = (code, value) => `update ledger_movements set amount=${value} where transaction_id=6707 and fund_account_id=${fund(code)}`;
+  const set = (id, change) => `update ledger_transactions set ${change} where id=${id}`;
+  const broken = {
+    'closed case': `${cases} active=false ${mine}`,
+    'other area': `${cases} area='income' ${other}`,
+    'other day': `${cases} date_from='${c.prev}' ${other}`,
+    'same account': `${cases} sheet_account='cho_personal_custody' ${other}`,
+    'account not in the transfer': `${cases} sheet_account='baba_corporate_bank' ${other}`,
+    'other case without its POS entry': `${cases} entries='{6707,6709}' ${other}`,
+    'case without its POS entry': `${cases} entries='{}' ${mine}`,
+    'POS entry cancelled': set(6692, "status='cancelled'"),
+    'POS entry not from POS': set(6692, "source_type='manual'"),
+    'POS entry of another day': set(6692, `business_date='${c.prev}'`),
+    'POS entry on another account': `update ledger_movements set fund_account_id=${fund('baba_corporate_bank')} where transaction_id=6692`,
+    'a real transfer': set(6707, `source_key='${SHEET}:${c.d}:transfer-cash-to-cho'`),
+    'key of another day': set(6707, `source_key='${SHEET}:${c.prev}:custody-x'`),
+    'key without the sheet': set(6707, "source_key='custody-x'"),
+    'not manual': set(6707, "source_type='pos_sales_daily_payment'"),
+    'not a transfer': set(6707, "type='balance_adjustment'"),
+    'transfer of another day': set(6707, `business_date='${c.prev}'`),
+    'transfer cancelled': set(6707, "status='cancelled'"),
+    'different amounts': move('store_cash', -490100),
+    'not the amount of the entry': `${move('store_cash', -490100)};${move('cho_personal_custody', 490100)}`,
+    'same sign': move('store_cash', 490200),
+    'one movement only': 'delete from ledger_movements where transaction_id=6707 and amount<0',
+    'three accounts': `insert into ledger_movements(transaction_id,fund_account_id,amount) values (6707,${fund('baba_corporate_bank')},5)`,
+  };
+  for (const [why, sql] of Object.entries(broken)) {
+    await db.exec(`begin; set local session_replication_role = replica; ${sql};`);
+    try { assert.equal(await identity(), 'entry_in_use', why); } finally { await db.exec('rollback'); }
+  }
+  assert.equal(await identity(), null);
 });
