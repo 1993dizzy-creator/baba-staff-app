@@ -13,14 +13,14 @@ export const keepingExpiryText = {
     expired: "만료 키핑", soon: "만료 예정 키핑",
     confirm: "확인", confirming: "처리 중…", moreRows: (count: number) => `${count}건 더 보기`,
     checkFailed: "확인 처리 상태를 불러오지 못했습니다.", confirmed: "확인 처리했습니다. 키핑 보관 상태는 변경되지 않습니다.",
-    clear: "만료 필터 해제", loading: "만료 업무 확인 중…",
+    filters: { all: "전체", expired: "만료", soon: "만료 예정" }, loading: "만료 업무 확인 중…",
     unavailable: "만료 업무를 확인할 수 없습니다.", unknownDate: "만료일 확인 불가",
   },
   vi: {
     expired: "Rượu giữ đã hết hạn", soon: "Rượu giữ sắp hết hạn",
     confirm: "Đã xem", confirming: "Đang lưu…", moreRows: (count: number) => `Xem thêm ${count} mục`,
     checkFailed: "Không thể tải trạng thái đã xác nhận.", confirmed: "Đã ghi nhận xác nhận. Tình trạng lưu giữ không thay đổi.",
-    clear: "Bỏ lọc theo hạn", loading: "Đang kiểm tra hạn lưu giữ…",
+    filters: { all: "Tất cả", expired: "Hết hạn", soon: "Sắp hết hạn" }, loading: "Đang kiểm tra hạn lưu giữ…",
     unavailable: "Không thể kiểm tra hạn lưu giữ.", unknownDate: "Chưa rõ ngày hết hạn",
   },
 } as const;

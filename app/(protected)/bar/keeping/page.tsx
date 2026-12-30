@@ -21,8 +21,8 @@ import { notificationDetailText } from "@/lib/text/notifications";
 import { ui } from "@/lib/styles/ui";
 
 type Result = { items: BarKeepingListItem[]; hasMore: boolean; nextCursor: string | null; capabilities: { manage: boolean } };
-/** The due keepings still to be checked; the confirmed ones are left out by the server. */
-type ExpiryWork = { items: KeepingExpiryItem[]; check: KeepingExpiryCheck };
+/** items: the due keepings still to be checked, without the confirmed ones. due: how many are really due, confirmed or not. */
+type ExpiryWork = { due: { expired: number; soon: number }; items: KeepingExpiryItem[]; check: KeepingExpiryCheck };
 type Counts = { active: number; closed: number };
 type CountsRead = { status: "loading" | "failed" | "forbidden" | "signed-out" }
   | { status: "ready"; counts: Counts; expiryWork?: ExpiryWork | null };
@@ -184,7 +184,7 @@ function KeepingList({ scope }: { scope: string | null }) {
       }
       const work = result.expiryWork;
       const expiryWork = !scope || work === undefined ? undefined
-        : work && Array.isArray(result.expiryItems) ? { items: result.expiryItems, check: result.expiryCheck } : null;
+        : work && Array.isArray(result.expiryItems) ? { due: work, items: result.expiryItems, check: result.expiryCheck } : null;
       setCountsRead({ status: "ready", counts, expiryWork });
     } catch {
       if (isCurrent()) setCountsRead({ status: "failed" });
@@ -273,16 +273,20 @@ function KeepingList({ scope }: { scope: string | null }) {
         </select>
       </div>
 
+      {status === "active" && <div role="group" aria-label={t.expiryFilter} style={{ display: "grid", gridTemplateColumns: "2fr 3fr 4fr", gap: 6, marginBottom: 8 }}>
+        {(["all", "expired", "soon"] as const).map((value) => {
+          const selected = (expiry ?? "all") === value;
+          const due = value === "all" ? undefined : expiryWork?.due[value];
+          return <button key={value} type="button" aria-pressed={selected} onClick={() => replace({ status: "active", expiry: value === "all" ? null : value }, true)} style={filterButton(selected)}><span>{et.filters[value]}</span>{due !== undefined && <span>{due}</span>}</button>;
+        })}
+      </div>}
+
       {zone ? <div style={{ minHeight: 34, marginBottom: 8, padding: "6px 9px", borderRadius: 8, background: "#f3f4f6", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "#374151", fontSize: 12, fontWeight: 700 }}><span>{zone} {lang === "vi" ? "· khu vực" : "구역 키핑"}</span><button type="button" onClick={() => replace({ zone: null })} style={{ minHeight: 28, padding: "3px 8px", border: "1px solid #d1d5db", borderRadius: 7, background: "#fff", color: "#4b5563", fontSize: 11 }}>{lang === "vi" ? "Bỏ" : "해제"}</button></div> : null}
 
       {currentList && !waiting && manage ? <Link href="/bar/keeping/new" style={{ ...primaryButtonStyle, display: "block", textAlign: "center", textDecoration: "none", marginBottom: 10, fontSize: 14, fontWeight: 700, letterSpacing: "-0.2px" }}>{t.newKeeping}</Link> : null}
       <div className="bar-keeping-scroll">
       {workItems.length > 0 && <div style={{ marginBottom: 8 }}><WorkBannerGroup items={workItems} lang={lang} /></div>}
       {confirmResult && <p role={confirmResult.role} style={{ margin: "0 0 8px", fontSize: 13, fontWeight: 700, color: confirmResult.role === "alert" ? "#b91c1c" : "#15803d" }}>{confirmResult.text}</p>}
-      {expiry && <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 8, fontSize: 13 }}>
-        <strong>{t.expiryFilter} · {et[expiry]}</strong>
-        <button type="button" onClick={() => replace({ expiry: null }, true)} style={secondaryButtonStyle}>{et.clear}</button>
-      </div>}
       {failure?.kind === "forbidden" && <State role="alert" message={rt.listForbidden} />}
       {failure?.kind === "failed" && <State role="alert" message={failure.cursor ? (lang === "vi" ? "Không thể tải thêm danh sách giữ rượu. Danh sách hiện tại được giữ nguyên." : "추가 키핑을 불러오지 못했습니다. 기존 목록은 유지됩니다.") : rt.listFailed} action={<button disabled={more} onClick={() => void load(failure.cursor)} style={secondaryButtonStyle}>{t.retry}</button>} />}
         <div aria-busy={waiting} style={{ display: "grid", gap: 8 }}>
@@ -301,6 +305,10 @@ function State({ message, action, role }: { message: string; action?: React.Reac
 
 function statusButton(active: boolean): React.CSSProperties {
   return { minWidth: 0, border: active ? "1px solid #93c5fd" : "1px solid transparent", borderRadius: 8, background: active ? "#eff6ff" : "transparent", color: active ? "#1d4ed8" : "#6b7280", padding: "8px 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6, fontSize: 13, fontWeight: 900, cursor: "pointer", boxShadow: active ? "0 1px 2px rgba(15, 23, 42, 0.08)" : "none", whiteSpace: "nowrap", overflow: "hidden" };
+}
+
+function filterButton(active: boolean): React.CSSProperties {
+  return { minWidth: 0, minHeight: 44, padding: "0 6px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 5, border: `1px solid ${active ? "#93c5fd" : "#d1d5db"}`, borderRadius: 10, background: active ? "#eff6ff" : "#fff", color: active ? "#1d4ed8" : "#4b5563", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer" };
 }
 
 function CountBadge({ count, active }: { count: number; active: boolean }) {

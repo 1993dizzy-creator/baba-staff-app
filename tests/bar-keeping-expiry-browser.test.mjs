@@ -107,7 +107,7 @@ test("KO/VI banners expose exact totals, clear scoped filters, preserve sort and
 
       await page.evaluate(() => window.qa.setQuery("status=active&expiry=soon&sort=expiry_soon"));
       assert.match(await respond(page, "list", 3, list(3)), /expiry=soon/);
-      await page.getByRole("button", { name: lang === "ko" ? "만료 필터 해제" : "Bỏ lọc theo hạn" }).click();
+      await page.getByRole("button", { name: lang === "ko" ? "전체" : "Tất cả", exact: true }).click();
       assert.doesNotMatch(await respond(page, "list", 4, list(2)), /expiry=/);
       await page.evaluate(() => window.qa.setQuery("status=active&expiry=expired&sort=expiry_soon"));
       assert.match(await respond(page, "list", 5, list(4)), /expiry=expired/);
@@ -352,6 +352,71 @@ test("KEEPING-01: one line per keeping, its own confirmation, and nothing confir
     await respond(page, "counts", 1, answer([due(1, -1)]));
     await page.locator("[data-work-banner=failure]").waitFor({ state: "detached" });
     assert.equal(await rowsOf(page).count(), 1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("KEEPING-01: 전체 | 만료 | 만료 예정 finds the due keepings also when all are confirmed and no banner is left", options, async () => {
+  const fixture = await maintenanceFixture(pagePath, stubs, { css });
+  try {
+    const { page } = fixture;
+    const shots = process.env.KEEPING_EXPIRY_SCREENSHOTS;
+    if (shots) mkdirSync(shots, { recursive: true });
+    const query = () => page.evaluate(() => Object.fromEntries(new URLSearchParams(window.qa.query)));
+    for (const lang of ["ko", "vi"]) for (const width of [320, 390]) {
+      const labels = lang === "ko" ? ["전체", "만료", "만료 예정"] : ["Tất cả", "Hết hạn", "Sắp hết hạn"];
+      const group = page.getByRole("group", { name: lang === "ko" ? "만료 상태" : "Tình trạng hạn" });
+      const buttons = group.getByRole("button"), pressed = () => buttons.evaluateAll(all => all.map(b => b.getAttribute("aria-pressed") === "true"));
+      await start(page, lang, "status=active&q=guest&zone=B1&sort=old_activity&cursor=stale"); await page.setViewportSize({ width, height: 740 });
+      await respond(page, "list", 0, list(1));
+      await buttons.first().waitFor();
+      assert.deepEqual(await buttons.allInnerTexts(), labels, "no number before it is known");
+      // Everything confirmed: nothing to check, but 125 + 30 are still due.
+      await respond(page, "counts", 0, answer([], { expiryWork: { expired: 125, soon: 30, unknown: 0 } }));
+      await group.getByText("125").waitFor();
+      assert.equal(await page.locator("[data-work-banner]").count(), 0);
+      assert.deepEqual((await buttons.allInnerTexts()).map(text => text.replace(/\s+/g, " ")), [labels[0], `${labels[1]} 125`, `${labels[2]} 30`]);
+      assert.deepEqual(await pressed(), [true, false, false]);
+      const boxes = await buttons.evaluateAll(all => all.map(b => ({ h: b.offsetHeight, cut: b.scrollWidth > b.clientWidth })));
+      assert.ok(boxes.every(b => b.h >= 44 && !b.cut), JSON.stringify(boxes));
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${lang} ${width}`);
+
+      await buttons.nth(1).click();
+      assert.match(await respond(page, "list", 1, list(25, "expired-next")), /expiry=expired/);
+      await page.locator('[data-item="25"]').waitFor();
+      assert.deepEqual(await query(), { status: "active", q: "guest", zone: "B1", sort: "old_activity", expiry: "expired" });
+      assert.deepEqual(await pressed(), [false, true, false]);
+      assert.match(decodeURIComponent((await page.locator('[data-item="25"]').getAttribute("href")).split("from=")[1]), /expiry=expired/);
+      if (shots) await page.screenshot({ path: `${shots}/filter-${lang}-${width}.png` });
+      await page.getByRole("button", { name: lang === "ko" ? "더 보기" : "Xem thêm", exact: true }).click();
+      assert.match(await respond(page, "list", 2, list(26)), /expiry=expired.*cursor=expired-next/);
+      await page.locator('[data-item="26"]').waitFor();
+      await page.getByRole("combobox").selectOption("expiry_soon");
+      assert.match(await respond(page, "list", 3, list(27)), /sort=expiry_soon.*expiry=expired|expiry=expired.*sort=expiry_soon/);
+
+      await buttons.nth(2).click();
+      const soon = await respond(page, "list", 4, list(null));
+      assert.match(soon, /expiry=soon/); assert.doesNotMatch(soon, /cursor=/);
+      await buttons.first().click();
+      assert.doesNotMatch(await respond(page, "list", 5, list(1)), /expiry=/);
+      assert.deepEqual(await query(), { status: "active", q: "guest", zone: "B1", sort: "expiry_soon" });
+      await buttons.nth(1).click(); await respond(page, "list", 6, list(25));
+      await page.getByRole("tab").nth(1).click();
+      assert.doesNotMatch(await respond(page, "list", 7, list(5)), /expiry=/);
+      await group.waitFor({ state: "detached" });
+      assert.equal(await page.evaluate(() => window.qa.requests.filter(r => r.url.endsWith("/counts")).length), 1, "one read of the counts");
+    }
+
+    // To check and really due are two numbers. Without the right to the due work the filter stays, without numbers.
+    await start(page, "ko"); await respond(page, "list", 0, list(1));
+    await respond(page, "counts", 0, answer([due(1, -1)], { expiryWork: { expired: 4, soon: 0, unknown: 0 } }));
+    await page.getByText("만료 키핑 · 1건", { exact: true }).waitFor();
+    assert.deepEqual((await page.getByRole("group", { name: "만료 상태" }).getByRole("button").allInnerTexts()).map(text => text.replace(/\s+/g, " ")), ["전체", "만료 4", "만료 예정 0"]);
+    await start(page, "ko"); await respond(page, "list", 0, list(1, null, false));
+    await respond(page, "counts", 0, { ok: true, counts: { active: 5, closed: 0 } });
+    await page.getByRole("tab", { name: "보관 중 키핑 5건" }).waitFor();
+    assert.deepEqual(await page.getByRole("group", { name: "만료 상태" }).getByRole("button").allInnerTexts(), ["전체", "만료", "만료 예정"]);
   } finally {
     await fixture.close();
   }
