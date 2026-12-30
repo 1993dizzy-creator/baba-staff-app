@@ -12,5 +12,6 @@ export function ledgerMonthHref(pathname: string, search: string, month: string)
   params.delete("inventoryLogId");
   params.delete("sourceKey");
   params.delete("transactionId");
+  params.delete("payableParty");
   return `${pathname}?${params.toString()}`;
 }

@@ -128,11 +128,12 @@ test('decide once with the seen values; success only after the answer; refusal, 
     for (const [body, answer, message] of [[null, { fail: true }, t.unknown], [{ ok: false, code: 'PAYROLL_EXTRA_WORK_DECISION_FAILED' }, { status: 500 }, t.unknown],
       [{ ok: false, code: 'PAYROLL_EXTRA_WORK_UNAVAILABLE' }, { status: 503 }, t.unavailable], [{ ok: false, code: 'PAYROLL_EMPLOYEE_ALREADY_PAID' }, { status: 409 }, t.paid],
       [{ ok: false, code: 'FORBIDDEN' }, { status: 403 }, t.forbidden]]) {
-      await open(page, { items: [card(1, 11)], reviews: [review(11)] });
+      // Two, so that the window is the way: a single one is decided on its row (notifications-11b2-extra-work-dialog).
+      await open(page, { items: [card(1, 11), card(2, 12)], reviews: [review(11), review(12)] });
       await openWindow(page);
       await (await choose(page, 11, 'approved')).click();
       await reply(page, API, body, { method: 'POST', ...answer });
-      await reply(page, API, { ok: true, reviews: [review(11)] });
+      await reply(page, API, { ok: true, reviews: [review(11), review(12)] });
       await row(page, 11).getByText(message).waitFor();
       // No proof either way: locked until a later read settles it. A proven refusal can be decided again.
       assert.equal(await page.locator('[data-extra-work-unconfirmed]').count(), message === t.unknown ? 1 : 0);

@@ -184,7 +184,7 @@ test('기타 amount is shown as a warning (not confirmed outstanding) and the sh
   assert.match(css, /\.payableParties button>strong\.verificationAmount\{color:#b7791f\}/);
   assert.match(css, /\.verificationNotice\{[^}]*color:#9a5b10;/);
   const html = render({ states: { 0: true } });
-  assert.match(html, /role="dialog" aria-label="기타 · 결제 미확인"><div class="payableSheetBody"><p class="verificationNotice" role="note">이 금액은 월말 미납에 포함되지 않습니다\. 실제 지급 여부를 확인한 뒤 기록하세요\.<\/p>/);
+  assert.match(html, /role="dialog" aria-label="기타 · 결제 미확인"><div class="payableSheetBody"[^>]*><p class="verificationNotice" role="note">이 금액은 월말 미납에 포함되지 않습니다\. 실제 지급 여부를 확인한 뒤 기록하세요\.<\/p>/);
 });
 
 // Multi-party fixture: Chợ appears first, then Wow Spirit, then Chợ again (older date).

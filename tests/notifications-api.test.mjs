@@ -74,7 +74,8 @@ function harness(db) {
     'server-only': {}, 'next/server': nextMock, '@/lib/auth/server-auth': h.auth,
     '@/lib/supabase/server': { supabaseServer }, './types.ts': types, './push/server.ts': { schedulePushDispatch() {} },
   });
-  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules, '@/lib/bar/permissions': permissions };
+  // The present values have their own test (notifications-current-values).
+  const mocks = { '@/lib/notifications/server': server, '@/lib/notifications/current-values': { readCurrentValues: async () => new Map() }, '@/lib/notifications/types': types, '@/lib/notifications/rules': rules, '@/lib/bar/permissions': permissions };
   const routes = {
     summary: loadTs('app/api/notifications/summary/route.ts', mocks),
     list: loadTs('app/api/notifications/route.ts', mocks),

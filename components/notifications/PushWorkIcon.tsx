@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { workIcons, workSheetCheck, workSheetOutline } from "@/components/work-banner/WorkIcons";
+import type { NotificationWorkFilter } from "@/lib/notifications/types";
 
 const bell = <path d="M18 16V10a6 6 0 0 0-12 0v6l-2 2h16l-2-2Zm-8 4a2 2 0 0 0 4 0" />;
 
@@ -24,6 +25,17 @@ const icons = new Map<string, ReactNode>([
   // 10E
   ["payroll.extra_work_review", <g key="payroll.extra_work_review"><circle cx="11" cy="12" r="7" /><path d="M11 8v4l2 2m5-9v4m-2-2h4" /></g>],
 ]);
+
+/** The work filter: the icon of a type of that work (the bell for all of them, a sheet of the day for the store). */
+const workCodes: Partial<Record<NotificationWorkFilter, string>> = {
+  attendance: "attendance.leave_request_pending", payroll: "payroll.extra_work_review", inventory: "inventory.pos_deduction_pending",
+  partner: "partner.supplier_registration_pending", ledger: "ledger.inventory_projection_failed", bar: "bar.keeping_expiry", store: "sales.business_day_close_blocked",
+};
+const settings = <path d="M4 8h9m5 0h2M4 16h2m5 0h9M13 8a2.5 2.5 0 1 0 5 0 2.5 2.5 0 0 0-5 0ZM6 16a2.5 2.5 0 1 0 5 0 2.5 2.5 0 0 0-5 0Z" />;
+export function NotificationWorkIcon({ work, color }: { work: NotificationWorkFilter; color: string }) {
+  return work === "settings" ? <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"
+    strokeLinejoin="round" aria-hidden="true" focusable="false" style={{ flex: "none", color }}>{settings}</svg> : <PushWorkIcon code={workCodes[work]} color={color} />;
+}
 
 export default function PushWorkIcon({ code, color = "#64748b" }: { code?: string; color?: string }) {
   const icon = code ? icons.get(code) : undefined;

@@ -7,7 +7,8 @@ import ts from 'typescript';
 
 // Same isolated React DOM approach as login-keeping-browser.mjs: actual page,
 // fixture contexts and deferred transport, no Next server or production data.
-export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName = 'default', css = '' } = {}) {
+// strict: development React inside StrictMode, as `next dev` renders the app (every effect runs twice on mount).
+export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName = 'default', css = '', strict = false } = {}) {
   const require = createRequire(import.meta.url);
   const modules = [], ids = new Map();
   const stubs = {
@@ -45,14 +46,15 @@ export async function maintenanceFixture(pagePath, extraStubs = {}, { exportName
     return id;
   }
   const react = add('react'), dom = add('react-dom/client'), component = add('../' + pagePath);
-  const bundle = `const process={env:{NODE_ENV:'production'}},modules=[${modules.join(',')}],cache={};
+  const bundle = `const process={env:{NODE_ENV:'${strict ? 'development' : 'production'}'}},modules=[${modules.join(',')}],cache={};
     function load(id){if(!cache[id]){const m=cache[id]={exports:{}};modules[id](m,m.exports,load);}return cache[id].exports;}
     const React=load(${react}),root=load(${dom}).createRoot(document.getElementById('root'));
     window.qa={lang:'ko',pathname:'/',query:'',requests:[],router:{replace:path=>{
       window.qa.query=path.split('?')[1]||'';window.qa.setQuery?.(window.qa.query);
     }}};
     window.qa.fetch=(url,init)=>new Promise((resolve,reject)=>window.qa.requests.push({url,init,resolve,reject}));
-    window.mount=props=>root.render(React.createElement(load(${component})[${JSON.stringify(exportName)}],props));
+    const page=props=>React.createElement(load(${component})[${JSON.stringify(exportName)}],props);
+    window.mount=props=>root.render(${strict ? 'React.createElement(React.StrictMode,null,page(props))' : 'page(props)'});
     window.leave=()=>root.render(null);
     window.unmount=()=>root.unmount();`;
   const server = createServer((req,res) => {

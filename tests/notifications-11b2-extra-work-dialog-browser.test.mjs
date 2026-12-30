@@ -139,6 +139,9 @@ const LONG = 'Nguyễn Hoàng Thị Thanh Hằng Phương Anh';
 const when = (lang, day = 1) => `${lang === 'ko' ? `12/${day}` : `${day}/12`} · 18:00~00:45`;
 const extra = (lang, minutes = 45) => (lang === 'ko' ? `추가근무 +${minutes}분` : `Làm thêm +${minutes} phút`);
 const one = (lang, name) => [`${name} · ${when(lang)} · ${extra(lang)}`, `${extraWorkDialogText[lang].approve} · ${name} · ${when(lang)} · ${extra(lang)}`];
+/** UI-QA, notification center: decided on its row, without a way to the window. */
+const direct = (lang, name) => ['approve', 'reject'].map((key) => `${extraWorkDialogText[lang][key]} · ${name} · ${when(lang)} · ${extra(lang)}`);
+const centerLines = (lang) => `18:00~00:45\n${when(lang).split(' · ')[0]} · ${extra(lang)}`;
 const team = () => { const mixed = records(3, 'Thành', 3); stale(mixed[0]); return [...records(1, 'Linh H', 1), ...records(2, LONG, 1), ...mixed, ...records(4, 'Sơn', 25)]; };
 
 for (const lang of ['ko', 'vi']) test(`payroll banner and window ${lang}: one full-width row per employee, zero hidden, 25 records inside the window at 320/390/1280`, options, async () => {
@@ -409,8 +412,10 @@ test('notification center: employees of the open notifications only, the same wi
       await list.waitFor();
       assert.equal(await page.locator('[data-notification-id]').count(), 1, 'one card for the month');
       assert.deepEqual((await list.getByRole('button').evaluateAll((nodes) => nodes.map((n) => n.getAttribute('aria-label')))).sort(),
-        [...one(lang, 'Linh H'), ...one(lang, LONG), `Sơn · ${t.pending} 24`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
+        [...direct(lang, 'Linh H'), ...direct(lang, LONG), `Sơn · ${t.pending} 24`, `Thành · ${t.pending} 2 · ${t.stale} 1`].sort());
       const rows = await list.locator('li').evaluateAll((nodes) => nodes.map((n) => { const size = [...n.querySelectorAll('button')].map((b) => b.getBoundingClientRect());
+        const list = n.closest('ul').getBoundingClientRect();
+        if (n.querySelector('[data-extra-work-direct]')) return [size.length === 2 && size.every(({ height, width }) => height >= 44 && width >= 44) && size[0].right <= size[1].left, Math.abs(size[1].right - list.right) < 1];
         return [size.every(({ height }) => height >= 44), Math.abs(size.reduce((sum, { width }) => sum + width, 8 * (size.length - 1)) - n.closest('ul').getBoundingClientRect().width) < 1]; }));
       assert.ok(rows.flat().every(Boolean), 'the same full-width rows');
       assert.deepEqual(await fits(page), { page: true, wide: [] });
@@ -605,17 +610,22 @@ for (const lang of ['ko', 'vi']) {
           if (!center) await openBanner(page, lang);
           await approveOf(page, 100).waitFor();
           assert.equal(await page.locator('[data-extra-work-approve]').count(), 2, 'not for several or one to decide again');
-          assert.deepEqual(await targets(page, 200), { high: true, apart: true });
+          if (!center) assert.deepEqual(await targets(page, 200), { high: true, apart: true });
           assert.equal(await approveOf(page, 100).innerText(), t.approve);
-          assert.ok((await approveOf(page, 100).locator('xpath=..').innerText()).includes(`${when(lang)}\n${extra(lang)}`));
+          const own = page.locator('li').filter({ has: approveOf(page, 100) }).last();
+          assert.ok((await own.innerText()).includes(center ? centerLines(lang) : `${when(lang)}\n${extra(lang)}`));
           assert.deepEqual(await fits(page), { page: true, wide: [] });
           await shot(page, `single-${center ? 'center' : 'payroll'}-${lang}-${width}`);
-          // The row itself still opens the window, with rejection and the evidence.
-          await approveOf(page, 100).locator('xpath=preceding-sibling::button').click();
-          await row(page, 100).waitFor();
-          await button(page, t.rejectSelected).waitFor();
-          await page.keyboard.press('Escape');
-          await dialog(page).waitFor({ state: 'detached' });
+          if (center) assert.equal(await own.locator('svg, [aria-haspopup]').count(), 0, 'decided here: no way to the window');
+          else {
+            // The row itself still opens the window, with rejection and the evidence.
+            await approveOf(page, 100).locator('xpath=preceding-sibling::button').click();
+            await row(page, 100).waitFor();
+            await button(page, t.rejectSelected).waitFor();
+            await page.keyboard.press('Escape');
+            await dialog(page).waitFor({ state: 'detached' });
+            assert.equal(await page.locator('[data-extra-work-reject]').count(), 0, 'the payroll page approves only');
+          }
           const before = await counts(page);
           await approveOf(page, 100).click();
           await approval(page).getByText(t.approved).waitFor();
@@ -733,7 +743,7 @@ test('notification center: another administrator, a lost answer and unloaded not
 
     await begin(999);
     await approveOf(page, 100).waitFor({ state: 'detached' });
-    assert.ok((await page.locator('[data-extra-work-employees]').innerText()).includes(`${when('ko')}\n${extra('ko')}`), 'its values stay without the button');
+    assert.ok((await page.locator('[data-extra-work-employees]').innerText()).includes(centerLines('ko')), 'its values stay without the button');
   } finally { await fixture.close(); }
 });
 
@@ -797,7 +807,7 @@ test('notification center: no direct approval while the list is read, after it f
     await start(page, { path: '/notifications', data, items: data.map((r) => notification(r, 1000)) });
     await approveOf(page, 100).waitFor();
   };
-  const shown = async () => assert.ok((await page.locator('[data-extra-work-employees]').first().innerText()).includes(`${when('ko')}\n${extra('ko')}`));
+  const shown = async () => assert.ok((await page.locator('[data-extra-work-employees]').first().innerText()).includes(centerLines('ko')));
   const usable = () => page.waitForFunction(() => document.querySelector('[data-extra-work-approve="100"]')?.disabled === false);
   try {
     // Being read again: locked, also for a click that is already on its way.
@@ -858,7 +868,7 @@ test('notification center: one approval at a time over the cards of all months, 
       assert.equal(await page.locator('[data-extra-work-review]').count(), 2);
       assert.equal(await page.locator('[data-extra-work-approve]').count(), 2);
       const old = page.locator('[data-extra-work-review]').nth(1);
-      assert.ok((await old.innerText()).includes(`${lang === 'ko' ? '11/1' : '1/11'} · 18:00~00:45`), 'its values without the button');
+      assert.ok((await old.innerText()).includes(`Bình · 18:00~00:45\n${lang === 'ko' ? '11/1' : '1/11'}`), 'its values without the button');
       assert.deepEqual(await fits(page), { page: true, wide: [] });
       await shot(page, `two-months-${lang}-${width}`);
       // All in one tick, before anything is drawn again.
@@ -876,6 +886,55 @@ test('notification center: one approval at a time over the cards of all months, 
       await approval(page).getByText(extraWorkDialogText[lang].approved).waitFor();
       await approveOf(page, 100).waitFor({ state: 'detached' });
       assert.equal((await counts(page)).posts, 1);
+    }
+  } finally { await fixture.close(); }
+});
+
+test('notification center: a refusal is asked about, sent once with the seen values, and only a confirmed answer reads as refused', options, async () => {
+  const fixture = await maintenanceFixture(CENTER, centerStubs, { css }); const { page } = fixture;
+  let accept = false; const asked = [];
+  page.on('dialog', (box) => { asked.push(box.message()); return accept ? box.accept() : box.dismiss(); });
+  const rejectOf = (id) => page.locator(`[data-extra-work-reject="${id}"]`);
+  try {
+    for (const lang of ['ko', 'vi']) {
+      const t = extraWorkDialogText[lang];
+      const begin = async (script) => {
+        const data = [...records(1, 'Linh', 1), ...records(2, 'An', 1)];
+        await start(page, { lang, path: '/notifications', data, items: data.map((r, i) => notification(r, 1000 - i)) });
+        await rejectOf(100).waitFor();
+        if (script) await page.evaluate((script) => { window.srv.script[100] = script; }, script);
+      };
+      await begin();
+      accept = false; asked.length = 0;
+      await rejectOf(100).click();
+      assert.deepEqual([asked, (await counts(page)).posts], [[t.confirmReject(`Linh · ${when(lang)} · ${extra(lang)}`)], 0], 'nothing without the confirmation');
+      accept = true;
+      await page.evaluate(() => { window.srv.hold = true; });
+      // The other decision and the other employee in the same tick: one request.
+      await page.evaluate(() => { for (const name of ['reject="100"', 'reject="100"', 'approve="100"', 'approve="200"']) document.querySelector(`[data-extra-work-${name}]`).click(); });
+      await page.waitForFunction(() => window.srv.held.length === 1);
+      assert.equal(await rejectOf(100).innerText(), t.working);
+      assert.equal(await approveOf(page, 100).innerText(), t.approve);
+      assert.equal(await approval(page).count(), 0, 'no result before the answer');
+      await page.evaluate(() => { window.srv.hold = false; window.srv.held.shift()(); });
+      await approval(page).getByText(t.rejected).waitFor();
+      await rejectOf(100).waitFor({ state: 'detached' });
+      assert.deepEqual((await log(page, API, 'POST')).map(({ body }) => body), [{ month: '2026-12', attendanceRecordId: 100, decision: 'rejected', sourceHash: HASH, expected: { decisionId: null } }]);
+      // Changed meanwhile, or an answer that was lost: never shown as refused; the lost one is no longer decided on the row.
+      for (const script of ['changed', 'lost']) {
+        await begin(script);
+        await rejectOf(100).click();
+        await page.locator('[data-extra-work-approval="error"]').waitFor();
+        assert.ok(!(await approval(page).innerText()).includes(t.rejected), script);
+        if (script === 'lost') await rejectOf(100).waitFor({ state: 'detached' });
+        assert.equal((await counts(page)).posts, 1, script);
+      }
+      // The account changed while the question was open.
+      await begin();
+      await page.evaluate(() => { window.confirm = () => { localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'owner' })); return true; }; });
+      await rejectOf(100).click();
+      await page.waitForTimeout(50);
+      assert.equal((await counts(page)).posts, 0);
     }
   } finally { await fixture.close(); }
 });

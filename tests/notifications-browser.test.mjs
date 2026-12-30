@@ -259,23 +259,23 @@ test('notification UI in a real browser: header bell, center, settings tab, DB m
             titleKo: '거래처 결제 확인 필요', titleVi: 'Cần xác nhận thanh toán NCC',
             bodyKo: `${name} · 알림 시 5건 · 잔액 3,270,000₫\n미납금 현황의 기타에서 결제를 확인해 주세요.`,
             bodyVi: `${name} · Lúc báo 5 phiếu · nợ 3,270,000₫\nVui lòng kiểm tra thanh toán ở mục Khác của công nợ.`,
-            href: '/admin/ledger/payables' }];
+            href: '/admin/ledger/payables', subjectType: 'ledger_party', subjectId: '3', current: { kind: 'supplier_payment', count: 5, amount: 3270000 } }];
           await route.fulfill({ response, json });
         });
         await page.goto(origin + '/notifications');
         const card = page.locator('li').first(); await card.waitFor();
-        const label = lang === 'ko' ? '거래처 - 결제 확인 필요' : 'NCC - Cần xác nhận trả tiền';
+        const label = lang === 'ko' ? '거래처 - 미납 확인 필요' : 'NCC - Cần kiểm tra công nợ';
         await card.getByText(label, { exact: true }).waitFor();
         assert.equal(await card.locator('[data-notification-detail]').innerText(),
-          lang === 'ko' ? `${name} · 알림 시 5건 · 잔액 3,270,000₫` : `${name} · Lúc báo 5 phiếu · nợ 3,270,000₫`);
+          lang === 'ko' ? `${name} · 5건 · 3,270,000₫` : `${name} · 5 phiếu · 3,270,000₫`);
         const height = (await card.boundingBox()).height;
         t.diagnostic(`supplier payment card ${lang}-${width}: ${height}px`);
         assert.ok(height <= (width === 320 ? 112 : 92), `${lang}-${width} ${height}`);
         await fits(page, `supplier-payment-${lang}-${width}`);
         await page.screenshot({ path: path.join(shots, `supplier-payment-${lang}-${width}.png`) });
         assert.ok(requests.every(p => p.startsWith('/api/notifications') || p === '/api/session'), requests.join(','));
-        await card.getByRole('button', { name: `${notificationText[lang].open}: ${lang === 'ko' ? '거래처 결제 확인 필요' : 'Cần xác nhận thanh toán NCC'}`, exact: true }).click();
-        await page.waitForURL(url => url.pathname === '/admin/ledger/payables' && url.search === '');
+        await card.getByRole('button', { name: `${notificationText[lang].open}: ${label}`, exact: true }).click();
+        await page.waitForURL(url => url.pathname === '/admin/ledger/entries' && url.search === '?payableParty=3');
         await context.close();
       }
     });

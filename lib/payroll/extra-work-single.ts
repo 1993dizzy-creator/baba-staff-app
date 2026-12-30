@@ -31,12 +31,14 @@ export function singleExtraWork(rows: Rows, month: string, now: Date = new Date(
   return { attendanceRecordId, userId, businessDate, checkInAt, checkOutAt, candidateMinutes, sourceHash, status, month, decisionId: null };
 }
 
-/** "12/26 · 15:56~01:36" (the business day, so a shift past midnight keeps its own) and "추가근무 +36분", with "재검토" for one to decide again. */
-export function singleExtraWorkText(work: SingleExtraWorkRow, lang: "ko" | "vi"): { when: string; amount: string } {
+/** "12/26 · 15:56~01:36" (the business day, so a shift past midnight keeps its own; also its two parts) and "추가근무 +36분", with "재검토" for one to decide again. */
+export function singleExtraWorkText(work: SingleExtraWorkRow, lang: "ko" | "vi"): { when: string; date: string; time: string; amount: string } {
   const [, month, day] = work.businessDate.split("-").map(Number);
   const t = extraWorkDialogText[lang];
+  const date = lang === "vi" ? `${day}/${month}` : `${month}/${day}`;
+  const time = `${formatVietnamTime(work.checkInAt)}~${formatVietnamTime(work.checkOutAt)}`;
   return {
-    when: `${lang === "vi" ? `${day}/${month}` : `${month}/${day}`} · ${formatVietnamTime(work.checkInAt)}~${formatVietnamTime(work.checkOutAt)}`,
+    when: `${date} · ${time}`, date, time,
     amount: `${t.extra(t.duration(work.candidateMinutes))}${work.status === "stale" ? ` (${t.stale})` : ""}`,
   };
 }

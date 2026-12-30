@@ -79,7 +79,7 @@ import { fixedManualKeyMatches, manualEntryMatches, type FixedManualEntry, type 
 import { checkLedgerDraft, finishLedgerDraft, keepLedgerDraft, ledgerDraftSession, parkLedgerDraft,
   resumeLedgerDraft, type LedgerPostflight } from "@/lib/ledger/verification-draft";
 import { payablePaymentErrorMessage } from "@/lib/ledger/payable-payment-messages";
-import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInventoryLedgerFocus, parseTransactionLedgerFocus } from "@/lib/ledger/inventory-entry-focus";
+import { findInventoryLedgerFocus, ledgerHrefWithoutInventoryFocus, parseInventoryLedgerFocus, parsePayablePartyFocus, parseTransactionLedgerFocus } from "@/lib/ledger/inventory-entry-focus";
 import PayablePaymentRecovery, { PayablePaymentRefreshButton } from "@/components/ledger/PayablePaymentRecovery";
 import PurchaseSettlementDetails from "@/components/ledger/PurchaseSettlementDetails";
 import SettlementPeriodSummary from "@/components/ledger/SettlementPeriodSummary";
@@ -921,7 +921,42 @@ function LedgerEntriesContent() {
   const partnerByLedgerParty = useMemo(
     () => new Map((data?.partners ?? []).map((partner) => [partner.ledgerPartyId, partner] as const)),
     [data?.partners],
-  );  function renderDateGroup(group: DateGroup) {
+  );
+  // ?payableParty= (a supplier payment notification): opens 미납금 현황 and that supplier's existing sheet once. Purchases
+  // whose payment is not confirmed are in "기타 · 결제 미확인"; it opens there limited to the supplier. Nothing is paid or
+  // allocated by it. After a failed read the parameter stays, so a reload of the page tries again.
+  const focusPayableParty = parsePayablePartyFocus(searchParams);
+  const payablePartyHandledRef = useRef("");
+  const [verificationFocus, setVerificationFocus] = useState<{ month: string; scope: string; partyId: number } | null>(null);
+  useEffect(() => {
+    if (focusPayableParty === null) {
+      payablePartyHandledRef.current = "";
+      return;
+    }
+    if (loading || !data || data.month !== month || !workScope || !isAdmin()) return;
+    const show = () => {
+      setPayableExpanded(true);
+      document.getElementById("payable-summary-title")?.scrollIntoView({ block: "start" });
+    };
+    if (payablesFailed) { show(); return; }
+    if (!payablesReady || payablesScope !== workScope) return;
+    const handledKey = `${workScope}:${month}:${focusPayableParty}`;
+    if (payablePartyHandledRef.current === handledKey) return;
+    payablePartyHandledRef.current = handledKey;
+    router.replace(ledgerHrefWithoutInventoryFocus(pathname, searchParams.toString()), { scroll: false });
+    show();
+    const party = payableDisplay.parties.find((row) => row.partyId === focusPayableParty);
+    if (payableDisplay.other?.items.some((item) => item.partyId === focusPayableParty)) {
+      setVerificationFocus({ month, scope: workScope, partyId: focusPayableParty });
+    } else if (party && (party.openCount > 0 || party.closingOutstanding > 0)) {
+      setPayableParty({ ...party, viewMonth: month, workScope });
+    } else {
+      const name = party?.partyName ?? (vi ? "Nhà cung cấp này" : "해당 거래처");
+      setNotice(vi ? `${name}: không có công nợ chưa thanh toán trong tháng ${month} (đã xử lý hoặc không tìm thấy).`
+        : `${name}: ${month} 기준 미납이 없습니다. 이미 처리되었거나 대상을 찾을 수 없습니다.`);
+    }
+  }, [data, focusPayableParty, loading, month, pathname, payableDisplay, payablesFailed, payablesReady, payablesScope, router, searchParams, vi, workScope]);
+  function renderDateGroup(group: DateGroup) {
     const expanded =
         Boolean(search.trim()) || expandedDates.has(group.date),
       panelId = `ledger-date-${group.date}`;
@@ -1175,10 +1210,12 @@ function LedgerEntriesContent() {
                 </button>)}
                 <PaymentVerificationSection
                   group={payableDisplay.other}
+                  focusPartyId={verificationFocus?.month === month && verificationFocus.scope === workScope ? verificationFocus.partyId : null}
+                  onFocusEnd={() => setVerificationFocus(null)}
                   accounts={businessAccounts}
                   vi={vi}
                   canPay={month === currentMonth()}
-                  onPaid={async (requirePayables) => { if (!await load(undefined, { requirePayables })) throw new Error("PAYMENT_REFRESH_FAILED"); setNotice(vi ? "Đã ghi nhận thanh toán." : "결제를 기록했습니다."); }}
+                  onPaid={async (requirePayables) => { setVerificationFocus(null); if (!await load(undefined, { requirePayables })) throw new Error("PAYMENT_REFRESH_FAILED"); setNotice(vi ? "Đã ghi nhận thanh toán." : "결제를 기록했습니다."); }}
                 /></div>
               {!payableDisplay.parties.length && !payableDisplay.other ? <p className={styles.payableEmpty}>{vi ? "Không có công nợ chưa thanh toán." : "미납금이 없습니다."}</p> : null}
               </>} </div> : null}

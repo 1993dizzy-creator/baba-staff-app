@@ -2,7 +2,7 @@
 
 import type { CSSProperties } from "react";
 import { useDirectReviews, type ReviewSource } from "@/components/notifications/AttendanceReviewPanel";
-import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkApproveButton, type useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
+import { directExtraWork, ExtraWorkApprovalResult, ExtraWorkDecisionButtons, type useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { ExtraWorkEmployeeList } from "@/components/payroll/ExtraWorkEmployeeList";
 import { shownExtraWork, singleExtraWorkText } from "@/lib/payroll/extra-work-single";
 import { notificationCardText } from "@/lib/notifications/card";
@@ -65,10 +65,14 @@ export function ExtraWorkReviewPanel({ items, month, lang, more, failed, reading
     const text = shown && singleExtraWorkText(shown, lang);
     const work = complete && payrollMonth === month ? directExtraWork(reviews, payrollMonth) : null;
     const event = work && events.get(work.attendanceRecordId);
-    return { key, name, stale, pending: reviews.length - stale, single: text && { lines: [text.when, text.amount],
-      approve: work && event && <ExtraWorkApproveButton name={name} work={work} lang={lang} busy={approval.busyId === work.attendanceRecordId} disabled={locked}
-        onApprove={() => void approval.approve(name, work, { userKey: read?.userKey ?? null, ready: () => isReady(event, work.attendanceRecordId),
-          after: ({ kind }) => state.settle(kind === "saved" ? [event] : [], kind !== "saved") })} /> } };
+    return { key, name, stale, pending: reviews.length - stale, single: text && { time: text.time, lines: [`${text.date} · ${text.amount}`],
+      decide: work && event && <ExtraWorkDecisionButtons name={name} work={work} lang={lang} busy={approval.busyId === work.attendanceRecordId ? approval.busyDecision : null} disabled={locked}
+        onDecide={(decision) => {
+          // A refusal is asked about first: there is no window in between. Everything is checked again after the answer.
+          if (decision === "rejected" && !window.confirm(t.confirmReject(`${name} · ${text.when} · ${text.amount}`))) return;
+          void approval.approve(name, work, { decision, userKey: read?.userKey ?? null, ready: () => isReady(event, work.attendanceRecordId),
+            after: ({ kind }) => state.settle(kind === "saved" ? [event] : [], kind !== "saved") });
+        }} /> } };
   }).sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
   // The stored text of these notifications (employee and date) stays readable.
   const lines = (list: NotificationItem[]) => <ul style={styles.lines}>{list.map((item) =>

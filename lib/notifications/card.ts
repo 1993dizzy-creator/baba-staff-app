@@ -10,13 +10,13 @@
 
 import { keepingExpiryLabel } from "../bar/keeping.ts";
 import { isReservationNotification } from "./types.ts";
-import type { NotificationDetail } from "./types";
+import type { NotificationCurrent, NotificationDetail } from "./types";
 
 export type CardLang = "ko" | "vi";
 /** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. */
 export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number] };
 type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
-  detail?: NotificationDetail | null; customerName?: string };
+  detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -33,7 +33,7 @@ const LABELS = {
   ledgerReview: { ko: "장부 검토 필요", vi: "Cần kiểm tra sổ sách" },
   lowStock: { ko: "재고 - 재고 부족", vi: "Tồn kho - Tồn kho thấp" },
   posUnpaid: { ko: "매출 - POS 장기 미결제", vi: "Doanh thu - POS chưa thanh toán lâu" },
-  supplierPaymentGroup: { ko: "거래처 - 결제 확인 필요", vi: "NCC - Cần xác nhận trả tiền" },
+  supplierPaymentGroup: { ko: "거래처 - 미납 확인 필요", vi: "NCC - Cần kiểm tra công nợ" },
   extraWork: { ko: "급여 - 검토 필요", vi: "Lương - Cần kiểm tra" },
   keeping: { ko: "BAR - 키핑 만료", vi: "BAR - Hạn lưu giữ" },
   holidays: { ko: "점포 - 공휴일 미준비", vi: "Cửa hàng - Chưa chuẩn bị ngày lễ" },
@@ -216,6 +216,30 @@ function ledgerFacts(item: CardSource, lang: CardLang, lines: string[]): LedgerF
 }
 const dayMonth = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}` : `${date.slice(5, 7)}/${date.slice(8)}`);
 
+// UI-QA: an open event shows the present values that the server read with the list. Without them the stored ones are
+// shown as those of the notification, and the present ones as not known; a resolved event keeps its stored facts.
+const CURRENT_TEXT = {
+  ko: {
+    duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)}시간${minutes % 60 ? ` ${minutes % 60}분` : ""}` : `${minutes}분`),
+    early: (duration: string) => `조퇴 ${duration}`, earlyThen: (duration: string) => `알림 당시 조퇴 ${duration}`,
+    unpaid: (count: number | string, amount: string) => `${count}건 · ${amount}`, unpaidThen: (count: string, amount: string) => `당시 ${count}건 · ${amount}`,
+    paid: "현재 미납 없음", unpaidUnknown: (then: string) => `현재 미납 확인 불가 (${then})`,
+    stock: (threshold: string, quantity: string) => `부족 기준 ${threshold} / 현재 ${quantity}`, stockUnknown: "현재 재고 확인 불가",
+  },
+  vi: {
+    duration: (minutes: number) => (minutes >= 60 ? `${Math.floor(minutes / 60)} giờ${minutes % 60 ? ` ${minutes % 60} phút` : ""}` : `${minutes} phút`),
+    early: (duration: string) => `Về sớm ${duration}`, earlyThen: (duration: string) => `Lúc báo: về sớm ${duration}`,
+    unpaid: (count: number | string, amount: string) => `${count} phiếu · ${amount}`, unpaidThen: (count: string, amount: string) => `Lúc báo ${count} phiếu · ${amount}`,
+    paid: "Hiện không còn nợ", unpaidUnknown: (then: string) => `Chưa kiểm tra được công nợ hiện tại (${then})`,
+    stock: (threshold: string, quantity: string) => `Mức tối thiểu ${threshold} / hiện có ${quantity}`, stockUnknown: "Chưa kiểm tra được tồn hiện tại",
+  },
+} as const;
+/** "40병", "3.5 Keg": bottles in Korean, every other unit as the item has it. */
+const stockText = (quantity: number, unit: string, lang: CardLang) => {
+  const number = quantity.toLocaleString("en-US", { maximumFractionDigits: 3 });
+  return lang === "ko" && /^chai$/i.test(unit) ? `${number}병` : `${number}${unit ? ` ${unit}` : ""}`;
+};
+
 // Low stock: line 1 the item, line 2 the stock when the notification was first decided, against the
 // threshold (both kept: no fixed instruction). A snapshot, labelled so: never shown as the current stock.
 const LOW_STOCK = { title: { ko: "재고 부족", vi: "Tồn kho thấp" }, second: { ko: /^알림 시 .+ · 기준 .+$/, vi: /^Lúc thông báo .+ · Mức tối thiểu .+$/ } };
@@ -224,7 +248,7 @@ const WORK_DATE = /(^|.* · )(\d{4})-(\d{2})-(\d{2})( · .*|$)/;
 // 09-EXPANSION-REFINE: one notification per supplier; count and amount as when it was notified.
 const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "Cần xác nhận thanh toán NCC" },
   last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." },
-  first: { ko: /^\S.* · 알림 시 \d+건 · 잔액 [\d,.]+₫$/, vi: /^\S.* · Lúc báo \d+ phiếu · nợ [\d,.]+₫$/ } };
+  first: { ko: /^(\S.*) · 알림 시 (\d+)건 · 잔액 ([\d,.]+₫)$/, vi: /^(\S.*) · Lúc báo (\d+) phiếu · nợ ([\d,.]+₫)$/ } };
 
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
 const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
@@ -258,8 +282,13 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   const lines = body.split("\n");
   if (isReservationNotification(item.typeCode)) return { label: title, detail: body };
   if (item.typeCode === "partner.supplier_payment_unconfirmed" && title === SUPPLIER_PAYMENT.title[lang]) {
-    return lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] && SUPPLIER_PAYMENT.first[lang].test(lines[0])
-      ? { label: LABELS.supplierPaymentGroup[lang], detail: lines[0] } : null;
+    const match = lines.length === 2 && lines[1] === SUPPLIER_PAYMENT.last[lang] ? SUPPLIER_PAYMENT.first[lang].exec(lines[0]) : null;
+    if (!match) return null;
+    const words = CURRENT_TEXT[lang];
+    const then = words.unpaidThen(match[2], match[3]);
+    const now = item.current?.kind === "supplier_payment" ? item.current : null;
+    return { label: LABELS.supplierPaymentGroup[lang], detail: `${match[1]} · ${item.status !== "open" ? then : !now ? words.unpaidUnknown(then)
+      : now.count ? words.unpaid(now.count, won(now.amount)) : words.paid}` };
   }
   if (item.typeCode === "ledger.inventory_purchase_review" && title === LEDGER_REVIEW.title[lang]) {
     const facts = ledgerFacts(item, lang, lines);
@@ -286,9 +315,14 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
     // Display order only, like the leave card: KO YY-MM-DD, VI DD/MM/YYYY.
     // A missing date ("-") keeps the line as written.
     const match = work.dated ? WORK_DATE.exec(lines[0]) : null;
-    // 10D/10E: an open card with a direct decision shows the current minutes there, not the stored ones.
-    const decided = item.typeCode === "attendance.early_leave_review" || item.typeCode === "payroll.extra_work_review";
-    const suffix = decided && item.status === "open" ? "" : match?.[5] ?? "";
+    if (match && item.typeCode === "attendance.early_leave_review" && item.status === "open") {
+      const words = CURRENT_TEXT[lang];
+      const stored = /^ · (\d+)(?:분| phút)$/.exec(match[5]);
+      const time = item.current?.kind === "early_leave" ? words.early(words.duration(item.current.minutes)) : stored && words.earlyThen(words.duration(Number(stored[1])));
+      return { label: LABELS.earlyLeave[lang], detail: [`${match[1]}${dayMonth(`${match[2]}-${match[3]}-${match[4]}`, lang)}`, time].filter(Boolean).join(" · ") };
+    }
+    // 10E: an open card with a direct decision shows the current minutes there, not the stored ones.
+    const suffix = item.typeCode === "payroll.extra_work_review" && item.status === "open" ? "" : match?.[5] ?? "";
     // 10E-UI: the purchase source check compares no account.
     if (match && item.typeCode === "ledger.inventory_purchase_review" && item.detail !== undefined) {
       return { label: LABELS[work.label][lang], detail: `${dayMonth(`${match[2]}-${match[3]}-${match[4]}`, lang)} · ${LEDGER_TEXT[lang].accountUnknown} · ${match[1]}${match[5].replace(/^ · /, "")}` };
@@ -300,14 +334,18 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
   switch (item.typeCode) {
     case "inventory.low_stock": {
       if (title !== LOW_STOCK.title[lang] || lines.length !== 2 || !lines[0].trim() || !LOW_STOCK.second[lang].test(lines[1])) return null;
-      return { label: LABELS.lowStock[lang], detail: `${lines[0]} · ${lines[1]}` };
+      const now = item.current?.kind === "low_stock" ? item.current : null;
+      const words = CURRENT_TEXT[lang];
+      return { label: LABELS.lowStock[lang], detail: item.status !== "open" ? `${lines[0]} · ${lines[1]}`
+        : now ? `${lines[0]} · ${words.stock(stockText(now.threshold, now.unit, lang), stockText(now.quantity, now.unit, lang))}`
+        : `${lines[0]} · ${words.stockUnknown} (${lines[1]})` };
     }
     case "bar.keeping_expiry": {
       const match = title === KEEPING.title[lang] && lines.length === 2 && lines[1] === KEEPING.last[lang]
         ? /^(\S.*) · (?:(\d{4}-\d{2}-\d{2})|-)$/.exec(lines[0]) : null;
       if (!match) return null;
       // The customer when the server could read it; a resolved event says nothing about today.
-      return { label: item.customerName || LABELS.keeping[lang], detail: `${match[1]} · ${keepingExpiryLabel(match[2], lang, { state: item.status !== "resolved" })}` };
+      return { label: item.customerName ? `BAR - ${item.customerName}` : LABELS.keeping[lang], detail: `${match[1]} · ${keepingExpiryLabel(match[2], lang, { state: item.status !== "resolved" })}` };
     }
     case "system.holiday_unprepared": {
       if (title !== HOLIDAYS.title[lang] || lines.length !== 2 || !HOLIDAYS.first[lang].test(lines[0]) || lines[1] !== HOLIDAYS.last[lang]) return null;

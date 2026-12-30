@@ -68,7 +68,9 @@ export function useDirectReviews<T>(source: ReviewSource<T>, items: Notification
     setLoaded(next);
   }, [source, lang]);
 
-  useEffect(() => () => { requestRef.current += 1; }, []);
+  // The answer of a read that is under way is dropped here, so its cards count as not read: React's StrictMode (dev)
+  // runs this once and mounts again with the same refs, and without a new read the window would load forever.
+  useEffect(() => () => { requestRef.current += 1; readingRef.current = false; coveredRef.current = new Set(); }, []);
 
   const lastTick = useRef(tick);
   useEffect(() => {

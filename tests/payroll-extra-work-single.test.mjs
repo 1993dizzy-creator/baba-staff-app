@@ -9,11 +9,11 @@ const single = (rows, month = "2026-12", now = december) => singleExtraWork(rows
 const text = (extra, lang = "ko") => singleExtraWorkText(single([row(extra)]), lang);
 
 test("the business day, the real times past midnight and up to 03:00, and the minutes", () => {
-  assert.deepEqual(text(), { when: "12/26 · 15:56~01:36", amount: "추가근무 +36분" });
-  assert.deepEqual(text({}, "vi"), { when: "26/12 · 15:56~01:36", amount: "Làm thêm +36 phút" });
+  assert.deepEqual(text(), { when: "12/26 · 15:56~01:36", date: "12/26", time: "15:56~01:36", amount: "추가근무 +36분" });
+  assert.deepEqual(text({}, "vi"), { when: "26/12 · 15:56~01:36", date: "26/12", time: "15:56~01:36", amount: "Làm thêm +36 phút" });
   assert.deepEqual(text({ checkOutAt: "2026-12-26T17:00:00Z" }).when, "12/26 · 15:56~00:00");
   // The last day of a month, out at 03:00 of the next one: still that day and that payroll month.
-  assert.deepEqual(text({ businessDate: "2026-12-31", checkInAt: "2026-12-31T11:00:00Z", checkOutAt: "2026-12-31T20:00:00Z", candidateMinutes: 120 }), { when: "12/31 · 18:00~03:00", amount: "추가근무 +2시간" });
+  assert.deepEqual(text({ businessDate: "2026-12-31", checkInAt: "2026-12-31T11:00:00Z", checkOutAt: "2026-12-31T20:00:00Z", candidateMinutes: 120 }), { when: "12/31 · 18:00~03:00", date: "12/31", time: "18:00~03:00", amount: "추가근무 +2시간" });
   assert.equal(text({ candidateMinutes: 90 }).amount, "추가근무 +1시간 30분");
 });
 

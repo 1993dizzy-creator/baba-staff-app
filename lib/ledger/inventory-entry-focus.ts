@@ -21,6 +21,12 @@ export function parseTransactionLedgerFocus(params: { get(name: string): string 
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
+// ?payableParty= opens one supplier of 미납금 현황 (from a supplier payment notification).
+export function parsePayablePartyFocus(params: { get(name: string): string | null }) {
+  const raw = params.get("payableParty");
+  return raw && /^[1-9]\d{0,14}$/.test(raw) ? Number(raw) : null;
+}
+
 // The same URL without the one-shot focus parameters, so a later remount, month
 // switch or back/forward never reopens the receipt's sheet by itself.
 export function ledgerHrefWithoutInventoryFocus(pathname: string, search: string) {
@@ -29,6 +35,7 @@ export function ledgerHrefWithoutInventoryFocus(pathname: string, search: string
   params.delete("sourceKey");
   params.delete("inventoryProjection");
   params.delete("transactionId");
+  params.delete("payableParty");
   const query = params.toString();
   return query ? `${pathname}?${query}` : pathname;
 }

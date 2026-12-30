@@ -61,7 +61,9 @@ test('KO/VI: the customer as the title, a separate confirmation, the history, an
       if (ko) { assert.ok(!(await text(2)).includes('BAR - 키핑 만료')); assert.ok((await text(4)).includes('BAR - 키핑 만료'), 'no name read: the type'); }
       const confirm = id => card(page, id).getByRole('button', { name: new RegExp(`^${t.keeping.confirm}: `) });
       assert.deepEqual([await confirm(1).count(), await confirm(2).count(), await confirm(3).count(), await confirm(4).count()], [1, 1, 0, 1], 'none without a usable date');
-      assert.ok((await card(page, 1).boundingBox()).height < 110, 'a long name stays on one line');
+      assert.match(await text(2), /BAR - QA 손님 2/);
+      assert.ok((await card(page, 1).boundingBox()).height < 114, 'a long name takes two lines at most');
+      const slim = (await card(page, 2).boundingBox()).height; assert.ok(slim <= (width === 320 ? (ko ? 96 : 114) : 86), `two slim lines ${lang} ${width} ${slim}`);
       const size = await confirm(1).boundingBox(); assert.ok(size.height >= 44 && size.width >= 44 && size.x + size.width <= width, JSON.stringify(size));
 
       await confirm(1).evaluate(b => { b.click(); b.click(); });

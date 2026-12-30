@@ -9,21 +9,26 @@ import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
 import { NotificationDetailDialog } from "@/components/notifications/NotificationDetailDialog";
 import { ExtraWorkReviewPanel, useExtraWorkReviews, type ExtraWorkGroup } from "@/components/notifications/ExtraWorkReviewPanel";
 import ExtraWorkReviewDialog, { type ExtraWorkDialogResult } from "@/components/payroll/ExtraWorkReviewDialog";
-import PushWorkIcon from "@/components/notifications/PushWorkIcon";
+import PushWorkIcon, { NotificationWorkIcon } from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { useLanguage } from "@/lib/language-context";
 import { notificationDetailText, notificationText } from "@/lib/text/notifications";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { notificationCardText } from "@/lib/notifications/card";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
-import { ExtraWorkApprovalResult, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
+import { ExtraWorkApprovalResult, slimButtonStyles, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
 import {
   isCheckWindowType,
   isSafeInternalHref,
   KEEPING_NOTIFICATION_TYPE,
+  NOTIFICATION_WORK_FILTERS,
+  notificationHref,
+  notificationWork,
+  supplierPaymentParty,
   type NotificationFilter,
   type NotificationItem,
+  type NotificationWorkFilter,
 } from "@/lib/notifications/types";
 import {
   announceNotificationsChanged,
@@ -57,7 +62,8 @@ async function fetchPage(filter: NotificationFilter, before: number | null, sign
 }
 
 // 09-STATUS tabs: All (every visible notification, open and resolved), Unresolved (default) and Resolved,
-// each one server filter, so paging and the list are exactly the server's (no client-side post-filtering).
+// each one server filter. The work filter below them has no counterpart in the list RPC: it only hides cards of the
+// loaded list, and a work without a card on the loaded pages reads further pages of that same list (see findWork).
 // The API/RPC keep all four filters (all, unread, open, resolved); the unread tab is no longer shown.
 const HISTORY_TABS = ["all", "open", "resolved"] as const satisfies readonly NotificationFilter[];
 
@@ -98,6 +104,7 @@ function NotificationCenter() {
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [state, setState] = useState<LoadState>("loading");
   const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
+  const [work, setWork] = useState<NotificationWorkFilter>("all");
   const [loadingMore, setLoadingMore] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [actionError, setActionError] = useState("");
@@ -234,26 +241,42 @@ function NotificationCenter() {
     };
   }, [filter, loadFirst, clearApproval]);
 
-  async function loadMore() {
+  /** One more page; with a chosen work, up to MAX_REFRESH_PAGES until one has a card of it. */
+  async function loadMore(wanted: NotificationWorkFilter = work) {
     if (!nextBeforeId || loadingMore) return;
     setLoadingMore(true);
     const complete = listReadRef.current;
     const { signal, current } = begin();
-    let result: PageResult;
-    try { result = await fetchPage(filter, nextBeforeId, signal); } catch { result = { kind: "error" }; }
+    const found: NotificationItem[] = [];
+    let cursor: number | null = nextBeforeId;
+    let failed: "denied" | "error" | null = null;
+    for (let page = 0; cursor && page < MAX_REFRESH_PAGES; page++) {
+      let result: PageResult;
+      try { result = await fetchPage(filter, cursor, signal); } catch { result = { kind: "error" }; }
+      if (!current()) { setLoadingMore(false); return; }
+      if (result.kind !== "ok") { failed = result.kind === "denied" ? "denied" : "error"; break; }
+      found.push(...result.items);
+      cursor = result.nextBeforeId;
+      if (wanted === "all" || result.items.some((item) => notificationWork(item) === wanted)) break;
+    }
     setLoadingMore(false);
-    if (!current()) return;
-    if (result.kind === "denied") return deny();
+    if (failed === "denied") return deny();
     // One more page says nothing about the pages before it: a refresh of those that failed stays failed.
     listReadRef.current = complete;
-    if (result.kind !== "ok") { setActionError(t.error); return; }
-    if (complete) setActionError("");
-    const loaded = result;
+    if (failed) setActionError(t.error);
+    else if (complete) setActionError("");
     setItems((existing) => {
       const seen = new Set(existing.map((item) => item.id));
-      return [...existing, ...loaded.items.filter((item) => !seen.has(item.id))];
+      return [...existing, ...found.filter((item) => !seen.has(item.id))];
     });
-    setNextBeforeId(loaded.nextBeforeId);
+    setNextBeforeId(cursor);
+  }
+
+  /** Choosing a work: nothing is read while the loaded list has a card of it. */
+  function chooseWork(next: NotificationWorkFilter) {
+    setWork(next);
+    // While the list is refreshed nothing is added to it: "more" is offered then.
+    if (state === "ready" && !refreshing && next !== "all" && !items.some((item) => notificationWork(item) === next)) void loadMore(next);
   }
 
   /** Success only when the RPC really ran (available: true); not-installed is not a success. */
@@ -281,7 +304,8 @@ function NotificationCenter() {
   }
 
   async function openItem(item: NotificationItem) {
-    if (!isSafeInternalHref(item.href) || busyId !== null) return;
+    const href = notificationHref(item);
+    if (!isSafeInternalHref(href) || busyId !== null) return;
     const userKey = readCachedUserKey();
     setBusyId(item.id);
     try {
@@ -289,7 +313,7 @@ function NotificationCenter() {
     } finally {
       if (mounted.current) setBusyId(null);
     }
-    if (mounted.current && readCachedUserKey() === userKey) router.push(item.href);
+    if (mounted.current && readCachedUserKey() === userKey) router.push(href);
   }
 
   function openDetail(item: NotificationItem) {
@@ -338,25 +362,14 @@ function NotificationCenter() {
     void refreshNotificationSummary("manual");
   }
 
+  const shown = work === "all" ? items : items.filter((item) => notificationWork(item) === work);
+
   return (
     <>
-      <div style={styles.headerRow}>
-        <h1 style={styles.title}>{t.title}</h1>
-        <div style={styles.headerActions}>
-          {state === "ready" || state === "error" ? (
-            <NotificationRefreshButton
-              aria-label={t.refresh}
-              aria-busy={refreshing}
-              title={refreshing ? t.loading : t.refresh}
-              disabled={refreshing || busyId !== null}
-              onClick={() => { extraWork.reload(); void refreshNotificationSummary("manual"); }}
-            />
-          ) : null}
-        </div>
-      </div>
-
+      <h1 style={styles.hiddenTitle}>{t.title}</h1>
       <PushDeviceSettings />
 
+      <div style={styles.tabRow}>
       <nav style={styles.filters} aria-label={t.title}>
         {HISTORY_TABS.map((value) => (
           <button
@@ -370,12 +383,32 @@ function NotificationCenter() {
           </button>
         ))}
       </nav>
+        {state === "ready" || state === "error" ? (
+          <NotificationRefreshButton
+            aria-label={t.refresh}
+            aria-busy={refreshing}
+            title={refreshing ? t.loading : t.refresh}
+            disabled={refreshing || busyId !== null}
+            onClick={() => { extraWork.reload(); void refreshNotificationSummary("manual"); }}
+          />
+        ) : null}
+      </div>
+
+      <div role="group" aria-label={t.workFilter} data-notification-works style={styles.works}>
+        {NOTIFICATION_WORK_FILTERS.map((value) => (
+          <button key={value} type="button" aria-label={value === "all" ? t.allWorks : undefined} aria-pressed={work === value} disabled={loadingMore} style={{ ...styles.work, ...(work === value ? styles.workActive : null) }}
+            onClick={(event) => { event.currentTarget.scrollIntoView({ block: "nearest", inline: "center" }); chooseWork(value); }}>
+            <NotificationWorkIcon work={value} color={work === value ? "#1d4ed8" : "#64748b"} />
+            <span>{t.works[value]}</span>
+          </button>
+        ))}
+      </div>
 
       {notice ? <p role="status" style={styles.notice}>{notice}</p> : null}
       {checkError && state !== "denied" ? <p role="alert" style={styles.error}>{checkError}</p> : null}
       {actionError ? <p role="alert" style={styles.error}>{actionError}</p> : null}
 
-      {approval.result && ![...extraWorkGroups.keys()].some((href) => payrollMonthOf(href) === approval.result?.month) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
+      {approval.result && ![...extraWorkGroups].some(([href, [first]]) => payrollMonthOf(href) === approval.result?.month && shown.includes(first)) ? <ExtraWorkApprovalResult result={approval.result} /> : null}
 
       {state === "loading" ? <LoadingState label={t.loading} variant="page" /> : null}
       {state === "unavailable" ? <p style={styles.status}>{t.notInstalled}</p> : null}
@@ -386,11 +419,11 @@ function NotificationCenter() {
           <button type="button" style={styles.secondaryButton} onClick={() => void loadFirst(filter)}>{t.retry}</button>
         </div>
       ) : null}
-      {state === "ready" && items.length === 0 ? <p style={styles.status}>{t.empty}</p> : null}
+      {state === "ready" && shown.length === 0 && !loadingMore ? <p style={styles.status}>{!nextBeforeId ? t.empty : t.emptyLoaded}</p> : null}
 
-      {state === "ready" && items.length > 0 ? (
+      {state === "ready" && shown.length > 0 ? (
         <ul style={styles.list}>
-          {items.map((item) => {
+          {shown.map((item) => {
             const title = lang === "vi" ? item.titleVi : item.titleKo;
             const card = notificationCardText(item, lang);
             const detail = opensDetail(item);
@@ -427,14 +460,14 @@ function NotificationCenter() {
                     ? <>{card.detail.slice(0, card.emphasis[0])}<strong data-emphasis style={styles.emphasis}>{card.detail.slice(...card.emphasis)}</strong>{card.detail.slice(card.emphasis[1])}</>
                     : summaryLine}</div> : null}
                   {keeping && !resolved && !item.check && item.checkVersion ? (
-                    <button type="button" style={{ ...styles.confirmButton, opacity: checkingId === null ? 1 : 0.55 }} aria-label={`${keeping.confirm}: ${card.label}`}
-                      disabled={checkingId !== null} onClick={() => void confirmKeeping(item)}>{checkingId === item.id ? keeping.working : keeping.confirm}</button>
+                    <button type="button" style={{ ...slimButtonStyles.target, opacity: checkingId === null ? 1 : 0.55 }} aria-label={`${keeping.confirm}: ${card.label}`}
+                      disabled={checkingId !== null} onClick={() => void confirmKeeping(item)}><span style={slimButtonStyles.face}>{checkingId === item.id ? keeping.working : keeping.confirm}</span></button>
                   ) : null}
                   </div>
                   {keeping && item.check ? <div data-notification-check style={styles.checked}>{notificationDetailText[lang].checked(item.check.by, formatTime(item.check.at, lang))}</div> : null}
                 </div>
                 {canOpen ? (
-                  <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail || keeping ? card.label : title}`}
+                  <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail || keeping || supplierPaymentParty(item) !== null ? card.label : title}`}
                     title={detail ? notificationDetailText[lang].open : t.open} aria-haspopup={detail ? "dialog" : undefined}
                     disabled={busyId !== null} onClick={() => (detail ? openDetail(item) : void openItem(item))}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
@@ -450,7 +483,7 @@ function NotificationCenter() {
       ) : null}
 
       {state === "ready" && nextBeforeId ? (
-        <button type="button" style={styles.moreButton} disabled={loadingMore || refreshing} onClick={loadMore}>
+        <button type="button" style={styles.moreButton} disabled={loadingMore || refreshing} onClick={() => void loadMore()}>
           {loadingMore ? t.loading : t.loadMore}
         </button>
       ) : null}
@@ -465,10 +498,17 @@ function NotificationCenter() {
 }
 
 const styles = {
-  headerRow: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 12 },
-  headerActions: { display: "flex", flexWrap: "wrap", gap: 8 },
-  title: { margin: 0, fontSize: 20, fontWeight: 800, color: "#111827" },
-  filters: { display: "flex", borderBottom: "1px solid #e5e7eb", marginBottom: 12 },
+  hiddenTitle: { position: "absolute", width: 1, height: 1, margin: -1, padding: 0, overflow: "hidden", clipPath: "inset(50%)", whiteSpace: "nowrap" },
+  tabRow: { display: "flex", alignItems: "center", gap: 8, borderBottom: "1px solid #e5e7eb", marginBottom: 6 },
+  filters: { flex: 1, minWidth: 0, display: "flex", marginBottom: -1 },
+  // One row at every width; it scrolls sideways by itself where the nine works do not fit.
+  works: { display: "flex", gap: 4, overflowX: "auto", overscrollBehaviorX: "contain", scrollbarWidth: "none", margin: "0 0 10px", paddingBottom: 2 },
+  work: {
+    flex: "1 0 auto", minWidth: 50, minHeight: 46, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 2,
+    border: "1px solid transparent", borderRadius: 10, padding: "4px 6px", background: "transparent", color: "#64748b", fontSize: 11.5, fontWeight: 650,
+    lineHeight: 1.2, whiteSpace: "nowrap", cursor: "pointer",
+  },
+  workActive: { border: "1px solid #bfdbfe", background: "#eff6ff", color: "#1d4ed8", fontWeight: 800 },
   filter: {
     flex: 1, minWidth: 0, padding: "12px 0 10px", fontSize: 14, fontWeight: 600, color: "#9ca3af",
     background: "transparent", border: 0, borderBottom: "3px solid transparent", whiteSpace: "nowrap", cursor: "pointer",
@@ -513,12 +553,8 @@ const styles = {
     flex: "none", alignSelf: "center", display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 28, height: 44, border: 0, borderRadius: 8, padding: 0, background: "transparent", color: "#94a3b8", cursor: "pointer",
   },
+  customer: { display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden" },
   keepingRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 },
-  customer: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-  confirmButton: {
-    flex: "none", minWidth: 52, minHeight: 44, border: "1px solid #d1d5db", borderRadius: 10, padding: "4px 8px",
-    background: "#fff", color: "#111827", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer",
-  },
   checked: { marginTop: 2, fontSize: 12, color: "#64748b", lineHeight: 1.4, overflowWrap: "anywhere" },
   secondaryButton: {
     border: "1px solid #d1d5db", borderRadius: 10, padding: "8px 12px", background: "#fff", color: "#111827",

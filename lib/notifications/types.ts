@@ -82,7 +82,16 @@ export type NotificationItem = {
   checkVersion?: string | null;
   /** KEEPING-01: the customer of an unfinished keeping notification, read for this screen only and never stored or pushed. */
   customerName?: string;
+  /** UI-QA: what the source of an unresolved event says now, read for this screen only; null = could not be read. */
+  current?: NotificationCurrent | null;
 };
+
+export type NotificationCurrent =
+  /** Minutes judged as early leave (after the grace time). */
+  | { kind: "early_leave"; minutes: number }
+  /** The unpaid purchases of this supplier that the notification is about (24 hours after receipt), never all its unpaid ones. */
+  | { kind: "supplier_payment"; count: number; amount: number }
+  | { kind: "low_stock"; quantity: number; threshold: number; unit: string };
 
 export type NotificationDetail =
   | {
@@ -149,6 +158,35 @@ export const NOTIFICATION_TYPE_AREAS: Record<string, NotificationPushArea> = {
   "reservations.zalo_registered": "SALES",
   "reservations.due_today": "SALES",
   "reservations.inbox_review": "SALES",
+};
+
+/** The work filter of the notification center: the areas above, with sales and reservations as one and the settings together. */
+export const NOTIFICATION_WORK_FILTERS = ["all", "attendance", "payroll", "inventory", "partner", "ledger", "bar", "store", "settings"] as const;
+export type NotificationWorkFilter = (typeof NOTIFICATION_WORK_FILTERS)[number];
+const AREA_WORK: Record<NotificationPushArea, Exclude<NotificationWorkFilter, "all">> = {
+  ATT: "attendance", PAYROLL: "payroll", INV: "inventory", PARTNER: "partner", LEDGER: "ledger", BAR: "bar", SALES: "store",
+  STORE: "settings", STAFF: "settings", AUTH: "settings",
+};
+const DOMAIN_WORK: Record<NotificationDomain, Exclude<NotificationWorkFilter, "all">> = {
+  attendance: "attendance", payroll: "payroll", inventory: "inventory", partner: "partner", ledger: "ledger", bar: "bar",
+  sales: "store", pos: "store", tables: "store", reservations: "store", system: "settings",
+};
+/** Every notification has exactly one work: a type without an area goes by its domain, anything else to the settings. */
+export function notificationWork(item: Pick<NotificationItem, "typeCode" | "domain">): Exclude<NotificationWorkFilter, "all"> {
+  const area = Object.hasOwn(NOTIFICATION_TYPE_AREAS, item.typeCode) ? NOTIFICATION_TYPE_AREAS[item.typeCode] : null;
+  if (area) return AREA_WORK[area];
+  return Object.hasOwn(DOMAIN_WORK, item.domain) ? DOMAIN_WORK[item.domain as NotificationDomain] : "settings";
+}
+
+/** The ledger party of a supplier payment notification. */
+export function supplierPaymentParty(item: Pick<NotificationItem, "typeCode" | "subjectType" | "subjectId">): number | null {
+  if (item.typeCode !== SUPPLIER_PAYMENT_NOTIFICATION_TYPE || item.subjectType !== "ledger_party" || !/^[1-9]\d{0,14}$/.test(item.subjectId ?? "")) return null;
+  return Number(item.subjectId);
+}
+/** Where a notification leads. A supplier payment opens that supplier on the ledger page; its stored address stays the old list. */
+export const notificationHref = (item: Pick<NotificationItem, "typeCode" | "subjectType" | "subjectId" | "href">): string | null => {
+  const party = supplierPaymentParty(item);
+  return party === null ? item.href : `/admin/ledger/entries?payableParty=${party}`;
 };
 
 export type NotificationPushScope = {

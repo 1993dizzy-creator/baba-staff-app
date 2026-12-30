@@ -48,15 +48,25 @@ type PaymentTarget = { bulk: boolean; partyId: number; supplierName: string; bus
 const money = (amount: number) => `${new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 3 }).format(amount)} ₫`;
 const shortDate = (date: string) => date.slice(5).replace("-", "/");
 
+/** null when it failed: the prepayment option then simply stays hidden. */
+async function readPrepayments(): Promise<UnusedPrepayment[] | null> {
+  try {
+    const response = await fetch("/api/admin/ledger/prepayments", { cache: "no-store" }), body = await response.json();
+    return response.ok ? body.prepayments ?? [] : null;
+  } catch { return null; }
+}
+
 // "기타 · 결제 미확인": a display-only row at the end of the 미납금 party list plus its
 // detail sheet. Items keep their real supplier/party. Payments go through
 // /api/admin/ledger/payables/pay with explicit allocations only (never the party-wide
 // oldest-first mode, since this group mixes parties): one item, or one party's date group.
-export default function PaymentVerificationSection({ group: suppliedGroup, accounts, vi, canPay, onPaid }: {
+// `focusPartyId`: open with this supplier only (a notification led here); the others are one button away.
+export default function PaymentVerificationSection({ group: suppliedGroup, accounts, vi, canPay, onPaid, focusPartyId = null, onFocusEnd }: {
   group: VerificationGroup | null; accounts: Account[]; vi: boolean; canPay: boolean; onPaid: (requirePayables?: boolean) => Promise<void>;
+  focusPartyId?: number | null; onFocusEnd?: () => void;
 }) {
   const group = suppliedGroup ?? emptyGroup;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(focusPartyId !== null);
   const [target, setSelected] = useState<PaymentTarget | null>(null);
   const [amount, setAmount] = useState("");
   const [accountId, setAccountId] = useState("");
@@ -65,8 +75,8 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   // Date groups start collapsed; keyed by party + date because two parties can share a date.
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  // Unused prepayments by party, read when the sheet is opened (a click, never an effect); one idempotency key per started target.
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(group.items.filter(item => item.partyId === focusPartyId).map(item => `${item.partyId}:${item.businessDate}`)));
+  // Unused prepayments by party, read when the sheet is opened; one idempotency key per started target.
   const [prepayments, setPrepayments] = useState<UnusedPrepayment[]>([]);
   const [prepayRequestId, setPrepayRequestId] = useState(() => crypto.randomUUID());
   const [time, setTime] = useState("");
@@ -88,12 +98,11 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
     refresh();
     return subscribePayablePayment(refresh);
   }, [canPay]);
-  const loadPrepayments = async () => {
-    try {
-      const response = await fetch("/api/admin/ledger/prepayments", { cache: "no-store" }), body = await response.json();
-      if (response.ok) setPrepayments(body.prepayments ?? []);
-    } catch { /* prepayment option simply stays hidden */ }
-  };
+  const loadPrepayments = async () => { const rows = await readPrepayments(); if (rows) setPrepayments(rows); };
+  // Opened by the link instead of the button: the same read as its click. This section is mounted together with the focus.
+  const [focus, setFocus] = useState(focusPartyId);
+  const [openedByLink] = useState(focusPartyId !== null && canPay);
+  useEffect(() => { if (openedByLink) void readPrepayments().then(rows => { if (rows) setPrepayments(rows); }); }, [openedByLink]);
   const selected = target && { ...target, items: group.items.filter(item =>
     item.partyId === target.partyId && item.businessDate === target.businessDate
     && target.items.some(selectedItem => selectedItem.payableId === item.payableId),
@@ -127,6 +136,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
   const canSubmit = canPay && !busy && !!payment && (usePrepayment ? !prepaymentShort : !!body && (!fixedMode || !!reviewed));
   // Same real party together; derived from props, so a paid item/group disappears on reload.
   const partyGroups = groupVerificationItemsByParty(group.items);
+  const focusedParty = focus === null ? null : partyGroups.find(row => row.partyId === focus) ?? null;
   const itemName = (item: VerificationItem) => vi ? item.itemNameVi || item.itemName : item.itemName;
   const count = (value: number) => `${value}${vi ? " khoản" : "건"}`;
 
@@ -164,6 +174,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
     } finally { setBusy(false); }
   }
 
+  const close = () => { setOpen(false); setFocus(null); onFocusEnd?.(); };
   const recoveryParties = [...new Set([...group.items.map(item => item.partyId), ...reconciliationParties])];
   const title = suppliedGroup ? (vi ? "Khác · Chưa xác minh thanh toán" : "기타 · 결제 미확인")
     : (vi ? "Yêu cầu thanh toán cần đối soát" : "결과 확인이 필요한 결제 요청");
@@ -172,10 +183,13 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
           : fixedMode ? (vi ? "Xác nhận và thanh toán" : "확인한 내용으로 결제")
             : (vi ? "Xác nhận thanh toán" : "결제 확정")}</button>
         <button type="button" disabled={busy} onClick={() => setSelected(null)} style={{ ...secondaryButtonStyle, width: "100%" }}>{vi ? "Quay lại" : "목록으로"}</button>
-      </> : <button type="button" onClick={() => setOpen(false)} style={{ ...secondaryButtonStyle, width: "100%" }}>{vi ? "Đóng" : "닫기"}</button>}</div>;
-  const content = (<div className={styles.payableSheetBody}>
+      </> : <button type="button" onClick={close} style={{ ...secondaryButtonStyle, width: "100%" }}>{vi ? "Đóng" : "닫기"}</button>}</div>;
+  const content = (<div className={styles.payableSheetBody} style={{ minWidth: 0 }}>
         <p className={styles.verificationNotice} role="note">{vi ? "Số tiền này không được tính vào công nợ cuối tháng. Hãy ghi nhận sau khi đã xác nhận thanh toán thực tế." : "이 금액은 월말 미납에 포함되지 않습니다. 실제 지급 여부를 확인한 뒤 기록하세요."}</p>
-        {settlement ? null : <div className={styles.payableDetailHeader}><strong>🧾 {title}</strong><span>{vi ? "Còn lại" : "남은 금액"} <b>{money(group.amount)}</b></span></div>}
+        {settlement ? null : <div className={styles.payableDetailHeader}><strong>🧾 {title}</strong><span>{vi ? "Còn lại" : "남은 금액"} <b>{money(focusedParty?.amount ?? group.amount)}</b></span></div>}
+        {focusedParty && !settlement && !selected ? <div role="note" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, color: "#6b7280", fontSize: 11, lineHeight: 1.4 }}>
+          <span style={{ minWidth: 0 }}>{vi ? "Tất cả khoản chưa xác minh của nhà cung cấp này, gồm cả hàng nhập chưa đủ 24 giờ nên có thể khác số trong thông báo." : "이 거래처의 결제 미확인 전체입니다. 입고 후 24시간이 지나지 않은 건도 포함되어 알림 건수와 다를 수 있습니다."}</span>
+          <button type="button" className={styles.itemAction} style={{ flex: "0 0 auto" }} onClick={() => setFocus(null)}>{vi ? "Xem tất cả" : "전체 보기"}</button></div> : null}
         <p className={styles.payableReadOnlyHint} role="note">{canPay
           ? (vi ? "Chỉ ghi khi đã xác nhận thanh toán thực tế." : "실제 지급을 확인한 건만 기록하세요.")
           : (vi ? "Chỉ xem. Không thể ghi thanh toán cho tháng trước." : "조회만 가능합니다. 과거월은 결제를 기록할 수 없습니다.")}</p>
@@ -251,7 +265,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
           </section> : null}
           </>}
         </div> : <div className={styles.verificationList}>
-          {partyGroups.map((partyGroup) => <section key={partyGroup.partyId} className={styles.verificationGroup} aria-label={partyGroup.name}>
+          {(focusedParty ? [focusedParty] : partyGroups).map((partyGroup) => <section key={partyGroup.partyId} className={styles.verificationGroup} aria-label={partyGroup.name}>
             <div className={styles.verificationGroupHeader}><strong>{partyGroup.name}</strong><span>{count(partyGroup.count)} · {money(partyGroup.amount)}</span></div>
             {/* Date and supplier live in the headers only; item rows are name · remaining · 개별 결제. */}
             {partyGroup.dates.map((dateGroup) => {
@@ -281,7 +295,7 @@ export default function PaymentVerificationSection({ group: suppliedGroup, accou
           </section>)}
         </div>}
       </div>);
-  const sheet = <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={title} closeLabel={vi ? "Đóng" : "닫기"} saving={busy} onClose={() => { setSelected(null); setSettlement(null); setOpen(false); refreshSettlementPending(); }}
+  const sheet = <BarSheet kind="full" compact topAligned comfortableTop fillAvailable containedBody title={title} closeLabel={vi ? "Đóng" : "닫기"} saving={busy} onClose={() => { setSelected(null); setSettlement(null); close(); refreshSettlementPending(); }}
       footer={footer}>{content}</BarSheet>;
   if (!suppliedGroup && !(canPay && (reconciliationParties.length || settlementPending || settlement))) return null;
   return <>

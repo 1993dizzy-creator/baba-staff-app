@@ -22,7 +22,7 @@ const card = (id, typeCode, subjectId, extra = {}) => ({ id, typeCode, domain: '
     ? { titleKo: '조퇴 검토', titleVi: 'Xem xét về sớm', bodyKo: 'Nguyễn Thị Thanh Hằng · 2026-12-21 · 60분\n조퇴 기록을 검토해 주세요.', bodyVi: 'Nguyễn Thị Thanh Hằng · 2026-12-21 · 60 phút\nVui lòng xem xét lượt về sớm.' }
     : { titleKo: '미퇴근', titleVi: 'Chưa chấm công ra', bodyKo: 'Khoi · 2026-12-21\n퇴근 기록을 확인해 주세요.', bodyVi: 'Khoi · 2026-12-21\nVui lòng kiểm tra giờ ra.' }),
   subjectType: 'attendance_record', subjectId: String(subjectId), href: '/admin/payroll/attendance/8?month=2026-12&date=2026-12-21',
-  status: 'open', firstObservedAt: '2026-12-21T18:30:00Z', lastObservedAt: '2026-12-21T18:30:00Z', resolvedAt: null, readAt: null, ...extra });
+  status: 'open', ...(typeCode === EARLY ? { current: { kind: 'early_leave', minutes: 90 } } : null), firstObservedAt: '2026-12-21T18:30:00Z', lastObservedAt: '2026-12-21T18:30:00Z', resolvedAt: null, readAt: null, ...extra });
 const early = (id, extra = {}) => ({ id, user_id: 8, work_date: '2026-12-21', rawEarlyLeaveMinutes: 120, effectiveEarlyLeaveMinutes: 60,
   actualCheckOutAt: '2026-12-21T16:00:00Z', storeAverageCheckOutAt: '2026-12-21T17:05:00Z', storeCheckOutCount: 8, storeOpenCount: 1, sourceVersion: '2026-12-21T16:00:00.123456+00:00', user: { id: 8 }, ...extra });
 const missing = (id, extra = {}) => ({ id, user_id: 9, work_date: '2026-12-21', check_in_at: '2026-12-21T09:02:00Z', auto_close_at: '2026-12-21T16:30:00Z', updated_at: '2026-12-21T09:02:00.654321+00:00', user: { id: 9 }, ...extra });
@@ -87,7 +87,7 @@ test('cards in KO/VI at 320, 390 and 1280 px: contents, equal buttons, no overfl
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-title]').innerText(),
         lang === 'ko' ? '근태 - 조퇴 판정 검토' : 'Chấm công - Xét duyệt về sớm');
       assert.equal(await page.locator('[data-notification-id="1"] [data-notification-detail]').innerText(),
-        lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 26-12-21' : 'Nguyễn Thị Thanh Hằng · 21/12/2026');
+        lang === 'ko' ? 'Nguyễn Thị Thanh Hằng · 12/21 · 조퇴 1시간 30분' : 'Nguyễn Thị Thanh Hằng · 21/12 · Về sớm 1 giờ 30 phút');
       const [left, right] = await panel(page).getByRole('button').evaluateAll(nodes => nodes.map(n => ({ box: n.getBoundingClientRect().toJSON(), css: n.style.cssText })));
       await page.screenshot({ path: `${shots}/${lang}-${width}-early.png` });
       assert.equal(left.css, right.css);
