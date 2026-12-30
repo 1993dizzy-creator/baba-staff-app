@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CostValue, StatusBadge, won } from "@/components/pos/MenuCostParts";
+import MenuDeductionSummary from "@/components/pos/MenuDeductionSummary";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
@@ -12,15 +13,17 @@ import {
 } from "@/lib/pos/menu-cost";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
-import type { MenuCostText } from "@/lib/text/menu-cost";
+import type { MenuDeduction } from "@/lib/pos/menu-deduction";
+import { menuDeductionText, type MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
 export type CostTarget = { productId: number; optionId: string | null };
 type DraftLine = { inventoryItemId: number; quantity: string; unit: string };
 type Props = {
   target: CostTarget; data: MenuCostData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi";
+  deduction: MenuDeduction;
   onOpen: (target: CostTarget) => void; onClose: () => void; onSaved: (recipe: CostRecipe) => void;
-  onReload: () => Promise<boolean>; onDirtyChange?: (dirty: boolean) => void;
+  onReload: () => Promise<boolean>; onAdvanced: () => void;
 };
 
 const amount = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 4 });
@@ -40,26 +43,37 @@ const Icon = ({ d }: { d: string }) => (
   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
 );
 
-export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, onClose, onSaved, onReload, onDirtyChange }: Props) {
+export default function MenuCostEditor({ target, data, costs, t, lang, deduction, onOpen, onClose, onSaved, onReload, onAdvanced }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const menu = costs.menuById.get(target.productId)!;
   const option = target.optionId ? menu.options.find((row) => row.id === target.optionId) ?? null : null;
   const cost = costs.evaluate(target.productId, target.optionId);
   const stored = costs.recipeOf(target.productId, target.optionId);
   const isSet = !option && costs.isSet(menu.id);
+  const snapshot = deduction.target(menu, target.optionId);
+  const deductionStatus = deduction.statusFor(menu, target.optionId);
+  const deductionText = menuDeductionText[lang];
+  const special = isSet || snapshot.kegLinks.length > 0 || snapshot.records.some((mapping) =>
+    !mapping.archived && ["direct", "manual", "ignore", "combo"].includes(mapping.type));
+  const initialSelection = (recipe: CostRecipe | null) => new Set(snapshot.mapping?.active !== false
+    && snapshot.mapping?.type === "recipe" ? recipe?.lines
+      .filter((line) => snapshot.active.some((row) => row.inventoryItemId === line.inventoryItemId))
+      .map((line) => line.inventoryItemId) : []);
   const title = menuTitle(menu, lang), name = option ? nameIn(option.name, lang) : title;
   const itemName = (item: CostInventoryItem) => (lang === "vi" ? item.nameVi || item.name : item.name || item.nameVi) || "-";
 
   // The version this draft started from. A later one saved by someone else must not be overwritten unseen.
   const [base, setBase] = useState<CostRecipe | null>(stored);
   const [lines, setLines] = useState<DraftLine[]>(() => toDraft(stored?.lines ?? []));
+  const [selection, setSelection] = useState(() => initialSelection(stored));
+  const [selectionEdited, setSelectionEdited] = useState(false);
   const [note, setNote] = useState(noteOf(stored));
   const [query, setQuery] = useState("");
   const [part, setPart] = useState<string>(() => ingredientPart(menu.code));
   const [category, setCategory] = useState("all");
   const [shown, setShown] = useState(PAGE);
   // Open at once where the first step is to add something; a menu with options may need nothing of its own.
-  const [adding, setAdding] = useState(() => !stored?.lines.length && !(menu.options.length && !target.optionId));
+  const [adding, setAdding] = useState(() => !special && !stored?.lines.length && !(menu.options.length && !target.optionId));
   const addedRef = useRef<number | null>(null);
   const [busy, setBusy] = useState<"save" | "verify" | "reload" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string; reload?: boolean } | null>(null);
@@ -73,6 +87,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   const requestRef = useRef<{ content: string; id: string } | null>(null);
 
   const dirty = JSON.stringify([lines, note.trim()]) !== JSON.stringify([toDraft(base?.lines ?? []), noteOf(base)]);
+  const hasDraft = dirty || selectionEdited;
   const evaluated = useMemo(() => evaluateLines(
     // An untouched line keeps what was saved with it, so a changed item is noticed.
     toInput(lines).map((line) => {
@@ -108,18 +123,17 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
   }, []);
   // The next thing to enter after picking an ingredient is its amount.
   useEffect(() => {
-    if (addedRef.current) dialogRef.current?.querySelector<HTMLInputElement>(`[data-line="${addedRef.current}"] input`)?.focus();
+    if (addedRef.current) dialogRef.current?.querySelector<HTMLInputElement>(`[data-line="${addedRef.current}"] input[inputmode="decimal"]`)?.focus();
     addedRef.current = null;
   }, [lines]);
-  useEffect(() => { onDirtyChange?.(dirty); return () => onDirtyChange?.(false); }, [dirty, onDirtyChange]);
   useEffect(() => {
-    if (!dirty) return;
+    if (!hasDraft) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  }, [hasDraft]);
 
-  const leave = (go: () => void) => { if (!busyRef.current && (!dirty || confirm(t.discard))) go(); };
+  const leave = (go: () => void) => { if (!busyRef.current && (!hasDraft || confirm(t.discard))) go(); };
   // A browser may close a dialog on a repeated Escape or back gesture without asking; the draft must survive that.
   // On the document, because focus is outside the dialog once the pressed button is disabled.
   useEffect(() => {
@@ -173,9 +187,9 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
     onSaved(result.recipe); reset(result.recipe); setMessage({ kind: "ok", text: result.status === "already_verified" ? t.alreadyVerified : t.verified });
   });
   const [reloaded, setReloaded] = useState(false);
-  const reload = () => { if (!dirty || confirm(t.discard)) void run("reload", async () => { if (await onReload()) setReloaded(true); else showError("DEFAULT"); }); };
+  const reload = () => { if (!hasDraft || confirm(t.discard)) void run("reload", async () => { if (await onReload()) setReloaded(true); else showError("DEFAULT"); }); };
   // The fresh data arrives through props; the draft then starts again from it.
-  if (reloaded) { setReloaded(false); reset(stored); }
+  if (reloaded) { setReloaded(false); reset(stored); setSelection(initialSelection(stored)); setSelectionEdited(false); }
   const loadHistory = () => run("reload", async () => {
     try {
       const response = await fetchInventoryApi(`/api/admin/pos/menu-costs/${base!.id}`, { cache: "no-store" });
@@ -219,7 +233,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
 
   // The badge is about the recipe on this screen; the options below carry their own.
   const optionRows = option || isSet ? [] : menuOptions(costs, menu);
-  const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : !option && cost.reason === "excluded" ? "excluded" : cost.status;
+  const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : cost.status;
 
   // Two items can share a name. Code, part, category, package or unit tell them apart; where even these are
   // the same, the other name and the price are added and it is said. The number of an item is never shown.
@@ -235,7 +249,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
 
   return (
     <dialog ref={dialogRef} className={styles.dialog} aria-label={name} onCancel={(event) => { event.preventDefault(); leave(onClose); }}
-      onClose={() => { if (dirty || busyRef.current) dialogRef.current?.showModal(); else onClose(); }}>
+      onClose={() => { if (hasDraft || busyRef.current) dialogRef.current?.showModal(); else onClose(); }}>
       {/* That nothing is entered yet is said by the state and by the empty list. */}
       <header className={styles.dialogHeader}>
         <div>
@@ -313,6 +327,18 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
                       <div className={styles.lineName}>
                         <strong>{label}</strong>
                         {item ? <small>{itemInfo(item)}</small> : null}
+                        {!special ? <label className={styles.deductionCheck}>
+                          <input type="checkbox" aria-label={`${deductionText.include} · ${label}`} checked={selection.has(line.inventoryItemId)}
+                            disabled={Boolean(busy) || deductionStatus === "unknown" || !item?.isActive}
+                            onChange={(event) => {
+                              const next = new Set(selection);
+                              if (event.target.checked) next.add(line.inventoryItemId);
+                              else next.delete(line.inventoryItemId);
+                              setSelection(next);
+                              setSelectionEdited(true);
+                            }} />
+                          {deductionText.include}
+                        </label> : null}
                       </div>
                       <div className={styles.lineInput}>
                         <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
@@ -331,6 +357,13 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             ) : adding ? null : <p className={styles.empty}>{t.noIngredients}</p>}
           </section>
         )}
+
+        <MenuDeductionSummary snapshot={snapshot} status={deductionStatus}
+          draft={special ? [] : toInput(lines).filter((line) => selection.has(line.inventoryItemId))}
+          ingredients={special ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
+          recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
+          nameOf={(_, item) => item ? itemName(item) : deductionText.itemMissing}
+          text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)} />
 
         {confirmed && confirmed.kind !== "recipe" ? (
           <section className={styles.noCost} data-none="confirmed">
@@ -358,7 +391,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, onOpen, o
             <ul className={styles.subList}>
               {optionRows.map((row) => (
                 <li key={row.option.id}>
-                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)}` : ""}</small></span>
+                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)} · ` : ""}{deductionText.statuses[deduction.statusFor(menu, row.option.id)]}</small></span>
                   <CostValue cost={row.cost} t={t} /><StatusBadge status={row.cost.status} t={t} cost={row.cost} />
                   <button type="button" className={styles.secondary} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>{t.open}</button>
                 </li>

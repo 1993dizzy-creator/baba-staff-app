@@ -17,8 +17,9 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { getUser } from "@/lib/supabase/auth";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import MenuCostManager from "@/components/pos/MenuCostManager";
+import type { CostTarget } from "@/components/pos/MenuCostEditor";
 import costStyles from "@/components/pos/MenuCost.module.css";
-import { menuCostText } from "@/lib/text/menu-cost";
+import { menuDeductionText } from "@/lib/text/menu-cost";
 import styles from "./page.module.css";
 
 type MappingStatus =
@@ -1566,41 +1567,46 @@ async function getJson(response: Response) {
   return payload;
 }
 
-// Menu cost analysis and the existing POS deduction settings are separate screens under
-// one address. Only the open one is mounted, so only its data is loaded.
 export default function AdminPosMappingsPage() {
   const { lang } = useLanguage();
-  const [view, setView] = useState<"cost" | "deduction" | null>(null);
-  const dirtyRef = useRef(false);
-  const setDirty = useCallback((dirty: boolean) => { dirtyRef.current = dirty; }, []);
-
+  const [view, setView] = useState<{ advanced: boolean; target?: CostTarget } | null>(null);
   useEffect(() => {
-    queueMicrotask(() => setView(
-      new URLSearchParams(window.location.search).get("view") === "deduction" ? "deduction" : "cost"
-    ));
+    queueMicrotask(() => {
+      const params = new URLSearchParams(window.location.search);
+      const productId = Number(params.get("product"));
+      setView(params.get("view") === "deduction" ? {
+        advanced: true,
+        target: Number.isSafeInteger(productId) && productId > 0 ? { productId, optionId: params.get("option") } : undefined,
+      } : { advanced: false });
+    });
   }, []);
 
-  const t = menuCostText[lang];
-  const select = (next: "cost" | "deduction") => {
-    if (next === view || (dirtyRef.current && !confirm(t.discard))) return;
-    window.history.replaceState(null, "", next === "cost" ? window.location.pathname : "?view=deduction");
-    setView(next);
+  const select = (advanced: boolean, target?: CostTarget) => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete("view");
+    url.searchParams.delete("product");
+    url.searchParams.delete("option");
+    if (advanced) url.searchParams.set("view", "deduction");
+    if (target) url.searchParams.set("product", String(target.productId));
+    if (target?.optionId) url.searchParams.set("option", target.optionId);
+    window.history.replaceState(window.history.state, "", url);
+    setView({ advanced, target });
   };
-  const tabs = (
-    <div className={costStyles.tabs} role="tablist" aria-label={t.tabs}>
-      {(["cost", "deduction"] as const).map((value) => (
-        <button key={value} type="button" role="tab" aria-selected={view === value} onClick={() => select(value)}>
-          {value === "cost" ? t.tabCost : t.tabDeduction}
-        </button>
-      ))}
-    </div>
-  );
-
   if (!view) return null;
-  return <>{tabs}{view === "cost" ? <MenuCostManager onDirtyChange={setDirty} /> : <PosDeductionMappings />}</>;
+  const text = menuDeductionText[lang];
+  return <>
+    <div hidden={view.advanced}><MenuCostManager active={!view.advanced} onAdvanced={(target) => select(true, target)} /></div>
+    {view.advanced ? <>
+      <div className={costStyles.advancedNav}>
+        <button type="button" className={costStyles.secondary} data-advanced-back onClick={() => select(false)}>{text.back}</button>
+        {view.target ? <button type="button" className={costStyles.secondary} onClick={() => select(true)}>{text.allMappings}</button> : null}
+      </div>
+      <PosDeductionMappings key={view.target?.productId ?? "advanced"} target={view.target} />
+    </> : null}
+  </>;
 }
 
-function PosDeductionMappings() {
+function PosDeductionMappings({ target }: { target?: CostTarget }) {
   const { lang } = useLanguage();
   const pageText = mappingPageText[lang];
   const productListRef = useRef<HTMLElement>(null);
@@ -1609,7 +1615,7 @@ function PosDeductionMappings() {
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [summary, setSummary] = useState<Summary>(EMPTY_SUMMARY);
-  const [statusFilter, setStatusFilter] = useState<FilterValue>("all");
+  const [statusFilter, setStatusFilter] = useState<FilterValue>(target ? "all" : "needs_review");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -1681,6 +1687,7 @@ function PosDeductionMappings() {
         includeOptions: "true",
         limit: "500",
       });
+      if (target) params.set("productId", String(target.productId));
       const response = await fetch(`/api/admin/pos/mappings?${params}`, {
         cache: "no-store",
       });
@@ -1694,12 +1701,12 @@ function PosDeductionMappings() {
       setError(
         loadError instanceof Error
           ? loadError.message
-          : mappingPageText[lang].loadMappingsError
+          : "LOAD_MAPPINGS"
       );
     } finally {
       setLoading(false);
     }
-  }, [actorUsername, lang, statusFilter]);
+  }, [actorUsername, statusFilter, target]);
 
   useEffect(() => {
     if (!actorUsername) return;
@@ -1714,10 +1721,10 @@ function PosDeductionMappings() {
       setError(
         loadError instanceof Error
           ? loadError.message
-          : mappingPageText[lang].loadAdminError
+          : "LOAD_INVENTORY"
       );
     });
-  }, [actorUsername, lang, loadInventory]);
+  }, [actorUsername, loadInventory]);
 
   const inventoryById = useMemo(
     () =>
@@ -3161,7 +3168,7 @@ function PosDeductionMappings() {
           </section>
         ) : null}
 
-        {error ? <div className={styles.alertError}>{error}</div> : null}
+        {error ? <div className={styles.alertError}>{error === "LOAD_MAPPINGS" ? pageText.loadMappingsError : error === "LOAD_INVENTORY" ? pageText.loadAdminError : error}</div> : null}
         {notice ? <div className={styles.alertSuccess}>{notice}</div> : null}
 
         <section className={styles.controls}>
@@ -3908,7 +3915,7 @@ function PosDeductionMappings() {
                   {renderComboChildren(item)}
 
                   {item.options && item.options.length > 0 ? (
-                    <details className={styles.options}>
+                    <details className={styles.options} open={target?.optionId ? true : undefined}>
                       <summary>{pageText.optionCountLabel(item.options.length)}</summary>
                       <div className={styles.optionList}>
                         {item.options.map((option) => {
@@ -3925,6 +3932,7 @@ function PosDeductionMappings() {
                             <div
                               key={`${itemKey}-${option.optionId}`}
                               className={styles.optionRow}
+                              data-focused-option={option.optionId === target?.optionId || undefined}
                             >
                               <div className={styles.optionIdentity}>
                                 <span>{option.groupName}</span>

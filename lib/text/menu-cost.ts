@@ -135,3 +135,30 @@ const vi: typeof ko = {
 };
 export const menuCostText = { ko, vi };
 export type MenuCostText = typeof ko;
+
+export const menuDeductionText = {
+  ko: {
+    advanced: "고급 차감 관리", back: "메뉴 목록으로", allMappings: "전체 고급 관리",
+    title: "POS 차감 연결", state: "현재 연결 상태", all: "모든 연결 상태", recipeFilter: "레시피 상태", recipeUnknown: "레시피 미확인",
+    statuses: { unlinked: "미연결", recipe: "차감 연결", direct: "직접 연결", keg: "케그 연결", combo: "세트 연결",
+      option: "옵션 연결", ignored: "차감 제외", manual: "수동 관리", review: "연결 검토 필요", unknown: "연결 미확인" },
+    include: "차감 포함", selected: "연결 대상 재료", auto: "실제 자동차감", review: "연결 비교", draft: "차감 선택 초안",
+    previous: "현재 연결", proposed: "선택한 내용", required: "필수", optional: "선택", active: "활성", inactive: "비활성",
+    archived: "보관", version: "버전", package: "포장", empty: "—", itemMissing: "확인할 수 없는 품목",
+    compare: { existingOnly: "기존 연결에만 있음", unchanged: "동일", invalid: "품목·단위·포장 확인 필요", newLine: "신규 선택", changed: "차감량 변경", duplicate: "중복 또는 복수 설정" },
+    blocked: "차감 선택은 비교용 초안입니다. 원가 저장과 차감 연결 저장은 별개이며, 여기서는 연결을 반영할 수 없습니다.",
+    saveConnection: "차감 연결 저장", notSaved: "레시피 저장 후 버전을 다시 확인하세요.",
+  },
+  vi: {
+    advanced: "Quản lý trừ kho nâng cao", back: "Về danh sách món", allMappings: "Mở toàn bộ quản lý nâng cao",
+    title: "Liên kết trừ kho POS", state: "Trạng thái liên kết", all: "Mọi trạng thái liên kết", recipeFilter: "Trạng thái công thức", recipeUnknown: "Chưa xác minh công thức",
+    statuses: { unlinked: "Chưa liên kết", recipe: "Đã liên kết trừ kho", direct: "Liên kết trực tiếp", keg: "Liên kết keg", combo: "Liên kết set",
+      option: "Liên kết tùy chọn", ignored: "Không trừ kho", manual: "Quản lý thủ công", review: "Cần kiểm tra liên kết", unknown: "Chưa rõ liên kết" },
+    include: "Tính vào trừ kho", selected: "Nguyên liệu chọn để trừ", auto: "Trừ kho tự động", review: "Đối chiếu liên kết", draft: "Bản nháp chọn trừ kho",
+    previous: "Liên kết hiện tại", proposed: "Lựa chọn mới", required: "Bắt buộc", optional: "Tùy chọn", active: "Đang dùng", inactive: "Ngừng dùng",
+    archived: "Đã lưu trữ", version: "Phiên bản", package: "Quy cách", empty: "—", itemMissing: "Không xác định mặt hàng",
+    compare: { existingOnly: "Chỉ có ở liên kết hiện tại", unchanged: "Giống nhau", invalid: "Kiểm tra mặt hàng, đơn vị và quy cách", newLine: "Chọn mới", changed: "Thay đổi lượng trừ", duplicate: "Trùng hoặc có nhiều cấu hình" },
+    blocked: "Lựa chọn chỉ dùng để đối chiếu. Lưu công thức và lưu liên kết là hai thao tác riêng. Màn hình này chưa thể áp dụng liên kết.",
+    saveConnection: "Lưu liên kết trừ kho", notSaved: "Lưu công thức rồi kiểm tra lại phiên bản.",
+  },
+};

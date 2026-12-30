@@ -1,0 +1,106 @@
+import { compareDeductionLine, type DeductionStatus, type MenuDeduction } from "@/lib/pos/menu-deduction";
+import { toManagedQuantity, type CostInventoryItem, type CostLineInput } from "@/lib/pos/menu-cost";
+import type { menuDeductionText } from "@/lib/text/menu-cost";
+import styles from "./MenuCost.module.css";
+
+type Props = {
+  snapshot: ReturnType<MenuDeduction["target"]>;
+  status: DeductionStatus;
+  draft: CostLineInput[];
+  ingredients: number;
+  dirty: boolean;
+  recipeVersion: number | null;
+  recipeDirty: boolean;
+  itemById: Map<number, CostInventoryItem>;
+  nameOf: (id: number, item?: CostInventoryItem) => string;
+  text: typeof menuDeductionText.ko;
+  onAdvanced: () => void;
+  busy: boolean;
+};
+
+const amount = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 6 });
+
+export default function MenuDeductionSummary({
+  snapshot, status, draft, ingredients, dirty, recipeVersion, recipeDirty, itemById, nameOf, text, onAdvanced, busy,
+}: Props) {
+  const editable = ingredients >= 0;
+  const existing = snapshot.records.flatMap((mapping) => {
+    const rows = mapping.type === "direct" && mapping.inventoryItemId !== null
+      ? [{ ...mapping, inventoryItemId: mapping.inventoryItemId, quantity: mapping.multiplier, required: undefined }]
+      : mapping.rows;
+    return rows.map((line) => ({ mapping, line }));
+  });
+  const proposed = new Map(draft.map((line) => [line.inventoryItemId, line]));
+  const ids = new Set([...existing.map(({ line }) => line.inventoryItemId), ...proposed.keys()]);
+  const comparison = Array.from(ids, (id) => {
+    const rows = existing.filter(({ line }) => line.inventoryItemId === id);
+    const active = rows.filter(({ mapping, line }) => !mapping.archived && mapping.active !== false && line.active !== false);
+    const next = proposed.get(id);
+    const item = itemById.get(id);
+    const result = snapshot.records.filter((mapping) => !mapping.archived).length > 1 || active.length > 1
+      ? "duplicate" as const : compareDeductionLine(active[0]?.line, next, item);
+    return { id, rows, next, item, result };
+  });
+  const review = editable && status !== "unknown" && comparison.some(({ result }) => result !== "unchanged");
+
+  return (
+    <section className={styles.deductionSummary} data-deduction-summary>
+      <h3>{text.title}</h3>
+      <dl className={styles.info}>
+        <div><dt>{text.state}</dt><dd data-deduction-status={status}>{text.statuses[status]}</dd></div>
+        {editable ? <div><dt>{text.selected}</dt><dd data-selection-count>{draft.length}/{ingredients}</dd></div> : null}
+        <div><dt>{text.auto}</dt><dd><strong>HOLD</strong> · Shadow BLOCKED</dd></div>
+      </dl>
+      {dirty ? <p className={styles.hint}>{text.draft}</p> : null}
+      {snapshot.kegLinks.length && status !== "unknown" ? (
+        <ul className={styles.deductionDetails}>
+          {snapshot.kegLinks.map((keg, index) => (
+            <li key={index}>{nameOf(keg.inventoryItemId, itemById.get(keg.inventoryItemId))} · {amount(keg.quantity)} {keg.unit}</li>
+          ))}
+        </ul>
+      ) : null}
+      {status !== "unknown" && (comparison.length || snapshot.records.length) ? (
+        <details className={styles.fold} data-deduction-comparison>
+          <summary>{text.review}{review ? ` · ${text.statuses.review}` : ""}</summary>
+          <p className={styles.hint}>
+            {recipeVersion !== null ? `${text.recipeFilter} · ${text.version} ${recipeVersion}` : null}
+            {recipeDirty ? ` · ${text.notSaved}` : null}
+          </p>
+          <ul className={styles.deductionDetails}>
+            {snapshot.records.map((mapping, index) => (
+              <li key={index}>{text.previous} · {text.version} {mapping.version ?? text.empty} · {mapping.archived ? text.archived : mapping.active === false ? text.inactive : text.active}</li>
+            ))}
+            {comparison.map(({ id, rows, next, item, result }) => {
+              const managed = next && item ? toManagedQuantity(next.quantity, next.unit, item) : null;
+              return (
+                <li key={id} data-deduction-diff={editable ? result : undefined}>
+                  <strong>{nameOf(id, item)}</strong>
+                  {rows.map(({ line, mapping }, index) => (
+                    <div key={index}>
+                      {text.previous} · {amount(line.quantity)} {item?.unit ?? ""}
+                      {line.sourceQuantity != null ? ` (${amount(line.sourceQuantity)} ${line.sourceUnit ?? ""})` : ""}
+                      {line.sourcePackageQuantity != null ? ` · ${text.package} ${amount(line.sourcePackageQuantity)} ${line.sourcePackageUnit ?? ""}` : ""}
+                      {line.required != null ? ` · ${line.required ? text.required : text.optional}` : ""}
+                      {mapping.archived ? ` · ${text.archived}` : ` · ${mapping.active === false || line.active === false ? text.inactive : text.active}`}
+                    </div>
+                  ))}
+                  {editable ? <div>
+                    {text.proposed} · {next ? `${Number.isFinite(next.quantity) ? amount(next.quantity) : text.empty} ${next.unit}` : text.empty}
+                    {managed !== null && next?.unit !== item?.unit ? ` (= ${amount(managed)} ${item?.unit})` : ""}
+                    {item?.contentQuantity != null ? ` · ${text.package} ${amount(item.contentQuantity)} ${item.contentUnit ?? ""}` : ""}
+                    {result !== "unchanged" ? <div className={styles.issue}>{text.compare[result]}</div> : null}
+                  </div> : null}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      ) : null}
+      {editable ? <>
+        <p className={styles.hint} id="deduction-save-blocked">{text.blocked}</p>
+        <button type="button" className={styles.secondary} disabled aria-describedby="deduction-save-blocked">{text.saveConnection}</button>
+      </> : null}
+      <button type="button" data-advanced-target className={styles.secondary} disabled={busy} onClick={onAdvanced}>{text.advanced}</button>
+    </section>
+  );
+}

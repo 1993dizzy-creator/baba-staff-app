@@ -15,8 +15,10 @@ const BASE = `
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
   create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
   create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
-    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz);
-  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, source_quantity numeric, source_unit text, is_active boolean not null default true);
+    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz,
+    source_package_content_quantity numeric, source_package_content_unit text, mapping_version integer default 1, pos_item_code text, pos_product_code_snapshot text);
+  create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, source_quantity numeric, source_unit text, is_active boolean not null default true,
+    source_package_content_quantity numeric, source_package_content_unit text, is_required boolean default true, version integer default 1);
   create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
   create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',
@@ -30,7 +32,7 @@ const BASE = `
   insert into pos_products(id,pos_item_id,item_code,item_name,unit_price,raw_json) values(1,'p1','A1','Pizza',250000,'{}'),(2,'p2','T3','Highball',0,'{"AdditionCategories":[{"Id":"g","Additions":[{"Id":"jack","Description":"Jack","Price":170000},{"Id":"ice","Description":"Ice","Price":0},{"Id":"gone","Description":"Gone","Price":0,"InActive":true}]}]}'),
     (3,'p3','CB1','Set',690000,'{"Children":[{"Id":"p1","Code":"A1","Name":"Pizza","Quantity":1}]}'),(4,'p4','L3','Sapporo',70000,'{}');
   insert into pos_item_mappings(id,pos_product_id,target_type,pos_option_id,mapping_type,inventory_item_id) values(1,1,'product',null,'recipe',null),(2,2,'product',null,'ignore',null),(3,2,'option','jack','direct',1),(4,3,'product',null,'combo',null),(5,4,'product',null,'manual',null);
-  insert into pos_item_mapping_recipes values(1,1,2,0.2,null,null,true);
+  insert into pos_item_mapping_recipes(id,mapping_id,inventory_item_id,quantity_per_pos_unit) values(1,1,2,0.2);
   insert into inventory_keg_tracking_mappings values(1,'product',4,6,330,'ml',true);
   insert into pos_sales_receipts(id,payment_status,is_canceled,business_date) values(1,3,false,'2026-12-26'),(2,3,true,'2026-12-26'),(3,1,false,'2026-12-26'),(4,3,false,'2026-11-26'),(5,3,false,'2026-11-27');`;
 export const PROTECTED = ['inventory', 'inventory_logs', 'inventory_price_logs', 'inventory_keg_sessions', 'inventory_keg_tracking_mappings', 'pos_item_mappings', 'pos_item_mapping_recipes', 'pos_inventory_deductions', 'pos_products', 'pos_sales_receipts', 'pos_sales_receipt_lines', 'users'];

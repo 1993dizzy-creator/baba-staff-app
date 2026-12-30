@@ -625,6 +625,11 @@ export async function GET(req: Request) {
     }
 
     const searchParams = new URL(req.url).searchParams;
+    const selectedProduct = searchParams.get("productId");
+    const productId = selectedProduct === null ? null : Number(selectedProduct);
+    if (productId !== null && (!Number.isSafeInteger(productId) || productId < 1)) {
+      return NextResponse.json({ ok: false, error: "Invalid productId." }, { status: 400 });
+    }
     const statusFilter = (searchParams.get("status") || "all").trim();
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const includeOptions = searchParams.get("includeOptions") !== "false";
@@ -1049,8 +1054,9 @@ export async function GET(req: Request) {
                     : productItems.filter(
                         (item) => item.status === statusFilter
                       );
+    const scopedItems = productId === null ? allItems : allItems.filter((item) => Number(item.posProduct?.id) === productId);
     const searchedItems = search
-      ? allItems.filter((item) =>
+      ? scopedItems.filter((item) =>
           [
             item.posProduct?.itemCode,
             item.posProduct?.itemName,
@@ -1063,7 +1069,7 @@ export async function GET(req: Request) {
             .toLowerCase()
             .includes(search)
         )
-      : allItems;
+      : scopedItems;
     const summary: Record<MappingStatus, number> & {
       option_based: number;
     } = {

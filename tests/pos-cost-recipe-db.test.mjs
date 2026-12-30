@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test, { after, before } from 'node:test';
 import { buildMenuSales } from '../lib/sales/menu-sales.ts';
+import { createMenuDeduction, compareDeductionLine } from '../lib/pos/menu-deduction.ts';
+import { createMenuCosts } from '../lib/pos/menu-cost.ts';
 import { MIGRATION, PROTECTED, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
 
 let cluster, admin, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot;
@@ -35,6 +37,46 @@ test('the migration changes nothing that exists and opens nothing to the browser
   assert.ok(rights.every(row => !row.w && row.s === (row.r === 'service_role')));
   const run = (await admin.query(`select r, p.proname f, has_function_privilege(r,p.oid,'execute') x from pg_proc p, unnest(array['anon','authenticated','service_role']) r where proname like 'pos_%cost%'`)).rows;
   assert.equal(run.length, 18); assert.ok(run.every(row => row.x === (row.r === 'service_role' && !/_json_|_verifier_/.test(row.f))));
+});
+
+test('the unified read sees legacy, inactive and archived rules without changing cost estimates or protected data', async () => {
+  await admin.query(`
+    update pos_item_mappings set mapping_version=8 where id=1;
+    update pos_item_mapping_recipes set is_required=false, version=6 where id=1;
+    insert into pos_item_mappings(id,pos_product_id,mapping_type,is_active,archived_at,pos_item_code)
+      values(6,1,'recipe',false,now(),'A1'),(7,null,'direct',true,null,'R1'),(8,5,'direct',false,null,'A7');
+    insert into pos_item_mapping_recipes(id,mapping_id,inventory_item_id,quantity_per_pos_unit,is_active) values(2,1,5,1,false);
+    insert into pos_products(id,pos_item_id,item_code,item_name) values(5,'p5','A7','Inactive rule'),(6,'p6','R1','Legacy rule'),(7,'p7','R2','No rule');
+  `);
+  try {
+    const before = await snapshot();
+    const data = await loader.loadMenuCostData(new Date('2026-12-26T19:00:00Z'));
+    const deduction = createMenuDeduction(data);
+    const get = (id) => data.menus.find((menu) => menu.id === id);
+    const linked = deduction.target(get(1), null);
+    assert.deepEqual([linked.mapping.version, linked.lines[0].version, linked.lines[0].required, linked.lines[1].active], [8, 6, false, false]);
+    assert.deepEqual([1, 2, 3, 4, 5, 6, 7].map((id) => deduction.statusFor(get(id))), ['recipe', 'review', 'combo', 'keg', 'review', 'review', 'unlinked']);
+    assert.equal(deduction.statusFor(get(2), 'jack'), 'direct');
+    assert.equal(deduction.statusFor(get(2), 'ice'), 'unlinked');
+    assert.equal(createMenuDeduction({ ...data, deductionLegacyCodes: undefined }).statusFor(get(7)), 'unknown');
+    assert.deepEqual(createMenuCosts(data).mappingLines(1, null), [L(2, 0.2, 'Kg')]);
+    assert.equal(compareDeductionLine(linked.active[0], L(2, 200, 'g'), data.inventory.find((item) => item.id === 2)), 'unchanged');
+    assert.equal(compareDeductionLine(linked.active[0], L(2, 201, 'g'), data.inventory.find((item) => item.id === 2)), 'changed');
+    assert.equal(compareDeductionLine(undefined, L(5, 1, 'Kg'), data.inventory.find((item) => item.id === 5)), 'invalid');
+    const bottle = data.inventory.find((item) => item.id === 1);
+    const pour = { inventoryItemId: 1, quantity: 0.064286, sourceQuantity: 45, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: ' ML ' };
+    assert.equal(compareDeductionLine(pour, L(1, 45, 'ml'), bottle), 'unchanged');
+    assert.equal(compareDeductionLine(pour, L(1, 45, 'ml'), { ...bottle, contentQuantity: 750 }), 'invalid');
+    assert.deepEqual(await snapshot(), before);
+  } finally {
+    await admin.query(`
+      delete from pos_item_mapping_recipes where id=2;
+      delete from pos_item_mappings where id in (6,7,8);
+      delete from pos_products where id in (5,6,7);
+      update pos_item_mappings set mapping_version=1 where id=1;
+      update pos_item_mapping_recipes set is_required=true, version=1 where id=1;
+    `);
+  }
 });
 
 test('draft, verification, edit and version conflict', async () => {
