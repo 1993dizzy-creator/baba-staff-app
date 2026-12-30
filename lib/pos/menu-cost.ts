@@ -95,21 +95,23 @@ export type CostMenu = {
   options: CostMenuOption[];
   children: Array<{ productId: number | null; name: string; quantity: number }>;
 };
-export type MenuCostData = {
+export type MenuCostCoreData = {
   // "missing": the cost recipe tables are not installed yet; estimates still work, saving does not.
   storage: "ready" | "missing";
-  salesFrom: string;
-  salesThrough: string;
   menus: CostMenu[];
   inventory: CostInventoryItem[];
   mappings: DeductionMapping[];
   kegs: KegLink[];
   recipes: CostRecipe[];
-  sales: SaleRow[] | null;
   // Whether this user may verify. Only for what the screen offers; the server and the database decide.
   canVerify?: boolean;
   // Present when the response includes inactive/archived settings and unresolved legacy codes.
   deductionLegacyCodes?: string[];
+};
+export type MenuCostData = MenuCostCoreData & {
+  salesFrom: string;
+  salesThrough: string;
+  sales: SaleRow[] | null;
 };
 // Everything sold in the period, also what no menu can be found for.
 export type SaleRow = {
@@ -266,13 +268,13 @@ export const pricesAsVerified = (recipe: CostRecipe, itemById: ReadonlyMap<numbe
 const targetKey = (productId: number, optionId: string | null) => `${productId}:${optionId ?? ""}`;
 const NO_LINES: LinesCost = { lines: [], total: null, known: 0, issueCount: 0, oldestPriceDate: null };
 
-export function createMenuCosts(data: MenuCostData) {
+export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
   const itemById = new Map(data.inventory.map((item) => [item.id, item]));
   const menuById = new Map(data.menus.map((menu) => [menu.id, menu]));
   const recipeByKey = new Map(data.recipes.map((recipe) => [targetKey(recipe.productId, recipe.optionId), recipe]));
   const menuIds = new Set(data.menus.flatMap((menu) => (menu.posItemId ? [menu.posItemId] : [])));
   const saleById = new Map<string, SaleRow>(), unmatchedSales: SaleRow[] = [];
-  for (const sale of data.sales ?? []) {
+  for (const sale of ("sales" in data ? data.sales : null) ?? []) {
     if (sale.kind === "item" && sale.posItemId && menuIds.has(sale.posItemId)) saleById.set(sale.posItemId, sale);
     else unmatchedSales.push(sale);
   }

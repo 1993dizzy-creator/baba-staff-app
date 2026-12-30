@@ -9,7 +9,7 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
 import {
   evaluateLines, isUnitChoice, menuOptions, menuStatus, metricOf, pricesAsVerified, unitChoices,
-  type CostInventoryItem, type CostLineInput, type CostRecipe, type DeductionMapping, type MenuCostData, type MenuCosts,
+  type CostInventoryItem, type CostLineInput, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
@@ -20,7 +20,7 @@ import styles from "./MenuCost.module.css";
 export type CostTarget = { productId: number; optionId: string | null };
 type DraftLine = { inventoryItemId: number; quantity: string; unit: string };
 type Props = {
-  target: CostTarget; data: MenuCostData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi";
+  target: CostTarget; data: MenuCostCoreData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi"; dataCurrent: boolean;
   deduction: MenuDeduction;
   onOpen: (target: CostTarget) => void; onClose: () => void; onSaved: (recipe: CostRecipe) => void;
   onDeduction: (records: DeductionMapping[]) => void;
@@ -56,7 +56,7 @@ async function readDeduction(url: string, cancel = new AbortController().signal)
   return body.records;
 }
 
-export default function MenuCostEditor({ target, data, costs, t, lang, deduction, onOpen, onClose, onSaved, onDeduction, onDeductionStale, onReload, onAdvanced }: Props) {
+export default function MenuCostEditor({ target, data, costs, t, lang, deduction, dataCurrent, onOpen, onClose, onSaved, onDeduction, onDeductionStale, onReload, onAdvanced }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const menu = costs.menuById.get(target.productId)!;
   const option = target.optionId ? menu.options.find((row) => row.id === target.optionId) ?? null : null;
@@ -64,7 +64,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const stored = costs.recipeOf(target.productId, target.optionId);
   const isSet = !option && costs.isSet(menu.id);
   const snapshot = deduction.target(menu, target.optionId);
-  const deductionStatus = deduction.statusFor(menu, target.optionId);
+  const deductionStatus = dataCurrent ? deduction.statusFor(menu, target.optionId) : "unknown";
   const deductionText = menuDeductionText[lang];
   const special = isSet || snapshot.kegLinks.length > 0 || snapshot.records.some((mapping) =>
     !mapping.archived && ["direct", "manual", "ignore", "combo"].includes(mapping.type));
@@ -133,7 +133,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
       || compareDeductionLine(snapshot.active.find((row) => row.inventoryItemId === line.inventoryItemId), line, line.item) === "invalid"));
   const quantityOutOfRange = evaluated.lines.some((line) => selected.includes(line.inventoryItemId) && line.item?.isActive
     && line.managedQuantity !== null && deductionRecipeQuantity(line.quantity, line.unit, line.item) === null);
-  const disabledDeduction = !canUseDeduction ? deductionText.advancedOnly
+  const disabledDeduction = !dataCurrent ? deductionText.stale
+    : !canUseDeduction ? deductionText.advancedOnly
     : deductionStatus === "unknown" || staleDeduction ? deductionText.stale
     : !base || base.kind !== "recipe" || !base.lines.length || dirty || needsResave || superseded ? deductionText.notSaved
     : deductionRead === null ? deductionText.checkState
@@ -151,11 +152,11 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const quantitiesOk = evaluated.lines.every((line) => Number.isFinite(line.quantity) && line.quantity > 0 && line.item);
   // A confirmation that there is no ingredient cost. Adding ingredients replaces it with an unverified recipe.
   const confirmed = base && base.kind !== "recipe" && !lines.length ? base : null;
-  const canSave = data.storage === "ready" && !busy && (dirty || needsResave) && quantitiesOk && (lines.length > 0 || base?.kind === "recipe");
+  const canSave = dataCurrent && data.storage === "ready" && !busy && (dirty || needsResave) && quantitiesOk && (lines.length > 0 || base?.kind === "recipe");
   const verified = Boolean(base?.verifiedAt) && base?.kind === "recipe" && !dirty && !needsResave;
   const priceChanged = verified && !pricesAsVerified(base!, costs.itemById);
   const verifiable = !dirty && !superseded && Boolean(base) && !base?.verifiedAt && evaluated.total !== null;
-  const canVerify = verifiable && !busy && data.canVerify === true;
+  const canVerify = dataCurrent && verifiable && !busy && data.canVerify === true;
   // Offered only where it can be true: never for a set, nor where the stock links name an ingredient.
   const canBeNone = data.storage === "ready" && !superseded && !confirmed && !lines.length && !costs.isSet(menu.id)
     && Boolean(option || (!target.optionId && menu.options.length)) && !costs.namesIngredients(target.productId, target.optionId);
@@ -228,6 +229,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     try { await work(); } finally { busyRef.current = false; setBusy(null); }
   }
   const submit = (kind: "save" | "verify", url: string, value: object, done: string | null = null) => run(kind, async () => {
+    if (!dataCurrent) return;
     const content = { productId: target.productId, optionId: target.optionId, expectedVersion: base?.version ?? 0, ...value };
     const key = JSON.stringify([url, content]);
     if (requestRef.current?.content !== key) requestRef.current = { content: key, id: crypto.randomUUID() };
@@ -293,7 +295,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   };
   const confirmNone = () => canBeNone && checked && reason.trim() && submit("verify", "/api/admin/pos/menu-costs/no-cost", { reason: reason.trim(), confirmed: true }, noneText.done);
   // Back to "not known": a new version without ingredients. The confirmation stays in the history.
-  const revoke = () => { if (confirmed && confirm(t.revokeConfirm)) void submit("save", "/api/admin/pos/menu-costs", { note: "", lines: [] }, t.revoked); };
+  const revoke = () => { if (dataCurrent && confirmed && confirm(t.revokeConfirm)) void submit("save", "/api/admin/pos/menu-costs", { note: "", lines: [] }, t.revoked); };
   const verify = () => canVerify && checked && run("verify", async () => {
     const result = await send(`/api/admin/pos/menu-costs/${base!.id}`, { expectedVersion: base!.version, confirmed: true, shownCost: evaluated.total,
       shownPrices: evaluated.lines.map((line) => [line.inventoryItemId, line.item?.price ?? null]) });
@@ -361,7 +363,6 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   for (const item of activeItems) looks.set(lookOf(item), (looks.get(lookOf(item)) ?? 0) + 1);
   const itemInfo = (item: CostInventoryItem, withPart = false) => ((looks.get(lookOf(item)) ?? 0) < 2 ? describe(item, withPart)
     : [describe(item, true), lang === "vi" ? item.name : item.nameVi, item.price ? won(item.price) : null, t.sameShown].filter(Boolean).join(" · "));
-  const sale = option ? null : costs.saleOf(menu);
   const lineName = (id: number, item: CostInventoryItem | null) => (item ? itemName(item) : base?.lines.find((row) => row.inventoryItemId === id)?.itemName ?? "-");
 
   return (
@@ -372,7 +373,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(title)}</button> : null}
           <h2>{option ? name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {title}</>}</h2>
-          <p className={styles.state}><StatusBadge status={status} t={t} cost={cost} /> {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}</p>
+          <p className={styles.state}>
+            {dataCurrent ? <StatusBadge status={status} t={t} cost={cost} /> : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>}
+            {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}
+          </p>
           {cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
         <button type="button" className={styles.closeButton} aria-label={t.close} title={t.close} onClick={() => leave(onClose)}>
@@ -381,6 +385,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
       </header>
 
       <div className={styles.dialogBody}>
+        {!dataCurrent ? <p className={styles.notice} role="status">{t.staleRead} <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={reload}>{t.reload}</button></p> : null}
         {isSet ? (
           <section>
             <h3>{t.children}</h3><p className={styles.hint}>{t.setNotice}</p>
@@ -489,7 +494,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           <section className={styles.noCost} data-none="confirmed">
             <h3>{t.kind[confirmed.kind]}</h3>
             <p className={styles.hint}>{t.confirmedBy(confirmed.verifiedBy ?? "", at(confirmed.verifiedAt!))}<br />{t.reasonLine(confirmed.note ?? "")}<br />{t.reverify}</p>
-            {superseded ? null : <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
+            {superseded ? null : <button type="button" className={styles.link} disabled={!dataCurrent || Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
           </section>
         ) : canBeNone ? (
           <details className={styles.fold} data-none="open">
@@ -500,7 +505,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                 <input value={reason} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setReason(event.target.value); setChecked(false); }} />
               </label>
               <label className={styles.check}><input type="checkbox" checked={checked} disabled={Boolean(busy)} onChange={(event) => setChecked(event.target.checked)} /> {noneText.check}</label>
-              <button type="button" className={styles.secondary} disabled={!checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
+              <button type="button" className={styles.secondary} disabled={!dataCurrent || !checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
             </> : <p className={styles.hint}>{t.verifierOnly}</p>}
           </details>
         ) : null}
@@ -511,8 +516,9 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             <ul className={styles.subList}>
               {optionRows.map((row) => (
                 <li key={row.option.id}>
-                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)} · ` : ""}{deductionText.statuses[deduction.statusFor(menu, row.option.id)]}</small></span>
-                  <CostValue cost={row.cost} t={t} /><StatusBadge status={row.cost.status} t={t} cost={row.cost} />
+                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)} · ` : ""}{deductionText.statuses[dataCurrent ? deduction.statusFor(menu, row.option.id) : "unknown"]}</small></span>
+                  <CostValue cost={row.cost} t={t} />
+                  {dataCurrent ? <StatusBadge status={row.cost.status} t={t} cost={row.cost} /> : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>}
                   <button type="button" className={styles.secondary} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>{t.open}</button>
                 </li>
               ))}
@@ -538,8 +544,6 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
               <div><dt>{t.posName}</dt><dd>{menu.name}</dd></div>
               {menu.options.length ? <div><dt>{t.options}</dt><dd>{t.optionProgress(optionRows.filter((row) => row.cost.status === "verified").length, menu.options.length)}</dd></div> : null}
               <div><dt>{t.price}</dt><dd>{menu.price > 0 ? won(menu.price) : menu.options.length ? t.optionPrice : t.free}</dd></div>
-              {data.sales ? <div><dt>{t.sales}<small>{data.salesFrom} ~ {data.salesThrough}</small></dt><dd>{!sale ? t.noSales
-                : [sale.quantity || sale.amount ? t.sold(sale.quantity.toLocaleString("en-US"), won(sale.amount)) : null, sale.uncertain ? t.saleUncertain : null].filter(Boolean).join(" · ")}</dd></div> : null}
             </dl>
           )}
           {t.basis[cost.basis] ? <p className={styles.hint}>{t.basis[cost.basis]}</p> : null}

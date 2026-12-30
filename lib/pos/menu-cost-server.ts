@@ -1,7 +1,7 @@
 import "server-only";
 
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
-import type { CostRecipe, DeductionMapping, MenuCostData, SaleRow } from "@/lib/pos/menu-cost";
+import type { CostRecipe, DeductionMapping, MenuCostCoreData, MenuCostData, SaleRow } from "@/lib/pos/menu-cost";
 import {
   extractProductChildren,
   extractProductOptions,
@@ -20,11 +20,12 @@ export const SALES_DAYS = 30;
 const PAGE_SIZE = 1000;
 const nullableNumber = (value: unknown) => (value === null || value === undefined ? null : Number(value));
 
-type Page = PromiseLike<{ data: unknown[] | null; error: unknown }>;
-async function readAll<T>(page: (from: number, to: number) => Page): Promise<T[]> {
+type Page = PromiseLike<{ data: unknown[] | null; error: unknown }> & { abortSignal(signal: AbortSignal): Page };
+async function readAll<T>(page: (from: number, to: number) => Page, signal?: AbortSignal): Promise<T[]> {
   const rows: T[] = [];
   for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await page(from, from + PAGE_SIZE - 1);
+    const query = page(from, from + PAGE_SIZE - 1);
+    const { data, error } = await (signal ? query.abortSignal(signal) : query);
     if (error) throw error;
     if (!Array.isArray(data)) throw new Error("Missing POS menu cost page");
     rows.push(...(data as T[]));
@@ -32,10 +33,12 @@ async function readAll<T>(page: (from: number, to: number) => Page): Promise<T[]
   }
 }
 
-type Context = {
-  sales: Array<Omit<SaleRow, "quantity" | "amount"> & { quantity: number | string; amount: number | string }>;
+type CoreContext = {
   priceDates: Array<[number, string | null]>;
   recipes: CostRecipe[];
+};
+type Context = CoreContext & {
+  sales: Array<Omit<SaleRow, "quantity" | "amount"> & { quantity: number | string; amount: number | string }>;
 };
 async function readContext(from: string, through: string): Promise<Context | null> {
   const name = "pos_menu_cost_context_v1";
@@ -43,6 +46,17 @@ async function readContext(from: string, through: string): Promise<Context | nul
   if (!error) return data as Context;
   if (isInventoryRpcMissing(error, name)) return null;
   throw error;
+}
+
+async function readCoreContext(signal: AbortSignal): Promise<CoreContext | null> {
+  const name = "pos_menu_cost_core_v1";
+  const { data, error } = await supabaseServer.rpc(name, {}).abortSignal(signal);
+  if (isInventoryRpcMissing(error, name)) return null;
+  if (error) throw error;
+  if (!data || !Array.isArray(data.priceDates) || !Array.isArray(data.recipes)) {
+    throw new Error("Missing POS menu cost core context");
+  }
+  return data as CoreContext;
 }
 
 type InventoryRow = {
@@ -67,30 +81,43 @@ type RecipeRow = {
   is_active: boolean; is_required: boolean | null; version: number | null;
 };
 
-// A fixed number of reads (no read per menu): five small tables and one aggregate function.
 export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> {
   const salesThrough = calculateStoreBusinessDate(now);
   const salesFrom = addStoreDays(salesThrough, 1 - SALES_DAYS);
+  const { core, context } = await readMenuCostData(readContext(salesFrom, salesThrough));
+  return {
+    ...core, salesFrom, salesThrough,
+    sales: context ? context.sales.map((sale) => ({ ...sale, quantity: Number(sale.quantity), amount: Number(sale.amount) })) : null,
+  };
+}
+
+export async function loadMenuCostCoreData(signal: AbortSignal): Promise<MenuCostCoreData | null> {
+  const { core, context } = await readMenuCostData(readCoreContext(signal), signal);
+  return context ? core : null;
+}
+
+// Both consumers use the same DTO assembly and paginated catalog reads.
+async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, signal?: AbortSignal) {
   const [products, inventory, mappings, recipeRows, kegs, context] = await Promise.all([
     readAll<PosProductRow & { unit_price: number | string }>((from, to) => supabaseServer.from("pos_products")
       .select("id, pos_item_id, item_code, item_name, item_name_vi, category_name, unit_price, is_active, raw_json")
-      .eq("source", "cukcuk").eq("is_active", true).order("id").range(from, to)),
+      .eq("source", "cukcuk").eq("is_active", true).order("id").range(from, to), signal),
     readAll<InventoryRow>((from, to) => supabaseServer.from("inventory")
       .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active, category, category_vi")
-      .order("id").range(from, to)),
+      .order("id").range(from, to), signal),
     readAll<MappingRow>((from, to) => supabaseServer.from("pos_item_mappings")
       .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, archived_at, mapping_version, pos_item_code, pos_product_code_snapshot")
-      .order("id").range(from, to)),
+      .order("id").range(from, to), signal),
     readAll<RecipeRow>((from, to) => supabaseServer.from("pos_item_mapping_recipes")
       // Read the optional snapshot on either schema without a second request.
       // Only the DTO fields below leave the server.
       .select("*")
-      .order("id").range(from, to)),
+      .order("id").range(from, to), signal),
     readAll<{ pos_product_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string; unit: string | null }>(
       (from, to) => supabaseServer.from("inventory_keg_tracking_mappings")
         .select("pos_product_id, inventory_item_id, quantity_per_pos_unit, unit")
-        .eq("target_type", "product").eq("is_active", true).order("id").range(from, to)),
-    readContext(salesFrom, salesThrough),
+        .eq("target_type", "product").eq("is_active", true).order("id").range(from, to), signal),
+    read,
   ]);
 
   const rowsByMapping = new Map<number, DeductionMapping["rows"]>();
@@ -109,9 +136,8 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
   const priceDates = new Map((context?.priceDates ?? []).map(([id, date]) => [Number(id), date]));
   const productIds = new Set(products.map((product) => Number(product.id)));
 
-  return {
+  const core: MenuCostCoreData = {
     storage: context ? "ready" : "missing",
-    salesFrom, salesThrough,
     menus: products.map((product) => ({
       id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
       nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
@@ -150,8 +176,8 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       quantity: Number(keg.quantity_per_pos_unit), unit: keg.unit || "ml",
     })),
     recipes: context?.recipes ?? [],
-    sales: context ? context.sales.map((sale) => ({ ...sale, quantity: Number(sale.quantity), amount: Number(sale.amount) })) : null,
   };
+  return { core, context };
 }
 
 const VERSION_COLUMNS = `version, kind, note, savedAt:saved_at, savedBy:saved_by_name, verifiedAt:verified_at, verifiedBy:verified_by_name,
