@@ -16,12 +16,19 @@ type Props = {
   text: typeof menuDeductionText.ko;
   onAdvanced: () => void;
   busy: boolean;
+  saving: boolean;
+  disabledReason: string | null;
+  confirmed: boolean;
+  onConfirm: (checked: boolean) => void;
+  onSave: () => void;
+  reload?: { label: string; run: () => void };
 };
 
 const amount = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 6 });
 
 export default function MenuDeductionSummary({
   snapshot, status, draft, ingredients, dirty, recipeVersion, recipeDirty, itemById, nameOf, text, onAdvanced, busy,
+  saving, disabledReason, confirmed, onConfirm, onSave, reload,
 }: Props) {
   const editable = ingredients >= 0;
   const existing = snapshot.records.flatMap((mapping) => {
@@ -42,6 +49,7 @@ export default function MenuDeductionSummary({
     return { id, rows, next, item, result };
   });
   const review = editable && status !== "unknown" && comparison.some(({ result }) => result !== "unchanged");
+  const removed = comparison.filter(({ result }) => result === "existingOnly");
 
   return (
     <section className={styles.deductionSummary} data-deduction-summary>
@@ -49,9 +57,10 @@ export default function MenuDeductionSummary({
       <dl className={styles.info}>
         <div><dt>{text.state}</dt><dd data-deduction-status={status}>{text.statuses[status]}</dd></div>
         {editable ? <div><dt>{text.selected}</dt><dd data-selection-count>{draft.length}/{ingredients}</dd></div> : null}
-        <div><dt>{text.auto}</dt><dd><strong>HOLD</strong> · Shadow BLOCKED</dd></div>
+        <div><dt>{text.auto}</dt><dd>{text.executionOff}</dd></div>
       </dl>
       {dirty ? <p className={styles.hint}>{text.draft}</p> : null}
+      {review ? <p className={styles.issue} data-deduction-review>{text.recipeDifference}</p> : null}
       {snapshot.kegLinks.length && status !== "unknown" ? (
         <ul className={styles.deductionDetails}>
           {snapshot.kegLinks.map((keg, index) => (
@@ -61,7 +70,7 @@ export default function MenuDeductionSummary({
       ) : null}
       {status !== "unknown" && (comparison.length || snapshot.records.length) ? (
         <details className={styles.fold} data-deduction-comparison>
-          <summary>{text.review}{review ? ` · ${text.statuses.review}` : ""}</summary>
+          <summary>{text.review}</summary>
           <p className={styles.hint}>
             {recipeVersion !== null ? `${text.recipeFilter} · ${text.version} ${recipeVersion}` : null}
             {recipeDirty ? ` · ${text.notSaved}` : null}
@@ -81,6 +90,7 @@ export default function MenuDeductionSummary({
                       {line.sourceQuantity != null ? ` (${amount(line.sourceQuantity)} ${line.sourceUnit ?? ""})` : ""}
                       {line.sourcePackageQuantity != null ? ` · ${text.package} ${amount(line.sourcePackageQuantity)} ${line.sourcePackageUnit ?? ""}` : ""}
                       {line.required != null ? ` · ${line.required ? text.required : text.optional}` : ""}
+                      {line.version != null ? ` · ${text.version} ${line.version}` : ""}
                       {mapping.archived ? ` · ${text.archived}` : ` · ${mapping.active === false || line.active === false ? text.inactive : text.active}`}
                     </div>
                   ))}
@@ -97,10 +107,25 @@ export default function MenuDeductionSummary({
         </details>
       ) : null}
       {editable ? <>
-        <p className={styles.hint} id="deduction-save-blocked">{text.blocked}</p>
-        <button type="button" className={styles.secondary} disabled aria-describedby="deduction-save-blocked">{text.saveConnection}</button>
+        <p className={styles.hint}>{text.explanation}</p>
+        {review ? <p className={styles.hint} data-deduction-change-count>
+          {text.changes(comparison.filter(({ result }) => result === "newLine").length,
+            comparison.filter(({ result }) => result === "changed").length, removed.length)}
+          {removed.length ? <><br />{text.removing} · {removed.map(({ id, item }) => nameOf(id, item)).join(", ")}</> : null}
+        </p> : null}
+        {disabledReason ? <p className={styles.hint} data-deduction-disabled>{disabledReason}</p> : (
+          <label className={styles.deductionCheck}>
+            <input type="checkbox" checked={confirmed} disabled={busy} onChange={(event) => onConfirm(event.target.checked)} />
+            {text.confirmChange}
+          </label>
+        )}
+        {reload ? <button type="button" className={styles.secondary} disabled={busy} onClick={reload.run}>{reload.label}</button> : null}
+        <button type="button" className={styles.secondary} disabled={busy || Boolean(disabledReason) || !confirmed} onClick={onSave}>
+          {saving ? text.savingConnection : text.saveConnection}
+        </button>
       </> : null}
       <button type="button" data-advanced-target className={styles.secondary} disabled={busy} onClick={onAdvanced}>{text.advanced}</button>
+      <details className={styles.fold}><summary>{text.adminDetail}</summary><p className={styles.hint}>HOLD · Shadow BLOCKED</p></details>
     </section>
   );
 }

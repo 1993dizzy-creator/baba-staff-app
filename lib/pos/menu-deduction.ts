@@ -29,7 +29,6 @@ export function createMenuDeduction(data: MenuCostData) {
   const kegs = Map.groupBy(data.kegs, (keg) => keg.productId);
   const items = new Map(data.inventory.map((item) => [item.id, item]));
   const menus = new Map(data.menus.map((menu) => [menu.id, menu]));
-  const recipes = new Map(data.recipes.map((recipe) => [keyOf(recipe.productId, recipe.optionId), recipe]));
   const staleOptions = new Set<number>();
   const codes = new Set(data.deductionLegacyCodes);
   for (const mapping of data.mappings) {
@@ -67,10 +66,6 @@ export function createMenuDeduction(data: MenuCostData) {
       } else if (mapping.type === "direct" || mapping.type === "recipe") {
         status = active.length && new Set(ids).size === ids.length
           && active.every((line) => matchesUnits(line, items.get(line.inventoryItemId))) ? mapping.type : "review";
-        const recipe = recipes.get(keyOf(menu.id, optionId));
-        if (status === "recipe" && recipe?.kind === "recipe" && active.some((line) =>
-          compareDeductionLine(line, recipe.lines.find((ingredient) => ingredient.inventoryItemId === line.inventoryItemId),
-            items.get(line.inventoryItemId)) !== "unchanged")) status = "review";
       } else if (mapping.type === "combo") {
         status = optionId === null && menu.children.length ? "combo" : "review";
       } else {
@@ -107,6 +102,12 @@ export function createMenuDeduction(data: MenuCostData) {
 }
 
 export type MenuDeduction = ReturnType<typeof createMenuDeduction>;
+
+// The list and detail RPC emit the same fields; JSON key order is not a version.
+export const deductionSnapshotKey = (records: DeductionMapping[]) => JSON.stringify(records, [
+  "id", "productId", "optionId", "type", "inventoryItemId", "multiplier", "sourceQuantity", "sourceUnit",
+  "sourcePackageQuantity", "sourcePackageUnit", "active", "archived", "version", "required", "quantity", "codeSnapshot", "rows",
+]);
 
 export function compareDeductionLine(
   before: DeductionLine | undefined, after: CostLineInput | undefined, item: CostInventoryItem | undefined,

@@ -2045,6 +2045,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       const body = {
         actorUsername,
         mappingType: editor.mappingType,
+        expectedVersion: item.mapping?.mappingVersion,
         inventoryItemId:
           editor.mappingType === "direct"
             ? Number(editor.inventoryItemId)
@@ -2235,6 +2236,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       const body = {
         actorUsername,
         mappingType: optionEditor.mappingType,
+        expectedVersion: option.mapping?.mappingVersion,
         inventoryItemId:
           optionEditor.mappingType === "direct"
             ? Number(optionEditor.inventoryItemId)
@@ -2336,6 +2338,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     setRecipeSavingKey(savingKey);
     setError("");
     setNotice("");
+    const currentMapping = items.flatMap((item) => [item.mapping, ...(item.options ?? []).map((option) => option.mapping)])
+      .find((mapping) => mapping?.id === mappingId);
+    const existingRecipe = currentMapping?.recipes.find((row) => recipeId ? row.id === recipeId : row.inventoryItemId === inventoryItemId);
     try {
       const response = await fetch(
         recipeId
@@ -2346,6 +2351,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             actorUsername,
+            expectedVersion: existingRecipe?.version ?? null,
             ...(recipeId ? {} : { inventoryItemId }),
             quantityPerPosUnit,
             sourceQuantity: isAutoQuantityMode ? sourceQuantity : null,
@@ -2416,7 +2422,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername }),
+          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version }),
         }
       );
       const payload = (await getJson(response)) as {
@@ -2455,7 +2461,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername, hardDelete: true }),
+          body: JSON.stringify({ actorUsername, expectedVersion: recipe.version, hardDelete: true }),
         }
       );
       const payload = (await getJson(response)) as {

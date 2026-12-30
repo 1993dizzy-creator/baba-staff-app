@@ -52,6 +52,7 @@ export type CostRecipe = {
 };
 // The existing deduction settings, read only.
 export type DeductionMapping = {
+  id?: number;
   productId: number;
   optionId: string | null;
   type: string;
@@ -68,6 +69,7 @@ export type DeductionMapping = {
   rows: DeductionLine[];
 };
 export type DeductionLine = {
+  id?: number;
   inventoryItemId: number;
   quantity: number;
   sourceQuantity: number | null;

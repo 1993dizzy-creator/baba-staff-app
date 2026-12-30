@@ -59,6 +59,7 @@ type MappingRow = {
   pos_item_code: string | null; pos_product_code_snapshot: string | null;
 };
 type RecipeRow = {
+  id: number;
   mapping_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string;
   source_quantity: number | string | null; source_unit: string | null;
   source_package_content_quantity: number | string | null; source_package_content_unit: string | null;
@@ -80,7 +81,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, archived_at, mapping_version, pos_item_code, pos_product_code_snapshot")
       .order("id").range(from, to)),
     readAll<RecipeRow>((from, to) => supabaseServer.from("pos_item_mapping_recipes")
-      .select("mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, is_required, version")
+      .select("id, mapping_id, inventory_item_id, quantity_per_pos_unit, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, is_required, version")
       .order("id").range(from, to)),
     readAll<{ pos_product_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string; unit: string | null }>(
       (from, to) => supabaseServer.from("inventory_keg_tracking_mappings")
@@ -93,6 +94,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
   for (const row of recipeRows) {
     const rows = rowsByMapping.get(Number(row.mapping_id)) ?? [];
     rows.push({
+      id: Number(row.id),
       inventoryItemId: Number(row.inventory_item_id), quantity: Number(row.quantity_per_pos_unit),
       sourceQuantity: nullableNumber(row.source_quantity), sourceUnit: row.source_unit,
       sourcePackageQuantity: nullableNumber(row.source_package_content_quantity), sourcePackageUnit: row.source_package_content_unit,
@@ -126,6 +128,7 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
       .filter((mapping) => !mapping.archived_at && !productIds.has(Number(mapping.pos_product_id)))
       .map((mapping) => getCatalogCode(mapping.pos_item_code)).filter(Boolean))],
     mappings: mappings.filter((mapping) => productIds.has(Number(mapping.pos_product_id))).map((mapping) => ({
+      id: Number(mapping.id),
       productId: Number(mapping.pos_product_id), optionId: mapping.target_type === "option" ? mapping.pos_option_id : null,
       type: mapping.mapping_type, inventoryItemId: nullableNumber(mapping.inventory_item_id), multiplier: Number(mapping.quantity_multiplier),
       sourceQuantity: nullableNumber(mapping.source_quantity), sourceUnit: mapping.source_unit,

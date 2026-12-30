@@ -250,7 +250,8 @@ export async function POST() {
               updated_at: now,
               updated_by: actor.username,
             })
-            .eq("id", mapping.id);
+            .eq("id", mapping.id)
+            .eq("mapping_version", Number(mapping.mapping_version ?? 1));
 
           if (error) throw error;
           skippedCount += 1;
@@ -369,11 +370,13 @@ export async function POST() {
           target_type: "product",
           pos_product_code_snapshot: product.item_code,
           pos_product_name_snapshot: product.item_name,
+          mapping_version: Number(mapping.mapping_version ?? 1) + 1,
           last_reconciled_at: now,
           updated_at: now,
           updated_by: actor.username,
         })
-        .eq("id", mapping.id);
+        .eq("id", mapping.id)
+        .eq("mapping_version", Number(mapping.mapping_version ?? 1));
 
       updateQuery = mapping.pos_product_id
         ? updateQuery.eq("pos_product_id", mapping.pos_product_id)

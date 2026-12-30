@@ -9,8 +9,8 @@ import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
-import { createMenuCosts, menuStatus, type CostRecipe, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
-import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
+import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostData, type MenuStatus } from "@/lib/pos/menu-cost";
+import { compareDeductionLine, createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
 import { menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
@@ -35,6 +35,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const [filtering, setFiltering] = useState(false);
   const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<Map<number, Set<string | null>>>(() => new Map());
   const request = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -50,6 +51,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
       if (!response.ok || !body.ok) throw new Error(body.code);
       if (controller.signal.aborted) return false;
       setData(body.data);
+      setUnconfirmed(new Map());
       setFailed(false);
       return true;
     } catch {
@@ -67,16 +69,34 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
 
   const costs = useMemo(() => (data ? createMenuCosts(data) : null), [data]);
   const deduction = useMemo(() => data && createMenuDeduction(failed || refreshing ? { ...data, deductionLegacyCodes: undefined } : data), [data, failed, refreshing]);
+  const markUnconfirmed = useCallback((productId: number, optionId: string | null, stale: boolean) => {
+    setUnconfirmed((current) => {
+      const options = new Set(current.get(productId));
+      if (options.has(optionId) === stale) return current;
+      if (stale) options.add(optionId);
+      else options.delete(optionId);
+      const next = new Map(current);
+      if (options.size) next.set(productId, options);
+      else next.delete(productId);
+      return next;
+    });
+  }, []);
   // The POS name and both languages stay searchable, whichever is on screen.
   const rows = useMemo(() => costs && data && deduction ? data.menus.map((menu) => {
     const status = menuStatus(costs, menu);
+    const recipeDiff = [null, ...menu.options.map((option) => option.id)].some((optionId) => {
+      const recipe = costs.recipeOf(menu.id, optionId), connection = deduction.target(menu, optionId);
+      return connection.status === "recipe" && recipe?.kind === "recipe" && connection.active.some((row) =>
+        compareDeductionLine(row, recipe.lines.find((line) => line.inventoryItemId === row.inventoryItemId), costs.itemById.get(row.inventoryItemId)) !== "unchanged");
+    });
     return {
       menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code), cost: costs.evaluate(menu.id),
-      status: data.storage === "missing" ? "unknown" as const : status === "excluded" ? "none" as const : status,
-      deductionStatus: deduction.statusFor(menu), showCostWarning: status !== "none", sale: costs.saleOf(menu),
+      status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
+      deductionStatus: unconfirmed.has(menu.id) ? "unknown" as const : deduction.statusFor(menu),
+      recipeDiff: !unconfirmed.has(menu.id) && recipeDiff, showCostWarning: status !== "none", sale: costs.saleOf(menu),
       text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
     };
-  }) : [], [costs, data, deduction, lang]);
+  }) : [], [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
   const keyword = normalizeVietnameseText(search);
   const inPart = rows.filter((row) => row.part === part);
   const inCategory = inPart.filter((row) => category === "all" || row.category === category);
@@ -97,6 +117,10 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const saveRecipe = (recipe: CostRecipe) => setData((current) => current && {
     ...current, recipes: current.recipes.some((row) => row.id === recipe.id && row.version > recipe.version)
       ? current.recipes : [...current.recipes.filter((row) => row.id !== recipe.id), recipe],
+  });
+  const updateDeduction = (target: CostTarget, records: DeductionMapping[]) => setData((current) => current && {
+    ...current, mappings: [...current.mappings.filter((record) =>
+      record.productId !== target.productId || record.optionId !== target.optionId), ...records],
   });
   const unmatched = costs?.unmatchedSales ?? [];
   const close = useCallback(() => setTarget(null), []);
@@ -173,7 +197,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, title, cost, status, deductionStatus, showCostWarning }) => (
+              {visible.map(({ menu, title, cost, status, deductionStatus, recipeDiff, showCostWarning }) => (
                 <li key={menu.id}>
                   <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })} data-menu={menu.id}>
                     <span className={styles.code}>{menu.code || "-"}</span>
@@ -184,6 +208,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
                     <span className={styles.rowStatuses}>
                       {status === "unknown" ? <span className={styles.badge} data-status={status}>{d.recipeUnknown}</span> : <StatusBadge status={status} t={t} short />}
                       <span className={styles.deductionBadge} data-deduction-status={deductionStatus}>{d.statuses[deductionStatus]}</span>
+                      {recipeDiff ? <span className={styles.issue} data-recipe-difference>{d.recipeDifference}</span> : null}
                     </span>
                     <span className={styles.arrow} aria-hidden="true">›</span>
                   </button>
@@ -202,7 +227,8 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {active && target && costs.menuById.has(target.productId) ? (
             <MenuCostEditor key={`${target.productId}:${target.optionId ?? ""}`} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
-              onOpen={setTarget} onClose={close} onSaved={saveRecipe} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
+              onOpen={setTarget} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
+              onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : null}
         </>
       ) : null}

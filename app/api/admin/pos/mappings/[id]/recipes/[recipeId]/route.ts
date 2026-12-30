@@ -5,6 +5,7 @@ import {
   getPositiveInteger,
   getPositiveNumber,
   getRecipeMapping,
+  isMappingWriteConflict,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
 
@@ -143,6 +144,9 @@ export async function PATCH(
     });
     if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    if (body.expectedVersion !== Number(authorization.recipe.version ?? 1)) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
 
     const quantityPerPosUnit = hasOwn(body, "quantityPerPosUnit")
       ? getPositiveNumber(body.quantityPerPosUnit)
@@ -238,6 +242,7 @@ export async function PATCH(
 
     return NextResponse.json({ ok: true, recipe: data });
   } catch (error) {
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     if (isMissingMappingSchemaError(error)) {
       return NextResponse.json(
         {
@@ -272,6 +277,10 @@ export async function DELETE(
     });
     if ("response" in authorization) return authorization.response;
     const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const currentVersion = Number(authorization.recipe.version ?? 1);
+    if (body.expectedVersion !== currentVersion) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
 
     if (body.hardDelete === true) {
       if (authorization.recipe.is_active === true) {
@@ -287,6 +296,7 @@ export async function DELETE(
         .eq("id", authorization.recipe.id)
         .eq("mapping_id", authorization.mappingId)
         .eq("is_active", false)
+        .eq("version", currentVersion)
         .select("id")
         .maybeSingle();
 
@@ -312,7 +322,6 @@ export async function DELETE(
       return NextResponse.json({ ok: true, recipe: authorization.recipe });
     }
 
-    const currentVersion = Number(authorization.recipe.version ?? 1);
     const { data, error } = await supabaseServer
       .from("pos_item_mapping_recipes")
       .update({
@@ -341,6 +350,7 @@ export async function DELETE(
 
     return NextResponse.json({ ok: true, recipe: data, softDeleted: true });
   } catch (error) {
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     if (isMissingMappingSchemaError(error)) {
       return NextResponse.json(
         {

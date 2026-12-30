@@ -184,3 +184,8 @@
   .remove { grid-column: 2; grid-row: 2; }
   .lineName { grid-column: 1 / -1; }
 }
+@media (max-width: 360px) {
+  .total { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
+  .total > strong { grid-column: 1; grid-row: 2; }
+  .total > .primary { grid-column: 2; grid-row: 1 / span 2; }
+}

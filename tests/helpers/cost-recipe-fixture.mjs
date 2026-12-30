@@ -44,7 +44,7 @@ const cluster = await startPushCluster('cost-recipe', { bare: true }), { admin }
 const hooks = { calls: [], actor: { id: 1, role: 'owner' }, beforeRpc: null, afterRpc: null };
 // Just enough of PostgREST for these routes, on the service_role connection.
 function from(table) {
-  const where = [], params = []; let columns = '*', order = '', limit = '', single = false;
+  const where = [], params = []; let columns = '*', order = '', limit = '', single = false, update = null;
   const add = (sql, value) => { params.push(value); where.push(sql.replace('?', `$${params.length}`)); return api; };
   const api = {
     select(list) {
@@ -54,11 +54,23 @@ function from(table) {
       if (embedded) { const [, alias, child, inner] = embedded.match(/^(\w+):(\w+)\((.*)\)$/); columns += `,(select coalesce(json_agg(c),'[]') from (select ${names(inner)} from ${child} where version_id=${table}.id) c) as "${alias}"`; }
       return api;
     },
+    update(values) {
+      update = Object.entries(values).map(([key, value]) => {
+        params.push(value);
+        return `${key}=$${params.length}`;
+      }).join(',');
+      return api;
+    },
     eq: (key, value) => add(`${key}=?`, value), in: (key, value) => add(`${key}=any(?)`, value), is: key => { where.push(`${key} is null`); return api; }, not: key => { where.push(`${key} is not null`); return api; },
     order: (key, options) => { order = ` order by ${key}${options?.ascending === false ? ' desc' : ''}`; return api; }, limit: n => { limit = ` limit ${n}`; return api; }, range: (a, b) => { limit = ` limit ${b - a + 1} offset ${a}`; return api; },
     maybeSingle: () => { single = true; return api; },
-    then: (done, bad) => { hooks.calls.push(table); return service.query(`select ${columns} from ${table}${where.length ? ' where ' + where.join(' and ') : ''}${order}${limit}`, params)
-      .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad); },
+    then: (done, bad) => {
+      hooks.calls.push(table);
+      const filter = where.length ? ' where ' + where.join(' and ') : '';
+      const query = update ? `update ${table} set ${update}${filter} returning ${columns}` : `select ${columns} from ${table}${filter}${order}${limit}`;
+      return service.query(query, params)
+        .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad);
+    },
   };
   return api;
 }
@@ -73,13 +85,17 @@ async function rpc(name, args, on = service) {
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role; alter default privileges in schema public grant execute on functions to anon, authenticated, service_role; ${BASE}`);
   const service = await cluster.connect('service_role');
   const once = async (name, args) => { const result = await rpc(name, args); const hook = hooks.afterRpc; await hook?.(name); return result; };
-  const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: { from, rpc: once } }],
+  const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: {
+    from, rpc: (...args) => { const pending = once(...args); pending.abortSignal = () => pending; return pending; },
+  } }],
     ['@/lib/auth/server-auth', { requireRole: async roles => !hooks.actor ? { ok: false, status: 401, code: 'RELOGIN_REQUIRED' } : roles.includes(hooks.actor.role) ? { ok: true, actor: hooks.actor } : { ok: false, status: 403, code: 'FORBIDDEN' } }]]);
   const cache = new Map();
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
+  const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
+  const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, recipeRoute, noCostRoute, deductionRoute, legacyRecipeRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

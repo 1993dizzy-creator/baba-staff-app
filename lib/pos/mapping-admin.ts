@@ -28,6 +28,10 @@ export function getSupabaseErrorCode(error: unknown) {
   return typeof code === "string" ? code : "";
 }
 
+export function isMappingWriteConflict(error: unknown) {
+  return ["55P03", "40001", "40P01"].includes(getSupabaseErrorCode(error));
+}
+
 export async function getRecipeMapping(mappingId: number) {
   const { data, error } = await supabaseServer
     .from("pos_item_mappings")

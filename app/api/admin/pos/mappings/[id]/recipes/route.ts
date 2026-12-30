@@ -7,6 +7,7 @@ import {
   getRecipeMapping,
   getSupabaseErrorCode,
   inventoryItemExists,
+  isMappingWriteConflict,
 } from "@/lib/pos/mapping-admin";
 import { isMissingMappingSchemaError } from "@/lib/pos/mapping-catalog";
 
@@ -286,6 +287,10 @@ export async function POST(
     }
 
     const existing = existingRows?.[0];
+    if ((existing || hasOwn(body, "expectedVersion"))
+      && body.expectedVersion !== (existing ? Number(existing.version ?? 1) : null)) {
+      return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
+    }
     if (existing?.is_active === true) {
       return NextResponse.json(
         {
@@ -298,7 +303,7 @@ export async function POST(
 
     const now = new Date().toISOString();
     if (existing) {
-      const { error } = await supabaseServer
+      const { data: updated, error } = await supabaseServer
         .from("pos_item_mapping_recipes")
         .update({
           quantity_per_pos_unit: quantityPerPosUnit,
@@ -326,9 +331,14 @@ export async function POST(
           updated_at: now,
           updated_by: authorization.actor.username,
         })
-        .eq("id", existing.id);
+        .eq("id", existing.id)
+        .eq("version", Number(existing.version ?? 1))
+        .eq("is_active", false)
+        .select("id")
+        .maybeSingle();
 
       if (error) throw error;
+      if (!updated) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     } else {
       const { error } = await supabaseServer
         .from("pos_item_mapping_recipes")
@@ -377,6 +387,7 @@ export async function POST(
       );
     }
 
+    if (isMappingWriteConflict(error)) return NextResponse.json({ ok: false, error: "Recipe changed. Reload and retry." }, { status: 409 });
     console.error("[ADMIN_POS_MAPPING_RECIPES_POST_ERROR]", error);
     return NextResponse.json(
       {

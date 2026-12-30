@@ -9,11 +9,11 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
 import {
   evaluateLines, isUnitChoice, menuOptions, menuStatus, metricOf, pricesAsVerified, unitChoices,
-  type CostInventoryItem, type CostLineInput, type CostRecipe, type MenuCostData, type MenuCosts,
+  type CostInventoryItem, type CostLineInput, type CostRecipe, type DeductionMapping, type MenuCostData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
-import type { MenuDeduction } from "@/lib/pos/menu-deduction";
+import { compareDeductionLine, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
 import { menuDeductionText, type MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
@@ -23,6 +23,8 @@ type Props = {
   target: CostTarget; data: MenuCostData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi";
   deduction: MenuDeduction;
   onOpen: (target: CostTarget) => void; onClose: () => void; onSaved: (recipe: CostRecipe) => void;
+  onDeduction: (records: DeductionMapping[]) => void;
+  onDeductionStale: (productId: number, optionId: string | null, stale: boolean) => void;
   onReload: () => Promise<boolean>; onAdvanced: () => void;
 };
 
@@ -43,7 +45,18 @@ const Icon = ({ d }: { d: string }) => (
   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d} /></svg>
 );
 
-export default function MenuCostEditor({ target, data, costs, t, lang, deduction, onOpen, onClose, onSaved, onReload, onAdvanced }: Props) {
+async function readDeduction(url: string, cancel = new AbortController().signal): Promise<DeductionMapping[] | null> {
+  const response = await fetchInventoryApi(url, {
+    cache: "no-store", signal: AbortSignal.any([cancel, AbortSignal.timeout(8000)]),
+  }, () => !cancel.aborted);
+  const body = await response.json();
+  if (!response.ok || !body.ok) throw new Error("Deductions could not be read");
+  if (body.enabled === false) return null;
+  if (body.enabled !== true || !Array.isArray(body.records)) throw new Error("Missing deduction snapshot");
+  return body.records;
+}
+
+export default function MenuCostEditor({ target, data, costs, t, lang, deduction, onOpen, onClose, onSaved, onDeduction, onDeductionStale, onReload, onAdvanced }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const menu = costs.menuById.get(target.productId)!;
   const option = target.optionId ? menu.options.find((row) => row.id === target.optionId) ?? null : null;
@@ -75,7 +88,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   // Open at once where the first step is to add something; a menu with options may need nothing of its own.
   const [adding, setAdding] = useState(() => !special && !stored?.lines.length && !(menu.options.length && !target.optionId));
   const addedRef = useRef<number | null>(null);
-  const [busy, setBusy] = useState<"save" | "verify" | "reload" | null>(null);
+  const [busy, setBusy] = useState<"save" | "verify" | "reload" | "deduction" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string; reload?: boolean } | null>(null);
   const [checked, setChecked] = useState(false);
   const [reason, setReason] = useState("");
@@ -85,6 +98,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const busyRef = useRef(false);
   // The same content keeps its request id until the server has answered it.
   const requestRef = useRef<{ content: string; id: string } | null>(null);
+  const deductionRequest = useRef<{ content: string; id: string } | null>(null);
+  const [deductionRead, setDeductionRead] = useState<DeductionMapping[] | "missing" | "failed" | null>(null);
+  const [readRevision, setReadRevision] = useState(0);
+  const [confirmedChange, setConfirmedChange] = useState<string | null>(null);
 
   const dirty = JSON.stringify([lines, note.trim()]) !== JSON.stringify([toDraft(base?.lines ?? []), noteOf(base)]);
   const hasDraft = dirty || selectionEdited;
@@ -95,6 +112,40 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
       return saved ? { ...saved, ...line } : line;
     }), costs.itemById), [lines, base, costs]);
   const needsResave = evaluated.lines.some((line) => line.issue === "conversion_changed");
+  const draftDeduction = special ? [] : toInput(lines).filter((line) => selection.has(line.inventoryItemId));
+  const selected = draftDeduction.map((line) => line.inventoryItemId).toSorted((a, b) => a - b);
+  const excluded = snapshot.active.filter((line) => !selected.includes(line.inventoryItemId));
+  const canUseDeduction = !special && snapshot.records.length <= 1 && snapshot.records.every((mapping) =>
+    mapping.type === "recipe" && mapping.active === true && !mapping.archived && Boolean(mapping.id && mapping.version)
+    && mapping.codeSnapshot === menu.code && mapping.inventoryItemId === null && mapping.multiplier === 1)
+    && (snapshot.records.length > 0 || deductionStatus === "unlinked")
+    && new Set(snapshot.lines.map((line) => line.inventoryItemId)).size === snapshot.lines.length
+    && menu.children.length === 0 && Boolean(menu.code && menu.posItemId)
+    && (option ? snapshot.mapping?.type === "recipe" && deduction.target(menu, null).status === "ignored"
+      && menu.options.every((other) => other.id === option.id || deduction.target(menu, other.id).status === "ignored") : menu.options.length === 0);
+  const searchParams = new URLSearchParams({ productId: String(target.productId) });
+  if (target.optionId) searchParams.set("optionId", target.optionId);
+  const deductionUrl = `/api/admin/pos/menu-deduction?${searchParams}`;
+  const checkDeduction = canUseDeduction && base?.kind === "recipe" && Boolean(base.lines.length);
+  const staleDeduction = deductionRead === "failed" || (Array.isArray(deductionRead)
+    && deductionSnapshotKey(deductionRead) !== deductionSnapshotKey(snapshot.records));
+  const invalidSelection = evaluated.lines.some((line) => selected.includes(line.inventoryItemId)
+    && (!line.item?.isActive || (line.issue !== null && line.issue !== "missing_price")
+      || compareDeductionLine(snapshot.active.find((row) => row.inventoryItemId === line.inventoryItemId), line, line.item) === "invalid"));
+  const disabledDeduction = !canUseDeduction ? deductionText.advancedOnly
+    : deductionStatus === "unknown" || staleDeduction ? deductionText.stale
+    : !base || base.kind !== "recipe" || !base.lines.length || dirty || needsResave || superseded ? deductionText.notSaved
+    : deductionRead === null ? deductionText.checkState
+    : deductionRead === "missing" ? deductionText.unavailable
+    : !selected.length ? deductionText.emptySelection
+    : invalidSelection || excluded.some((line) => !line.id) || snapshot.lines.some((line) => line.active === false && selected.includes(line.inventoryItemId))
+      ? deductionText.rejected : null;
+  const deductionChange = !disabledDeduction && Array.isArray(deductionRead) && base ? {
+    ...target, posItemId: menu.posItemId, productCode: menu.code, recipeId: base.id, recipeVersion: base.version,
+    selected, excludeRowIds: excluded.map((line) => line.id!).toSorted((a, b) => a - b), before: deductionRead,
+    confirmed: true,
+  } : null;
+  const deductionKey = deductionChange ? JSON.stringify(deductionChange) : null;
   const quantitiesOk = evaluated.lines.every((line) => Number.isFinite(line.quantity) && line.quantity > 0 && line.item);
   // A confirmation that there is no ingredient cost. Adding ingredients replaces it with an unverified recipe.
   const confirmed = base && base.kind !== "recipe" && !lines.length ? base : null;
@@ -108,6 +159,21 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     && Boolean(option || (!target.optionId && menu.options.length)) && !costs.namesIngredients(target.productId, target.optionId);
 
   useEffect(() => { const dialog = dialogRef.current; if (dialog && !dialog.open) dialog.showModal(); }, []);
+  useEffect(() => {
+    if (!checkDeduction) return;
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      void readDeduction(deductionUrl, controller.signal).then(
+        (records) => { if (!controller.signal.aborted) setDeductionRead(records ?? "missing"); },
+        () => { if (!controller.signal.aborted) setDeductionRead("failed"); },
+      );
+    });
+    return () => controller.abort();
+  }, [checkDeduction, deductionUrl, readRevision]);
+  useEffect(() => {
+    if (deductionRead === "failed" || Array.isArray(deductionRead)) onDeductionStale(target.productId, target.optionId, staleDeduction);
+  }, [deductionRead, onDeductionStale, staleDeduction, target.optionId, target.productId]);
   // An on-screen keyboard covers the page without resizing it: keep the dialog, and its save button, above it.
   useEffect(() => {
     const view = window.visualViewport, dialog = dialogRef.current;
@@ -154,7 +220,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   }
   const showError = (code: string) => setMessage({ kind: "error", text: t.error[code] ?? t.error.DEFAULT,
     reload: ["COST_RECIPE_CONFLICT", "COST_RECIPE_INCOMPLETE", "COST_CHANGED", "COST_RECIPE_ITEM_NOT_FOUND", "COST_RECIPE_LINKED", "COST_RECIPE_NO_OPTIONS", "FORBIDDEN"].includes(code) });
-  async function run(kind: "save" | "verify" | "reload", work: () => Promise<void>) {
+  async function run(kind: "save" | "verify" | "reload" | "deduction", work: () => Promise<void>) {
     if (busyRef.current) return;
     busyRef.current = true; setBusy(kind); setMessage(null);
     try { await work(); } finally { busyRef.current = false; setBusy(null); }
@@ -177,6 +243,51 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     setMessage(result.status === "unchanged" ? { kind: "ok", text: t.unchanged, reload: needsResave } : { kind: "ok", text: done ?? t.saved(recipe.version) });
   });
   const save = () => canSave && submit("save", "/api/admin/pos/menu-costs", { note: note.trim(), lines: toInput(lines) });
+  const saveDeduction = () => {
+    if (!deductionChange || !deductionKey || confirmedChange !== deductionKey) return;
+    void run("deduction", async () => {
+      if (deductionRequest.current?.content !== deductionKey) {
+        deductionRequest.current = { content: deductionKey, id: crypto.randomUUID() };
+      }
+      let result: { changed: boolean; records: DeductionMapping[] };
+      try {
+        const response = await fetchInventoryApi("/api/admin/pos/menu-deduction", {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({ ...deductionChange, requestId: deductionRequest.current.id }),
+        });
+        const body = await response.json();
+        if (!response.ok || !body.ok || !Array.isArray(body.result?.records)) {
+          if (body.code === "POS_DEDUCTION_RETRY" || response.status >= 500 && body.code !== "POS_DEDUCTION_UNAVAILABLE") {
+            return setMessage({ kind: "error", text: deductionText.retrySave });
+          }
+          setConfirmedChange(null);
+          setDeductionRead(body.code === "POS_DEDUCTION_UNAVAILABLE" ? "missing" : "failed");
+          return setMessage({ kind: "error", reload: true, text: response.status === 409 ? deductionText.stale
+            : body.code === "POS_DEDUCTION_UNAVAILABLE" ? deductionText.unavailable : deductionText.rejected });
+        }
+        result = body.result;
+      } catch {
+        return setMessage({ kind: "error", text: deductionText.retrySave });
+      }
+      const savedText = result.changed ? deductionText.savedConnection : deductionText.unchangedConnection;
+      deductionRequest.current = null;
+      setConfirmedChange(null);
+      setSelectionEdited(false);
+      try {
+        const fresh = await readDeduction(deductionUrl);
+        if (fresh === null) throw new Error("Missing deduction snapshot after save");
+        onDeduction(fresh);
+        setDeductionRead(fresh);
+        const currentIds = new Set(fresh.flatMap((record) => record.active && !record.archived ? record.rows.filter((row) => row.active).map((row) => row.inventoryItemId) : []));
+        setSelection(new Set(lines.filter((line) => currentIds.has(line.inventoryItemId)).map((line) => line.inventoryItemId)));
+        setMessage({ kind: "ok", text: deductionSnapshotKey(fresh) === deductionSnapshotKey(result.records)
+          ? savedText : `${savedText} ${deductionText.latestChanged}` });
+      } catch {
+        setDeductionRead("failed");
+        setMessage({ kind: "ok", text: `${savedText} ${deductionText.stale}`, reload: true });
+      }
+    });
+  };
   const confirmNone = () => canBeNone && checked && reason.trim() && submit("verify", "/api/admin/pos/menu-costs/no-cost", { reason: reason.trim(), confirmed: true }, noneText.done);
   // Back to "not known": a new version without ingredients. The confirmation stays in the history.
   const revoke = () => { if (confirmed && confirm(t.revokeConfirm)) void submit("save", "/api/admin/pos/menu-costs", { note: "", lines: [] }, t.revoked); };
@@ -189,7 +300,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const [reloaded, setReloaded] = useState(false);
   const reload = () => { if (!hasDraft || confirm(t.discard)) void run("reload", async () => { if (await onReload()) setReloaded(true); else showError("DEFAULT"); }); };
   // The fresh data arrives through props; the draft then starts again from it.
-  if (reloaded) { setReloaded(false); reset(stored); setSelection(initialSelection(stored)); setSelectionEdited(false); }
+  if (reloaded) {
+    setReloaded(false); reset(stored); setSelection(initialSelection(stored)); setSelectionEdited(false);
+    setConfirmedChange(null); setDeductionRead(null); setReadRevision(readRevision + 1);
+  }
   const loadHistory = () => run("reload", async () => {
     try {
       const response = await fetchInventoryApi(`/api/admin/pos/menu-costs/${base!.id}`, { cache: "no-store" });
@@ -358,12 +472,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           </section>
         )}
 
-        <MenuDeductionSummary snapshot={snapshot} status={deductionStatus}
-          draft={special ? [] : toInput(lines).filter((line) => selection.has(line.inventoryItemId))}
+        <MenuDeductionSummary snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
+          draft={draftDeduction}
           ingredients={special ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
           recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
           nameOf={(_, item) => item ? itemName(item) : deductionText.itemMissing}
-          text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)} />
+          text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)}
+          disabledReason={disabledDeduction} confirmed={deductionKey !== null && confirmedChange === deductionKey}
+          saving={busy === "deduction"} onConfirm={(value) => setConfirmedChange(value ? deductionKey : null)} onSave={saveDeduction}
+          reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} />
 
         {confirmed && confirmed.kind !== "recipe" ? (
           <section className={styles.noCost} data-none="confirmed">
