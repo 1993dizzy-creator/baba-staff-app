@@ -4,6 +4,7 @@ import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adap
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import type { CollectedOrder, OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
+import { readVerifiedBills } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
 import { detailNumber, mergeSettled, type DetailReceiptRow, type TableDetail } from "./table-detail";
@@ -63,9 +64,13 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
     || !(sync.lastErrorCode === null || typeof sync.lastErrorCode === "string"))) throw Error("CLEANING_UNAVAILABLE");
   if (context.observations && (!context.serverNow || !Number.isFinite(Date.parse(context.serverNow)))) throw Error("CLEANING_UNAVAILABLE");
   const effectiveNow = context.observations ? new Date(context.serverNow!) : now;
-  const base = buildTableOverview({ businessDate: day, now: effectiveNow, catalog: babaTableCatalog(), sync, orders,
-    receipts: context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
-      paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled })),
+  const receipts = context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
+    paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled }));
+  // Status 2 only: bills proven to be the very version this context (and the DB's later write check) holds.
+  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, budget,
+    versions: new Map(context.receipts.map(r => [r.id, r.version])) });
+  const base = buildTableOverview({ businessDate: day, now: effectiveNow, catalog: babaTableCatalog(), sync, orders, receipts,
+    bills,
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(context.receipts.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at, r.version])])) });
   const overview = structuredClone(base), display = tableDisplayEvidence(context);

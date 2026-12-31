@@ -6,6 +6,7 @@ import {
 import { addStoreDays, calculateStoreBusinessDate } from "../store-settings/business-time-core.ts";
 import type { BusinessTimeSnapshot } from "../store-settings/business-time-adapter-core.ts";
 import { tableCollectionTiming, type TableCollectionState, type TableCollectionHealth } from "./table-collection-policy.ts";
+import { billReviewOrder, orderBillEvidence, paidBill, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
 import { projectPaidCumulative, type PaidCumulativeEvidence } from "./table-paid-cumulative.ts";
 
 export type TableReceipt = ReceiptLink & { tableName?: string | null; paidAt?: string | null };
@@ -23,6 +24,8 @@ export type TableOrder = {
   quarantinedAt?: string;
   /** Pending merge link (contract 6): merged in POS into that order, not paid; never summed or occupying. */
   mergedInto?: { orderId: string; table: string | null };
+  /** Undocumented POS Status 2 only: this order compared with its bill. Never a payment or an ending. */
+  bill?: OrderBill;
   /** Tables this order is placed at: one, or several when a composite name is explained by its merge links. */
   locations?: string[];
   lines: { id: string; name: string; quantity: number; price: number; amount: number; option: boolean; canceled: boolean }[] | null;
@@ -85,6 +88,8 @@ export function buildTableOverview(input: {
   orders: CollectedOrder[]; receipts: TableReceipt[]; enabled: boolean; readFailed?: boolean;
   cutoff?: string; businessTime?: BusinessTimeSnapshot;
   receiptVersions?: Record<number, string>;
+  /** Verified bills of Status 2 orders (readVerifiedBills). A missing one keeps its order unknown. */
+  bills?: BillRow[];
 }): TableOverview {
   const { businessDate, now, catalog, sync } = input;
   const sameBusinessDay = calculateStoreBusinessDate(now, input.cutoff ?? input.businessTime?.cutoff) === businessDate;
@@ -167,6 +172,22 @@ export function buildTableOverview(input: {
   // Verified static identities do not expire like live availability. Order freshness still gates occupancy.
   const catalogOk = catalog.status === "ok" && (catalog.kind === "verified_static" || catalogAge >= 0 && catalogAge <= DEFAULT_STALE_AFTER_MS);
   const openIds = new Set(classified.open.map(order => order.orderId));
+  // Status 2: decided only by its bill, line by line. The shared sales classification is unchanged.
+  const billRows = new Map((input.bills ?? []).map(bill => [bill.receiptId, bill]));
+  const orderBills = new Map<string, OrderBill>();
+  /** Paid, but not proven to be the end of the order: its table is neither paid nor cleanable. */
+  const unsettledIds = new Set<string>();
+  for (const order of orders) {
+    if (!billReviewOrder(order, businessDate)) continue;
+    // An unpaid merged or unlocated order keeps its own rules; a paid one must still prove its ending.
+    const paid = paidBill(order, receipts);
+    if (!paid && (membersByTarget.has(order.orderId) || !uniqueName(order.tableName))) continue;
+    const bill = orderBillEvidence({ order, receipts, bills: billRows, businessDate, now,
+      sameTable: name => !!name && (order.tableName?.trim() ? nameKey(name) === nameKey(order.tableName) : paid),
+      sameDay: at => calculateStoreBusinessDate(at, input.cutoff) === businessDate });
+    if (bill) orderBills.set(order.orderId, bill);
+    if (bill && paid) unsettledIds.add(order.orderId);
+  }
   // Reuse the same receipt policy for each excluded order: confirmed paid predecessors
   // are history, not competing occupancy candidates. Unknown/conflicting orders still block.
   const convertedIds = new Set(orders.filter(order => order.businessDate === businessDate && !openIds.has(order.orderId)
@@ -229,17 +250,24 @@ export function buildTableOverview(input: {
     }
   }
   const reviewIds = new Set(kpi.detailWarnings?.map(review => review.orderId) ?? []);
+  /** Status 2 orders that hold exactly what their bill lists: waiting for the payment, still unknown. */
+  const billPendingIds = new Set<string>();
   const projected = orders.filter(order => order.businessDate === businessDate && classifyOrderStatus(order.status) !== "canceled").map((order): TableOrder => {
     const observedAge = order.providerObservedAt ? now.getTime() - Date.parse(order.providerObservedAt) : NaN;
+    const bill = orderBills.get(order.orderId);
+    const fresh = snapshotOk && observedAge >= 0 && observedAge <= DEFAULT_STALE_AFTER_MS
+      && Date.parse(order.providerObservedAt!) <= Date.parse(sync!.lastSuccessAt!)
+      && Date.parse(order.orderDate) <= Date.parse(order.providerObservedAt!)
+      && Date.parse(order.orderDate) <= now.getTime()
+      && calculateStoreBusinessDate(order.orderDate, input.cutoff) === businessDate;
+    if (bill?.relation === "same" && fresh) billPendingIds.add(order.orderId);
     return { id: order.orderId, number: order.orderNo, tableName: order.tableName?.trim() || paidByOrder.get(order.orderId)?.tableName
       || pendingTableByOrder.get(order.orderId) || null,
       startedAt: order.orderDate, collectedAt: order.providerObservedAt ?? null, amount: order.totalAmount,
-      verifiedOpen: snapshotOk && openIds.has(order.orderId) && observedAge >= 0 && observedAge <= DEFAULT_STALE_AFTER_MS
-        && Date.parse(order.providerObservedAt!) <= Date.parse(sync!.lastSuccessAt!)
-        && Date.parse(order.orderDate) <= Date.parse(order.providerObservedAt!)
-        && Date.parse(order.orderDate) <= now.getTime()
-        && calculateStoreBusinessDate(order.orderDate, input.cutoff) === businessDate,
+      // Still listed at its table with items no bill covers: in progress, like Status 1/3.
+      verifiedOpen: fresh && (openIds.has(order.orderId) || bill?.relation === "unbilled"),
       detailsNeedReview: reviewIds.has(order.orderId) || !order.lines,
+      ...(bill ? { bill } : {}),
       ...(order.quarantinedAt ? { quarantined: true, quarantinedAt: order.quarantinedAt } : {}),
       ...(order.mergeTargetOrderId && !order.closureReceiptId ? { mergedInto: { orderId: order.mergeTargetOrderId.trim().toLowerCase(),
         table: order.mergeTargetTable?.trim() || null } } : {}),
@@ -268,6 +296,9 @@ export function buildTableOverview(input: {
     let keys = locate(order.tableName, order.id);
     if (!keys && (keys = quarantinedComposite(order))) quarantineOnly.add(order.id);
     if (keys) order.locations = keys.map(key => catalogName.get(key) ?? key);
+    // No table to hold it: every table its order or bill names stays unknown, not the whole store.
+    else if (unsettledIds.has(order.id)) for (const name of [order.tableName, ...receipts.filter(receipt => receipt.orderId === order.id).map(receipt => receipt.tableName)])
+      for (const part of mergeTableTokens(name) ?? []) locationConflicts.add(nameKey(part));
   }
   const locationKeys = (order: TableOrder) => order.locations?.map(nameKey) ?? [];
   const projectedById = new Map(projected.map(order => [order.id, order]));
@@ -309,7 +340,7 @@ export function buildTableOverview(input: {
     const unique = nameCounts.get(nameKey(table.name)) === 1;
     const here = nameKey(table.name);
     const matches = unique ? projected.filter(order => locationKeys(order).includes(here)) : [];
-    const candidates = matches.filter(order => !convertedIds.has(order.id) && !revokedIds.has(order.id) && !mergedIds.has(order.id)
+    const candidates = matches.filter(order => (!convertedIds.has(order.id) || unsettledIds.has(order.id)) && !revokedIds.has(order.id) && !mergedIds.has(order.id)
       && !linkedIds.has(order.id));
     const settlements = [...paidByOrder.values()].filter(receipt => unique && receiptTables(receipt).includes(here));
     const last = settlements.sort((a, b) => Date.parse(b.paidAt!) - Date.parse(a.paidAt!))[0];
@@ -343,8 +374,8 @@ export function buildTableOverview(input: {
       // Display only: still unknown (no paid, idle, cleaning or auto-normal), but the sole
       // reason is an order of this table waiting for its paid receipt.
       paymentPending = state === "unknown" && snapshotOk
-        && issues.every(receipt => current.some(order => order.id === receipt.orderId && pendingTableByOrder.has(order.id)))
-        && current.every(order => order.verifiedOpen || pendingTableByOrder.has(order.id) && !order.quarantined);
+        && issues.every(receipt => current.some(order => order.id === receipt.orderId && (pendingTableByOrder.has(order.id) || billPendingIds.has(order.id) || order.verifiedOpen && !!order.bill)))
+        && current.every(order => order.verifiedOpen || (pendingTableByOrder.has(order.id) || billPendingIds.has(order.id)) && !order.quarantined);
     }
     else if (unlocatedOrder || receiptIssue || matches.some(order => convertedIds.has(order.id) && !paidByOrder.has(order.id))) state = "unknown";
     else if (snapshotOk && last) state = "paid";
@@ -379,6 +410,7 @@ export function buildTableOverview(input: {
           || matches.some(match => match.id === receipt.orderId)).map(receipt =>
           [receipt.receiptId, receipt.orderId, receipt.paymentStatus, receipt.isCanceled, receipt.businessDate, receipt.tableName, receipt.paidAt,
             input.receiptVersions?.[receipt.receiptId]]).sort(),
+        ...(matches.some(match => match.bill) ? [matches.flatMap(match => match.bill ? [[match.id, match.bill]] : [])] : []),
       ]),
       lastPaidAt: last?.paidAt ?? null };
   });

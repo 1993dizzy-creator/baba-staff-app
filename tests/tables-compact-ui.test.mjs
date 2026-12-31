@@ -444,3 +444,32 @@ for(const lang of ['ko','vi'])test(`${lang}: no cleaning action while a refresh 
  const held=button(render(v,lang,{selected,detail:d,held:{elapsedMs:60_000}}));
  assert.ok(held.includes('disabled'));assert.ok(held.includes(`title="${t.cleaningDelayed}"`));
 });
+
+for(const lang of ['ko','vi'])test(`${lang}: a Status 2 order shows its bill next to the current order; a real difference keeps its warning`,()=>{
+ const t=tablesText[lang],line={detailId:'l1',itemId:'i1',additionId:null,parentDetailId:null,itemName:'Synthetic menu',unitName:null,quantity:3,price:50000,amount:150000,lineStatus:1,isOption:false,isOrphanOption:false,isCanceled:false};
+ const scene=(quantity,received=0)=>{const base=overview({catalog:babaTableCatalog(),orders:[]}),at=base.serverNow;
+  const row={receiptId:7,number:'S7',paymentStatus:1,isCanceled:false,refDate:at,receivedAmount:received,itemAmount:quantity*50000,finalAmount:quantity*55000,itemCount:1,modified:false,
+   lines:[{orderDetailId:'l1',itemId:'i1',additionId:null,quantity,price:50000,amount:quantity*50000,discount:0,canceled:false}]};
+  const data=overview({catalog:babaTableCatalog(),orders:[order('s2','6',{status:2,statusClass:'unknown',totalAmount:150000,lines:[line]})],
+   receipts:[{orderId:'s2',receiptId:7,paymentStatus:1,isCanceled:false,businessDate:base.businessDate,tableName:'6',paidAt:at}],bills:[row]});
+  const table=data.tables.find(x=>x.name==='6');return {table,board:render(data,lang),html:render(data,lang,{selected:{kind:'table',id:table.id}})};};
+ const used=scene(2);
+ assert.equal(used.table.state,'occupied');assert.ok(used.html.includes('data-bill="unbilled"'));assert.ok(used.html.includes(t.billReasons.unbilled));
+ for(const label of [t.billOrder,t.billIssued,t.billRemaining,t.billBasis,t.billFinal])assert.ok(used.html.includes(label),label);
+ assert.ok(!used.html.includes(t.collectionErrors.evidence_conflict));
+ const waiting=scene(3);
+ assert.equal(waiting.table.paymentPending,true);assert.ok(waiting.html.includes(t.paymentPending));assert.ok(waiting.html.includes('data-bill="same"'));
+ assert.ok(!waiting.html.includes(t.billRemaining));
+ // Only the board banner is lifted while nothing but a payment is awaited (existing rule).
+ assert.ok(!waiting.board.includes('data-work-banner='));
+ const partial=scene(3,1000);
+ assert.equal(partial.table.state,'unknown');assert.equal(partial.table.paymentPending,undefined);
+ assert.ok(partial.html.includes('data-bill="partial_payment"'));assert.ok(partial.board.includes('data-work-banner='));
+ assert.ok(!JSON.stringify(t).includes('미수납'));
+ // A normal order in progress beside one that needs review: the reason of the second is not lost.
+ const both=overview({catalog:babaTableCatalog(),orders:[order('ok','6',{status:1,statusClass:'open',orderNo:'9.1',totalAmount:150000,lines:[line]}),
+  order('s2','6',{status:2,statusClass:'unknown',orderNo:'9.2',totalAmount:150000,lines:[line]})],receipts:[]});
+ const shared=both.tables.find(x=>x.name==='6'),sharedHtml=render(both,lang,{selected:{kind:'table',id:shared.id}});
+ assert.equal(shared.state,'unknown');assert.equal(shared.orders.filter(o=>o.verifiedOpen).length,1);
+ assert.ok(sharedHtml.includes('data-bill="no_bill"'));assert.ok(sharedHtml.includes(`[9.2] ${t.billReasons.no_bill}`));assert.ok(sharedHtml.includes(t.retainedOrders));
+});

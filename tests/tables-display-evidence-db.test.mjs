@@ -30,7 +30,9 @@ test('22:42 board: identical before, during and after a collection; permission s
     assert.equal(await cumulative(), sales); // one receipt of two tables is still counted once
     f.calls.length = 0;
     assert.deepEqual(await f.states(), before);
-    assert.deepEqual(f.calls, ['tables_auto_context_v1']); // still one database round trip
+    // One context, plus one bill read for the Status 2 order s2 (not installed in this fixture: it stays unknown).
+    const reads = ['tables_auto_context_v1', 'tables_bill_evidence_v1'];
+    assert.deepEqual(f.calls, reads);
     const during = await f.auto();
     assert.deepEqual([during.keys, during.cleanedTableIds, during.observations], [{}, [], {}]);
     assert.equal(during.display.collecting, true);
@@ -40,7 +42,7 @@ test('22:42 board: identical before, during and after a collection; permission s
     const detail = await f.getDetail(idOf('1'));
     assert.deepEqual([detail.table.state, detail.cleaning.enabled, detail.cleaning.token], ['paid', false, undefined]);
     f.calls.length = 0; await f.worker.observeVerifiedPayments();
-    assert.deepEqual(f.calls, ['tables_auto_context_v1']);
+    assert.deepEqual(f.calls, reads);
     await assert.rejects(observe(f.db, f.day, f.activation, { ...during, keys: idleContext.keys }, [idOf('1')]), e => e.code === 'PT409');
     const key = manual.keys[idOf('1')];
     await assert.rejects(f.db.query('select public.tables_cleaning_confirm_v1($1,$2,$3,1,gen_random_uuid(),$4,$5,$6::jsonb,$7::jsonb)',
