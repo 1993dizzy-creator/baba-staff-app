@@ -7,9 +7,7 @@ import { OPEN_ORDERS_RPC, type CollectedOrder, type OpenOrderSyncState } from "@
 import { babaTableCatalog } from "./baba-table-catalog";
 import { fetchAllExactPages } from "./daily-sales-summary";
 import { validOrders } from "./table-overview-server";
-import { createBillReader } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
-import { tablesReadBudget } from "./table-read-diagnostics";
 import { detailNumber, projectTableDetail, type DetailReceiptRow } from "./table-detail";
 
 const readFailure = (detailStage: "context" | "snapshot" | "receipts" | "lines") =>
@@ -36,12 +34,9 @@ export async function readTableDetail(tableId: string, now = new Date()) {
     .eq("source", "cukcuk").gte("business_date", historyFrom).lte("business_date", addStoreDays(businessDate, 1))
     .order("id", { ascending: true }).abortSignal(AbortSignal.timeout(15_000)).range(from, to)).catch(() => { throw readFailure("receipts"); });
   if (evidence.error || !evidence.data) throw readFailure("receipts");
-  const receipts = evidence.data.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
-    paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled }));
-  // The cleaning context below reuses the bills already read here.
-  const readBills = createBillReader();
-  const overview = buildTableOverview({ businessDate, now, catalog, sync: payload.sync, orders, receipts,
-    bills: await readBills(orders, receipts, businessDate, tablesReadBudget()),
+  const overview = buildTableOverview({ businessDate, now, catalog, sync: payload.sync, orders,
+    receipts: evidence.data.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
+      paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled })),
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(evidence.data.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at])])) });
   const detail = projectTableDetail({ table: overview.tables.find(t => t.id === tableId)!, catalog: catalog.tables,
@@ -65,7 +60,7 @@ export async function readTableDetail(tableId: string, now = new Date()) {
   if (process.env.BABA_TABLE_CLEANING_ENABLED?.trim() === "true" || process.env.BABA_TABLE_AUTO_NORMAL_ENABLED?.trim() === "true") {
     try {
       const { decorateCleaningDetail } = await import("./table-cleaning-server");
-      return await decorateCleaningDetail(detail, readBills);
+      return await decorateCleaningDetail(detail);
     } catch { /* History still works; cleaning stays disabled on any capability/read failure. */ }
   }
   return detail;

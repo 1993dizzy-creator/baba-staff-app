@@ -4,7 +4,7 @@ import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adap
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import type { CollectedOrder, OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
-import { createBillReader, type BillReader } from "./table-bill-evidence-server";
+import { readVerifiedBills } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
 import { detailNumber, mergeSettled, type DetailReceiptRow, type TableDetail } from "./table-detail";
@@ -29,7 +29,7 @@ export const cleaningReadError = (stage: "auto_context" | "cleaning_context", co
 /** Atomic DB read + existing complete v3 policy; DB separately validates the write.
  * timeoutMs is the whole budget of this read (both context RPCs together), not per call. */
 export async function readCleaningState(now = new Date(), timeoutMs = 15_000, budget: TablesReadBudget = tablesReadBudget(timeoutMs),
-  loadBusinessTime?: () => ReturnType<typeof loadBusinessTimeAdapter>, readBills: BillReader = createBillReader()) {
+  loadBusinessTime?: () => ReturnType<typeof loadBusinessTimeAdapter>) {
   const activation = autoNormalActivation();
   if (!cleaningFeatureEnabled() && !activation) return null;
   // Only the overview supplies its same-request/same-timestamp settings. Detail,
@@ -66,8 +66,19 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
   const effectiveNow = context.observations ? new Date(context.serverNow!) : now;
   const receipts = context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
     paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled }));
+  // Status 2 only: bills proven to be the very version this context (and the DB's later write check) holds.
+  const versionsOf = (rows: Context["receipts"]) => new Map(rows.map(r => [r.id, r.version]));
+  const contextRpc = stage === "auto_context" ? "tables_auto_context_v1" : "tables_cleaning_context_v1";
+  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, versions: versionsOf(context.receipts), budget,
+    rereadVersions: async signal => {
+      const again = await supabaseServer.rpc(contextRpc, { p_scope: scope, p_day: day,
+        ...(stage === "auto_context" ? { p_activation: activation } : {}) }).abortSignal(signal);
+      if (again.error) throw again.error;
+      const rows = (again.data as Context | null)?.receipts;
+      return Array.isArray(rows) ? versionsOf(rows) : new Map();
+    } });
   const base = buildTableOverview({ businessDate: day, now: effectiveNow, catalog: babaTableCatalog(), sync, orders, receipts,
-    bills: await readBills(orders, receipts, day, budget),
+    bills,
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(context.receipts.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at, r.version])])) });
   const overview = structuredClone(base), display = tableDisplayEvidence(context);
@@ -78,8 +89,8 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
   return { scope, day, context, base, overview, display };
 }
 
-export async function decorateCleaningDetail(detail: TableDetail, readBills?: BillReader) {
-  const state = await readCleaningState(undefined, undefined, undefined, undefined, readBills);
+export async function decorateCleaningDetail(detail: TableDetail) {
+  const state = await readCleaningState();
   if (!state || state.day !== detail.businessDate) return detail;
   const table = state.overview.tables.find(t => t.id === detail.table.id)!;
   // Execution key only. Display evidence alone never enables the button or creates a token.
