@@ -31,6 +31,9 @@ type Props = {
 const amount = (value: number) => value.toLocaleString("en-US", { maximumFractionDigits: 4 });
 const at = (value: string) => new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Ho_Chi_Minh", dateStyle: "short", timeStyle: "short" }).format(new Date(value));
 const toNumber = (value: string) => (/^\d*[.,]?\d{0,4}$/.test(value.trim()) && /\d/.test(value) ? Number(value.trim().replace(",", ".")) : Number.NaN);
+const displayQuantity = (value: string) => Number.isFinite(toNumber(value))
+  ? value.trim().replace(",", ".").replace(/^\d+/, (whole) => whole.replace(/\B(?=(\d{3})+(?!\d))/g, ","))
+  : value;
 const toDraft = (lines: CostLineInput[]): DraftLine[] =>
   lines.map((line) => ({ inventoryItemId: line.inventoryItemId, quantity: String(Number(line.quantity.toFixed(4))), unit: line.unit }));
 const toInput = (lines: DraftLine[]): CostLineInput[] => lines.map((line) => ({ ...line, quantity: toNumber(line.quantity) }));
@@ -78,6 +81,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   // The version this draft started from. A later one saved by someone else must not be overwritten unseen.
   const [base, setBase] = useState<CostRecipe | null>(stored);
   const [lines, setLines] = useState<DraftLine[]>(() => toDraft(stored?.lines ?? []));
+  const [quantityFocus, setQuantityFocus] = useState<number | null>(null);
+  const [ambiguousPaste, setAmbiguousPaste] = useState<number | null>(null);
   const [selection, setSelection] = useState(() => initialSelection(stored));
   const [selectionEdited, setSelectionEdited] = useState(false);
   const [note, setNote] = useState(noteOf(stored));
@@ -210,8 +215,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
   });
-  const reset = (recipe: CostRecipe | null) => { setBase(recipe); setLines(toDraft(recipe?.lines ?? [])); setNote(noteOf(recipe)); setChecked(false); setReason(""); setHistory(null); setSuperseded(false); };
-  const edit = (next: DraftLine[]) => { setLines(next); setChecked(false); setMessage(null); };
+  const reset = (recipe: CostRecipe | null) => { setBase(recipe); setLines(toDraft(recipe?.lines ?? [])); setNote(noteOf(recipe)); setChecked(false); setReason(""); setHistory(null); setSuperseded(false); setAmbiguousPaste(null); };
+  const edit = (next: DraftLine[]) => { setLines(next); setChecked(false); setMessage(null); setAmbiguousPaste(null); };
   const update = (id: number, change: Partial<DraftLine>) => edit(lines.map((line) => (line.inventoryItemId === id ? { ...line, ...change } : line)));
 
   async function send(url: string, body: unknown): Promise<{ recipe?: CostRecipe; currentVersion?: number; status?: string; code?: string }> {
@@ -457,6 +462,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
               <ul className={styles.lines}>
                 {evaluated.lines.map((line, index) => {
                   const { item } = line, draft = lines[index], label = lineName(line.inventoryItemId, item);
+                  const quantity = quantityFocus === line.inventoryItemId && !busy ? draft.quantity : displayQuantity(draft.quantity);
                   return (
                     <li key={line.inventoryItemId} data-line={line.inventoryItemId} data-issue={line.issue ?? ""}>
                       <div className={styles.lineName}>
@@ -475,9 +481,23 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                           {deductionText.include}
                         </label> : null}
                       </div>
-                      <div className={styles.lineInput}>
-                        <input inputMode="decimal" value={draft.quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
-                          onChange={(event) => update(line.inventoryItemId, { quantity: event.target.value })} />
+                      <div className={styles.lineInput} data-wide-quantity={quantity.length > 9 || undefined}>
+                        <input inputMode="decimal" value={quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
+                          onFocus={() => setQuantityFocus(line.inventoryItemId)} onBlur={() => setQuantityFocus(null)}
+                          onChange={(event) => update(line.inventoryItemId, { quantity: event.target.value })}
+                          onPaste={(event) => {
+                            const { value, selectionStart, selectionEnd } = event.currentTarget;
+                            const pasted = event.clipboardData.getData("text");
+                            const next = value.slice(0, selectionStart ?? 0) + pasted + value.slice(selectionEnd ?? value.length);
+                            if (/^\d{1,3},\d{3}$/.test(next.trim())) {
+                              // A single comma can mean a decimal or thousands. Keep the previous value.
+                              event.preventDefault();
+                              setAmbiguousPaste(line.inventoryItemId);
+                            } else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{0,4})?$/.test(next.trim())) {
+                              event.preventDefault();
+                              update(line.inventoryItemId, { quantity: next.trim().replaceAll(",", "") });
+                            }
+                          }} />
                         <select value={draft.unit} disabled={Boolean(busy)} aria-label={`${t.unit} ${label}`} onChange={(event) => update(line.inventoryItemId, { unit: event.target.value })}>
                           {item && isUnitChoice(item, draft.unit) && unitChoices(item).includes(draft.unit) ? null : <option value={draft.unit}>{draft.unit}</option>}
                           {(item ? unitChoices(item) : []).map((unit) => <option key={unit} value={unit}>{unit}</option>)}
@@ -485,6 +505,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                       </div>
                       <button type="button" className={styles.remove} disabled={Boolean(busy)} onClick={() => edit(lines.filter((row) => row.inventoryItemId !== line.inventoryItemId))} aria-label={`${t.remove} ${label}`}>×</button>
                       {line.issue ? <p className={styles.issue}>{t.issue[line.issue]}</p> : null}
+                      {ambiguousPaste === line.inventoryItemId ? <p className={styles.issue} role="status">{t.ambiguousQuantity}</p> : null}
                     </li>
                   );
                 })}
@@ -492,16 +513,6 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             ) : adding ? null : <p className={styles.empty}>{t.noIngredients}</p>}
           </section>
         )}
-
-        <MenuDeductionSummary snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
-          draft={draftDeduction}
-          ingredients={special ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
-          recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
-          nameOf={(_, item) => item ? itemName(item) : deductionText.itemMissing}
-          text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)}
-          disabledReason={disabledDeduction} confirmed={deductionKey !== null && confirmedChange === deductionKey}
-          saving={busy === "deduction"} onConfirm={(value) => setConfirmedChange(value ? deductionKey : null)} onSave={saveDeduction}
-          reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} />
 
         {confirmed && confirmed.kind !== "recipe" ? (
           <section className={styles.noCost} data-none="confirmed">
@@ -614,6 +625,16 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             </button>
           )
         ) : null}
+
+        <MenuDeductionSummary showCard={stored?.kind === "recipe"} snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
+          draft={draftDeduction}
+          ingredients={special ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
+          recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
+          nameOf={(_, item) => item ? itemName(item) : deductionText.itemMissing}
+          text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)}
+          disabledReason={disabledDeduction} confirmed={deductionKey !== null && confirmedChange === deductionKey}
+          saving={busy === "deduction"} onConfirm={(value) => setConfirmedChange(value ? deductionKey : null)} onSave={saveDeduction}
+          reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} />
       </div>
 
       {isSet ? null : (
