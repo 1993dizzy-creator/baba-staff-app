@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import MenuCostEditor, { type CostTarget } from "@/components/pos/MenuCostEditor";
@@ -32,6 +32,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const [filter, setFilter] = useState<RecipeStatus | "all">("all");
   const [deductionFilter, setDeductionFilter] = useState<DeductionStatus | "all">("all");
   const [filtering, setFiltering] = useState(false);
+  const filterPanelId = useId();
   const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
   const [unconfirmed, setUnconfirmed] = useState<Map<number, Set<string | null>>>(() => new Map());
@@ -101,9 +102,14 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const elsewhere = keyword ? MENU_PARTS.map((value) => ({ value, count: matches.filter((row) => row.part === value).length }))
     .filter(({ value, count }) => count > (value === part ? visible.length : 0)) : [];
   const categories = ["all", ...MENU_CATEGORIES[part], ...(inPart.some((row) => row.category === UNCLASSIFIED) ? [UNCLASSIFIED] : [])];
+  const filterCount = Number(filter !== "all") + Number(deductionFilter !== "all");
   const selectPart = (value: MenuPart) => { setPart(value); setCategory("all"); };
-  const selectFilter = (value: typeof filter) => { setFilter(value); setFiltering(false); filterRef.current?.focus(); };
+  const closeFilters = () => { setFiltering(false); filterRef.current?.focus(); };
+  const selectFilter = (value: typeof filter) => { setFilter(value); closeFilters(); };
   const recipeLabel = (value: RecipeStatus) => value === "unknown" ? d.recipeUnknown : t.statusShort[value];
+  const recipeOption = (value: typeof filter) => value === "all"
+    ? `${t.allStatuses} (${inCategory.length})`
+    : `${recipeLabel(value)} (${inCategory.filter((row) => row.status === value).length})`;
   const categoryName = (value: string) => (value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categories[value]}`);
   // An answer can arrive late: it never replaces a newer version.
   const saveRecipe = (recipe: CostRecipe) => setData((current) => current && {
@@ -139,7 +145,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
               return (
                 <button key={value} type="button" aria-pressed={category === value} data-category={value} aria-label={`${categoryName(value)} ${count}`}
                   onClick={(event) => { setCategory(value); event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" }); }}>
-                  {value !== "all" && value !== UNCLASSIFIED ? <span className={styles.categoryCode}>{value}</span> : null}
+                  {value !== "all" && value !== UNCLASSIFIED ? <span className={styles.categoryCode} data-category-color={value}>{value}</span> : null}
                   {value === "all" ? t.all : t.categoryShort[value] ?? t.categories[value]}
                   <b>{count}</b>
                 </button>
@@ -148,30 +154,54 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           </div>
           <div className={styles.searchRow}>
             <div className={styles.search}>
-              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t.search} aria-label={t.search} />
+              <svg className={styles.searchIcon} width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <circle cx="10.5" cy="10.5" r="6.5" />
+                <path d="m15.5 15.5 5 5" />
+              </svg>
+              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t.searchPlaceholder} aria-label={t.search} />
             </div>
-            <button ref={filterRef} type="button" className={styles.filterButton} aria-expanded={filtering} data-active={filter !== "all" || deductionFilter !== "all"} data-filter
-              onClick={() => setFiltering(!filtering)}>{t.filter}</button>
+            <button ref={filterRef} type="button" className={styles.filterButton} aria-expanded={filtering} aria-controls={filtering ? filterPanelId : undefined}
+              data-filter onClick={() => setFiltering(!filtering)}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M2 5h5m4 0h11M2 12h11m4 0h5M2 19h5m4 0h11" />
+                <circle cx="9" cy="5" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="9" cy="19" r="2" />
+              </svg>
+              {t.filter}
+              {filterCount > 0 ? <b>{filterCount}</b> : null}
+            </button>
           </div>
           {filtering ? (
-            <div className={styles.filters}>
-            <div className={styles.statuses} role="group" aria-label={d.recipeFilter}>
-              {(["all", ...STATUSES] as const).map((value) => (
-                <button key={value} type="button" aria-pressed={filter === value} data-filter-status={value} onClick={() => selectFilter(value)}>
-                  {value === "all" ? t.allStatuses : recipeLabel(value)} <b>{value === "all" ? inCategory.length : inCategory.filter((row) => row.status === value).length}</b>
-                </button>
-              ))}
-            </div>
-            <label>{d.title}
-              <select value={deductionFilter} data-deduction-filter onChange={(event) => {
-                setDeductionFilter(event.target.value as typeof deductionFilter);
-                setFiltering(false);
-                filterRef.current?.focus();
-              }}>
-                <option value="all">{d.all}</option>
-                {DEDUCTION_STATUSES.map((status) => <option key={status} value={status}>{d.statuses[status]}</option>)}
-              </select>
-            </label>
+            <div id={filterPanelId} className={styles.filters} role="group" aria-labelledby={`${filterPanelId}-title`}>
+              <div className={styles.filterHeader}>
+                <strong id={`${filterPanelId}-title`}>{t.filterTitle}</strong>
+                <button type="button" onClick={() => { setFilter("all"); setDeductionFilter("all"); }}>{t.filterClear}</button>
+              </div>
+              <div className={styles.filterFields}>
+                <label>
+                  {d.recipeFilter}
+                  <span className={styles.filterSelect}>
+                    <span aria-hidden="true">{filter === "all" ? t.allStatuses : recipeOption(filter)}</span>
+                    <select value={filter} data-recipe-filter onChange={(event) => selectFilter(event.target.value as typeof filter)}>
+                      {(["all", ...STATUSES] as const).map((value) => (
+                        <option key={value} value={value}>{recipeOption(value)}</option>
+                      ))}
+                    </select>
+                  </span>
+                </label>
+                <label>
+                  {d.title}
+                  <span className={styles.filterSelect}>
+                    <span aria-hidden="true">{deductionFilter === "all" ? d.all : d.statuses[deductionFilter]}</span>
+                    <select value={deductionFilter} data-deduction-filter onChange={(event) => {
+                      setDeductionFilter(event.target.value as typeof deductionFilter);
+                      closeFilters();
+                    }}>
+                      <option value="all">{d.all}</option>
+                      {DEDUCTION_STATUSES.map((status) => <option key={status} value={status}>{d.statuses[status]}</option>)}
+                    </select>
+                  </span>
+                </label>
+              </div>
             </div>
           ) : null}
           <div className={styles.listHead}>
@@ -186,11 +216,11 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, title, status, deductionStatus }) => (
+              {visible.map(({ menu, title, category, status, deductionStatus }) => (
                 <li key={menu.id}>
                   <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })}
                     data-menu={menu.id} data-deduction-status={deductionStatus}>
-                    <span className={styles.menuCode} data-long-code={(menu.code?.length ?? 0) > 3 || undefined}>
+                    <span className={styles.menuCode} data-category-color={category} data-code-length={menu.code && menu.code.length > 5 ? "long" : menu.code && menu.code.length > 3 ? "medium" : undefined}>
                       <span>{menu.code || "-"}</span>
                     </span>
                     <strong className={styles.rowName}>{title}</strong>
