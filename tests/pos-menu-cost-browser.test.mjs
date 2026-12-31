@@ -112,6 +112,9 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
         const recipe = { id: old?.id ?? window.db.recipes.length + 1, kind: body.optionId ? 'no_extra_cost' : 'option_based', targetType: body.optionId ? 'option' : 'product', productId: body.productId, optionId: body.optionId, version: (old?.version ?? 0) + 1, note: body.reason, savedAt: '2026-12-27T10:00:00Z', savedBy: 'Owner', verifiedAt: '2026-12-27T10:00:00Z', verifiedBy: 'Owner', verifiedUnitCost: body.optionId ? 0 : null, lines: [] };
         window.db.recipes = [...window.db.recipes.filter(r => r !== old), recipe]; (window.versions[recipe.id] ??= []).push(recipe); return json({ ok: true, status: 'verified', recipe: structuredClone(recipe), currentVersion: recipe.version }); }
       if (url.endsWith('/menu-costs')) {
+        if (body.lines.some(({ quantity }) => !(quantity > 0 && quantity < 1e9) || Number(quantity.toFixed(4)) !== quantity)) {
+          return json({ ok: false, code: 'COST_RECIPE_INVALID' }, 400);
+        }
         let recipe = window.requests[body.requestId];
         if (!recipe) { const old = window.db.recipes.find(r => r.productId === body.productId && r.optionId === body.optionId);
           recipe = { id: old?.id ?? window.db.recipes.length + 1, kind: 'recipe', targetType: body.optionId ? 'option' : 'product', productId: body.productId, optionId: body.optionId, version: (old?.version ?? 0) + 1, note: body.note || null, savedAt: '2026-12-26T10:00:00Z', savedBy: 'Owner', verifiedAt: null, verifiedBy: null, verifiedUnitCost: null,
@@ -232,8 +235,10 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
       await row(page,3).click();
       await dialog.locator('li').filter({ hasText:'Jack Daniel' }).getByRole('button',{ name:t.open,exact:true }).click();
       await dialog.getByText(text.advancedOnly,{ exact:true }).scrollIntoViewIfNeeded();
+      assert.equal(await dialog.locator('[data-deduction-summary]').count(), 1, 'saved option retains its read-only card');
       await expandDeduction(dialog);
       assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
+      assert.equal(await dialog.locator('[data-advanced-target]').isVisible(), true);
       assert.deepEqual(await page.evaluate(() => window.sent),[]);
       await shot(page,`fix02-${lang}-option-blocked`);
 
@@ -428,7 +433,7 @@ for (const width of [320, 390, 1280]) {
         const t = menuCostText[lang], text = menuDeductionText[lang], d = page.getByRole('dialog');
         const prefix = `unify-${lang}-${width}`;
         const close = () => d.getByRole('button', { name: t.close, exact: true }).click();
-        const status = (value) => d.locator('[data-deduction-summary] [data-deduction-status]').getAttribute('data-deduction-status').then((found) => assert.equal(found, value));
+        const status = (value) => d.locator('[data-deduction-status]').getAttribute('data-deduction-status').then((found) => assert.equal(found, value));
         await (await see(page, 5)).waitFor(); assert.equal(await page.getByRole('tablist').count(), 0);
         await shot(page, `${prefix}-01-list`);
         await row(page, 5).click(); await status('recipe');
@@ -461,15 +466,16 @@ for (const width of [320, 390, 1280]) {
 
         for (const [id, expected, name] of [[2, 'review', 'cocktail'], [1, 'keg', 'keg'], [4, 'combo', 'set'], [3, 'option', 'options']]) {
           await (await see(page, id)).click(); await status(expected);
+          assert.equal(await d.locator('[data-deduction-summary]').count(), 0);
+          assert.equal(await d.locator('[data-advanced-target]').isVisible(), true);
           await shot(page, `${prefix}-${name}`); await close();
         }
         await page.locator('[data-part=etc]').click(); await row(page, 7).click(); await status('direct');
         assert.equal(await d.locator('[data-add]').count(), 0, 'direct goods need no recipe');
-        await expandDeduction(d);
-        await d.locator('[data-deduction-comparison] summary').click(); await shot(page, `${prefix}-bottle`); await close();
+        assert.equal(await d.locator('[data-deduction-summary]').count(), 0); await shot(page, `${prefix}-bottle`); await close();
         await (await see(page, 3)).click(); await d.locator('li').filter({ hasText: 'Jack Daniel' }).getByRole('button', { name: t.open }).click();
         await status('direct'); await shot(page, `${prefix}-option-detail`);
-        await expandDeduction(d);
+        assert.equal(await d.locator('[data-deduction-summary]').count(), 0);
         await d.locator('[data-advanced-target]').click(); await page.locator('[data-advanced-back]').waitFor();
         assert.match(page.url(), /view=deduction&product=3&option=jack/);
         await page.locator('[data-focused-option=true]').getByText('Jack Daniel').waitFor();
@@ -511,7 +517,8 @@ test('copy and retry keep all recipe reads on core and protect a stale draft', a
     assert.equal(await page.evaluate(() => window.sent.length), 0);
     assert.equal(await row(page, 5).getAttribute('data-deduction-status'), 'unknown');
     assert.equal(await dialog.locator('header [data-status]').getAttribute('data-status'), 'unknown');
-    assert.equal(await dialog.locator('[data-deduction-summary] [data-deduction-status]').getAttribute('data-deduction-status'), 'unknown');
+    assert.equal(await dialog.locator('[data-deduction-status]').getAttribute('data-deduction-status'), 'unknown');
+    assert.equal(await dialog.locator('[data-deduction-summary]').count(), 0);
     await page.evaluate(() => { window.mode = ''; });
     await dialog.getByRole('button', { name: t.reload, exact: true }).click();
     await dialog.getByText(t.staleRead).waitFor({ state: 'hidden' });
@@ -662,7 +669,10 @@ test('lost answer, conflict, unsaved changes, missing price, storage not install
   const f = await fixture(), t = menuCostText.ko;
   try {
     let page = await open(f); await (await see(page, 2)).click(); const d = page.getByRole('dialog'), save = d.getByRole('button', { name: t.save, exact: true });
-    await add(page, t, '잭', 1, '45'); await page.evaluate(() => { window.mode = 'lost'; }); await save.click(); await d.getByText(t.error.LOST).waitFor(); await save.click(); await d.getByText(t.saved(1)).waitFor();
+    await add(page, t, '잭', 1, '45'); await page.evaluate(() => { window.mode = 'lost'; }); await save.click(); await d.getByText(t.error.LOST).waitFor();
+    assert.equal(await d.locator('[data-deduction-summary]').count(), 0, 'lost response keeps the first recipe unconfirmed');
+    await save.click(); await d.getByText(t.saved(1)).waitFor();
+    assert.equal(await d.locator('[data-deduction-summary]').count(), 1);
     const ids = await page.evaluate(() => window.sent.map(s => s.body.requestId)); assert.equal(ids[0], ids[1]); assert.equal(await page.evaluate(() => window.db.recipes[0].version), 1);
     await d.locator('[data-line="1"] input[inputmode=decimal]').fill('60'); await page.evaluate(() => { window.mode = 'conflict'; const r = window.db.recipes[0]; window.db.recipes = [{ ...r, version: 2, lines: [{ ...r.lines[0], quantity: 30 }] }]; });
     await save.click(); await d.getByText(t.error.COST_RECIPE_CONFLICT).waitFor(); assert.equal(await d.locator('[data-line="1"] input[inputmode=decimal]').inputValue(), '60', 'the draft stays'); await shot(page, 'ko-390-9-conflict');
@@ -675,6 +685,130 @@ test('lost answer, conflict, unsaved changes, missing price, storage not install
     page = await open(f, { query: '?view=deduction' }); await page.waitForFunction(() => window.gets.length >= 2); assert.ok(!(await page.evaluate(() => window.gets)).includes('/api/admin/pos/menu-costs/core'));
     page = await open(f, { data: { ...DATA, storage: 'missing', sales: null } }); await page.getByText(t.storageMissing).waitFor(); await (await see(page, 2)).click(); await add(page, t, '잭', 1, '45');
     assert.equal(await save.isDisabled(), true); await shot(page, 'ko-390-11-storage-missing');
+  } finally { await f.close(); }
+});
+
+for (const width of [320, 390, 1280]) test(`quantity display and saved recipe control the deduction card at ${width}px`, async () => {
+  const f = await fixture();
+  try {
+    const keg = item(6, '칼스버그', 'Carlsberg', 'Keg', 1400000, { part: 'kitchen', contentQuantity: 20000, contentUnit: 'ml' });
+    for (const lang of ['ko', 'vi']) {
+      const t = menuCostText[lang], text = menuDeductionText[lang];
+      const page = await open(f, { lang, width, data: { ...DATA, inventory: [keg], mappings: [] }, deductionEnabled: true });
+      await (await see(page, 5)).click();
+      const dialog = page.getByRole('dialog');
+      const card = dialog.locator('[data-deduction-summary]');
+      const save = dialog.getByRole('button', { name: t.save, exact: true });
+      assert.equal(await card.count(), 0);
+      assert.equal(await dialog.locator('[data-advanced-target]').isVisible(), true);
+      await add(page, t, '#6', 6, '20000');
+      const amount = dialog.locator('[data-line="6"] input[inputmode=decimal]');
+      const unit = dialog.locator('[data-line="6"] select');
+      const total = dialog.locator('[data-total]');
+      const fillQuantity = async (value) => { await amount.focus(); await amount.fill(value); };
+      const paste = value => amount.evaluate((input, value) => {
+        input.select();
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', value);
+        return input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+      }, value);
+      assert.equal(await amount.inputValue(), '20000');
+      await amount.blur();
+      assert.equal(await amount.inputValue(), '20,000');
+      assert.equal(await total.innerText(), '1,400,000₫');
+      assert.equal(await card.count(), 0);
+      await shot(page, `fix05-${lang}-${width}-first-draft`);
+      for (const value of ['', '0', '.', '1.23456', '12,34.5', '1e3', '-1']) {
+        await fillQuantity(value);
+        await amount.blur();
+        assert.equal(await amount.inputValue(), value);
+        assert.ok(await save.isDisabled(), value);
+      }
+      await fillQuantity('7');
+      assert.equal(await paste('20,000'), false);
+      await dialog.getByText(t.ambiguousQuantity).waitFor();
+      assert.equal(await amount.inputValue(), '7');
+      assert.equal(await paste('1,234.567'), false);
+      assert.equal(await amount.inputValue(), '1234.567');
+      await amount.blur();
+      assert.equal(await amount.inputValue(), '1,234.567');
+      assert.equal(await total.innerText(), '86,420₫');
+      await fillQuantity('1234,567');
+      await unit.focus();
+      await unit.selectOption('L');
+      assert.equal(await amount.inputValue(), '1,234.567');
+      assert.equal(await total.innerText(), '86,419,690₫');
+      await unit.selectOption('ml');
+      assert.equal(await total.innerText(), '86,420₫');
+
+      await page.evaluate(() => { window.mode = 'forbidden'; });
+      await fillQuantity('20000');
+      await save.click();
+      await dialog.getByText(t.error.FORBIDDEN).waitFor();
+      assert.equal(await card.count(), 0);
+      assert.equal(await amount.inputValue(), '20,000');
+      assert.deepEqual(await page.evaluate(() => [window.gets, window.db.recipes.length]), [['/api/admin/pos/menu-costs/core'], 0]);
+      await page.evaluate(() => { window.mode = ''; });
+      await amount.focus();
+      assert.equal(await amount.inputValue(), '20000');
+      await save.click();
+      await dialog.getByText(t.saved(1)).waitFor();
+      await card.waitFor();
+      assert.equal(await card.evaluate(el => el === el.parentElement.lastElementChild && getComputedStyle(el).position === 'static' && el.parentElement.nextElementSibling.tagName === 'FOOTER'), true);
+      assert.equal(await dialog.locator('header [data-status]').getAttribute('data-status'), 'draft');
+      assert.equal(await amount.inputValue(), '20,000');
+      assert.equal(await deductionToggle(dialog).getAttribute('aria-expanded'), 'false');
+      await shot(page, `fix05-${lang}-${width}-saved-collapsed`);
+      await expandDeduction(dialog);
+      assert.ok(await dialog.getByRole('button', { name: text.saveConnection, exact: true }).isDisabled());
+      await card.getByText(text.adminDetail, { exact: true }).click();
+      await card.getByText('HOLD · Shadow BLOCKED').waitFor();
+      await card.scrollIntoViewIfNeeded();
+      await shot(page, `fix05-${lang}-${width}-saved-expanded`);
+      await fillQuantity('1234.567');
+      assert.equal(await card.isVisible(), true, 'saved recipe stays present during an edit');
+      await page.evaluate(() => { window.qa.lang = window.qa.lang === 'ko' ? 'vi' : 'ko'; window.mount(); });
+      assert.equal(await amount.inputValue(), '1234.567');
+      await page.evaluate((lang) => { window.qa.lang = lang; window.mount(); }, lang);
+      await amount.blur();
+      assert.equal(await amount.inputValue(), '1,234.567');
+      await save.click();
+      await dialog.getByText(t.saved(2)).waitFor();
+      const close = dialog.getByRole('button', { name: t.close, exact: true });
+      await close.click();
+      await dialog.waitFor({ state: 'detached' });
+      await row(page, 5).click();
+      assert.equal(await amount.inputValue(), '1,234.567');
+      assert.equal(await total.innerText(), '86,420₫');
+      if (width === 320) {
+        await fillQuantity('999999999.9999');
+        await amount.blur();
+        assert.equal(await amount.inputValue(), '999,999,999.9999');
+        await shot(page, `fix05-${lang}-max`);
+        await save.click();
+        await dialog.getByText(t.saved(3)).waitFor();
+        await fillQuantity('1000000000');
+        await save.click();
+        await dialog.getByText(t.error.COST_RECIPE_INVALID).waitFor();
+        assert.equal(await page.evaluate(() => window.db.recipes[0].lines[0].quantity), 999999999.9999);
+        await fillQuantity('0.0001');
+        await amount.focus();
+        await page.evaluate(() => {
+          Object.defineProperty(visualViewport, 'height', { configurable: true, value: 444 });
+          visualViewport.dispatchEvent(new Event('resize'));
+        });
+        assert.ok((await save.boundingBox()).y + (await save.boundingBox()).height <= 444);
+        await save.click();
+        await dialog.getByText(t.saved(4)).waitFor();
+        await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); });
+        assert.equal(await amount.inputValue(), '0.0001');
+      }
+      const expected = width === 320 ? [20000, 20000, 1234.567, 999999999.9999, 1e9, 0.0001] : [20000, 20000, 1234.567];
+      assert.deepEqual(await page.evaluate(() => window.sent.map(({ url, body }) => [url, body.lines])), expected.map(quantity =>
+        ['/api/admin/pos/menu-costs', [{ inventoryItemId: 6, quantity, unit: 'ml' }]]));
+      assert.deepEqual(await page.evaluate(() => window.db.mappings), []);
+      assert.ok((await page.evaluate(() => window.gets)).every(url => url === '/api/admin/pos/menu-costs/core' || url === '/api/admin/pos/menu-deduction'));
+    }
   } finally { await f.close(); }
 });
 
@@ -777,7 +911,7 @@ test('the part of the signed-in person, every menu listed once, ingredients of t
     const inside = await page.evaluate(() => [document.activeElement, document.querySelector('dialog footer button')].map(n => { const b = n.getBoundingClientRect(); return b.top >= 0 && b.bottom <= 444 && b.height > 0; })); assert.deepEqual(inside, [true, true], 'the amount and the save button stay above the keyboard'); await shot(page, 'p1ui-ko-390-2-keyboard');
     await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); }); assert.equal(await d.evaluate(n => n.getBoundingClientRect().height), 844);
     // Advanced management asks before an unsaved recipe is lost.
-    await page.evaluate(() => { window.confirmAnswer = false; }); await expandDeduction(d); await d.locator('[data-advanced-target]').click(); assert.equal(await d.count(), 1);
+    await page.evaluate(() => { window.confirmAnswer = false; }); await d.locator('[data-advanced-target]').click(); assert.equal(await d.count(), 1);
     assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.length]), [['/api/admin/pos/menu-costs/core'], 0]);
   } finally { await f.close(); }
 });

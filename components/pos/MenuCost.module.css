@@ -139,6 +139,8 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
 .deductionNotice { margin: 6px 0; padding: 7px 8px; border-radius: 6px; background: #f0f2f5; color: #475467; font-size: 12px; }
 .deductionNotice[data-deduction-review] { background: #fdf0dc; color: #8a5200; }
 .deductionSummary > button { min-height: 44px; margin-top: 4px; white-space: normal; }
+.deductionFallback { margin-top: 12px; }
+.deductionFallback button { min-height: 44px; max-width: 100%; margin: 4px 8px 0 0; white-space: normal; }
 .deductionActions { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 8px; }
 .deductionActions > button { flex: 1 1 0; min-width: min(115px, 100%); min-height: 44px; padding-inline: 8px; white-space: normal; }
 .deductionDetails { margin: 4px 0; padding: 0; list-style: none; font-size: 12px; overflow-wrap: anywhere; }
@@ -147,6 +149,8 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
 .secondary[data-advanced] { margin: 8px 0; min-height: 44px; }
 .lineInput { display: grid; grid-template-columns: minmax(0, 1fr) minmax(55px, 1fr); gap: 6px; }
 .lineInput input { text-align: right; }
+.lineInput[data-wide-quantity] { grid-template-columns: minmax(0, 1fr) 55px; }
+.lineInput[data-wide-quantity] input { padding-inline: 5px; font-size: 14px; }
 .remove { width: 40px; height: 40px; border: 1px solid #d8dde5; border-radius: 6px; background: #fff; color: #8a2424; font-size: 18px; line-height: 1; }
 .issue { margin: 0; color: #8a5200; font-size: 12px; font-weight: 600; }
 .lines .issue { grid-column: 1 / -1; }
@@ -235,6 +239,7 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
   .addPanel .results { max-height: min(300px, 44dvh); }
   .lines li { grid-template-columns: minmax(0, 1fr) 40px; }
   .lineInput { grid-column: 1; grid-row: 2; width: min(145px, 100%); justify-self: center; }
+  .lineInput[data-wide-quantity] { width: min(205px, 100%); }
   .remove { grid-column: 2; grid-row: 2; }
   .lineName { grid-column: 1 / -1; }
 }
