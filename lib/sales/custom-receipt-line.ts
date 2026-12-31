@@ -40,6 +40,7 @@ export function getCustomSalesCategory(raw: unknown): "food" | "beverage" | null
   return category === "food" || category === "beverage" ? category : null;
 }
 
+export const CURRENT_RECEIPT_VAT_RATE = 10;
 export const VAT_CUTOVER_ICT = "2027-01-01T00:00:00+07:00";
 
 export function receiptTaxPeriod(refDate: unknown): "historical" | "current" | null {
@@ -52,7 +53,7 @@ export function receiptTaxPeriod(refDate: unknown): "historical" | "current" | n
 export function getCustomReceiptTaxRate(category: unknown, refDate: unknown): 8 | 10 | null {
   const period = receiptTaxPeriod(refDate);
   if (!period || (category !== "food" && category !== "beverage")) return null;
-  return period === "historical" && category === "food" ? 8 : 10;
+  return period === "historical" && category === "food" ? 8 : CURRENT_RECEIPT_VAT_RATE;
 }
 
 /** The configured cutoff determines the calendar date, never the VAT period. */

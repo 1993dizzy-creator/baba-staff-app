@@ -149,6 +149,8 @@ type ReceiptDetail = {
   refNo: string | null;
   businessDate: string;
   refDate: string | null;
+  source?: string;
+  branchId?: string | null;
   paymentStatus: number | null;
   isCanceled: boolean;
   totalAmount: number;
@@ -171,6 +173,7 @@ type ReceiptDetail = {
   calculatedFinalAmount: number | null;
   finalAmountOverride: number | null;
   revision: number;
+  noteRevision: number;
 };
 
 type PaymentDetail = {
@@ -193,7 +196,7 @@ type TaxSummary = {
 };
 
 type LineDetail = {
-  receiptVatUnverified?: true;
+  receiptVatUnverified?: boolean;
   id: number;
   refDetailId: string | null;
   parentRefDetailId: string | null;
@@ -206,7 +209,7 @@ type LineDetail = {
   amount: number;
   discountAmount: number;
   finalAmount: number;
-  taxRate: number;
+  taxRate: number | null;
   taxAmount: number;
   preTaxAmount: number;
   taxReductionAmount: number;
@@ -239,12 +242,15 @@ type ReceiptPatchResponse = {
     finalAmountOverride: number | null;
     taxOverrideMode: "apply" | "exclude_all";
     revision: number;
+    noteRevision: number;
   };
 };
 
 type SaveReceiptEditInput = {
   receiptId: number;
   lines: ReceiptEditLine[];
+  noteOnly?: boolean;
+  expectedExistingVatRates?: Record<string, number | null>;
   paymentMethod: PaymentMethod;
   cashReceivedAmount: number | null;
   splitCashAmount: number | null;
@@ -253,6 +259,7 @@ type SaveReceiptEditInput = {
   finalAmountOverride: number | null;
   useCalculatedFinalAmount?: boolean;
   expectedRevision: number;
+  expectedNoteRevision: number;
   requestId: string;
 };
 
@@ -305,7 +312,7 @@ type ReceiptDraftLine = {
   unitPrice: number;
   discountAmount: number;
   finalAmount: number;
-  taxRate: number;
+  taxRate: number | null;
   mode: "update" | "delete";
 };
 
@@ -2257,7 +2264,10 @@ export default function SalesReceiptsPage() {
     taxOverrideMode,
     finalAmountOverride,
     useCalculatedFinalAmount,
+    noteOnly,
+    expectedExistingVatRates,
     expectedRevision,
+    expectedNoteRevision,
     requestId,
   }: SaveReceiptEditInput) {
     const user = getUser();
@@ -2282,7 +2292,11 @@ export default function SalesReceiptsPage() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
+        body: JSON.stringify(noteOnly ? {
+          editIntent: "note", note, expectedRevision, expectedNoteRevision, requestId,
+        } : {
+          editIntent: "financial",
+          expectedExistingVatRates,
           actorUsername: user.username,
           paymentMethod,
           cashReceivedAmount,
@@ -2293,6 +2307,7 @@ export default function SalesReceiptsPage() {
           finalAmountOverride,
           useCalculatedFinalAmount,
           expectedRevision,
+          expectedNoteRevision,
           requestId,
         }),
       });
@@ -2355,6 +2370,7 @@ export default function SalesReceiptsPage() {
               finalAmountOverride: updatedReceipt.finalAmountOverride,
               taxOverrideMode: updatedReceipt.taxOverrideMode,
               revision: updatedReceipt.revision,
+              noteRevision: updatedReceipt.noteRevision,
             },
           },
         };
@@ -4605,7 +4621,7 @@ function ReceiptEditPanel({
       setIsProductSearching(true);
       try {
         const res = await fetch(
-          `/api/pos/products?query=${encodeURIComponent(query)}&includeOptions=1&receiptAt=${encodeURIComponent(receipt.refDate ?? "")}`,
+          `/api/pos/products?query=${encodeURIComponent(query)}&includeOptions=1&receiptAt=${encodeURIComponent(receipt.refDate ?? "")}&receiptBranch=${encodeURIComponent(receipt.branchId ?? "")}`,
           {
             cache: "no-store",
             signal: controller.signal,
@@ -4632,7 +4648,7 @@ function ReceiptEditPanel({
 
     fetchProducts();
     return () => controller.abort();
-  }, [isEditing, productQuery, receipt.refDate, text.productSearchFailed]);
+  }, [isEditing, productQuery, receipt.refDate, receipt.branchId, text.productSearchFailed]);
 
   const activeDraftLineTotals = draftLines
     .filter((line) => line.mode !== "delete")
@@ -4698,7 +4714,6 @@ function ReceiptEditPanel({
   const draftPaymentTotal = finalAmountTouched && !finalAmountInvalid
     ? parsedFinalAmount
     : historicalUnchanged ? receipt.finalAmount : draftCalculatedTotal;
-  const manualAdjustmentAmount = draftPaymentTotal - draftCalculatedTotal;
   const returnAmount =
     paymentMethod === "cash"
       ? Math.max(0, cashReceivedAmount - draftPaymentTotal)
@@ -4721,12 +4736,27 @@ function ReceiptEditPanel({
       || lines.some(line => line.receiptVatUnverified === true && line.isExcluded !== true
         && !draftLines.some(draft => draft.mode === "delete" &&
           (draft.id === line.id || (draft.refDetailId && draft.refDetailId === line.parentRefDetailId))))));
-  const saveDisabled = isSaving || quantityInvalid || customAmountInvalid || unknownHistoricalVat
-    || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid;
+  const initialPaymentMethod = hasCashPayment(payments) ? hasOtherPayment(payments) ? "split" : "cash" : "other";
+  const noteOnly = newLines.length === 0 && draftLines.every(line => line.mode !== "delete" &&
+    line.quantity === lines.find(original => original.id === line.id)?.quantity) &&
+    taxOverrideMode === (receipt.taxOverrideMode ?? "apply") &&
+    paymentMethod === initialPaymentMethod &&
+    (paymentMethod !== "cash" || cashReceivedAmount === (receipt.receiveAmount ?? receipt.finalAmount)) &&
+    (paymentMethod !== "split" || splitCashAmount === payments.filter(isCashPayment).reduce((sum, payment) => sum + payment.amount, 0)) &&
+    !useCalculatedFinalAmount &&
+    (!finalAmountTouched || (!finalAmountInvalid && parsedFinalAmount === receipt.finalAmountOverride));
+  const saveDisabled = isSaving || !noteOnly && (quantityInvalid || customAmountInvalid || unknownHistoricalVat
+    || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid);
 
+  const savedTax = receipt.source === "manual" && receipt.taxOverrideMode === "apply"
+    ? receipt.calculatedVatAmount ?? receipt.vatAmount : receipt.vatAmount;
+  const shownTax = noteOnly ? savedTax : draftAdjustedTaxAmount;
+  const shownCalculatedTotal = noteOnly ? receipt.calculatedFinalAmount ?? receipt.finalAmount : draftCalculatedTotal;
+  const shownPaymentTotal = noteOnly ? receipt.finalAmount : draftPaymentTotal;
+  const manualAdjustmentAmount = shownPaymentTotal - shownCalculatedTotal;
   useEffect(() => {
-    if (!finalAmountTouched) setFinalAmountInput(String(historicalUnchanged ? receipt.finalAmount : draftCalculatedTotal));
-  }, [draftCalculatedTotal, finalAmountTouched, historicalUnchanged, receipt.finalAmount]);
+    if (!finalAmountTouched) setFinalAmountInput(String(noteOnly || historicalUnchanged ? receipt.finalAmount : draftCalculatedTotal));
+  }, [draftCalculatedTotal, finalAmountTouched, historicalUnchanged, noteOnly, receipt.finalAmount]);
 
   function updateLine(index: number, nextLine: Partial<ReceiptDraftLine>) {
     setDraftLines((current) =>
@@ -4867,7 +4897,7 @@ function ReceiptEditPanel({
       expectedTaxRate: line.taxRate,
     }));
 
-    if ([...existingLines, ...createLines].length === 0) return;
+    if (!noteOnly && existingLines.length + createLines.length === 0) return;
     if (saveDisabled) return;
 
     onSave({
@@ -4876,6 +4906,9 @@ function ReceiptEditPanel({
       cashReceivedAmount: paymentMethod === "cash" ? cashReceivedAmount : null,
       splitCashAmount: paymentMethod === "split" ? splitCashAmount : null,
       note,
+      noteOnly,
+      expectedExistingVatRates: receipt.taxOverrideMode === "exclude_all" && taxOverrideMode === "apply"
+        ? Object.fromEntries(lines.filter(line => !line.isExcluded).map(line => [line.id, line.taxRate])) : undefined,
       taxOverrideMode,
       useCalculatedFinalAmount,
       finalAmountOverride:
@@ -4883,6 +4916,7 @@ function ReceiptEditPanel({
           ? parsedFinalAmount
           : null,
       expectedRevision: receipt.revision,
+      expectedNoteRevision: receipt.noteRevision,
       requestId: crypto.randomUUID(),
     });
   }
@@ -5191,7 +5225,7 @@ function ReceiptEditPanel({
                 </div>
               ) : null}
               </ReceiptItemInput>
-              {unknownHistoricalVat ? <p style={errorTextStyle}><HistoricalVatNotice /></p> : null}
+              {unknownHistoricalVat && !noteOnly ? <p style={errorTextStyle}><HistoricalVatNotice /></p> : null}
               {newLines.length > 0 ? (
                 <div style={editLineListStyle}>
                   {newLines.map((line, index) => (
@@ -5332,11 +5366,11 @@ function ReceiptEditPanel({
               </div>
               <div style={miniRowStyle}>
                 <span style={miniLabelStyle}>{text.calculatedVat}</span>
-                <strong style={miniValueStyle}>{formatVnd(draftAdjustedTaxAmount)}</strong>
+                <strong style={miniValueStyle}>{formatVnd(shownTax)}</strong>
               </div>
               <div style={miniRowStyle}>
                 <span style={miniLabelStyle}>{text.calculatedTotal}</span>
-                <strong style={miniValueStyle}>{formatVnd(draftCalculatedTotal)}</strong>
+                <strong style={miniValueStyle}>{formatVnd(shownCalculatedTotal)}</strong>
               </div>
               <label style={cashInputLabelStyle}>
                 <span style={reviewCurrentStatusStyle}>{text.finalPaymentAmount}</span>
@@ -5382,9 +5416,9 @@ function ReceiptEditPanel({
               <span style={productResultMainStyle}>
                 <span style={reviewCurrentStatusStyle}>
                   {text.salesAmount} {formatVnd(draftSalesSubtotal)} · {text.vat}{" "}
-                  {formatVnd(draftAdjustedTaxAmount)}
+                  {formatVnd(shownTax)}
                 </span>
-                <strong style={miniValueStyle}>{formatVnd(draftPaymentTotal)}</strong>
+                <strong style={miniValueStyle}>{formatVnd(shownPaymentTotal)}</strong>
                 {cashPaymentInvalid ? (
                   <span style={reviewErrorTextStyle}>
                     {text.finalAmountTooHigh}
@@ -5658,14 +5692,13 @@ function ManualReceiptCreateModal({
   const [vatPreview, setVatPreview] = useState<{ key: string; refDate: string; rates: Record<string, number>; optionRates: Record<string, number> } | null>(null);
   const [failedVatPreview, setFailedVatPreview] = useState<string | null>(null);
   const vatParams = new URLSearchParams({ view: "vat-preview", businessDate, saleTime });
-  if (vatEnabled) {
-    for (const id of [...new Set(lines.flatMap(line => line.productId == null ? [] : [line.productId]))].sort((a, b) => a - b)) vatParams.append("productId", String(id));
-    const options = new Set(lines.flatMap(line => {
-      const parent = lines.find(candidate => candidate.clientId === line.parentClientId);
-      return line.isOption && parent?.productId && line.additionId ? [`${parent.productId}:${line.additionId}`] : [];
-    }));
-    for (const option of [...options].sort()) vatParams.append("option", option);
-  }
+  const vatProductIds = new Set(lines.flatMap(line => line.productId == null ? [] : [line.productId]));
+  for (const id of [...vatProductIds].sort((a, b) => a - b)) vatParams.append("productId", String(id));
+  const vatOptions = new Set(lines.flatMap(line => {
+    const parent = lines.find(candidate => candidate.clientId === line.parentClientId);
+    return line.isOption && parent?.productId && line.additionId ? [`${parent.productId}:${line.additionId}`] : [];
+  }));
+  for (const option of [...vatOptions].sort()) vatParams.append("option", option);
   const vatPreviewKey = vatParams.toString();
   const activeVatPreview = vatPreview?.key === vatPreviewKey ? vatPreview : null;
   const refDate = activeVatPreview?.refDate ?? null;

@@ -237,7 +237,7 @@ export async function GET(req: Request) {
       const refDate = resolveManualReceiptTime(searchParams.get("saleTime"), day, cutoffHour);
       if (!refDate) return NextResponse.json({ ok: false, error: "Invalid sale time." }, { status: 400 });
       const { data, error } = ids.length ? await supabaseServer.from("pos_products")
-        .select("id,source,pos_item_id,tax_rate").eq("is_active", true).in("id", ids) : { data: [], error: null };
+        .select("id,source,branch_id,pos_item_id,item_code,tax_rate").eq("is_active", true).in("id", ids) : { data: [], error: null };
       if (error) throw error;
       const { rates, optionRates } = await loadReceiptCatalogVat(supabaseServer, data || [], refDate, options);
       return NextResponse.json({ ok: true, refDate, rates: Object.fromEntries(rates), optionRates: Object.fromEntries(optionRates) }, { headers: { "Cache-Control": "no-store" } });
@@ -446,7 +446,7 @@ export async function POST(req: Request) {
     if (productIds.length > 0) {
       const { data: products, error: productsError } = await supabaseServer
         .from("pos_products")
-        .select("id, source, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, item_type, raw_json")
+        .select("id, source, branch_id, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, item_type, raw_json")
         .eq("is_active", true)
         .in("id", productIds);
 
@@ -465,7 +465,7 @@ export async function POST(req: Request) {
       return line.isOption === true && productId && typeof line.additionId === "string" ? [{ productId, additionId: line.additionId.trim() }] : [];
     });
     const { rates: productRates, optionRates } = await loadReceiptCatalogVat(
-      supabaseServer, vatEnabled ? [...productMap.values()] : [], refDate, options,
+      supabaseServer, [...productMap.values()], refDate, options,
     );
 
     const resolvedLines: ResolvedManualLine[] = [];
@@ -619,8 +619,7 @@ export async function POST(req: Request) {
         additionId,
         optionGroupName,
         rawJson: custom ? { appCustomItem: { source: "app", salesCategory: raw.salesCategory } }
-          : !vatEnabled && (historical || productMap.get(productId)?.source === "receipt_history")
-            ? { ...rawJson, receiptVatUnverified: true } : rawJson,
+          : rawJson,
         isAdjustment: false,
       });
     }
@@ -656,14 +655,14 @@ export async function POST(req: Request) {
       line.quantity = parent.quantity;
       line.taxRate = optionRates.get(receiptOptionVatKey(parentProduct.id, line.additionId!)) ?? null;
       if (vatEnabled && line.taxRate === null) return missingVat();
-      if (!vatEnabled && parentProduct.source === "receipt_history") line.rawJson = { ...line.rawJson, receiptVatUnverified: true };
+      line.productId = parentProduct.id;
       line.lineSubtotal = Math.round(line.unitPrice * line.quantity);
       line.lineFinalAmount = Math.max(0, line.lineSubtotal - line.discountAmount);
       line.lineTaxAmount = vatEnabled ? calcManualTax(line.lineFinalAmount, line.taxRate) : 0;
       line.preTaxAmount = Math.max(0, line.lineFinalAmount - line.lineTaxAmount);
     }
-    if (vatEnabled && resolvedLines.some((line, index) => rawLines[index].expectedTaxRate !== undefined &&
-      rawLines[index].expectedTaxRate !== line.taxRate)) {
+    if (vatEnabled && resolvedLines.some(line => line.taxRate === null)) return missingVat();
+    if (resolvedLines.some((line, index) => rawLines[index].expectedTaxRate !== line.taxRate)) {
       return NextResponse.json({ ok: false, code: "receipt_vat_changed", error: "VAT changed. Refresh the receipt VAT preview." }, { status: 409 });
     }
 
@@ -870,7 +869,7 @@ export async function POST(req: Request) {
         RefDetailType: line.refDetailType,
       } : {
         ...(line.refDetailType === 3 && line.inventoryItemType === 9 ? line.rawJson : {}),
-        ...(line.rawJson?.receiptVatUnverified === true ? { receiptVatUnverified: true } : {}),
+        ...(line.taxRate === null ? { receiptVatUnverified: true } : {}),
         source: "manual-receipt-create",
         productId: line.productId,
         vatEnabled,

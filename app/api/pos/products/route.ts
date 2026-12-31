@@ -217,7 +217,8 @@ export async function GET(req: Request) {
     const receiptAt = searchParams.get("receiptAt");
     const vat = receiptAt ? await loadReceiptCatalogVat(supabaseServer, products, receiptAt,
       includeOptions ? products.flatMap(product => getOptionGroups(product).flatMap(group => group.type === "addition"
-        ? group.options.map(option => ({ productId: product.id, additionId: option.id })) : [])) : []) : null;
+        ? group.options.map(option => ({ productId: product.id, additionId: option.id })) : [])) : [],
+      searchParams.get("receiptBranch")) : null;
 
     return NextResponse.json({
       ok: true,

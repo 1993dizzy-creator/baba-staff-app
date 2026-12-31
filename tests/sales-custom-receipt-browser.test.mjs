@@ -21,7 +21,7 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
     import {salesText,commonText} from './lib/text';
     const root=createRoot(document.getElementById('root'));
     const receipt={id:1,refId:'r1',refDate:'2026-12-02T13:00:00Z',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
-      calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0};
+      calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0,noteRevision:0};
     const line={id:10,refDetailId:'line',itemName:'Fixture Beer',quantity:1,unitPrice:100000,amount:100000,
       finalAmount:100000,discountAmount:0,taxRate:8,isOption:false,refDetailType:1};
     window.mount=(mode,lang,day='2026-12-02')=>{window.language=lang;window.saved=null;const key=mode+lang+day;
@@ -115,6 +115,14 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
       try {
         await page.goto('http://localhost/');
         await page.evaluate(({ mode, lang }) => window.mount(mode, lang), { mode, lang });
+        if (mode === 'edit') {
+          await page.locator('textarea').fill('historical memo');
+          await page.getByRole('button', {name: await page.evaluate(() => window.labels.save), exact: true}).click();
+          const memo = await page.evaluate(() => window.saved);
+          assert.equal(memo.noteOnly, true);
+          assert.equal(memo.note, 'historical memo');
+          assert.equal(memo.expectedNoteRevision, 0);
+        }
         await page.waitForFunction(({ lang }) => window.language === lang, { lang });
         const labels = await page.evaluate(() => window.labels);
         const vi = lang === 'vi';

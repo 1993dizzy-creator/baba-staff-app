@@ -15,7 +15,7 @@ test('receipt editing and creation: quantity guards and grouped money on desktop
  import {ReceiptEditPanel,ManualReceiptCreateModal,PendingPaymentStatusForm} from './app/(protected)/admin/sales/receipts/page';
  const root=createRoot(document.getElementById('root'));const text=new Proxy({},{get:(_,k)=>String(k)});
  const receipt={id:1,refId:'r1',refDate:'2026-12-01T13:00:00Z',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
-  calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0};
+  calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0,noteRevision:0};
  const line={id:10,refDetailId:'line',itemName:'Fixture Beer',quantity:1,unitPrice:100000,amount:100000,finalAmount:100000,discountAmount:0,taxRate:8,isOption:false,refDetailType:1};
  window.mount=(mode)=>{window.saved=null;root.render(mode==='manual'?<ManualReceiptCreateModal key={mode} businessDate='2026-12-01' text={text} editText={text} isSaving={false} saveError='' onClose={()=>{}} onSubmit={v=>window.saved=v}/>:
  mode==='pending'?<PendingPaymentStatusForm key={mode} text={text} receipt={receipt} isSaving={false} onClose={()=>{}} onSubmit={v=>window.saved=v}/>:
