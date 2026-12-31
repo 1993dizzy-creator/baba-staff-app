@@ -137,6 +137,11 @@ const info = async (page, id) => { const d = page.getByRole('dialog'), line = aw
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+const deductionToggle = dialog => dialog.locator('[data-deduction-summary] h3 button');
+const expandDeduction = async dialog => {
+  const toggle = deductionToggle(dialog);
+  if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+};
 
 test('FIX-04 a reopened editor leaves the amount blank and requires typing and reconfirmation in KO and VI', async () => {
   const f = await fixture();
@@ -218,6 +223,7 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
       const cocktail = await see(page,2);
       assert.equal(await cocktail.getAttribute('data-deduction-status'),'review');
       await cocktail.click();
+      await expandDeduction(dialog);
       assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
       await dialog.locator('[data-deduction-comparison] summary').click();
       await dialog.getByText(text.compare.invalid,{ exact:true }).scrollIntoViewIfNeeded();
@@ -226,6 +232,7 @@ test('FIX-02 package drift, sibling drift and advanced conflicts are safe in Kor
       await row(page,3).click();
       await dialog.locator('li').filter({ hasText:'Jack Daniel' }).getByRole('button',{ name:t.open,exact:true }).click();
       await dialog.getByText(text.advancedOnly,{ exact:true }).scrollIntoViewIfNeeded();
+      await expandDeduction(dialog);
       assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
       assert.deepEqual(await page.evaluate(() => window.sent),[]);
       await shot(page,`fix02-${lang}-option-blocked`);
@@ -273,6 +280,7 @@ test('FIX-03 shows the stored four-decimal conversion and prevents a zero deduct
       const menu = await see(page,2);
       assert.equal(await menu.getAttribute('data-deduction-status'),'recipe');
       await menu.click();
+      await expandDeduction(dialog);
       await dialog.locator('[data-deduction-comparison] summary').click();
       const unchanged = dialog.locator('[data-deduction-diff=unchanged]');
       assert.match(await unchanged.innerText(),/0\.0643 Chai/);
@@ -283,6 +291,8 @@ test('FIX-03 shows the stored four-decimal conversion and prevents a zero deduct
       await (await see(page,2)).click();
       await dialog.locator('[data-line="1"] input[type=checkbox]').check();
       await dialog.getByText(text.quantityRange,{ exact:true }).scrollIntoViewIfNeeded();
+      assert.equal(await deductionToggle(dialog).getAttribute('aria-expanded'), 'false', 'quantity warning visible in the collapsed card');
+      await expandDeduction(dialog);
       assert.ok(await dialog.getByRole('button',{ name:text.saveConnection }).isDisabled());
       assert.deepEqual(await page.evaluate(() => window.sent),[]);
       await shot(page,`fix03-${lang}-zero-blocked`);
@@ -314,6 +324,13 @@ for (const width of [320, 390, 1280]) {
         assert.ok(!(await row.innerText()).includes(text.recipeDifference));
         await shot(page,`${prefix}-list`); await row.click();
         await box.getByText(text.recipeDifference, { exact: true }).waitFor();
+        const toggle = deductionToggle(d);
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        assert.equal(await box.getByText(text.executionOff, { exact: true }).isVisible(), true);
+        assert.equal(await d.locator('[data-selection-count]').innerText(), '1/2');
+        assert.equal(await d.getByRole('button',{ name:text.saveConnection, exact:true }).count(), 0);
+        await toggle.focus();
+        await page.keyboard.press('Enter');
         const saveConnection = d.getByRole('button',{ name:text.saveConnection, exact:true });
         const confirmChange = d.getByRole('checkbox',{ name:text.confirmChange });
         await confirmChange.waitFor();
@@ -343,6 +360,10 @@ for (const width of [320, 390, 1280]) {
         await saveConnection.scrollIntoViewIfNeeded();
         await shot(page,`${prefix}-before-save`);
         await confirmChange.check();
+        await toggle.press('Space');
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        await toggle.press('Enter');
+        assert.equal(await confirmChange.isChecked(), true, 'reopening keeps explicit confirmation for the same selection');
         const lost = lang === 'ko' && width === 390;
         if (lost) await page.evaluate(() => { window.deductionMode = 'lost'; });
         await saveConnection.evaluate((button) => { button.click(); button.click(); });
@@ -378,6 +399,8 @@ for (const width of [320, 390, 1280]) {
           const withoutMigration = await open(f,{ width,lang,data });
           await (await see(withoutMigration,5)).click();
           await d.getByText(text.unavailable,{ exact:true }).waitFor();
+          assert.equal(await deductionToggle(d).getAttribute('aria-expanded'), 'false', 'permission or availability notice remains visible');
+          await expandDeduction(d);
           assert.equal(await saveConnection.isDisabled(),true);
           assert.deepEqual(await withoutMigration.evaluate(() => window.sent),[]);
         }
@@ -414,6 +437,7 @@ for (const width of [320, 390, 1280]) {
         assert.ok(await check.locator('..').evaluate((label) => label.getBoundingClientRect().height >= 44));
         const total = await d.locator('[data-total]').innerText();
         await check.uncheck(); assert.equal(await d.locator('[data-selection-count]').innerText(), '0/1');
+        await expandDeduction(d);
         assert.equal(await d.locator('[data-total]').innerText(), total, 'deduction selection does not affect cost');
         assert.equal(await d.getByRole('button', { name: text.saveConnection, exact: true }).isDisabled(), true);
         assert.equal(await d.getByRole('button', { name: t.save, exact: true }).isDisabled(), true, 'no cost edit');
@@ -441,9 +465,11 @@ for (const width of [320, 390, 1280]) {
         }
         await page.locator('[data-part=etc]').click(); await row(page, 7).click(); await status('direct');
         assert.equal(await d.locator('[data-add]').count(), 0, 'direct goods need no recipe');
+        await expandDeduction(d);
         await d.locator('[data-deduction-comparison] summary').click(); await shot(page, `${prefix}-bottle`); await close();
         await (await see(page, 3)).click(); await d.locator('li').filter({ hasText: 'Jack Daniel' }).getByRole('button', { name: t.open }).click();
         await status('direct'); await shot(page, `${prefix}-option-detail`);
+        await expandDeduction(d);
         await d.locator('[data-advanced-target]').click(); await page.locator('[data-advanced-back]').waitFor();
         assert.match(page.url(), /view=deduction&product=3&option=jack/);
         await page.locator('[data-focused-option=true]').getByText('Jack Daniel').waitFor();
@@ -682,7 +708,7 @@ for (const [lang, width] of [['ko', 390], ['vi', 320], ['ko', 1280]]) test(`no a
     const close = () => d.getByRole('button', { name: t.close, exact: true }).click(), box = d.locator('[data-none=open]'), confirmButton = box.getByRole('button', { name: t.confirm, exact: true });
     // The option.
     await (await see(page, 3)).click(); assert.ok((await d.innerText()).includes(t.reason.option_unconfirmed)); await d.locator('li').filter({ hasText: 'Jim Beam' }).getByRole('button').click();
-    await box.getByText(t.confirmNone.option.title).click(); assert.equal(await d.locator('[data-total]').innerText(), '-', 'not known yet, not 0'); assert.equal(await confirmButton.isDisabled(), true);
+    await box.getByText(t.confirmNone.option.title).click(); assert.equal(await d.locator('[data-total]').innerText(), '—', 'not known yet, not 0'); assert.equal(await confirmButton.isDisabled(), true);
     await box.getByRole('checkbox').check(); assert.equal(await confirmButton.isDisabled(), true, 'a reason is required'); await box.getByRole('textbox').fill('Kitchen check'); await box.getByRole('checkbox').check(); await box.scrollIntoViewIfNeeded(); await shot(page, `${name}-1-option-open`); assert.equal(await badge.evaluate(n => getComputedStyle(n).borderTopWidth), '0px', 'the badge keeps its own style');
     await confirmButton.evaluate(n => { n.click(); n.click(); }); await d.getByText(t.confirmNone.option.done).waitFor(); const sent = await page.evaluate(() => window.sent); assert.equal(sent.length, 1); assert.deepEqual([sent[0].body.reason, sent[0].body.confirmed, sent[0].body.optionId], ['Kitchen check', true, 'jim']);
     assert.equal(await badge.innerText(), t.noExtraCost); assert.equal(await d.locator('[data-total]').innerText(), '0₫'); assert.ok((await d.locator('[data-none=confirmed]').innerText()).includes('Kitchen check')); await shot(page, `${name}-2-option-confirmed`);
@@ -751,7 +777,7 @@ test('the part of the signed-in person, every menu listed once, ingredients of t
     const inside = await page.evaluate(() => [document.activeElement, document.querySelector('dialog footer button')].map(n => { const b = n.getBoundingClientRect(); return b.top >= 0 && b.bottom <= 444 && b.height > 0; })); assert.deepEqual(inside, [true, true], 'the amount and the save button stay above the keyboard'); await shot(page, 'p1ui-ko-390-2-keyboard');
     await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); }); assert.equal(await d.evaluate(n => n.getBoundingClientRect().height), 844);
     // Advanced management asks before an unsaved recipe is lost.
-    await page.evaluate(() => { window.confirmAnswer = false; }); await d.locator('[data-advanced-target]').click(); assert.equal(await d.count(), 1);
+    await page.evaluate(() => { window.confirmAnswer = false; }); await expandDeduction(d); await d.locator('[data-advanced-target]').click(); assert.equal(await d.count(), 1);
     assert.deepEqual(await page.evaluate(() => [window.gets, window.sent.length]), [['/api/admin/pos/menu-costs/core'], 0]);
   } finally { await f.close(); }
 });
@@ -797,7 +823,8 @@ for (const [lang, width] of [['ko', 320], ['ko', 390], ['ko', 1280], ['vi', 320]
   const f = await fixture(), t = menuCostText[lang], name = `fix05-${lang}-${width}`, stock = stockItems();
   try {
     const page = await open(f, { lang, width, data: { ...DATA, mappings: [], inventory: [...stock, item(7, '비활성', 'Ngừng', 'Kg', 1000, { isActive: false, part: 'kitchen', category: '채소', categoryVi: 'Rau củ' }), item(8, '분류 없음', 'Không loại', 'Kg', 1000, { category: null, categoryVi: '' })] } }); await (await see(page, 5)).click(); const d = page.getByRole('dialog');
-    const header = await d.locator('header').evaluate(n => ({ height: n.getBoundingClientRect().height, color: getComputedStyle(n).backgroundColor })); assert.ok(header.height <= 64, String(header.height)); assert.equal(header.color, 'rgb(32, 38, 49)');
+    const header = await d.locator('header').evaluate(n => ({ height: n.getBoundingClientRect().height, color: getComputedStyle(n).backgroundColor })); assert.ok(header.height <= 65, String(header.height)); assert.equal(header.color, 'rgb(20, 28, 41)');
+    assert.equal(await d.locator('header [data-category-color="A"]').evaluate(n => getComputedStyle(n).backgroundColor), 'rgb(252, 231, 193)');
     const x = await d.getByRole('button', { name: t.close, exact: true }).boundingBox(); assert.ok(x.width >= 44 && x.height >= 44); assert.equal(await d.locator('header').innerText().then(v => v.replace(/\s+/g, ' ')), `A2 ${lang === 'ko' ? '고르곤졸라' : 'Gorgonzola'} (L) ${t.status.none} ${t.perUnit}`);
     const top = s => d.locator(s).first().evaluate(n => n.getBoundingClientRect().top), tops = []; for (const s of ['.sectionHead', '[data-item-part]', '[data-item-category]', '[data-add] input', '[data-item]']) tops.push(await top(s)); assert.deepEqual(tops, tops.toSorted((a, b) => a - b)); assert.ok(tops[4] < 320, 'the list starts in the upper half');
     const items = () => d.locator('[data-item]').evaluateAll(n => n.map(x => Number(x.dataset.item))), counts = () => d.locator('[data-item-category]').evaluateAll(n => n.map(x => Number(x.querySelector('b').innerText))), scope = () => d.locator('[data-scope]').innerText(), pressed = () => d.locator('[data-item-category][aria-pressed=true]').getAttribute('data-item-category');
@@ -811,7 +838,7 @@ for (const [lang, width] of [['ko', 320], ['ko', 390], ['ko', 1280], ['vi', 320]
     await d.locator('[data-item-part=kitchen]').click(); assert.equal((await items()).length, 20); assert.ok((await d.locator('[data-more]').innerText()).includes('273')); while (await d.locator('[data-more]').count()) await d.locator('[data-more]').click(); assert.deepEqual(await items(), stock.filter(i => i.part === 'kitchen').map(i => i.id));
     await d.locator('[data-item-category="조미료"]').click(); assert.equal((await items()).length, 20, 'another choice starts at the top'); await d.locator('[data-more]').click(); assert.equal((await items()).length, 40);
     // Search: in a category only there, otherwise in every part.
-    const find = d.getByRole('searchbox'); await find.fill('1'); const inside = await items(); assert.ok(inside.length > 1 && inside.every(id => stock.find(i => i.id === id).category === '조미료')); assert.ok((await find.getAttribute('placeholder')).includes(lang === 'ko' ? '조미료' : 'Gia vị'));
+    const find = d.getByRole('searchbox'); await find.fill('1'); const inside = await items(); assert.ok(inside.length > 1 && inside.every(id => stock.find(i => i.id === id).category === '조미료')); assert.equal(await find.getAttribute('placeholder'), t.ingredientSearchPlaceholder); assert.ok((await scope()).includes(lang === 'ko' ? '조미료' : 'Gia vị'));
     await d.locator('[data-scope-reset]').click(); assert.equal(await find.inputValue(), '1'); assert.ok((await scope()).startsWith(t.everyPart)); await find.fill('whisky 2'); assert.ok((await items()).every(id => stock.find(i => i.id === id).part === 'bar')); assert.ok((await d.locator('[data-item]').first().innerText()).includes(t.parts.bar), 'which part it is in');
     const hall = stock.find(i => i.part === 'hall'); await find.fill(`#${hall.id}`); assert.deepEqual(await items(), [hall.id], 'the number still finds it'); await shot(page, `${name}-search`);
     await find.fill(''); await d.locator('[data-item-category="채소"]').click(); const cheap = stock.find(i => i.price === null); assert.ok((await d.locator(`[data-item="${cheap.id}"]`).innerText()).includes(t.issue.missing_price));
