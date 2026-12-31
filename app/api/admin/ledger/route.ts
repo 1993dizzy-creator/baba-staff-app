@@ -21,7 +21,7 @@ import { prepaymentApplicationDate } from "@/lib/ledger/supplier-prepayments";
 import { buildAccrualReport, type AccrualCloseSnapshot, type AccrualCorrectionRow } from "@/lib/ledger/accrual-report";
 import { aggregateEffectiveRevenue, calculateEffectiveReceipts } from "@/lib/ledger/effective-revenue";
 import { readRevenueReclassification } from "@/lib/ledger/effective-revenue-read";
-import { isPayrollAdvanceManualAction, manualExpenseCategoryNameForPartner } from "@/lib/ledger/manual-entry-policy";
+import { fixedSheetEntryProblem, isPayrollAdvanceManualAction, manualExpenseCategoryNameForPartner } from "@/lib/ledger/manual-entry-policy";
 
 import { analyzePayrollPaymentGroups } from "@/lib/ledger/payroll-payment-groups";
 import { createEntriesDiagnostics, type EntriesDiagnostics, type EntriesQueryGroup } from "@/lib/ledger/entries-diagnostics";
@@ -785,6 +785,24 @@ export async function POST(request: Request) {
       if (result?.status === "created") return ledgerJson({ ok: true, result }, 201);
       const status = result?.status ?? "pos_cash_guard_unavailable";
       return ledgerJson({ ok: false, code: status.toUpperCase() }, status === "forbidden" ? 403 : 409);
+    }
+    if (/^sheet-entry:/i.test(sourceKey) && (body.type === "income" || body.type === "transfer")) {
+      // The RPC accepts any active account and income category; a fixed sheet entry only real money and separate income.
+      const occurredAt = typeof body.occurredAt === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(body.occurredAt) ? Date.parse(body.occurredAt) : NaN;
+      if (!Number.isFinite(occurredAt)) return ledgerJson({ ok: false, code: "INVALID_DATE" }, 400);
+      const [accounts, categories] = await Promise.all([
+        supabaseServer.from("ledger_fund_accounts").select("id,type,is_active,is_business_fund"),
+        supabaseServer.from("ledger_categories").select("id,name,kind").eq("kind", "income").eq("is_active", true),
+      ]);
+      if (accounts.error || categories.error) throw accounts.error ?? categories.error;
+      const problem = fixedSheetEntryProblem({
+        sourceKey: String(body.sourceKey), type: body.type, occurredAt: String(body.occurredAt), businessDate: getBusinessDate(new Date(occurredAt)),
+        recognitionMonth: (body.recognitionMonth ?? null) as string | null, amount: body.amount as number,
+        categoryId: (body.categoryId ?? null) as number | null, partyId: (body.partyId ?? null) as number | null,
+        businessPartnerId: (body.businessPartnerId ?? null) as number | null, fromAccountId: (body.fromAccountId ?? null) as number | null,
+        toAccountId: (body.toAccountId ?? null) as number | null, memo: "", reason: "",
+      }, accounts.data ?? [], categories.data ?? []);
+      if (problem) return ledgerJson({ ok: false, code: problem }, 400);
     }
     let categoryId = body.categoryId || null;
     let partyId = body.partyId || null;

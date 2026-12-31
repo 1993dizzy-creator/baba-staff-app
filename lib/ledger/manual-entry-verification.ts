@@ -17,7 +17,7 @@ export type FixedManualEntry = {
 // Use immutable source IDs. Row numbers, amount and edited contents are not identities.
 export function fixedManualKeyMatches(entry: FixedManualEntry) {
   const key = entry.sourceKey;
-  if (entry.type === "expense") {
+  if (entry.type === "expense" || entry.type === "income" || entry.type === "transfer") {
     const sheet = /^sheet-entry:[\w-]+:[\w-]+:(\d{4}-\d{2}-\d{2}):[\w-]+$/.exec(key);
     return sheet?.[1] === entry.businessDate;
   }
@@ -52,6 +52,9 @@ export function manualEntryMatches(entry: FixedManualEntry, status: ManualEntryS
   const expected = new Map<number, number>();
   if (entry.fromAccountId !== null) expected.set(entry.fromAccountId, -entry.amount);
   if (entry.toAccountId !== null) expected.set(entry.toAccountId, entry.amount);
+  // Separate income is one receipt. A transfer is two different accounts, so its rows net to zero.
+  if (entry.type === "income" && (entry.fromAccountId !== null || expected.size !== 1)) return false;
+  if (entry.type === "transfer" && expected.size !== 2) return false;
   return tx.movements.length === expected.size && new Set(tx.movements.map(row => row.fund_account_id)).size === expected.size
     && tx.movements.every(row => expected.get(row.fund_account_id) === Number(row.amount));
 }

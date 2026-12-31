@@ -70,6 +70,8 @@ import {
   payrollAdvanceDefaultMemo,
   isSupplierPrepaymentManualAction,
   SUPPLIER_PREPAYMENT_MANUAL_ACTION,
+  fixedSheetEntryProblem,
+  type FixedSheetEntryProblem,
 } from "@/lib/ledger/manual-entry-policy";
 import styles from "./entries.module.css";
 import InventoryPurchaseCaseSummary from "@/components/ledger/InventoryPurchaseCaseSummary";
@@ -2498,6 +2500,18 @@ function renderFixedManualReview(entry: FixedManualEntry, data: LedgerData, vi: 
   </dl>;
 }
 
+function fixedSheetEntryMessage(problem: FixedSheetEntryProblem, vi: boolean) {
+  switch (problem) {
+    case "INVALID_SOURCE_KEY": return vi ? "Mã nguồn không khớp ngày kinh doanh." : "고정 키 형식과 영업일을 확인하세요.";
+    case "INVALID_AMOUNT": return vi ? "Số tiền phải là số nguyên dương hợp lệ." : "금액은 안전한 범위의 양의 정수여야 합니다.";
+    case "INVALID_ACCOUNTS": return vi ? "Chỉ dùng tài khoản tiền thật đang hoạt động; chuyển tiền cần hai tài khoản khác nhau."
+      : "사용 중인 실자금 계좌만 선택할 수 있고, 이체는 서로 다른 두 계좌여야 합니다.";
+    case "INVALID_CATEGORY": return vi ? "Mã nguồn cố định chỉ dùng cho danh mục 영업수입." : "고정 키 수입은 영업수입 분류만 등록할 수 있습니다.";
+    case "INVALID_RECOGNITION_MONTH": return vi ? "Tháng đang xem khác tháng của ngày kinh doanh. Hãy mở đúng tháng." : "조회 중인 월이 영업일의 달과 다릅니다. 해당 월에서 등록하세요.";
+    case "INVALID_PROFIT_FIELDS": return vi ? "Không được có danh mục, đối tác hoặc tháng ghi nhận không phù hợp." : "이 유형에 쓸 수 없는 분류·거래처·귀속월이 있습니다.";
+  }
+}
+
 function ManualEntrySheet({
   lang,
   data,
@@ -2615,6 +2629,7 @@ function ManualEntrySheet({
   const [status, setStatus] = useState<ManualEntryStatus | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
   const fixedEligible = type === "expense" && !payrollAdvance && !supplierPrepayment
+    || type === "income" && incomeMode === "general" || type === "transfer"
     || type === "balance_adjustment" && adjustmentType === "general";
   const fixed = fixedEligible && Boolean(sourceKey.trim());
   const submitInFlightRef = useRef(false);
@@ -2741,6 +2756,10 @@ function ManualEntrySheet({
           || (type === "expense" && (!manualBody.categoryId || (selectedPartner && !manualBody.partyId)))
           || (type === "balance_adjustment" && !reason.trim()))
           throw new Error(vi ? "Kiểm tra tài khoản, danh mục, đối tác và lý do." : "계좌·분류·거래처·사유를 확인하세요.");
+        if (fixedRequest.type === "income" || fixedRequest.type === "transfer") {
+          const problem = fixedSheetEntryProblem(fixedRequest, data.accounts, data.categories);
+          if (problem) throw new Error(fixedSheetEntryMessage(problem, vi));
+        }
         if (fixedRequest.type === "balance_adjustment" && (fixedRequest.amount > 1000
           || accounts.find(account => account.code === "store_cash" && account.type === "cash")?.id
             !== (fixedRequest.fromAccountId ?? fixedRequest.toAccountId))) {
@@ -3184,9 +3203,13 @@ function ManualEntrySheet({
                 setSourceKey(event.target.value);
               }} />}
           </BarField> : null}
-          {fixed && !pending ? <p className={styles.manualNotice}>{type === "expense"
-            ? "sheet-entry:<file>:<tab>:YYYY-MM-DD:<stable-id>"
-            : "pos-balance:YYYY-MM-DD:<store-cash-id>:daily-close"}
+          {fixed && !pending ? <p className={styles.manualNotice}>{type === "balance_adjustment"
+            ? "pos-balance:YYYY-MM-DD:<store-cash-id>:daily-close"
+            : "sheet-entry:<file>:<tab>:YYYY-MM-DD:<stable-id>"}
+            {type === "income" ? <><br />{vi ? "Chỉ ghi khoản thu riêng chưa có trong doanh thu POS. Danh mục phải là 영업수입, tháng ghi nhận theo ngày kinh doanh."
+              : "POS에 없는 별도 수납만 등록하세요. 분류는 영업수입, 귀속월은 영업일의 달이어야 합니다."}</> : null}
+            {type === "transfer" ? <><br />{vi ? "Ghi việc chuyển tiền đã thực hiện giữa hai tài khoản thật. Không chuyển tiền và không ảnh hưởng lãi lỗ."
+              : "이미 이루어진 실자금 계좌 간 이체를 기록합니다. 실제 송금은 하지 않으며 손익에 영향이 없습니다."}</> : null}
             <br />{vi ? "Dùng mã gốc cố định. Giữ nguyên mã khi dòng di chuyển hoặc số tiền thay đổi. Nếu không rõ giờ, để trống để ghi lúc 12:00:00."
               : "원천의 고정 식별자를 사용하세요. 행이 이동하거나 금액이 바뀌어도 같은 키를 유지하세요. 시각이 미상이면 비워 두면 12:00:00으로 기록됩니다."}
             <br />{vi ? "Khi đổi tab hoặc phiên đối soát, hãy kiểm tra ghi chú đối soát riêng. Giao dịch chưa rõ kết quả chỉ được tra cứu."

@@ -1,3 +1,5 @@
+import { fixedManualKeyMatches, type FixedManualEntry } from "./manual-entry-verification.ts";
+
 export const MANUAL_EXPENSE_CATEGORY_NAMES = [
   "직원 식대",
   "전기료",
@@ -249,4 +251,34 @@ export function manualExpenseSpecialActionLabel(action: (typeof MANUAL_EXPENSE_S
 
 export function payrollAdvanceDefaultMemo(employeeName: string) {
   return `${employeeName.trim()} 급여 가불`;
+}
+
+// The only income a fixed sheet entry may book: money received apart from the POS sales.
+export const FIXED_SHEET_INCOME_CATEGORY_NAME = "영업수입";
+const REAL_FUND_ACCOUNT_TYPES = new Set(["cash", "bank", "personal_custody"]);
+
+export type FixedSheetEntryProblem = "INVALID_SOURCE_KEY" | "INVALID_AMOUNT" | "INVALID_ACCOUNTS" | "INVALID_CATEGORY"
+  | "INVALID_RECOGNITION_MONTH" | "INVALID_PROFIT_FIELDS";
+
+// Fixed sheet-entry income and transfers, checked by the form before the review and by the API before the write.
+// Card clearing is not real money, and a transfer has no category, party or recognition month.
+export function fixedSheetEntryProblem(
+  entry: FixedManualEntry,
+  accounts: readonly { id: number; type: string; is_active: boolean; is_business_fund: boolean }[],
+  categories: readonly { id: number; name: string; kind: string }[],
+): FixedSheetEntryProblem | null {
+  if (entry.sourceKey.length > 240 || !fixedManualKeyMatches(entry)) return "INVALID_SOURCE_KEY";
+  if (!Number.isSafeInteger(entry.amount) || entry.amount <= 0) return "INVALID_AMOUNT";
+  const real = (id: number | null) => accounts.some(account => account.id === id && account.is_active
+    && account.is_business_fund && REAL_FUND_ACCOUNT_TYPES.has(account.type));
+  if (entry.partyId !== null || entry.businessPartnerId !== null) return "INVALID_PROFIT_FIELDS";
+  if (entry.type === "transfer") {
+    if (entry.categoryId !== null || entry.recognitionMonth !== null) return "INVALID_PROFIT_FIELDS";
+    return entry.fromAccountId !== entry.toAccountId && real(entry.fromAccountId) && real(entry.toAccountId) ? null : "INVALID_ACCOUNTS";
+  }
+  if (entry.type !== "income") return "INVALID_PROFIT_FIELDS";
+  if (entry.fromAccountId !== null || !real(entry.toAccountId)) return "INVALID_ACCOUNTS";
+  if (!categories.some(row => row.id === entry.categoryId && row.kind === "income" && row.name === FIXED_SHEET_INCOME_CATEGORY_NAME))
+    return "INVALID_CATEGORY";
+  return entry.recognitionMonth === `${entry.businessDate.slice(0, 7)}-01` ? null : "INVALID_RECOGNITION_MONTH";
 }
