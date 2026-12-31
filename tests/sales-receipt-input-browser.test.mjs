@@ -5,16 +5,17 @@ import test from 'node:test';
 import {readFileSync,existsSync,mkdirSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createRequire} from 'node:module';
+import {resolveManualReceiptTime} from '../lib/sales/custom-receipt-line.ts';
 const tools=resolve(process.env.RECEIPT_QA_TOOLS ?? '.local/baba-pos-vat-01/browser-tools/node_modules');
 const require=createRequire(import.meta.url);
-const output=resolve('.local/baba-pos-vat-01/browser');
+const output=resolve(process.env.RECEIPT_QA_OUT ?? '.local/baba-pos-vat-01/browser');
 test('receipt editing and creation: quantity guards and grouped money on desktop/mobile', {skip:!existsSync(tools+'/playwright'),timeout:120000},async()=>{
  const {build}=require(tools+'/esbuild');const {chromium}=require(tools+'/playwright');mkdirSync(output,{recursive:true});
  const entry=`import React from 'react'; import {createRoot} from 'react-dom/client';
  import {ReceiptEditPanel,ManualReceiptCreateModal,PendingPaymentStatusForm} from './app/(protected)/admin/sales/receipts/page';
  const root=createRoot(document.getElementById('root'));const text=new Proxy({},{get:(_,k)=>String(k)});
- const receipt={id:1,refId:'r1',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
-  calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0};
+ const receipt={id:1,refId:'r1',refDate:'2026-12-01T13:00:00Z',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
+  calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0,noteRevision:0};
  const line={id:10,refDetailId:'line',itemName:'Fixture Beer',quantity:1,unitPrice:100000,amount:100000,finalAmount:100000,discountAmount:0,taxRate:8,isOption:false,refDetailType:1};
  window.mount=(mode)=>{window.saved=null;root.render(mode==='manual'?<ManualReceiptCreateModal key={mode} businessDate='2026-12-01' text={text} editText={text} isSaving={false} saveError='' onClose={()=>{}} onSubmit={v=>window.saved=v}/>:
  mode==='pending'?<PendingPaymentStatusForm key={mode} text={text} receipt={receipt} isSaving={false} onClose={()=>{}} onSubmit={v=>window.saved=v}/>:
@@ -27,6 +28,7 @@ test('receipt editing and creation: quantity guards and grouped money on desktop
   'next/navigation':"export const usePathname=()=>'/';export const useRouter=()=>({});export const useSearchParams=()=>new URLSearchParams();",
   '@/components/Container':"export default function C({children}){return children}",
   '@/components/SubNav':"export default function N(){return null}",
+  '@/components/LoadingState':"export default function LoadingState(){return null}",
  };
  const bundled=await build({stdin:{contents:entry,resolveDir:process.cwd(),loader:'tsx'},bundle:true,write:false,format:'iife',jsx:'automatic',define:{'process.env.NODE_ENV':'"test"'},plugins:[{name:'fixture',setup(b){
   b.onResolve({filter:/.*/},args=>Object.hasOwn(stubs,args.path)?{path:args.path,namespace:'fixture'}:undefined);
@@ -40,6 +42,10 @@ test('receipt editing and creation: quantity guards and grouped money on desktop
    const url=new URL(route.request().url());
    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<div id="root"></div><script src="/bundle.js"></script>'});
    if(url.pathname==='/bundle.js')return route.fulfill({contentType:'text/javascript',body:bundled.outputFiles[0].text});
+   if(url.pathname==='/api/admin/sales/receipts' && url.searchParams.get('view')==='vat-preview'){
+    const refDate=resolveManualReceiptTime(url.searchParams.get('saleTime'),url.searchParams.get('businessDate'),3);
+    return route.fulfill({json:{ok:Boolean(refDate),refDate,rates:{1:8}}});
+   }
    if(url.pathname==='/api/pos/products')return route.fulfill({json:{ok:true,products:[{id:1,itemName:'Fixture Beer',unitPrice:100000,taxRate:8,optionGroups:[]}]}});
    return route.abort();
   });

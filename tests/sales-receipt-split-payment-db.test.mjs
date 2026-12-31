@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {loadTs,nextMock} from './helpers/sales-auth-harness.mjs';
 import {readFileSync} from 'node:fs';
 import {PGlite} from '@electric-sql/pglite';
 const migration=readFileSync('supabase/migrations/20260928210713_add_sales_receipt_split_payment.sql','utf8');
@@ -46,4 +47,97 @@ test('edited menu VAT can differ from preserved original receipt VAT',async()=>{
   assert.equal(Number(row.calculated_final_amount),11517000);
   assert.equal(Number(row.final_amount),11517000);
  }finally{await db.close()}
+});
+test('note-only PATCH uses the real isolated RPC, preserves every amount and payment row, and serializes with edits',async()=>{
+ const db=await database();
+ try {
+  await db.exec('alter table pos_sales_receipts add column raw_json jsonb');
+  await db.exec(readFileSync('supabase/migrations/20261231175730_pos_sales_receipt_note_only.sql','utf8'));
+  await db.exec(`update pos_sales_receipts set source='cukcuk', tax_override_mode='apply', vat_amount=8019,
+    final_amount=173777,calculated_vat_amount=8021,calculated_final_amount=173021,final_amount_override=173777,
+    receive_amount=174000,return_amount=223,is_modified=true,inventory_deduction_reprocess_required=false where id=1;
+   update pos_sales_receipt_lines set tax_rate=8,tax_amount=8019,pre_tax_amount=156981 where id=1;
+   update pos_sales_receipt_payments set source='cukcuk',amount=90000,raw_json='{"nativeCash":true}' where receipt_id=1;
+   insert into pos_sales_receipt_payments(source,receipt_id,payment_type,payment_name,card_id,card_name,amount,raw_json)
+   values ('cukcuk',1,2,'Visa','card-native','Visa',83777,'{"nativeCard":true}');
+   create function reject_financial_touch() returns trigger language plpgsql as $$begin raise exception 'financial_write_attempted'; end$$;
+   create trigger reject_payment_touch before insert or update or delete on pos_sales_receipt_payments
+     for each row execute function reject_financial_touch();
+   create trigger reject_line_touch before insert or update or delete on pos_sales_receipt_lines
+     for each row execute function reject_financial_touch();
+   create trigger reject_financial_revision before update of revision,vat_amount,final_amount on pos_sales_receipts
+     for each row execute function reject_financial_touch();`);
+  const snapshot=async()=> (await db.query(`select to_jsonb(r) as header,
+    (select jsonb_agg(to_jsonb(l) order by l.id) from pos_sales_receipt_lines l where receipt_id=r.id) as lines,
+    (select jsonb_agg(to_jsonb(p) order by p.id) from pos_sales_receipt_payments p where receipt_id=r.id) as payments
+    from pos_sales_receipts r where r.id=1`)).rows[0];
+  const before=await snapshot();
+  const api=loadTs('app/api/admin/sales/receipts/[id]/route.ts',{
+   'next/server':nextMock,
+   '@/lib/auth/server-auth':{requireRole:async()=>({ok:true,actor:{id:1,username:'owner',role:'owner'}})},
+   '@/lib/supabase/server':{supabaseServer:{async rpc(name,args){
+    assert.equal(name,'admin_update_paid_sales_receipt_note_v1');
+    try {
+     const values=[args.p_receipt_id,args.p_expected_revision,args.p_expected_note_revision,args.p_request_id,args.p_actor_username,args.p_modification_note];
+     const query=await db.query('select public.admin_update_paid_sales_receipt_note_v1($1,$2,$3,$4,$5,$6) as result',values);
+     return {data:query.rows[0].result,error:null};
+    } catch(error){return {data:null,error};}
+   }}},
+  });
+  const patch=async(extra={})=>api.PATCH(new Request('http://isolated/receipts/1',{method:'PATCH',body:JSON.stringify({
+   editIntent:'note',note:'historical note',expectedRevision:0,expectedNoteRevision:0,requestId,...extra,
+  })}),{params:Promise.resolve({id:'1'})});
+  const response=await patch();assert.equal(response.status,200,await response.clone().text());
+  const saved=(await response.json()).receipt;
+  assert.equal(saved.noteRevision,1);
+  assert.equal(saved.revision,0);
+  assert.equal(saved.vatAmount,8019);
+  assert.equal(saved.calculatedVatAmount,8021);
+  assert.equal(saved.finalAmountOverride,173777);
+  assert.deepEqual(await snapshot(),before);
+  assert.equal((await patch()).status,200);
+  assert.equal((await patch({note:'different request content'})).status,409);
+  const secondId='22222222-2222-4222-8222-222222222222';
+  assert.equal((await patch({requestId:secondId})).status,409);
+  assert.equal((await db.query('select count(*)::int as n from pos_sales_receipt_modifications')).rows[0].n,1);
+  await assert.rejects(db.query(`select public.admin_update_paid_sales_receipt_checked_v1(
+    1,0,0,$1,'owner','older financial edit','apply',null,'other',100000,$2,null,'{}')`,[secondId,JSON.stringify(line())]),/receipt_revision_conflict/);
+  assert.deepEqual(await snapshot(),before);
+  await db.exec('drop trigger reject_payment_touch on pos_sales_receipt_payments; drop trigger reject_line_touch on pos_sales_receipt_lines; drop trigger reject_financial_revision on pos_sales_receipts;');
+  const financial=await db.query(`select public.admin_update_paid_sales_receipt_checked_v1(
+    1,0,1,$1,'owner','historical note','apply',null,'split',165000,$2,100000,'{}') as result`,[secondId,JSON.stringify(line())]);
+  assert.equal(financial.rows[0].result.revision,1);
+  assert.equal(financial.rows[0].result.noteRevision,0);
+  assert.deepEqual((await payments(db)).map(payment=>Number(payment.amount)),[100000,65000]);
+  assert.equal((await patch({requestId:'33333333-3333-4333-8333-333333333333',expectedNoteRevision:1})).status,409);
+  await db.exec('set role authenticated;');
+  await assert.rejects(db.query("select public.admin_update_paid_sales_receipt_note_v1(1,1,1,$1,'owner','denied')",[secondId]),/permission denied/);
+  await db.exec('reset role;');
+ } finally {await db.close();}
+});
+
+test('checked financial RPC reapplies verified VAT to excluded catalog and option rows, preserving the original tax snapshot',async()=>{
+ const db=await database();
+ try {
+  await db.exec(readFileSync('supabase/migrations/20261231175730_pos_sales_receipt_note_only.sql','utf8'));
+  await db.exec(`update pos_sales_receipts set tax_override_mode='exclude_all' where id=1;
+    update pos_sales_receipt_lines set tax_rate=10,ref_detail_id='parent' where id=1;
+    insert into pos_sales_receipt_lines(id,receipt_id,ref_detail_id,parent_ref_detail_id,sort_order,item_name,quantity,
+      unit_price,amount,final_amount,tax_rate,tax_amount,is_option,is_excluded,ref_detail_type,mapping_status)
+    values (2,1,'addition','parent',2,'Extra',1,5000,5000,5000,10,0,true,false,2,'option');`);
+  const parent={...line(165000,10)[0],ref_detail_id:'parent'};
+  const option={...line(5000,10)[0],id:2,sort_order:2,ref_detail_id:'addition',parent_ref_detail_id:'parent',
+    ref_detail_type:2,is_option:true,mapping_status:'option'};
+  const saved=(await db.query(`select public.admin_update_paid_sales_receipt_checked_v1(
+    1,0,0,$1,'owner',null,'apply',null,'other',0,$2,null,'{}') as result`,[requestId,JSON.stringify([parent,option])])).rows[0].result;
+  const after=await receipt(db);
+  assert.equal(saved.calculatedVatAmount,17000);
+  assert.equal(Number(after.calculated_vat_amount),17000);
+  assert.equal(Number(after.final_amount),187000);
+  assert.equal(Number((await payments(db))[0].amount),187000);
+  assert.deepEqual((await db.query('select tax_rate,tax_amount from pos_sales_receipt_lines where receipt_id=1 order by sort_order')).rows
+    .map(row=>[Number(row.tax_rate),Number(row.tax_amount)]),[[10,16500],[10,500]]);
+  const original=(await db.query('select original_tax_summary from pos_sales_receipts where id=1')).rows[0].original_tax_summary;
+  assert.equal(original.totalTaxAmount,0);
+ } finally {await db.close();}
 });

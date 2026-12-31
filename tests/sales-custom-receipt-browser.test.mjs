@@ -4,10 +4,11 @@ import test from 'node:test';
 import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createRequire } from 'node:module';
+import { resolveManualReceiptTime } from '../lib/sales/custom-receipt-line.ts';
 
 const require = createRequire(import.meta.url);
 const tools = resolve(process.env.RECEIPT_QA_TOOLS ?? '.local/baba-receipt-custom-02/browser-tools/node_modules');
-const output = resolve('.local/baba-receipt-custom-ui-01');
+const output = resolve(process.env.RECEIPT_QA_OUT ?? '.local/baba-receipt-custom-ui-01');
 
 test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history', {
   skip: !existsSync(tools + '/playwright'), timeout: 120000,
@@ -16,20 +17,28 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
   const { chromium } = require(tools + '/playwright');
   mkdirSync(output, { recursive: true });
   const entry = `import React from 'react'; import {createRoot} from 'react-dom/client';
-    import {ReceiptEditPanel,ManualReceiptCreateModal} from './app/(protected)/admin/sales/receipts/page';
+    import {ReceiptEditPanel,ManualReceiptCreateModal,ReceiptVatBreakdown} from './app/(protected)/admin/sales/receipts/page';
     import {salesText,commonText} from './lib/text';
     const root=createRoot(document.getElementById('root'));
-    const receipt={id:1,refId:'r1',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
-      calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0};
+    const receipt={id:1,refId:'r1',refDate:'2026-12-02T13:00:00Z',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
+      calculatedFinalAmount:108000,finalAmountOverride:null,receiveAmount:108000,revision:0,noteRevision:0};
     const line={id:10,refDetailId:'line',itemName:'Fixture Beer',quantity:1,unitPrice:100000,amount:100000,
       finalAmount:100000,discountAmount:0,taxRate:8,isOption:false,refDetailType:1};
-    window.mount=(mode,lang)=>{window.language=lang;window.saved=null;const key=mode+lang;
+    window.mount=(mode,lang,day='2026-12-02')=>{window.language=lang;window.saved=null;const key=mode+lang+day;
       const common={...salesText[lang].common,...commonText[lang],other:commonText[lang].etc};
       const text={...common,...salesText[lang].receipts};const editText={...common,...salesText[lang].receiptsEdit};
       window.labels={...text,...editText};
-      root.render(mode==='create'?<ManualReceiptCreateModal key={key} businessDate='2026-12-02' text={text} editText={editText}
+      if(mode==='vat'){
+        root.render(<div key={key}><ReceiptVatBreakdown text={text} native
+          summary={{basis:'adjusted',totalTaxAmount:10000,taxByRate:[{taxRate:10,taxAmount:10000,lineCount:1}]}}/>
+          <ReceiptVatBreakdown text={text} native summary={{basis:'original',totalTaxAmount:8009,unallocatedTaxAmount:9,
+            taxByRate:[{taxRate:8,taxAmount:8000,lineCount:1}]}}/></div>);
+        return;
+      }
+      root.render(mode==='create'?<ManualReceiptCreateModal key={key} businessDate={day} text={text} editText={editText}
         isSaving={false} saveError='' onClose={()=>{}} onSubmit={value=>window.saved=value}/>:
-        <ReceiptEditPanel key={key} text={editText} receipt={receipt} lines={[line]} payments={[]} taxSavingAmount={0}
+        <ReceiptEditPanel key={key} text={editText} receipt={mode==='legacy'?{...receipt,taxOverrideMode:'exclude_all',vatAmount:0,finalAmount:100003}:receipt}
+          lines={[mode==='legacy'?{...line,taxRate:null,receiptVatUnverified:true}:line]} payments={[]} taxSavingAmount={0}
           amountDifferenceAmount={0} initialEditing={true} isSaving={false} errorMessage='' isPosChecking={false}
           posCheckError='' hasOptionLines={false} onSave={value=>window.saved=value} onRequestEdit={async()=>null}
           onResolvePendingPayment={()=>{}}/>);};window.mount('edit','ko');`;
@@ -43,6 +52,7 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
     'next/navigation': "export const usePathname=()=>'/';export const useRouter=()=>({});export const useSearchParams=()=>new URLSearchParams();",
     '@/components/Container': 'export default function C({children}){return children}',
     '@/components/SubNav': 'export default function N(){return null}',
+    '@/components/LoadingState': 'export default function LoadingState(){return null}',
   };
   const bundle = await build({ stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true,
     write: false, format: 'iife', jsx: 'automatic', define: { 'process.env.NODE_ENV': '"test"' },
@@ -70,6 +80,10 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
         const url = new URL(route.request().url());
         if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div><script src="/bundle.js"></script>' });
         if (url.pathname === '/bundle.js') return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+        if (url.pathname === '/api/admin/sales/receipts' && url.searchParams.get('view') === 'vat-preview') {
+          const refDate = resolveManualReceiptTime(url.searchParams.get('saleTime'), url.searchParams.get('businessDate'), 3);
+          return route.fulfill({ json: { ok: Boolean(refDate), refDate, rates: { 1: 8 } } });
+        }
         if (url.pathname.endsWith('/custom-items')) {
           const q = url.searchParams.get('q');
           requests.push(['history', q]);
@@ -109,6 +123,27 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
       try {
         await page.goto('http://localhost/');
         await page.evaluate(({ mode, lang }) => window.mount(mode, lang), { mode, lang });
+        if (mode === 'edit') {
+          await page.evaluate(lang => window.mount('legacy', lang), lang);
+          const labels = await page.evaluate(() => ({save:window.labels.save, apply:window.labels.vatApply}));
+          await page.locator('textarea').fill('legacy memo');
+          await page.getByRole('button',{name:labels.save,exact:true}).click();
+          assert.equal((await page.evaluate(()=>window.saved)).taxOverrideMode,'exclude_all');
+          assert.equal((await page.evaluate(()=>window.saved)).noteOnly,true);
+          await page.getByRole('button',{name:labels.apply,exact:true}).click();
+          assert.equal(await page.getByRole('button',{name:labels.save,exact:true}).isDisabled(),true);
+          await page.evaluate(lang => window.mount('vat',lang),lang);
+          await page.locator('strong').filter({hasText:/^9[^0-9]*$/}).waitFor();
+          const taxAmounts=await page.locator('strong').allTextContents();
+          assert.deepEqual(taxAmounts.map(amount=>amount.replace(/[^0-9]/g,'')),['10000','10000','8009','8000','9']);
+          await page.evaluate(lang => window.mount('edit',lang),lang);
+          await page.locator('textarea').fill('historical memo');
+          await page.getByRole('button', {name: await page.evaluate(() => window.labels.save), exact: true}).click();
+          const memo = await page.evaluate(() => window.saved);
+          assert.equal(memo.noteOnly, true);
+          assert.equal(memo.note, 'historical memo');
+          assert.equal(memo.expectedNoteRevision, 0);
+        }
         await page.waitForFunction(({ lang }) => window.language === lang, { lang });
         const labels = await page.evaluate(() => window.labels);
         const vi = lang === 'vi';
@@ -282,6 +317,26 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
         await category.selectOption('food');
         assert.equal(await add.isDisabled(), false, 'history failure does not block manual entry');
         assert.ok(requests.every(([, query]) => query?.trim().length >= 2));
+        if (mode === 'create') {
+          await page.evaluate(lang => window.mount('create', lang, '2026-12-31'), lang);
+          const saleTime = page.locator('input[type=time]');
+          await saleTime.fill('23:59');
+          await direct.click();
+          await name.fill('Midnight dish');
+          await price.fill('10000');
+          await category.selectOption('food');
+          await category.locator('option:checked').filter({ hasText: 'VAT 8%' }).waitFor({ state: 'attached' });
+          await add.click();
+          const midnightPreview = page.waitForResponse(res => new URL(res.url()).searchParams.get('saleTime') === '00:00');
+          await saleTime.fill('00:00');
+          await midnightPreview;
+          await submit.click();
+          const midnight = await page.evaluate(() => window.saved);
+          assert.equal(midnight.businessDate, '2026-12-31');
+          assert.equal(midnight.saleTime, '00:00');
+          assert.equal(midnight.lines[0].expectedTaxRate, 10);
+          assert.equal(midnight.cashReceivedAmount, 11000);
+        }
         assert.deepEqual(errors, []);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'no horizontal overflow');
         results.push({ width, lang, mode, passed: true, screenshots });

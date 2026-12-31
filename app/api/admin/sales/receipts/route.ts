@@ -1,4 +1,5 @@
-import { getCustomReceiptTaxRate } from "@/lib/sales/custom-receipt-line";
+import { getCustomReceiptTaxRate, receiptTaxPeriod, resolveManualReceiptTime } from "@/lib/sales/custom-receipt-line";
+import { CATALOG_VAT_MESSAGE, CATALOG_VAT_REQUIRED, HISTORICAL_VAT_MESSAGE, HISTORICAL_VAT_REQUIRED, loadReceiptCatalogVat, receiptOptionVatKey } from "@/lib/sales/receipt-catalog-vat";
 import { MAX_VND_RECEIPT_AMOUNT } from "@/lib/sales/receipt-financials";
 import { isPositiveReceiptQuantity } from "@/lib/sales/receipt-quantity";
 import { requireRole } from "@/lib/auth/server-auth";
@@ -7,7 +8,6 @@ import {
   resolveAdminSalesBusinessDate,
   resolveAdminSalesCutoffHour,
 } from "@/lib/sales/admin-sales-business-time";
-import { addStoreDays } from "@/lib/store-settings/business-time-core";
 import { supabaseServer } from "@/lib/supabase/server";
 
 type ReceiptRow = {
@@ -66,6 +66,7 @@ type ManualLineInput = {
   unitPrice?: unknown;
   discountAmount?: unknown;
   taxRate?: unknown;
+  expectedTaxRate?: unknown;
   isOption?: unknown;
   refDetailType?: unknown;
   inventoryItemType?: unknown;
@@ -76,6 +77,7 @@ type ManualLineInput = {
 
 type ManualProductRow = {
   id: number;
+  source: string | null;
   pos_item_id: string | null;
   item_id: string | null;
   item_code: string | null;
@@ -112,7 +114,6 @@ type ResolvedManualLine = {
   isAdjustment: boolean;
 };
 
-const VIETNAM_TIMEZONE_OFFSET = "+07:00";
 const MANUAL_REF_NO_RETRY_COUNT = 5;
 
 function isValidBusinessDate(value: unknown): value is string {
@@ -125,43 +126,6 @@ function getManualRefNoPrefix(businessDate: string) {
 
 function getManualRefNo(prefix: string, sequence: number) {
   return `${prefix}${String(sequence).padStart(3, "0")}`;
-}
-
-function parseManualSaleTime(value: unknown, businessDate: string, cutoffHour: number) {
-  if (typeof value !== "string" || !value.trim()) return null;
-
-  const rawValue = value.trim();
-  const timeOnlyMatch = rawValue.match(/^(\d{2}):(\d{2})$/);
-  const localDateTimeMatch = rawValue.match(
-    /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::\d{2})?$/
-  );
-
-  if (!timeOnlyMatch && !localDateTimeMatch) return null;
-
-  const datePart = localDateTimeMatch?.[1] || businessDate;
-  const hour = Number(localDateTimeMatch?.[2] || timeOnlyMatch?.[1]);
-  const minute = Number(localDateTimeMatch?.[3] || timeOnlyMatch?.[2]);
-
-  if (
-    datePart !== businessDate ||
-    !Number.isInteger(hour) ||
-    !Number.isInteger(minute) ||
-    hour > 23 ||
-    minute > 59
-  ) {
-    return null;
-  }
-
-  const actualDate =
-    hour < cutoffHour ? addStoreDays(businessDate, 1) : businessDate;
-  const localDateTime = [
-    `${actualDate}T${String(hour).padStart(2, "0")}`,
-    `${String(minute).padStart(2, "0")}:00${VIETNAM_TIMEZONE_OFFSET}`,
-  ].join(":");
-  const date = new Date(localDateTime);
-  if (!Number.isFinite(date.getTime())) return null;
-
-  return date.toISOString();
 }
 
 function isUniqueViolation(
@@ -257,6 +221,27 @@ export async function GET(req: Request) {
 
   try {
     const { searchParams } = new URL(req.url);
+    if (searchParams.get("view") === "vat-preview") {
+      const day = searchParams.get("businessDate");
+      const ids = searchParams.getAll("productId").map(Number);
+      const options = searchParams.getAll("option").map(value => {
+        const separator = value.indexOf(":");
+        return { productId: Number(value.slice(0, separator)), additionId: separator < 0 ? "" : value.slice(separator + 1) };
+      });
+      if (!isValidBusinessDate(day) || ids.length > 100 || options.length > 100
+        || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
+        || options.some(option => !ids.includes(option.productId) || !option.additionId || option.additionId.length > 200)) {
+        return NextResponse.json({ ok: false, error: "Invalid VAT preview request." }, { status: 400 });
+      }
+      const { cutoffHour } = await resolveAdminSalesCutoffHour(day);
+      const refDate = resolveManualReceiptTime(searchParams.get("saleTime"), day, cutoffHour);
+      if (!refDate) return NextResponse.json({ ok: false, error: "Invalid sale time." }, { status: 400 });
+      const { data, error } = ids.length ? await supabaseServer.from("pos_products")
+        .select("id,source,branch_id,pos_item_id,item_code,tax_rate").eq("is_active", true).in("id", ids) : { data: [], error: null };
+      if (error) throw error;
+      const { rates, optionRates } = await loadReceiptCatalogVat(supabaseServer, data || [], refDate, options);
+      return NextResponse.json({ ok: true, refDate, rates: Object.fromEntries(rates), optionRates: Object.fromEntries(optionRates) }, { headers: { "Cache-Control": "no-store" } });
+    }
     const { businessDate } = await resolveAdminSalesBusinessDate(
       searchParams.get("businessDate")
     );
@@ -422,6 +407,18 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "businessDate must use YYYY-MM-DD format." }, { status: 400 });
     }
     const businessDate = body.businessDate as string;
+    const { cutoffHour } = await resolveAdminSalesCutoffHour(businessDate);
+    const refDate = resolveManualReceiptTime(body.saleTime, businessDate, cutoffHour);
+    if (!refDate) {
+      return NextResponse.json(
+        { ok: false, error: "saleTime must use HH:mm for the selected businessDate." },
+        { status: 400 }
+      );
+    }
+    const historical = receiptTaxPeriod(refDate) === "historical";
+    const missingVat = () => NextResponse.json({ ok: false,
+      code: historical ? HISTORICAL_VAT_REQUIRED : CATALOG_VAT_REQUIRED,
+      error: historical ? HISTORICAL_VAT_MESSAGE : CATALOG_VAT_MESSAGE }, { status: 422 });
 
     const vatEnabled = body.vatEnabled === true;
 
@@ -449,7 +446,7 @@ export async function POST(req: Request) {
     if (productIds.length > 0) {
       const { data: products, error: productsError } = await supabaseServer
         .from("pos_products")
-        .select("id, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, item_type, raw_json")
+        .select("id, source, branch_id, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, item_type, raw_json")
         .eq("is_active", true)
         .in("id", productIds);
 
@@ -461,6 +458,15 @@ export async function POST(req: Request) {
         ((products || []) as ManualProductRow[]).map((p) => [p.id, p])
       );
     }
+    const parentsByClientId = new Map(rawLines.filter(line => line.isOption !== true && typeof line.clientId === "string")
+      .map(line => [String(line.clientId).trim(), Number(line.productId)]));
+    const options = rawLines.flatMap(line => {
+      const productId = typeof line.parentClientId === "string" ? parentsByClientId.get(line.parentClientId.trim()) : undefined;
+      return line.isOption === true && productId && typeof line.additionId === "string" ? [{ productId, additionId: line.additionId.trim() }] : [];
+    });
+    const { rates: productRates, optionRates } = await loadReceiptCatalogVat(
+      supabaseServer, [...productMap.values()], refDate, options,
+    );
 
     const resolvedLines: ResolvedManualLine[] = [];
     for (const [rawIndex, raw] of rawLines.entries()) {
@@ -470,7 +476,7 @@ export async function POST(req: Request) {
       if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof raw.productId)))
         return NextResponse.json({ ok: false, error: "Invalid productId." }, { status: 400 });
       const custom = raw.custom === true || (!hasProductId && raw.isOption !== true);
-      const customRate = custom ? getCustomReceiptTaxRate(raw.salesCategory) : null;
+      const customRate = custom ? getCustomReceiptTaxRate(raw.salesCategory, refDate) : null;
       if (custom && (hasProductId || raw.isOption === true || raw.parentClientId || raw.additionId ||
           customRate === null || typeof raw.unitPrice !== "number" || !Number.isSafeInteger(raw.unitPrice) ||
           raw.unitPrice < 0 || raw.unitPrice > MAX_VND_RECEIPT_AMOUNT))
@@ -535,7 +541,8 @@ export async function POST(req: Request) {
         itemName = product.item_name;
         unitName = product.unit_name;
         unitPrice = toNumber(product.unit_price);
-        taxRate = vatEnabled ? (toNumber(product.tax_rate) || null) : null;
+        taxRate = productRates.get(productId) ?? null;
+        if (vatEnabled && taxRate === null) return missingVat();
         inventoryItemType = product.item_type;
       } else {
         const rawName = typeof raw.itemName === "string" ? raw.itemName.trim() : "";
@@ -562,8 +569,7 @@ export async function POST(req: Request) {
           );
         }
         unitPrice = rawPrice;
-        const rawTax = custom ? 0 : Number(raw.taxRate);
-        taxRate = custom ? customRate : vatEnabled && Number.isFinite(rawTax) && rawTax > 0 ? rawTax : null;
+        taxRate = custom ? customRate : null;
       }
 
       const quantity = Number(raw.quantity);
@@ -600,7 +606,7 @@ export async function POST(req: Request) {
         lineSubtotal,
         discountAmount,
         lineFinalAmount,
-        taxRate: custom ? taxRate : taxRate && taxRate > 0 ? taxRate : null,
+        taxRate,
         lineTaxAmount,
         preTaxAmount,
         inventoryItemType: custom ? 9 : isOption
@@ -612,7 +618,8 @@ export async function POST(req: Request) {
         refDetailType: custom ? 3 : isOption ? 2 : 1,
         additionId,
         optionGroupName,
-        rawJson: custom ? { appCustomItem: { source: "app", salesCategory: raw.salesCategory } } : rawJson,
+        rawJson: custom ? { appCustomItem: { source: "app", salesCategory: raw.salesCategory } }
+          : rawJson,
         isAdjustment: false,
       });
     }
@@ -646,10 +653,17 @@ export async function POST(req: Request) {
         );
       }
       line.quantity = parent.quantity;
+      line.taxRate = optionRates.get(receiptOptionVatKey(parentProduct.id, line.additionId!)) ?? null;
+      if (vatEnabled && line.taxRate === null) return missingVat();
+      line.productId = parentProduct.id;
       line.lineSubtotal = Math.round(line.unitPrice * line.quantity);
       line.lineFinalAmount = Math.max(0, line.lineSubtotal - line.discountAmount);
-      line.lineTaxAmount = calcManualTax(line.lineFinalAmount, line.taxRate);
+      line.lineTaxAmount = vatEnabled ? calcManualTax(line.lineFinalAmount, line.taxRate) : 0;
       line.preTaxAmount = Math.max(0, line.lineFinalAmount - line.lineTaxAmount);
+    }
+    if (vatEnabled && resolvedLines.some(line => line.taxRate === null)) return missingVat();
+    if (resolvedLines.some((line, index) => rawLines[index].expectedTaxRate !== line.taxRate)) {
+      return NextResponse.json({ ok: false, code: "receipt_vat_changed", error: "VAT changed. Refresh the receipt VAT preview." }, { status: 409 });
     }
 
     const productLineTotalAmount = resolvedLines.reduce((s, l) => s + l.lineSubtotal, 0);
@@ -732,14 +746,6 @@ export async function POST(req: Request) {
     const refId = `manual-${YYYYMMDD}-${crypto.randomUUID()}`;
     const refNoPrefix = getManualRefNoPrefix(businessDate);
 
-    const { cutoffHour } = await resolveAdminSalesCutoffHour(businessDate);
-    const refDate = parseManualSaleTime(body.saleTime, businessDate, cutoffHour);
-    if (!refDate) {
-      return NextResponse.json(
-        { ok: false, error: "saleTime must use HH:mm for the selected businessDate." },
-        { status: 400 }
-      );
-    }
     const tableName =
       typeof body.tableName === "string" && body.tableName.trim()
         ? body.tableName.trim()
@@ -767,6 +773,7 @@ export async function POST(req: Request) {
           total_amount: receiptTotalAmount,
           discount_amount: 0,
           vat_amount: receiptVatAmount,
+          tax_override_mode: vatEnabled ? "apply" : "exclude_all",
           final_amount: receiptFinalAmount,
           receive_amount: paymentMethod === "cash" ? cashReceivedAmount : receiptFinalAmount,
           return_amount: returnAmount,
@@ -862,6 +869,7 @@ export async function POST(req: Request) {
         RefDetailType: line.refDetailType,
       } : {
         ...(line.refDetailType === 3 && line.inventoryItemType === 9 ? line.rawJson : {}),
+        ...(line.taxRate === null ? { receiptVatUnverified: true } : {}),
         source: "manual-receipt-create",
         productId: line.productId,
         vatEnabled,
