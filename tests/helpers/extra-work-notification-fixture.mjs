@@ -129,11 +129,11 @@ export function client(db, hooks) {
 
 const external = createRequire(import.meta.url);
 /** Loads a source file with its real imports; only the given modules are replaced. */
-export function load(file, stubs, cache = new Map()) {
+export function load(file, stubs, cache = new Map(), source) {
   const path = resolve(file);
   if (cache.has(path)) return cache.get(path).exports;
   const loaded = { exports: {} }; cache.set(path, loaded);
-  const code = ts.transpileModule(readFileSync(path, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  const code = ts.transpileModule(source ?? readFileSync(path, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const localRequire = name => {
     if (stubs.has(name)) return stubs.get(name);
     if (name === 'server-only') return {};

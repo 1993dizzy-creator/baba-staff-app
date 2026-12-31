@@ -248,3 +248,42 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
   .total { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto); gap: 6px; }
   .total .primary { max-width: 128px; padding-inline: 8px; }
 }
+.badge[data-connection="direct"], .badge[data-connection="keg"] { background: #e5f4e9; color: #23613d; }
+.badge[data-connection="review"] { background: #fff0cf; color: #794900; }
+.row .badge[data-connection] { max-width: 112px; text-align: center; white-space: normal; overflow-wrap: anywhere; }
+.connectionBody { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; }
+.connectionBody > .fold { margin-top: 0; }
+.connectionBody h3 { margin: 0 0 4px; }
+.connectionItem, .connectionBasis, .connectionCompare { padding: 10px 12px; border: 1px solid #dce1e7; border-radius: 8px; }
+.connectionItem { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.connectionItem > div { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.connectionItem small { font-size: 12px; color: #475467; }
+.connectionItem button { flex-shrink: 0; max-width: 45%; min-height: 44px; color: #286078; }
+.connectionPicker, .connectionFields label { min-width: 0; }
+.connectionPicker input, .connectionFields input, .connectionFields select {
+  width: 100%; min-width: 0; min-height: 44px; padding: 8px; border: 1px solid #b9c5d1;
+  border-radius: 6px; background: #fff; color: #18202b; font-size: 16px;
+}
+.connectionPicker ul { max-height: 190px; overflow: auto; }
+.connectionPicker li button { min-height: 44px; }
+.connectionPicker > div { margin-bottom: 8px; }
+.connectionFields { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
+.connectionFields label { display: grid; grid-template-rows: 1fr auto; gap: 4px; font-size: 13px; font-weight: 700; }
+.connectionBasis, .connectionCompare dl { display: grid; gap: 6px; margin: 0; font-size: 13px; }
+.connectionBasis { background: #f6f8fa; }
+.connectionBasis > div, .connectionCompare dl > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.connectionBasis dt, .connectionCompare dt { color: #475467; }
+.connectionBasis dd, .connectionCompare dd { margin: 0; font-weight: 700; text-align: end; overflow-wrap: anywhere; }
+.connectionCompare dd small { display: block; color: #475467; font-weight: 400; }
+.connectionBasis [data-connection-quantity] { padding-top: 6px; border-top: 1px solid #dce1e7; }
+.connectionBasis [data-connection-quantity] dt { color: inherit; font-weight: 700; }
+.connectionBasis [data-connection-quantity] dd { color: #286078; }
+.connectionCompare label { display: flex; min-height: 44px; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.connectionWarning { padding: 10px 12px; border-radius: 8px; background: #fff5dc; color: #713e06; font-size: 13px; }
+.connectionWarning p { margin: 4px 0 0; }
+.connectionLinks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.connectionLinks button { min-height: 44px; }
+.connectionFooter { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; }
+.connectionFooter > div { display: grid; }
+.connectionFooter button { min-height: 44px; }
+.connectionFooter p { grid-column: 1 / -1; margin: 0; font-size: 12px; color: #475467; }

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { POST as saveConnection } from "@/app/api/admin/pos/menu-connection/route";
 import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
@@ -520,7 +521,7 @@ export async function PATCH(
 
     const { id } = await context.params;
     const mappingId = getPositiveInteger(id);
-    const body = (await req.json().catch(() => ({}))) as JsonObject;
+    const body = (await req.clone().json().catch(() => ({}))) as JsonObject;
 
     if (!mappingId) {
       return NextResponse.json(
@@ -528,6 +529,7 @@ export async function PATCH(
         { status: 400 }
       );
     }
+    if (body.action === "edit" && body.kind === "direct" && body.mappingId === mappingId) return saveConnection(req);
 
     const { data: currentData, error: currentError } = await supabaseServer
       .from("pos_item_mappings")
@@ -587,6 +589,11 @@ export async function PATCH(
     const isActive = hasOwn(body, "isActive")
       ? body.isActive === true
       : current.is_active === true;
+
+    if (current.target_type === "product" && current.pos_product_id !== null && current.is_active === true
+      && current.mapping_type === "direct" && mappingType === "direct" && isActive) {
+      return NextResponse.json({ ok: false, error: "Reload and confirm the connection edit.", code: "POS_DEDUCTION_CONFLICT" }, { status: 409 });
+    }
 
     if (!mappingType || !targetType) {
       return NextResponse.json(

@@ -1,6 +1,7 @@
 // BABA-POS-MAPPING-RENEWAL-01-P1: the real cost recipe migration, routes and loader on a throwaway local PostgreSQL.
 // Synthetic rows only; never a production DB. Files are read from the current directory.
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import pg from 'pg';
 import { load } from './extra-work-notification-fixture.mjs';
 import { startPushCluster } from './push-native-pg.mjs';
@@ -14,13 +15,36 @@ const BASE = `
     purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true, category text, category_vi text);
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
   create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
-  create table pos_item_mappings(id bigint primary key, pos_product_id bigint, target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint,
-    quantity_multiplier numeric not null default 1, source_quantity numeric, source_unit text, is_active boolean not null default true, archived_at timestamptz,
-    source_package_content_quantity numeric, source_package_content_unit text, mapping_version integer default 1, pos_item_code text, pos_product_code_snapshot text);
+  create table pos_item_mappings(id bigint primary key, pos_product_id bigint references pos_products(id) on update cascade on delete restrict,
+    target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint references inventory(id) on delete restrict,
+    quantity_multiplier numeric(12,4) not null default 1, source_quantity numeric check(source_quantity > 0), source_unit text,
+    is_active boolean not null default true, archived_at timestamptz,
+    source_package_content_quantity numeric check(source_package_content_quantity > 0), source_package_content_unit text,
+    mapping_version integer not null default 1 check(mapping_version > 0), pos_item_code text unique, pos_product_code_snapshot text,
+    updated_at timestamptz not null default now(), updated_by text,
+    check ((mapping_type='direct') = (inventory_item_id is not null)),
+    check ((target_type='product' and pos_option_id is null) or (target_type='option' and pos_option_id is not null)));
+  create unique index pos_item_mappings_active_product_uidx on pos_item_mappings(pos_product_id)
+    where target_type='product' and is_active and archived_at is null and pos_product_id is not null;
+  create unique index pos_item_mappings_active_option_uidx on pos_item_mappings(pos_product_id,pos_option_id)
+    where target_type='option' and is_active and archived_at is null and pos_product_id is not null and pos_option_id is not null;
+  create function public.set_updated_at() returns trigger language plpgsql set search_path to public as $$
+    begin new.updated_at=now(); return new; end $$;
+  create trigger trg_pos_item_mappings_updated_at before update on pos_item_mappings
+    for each row execute function public.set_updated_at();
   create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric(12,4) not null check (quantity_per_pos_unit > 0),
     source_quantity numeric check (source_quantity > 0), source_unit text, is_active boolean not null default true,
     source_package_content_quantity numeric check (source_package_content_quantity > 0), source_package_content_unit text, is_required boolean default true, version integer default 1);
-  create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
+  create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null,
+    pos_product_id bigint not null references pos_products(id) on delete restrict,
+    inventory_item_id bigint not null references inventory(id) on delete restrict,
+    quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null, updated_at timestamptz not null default now(),
+    pos_option_id text, updated_by text, check(quantity_per_pos_unit > 0 and unit='ml'),
+    check ((target_type='product' and pos_option_id is null) or (target_type='option' and pos_option_id is not null)));
+  create unique index inventory_keg_tracking_product_active_uidx on inventory_keg_tracking_mappings(pos_product_id)
+    where target_type='product' and is_active;
+  create unique index inventory_keg_tracking_option_active_uidx on inventory_keg_tracking_mappings(pos_product_id,pos_option_id)
+    where target_type='option' and is_active;
   create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',
     ref_detail_type integer default 1, is_option boolean not null default false, is_canceled boolean not null default false, is_excluded boolean not null default false, payment_status integer default 3, raw_json jsonb not null default '{}');
@@ -71,7 +95,8 @@ function from(table) {
       const filter = where.length ? ' where ' + where.join(' and ') : '';
       const query = update ? `update ${table} set ${update}${filter} returning ${columns}` : `select ${columns} from ${table}${filter}${order}${limit}`;
       return service.query(query, params)
-        .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }), error => ({ data: null, error })).then(done, bad);
+        .then(result => ({ data: single ? result.rows[0] ?? null : result.rows, error: null }),
+          error => ({ data: null, error: { code: error.code, message: error.message } })).then(done, bad);
     },
   };
   return api;
@@ -89,7 +114,7 @@ async function rpc(name, args, on = service) {
   await admin.query(`create role anon; create role authenticated; create role service_role bypassrls;
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role; alter default privileges in schema public grant execute on functions to anon, authenticated, service_role; ${BASE}`);
   const service = await cluster.connect('service_role');
-  const once = async (name, args) => { const result = await rpc(name, args); const hook = hooks.afterRpc; await hook?.(name); return result; };
+  const once = async (name, args) => { const result = await rpc(name, args, hooks.rpcConnection?.(args) ?? service); const hook = hooks.afterRpc; await hook?.(name); return result; };
   const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: {
     from, rpc: (...args) => { const pending = once(...args); pending.abortSignal = () => pending; return pending; },
   } }],
@@ -98,12 +123,17 @@ async function rpc(name, args, on = service) {
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const coreRoute = load('app/api/admin/pos/menu-costs/core/route.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
+  const connectionRoute = load('app/api/admin/pos/menu-connection/route.ts', stubs, cache);
+  const legacyMappingRoute = load('app/api/admin/pos/mappings/[id]/route.ts', stubs, cache);
+  const legacyKegRoute = load('app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', stubs, cache);
   const catalogRoute = load('app/api/admin/pos/mappings/route.ts', stubs, cache);
   const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
   const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
+  const routeAt = (revision, path) => load(path, stubs, new Map(),
+    execFileSync('git', ['show', `${revision}:${path}`], { encoding: 'utf8', windowsHide: true }));
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot, routeAt };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

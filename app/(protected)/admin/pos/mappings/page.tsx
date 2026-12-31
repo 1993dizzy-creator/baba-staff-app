@@ -19,7 +19,9 @@ import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import MenuCostManager from "@/components/pos/MenuCostManager";
 import type { CostTarget } from "@/components/pos/MenuCostEditor";
 import costStyles from "@/components/pos/MenuCost.module.css";
-import { menuDeductionText } from "@/lib/text/menu-cost";
+import { menuConnectionText, menuDeductionText } from "@/lib/text/menu-cost";
+import { connectionInventory, ConnectionWriteError, sendConnection, type ConnectionDisable, type ConnectionEdit, type ConnectionRequest } from "@/lib/pos/connection-request";
+import { directConnectionQuantity, formatDirectConnectionQuantity, plainConnectionQuantity } from "@/lib/pos/menu-connection";
 import { deductionPackage, managedUnitKey } from "@/lib/pos/menu-deduction";
 import { metricOf } from "@/lib/pos/menu-cost";
 import { recipeQuantity } from "@/lib/pos/recipe-quantity";
@@ -56,6 +58,7 @@ type InventoryItem = {
   item_name_vi?: string | null;
   code?: string | null;
   unit?: string | null;
+  is_active?: boolean;
   package_content_quantity?: string | number | null;
   package_content_unit?: string | null;
   category_name?: string | null;
@@ -103,6 +106,8 @@ type KegTrackingMapping = {
   quantityPerPosUnit: number;
   unit: string;
   isActive: boolean;
+  updatedAt?: string;
+  savedPack?: number | null;
 };
 
 type CatalogMapping = {
@@ -120,6 +125,7 @@ type CatalogMapping = {
   posProductId: number | null;
   posOptionId: string | null;
   mappingVersion: number;
+  connectionManagedUnit?: string | null;
   posItemCode: string | null;
   posItemName: string | null;
   archivedAt: string | null;
@@ -1028,11 +1034,19 @@ function normalizeDirectQuantity(value: number) {
   return normalizeRecipeQuantity(value);
 }
 
+function productDirectQuantity(state: Pick<EditorState, "directQuantityMode" | "sourceQuantity" | "quantityMultiplier">, inventoryItem?: InventoryItem | null) {
+  const pack = getPackageContent(inventoryItem);
+  return state.directQuantityMode === "content" && pack
+    ? directConnectionQuantity(state.sourceQuantity, pack.unit, inventoryItem?.unit ?? "", pack.quantity, pack.unit)
+    : recipeQuantity(state.quantityMultiplier);
+}
+
 function DirectQuantityControls({
   inventoryItem,
   quantityMultiplier,
   sourceQuantity,
   mode,
+  productConnection = false,
   onQuantityMultiplierChange,
   onSourceQuantityChange,
   onModeChange,
@@ -1042,6 +1056,7 @@ function DirectQuantityControls({
   quantityMultiplier: string;
   sourceQuantity: string;
   mode: DirectQuantityMode;
+  productConnection?: boolean;
   onQuantityMultiplierChange: (value: string) => void;
   onSourceQuantityChange: (value: string) => void;
   onModeChange: (value: DirectQuantityMode) => void;
@@ -1055,14 +1070,17 @@ function DirectQuantityControls({
     packageContent &&
     Number.isFinite(parsedSourceQuantity) &&
     parsedSourceQuantity > 0
-      ? normalizeDirectQuantity(parsedSourceQuantity / packageContent.quantity)
+      ? productConnection
+        ? directConnectionQuantity(sourceQuantity, packageContent.unit, inventoryUnit, packageContent.quantity, packageContent.unit)
+        : normalizeDirectQuantity(parsedSourceQuantity / packageContent.quantity)
       : null;
   const conversionText =
     packageContent && convertedQuantity !== null
-      ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit} · ${text.recipeAutoConversionLabel}: ${formatRecipeNumber(convertedQuantity)} ${inventoryUnit}`
+      ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit} · ${text.recipeAutoConversionLabel}: ${productConnection ? formatDirectConnectionQuantity(convertedQuantity) : formatRecipeNumber(convertedQuantity)} ${inventoryUnit}`
       : packageContent
         ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit}`
         : "";
+  const managedQuantity = productConnection ? recipeQuantity(quantityMultiplier) : null;
 
   return (
     <div className={styles.directQuantityField}>
@@ -1103,7 +1121,7 @@ function DirectQuantityControls({
           <div className={styles.recipeQuantityInputRow}>
             <input
               type="number"
-              min="0.0001"
+              min={productConnection ? undefined : "0.0001"}
               step="any"
               value={sourceQuantity}
               onChange={(event) => onSourceQuantityChange(event.target.value)}
@@ -1119,7 +1137,7 @@ function DirectQuantityControls({
           <div className={styles.recipeQuantityInputRow}>
             <input
               type="number"
-              min="0.0001"
+              min={productConnection ? "0.00005" : "0.0001"}
               step="any"
               value={quantityMultiplier}
               onChange={(event) =>
@@ -1129,6 +1147,9 @@ function DirectQuantityControls({
             />
             <span className={styles.recipeUnit}>{inventoryUnit}</span>
           </div>
+          {managedQuantity !== null && managedQuantity !== Number(quantityMultiplier) ? (
+            <span className={styles.recipeQuantityHint}>{text.recipeAutoConversionLabel} {formatDirectConnectionQuantity(managedQuantity)} {inventoryUnit}</span>
+          ) : null}
         </label>
       )}
     </div>
@@ -1709,6 +1730,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [kegTrackingEditor, setKegTrackingEditor] =
     useState<KegTrackingEditorState | null>(null);
+  const openedConnection = useRef<{ item: CatalogItem; stock: ReadonlyMap<number, InventoryItem> } | null>(null);
+  const pendingConnections = useRef(new Map<number, ConnectionRequest>());
+  const activeConnectionRequests = useRef(new Set<number>());
   const [kegTrackingSavingId, setKegTrackingSavingId] = useState<number | null>(
     null
   );
@@ -1997,16 +2021,26 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
   }
 
   function beginEdit(item: CatalogItem) {
+    openedConnection.current = { item, stock: inventoryById };
     setNotice("");
     setError("");
     setOptionEditor(null);
     const usesContentSource = hasDirectSourceFields(item.mapping);
+    const stock = inventoryById.get(item.mapping?.inventoryItemId ?? 0);
+    const pack = getPackageContent(stock);
+    const basisChanged = item.mapping?.mappingType === "direct" && (
+      (item.mapping.connectionManagedUnit != null && item.mapping.connectionManagedUnit !== stock?.unit)
+      || (usesContentSource && (item.mapping.sourcePackageContentQuantity !== pack?.quantity
+        || item.mapping.sourcePackageContentUnit?.trim().toLowerCase() !== pack?.unit)));
+    const kegPackChanged = item.kegTracking?.savedPack != null && item.kegTracking.savedPack
+      !== getKegCapacity(inventoryById.get(item.kegTracking.inventoryItemId));
+    if (basisChanged || kegPackChanged) setError(menuConnectionText[lang].review);
     setKegTrackingEditor({
       itemKey: getItemKey(item),
       inventoryItemId: item.kegTracking?.inventoryItemId
         ? String(item.kegTracking.inventoryItemId)
         : "",
-      quantityPerPosUnit: String(item.kegTracking?.quantityPerPosUnit || 330),
+      quantityPerPosUnit: kegPackChanged ? "" : String(item.kegTracking?.quantityPerPosUnit || 330),
     });
     setEditor({
       itemKey: getItemKey(item),
@@ -2014,9 +2048,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       inventoryItemId: item.mapping?.inventoryItemId
         ? String(item.mapping.inventoryItemId)
         : "",
-      quantityMultiplier: String(item.mapping?.quantityMultiplier || 1),
+      quantityMultiplier: basisChanged ? "" : String(item.mapping?.quantityMultiplier || 1),
       directQuantityMode: usesContentSource ? "content" : "inventory",
-      sourceQuantity: getDirectSourceInitialValue(item.mapping),
+      sourceQuantity: basisChanged || item.mapping?.sourceQuantity == null ? "" : plainConnectionQuantity(item.mapping.sourceQuantity),
       isActive: item.mapping?.isActive ?? true,
     });
   }
@@ -2054,7 +2088,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     quantityMultiplier: string;
     directQuantityMode: DirectQuantityMode;
     sourceQuantity: string;
-  }) {
+  }, productConnection = false) {
     if (state.mappingType !== "direct") {
       return {
         quantityMultiplier: Number(state.quantityMultiplier),
@@ -2069,10 +2103,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         setError(pageText.recipeUsageLabel);
         return null;
       }
-      const quantityMultiplier = normalizeDirectQuantity(
-        sourceQuantity / packageContent.quantity
-      );
-      if (!Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
+      const quantityMultiplier = productConnection
+        ? productDirectQuantity(state, inventoryItem)
+        : normalizeDirectQuantity(sourceQuantity / packageContent.quantity);
+      if (quantityMultiplier === null || !Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
         setError(pageText.recipeUsageLabel);
         return null;
       }
@@ -2085,9 +2119,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       };
     }
 
-    const quantityMultiplier = Number(state.quantityMultiplier);
-    if (!Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
-      setError("quantityMultiplier must be greater than zero.");
+    const quantityMultiplier = productConnection ? productDirectQuantity(state, inventoryItem) : Number(state.quantityMultiplier);
+    if (quantityMultiplier === null || !Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
+      setError(pageText.recipeUsageLabel);
       return null;
     }
     return {
@@ -2099,6 +2133,78 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     };
   }
 
+  const connectionSnapshot = (stock: InventoryItem) => connectionInventory(
+    stock.id, stock.unit ?? null, stock.is_active === true,
+    stock.package_content_quantity == null ? null : Number(stock.package_content_quantity),
+    stock.package_content_unit ?? null,
+  );
+
+  function existingConnection(item: CatalogItem, kind: "direct" | "keg", inventoryId: number, quantity: number, unit: string) {
+    const opened = openedConnection.current, parent = opened?.item.mapping, product = opened?.item.posProduct;
+    const keg = opened?.item.kegTracking;
+    const previousId = kind === "direct" ? parent?.inventoryItemId : keg?.inventoryItemId;
+    const old = previousId ? opened?.stock.get(previousId) : undefined;
+    const next = inventoryById.get(inventoryId);
+    if (!opened || !parent || !product?.posItemId || !product.itemCode || !old || !next
+      || product.id !== item.posProduct?.id || parent.id !== item.mapping?.id
+      || parent.mappingVersion !== item.mapping?.mappingVersion
+      || (kind === "keg" && (!keg?.updatedAt || keg.updatedAt !== item.kegTracking?.updatedAt))) {
+      throw new Error(menuConnectionText[lang].stale);
+    }
+    const common = {
+      action: "edit" as const, productId: product.id, posItemId: product.posItemId, code: product.itemCode,
+      mappingId: parent.id, version: parent.mappingVersion, oldItem: connectionSnapshot(old),
+      newItem: connectionSnapshot(next), quantity: plainConnectionQuantity(quantity), unit,
+    };
+    const change: ConnectionEdit = kind === "keg" && keg?.updatedAt ? {
+      ...common, kind, kegId: keg.id, kegRevision: keg.updatedAt, basis: { quantity: keg.quantityPerPosUnit, unit: keg.unit },
+    } : {
+      ...common, kind: "direct", basis: { multiplier: parent.quantityMultiplier, sourceQuantity: parent.sourceQuantity ?? null,
+        sourceUnit: parent.sourceUnit ?? null, pack: parent.sourcePackageContentQuantity ?? null, packUnit: parent.sourcePackageContentUnit ?? null },
+    };
+    const label = (stock: InventoryItem) => [getInventoryLabel(stock), stock.unit,
+      [stock.package_content_quantity, stock.package_content_unit].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
+    const c = menuConnectionText[lang];
+    const before = kind === "keg" ? `${keg?.quantityPerPosUnit} ml`
+      : parent.sourceQuantity != null ? `${parent.sourceQuantity} ${parent.sourceUnit} · ${formatDirectConnectionQuantity(parent.quantityMultiplier)} ${old.unit}`
+        : `${formatDirectConnectionQuantity(parent.quantityMultiplier)} ${old.unit}`;
+    const managed = kind === "direct"
+      ? directConnectionQuantity(quantity, unit, next.unit ?? "", next.package_content_quantity ?? null, next.package_content_unit ?? null)
+      : quantity;
+    if (managed === null) throw new Error(c.rejected);
+    const after = kind === "direct" && (unit !== next.unit || quantity !== managed)
+      ? `${quantity} ${unit} · ${formatDirectConnectionQuantity(managed)} ${next.unit}` : `${quantity} ${unit}`;
+    return { change, confirmation: `${c.before} \n${label(old)} · ${before}\n\n${c.after}\n${label(next)} · ${after}\n\n${c.confirm}` };
+  }
+
+  async function writeConnection(change: ConnectionEdit | ConnectionDisable, confirmation: string) {
+    const c = menuConnectionText[lang], { productId } = change;
+    if (activeConnectionRequests.current.has(productId)) return null;
+    const pending = pendingConnections.current.get(productId);
+    if (pending) {
+      if (JSON.stringify(pending) !== JSON.stringify({ ...change, confirmed: true, requestId: pending.requestId })) throw new Error(c.uncertain);
+      if (!window.confirm(c.retry)) return null;
+    } else if (!window.confirm(confirmation)) return null;
+
+    const request = pending ?? { ...change, confirmed: true as const, requestId: crypto.randomUUID() };
+    pendingConnections.current.set(productId, request);
+    activeConnectionRequests.current.add(productId);
+    try {
+      const result = await sendConnection(request);
+      pendingConnections.current.delete(productId);
+      return result;
+    } catch (error) {
+      if (error instanceof ConnectionWriteError && error.status < 500) {
+        pendingConnections.current.delete(productId);
+        throw new Error(error.status === 409 ? c.stale : c.rejected);
+      }
+      if (error instanceof ConnectionWriteError && error.status === 503) throw new Error(c.unavailable);
+      throw new Error(c.uncertain);
+    } finally {
+      activeConnectionRequests.current.delete(productId);
+    }
+  }
+
   async function saveMapping(event: FormEvent, item: CatalogItem) {
     event.preventDefault();
     if (!editor || !actorUsername) return;
@@ -2107,17 +2213,36 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       setError(pageText.directNeedsInventory);
       return;
     }
-    const directQuantityPayload = getDirectQuantityPayload(editor);
+    const directQuantityPayload = getDirectQuantityPayload(editor, true);
     if (!directQuantityPayload) return;
 
     setSaving(true);
     setError("");
     setNotice("");
     try {
+      const original = openedConnection.current?.item.mapping;
+      if (original?.id && original.id === item.mapping?.id && original.mappingVersion !== item.mapping.mappingVersion) {
+        throw new Error(menuConnectionText[lang].stale);
+      }
+      if (original?.mappingType === "direct" && original.posProductId && original.isActive
+        && !original.archivedAt && editor.mappingType === "direct" && editor.isActive) {
+        const inventoryId = Number(editor.inventoryItemId);
+        const unit = directQuantityPayload.sourceUnit ?? inventoryById.get(inventoryId)?.unit;
+        if (!unit) throw new Error(menuConnectionText[lang].rejected);
+        const { change, confirmation } = existingConnection(item, "direct", inventoryId,
+          directQuantityPayload.sourceQuantity ?? Number(editor.quantityMultiplier), unit);
+        const result = await writeConnection(change, confirmation);
+        if (!result) return;
+        setEditor(null);
+        setValidationResult(null);
+        setNotice(result.changed ? pageText.mappingSaveSuccess : menuConnectionText[lang].unchanged);
+        await loadMappings();
+        return;
+      }
       const body = {
         actorUsername,
         mappingType: editor.mappingType,
-        expectedVersion: item.mapping?.mappingVersion,
+        expectedVersion: original?.mappingVersion,
         inventoryItemId:
           editor.mappingType === "direct"
             ? Number(editor.inventoryItemId)
@@ -2212,11 +2337,18 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     setError("");
     setNotice("");
     try {
-      const url = item.kegTracking
-        ? `/api/admin/inventory/keg-tracking-mappings/${item.kegTracking.id}`
-        : "/api/admin/inventory/keg-tracking-mappings";
-      const response = await fetch(url, {
-        method: item.kegTracking ? "PATCH" : "POST",
+      if (item.kegTracking) {
+        const { change, confirmation } = existingConnection(item, "keg", inventoryItemId, quantityPerPosUnit, "ml");
+        const result = await writeConnection(change, confirmation);
+        if (!result) return;
+        setEditor(null);
+        setKegTrackingEditor(null);
+        setNotice(result.changed ? pageText.kegTrackingSaveSuccess : menuConnectionText[lang].unchanged);
+        await loadMappings();
+        return;
+      }
+      const response = await fetch("/api/admin/inventory/keg-tracking-mappings", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           actorUsername,
@@ -2230,6 +2362,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       };
       if (payload.mapping) {
         patchKegTracking(item, payload.mapping);
+        openedConnection.current = { item: { ...item, kegTracking: payload.mapping }, stock: inventoryById };
         setKegTrackingEditor({
           itemKey: getItemKey(item),
           inventoryItemId: String(payload.mapping.inventoryItemId),
@@ -2250,21 +2383,21 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
 
   async function disableKegTracking(item: CatalogItem) {
     if (!actorUsername || !item.posProduct || !item.kegTracking) return;
-    if (!window.confirm(pageText.kegTrackingDisableConfirm)) return;
 
     setKegTrackingSavingId(item.posProduct.id);
     setError("");
     setNotice("");
     try {
-      const response = await fetch(
-        `/api/admin/inventory/keg-tracking-mappings/${item.kegTracking.id}`,
-        {
-          method: "DELETE",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorUsername }),
-        }
-      );
-      await getJson(response);
+      const original = openedConnection.current?.item.kegTracking;
+      if (!original?.updatedAt || original.updatedAt !== item.kegTracking.updatedAt || original.id !== item.kegTracking.id) {
+        throw new Error(menuConnectionText[lang].stale);
+      }
+      const result = await writeConnection({
+        action: "disable", kind: "keg", productId: item.posProduct.id, kegId: original.id, kegRevision: original.updatedAt,
+        mappingId: openedConnection.current?.item.mapping?.id ?? null,
+        version: openedConnection.current?.item.mapping?.mappingVersion ?? null,
+      }, pageText.kegTrackingDisableConfirm);
+      if (!result) return;
       patchKegTracking(item, null);
       setKegTrackingEditor({
         itemKey: getItemKey(item),
@@ -3641,6 +3774,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                               setEditor({
                                 ...editor,
                                 inventoryItemId,
+                                ...(item.mapping?.mappingType === "direct" && editor.inventoryItemId !== inventoryItemId
+                                  ? { quantityMultiplier: "", sourceQuantity: "" } : {}),
                                 directQuantityMode: getPackageContent(
                                   nextInventory
                                 )
@@ -3657,6 +3792,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                         </p>
                       ) : (
                         <DirectQuantityControls
+                          productConnection
                           inventoryItem={inventoryById.get(
                             Number(editor.inventoryItemId)
                           )}
@@ -3708,7 +3844,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                         <button
                           type="submit"
                           className={styles.primaryButton}
-                          disabled={saving}
+                          disabled={saving || (editor.mappingType === "direct"
+                            && productDirectQuantity(editor, inventoryById.get(Number(editor.inventoryItemId))) === null)}
                         >
                           {saving ? pageText.savingButton : pageText.saveButton}
                         </button>
