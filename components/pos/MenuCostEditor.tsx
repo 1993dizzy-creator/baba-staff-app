@@ -408,9 +408,9 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             </ul>
           </section>
         ) : (
-          <section>
+          <section className={styles.ingredientsSection}>
             <div className={styles.sectionHead}>
-              <h3>{t.ingredients(lines.length)}</h3>
+              <h3>{t.ingredients.beforeCount}<strong>{lines.length}</strong>{t.ingredients.afterCount}</h3>
               <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>
                 {adding ? <>{t.addOpen}<Icon d="M3 10l5-5 5 5" /></> : t.add}
               </button>

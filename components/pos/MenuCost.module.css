@@ -101,15 +101,15 @@
 .dialog { position: fixed; inset: 0; width: min(760px, calc(100vw - 32px)); max-width: none; height: fit-content; max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 0; border-radius: 10px; background: #fff; color: #18202b; }
 .dialog[open] { display: flex; flex-direction: column; }
 .dialog::backdrop { background: rgb(15 23 42 / 45%); }
-.dialogHeader { display: flex; flex: 0 0 auto; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 9px 6px 4px 16px; background: #141c29; color: #fff; }
+.dialogHeader { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; min-height: 64px; padding: 11px 2px 6px 12px; background: #141c29; color: #fff; }
 .dialogHeader > div { min-width: 0; }
-.dialogHeader h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 3px; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
-.dialogHeader h2 > span:last-child { min-width: 0; }
-.headerCode { flex: 0 0 43px; min-width: 0; }
+.dialogHeader h2 { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 4px; font-size: 16px; font-weight: 700; line-height: 20px; overflow-wrap: anywhere; }
+.dialogHeader h2 > span:last-child { min-width: 0; padding-block: 2px; }
+.headerCode { flex: 0 0 auto; min-width: 32px; max-width: 42%; min-height: 24px; padding: 2px 7px; }
 .dialogHeader .link { min-height: 44px; margin: -7px 0 -6px; padding: 0; color: #a9d3e6; overflow-wrap: anywhere; }
 .dialogHeader p { margin: 0; color: #cdd4de; font-size: 12px; line-height: 1.4; }
-.dialogHeader .state { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
-.dialogHeader .badge { padding: 3px 7px; }
+.dialogHeader .state { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; color: #aab6c6; }
+.dialogHeader .badge { min-width: 0; padding: 2px 7px; line-height: 14px; overflow-wrap: anywhere; white-space: normal; }
 .dialogHeader .reason { margin-top: 3px; color: #ffd591; }
 .closeButton { display: grid; flex: 0 0 auto; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 8px; background: none; color: #fff; cursor: pointer; }
 .closeButton:hover { background: rgb(255 255 255 / 12%); }
@@ -150,12 +150,16 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
 .remove { width: 40px; height: 40px; border: 1px solid #d8dde5; border-radius: 6px; background: #fff; color: #8a2424; font-size: 18px; line-height: 1; }
 .issue { margin: 0; color: #8a5200; font-size: 12px; font-weight: 600; }
 .lines .issue { grid-column: 1 / -1; }
-.sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 52px; }
-.sectionHead h3 { margin: 0; font-size: 15px; }
-.addButton { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 8px 14px; border: 1px solid #cfd5de; border-radius: 8px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
+.ingredientsSection { margin-inline: -4px; padding-inline: 4px; }
+.sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 48px; margin-inline: -4px; background: #fff; }
+.sectionHead h3 { min-width: 0; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.sectionHead h3 strong { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.addButton { display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; min-width: 44px; max-width: 60%; min-height: 44px; padding: 5px 1px; border: 0; border-radius: 4px; background: transparent; color: #286078; font-size: 14px; font-weight: 700; text-align: right; cursor: pointer; }
+.addButton:focus-visible { outline: 2px solid #286078; outline-offset: -2px; }
+.addButton:disabled { opacity: 0.55; cursor: not-allowed; }
 .addButton svg { flex: 0 0 auto; }
 .addPanel { margin-bottom: 10px; }
-.ingredientParts { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 5px; }
+.ingredientParts { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0; }
 .ingredientParts button { min-height: 31px; padding-inline: 2px; }
 .ingredientParts button::before { inset: -2px 0; }
 .addPanel .categories { margin: 7px 0 4px; }
