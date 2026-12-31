@@ -21,9 +21,6 @@
 .filterButton[aria-expanded="true"] { border-color: #141c29; background: #141c29; color: #fff; }
 .filterButton b { min-width: 16px; padding: 1px 3px; border-radius: 999px; background: #e5e7eb; color: #141c29; font-size: 10px; text-align: center; }
 .filterButton[aria-expanded="true"] b { background: rgb(255 255 255 / 18%); color: #fff; }
-.partButtons { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; }
-.partButtons button { min-height: 40px; padding: 8px 4px; border: 1px solid #d1d5db; border-radius: 8px; background: #f9fafb; color: #111827; font-size: 13px; font-weight: 700; white-space: nowrap; cursor: pointer; }
-.partButtons button[aria-pressed="true"] { color: #fff; }
 .menuParts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; margin-top: 10px; padding: 3px; border-radius: 9px; background: #eceff1; }
 .menuParts button { position: relative; min-height: 32px; padding: 4px; border: 0; border-radius: 7px; background: transparent; color: #475467; font-size: 13px; font-weight: 700; white-space: nowrap; cursor: pointer; }
 .menuParts button::before { content: ""; position: absolute; inset: -6px 0; }
@@ -104,14 +101,15 @@
 .dialog { position: fixed; inset: 0; width: min(760px, calc(100vw - 32px)); max-width: none; height: fit-content; max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 0; border-radius: 10px; background: #fff; color: #18202b; }
 .dialog[open] { display: flex; flex-direction: column; }
 .dialog::backdrop { background: rgb(15 23 42 / 45%); }
-.dialogHeader { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 6px 8px 16px; background: #202631; color: #fff; }
+.dialogHeader { display: flex; flex: 0 0 auto; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 9px 6px 4px 16px; background: #141c29; color: #fff; }
 .dialogHeader > div { min-width: 0; }
-.dialogHeader h2 { margin: 0 0 3px; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
-.dialogHeader .code { color: #aab4c3; font-size: 13px; }
+.dialogHeader h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 3px; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
+.dialogHeader h2 > span:last-child { min-width: 0; }
+.headerCode { flex: 0 0 43px; min-width: 0; }
 .dialogHeader .link { min-height: 44px; margin: -7px 0 -6px; padding: 0; color: #a9d3e6; overflow-wrap: anywhere; }
 .dialogHeader p { margin: 0; color: #cdd4de; font-size: 12px; line-height: 1.4; }
 .dialogHeader .state { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
-.dialogHeader .badge { padding: 2px 8px; }
+.dialogHeader .badge { padding: 3px 7px; }
 .dialogHeader .reason { margin-top: 3px; color: #ffd591; }
 .closeButton { display: grid; flex: 0 0 auto; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 8px; background: none; color: #fff; cursor: pointer; }
 .closeButton:hover { background: rgb(255 255 255 / 12%); }
@@ -119,34 +117,52 @@
 .dialogBody { flex: 1 1 auto; min-height: 0; padding: 4px 16px 16px; overflow-y: auto; }
 .dialogBody h3 { margin: 14px 0 6px; font-size: 14px; }
 .dialogBody h3 b { color: #667085; font-weight: 600; }
-.lines li { display: grid; grid-template-columns: minmax(0, 1fr) 210px 40px; align-items: center; gap: 4px 10px; padding: 9px 0; border-bottom: 1px solid #edf0f4; }
+.lines { display: grid; gap: 8px; }
+.lines li { display: grid; grid-template-columns: minmax(0, 1fr) 170px 40px; align-items: center; gap: 4px 10px; padding: 7px 9px; border: 1px solid #d8dde5; border-radius: 8px; }
 .lineName { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 6px; }
 .lineName > strong, .lineName > small { grid-column: 1; }
 .lineName strong, .lineName small { display: block; }
 .lineName strong { font-size: 14px; overflow-wrap: anywhere; }
 .lineName small { color: #667085; font-size: 11px; }
 .deductionCheck { grid-column: 2; grid-row: 1 / span 2; display: flex; min-height: 44px; align-items: center; gap: 6px; font-size: 12px; color: #475467; cursor: pointer; }
-.deductionCheck input { width: 18px; height: 18px; margin: 0; accent-color: #245f78; }
-.deductionSummary { margin-top: 12px; padding: 0 10px 8px; border: 1px solid #e4e7ec; border-radius: 8px; }
-.deductionSummary > button { min-height: 44px; margin: 4px 8px 0 0; }
+.deductionCheck input { flex: 0 0 auto; width: 18px; height: 18px; margin: 0; accent-color: #245f78; }
+.deductionSummary { margin-top: 12px; padding: 0 9px 8px; border: 1px solid #d8dde5; border-radius: 10px; }
+.deductionSummary h3 { margin: 0; }
+.deductionToggle { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px; padding: 4px 2px 4px 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 700; text-align: left; cursor: pointer; }
+.deductionToggle > span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.deductionBadge { flex: 0 1 auto; max-width: 46%; text-align: center; white-space: normal; }
+.deductionBadge:is([data-deduction-status="review"], [data-deduction-status="unknown"]) { background: #fdf0dc; color: #8a5200; }
+.deductionBadge:is([data-deduction-status="recipe"], [data-deduction-status="direct"], [data-deduction-status="keg"], [data-deduction-status="combo"], [data-deduction-status="option"]) { background: #e2f3ea; color: #17603f; }
+.deductionMeta { margin: 0; color: #667085; font-size: 12px; }
+p.deductionMeta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
+.deductionNotice { margin: 6px 0; padding: 7px 8px; border-radius: 6px; background: #f0f2f5; color: #475467; font-size: 12px; }
+.deductionNotice[data-deduction-review] { background: #fdf0dc; color: #8a5200; }
+.deductionSummary > button { min-height: 44px; margin-top: 4px; white-space: normal; }
+.deductionActions { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 8px; }
+.deductionActions > button { flex: 1 1 0; min-width: min(115px, 100%); min-height: 44px; padding-inline: 8px; white-space: normal; }
 .deductionDetails { margin: 4px 0; padding: 0; list-style: none; font-size: 12px; overflow-wrap: anywhere; }
 .deductionDetails li { padding: 6px 0; }
 .deductionDetails li + li { border-top: 1px solid #e4e7ec; }
 .secondary[data-advanced] { margin: 8px 0; min-height: 44px; }
-.lineInput { display: grid; grid-template-columns: minmax(0, 1fr) 88px; gap: 6px; }
+.lineInput { display: grid; grid-template-columns: minmax(0, 1fr) minmax(55px, 1fr); gap: 6px; }
 .lineInput input { text-align: right; }
 .remove { width: 40px; height: 40px; border: 1px solid #d8dde5; border-radius: 6px; background: #fff; color: #8a2424; font-size: 18px; line-height: 1; }
 .issue { margin: 0; color: #8a5200; font-size: 12px; font-weight: 600; }
 .lines .issue { grid-column: 1 / -1; }
 .sectionHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 52px; }
-.sectionHead h3 { margin: 0; }
+.sectionHead h3 { margin: 0; font-size: 15px; }
 .addButton { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 8px 14px; border: 1px solid #cfd5de; border-radius: 8px; background: #fff; color: #111827; font-size: 13px; font-weight: 700; cursor: pointer; }
-/* The ingredient search. It shares the part buttons and chips of the menu list, but not its page edge. */
+.addButton svg { flex: 0 0 auto; }
 .addPanel { margin-bottom: 10px; }
-.addPanel .partButtons button { min-height: 44px; }
-.addPanel .categories { margin: 6px 0 4px; }
-.addPanel .categories button { min-height: 40px; }
+.ingredientParts { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 5px; }
+.ingredientParts button { min-height: 31px; padding-inline: 2px; }
+.ingredientParts button::before { inset: -2px 0; }
+.addPanel .categories { margin: 7px 0 4px; }
 .addPanel .search { margin-bottom: 0; }
+.addPanel .search::before { content: none; }
+.addPanel .search input { padding-inline: 32px 8px; }
+.addPanel .search input::placeholder { font-size: 13px; }
 .scope { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; margin: 0; color: #4b5563; font-size: 12px; }
 .scope b { color: #111827; }
 .scope .link { min-height: 44px; margin: -6px 0; padding: 0 4px; }
@@ -170,26 +186,30 @@
 .noCost { margin-top: 14px; padding: 2px 12px 12px; border: 1px solid #d8dde5; border-radius: 6px; background: #fafbfc; }
 .noCost h3 { margin-top: 10px; }
 /* What an ordinary entry does not need stays folded. */
-.fold { border-top: 1px solid #edf0f4; font-size: 13px; }
+.fold { border-top: 1px solid #dce1e7; font-size: 13px; }
 .dialogBody > section + .fold, .dialogBody > .fold:first-child { margin-top: 14px; }
 .fold[open] { padding-bottom: 12px; }
-.fold > summary { min-height: 44px; padding: 12px 0; font-weight: 700; cursor: pointer; }
-.fold > summary small { margin-left: 4px; font-weight: 400; overflow-wrap: anywhere; }
-.fold > summary .costValue { margin-left: 6px; }
+.fold > summary, .historyButton { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 2px 8px 0; font-weight: 700; cursor: pointer; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::after, .historyButton::after, .deductionToggle::after { content: ""; flex: 0 0 auto; width: 7px; height: 7px; margin: -4px 2px 0 auto; border: solid #667085; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.fold[open] > summary::after, .deductionToggle[aria-expanded="true"]::after { margin-top: 4px; transform: rotate(225deg); }
+.fold > summary > small, .historyButton small { min-width: 0; margin-inline-start: auto; color: #667085; font-weight: 400; text-align: right; overflow-wrap: anywhere; }
+.fold > summary .costValue { min-width: 0; margin-inline-start: auto; text-align: right; }
+.fold > summary .costValue small { white-space: normal; }
+.fold > summary:has(> small, > .costValue)::after, .historyButton::after { margin-inline-start: 0; }
 .noteInput { width: 100%; }
 .costLines { margin: 0; padding: 0; list-style: none; }
 .costLines li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 7px 0; border-top: 1px solid #edf0f4; }
 .costLines span { min-width: 0; overflow-wrap: anywhere; }
 .costLines small { display: block; color: #667085; font-size: 11px; }
 .costLines > li > strong { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
-.historyButton { width: 100%; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font-size: 13px; font-weight: 700; text-align: left; cursor: pointer; }
-.historyButton::before { content: "▶"; margin-right: 6px; font-size: 10px; }
-.history { border-top: 1px solid #edf0f4; font-size: 12px; }
+.historyButton { width: 100%; border: 0; border-top: 1px solid #dce1e7; background: none; color: inherit; font-size: 13px; text-align: left; }
+.history ul { font-size: 12px; }
 .history li { padding: 7px 0; border-bottom: 1px solid #edf0f4; color: #475467; }
 .history small { display: block; color: #667085; overflow-wrap: anywhere; }
-.dialogFooter { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid #d8dde5; background: #fafbfc; }
-.total .primary { min-width: 88px; min-height: 46px; font-size: 16px; }
-.total { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; font-size: 13px; font-weight: 700; }
+.dialogFooter { padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid #d8dde5; background: #f6f8fa; }
+.total .primary { min-height: 46px; padding-inline: 12px; font-size: 14px; white-space: normal; }
+.total { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
 .total small { display: block; color: #667085; font-size: 11px; font-weight: 400; }
 .total > strong { font-size: 16px; font-variant-numeric: tabular-nums; }
 .total > strong[data-total="partial"] { color: #98a2b3; }
@@ -208,14 +228,14 @@
 }
 @media (max-width: 760px) {
   .dialog { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
+  .addPanel .results { max-height: min(300px, 44dvh); }
   .lines li { grid-template-columns: minmax(0, 1fr) 40px; }
-  .lineInput { grid-column: 1; grid-row: 2; }
+  .lineInput { grid-column: 1; grid-row: 2; width: min(145px, 100%); justify-self: center; }
   .remove { grid-column: 2; grid-row: 2; }
   .lineName { grid-column: 1 / -1; }
 }
 @media (max-width: 360px) {
   .rowName { font-size: 13px; }
-  .total { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
-  .total > strong { grid-column: 1; grid-row: 2; }
-  .total > .primary { grid-column: 2; grid-row: 1 / span 2; }
+  .total { grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, auto); gap: 6px; }
+  .total .primary { max-width: 128px; padding-inline: 8px; }
 }

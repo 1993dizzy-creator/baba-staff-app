@@ -12,7 +12,7 @@ import {
   type CostInventoryItem, type CostLineInput, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuCosts,
 } from "@/lib/pos/menu-cost";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
-import { ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
+import { classifyMenu, ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
 import { compareDeductionLine, deductionRecipeQuantity, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
 import { menuDeductionText, type MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
@@ -372,7 +372,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
       <header className={styles.dialogHeader}>
         <div>
           {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(title)}</button> : null}
-          <h2>{option ? name : <>{menu.code ? <span className={styles.code}>{menu.code}</span> : null} {title}</>}</h2>
+          <h2>
+            {!option && menu.code ? (
+              <span className={`${styles.menuCode} ${styles.headerCode}`} data-category-color={classifyMenu(menu.code).category}
+                data-code-length={menu.code.length > 5 ? "long" : menu.code.length > 3 ? "medium" : undefined}>
+                <span>{menu.code}</span>
+              </span>
+            ) : null}
+            <span>{name}</span>
+          </h2>
           <p className={styles.state}>
             {dataCurrent ? <StatusBadge status={status} t={t} cost={cost} /> : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>}
             {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}
@@ -403,24 +411,29 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           <section>
             <div className={styles.sectionHead}>
               <h3>{t.ingredients(lines.length)}</h3>
-              <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>{adding ? <>{t.addOpen}<Icon d="M3 10l5-5 5 5" /></> : t.add}</button>
+              <button type="button" className={styles.addButton} aria-expanded={adding} disabled={Boolean(busy)} onClick={() => { setAdding(!adding); find(""); }}>
+                {adding ? <>{t.addOpen}<Icon d="M3 10l5-5 5 5" /></> : t.add}
+              </button>
             </div>
             {adding ? (
               <div className={styles.addPanel} data-add>
-                <div className={styles.partButtons} role="group" aria-label={t.part}>
+                <div className={`${styles.menuParts} ${styles.ingredientParts}`} role="group" aria-label={t.part}>
                   {INVENTORY_PART_VALUES.map((value) => (
                     <button key={value} type="button" aria-pressed={part === value} data-item-part={value} onClick={() => go(value, "all")}
-                      style={part === value ? { background: PART_META[value].color, borderColor: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
+                      style={part === value ? { background: PART_META[value].color } : undefined}>{PART_META[value].emoji} {t.parts[value]}</button>
                   ))}
                 </div>
-                <div key={part} className={styles.categories} role="group" aria-label={t.category}>
+                <div key={part} className={`${styles.categories} ${styles.menuCategories}`} role="group" aria-label={t.category}>
                   {[{ key: "all", label: t.all, count: activeItems.filter((item) => item.part === part).length }, ...categories].map((row) => (
                     <button key={row.key} type="button" aria-pressed={(chosen?.key ?? "all") === row.key} data-item-category={row.key}
                       onClick={(event) => { go(part, row.key); event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" }); }}>{row.label}<b>{row.count}</b></button>
                   ))}
                 </div>
                 <div className={styles.search}>
-                  <input type="search" value={query} onChange={(event) => find(event.target.value)} placeholder={chosen ? t.searchIn(place) : t.addSearch} aria-label={t.addSearch} />
+                  <svg className={styles.searchIcon} width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                    <circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" />
+                  </svg>
+                  <input type="search" value={query} onChange={(event) => find(event.target.value)} placeholder={t.ingredientSearchPlaceholder} aria-label={t.addSearch} />
                 </div>
                 <p className={styles.scope}>
                   <span data-scope>{keyword && !chosen ? t.everyPart : place} <b>{found.length}</b></span>
@@ -580,9 +593,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           </details>
         )}
         {base && !isSet ? (
-          <section className={styles.history}>
-            {history ? (
-              <><h3>{t.history}</h3><ul>
+          history ? (
+            <details className={`${styles.fold} ${styles.history}`} open>
+              <summary>{t.history}</summary>
+              <ul>
                 {history.map((version) => (
                   <li key={version.version}>
                     <strong>{t.version(version.version)}</strong> {t.savedBy(version.savedBy, at(version.savedAt))}
@@ -592,9 +606,13 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                       ? ` ${t.basisLine(amount(line.verifiedManagedQuantity), line.itemUnit, won(line.verifiedUnitPrice), won(line.verifiedCost ?? 0))}` : ""}`).join(", ") : version.kind === "recipe" ? t.cleared : t.kind[version.kind]}{version.note ? ` · ${version.note}` : ""}</small>
                   </li>
                 ))}
-              </ul></>
-            ) : <button type="button" className={styles.historyButton} disabled={Boolean(busy)} onClick={() => void loadHistory()}>{t.history} · {t.version(base.version)}</button>}
-          </section>
+              </ul>
+            </details>
+          ) : (
+            <button type="button" className={styles.historyButton} disabled={Boolean(busy)} onClick={() => void loadHistory()}>
+              {t.history} <small>{t.version(base.version)}</small>
+            </button>
+          )
         ) : null}
       </div>
 
@@ -606,7 +624,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           <div className={styles.total}>
             <span>{t.total}<small>{evaluated.total !== null || !lines.length ? [evaluated.total === null ? null : t.level[!verified ? "estimate" : priceChanged ? "current" : "verified"],
               evaluated.oldestPriceDate ? t.asOf(evaluated.oldestPriceDate) : t.currentPrice].filter(Boolean).join(" · ") : t.partialTotal(evaluated.issueCount)}</small></span>
-            <strong data-total={evaluated.total === null && cost.basis !== "no_extra_cost" ? "partial" : "complete"}>{confirmed && !superseded ? cost.basis === "no_extra_cost" ? won(0) : cost.level === "by_option" ? t.level.by_option : "-" : evaluated.total !== null ? won(evaluated.total) : evaluated.known > 0 ? `(${won(evaluated.known)})` : "-"}</strong>
+            <strong data-total={evaluated.total === null && cost.basis !== "no_extra_cost" ? "partial" : "complete"}>{confirmed && !superseded ? cost.basis === "no_extra_cost" ? won(0) : cost.level === "by_option" ? t.level.by_option : "—" : evaluated.total !== null ? won(evaluated.total) : evaluated.known > 0 ? `(${won(evaluated.known)})` : "—"}</strong>
             <button type="button" className={styles.primary} disabled={!canSave} onClick={() => void save()}>{busy === "save" ? t.saving : t.save}</button>
           </div>
         </footer>
