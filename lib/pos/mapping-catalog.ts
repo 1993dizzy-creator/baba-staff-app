@@ -35,6 +35,7 @@ export type PosItemMappingRow = {
   pos_product_name_snapshot: string | null;
   pos_option_name_snapshot: string | null;
   mapping_version: number | null;
+  connection_managed_unit?: string | null;
   last_reconciled_at: string | null;
   updated_at: string | null;
   updated_by: string | null;

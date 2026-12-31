@@ -7,6 +7,7 @@ import { createMenuDeduction, compareDeductionLine } from '../lib/pos/menu-deduc
 import { recipeQuantity } from '../lib/pos/recipe-quantity.ts';
 
 const CLOSE = readFileSync('supabase/migrations/20261230070154_pos_save_menu_deduction.sql', 'utf8');
+const CONNECTION = readFileSync('supabase/migrations/20261231151725_pos_save_existing_connection.sql', 'utf8');
 const line = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
 const rpcName = 'pos_save_menu_deduction_v1';
 let fixture, admin, cluster, route, serial = 20;
@@ -678,4 +679,16 @@ test('FIX-02 C option eligibility agrees with the authoritative save for changed
       where target_type='option' and is_active and archived_at is null`);
   }
   assert.deepEqual((await read(seed.productId,'jack')).records,before);
+});
+
+test('the existing recipe and isolated option writers also work with the A1 connection guard installed', async () => {
+  await admin.query(CONNECTION);
+  for (const option of [false, true]) {
+    const seed = await product({ option, mapping: 'recipe' });
+    const result = await save(await prepare(seed));
+    assert.equal(result.http, 200, JSON.stringify(result));
+    const record = (await read(seed.productId, seed.optionId)).records[0];
+    assert.equal(record.type, 'recipe');
+    assert.equal(record.rows.filter(row => row.active).length, 2);
+  }
 });

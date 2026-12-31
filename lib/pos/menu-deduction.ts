@@ -56,7 +56,8 @@ function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, 
 
 function directLine(mapping?: DeductionMapping): DeductionLine[] {
   return mapping?.inventoryItemId != null
-    ? [{ ...mapping, inventoryItemId: mapping.inventoryItemId, quantity: mapping.multiplier }]
+    ? [{ ...mapping, inventoryItemId: mapping.inventoryItemId, quantity: mapping.multiplier,
+      managedUnitSnapshot: mapping.connectionManagedUnit ? managedUnitKey(mapping.connectionManagedUnit) : null }]
     : [];
 }
 
@@ -99,6 +100,7 @@ export function createMenuDeduction(data: MenuCostCoreData) {
         status = kegLinks.length === 1 && mapping?.type === "manual" && item?.isActive
           && item.unit.trim().toLowerCase() === "keg" && item.contentUnit?.trim().toLowerCase() === "ml"
           && positive(item.contentQuantity) && keg.unit.trim().toLowerCase() === "ml"
+          && (keg.savedPack === undefined || keg.savedPack === item.contentQuantity)
           && toManagedQuantity(keg.quantity, keg.unit, item) !== null ? "keg" : "review";
       } else if (!mapping) {
         status = optionId === null && menu.children.length ? "review" : "unlinked";

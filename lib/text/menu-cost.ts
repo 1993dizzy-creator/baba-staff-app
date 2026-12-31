@@ -212,6 +212,11 @@ export const menuConnectionText = {
     cost: "추정 원가", costDetail: "원가 상세", admin: "관리자 상세", recipe: "기존 레시피 보기",
     missing: "재고 품목 확인 필요", invalid: "허용 단위로 0보다 큰 수량을 입력하세요.",
     save: "연결 저장", saveHold: "동시 편집과 저장 안전성 검증이 완료될 때까지 연결 저장을 사용할 수 없습니다.",
+    saved: "연결 변경을 저장했습니다.", unchanged: "이미 같은 연결과 환산 기준이 저장되어 있습니다.",
+    stale: "연결이나 재고 기준이 바뀌었습니다. 새로 조회한 뒤 변경 내용을 다시 확인하세요.",
+    retry: "같은 요청 재시도", unavailable: "현재 연결 저장을 사용할 수 없습니다.",
+    uncertain: "저장 결과를 확인하지 못했습니다. 값을 바꾸기 전에 같은 요청을 다시 보내세요.",
+    rejected: "저장할 수 없습니다. 권한, 품목 및 수량을 확인하세요.",
     parentVersion: "부모 매핑 버전", storedPack: "저장 당시 포장 기준", unitPrice: "현재 재고 단가", measure: "관리단위",
   },
   vi: {
@@ -225,6 +230,11 @@ export const menuConnectionText = {
     cost: "Giá vốn ước tính", costDetail: "Chi tiết giá vốn", admin: "Chi tiết quản trị", recipe: "Xem công thức hiện có",
     missing: "Cần kiểm tra mặt hàng", invalid: "Nhập số lượng lớn hơn 0 và chọn đơn vị hợp lệ.",
     save: "Lưu liên kết", saveHold: "Tạm khóa lưu liên kết cho đến khi xác minh xử lý chỉnh sửa đồng thời và an toàn khi lưu.",
+    saved: "Đã lưu thay đổi liên kết.", unchanged: "Liên kết và quy đổi này đã được lưu.",
+    stale: "Liên kết hoặc quy cách kho đã thay đổi. Hãy tải lại và xác nhận thay đổi.",
+    retry: "Gửi lại yêu cầu", unavailable: "Hiện chưa thể lưu liên kết.",
+    uncertain: "Chưa xác nhận được kết quả lưu. Hãy gửi lại yêu cầu này trước khi đổi giá trị.",
+    rejected: "Không thể lưu. Hãy kiểm tra quyền, mặt hàng và số lượng.",
     parentVersion: "Phiên bản liên kết cha", storedPack: "Quy cách lúc lưu", unitPrice: "Đơn giá kho hiện tại", measure: "Đơn vị quản lý",
   },
 };

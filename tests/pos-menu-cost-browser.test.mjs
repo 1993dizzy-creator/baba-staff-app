@@ -36,6 +36,7 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
   await page.evaluate(({ lang, data, user, deductionEnabled, advancedConflict }) => {
     window.qa.lang = lang; window.user = user ?? undefined; window.db = structuredClone(data); window.sent = []; window.gets = []; window.mode = ''; window.versions = {}; window.requests = {}; window.confirmAnswer = true;
     window.deductionMode = ''; window.deductionRequests = {}; window.deductionEnabled = deductionEnabled;
+    window.connectionMode = ''; window.connectionRequests = {};
     window.confirm = () => window.confirmAnswer;
     const json = (body, status = 200) => Response.json(body, { status });
     window.fetch = async (url, init) => { url = String(url);
@@ -52,6 +53,26 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
           return window.deductionEnabled ? json({ ok: true, enabled: true, records }) : json({ ok: true, enabled: false });
         }
         if (url.includes('/menu-costs/')) return json({ ok: true, versions: window.versions[url.split('/').pop()].toReversed() });
+        if (url.includes('/inventory/items?') && window.db.connectionWrites) return json({ ok:true, data: window.db.inventory.map(stock => ({
+          id: stock.id, unit: stock.unit, code: stock.code, item_name: stock.name, item_name_vi: stock.nameVi, is_active: stock.isActive,
+          package_content_quantity: stock.contentQuantity, package_content_unit: stock.contentUnit,
+        })) });
+        if (url.includes('/admin/pos/mappings?') && window.db.connectionWrites) {
+          const productId = Number(new URL(url, location.href).searchParams.get('productId'));
+          const menu = window.db.menus.find(row => row.id === productId);
+          const parent = window.db.mappings.find(row => row.productId === productId);
+          const keg = window.db.kegs.find(row => row.productId === productId);
+          if (menu && parent) return json({ ok:true, summary:{}, items:[{
+            status: parent.type === 'direct' ? 'mapped' : 'manual', validationStatus:'normal', mappingType:parent.type,
+            posProduct:{ id:productId, posItemId:menu.posItemId, itemCode:menu.code, itemName:menu.name, isActive:true },
+            mapping:{ id:parent.id, mappingVersion:parent.version, mappingType:parent.type, targetType:'product', posProductId:productId,
+              isActive:true, inventoryItemId:parent.inventoryItemId, quantityMultiplier:parent.multiplier,
+              sourceQuantity:parent.sourceQuantity, sourceUnit:parent.sourceUnit, sourcePackageContentQuantity:parent.sourcePackageQuantity,
+              sourcePackageContentUnit:parent.sourcePackageUnit, recipes:[] },
+            kegTracking:keg ? { id:keg.id, inventoryItemId:keg.inventoryItemId, quantityPerPosUnit:keg.quantity, isActive:true,
+              updatedAt:keg.updatedAt, unit:keg.unit } : null, options:[],
+          }] });
+        }
         if (url.includes('/admin/pos/mappings?') && new URL(url, location.href).searchParams.get('productId') === '3') {
           return json({ ok: true, summary: {}, items: [{
             status: 'ignored', validationStatus: 'normal', mappingType: 'ignore', mapping: null,
@@ -76,6 +97,32 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
         }
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
+      if (url.endsWith('/menu-connection')) {
+        if (window.connectionMode === 'conflict') {
+          window.connectionMode = '';
+          window.db.mappings.find(mapping => mapping.id === body.mappingId).version += 1;
+          return json({ ok:false, code:'POS_DEDUCTION_CONFLICT' }, 409);
+        }
+        let result = window.connectionRequests[body.requestId];
+        if (!result) {
+          const parent = window.db.mappings.find(mapping => mapping.id === body.mappingId);
+          const keg = window.db.kegs.find(link => link.id === body.kegId);
+          if (!body.confirmed || parent.version !== body.version) return json({ ok:false, code:'POS_DEDUCTION_CONFLICT' }, 409);
+          parent.version += 1;
+          if (keg) { keg.quantity = Number(body.quantity); keg.updatedAt = '2026-12-31T10:00:00.123457+00:00'; }
+          else {
+            parent.inventoryItemId = body.newItem.id;
+            parent.sourceQuantity = Number(body.quantity);
+            parent.sourceUnit = 'ml';
+            parent.sourcePackageQuantity = body.newItem.pack;
+            parent.sourcePackageUnit = 'ml';
+            parent.multiplier = Math.round(parent.sourceQuantity / body.newItem.pack * 1e6) / 1e6;
+          }
+          result = window.connectionRequests[body.requestId] = { changed:true, version: parent.version };
+        }
+        if (window.connectionMode === 'lost') { window.connectionMode = ''; throw new Error('lost'); }
+        return json({ ok:true, result });
+      }
       if (advancedConflict && url.includes('/mappings/34/recipes/')) {
         if (advancedConflict === 'unit') {
           const sibling = url.endsWith('/82');
@@ -154,6 +201,76 @@ const info = async (page, id) => {
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+test('A1-FIX-01 confirmed save, uncertain retry, stale re-read and draft preservation in KO and VI', async () => {
+  const f = await fixture();
+  const data = {
+    ...DATA, connectionWrites: true,
+    menus: [...DATA.menus, menu(11, 'W5', 'Long direct title / 긴 잔술 메뉴', 'Bar', 100000)],
+    mappings: [...DATA.mappings.filter(({ productId }) => productId !== 1),
+      mapping(1, 'manual', { id: 15, version: 1, active: true, codeSnapshot: 'L3' }),
+      mapping(11, 'direct', { id: 25, version: 1, active: true, codeSnapshot: 'W5', inventoryItemId: 1, multiplier: 0.071429,
+        sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' }),
+    ],
+    kegs: [{ ...DATA.kegs[0], id: 9, updatedAt: '2026-12-31T10:00:00.123456+00:00' }],
+  };
+  try {
+    for (const lang of ['ko', 'vi']) {
+      const c = menuConnectionText[lang], t = menuCostText[lang], page = await open(f, { lang, width: lang === 'ko' ? 390 : 320, data });
+      for (const [id, part, quantity] of [[11, 'bar', '45'], [1, 'etc', '350']]) {
+        await page.locator(`[data-part=${part}]`).click();
+        await row(page, id).click();
+        const dialog = page.getByRole('dialog');
+        const amount = dialog.locator('input[inputmode=decimal]');
+        const save = dialog.getByRole('button', { name: c.save, exact: true });
+        assert.equal(await save.isDisabled(), true);
+        await amount.fill(quantity);
+        await dialog.getByRole('checkbox', { name: c.confirm }).check();
+        await page.evaluate(mode => { window.connectionMode = mode; }, id === 11 ? 'lost' : 'conflict');
+        await save.click();
+        if (id === 11) {
+          await dialog.getByText(c.uncertain).waitFor();
+          assert.equal(await amount.inputValue(), quantity);
+          assert.equal(await amount.isDisabled(), true);
+          await dialog.getByRole('button', { name: c.retry }).click();
+        } else {
+          await dialog.getByText(c.stale).waitFor();
+          assert.equal(await amount.inputValue(), quantity);
+          await dialog.getByRole('button', { name: t.reload }).click();
+          assert.equal(await amount.inputValue(), quantity);
+          await dialog.getByRole('checkbox', { name: c.confirm }).check();
+          await save.click();
+        }
+        await dialog.getByText(c.saved, { exact: true }).waitFor();
+        await dialog.getByRole('button', { name: t.close, exact: true }).click();
+        await dialog.waitFor({ state: 'detached' });
+      }
+      const { sent, gets, versions } = await page.evaluate(() => ({ sent: window.sent, gets: window.gets,
+        versions: window.db.mappings.filter(row => [15,25].includes(row.id)).map(row => row.version) }));
+      assert.equal(sent.length, 4);
+      assert.equal(sent[0].body.requestId, sent[1].body.requestId);
+      assert.equal(sent[2].body.kegRevision, '2026-12-31T10:00:00.123456+00:00');
+      assert.notEqual(sent[2].body.requestId, sent[3].body.requestId);
+      assert.deepEqual(versions, [3, 2]);
+      assert.deepEqual(gets, Array(4).fill('/api/admin/pos/menu-costs/core'));
+    }
+    const advanced = await open(f, { query: '?view=deduction&product=11', data });
+    await advanced.getByRole('button', { name: '수정', exact: true }).click();
+    const advancedQuantity = advanced.locator('form input[type=number]').first();
+    await advancedQuantity.fill('42');
+    const form = advancedQuantity.locator('xpath=ancestor::form');
+    await advanced.evaluate(() => { window.confirmAnswer = false; });
+    await form.getByRole('button', { name: '저장', exact: true }).click();
+    assert.deepEqual(await advanced.evaluate(() => window.sent), []);
+    await advanced.evaluate(() => { window.confirmAnswer = true; });
+    await form.getByRole('button', { name: '저장', exact: true }).click();
+    await advanced.waitForFunction(() => window.sent.length === 1);
+    assert.deepEqual(await advanced.evaluate(() => {
+      const { url, body } = window.sent[0];
+      return [url, body.action, body.version, body.quantity, body.oldItem.pack, body.confirmed];
+    }), ['/api/admin/pos/menu-connection', 'edit', 1, '42', 700, true]);
+  } finally { await f.close(); }
+});
 
 for (const width of [320, 390, 1280]) test(`A1 connection details and guarded drafts at ${width}px in KO and VI`, async () => {
   const f = await fixture();

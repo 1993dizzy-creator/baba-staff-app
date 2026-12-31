@@ -71,6 +71,7 @@ type MappingRow = {
   source_package_content_quantity: number | string | null; source_package_content_unit: string | null;
   is_active: boolean; archived_at: string | null; mapping_version: number | null;
   pos_item_code: string | null; pos_product_code_snapshot: string | null;
+  connection_managed_unit?: string | null;
 };
 type RecipeRow = {
   id: number;
@@ -106,16 +107,16 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
       .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active, category, category_vi")
       .order("id").range(from, to), signal),
     readAll<MappingRow>((from, to) => supabaseServer.from("pos_item_mappings")
-      .select("id, pos_product_id, target_type, pos_option_id, mapping_type, inventory_item_id, quantity_multiplier, source_quantity, source_unit, source_package_content_quantity, source_package_content_unit, is_active, archived_at, mapping_version, pos_item_code, pos_product_code_snapshot")
+      .select("*")
       .order("id").range(from, to), signal),
     readAll<RecipeRow>((from, to) => supabaseServer.from("pos_item_mapping_recipes")
       // Read the optional snapshot on either schema without a second request.
       // Only the DTO fields below leave the server.
       .select("*")
       .order("id").range(from, to), signal),
-    readAll<{ pos_product_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string; unit: string | null }>(
+    readAll<{ id: number; updated_at?: string; connection_package_quantity?: number | string | null; pos_product_id: number; inventory_item_id: number; quantity_per_pos_unit: number | string; unit: string | null }>(
       (from, to) => supabaseServer.from("inventory_keg_tracking_mappings")
-        .select("pos_product_id, inventory_item_id, quantity_per_pos_unit, unit")
+        .select("*")
         .eq("target_type", "product").eq("is_active", true).order("id").range(from, to), signal),
     read,
   ]);
@@ -138,6 +139,7 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
 
   const core: MenuCostCoreData = {
     storage: context ? "ready" : "missing",
+    ...(mappings.some((mapping) => Object.hasOwn(mapping, "connection_managed_unit")) ? { connectionWrites: true } : {}),
     menus: products.map((product) => ({
       id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
       nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
@@ -169,9 +171,12 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
       sourcePackageQuantity: nullableNumber(mapping.source_package_content_quantity), sourcePackageUnit: mapping.source_package_content_unit,
       active: mapping.is_active === true, archived: mapping.archived_at != null, version: nullableNumber(mapping.mapping_version),
       codeSnapshot: mapping.pos_product_code_snapshot,
+      ...(mapping.connection_managed_unit != null ? { connectionManagedUnit: mapping.connection_managed_unit } : {}),
       rows: rowsByMapping.get(Number(mapping.id)) ?? [],
     })),
     kegs: kegs.map((keg) => ({
+      id: Number(keg.id), updatedAt: keg.updated_at,
+      ...(keg.connection_package_quantity != null ? { savedPack: Number(keg.connection_package_quantity) } : {}),
       productId: Number(keg.pos_product_id), inventoryItemId: Number(keg.inventory_item_id),
       quantity: Number(keg.quantity_per_pos_unit), unit: keg.unit || "ml",
     })),

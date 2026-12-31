@@ -20,7 +20,7 @@ const BASE = `
   create table pos_item_mapping_recipes(id bigint primary key, mapping_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric(12,4) not null check (quantity_per_pos_unit > 0),
     source_quantity numeric check (source_quantity > 0), source_unit text, is_active boolean not null default true,
     source_package_content_quantity numeric check (source_package_content_quantity > 0), source_package_content_unit text, is_required boolean default true, version integer default 1);
-  create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null);
+  create table inventory_keg_tracking_mappings(id bigint primary key, target_type text not null, pos_product_id bigint not null, inventory_item_id bigint not null, quantity_per_pos_unit numeric not null, unit text not null, is_active boolean not null, updated_at timestamptz not null default now());
   create table pos_sales_receipts(id bigint primary key, business_date date not null default '2026-12-26', payment_status integer, is_canceled boolean not null default false);
   create table pos_sales_receipt_lines(id bigint generated always as identity, receipt_id bigint, ref_detail_id text, parent_ref_detail_id text, business_date date not null, item_id text, quantity numeric not null, final_amount numeric not null, item_code text, item_name text, inventory_item_type integer, mapping_status text not null default 'unmapped',
     ref_detail_type integer default 1, is_option boolean not null default false, is_canceled boolean not null default false, is_excluded boolean not null default false, payment_status integer default 3, raw_json jsonb not null default '{}');
@@ -89,7 +89,7 @@ async function rpc(name, args, on = service) {
   await admin.query(`create role anon; create role authenticated; create role service_role bypassrls;
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role; alter default privileges in schema public grant execute on functions to anon, authenticated, service_role; ${BASE}`);
   const service = await cluster.connect('service_role');
-  const once = async (name, args) => { const result = await rpc(name, args); const hook = hooks.afterRpc; await hook?.(name); return result; };
+  const once = async (name, args) => { const result = await rpc(name, args, hooks.rpcConnection?.(args) ?? service); const hook = hooks.afterRpc; await hook?.(name); return result; };
   const stubs = new Map([['next/server', { NextResponse: { json: (value, init) => Response.json(value, init) } }], ['@/lib/supabase/server', { supabaseServer: {
     from, rpc: (...args) => { const pending = once(...args); pending.abortSignal = () => pending; return pending; },
   } }],
@@ -98,12 +98,15 @@ async function rpc(name, args, on = service) {
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const coreRoute = load('app/api/admin/pos/menu-costs/core/route.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
+  const connectionRoute = load('app/api/admin/pos/menu-connection/route.ts', stubs, cache);
+  const legacyMappingRoute = load('app/api/admin/pos/mappings/[id]/route.ts', stubs, cache);
+  const legacyKegRoute = load('app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', stubs, cache);
   const catalogRoute = load('app/api/admin/pos/mappings/route.ts', stubs, cache);
   const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
   const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
+return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

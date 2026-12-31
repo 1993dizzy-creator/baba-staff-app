@@ -24,12 +24,14 @@ const OK = { status: 200 };
 const MAPPING_404 = { status: 404, error: 'POS mapping was not found.' };
 const KEG_400 = { status: 400, error: 'Selected inventory item is not a valid ml Keg item.' };
 const CORE = 'app/api/admin/pos/menu-costs/core/route.ts';
+const CONNECTION = 'app/api/admin/pos/menu-connection/route.ts';
 const routes = [
   ['app/api/pos/products/route.ts', 'GET', SALES, OK],
   ['app/api/admin/pos/products/sync/route.ts', 'POST', SALES, OK],
   ['app/api/pos/products/rebuild-from-receipts/route.ts', 'POST', ['owner', 'master'], OK],
   ['app/api/admin/pos/mappings/route.ts', 'GET', ALL, OK],
   [CORE, 'GET', ALL, { status: 503 }],
+  [CONNECTION, 'POST', ALL, { status: 400 }],
   ['app/api/admin/pos/mappings/route.ts', 'POST', ALL, { status: 400, error: 'posProductId and mappingType are required.' }],
   ['app/api/admin/pos/mappings/reconcile/route.ts', 'POST', ALL, OK],
   ['app/api/admin/pos/mappings/validation/route.ts', 'GET', ALL, OK],
@@ -42,8 +44,8 @@ const routes = [
   ['app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', 'DELETE', ALL, MAPPING_404],
   ['app/api/admin/inventory/keg-tracking-mappings/route.ts', 'GET', ALL, OK],
   ['app/api/admin/inventory/keg-tracking-mappings/route.ts', 'POST', ALL, KEG_400],
-  ['app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', 'PATCH', ALL, KEG_400],
-  ['app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', 'DELETE', ALL, { status: 404, error: 'Keg tracking mapping was not found.' }],
+  ['app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', 'PATCH', ALL, { status: 409, error: 'Reload and confirm the connection edit.' }],
+  ['app/api/admin/inventory/keg-tracking-mappings/[id]/route.ts', 'DELETE', ALL, { status: 409, error: 'Reload and confirm the connection edit.' }],
   ['app/api/admin/sales/category-groups/route.ts', 'GET', SALES, OK],
   ['app/api/admin/sales/category-groups/route.ts', 'POST', SALES, OK],
 ];
@@ -138,7 +140,7 @@ async function call(path, method, harness, db = fakeDb()) {
   try {
     const response = await api[method](request(method), context).catch(() => Response.json({}, { status: 599 }));
     const body = await response.clone().json().catch(() => ({}));
-    return { status: response.status, error: body.error ?? (path === CORE ? body.code : undefined), body };
+    return { status: response.status, error: body.error ?? ([CORE, CONNECTION].includes(path) ? body.code : undefined), body };
   } finally { console.error = log; }
 }
 
@@ -184,7 +186,8 @@ test('roles follow the existing per-method lists: denied roles get 403 despite a
         assert.ok(!AUTH_CODES.includes(result.error), `${method} ${path} ${role} must pass the gate (got ${JSON.stringify(result)})`);
         assert.deepEqual({ status: result.status, ...(expected.error ? { error: result.error } : {}) }, expected, `${method} ${path} ${role} must reach its business response (got ${JSON.stringify(result)})`);
         // 400 answers are the route's own input validation, reached only after the gate.
-        if (expected.status !== 400) assert.ok(db.ops.length > 0 || fetches.length > before, `${method} ${path} ${role} must run its business query or internal sync`);
+        if (expected.status === 409) assert.equal(db.ops.length, 0, `${method} ${path} missing revision must not access business tables`);
+        if (![400, 409].includes(expected.status)) assert.ok(db.ops.length > 0 || fetches.length > before, `${method} ${path} ${role} must run its business query or internal sync`);
       } else {
         assert.deepEqual({ status: result.status, error: result.error }, { status: 403, error: 'FORBIDDEN' }, `${method} ${path} ${role}`);
         assert.equal(db.ops.length, 0, `${method} ${path} ${role} denied must not touch business tables`);
@@ -246,6 +249,7 @@ test('a failed session user lookup returns the JSON 500 contract with no busines
     assert.equal(result.status, 500, `${method} ${path} (got ${JSON.stringify(result)})`);
     assert.equal(result.body.ok, false, `${method} ${path} must answer JSON ok:false`);
     if (path === CORE) assert.equal(result.body.code, 'COST_LOAD_FAILED');
+    else if (path === CONNECTION || path.endsWith('keg-tracking-mappings/[id]/route.ts')) assert.equal(result.body.code, 'POS_CONNECTION_RETRY');
     else assert.match(String(result.error), /Failed to verify authenticated actor/, `${method} ${path}`);
     assert.equal(db.ops.length, 0, `${method} ${path} must not touch business tables`);
     assert.equal(fetches.length, before, `${method} ${path} must not call an internal sync`);

@@ -1,4 +1,4 @@
-import { evaluateLines, toManagedQuantity, unitChoices, type CostInventoryItem, type CostMenu } from "./menu-cost.ts";
+import { evaluateLines, toManagedQuantity, type CostInventoryItem, type CostMenu } from "./menu-cost.ts";
 import type { MenuDeduction } from "./menu-deduction.ts";
 
 export function menuConnection(menu: CostMenu, deduction: MenuDeduction) {
@@ -28,7 +28,10 @@ export const isKegItem = (item: CostInventoryItem) =>
 
 export function connectionUnits(item: CostInventoryItem, kind: "direct" | "keg") {
   if (kind === "keg") return isKegItem(item) ? ["ml"] : [];
-  return unitChoices(item).filter((unit) => unit.trim());
+  const pack = item.contentUnit?.trim().toLowerCase();
+  const content = item.contentQuantity != null && item.contentQuantity > 0
+    ? pack === "ml" ? ["ml", "L"] : pack === "g" ? ["g", "kg"] : [] : [];
+  return [...new Set([item.unit, ...content])].filter((unit) => unit.trim());
 }
 
 export function plainConnectionQuantity(value: number) {
@@ -71,7 +74,8 @@ export function displayConnectionQuantity(value: string) {
 export function previewConnection(item: CostInventoryItem, quantity: number, unit: string, items: ReadonlyMap<number, CostInventoryItem>) {
   const managed = toManagedQuantity(quantity, unit, item);
   if (managed === null || !Number.isFinite(managed) || managed <= 0 || !item.isActive) return null;
-  const { total } = evaluateLines([{ inventoryItemId: item.id, quantity, unit }], items);
+  const { lines, total } = evaluateLines([{ inventoryItemId: item.id, quantity, unit }], items);
+  if (lines[0]?.issue === "package_conflict") return null;
   return { managed, estimate: total !== null && Number.isFinite(total) ? total : null };
 }
 

@@ -246,6 +246,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : <p className={styles.empty}>{t.empty}</p>}
           {active && target && currentMenu && connection && !showRecipe ? (
             <MenuConnectionEditor key={target.productId} menu={currentMenu} connection={connection} costs={costs} lang={lang}
+              writesEnabled={data.connectionWrites === true}
               dataCurrent={!failed && !refreshing && !unconfirmed.has(target.productId)}
               onReload={load} onClose={close} onRecipe={() => setShowRecipe(true)}
               onAdvanced={() => { close(); onAdvanced(target); }} />

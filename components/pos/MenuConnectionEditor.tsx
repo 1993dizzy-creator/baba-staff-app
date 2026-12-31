@@ -6,6 +6,7 @@ import { PART_META } from "@/lib/common/parts";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel } from "@/lib/pos/ingredient-categories";
+import { connectionInventory, ConnectionWriteError, sendConnection, type ConnectionEdit, type ConnectionRequest } from "@/lib/pos/connection-request";
 import { ambiguousConnectionQuantity, connectionQuantity, connectionUnits, displayConnectionQuantity, isKegItem, kegNameVolume, plainConnectionQuantity, previewConnection, type menuConnection } from "@/lib/pos/menu-connection";
 import { type CostInventoryItem, type CostMenu, type MenuCosts } from "@/lib/pos/menu-cost";
 import { classifyMenu, menuTitle } from "@/lib/pos/menu-part";
@@ -18,6 +19,7 @@ type Props = {
   costs: MenuCosts;
   lang: "ko" | "vi";
   dataCurrent: boolean;
+  writesEnabled: boolean;
   onReload: () => Promise<boolean>;
   onClose: () => void;
   onRecipe: () => void;
@@ -28,11 +30,11 @@ const number = (value: number) => value.toLocaleString("en-US", { maximumFractio
 const amount = (value: number | null | undefined, unit?: string | null) =>
   value == null || !Number.isFinite(value) ? "—" : [number(value), unit].filter(Boolean).join(" ");
 
-export default function MenuConnectionEditor({ menu, connection, costs, lang, dataCurrent, onReload, onClose, onRecipe, onAdvanced }: Props) {
+export default function MenuConnectionEditor({ menu, connection, costs, lang, dataCurrent, writesEnabled, onReload, onClose, onRecipe, onAdvanced }: Props) {
   const t = menuCostText[lang], d = menuDeductionText[lang], c = menuConnectionText[lang];
   const dialogRef = useRef<HTMLDialogElement>(null);
   const heading = useId(), warning = useId(), pickerId = useId();
-  const [draft, setDraft] = useState<{ itemId: number | null; quantity: string; unit: string } | null>(null);
+  const [draft, setDraft] = useState<{ itemId: number | null; quantity: string; unit: string; basis: string } | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [editingQuantity, setEditingQuantity] = useState(false);
   const [ambiguousPaste, setAmbiguousPaste] = useState(false);
@@ -40,6 +42,10 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
   const [query, setQuery] = useState("");
   const [part, setPart] = useState("");
   const [category, setCategory] = useState("all");
+  const pending = useRef<ConnectionRequest | null>(null);
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<"saved" | "unchanged" | "stale" | "retry" | "unavailable" | "rejected" | null>(null);
   const keg = connection.kind === "keg";
   const name = menuTitle(menu, lang);
   const itemName = (item: CostInventoryItem) => (lang === "vi" ? item.nameVi || item.name : item.name || item.nameVi) || `#${item.id}`;
@@ -50,8 +56,13 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
     unit: connection.sourceUnit ?? current?.unit ?? "",
   };
   const initial = connection.status === "review" ? { ...stored, quantity: "" } : stored;
-  const values = draft ?? initial;
-  const item = values.itemId === null ? undefined : costs.itemById.get(values.itemId);
+  const selectedId = draft ? draft.itemId : initial.itemId;
+  const item = selectedId === null ? undefined : costs.itemById.get(selectedId);
+  const inventoryBasis = (stock: CostInventoryItem) =>
+    connectionInventory(stock.id, stock.unit, stock.isActive, stock.contentQuantity, stock.contentUnit);
+  const draftBasis = (stock?: CostInventoryItem) => JSON.stringify([current && inventoryBasis(current), stock && inventoryBasis(stock)]);
+  const needsEntry = draft !== null && draft.basis !== draftBasis(item);
+  const values = draft ? { ...draft, quantity: needsEntry ? "" : draft.quantity } : initial;
   const units = item ? connectionUnits(item, connection.kind) : [];
   const quantity = connectionQuantity(values.quantity);
   const status = dataCurrent ? connection.status : "unknown";
@@ -76,6 +87,65 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
   const beforeManaged = managedText(storedManaged, keg ? "ml" : status === "direct" ? current?.unit : null);
   const afterManaged = managedText(preview ? displayedManaged : null, keg ? "ml" : item?.unit);
   const savedSource = amount(connection.sourceQuantity, stored.unit);
+  const parent = connection.mapping, kegLink = connection.keg;
+  const validParent = parent?.active && !parent.archived && parent.id && parent.version && menu.code && menu.posItemId;
+  const kegPackChanged = Boolean(kegLink?.savedPack && current && kegLink.savedPack !== current.contentQuantity);
+  const eligible = Boolean(validParent && (keg
+    ? (status === "keg" || (status === "review" && kegPackChanged && current && isKegItem(current)))
+      && parent.type === "manual" && kegLink?.id && kegLink.updatedAt
+    : parent.type === "direct" && status !== "unknown"));
+  const edit: ConnectionEdit | null = eligible && parent?.id && parent.version && menu.code && menu.posItemId
+    && current?.isActive && item && preview && quantity !== null ? {
+      action: "edit", productId: menu.id, posItemId: menu.posItemId, code: menu.code,
+      mappingId: parent.id, version: parent.version, oldItem: inventoryBasis(current), newItem: inventoryBasis(item),
+      quantity: plainConnectionQuantity(quantity), unit: values.unit,
+      ...(keg && kegLink?.id && kegLink.updatedAt
+        ? { kind: "keg", kegId: kegLink.id, kegRevision: kegLink.updatedAt, basis: { quantity: kegLink.quantity, unit: kegLink.unit } }
+        : { kind: "direct", basis: { multiplier: parent.multiplier, sourceQuantity: parent.sourceQuantity,
+            sourceUnit: parent.sourceUnit, pack: parent.sourcePackageQuantity ?? null, packUnit: parent.sourcePackageUnit ?? null } }),
+    } : null;
+  const locked = busy || Boolean(pending.current) || feedback === "stale";
+
+  async function save() {
+    if (busyRef.current || !writesEnabled || feedback === "stale") return;
+    const saved = pending.current ?? (edit && confirmed && changed ? { ...edit, confirmed: true as const, requestId: crypto.randomUUID() } : null);
+    if (!saved) return;
+    pending.current = saved;
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = await sendConnection(saved);
+      pending.current = null;
+      setConfirmed(false);
+      setFeedback(result.changed ? "saved" : "unchanged");
+      setDraft(null);
+      await onReload();
+    } catch (error) {
+      if (error instanceof ConnectionWriteError && error.status < 500) {
+        pending.current = null;
+        setConfirmed(false);
+        setFeedback(error.status === 409 ? "stale" : "rejected");
+      } else if (error instanceof ConnectionWriteError && error.status === 503) {
+        setFeedback("unavailable");
+      } else {
+        setFeedback("retry");
+      }
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  const reload = () => {
+    if (busyRef.current) return;
+    void onReload().then((ok) => {
+      if (!ok) return;
+      // Keep the pending request on an uncertain response. It is the same
+      // request even if this read observes a subsequent edit.
+      if (!pending.current) setFeedback(null);
+      setConfirmed(false);
+    });
+  };
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -100,10 +170,11 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
   }, []);
 
   const leave = (go: () => void) => {
-    if (!changed || window.confirm(t.discard)) go();
+    if (!busyRef.current && ((!changed && !pending.current) || window.confirm(t.discard))) go();
   };
   const update = (patch: Partial<typeof initial>) => {
-    setDraft({ ...values, ...patch });
+    const next = { ...values, ...patch };
+    setDraft({ ...next, basis: draftBasis(next.itemId === null ? undefined : costs.itemById.get(next.itemId)) });
     setConfirmed(false);
     setAmbiguousPaste(false);
   };
@@ -116,7 +187,8 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
 
   return (
     <dialog ref={dialogRef} className={styles.dialog} aria-labelledby={heading} data-connection-editor={connection.kind}
-      onCancel={(event) => { event.preventDefault(); leave(onClose); }}>
+      onCancel={(event) => { event.preventDefault(); leave(onClose); }}
+      onClose={() => { if (busyRef.current || changed || pending.current) dialogRef.current?.showModal(); else onClose(); }}>
       <header className={styles.dialogHeader}>
         <div>
           <h2 id={heading}>
@@ -134,7 +206,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
       </header>
       <div className={`${styles.dialogBody} ${styles.connectionBody}`}>
         {!dataCurrent ? <p className={styles.notice} role="status">{t.staleRead} <button type="button" className={styles.link}
-          onClick={() => leave(() => { void onReload().then((ok) => { if (ok) { setDraft(null); setConfirmed(false); } }); })}>{t.reload}</button></p> : null}
+          onClick={reload}>{t.reload}</button></p> : null}
         <h3>{keg ? c.kegSection : c.section}</h3>
         <section className={styles.connectionItem}>
           <div>
@@ -142,7 +214,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
             <strong>{current ? [current.code, itemName(current)].filter(Boolean).join(" · ") : c.missing}</strong>
             {current ? <small>{[ingredientCategoryLabel(current, lang), current.unit].filter(Boolean).join(" · ")}</small> : null}
           </div>
-          <button type="button" className={styles.link} disabled={!dataCurrent}
+          <button type="button" className={styles.link} disabled={!dataCurrent || locked}
             aria-expanded={picking} aria-controls={picking ? pickerId : undefined}
             onClick={() => { setQuery(""); setPart(""); setCategory("all"); setPicking(!picking); }}>{c.change}</button>
         </section>
@@ -171,7 +243,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
         <div className={styles.connectionFields}>
           <label>{c.quantity}
             <input inputMode="decimal" value={editingQuantity ? values.quantity : displayConnectionQuantity(values.quantity)}
-              aria-invalid={Boolean(values.quantity && quantity === null)} disabled={!dataCurrent}
+              aria-invalid={Boolean(values.quantity && quantity === null)} disabled={!dataCurrent || locked}
               onFocus={() => setEditingQuantity(true)} onBlur={() => setEditingQuantity(false)}
               onChange={(event) => update({ quantity: event.target.value })}
               onPaste={(event) => {
@@ -189,14 +261,14 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
               }} />
           </label>
           <label>{c.unit}
-            <select value={values.unit} disabled={!dataCurrent || units.length < 2} onChange={(event) => update({ unit: event.target.value, quantity: "" })}>
+            <select value={values.unit} disabled={!dataCurrent || locked || units.length < 2} onChange={(event) => update({ unit: event.target.value, quantity: "" })}>
               {!units.includes(values.unit) ? <option value={values.unit}>{values.unit || "—"}</option> : null}
               {units.map((unit) => <option key={unit} value={unit}>{unit}</option>)}
             </select>
           </label>
         </div>
         {ambiguousPaste ? <p className={styles.hint} role="status">{t.ambiguousQuantity}</p> : null}
-        {changed && !preview ? <p className={styles.hint} role="status">{c.invalid}</p> : null}
+        {needsEntry ? <p className={styles.hint} role="status">{c.review}</p> : changed && !preview ? <p className={styles.hint} role="status">{c.invalid}</p> : null}
         <dl className={styles.connectionBasis}>
           <div><dt>{keg ? c.kegCapacity : item?.contentQuantity ? c.package : c.measure}</dt><dd>
             {item?.contentQuantity ? amount(item.contentQuantity, keg ? item.contentUnit : [item.contentUnit, item.unit].filter(Boolean).join("/")) : item?.unit || "—"}
@@ -213,7 +285,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
             <div><dt>{c.after}</dt><dd>{changed && preview && item ? `${itemName(item)} · ${amount(quantity, values.unit)}` : "—"}
               {!keg && preview && afterManaged !== amount(quantity, values.unit) ? <small>{afterManaged}</small> : null}</dd></div>
           </dl>
-          <label><input type="checkbox" checked={confirmed} disabled={!changed || !preview || ambiguousPaste} onChange={(event) => setConfirmed(event.target.checked)} />{c.confirm}</label>
+          <label><input type="checkbox" checked={confirmed} disabled={!changed || !preview || locked || ambiguousPaste} onChange={(event) => setConfirmed(event.target.checked)} />{c.confirm}</label>
         </section> : null}
         <div className={styles.connectionWarning} role="status">
           <strong>{c.hold}</strong>
@@ -229,7 +301,8 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
         <details className={styles.fold}><summary>{c.admin}</summary>
           <dl className={styles.connectionBasis}>
             <div><dt>{c.parentVersion}</dt><dd>{connection.mapping?.version ?? "—"}</dd></div>
-            {!keg ? <div><dt>{c.storedPack}</dt><dd>{amount(connection.mapping?.sourcePackageQuantity, connection.mapping?.sourcePackageUnit)}</dd></div> : null}
+            {!keg ? <div><dt>{c.storedPack}</dt><dd>{amount(connection.mapping?.sourcePackageQuantity, connection.mapping?.sourcePackageUnit)}</dd></div>
+              : kegLink?.savedPack ? <div><dt>{c.storedPack}</dt><dd>{amount(kegLink.savedPack, "ml")}</dd></div> : null}
           </dl>
           <div className={styles.connectionLinks}>
             <button type="button" className={styles.link} onClick={() => leave(onRecipe)}>{c.recipe}</button>
@@ -239,8 +312,13 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
       </div>
       <footer className={`${styles.dialogFooter} ${styles.connectionFooter}`}>
         <div><small>{c.cost}</small><strong>{preview?.estimate != null ? won(preview.estimate) : "—"}</strong></div>
-        <button type="button" className={styles.primary} aria-describedby={warning} disabled>{c.save}</button>
-        <p id={warning}>{c.saveHold}</p>
+        <button type="button" className={styles.primary} aria-describedby={warning}
+          disabled={busy || !writesEnabled || feedback === "stale" || (!pending.current && (!edit || !changed || !confirmed))}
+          onClick={() => void save()}>{feedback === "retry" || (pending.current && feedback === "unavailable") ? c.retry : c.save}</button>
+        <p id={warning} role="status">
+          {feedback === "retry" ? c.uncertain : feedback ? c[feedback] : !writesEnabled ? c.saveHold : null}
+          {feedback === "stale" ? <button type="button" className={styles.link} onClick={reload}>{t.reload}</button> : null}
+        </p>
       </footer>
     </dialog>
   );

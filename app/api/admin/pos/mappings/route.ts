@@ -64,6 +64,8 @@ type KegTrackingMappingRow = {
   quantity_per_pos_unit: number | string;
   unit: string;
   is_active: boolean;
+  updated_at: string;
+  connection_package_quantity?: number | string | null;
 };
 type SerializedKegTrackingMapping = {
   id: number;
@@ -72,6 +74,8 @@ type SerializedKegTrackingMapping = {
   quantityPerPosUnit: number;
   unit: string;
   isActive: boolean;
+  updatedAt: string;
+  savedPack: number | null;
 };
 type ComboChildSummary = {
   childId: string;
@@ -251,9 +255,7 @@ async function fetchAllProducts() {
 async function fetchActiveKegTrackingMappings() {
   const { data, error } = await supabaseServer
     .from("inventory_keg_tracking_mappings")
-    .select(
-      "id, inventory_item_id, target_type, pos_product_id, pos_option_id, quantity_per_pos_unit, unit, is_active"
-    )
+    .select("*")
     .eq("target_type", "product")
     .eq("is_active", true);
 
@@ -267,7 +269,7 @@ async function fetchAllMappings() {
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await supabaseServer
       .from("pos_item_mappings")
-      .select(MAPPING_SELECT)
+      .select("*")
       .order("id", { ascending: true })
       .range(from, from + PAGE_SIZE - 1);
 
@@ -369,6 +371,7 @@ function serializeMapping(
     posProductId: mapping.pos_product_id == null ? null : Number(mapping.pos_product_id),
     posOptionId: mapping.pos_option_id,
     mappingVersion: Number(mapping.mapping_version ?? 1),
+    connectionManagedUnit: mapping.connection_managed_unit ?? null,
     posItemCode: mapping.pos_item_code,
     posItemName: mapping.pos_item_name,
     productCodeSnapshot: mapping.pos_product_code_snapshot,
@@ -416,6 +419,8 @@ function serializeKegTrackingMapping(
     quantityPerPosUnit: Number(mapping.quantity_per_pos_unit),
     unit: mapping.unit || "ml",
     isActive: mapping.is_active === true,
+    updatedAt: mapping.updated_at,
+    savedPack: mapping.connection_package_quantity == null ? null : Number(mapping.connection_package_quantity),
   };
 }
 

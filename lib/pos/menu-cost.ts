@@ -66,6 +66,7 @@ export type DeductionMapping = {
   active?: boolean;
   archived?: boolean;
   codeSnapshot?: string | null;
+  connectionManagedUnit?: string | null;
   version?: number | null;
   rows: DeductionLine[];
 };
@@ -82,7 +83,7 @@ export type DeductionLine = {
   required?: boolean | null;
   version?: number | null;
 };
-export type KegLink = { productId: number; inventoryItemId: number; quantity: number; unit: string };
+export type KegLink = { id?: number; updatedAt?: string; savedPack?: number; productId: number; inventoryItemId: number; quantity: number; unit: string };
 export type CostMenuOption = { id: string; name: string; group: string; price: number; identified?: false };
 export type CostMenu = {
   id: number;
@@ -105,6 +106,7 @@ export type MenuCostCoreData = {
   recipes: CostRecipe[];
   // Whether this user may verify. Only for what the screen offers; the server and the database decide.
   canVerify?: boolean;
+  connectionWrites?: boolean;
   // Present when the response includes inactive/archived settings and unresolved legacy codes.
   deductionLegacyCodes?: string[];
 };
