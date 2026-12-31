@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import MenuCostEditor, { type CostTarget } from "@/components/pos/MenuCostEditor";
+import MenuConnectionEditor from "@/components/pos/MenuConnectionEditor";
 import { StatusBadge } from "@/components/pos/MenuCostParts";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
@@ -11,9 +12,10 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
 import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
+import { menuConnection } from "@/lib/pos/menu-connection";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
-import { menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
+import { menuConnectionText, menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
 type RecipeStatus = Exclude<MenuStatus, "excluded"> | "unknown";
@@ -35,6 +37,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const filterPanelId = useId();
   const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
+  const [showRecipe, setShowRecipe] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState<Map<number, Set<string | null>>>(() => new Map());
   const request = useRef<AbortController | null>(null);
 
@@ -84,10 +87,12 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   // The POS name and both languages stay searchable, whichever is on screen.
   const rows = useMemo(() => costs && data && deduction ? data.menus.map((menu) => {
     const status = menuStatus(costs, menu);
+    const connection = menuConnection(menu, deduction);
     return {
       menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code),
       status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
-      deductionStatus: failed || refreshing || unconfirmed.has(menu.id) ? "unknown" as const : deduction.statusFor(menu),
+      deductionStatus: failed || refreshing || unconfirmed.has(menu.id) ? "unknown" as const : connection?.status ?? deduction.statusFor(menu),
+      connection,
       text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
     };
   }) : [], [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
@@ -121,6 +126,10 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
       record.productId !== target.productId || record.optionId !== target.optionId), ...records],
   });
   const close = useCallback(() => setTarget(null), []);
+  const open = (value: CostTarget) => { setShowRecipe(false); setTarget(value); };
+  const currentMenu = target && costs?.menuById.get(target.productId);
+  const connection = currentMenu && target?.optionId === null && deduction ? menuConnection(currentMenu, deduction) : null;
+  const connectionLabels = menuConnectionText[lang].statuses;
 
   return (
     <Container noPaddingTop>
@@ -216,25 +225,34 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, title, category, status, deductionStatus }) => (
+              {visible.map(({ menu, title, category, status, deductionStatus, connection }) => (
                 <li key={menu.id}>
-                  <button type="button" className={styles.row} onClick={() => setTarget({ productId: menu.id, optionId: null })}
+                  <button type="button" className={styles.row} onClick={() => open({ productId: menu.id, optionId: null })}
                     data-menu={menu.id} data-deduction-status={deductionStatus}>
                     <span className={styles.menuCode} data-category-color={category} data-code-length={menu.code && menu.code.length > 5 ? "long" : menu.code && menu.code.length > 3 ? "medium" : undefined}>
                       <span>{menu.code || "-"}</span>
                     </span>
                     <strong className={styles.rowName}>{title}</strong>
-                    {status === "unknown" ? <span className={styles.badge} data-status={status}>{d.recipeUnknown}</span> : <StatusBadge status={status} t={t} short />}
+                    {connection ? (
+                      <span className={styles.badge} data-connection={deductionStatus === "unknown" ? "unknown" : connection.status}>
+                        {connectionLabels[deductionStatus === "unknown" ? "unknown" : connection.status]}
+                      </span>
+                    ) : status === "unknown" ? <span className={styles.badge} data-status={status}>{d.recipeUnknown}</span> : <StatusBadge status={status} t={t} short />}
                     <span className={styles.arrow} aria-hidden="true">›</span>
                   </button>
                 </li>
               ))}
             </ul>
           ) : <p className={styles.empty}>{t.empty}</p>}
-          {active && target && costs.menuById.has(target.productId) ? (
+          {active && target && currentMenu && connection && !showRecipe ? (
+            <MenuConnectionEditor key={target.productId} menu={currentMenu} connection={connection} costs={costs} lang={lang}
+              dataCurrent={!failed && !refreshing && !unconfirmed.has(target.productId)}
+              onReload={load} onClose={close} onRecipe={() => setShowRecipe(true)}
+              onAdvanced={() => { close(); onAdvanced(target); }} />
+          ) : active && target && currentMenu ? (
             <MenuCostEditor key={`${target.productId}:${target.optionId ?? ""}`} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
               dataCurrent={!failed && !refreshing}
-              onOpen={setTarget} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
+              onOpen={open} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : null}
         </>

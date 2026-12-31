@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createMenuCosts, evaluateLines, menuOptions, menuStatus, toManagedQuantity, unitChoices } from '../lib/pos/menu-cost.ts';
+import { connectionQuantity, connectionUnits, displayConnectionQuantity, menuConnection, previewConnection } from '../lib/pos/menu-connection.ts';
+import { createMenuDeduction } from '../lib/pos/menu-deduction.ts';
 import { menuCostText } from '../lib/text/menu-cost.ts';
 
 const item = (id, unit, price, over = {}) => ({ id, name: `item ${id}`, nameVi: null, code: null, part: 'kitchen', unit, price, contentQuantity: null, contentUnit: null, isActive: true, priceDate: '2026-12-01', ...over });
@@ -56,6 +58,46 @@ const recipe = (id, productId, lines, over = {}) => ({ id, kind: 'recipe', targe
 const asVerified = row => ({ ...row, verifiedAt: '2026-12-26T00:00:00Z', verifiedUnitCost: 1, lines: row.lines.map(line => ({ ...line, verifiedUnitPrice: byId.get(line.inventoryItemId).price })) });
 const make = over => createMenuCosts({ storage: 'ready', salesFrom: '', salesThrough: '', menus: [], inventory, mappings: [], kegs: [], recipes: [], sales: [], ...over });
 const short = value => [value.status, value.basis, value.level, value.total === null ? null : Math.round(value.total), value.reason];
+
+test('A1 classification uses active inventory, mapping shape and package evidence', () => {
+  const product = menu(1, { code: 'W5' });
+  const direct = mapping(1, 'direct', { active: true, targetType: 'product', inventoryItemId: 1,
+    multiplier: 0.071429, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' });
+  const manual = mapping(1, 'manual', { active: true, targetType: 'product' });
+  const kegLink = { productId: 1, inventoryItemId: 9, quantity: 2700, unit: 'ml' };
+  const classify = (patch = {}, target = product) => menuConnection(target, createMenuDeduction({
+    menus: [target], inventory, mappings: [direct], kegs: [], deductionLegacyCodes: [], ...patch,
+  }));
+  assert.equal(classify().status, 'direct');
+  assert.equal(classify({ inventory: [] }).status, 'review');
+  assert.equal(classify({ inventory: [{ ...gin, isActive: false }] }).status, 'review');
+  assert.equal(classify({ inventory: [{ ...gin, unit: 'L' }] }).status, 'review');
+  assert.equal(classify({ mappings: [direct, { ...direct }] }).status, 'review');
+  assert.equal(classify({ mappings: [{ ...direct, active: false }] }).status, 'review');
+  assert.equal(classify({ mappings: [{ ...direct, archived: true }] }), null);
+  assert.equal(classify({ mappings: [], kegs: [kegLink] }).status, 'review');
+  assert.equal(classify({ mappings: [manual], kegs: [kegLink, kegLink] }).status, 'review');
+  assert.equal(classify({ mappings: [manual], kegs: [{ ...kegLink, quantity: 0 }] }).status, 'review');
+  assert.equal(classify({ mappings: [manual], kegs: [kegLink] }).status, 'keg');
+  assert.equal(classify({ mappings: [] }), null);
+  assert.equal(classify({}, { ...product, options: [{ id: 'shot' }] }), null);
+  assert.equal(classify({}, { ...product, children: [{ productId: 2 }] }), null);
+});
+
+test('A1 decimal input and unit previews preserve quantities without silently repairing invalid text', () => {
+  assert.equal(displayConnectionQuantity('20000'), '20,000');
+  assert.equal(connectionQuantity('12,34'), 12.34);
+  assert.equal(connectionQuantity('1,234.567'), 1234.567);
+  assert.equal(displayConnectionQuantity('1234.5670'), '1,234.5670');
+  for (const value of ['', '0', '-1', '20,000', '001.3.5', '1e9', 'NaN', '9007199254740993', '1.234567890123456789']) {
+    assert.equal(connectionQuantity(value), null, value);
+  }
+  assert.equal(previewConnection(gin, 45, 'ml', byId).managed, previewConnection(gin, 0.045, 'L', byId).managed);
+  near(previewConnection(gin, 50, 'ml', byId).managed, 50 / 700);
+  near(previewConnection({ ...gin, contentQuantity: 750 }, 50, 'ml', byId).managed, 50 / 750);
+  assert.deepEqual(connectionUnits(keg, 'keg'), ['ml']);
+  assert.deepEqual(connectionUnits(gin, 'keg'), []);
+});
 
 test('recipe status: registered is not verified, a lost price opens the cost, a lost item opens the recipe', () => {
   const recipes = [recipe(1, 1, [[2, 100, 'g']]), asVerified(recipe(2, 2, [[2, 100, 'g']])), asVerified(recipe(3, 3, [[2, 100, 'g'], [4, 1, 'kg']])), asVerified(recipe(4, 4, [[6, 1, 'kg']])), asVerified(recipe(5, 5, []))];

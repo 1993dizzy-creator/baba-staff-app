@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { maintenanceFixture } from './non-ledger-maintenance-browser.mjs';
-import { menuCostText, menuDeductionText } from '../lib/text/menu-cost.ts';
+import { menuConnectionText, menuCostText, menuDeductionText } from '../lib/text/menu-cost.ts';
 import { classifyMenu, menuTitle } from '../lib/pos/menu-part.ts';
 import { POS_MENU_NAMES } from './helpers/pos-menu-names.mjs';
 import { stockItems } from './helpers/inventory-stock.mjs';
@@ -136,10 +136,137 @@ const row = (page, id) => page.locator(`[data-menu="${id}"]`);
 const PART = { 1: 'etc', 2: 'bar', 3: 'bar', 4: 'kitchen', 5: 'kitchen', 6: 'etc' };
 const see = async (page, id) => { await page.locator(`[data-part="${PART[id]}"]`).click(); return row(page, id); };
 // What the row says, then cost and sales in the recipe screen.
-const info = async (page, id) => { const d = page.getByRole('dialog'), line = await (await see(page, id)).innerText(); await row(page, id).click(); await d.locator('[data-fold=cost] summary').click(); const text = `${line}\n${await d.locator('[data-fold=cost]').innerText()}`; await d.locator('header button').last().click(); await d.waitFor({ state: 'detached' }); return text; };
+const originalRecipe = async (dialog, lang) => {
+  const text = menuConnectionText[lang];
+  await dialog.getByText(text.admin, { exact: true }).click();
+  await dialog.getByRole('button', { name: text.recipe, exact: true }).click();
+};
+const info = async (page, id) => {
+  const d = page.getByRole('dialog'), target = await see(page, id), line = await target.innerText();
+  await target.click();
+  if (await target.locator('[data-connection]').count()) await originalRecipe(d, 'ko');
+  await d.locator('[data-fold=cost] summary').click();
+  const text = `${line}\n${await d.locator('[data-fold=cost]').innerText()}`;
+  await d.locator('header button').last().click();
+  await d.waitFor({ state: 'detached' });
+  return text;
+};
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+for (const width of [320, 390, 1280]) test(`A1 connection details and guarded drafts at ${width}px in KO and VI`, async () => {
+  const f = await fixture();
+  const soju = item(11, '참이슬', 'Chamisul', 'Chai', 120000, { code: 'P1', contentQuantity: 750, contentUnit: 'ml' });
+  const alternative = item(12, '다른 병', 'Chai khác', 'Chai', 140000, { code: 'P10', contentQuantity: 700, contentUnit: 'ml' });
+  const data = {
+    ...DATA,
+    menus: DATA.menus.map((entry) => entry.id === 1 ? { ...entry, code: 'L7', name: 'Bia Sapporo 3000cc' } : entry).concat(
+      menu(11, 'N1', 'Chamisul / 참이슬', 'Soju', 100000),
+      menu(12, 'W5', 'Tên rất dài của món W5 / 긴 메뉴 이름을 가진 바의 잔술 메뉴', 'Bar', 100000),
+      menu(13, 'S6', 'Package drift', 'Bar', 100000),
+    ),
+    inventory: [...DATA.inventory, soju, alternative],
+    mappings: [...DATA.mappings,
+      mapping(11, 'direct', { inventoryItemId: 11, active: true, version: 2, codeSnapshot: 'N1' }),
+      mapping(12, 'direct', { inventoryItemId: 11, active: true, version: 3, codeSnapshot: 'W5',
+        multiplier: 0.066667, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 750, sourcePackageUnit: 'ml' }),
+      mapping(13, 'direct', { inventoryItemId: 11, active: true, version: 3, codeSnapshot: 'S6',
+        multiplier: 0.071429, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' }),
+    ],
+    kegs: [{ ...DATA.kegs[0], quantity: 2700 }],
+  };
+  try {
+    for (const lang of ['ko', 'vi']) {
+      const page = await open(f, { width, lang, data });
+      const t = menuCostText[lang], c = menuConnectionText[lang], dialog = page.getByRole('dialog');
+      const openMenu = async (code, id) => {
+        await page.locator(`[data-part=${classifyMenu(code).part}]`).click();
+        await row(page, id).click();
+        await dialog.waitFor();
+      };
+      const close = () => dialog.getByRole('button', { name: t.close, exact: true }).click();
+      const amount = dialog.locator('input[inputmode=decimal]');
+      const dismiss = async () => { await close(); await dialog.waitFor({ state: 'detached' }); };
+      if (lang === 'ko' && width === 390) {
+        await page.locator(`[data-part=${classifyMenu('N1').part}]`).click();
+        await row(page, 11).waitFor();
+        await shot(page, 'a1-ko-390-list');
+      }
+      await openMenu('N1', 11);
+      assert.equal(await amount.inputValue(), '1');
+      assert.equal(await dialog.getAttribute('data-connection-editor'), 'direct');
+      if (lang === 'ko' && width === 390) await shot(page, 'a1-ko-390-bottle');
+      await dismiss();
+      await openMenu('W5', 12);
+      assert.equal(await row(page, 12).getAttribute('data-deduction-status'), 'direct');
+      assert.equal(await amount.inputValue(), '50');
+      await dialog.getByRole('button', { name: c.change }).click();
+      await dialog.getByRole('searchbox').fill('P10');
+      await dialog.locator('[data-item="12"]').click();
+      assert.equal(await amount.inputValue(), '', 'replacement requires a fresh quantity');
+      for (const value of ['0', '-1', '1,,000', '1e2', '1.234567890123456789']) {
+        await amount.fill(value);
+        assert.equal(await amount.getAttribute('aria-invalid'), 'true', value);
+      }
+      await amount.evaluate((field) => {
+        field.select();
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', '1,234.567');
+        field.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+      });
+      assert.equal(await amount.inputValue(), '1234.567');
+      await amount.evaluate((field) => {
+        field.select();
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', '20,000');
+        field.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+      });
+      await dialog.getByText(t.ambiguousQuantity, { exact: true }).waitFor();
+      await amount.blur();
+      assert.equal(await amount.inputValue(), '1,234.567');
+      await amount.focus();
+      await amount.fill('50');
+      assert.equal(await amount.inputValue(), '50');
+      await amount.blur();
+      assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.071429 Chai');
+      await dialog.getByRole('checkbox', { name: c.confirm }).check();
+      await amount.fill('45');
+      assert.equal(await dialog.getByRole('checkbox', { name: c.confirm }).isChecked(), false);
+      if (width === 320) {
+        await page.evaluate(() => {
+          Object.defineProperty(visualViewport, 'height', { configurable: true, value: 444 });
+          visualViewport.dispatchEvent(new Event('resize'));
+        });
+        assert.ok((await dialog.locator('footer button').boundingBox()).y < 444);
+        await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); });
+      }
+      await dialog.getByRole('checkbox', { name: c.confirm }).check();
+      assert.equal(await dialog.getByRole('button', { name: c.save }).isDisabled(), true);
+      await shot(page, `a1-${lang}-${width}-direct`);
+      await page.evaluate(() => { window.confirmAnswer = false; });
+      await page.keyboard.press('Escape');
+      assert.equal(await dialog.count(), 1);
+      await page.evaluate(() => { window.confirmAnswer = true; });
+      await dismiss();
+      await openMenu('S6', 13);
+      assert.equal(await row(page, 13).getAttribute('data-deduction-status'), 'review');
+      assert.equal(await dialog.getByText(c.review, { exact: true }).isVisible(), true);
+      assert.equal(await amount.inputValue(), '', 'drift requires explicit re-entry');
+      await dialog.getByText(/참이슬 · 50 ml|Chamisul · 50 ml/).waitFor();
+      await dismiss();
+      await openMenu('L7', 1);
+      assert.equal(await dialog.getAttribute('data-connection-editor'), 'keg');
+      assert.equal(await row(page, 1).getAttribute('data-deduction-status'), 'keg');
+      assert.equal(await amount.inputValue(), '2,700');
+      await dialog.getByText('20,000 ml', { exact: true }).waitFor();
+      await dialog.getByText(c.nameVolume).waitFor();
+      await shot(page, `a1-${lang}-${width}-keg`);
+      await dismiss();
+      assert.deepEqual(await page.evaluate(() => [window.gets, window.sent]), [['/api/admin/pos/menu-costs/core'], []]);
+    }
+  } finally { await f.close(); }
+});
 const deductionToggle = dialog => dialog.locator('[data-deduction-summary] h3 button');
 const expandDeduction = async dialog => {
   const toggle = deductionToggle(dialog);
@@ -465,12 +592,14 @@ for (const width of [320, 390, 1280]) {
         await close();
 
         for (const [id, expected, name] of [[2, 'review', 'cocktail'], [1, 'keg', 'keg'], [4, 'combo', 'set'], [3, 'option', 'options']]) {
-          await (await see(page, id)).click(); await status(expected);
+          await (await see(page, id)).click();
+          if (id === 1) await originalRecipe(d, lang);
+          await status(expected);
           assert.equal(await d.locator('[data-deduction-summary]').count(), 0);
           assert.equal(await d.locator('[data-advanced-target]').isVisible(), true);
           await shot(page, `${prefix}-${name}`); await close();
         }
-        await page.locator('[data-part=etc]').click(); await row(page, 7).click(); await status('direct');
+        await page.locator('[data-part=etc]').click(); await row(page, 7).click(); await originalRecipe(d, lang); await status('direct');
         assert.equal(await d.locator('[data-add]').count(), 0, 'direct goods need no recipe');
         assert.equal(await d.locator('[data-deduction-summary]').count(), 0); await shot(page, `${prefix}-bottle`); await close();
         await (await see(page, 3)).click(); await d.locator('li').filter({ hasText: 'Jack Daniel' }).getByRole('button', { name: t.open }).click();
