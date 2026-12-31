@@ -270,6 +270,21 @@ export default function TablesPage() {
       <p className={cx(styles.estimate, styles.orderEstimate)}>{t.estimate} <strong>{money(order.amount)}</strong></p>
     </div>
   </article>;
+  // POS Status 2 only: what its bill covers next to what the order holds now. Never a payment claim.
+  const billView = (order: TableOrder) => {
+    const bill = order.bill;
+    if (!bill || snapshotStatus !== "ok") return null;
+    const issued = bill.itemAmount != null;
+    return <div key={`bill-${order.id}`} className={styles.billCheck} data-bill={bill.reason ?? bill.relation}>
+      <p>{t.billReasons[bill.reason ?? (bill.relation === "unbilled" ? "unbilled" : "same")]}</p>
+      {issued ? <><dl className={styles.billAmounts}>
+        <div><dt>{t.billOrder}</dt><dd>{money(order.amount)}</dd></div>
+        <div><dt>{t.billIssued} {clock(bill.issuedAt)}</dt><dd>{money(bill.itemAmount!)}</dd></div>
+        {bill.unbilledAmount !== undefined ? <div><dt>{t.billRemaining}</dt><dd>{money(bill.unbilledAmount)}</dd></div> : null}
+      </dl>
+      <small>{t.billBasis}{bill.finalAmount != null ? ` · ${t.billFinal} ${money(bill.finalAmount)}` : ""}</small></> : null}
+    </div>;
+  };
   const receiptView = (receipt: DetailReceipt) => {
     const timing = verifiedReceiptOrderUsage(receipt, detail?.snapshotAt ?? null, snapshotStatus === "ok" ? detail?.snapshotStatus ?? "" : "unavailable", detail?.businessDate ?? "");
     return <article key={receipt.id} className={styles.receipt}>
@@ -418,8 +433,9 @@ export default function TablesPage() {
       {detailWaiting ? <p role="status" className={cx(styles.emptyOrder, styles.idleEmpty)}><span aria-hidden="true">🕒</span><span>{waitingMessage}</span></p>
         : tile?.state === "idle" && snapshotStatus === "ok" ? <p className={cx(styles.emptyOrder, styles.idleEmpty)} title={t.noOrders}>
         <span aria-hidden="true">🍽️</span><span>{t.noCurrentOrders}</span></p>
-        : currentOrders.length ? <section className={styles.detailSection} aria-label={t.currentOrders}>{currentOrders.map((order, index) => orderView(order, index, true))}</section>
+        : currentOrders.length ? <section className={styles.detailSection} aria-label={t.currentOrders}>{currentOrders.map(billView)}{currentOrders.map((order, index) => orderView(order, index, true))}</section>
         : !tile || tile.state === "unknown" || snapshotStatus !== "ok" ? <>{!compactWarning ? <p className={styles.emptyOrder}>{detailConfirming ? t.paymentPending : t.orderCheck}</p> : null}
+          {retainedOrders.map(billView)}
           {retainedOrders.length ? <details className={styles.detailSection}><summary>{retainedOrders.some(order => order.quarantined) ? t.quarantinedOrders : t.retainedOrders}</summary>{retainedOrders.map((order, index) => orderView(order, index))}</details> : null}</> : null}
       {mergedSourceOrders.length && snapshotStatus === "ok" ? <details className={styles.detailSection}><summary>{t.mergedSourceOrders}</summary>
         {mergedSourceOrders.map((order, index) => orderView(order, index))}</details> : null}

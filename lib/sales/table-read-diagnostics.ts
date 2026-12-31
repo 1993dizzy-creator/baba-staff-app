@@ -4,7 +4,7 @@
  * One fixed log line per failed stage: stage, a sanitized code and the elapsed time only. Never a
  * message, payload, receipt, order, customer field, token or URL.
  */
-export type TablesReadStage = "auto_context" | "cleaning_context" | "snapshot" | "receipts" | "response";
+export type TablesReadStage = "auto_context" | "cleaning_context" | "snapshot" | "receipts" | "bill_evidence" | "response";
 export const TABLES_READ_LOG = "[TABLES_READ_FAILED]";
 /** Whole /api/tables server budget: well inside the board's 20-second request limit. */
 export const TABLES_READ_BUDGET_MS = 12_000;

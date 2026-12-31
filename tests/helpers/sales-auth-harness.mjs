@@ -7,6 +7,9 @@ export function loadTs(path,mocks={}) {
  const exports={};new Function('require','exports',out)(name=>Object.hasOwn(mocks,name)?mocks[name]:name.startsWith('node:')?require(name)
   // Pure read diagnostics (fixed log line, time budget): real module unless a test mocks it.
   :/(^|\/)table-read-diagnostics$/.test(name)?loadTs('lib/sales/table-read-diagnostics.ts')
+  // Bill comparison of Status 2 orders: the real reader over the test's own database mock.
+  :/(^|\/)table-bill-evidence-server$/.test(name)?loadTs('lib/sales/table-bill-evidence-server.ts',mocks)
+  :/(^|\/)table-bill-evidence$/.test(name)?loadTs('lib/sales/table-bill-evidence.ts')
   :/(^|\/)custom-receipt-line(?:\.ts)?$/.test(name)?loadTs('lib/sales/custom-receipt-line.ts'):{},exports);return exports;
 }
 export function authHarness() {

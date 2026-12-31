@@ -6,6 +6,7 @@ import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import { OPEN_ORDERS_RPC, type CollectedOrder, type OrderLine, type OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
 import { fetchAllExactPages } from "./daily-sales-summary";
+import { createBillReader } from "./table-bill-evidence-server";
 import { buildTableOverview, type TableReceipt } from "./table-overview";
 import { logTablesReadFailure, tablesReadBudget, tablesReadErrorCode, tablesReadTimedOut } from "./table-read-diagnostics";
 
@@ -108,6 +109,7 @@ export async function readTableOverview(now = new Date()) {
       sync = sync ? { ...sync, lastErrorCode: "read_failed" } : null;
     }
   }
-  return buildTableOverview({ businessDate, now, enabled, catalog, sync, orders, receipts, readFailed,
+  const bills = readFailed ? [] : await createBillReader()(orders, receipts, businessDate, budget);
+  return buildTableOverview({ businessDate, now, enabled, catalog, sync, orders, receipts, readFailed, bills,
     cutoff: time.snapshot.cutoff, businessTime: time.snapshot, receiptVersions });
 }
