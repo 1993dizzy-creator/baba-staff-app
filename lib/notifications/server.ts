@@ -178,8 +178,8 @@ export type NotificationWriteInput = {
   /** Internal app path only (validated here and by the DB). */
   href?: string | null;
   /** Target parts from the POS shortage preview, rechecked by the DB at creation; 10E-UI display values beside them. */
-  inventoryTargets?: ({ id: number; part: string | null; name?: string; unit?: string | null; shortage?: number | null }
-    | { table: string | null; itemCount: number })[];
+  inventoryTargets?: ({ id: number; part: string | null; name?: string; unit?: string | null; shortage?: number | null; required?: number | null; stock?: number | null }
+    | { table: string | null; itemCount: number; first?: boolean })[];
   /**
    * 04A-FINAL: when the business fact happened, from the writer's PERSISTED source evidence (e.g. 02-A
    * pos_sales_receipts.inventory_deduction_shortage_detected_at), for events created later than the

@@ -107,9 +107,9 @@ test('KO/VI at 320, 390 and 1280 px: folded extra work, a low stock card without
       // FIX-03 A: paid at, table, item; the shortage red, the stock of that moment not; the notification's own time stays.
       for (const id of [150, 149, 148]) assert.equal(await card(page, id).getByRole('button').count(), 1);
       assert.deepEqual([await detail(page, 150), await detail(page, 149), await detail(page, 148)], ko
-        ? ['21:30 · 4번 테이블 · Glenallachie 15\n부족 0.29병 / 차감 전 0.71병', `12/29 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} 외 2개\n부족 0.29병 / 차감 전 재고 확인 불가`, '결제시각 확인 불가 · 테이블 미확인 · Glenallachie 15\n부족 0.29병 / 차감 전 0.71병']
-        : ['21:30 · Bàn 4 · Glenallachie 15\nThiếu 0.29 Chai / Tồn trước trừ 0.71 Chai', `29/12 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} và 2 mặt hàng khác\nThiếu 0.29 Chai / Chưa rõ tồn trước khi trừ`, 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Glenallachie 15\nThiếu 0.29 Chai / Tồn trước trừ 0.71 Chai']);
-      assert.deepEqual(await card(page, 150).locator('[data-emphasis]').evaluate(n => [n.innerText, getComputedStyle(n).color]), [ko ? '부족 0.29병' : 'Thiếu 0.29 Chai', 'rgb(220, 38, 38)']);
+        ? ['21:30 · 4번 테이블 · Glenallachie 15\n최초 부족 기록 없음 · 최신 부족 0.29병 / 재고 0.71병', `12/29 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} 외 2개\n최초 부족 기록 없음 · 최신 부족 0.29병`, '결제시각 확인 불가 · 테이블 미확인 · Glenallachie 15\n최초 부족 기록 없음 · 최신 부족 0.29병 / 재고 0.71병']
+        : ['21:30 · Bàn 4 · Glenallachie 15\nKhông có số thiếu ban đầu · Thiếu mới nhất 0.29 Chai / tồn 0.71 Chai', `29/12 23:58 · BAR9 khu sân vườn tầng hai cạnh cửa sổ · ${LONG} và 2 mặt hàng khác\nKhông có số thiếu ban đầu · Thiếu mới nhất 0.29 Chai`, 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Glenallachie 15\nKhông có số thiếu ban đầu · Thiếu mới nhất 0.29 Chai / tồn 0.71 Chai']);
+      assert.deepEqual(await card(page, 150).locator('[data-emphasis]').evaluate(n => [n.innerText, getComputedStyle(n).color]), [ko ? '최신 부족 0.29병' : 'Thiếu mới nhất 0.29 Chai', 'rgb(220, 38, 38)']);
       assert.equal(await card(page, 150).locator('time').innerText(), ko ? '12.30 21:45' : '30/12 21:45');
 
       // D: the item or the number of purchases, with what is unpaid now; a resolved card keeps its stored amount.

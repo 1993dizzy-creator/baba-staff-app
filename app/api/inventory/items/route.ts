@@ -39,6 +39,7 @@ import {
   validateInventoryPartPayload,
 } from "@/lib/inventory/parts";
 import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
+import { defaultSupplierBlock, sameSupplier, type DefaultSupplierResult, type SupplierRef } from "@/lib/inventory/default-supplier";
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -49,6 +50,45 @@ async function inventoryWrite(name: string, args: Record<string, unknown>, event
   if (process.env.INVENTORY_WRITER_MODE !== "journal") return supabaseAdmin.rpc(name, args);
   const { inventoryWriterRpc } = await import("@/lib/inventory/writer-rpc");
   return inventoryWriterRpc(supabaseAdmin, name, args, Number(args.p_actor_user_id), event, { retryTransport });
+}
+
+const DEFAULT_SUPPLIER_ITEM = "id,item_name,item_name_vi,part,category,category_vi,quantity,purchase_price,note,unit,code,supplier,supplier_partner_id,low_stock_threshold,low_stock_enabled,package_content_quantity,package_content_unit,image_path,updated_at,is_active";
+
+/** The supplier a receipt has now: that of its latest correction, else its own. */
+async function currentReceiptSupplier(rootId: number): Promise<SupplierRef> {
+  const { data, error } = await supabaseAdmin.from("inventory_logs").select("id,new_supplier,purchase_supplier_partner_id")
+    .or(`id.eq.${rootId},correction_of_inventory_log_id.eq.${rootId}`).order("id", { ascending: false }).limit(1).maybeSingle();
+  if (error || !data) throw error ?? new Error("receipt_supplier_unavailable");
+  return { name: data.new_supplier ?? null, partnerId: data.purchase_supplier_partner_id === null ? null : Number(data.purchase_supplier_partner_id) };
+}
+
+/**
+ * FINAL-QA-FIX-01: only after the receipt edit is saved and only when asked for in it. The receipt stays saved whatever
+ * happens here, so the result is reported on its own. Written by the existing audited update against the item as just read.
+ */
+async function changeDefaultSupplier(params: { itemId: number; rootId: number; previous: SupplierRef; next: SupplierRef; businessDate: string; actorId: number }): Promise<DefaultSupplierResult> {
+  try {
+    const [item, later] = await Promise.all([
+      supabaseAdmin.from("inventory").select(DEFAULT_SUPPLIER_ITEM).eq("id", params.itemId).maybeSingle(),
+      supabaseAdmin.from("inventory_logs").select("id,reason,source,change_quantity,correction_of_inventory_log_id,prev_supplier,new_supplier")
+        .eq("item_id", params.itemId).gt("id", params.rootId).order("id", { ascending: false }).limit(1000),
+    ]);
+    // 1000 rows may be cut: then nothing is proven.
+    if (item.error || !item.data || later.error || !later.data || later.data.length >= 1000) return "failed";
+    const block = defaultSupplierBlock({ previous: params.previous, later: later.data,
+      item: { name: item.data.supplier ?? null, partnerId: item.data.supplier_partner_id === null ? null : Number(item.data.supplier_partner_id) } });
+    if (block) return block;
+    if (sameSupplier(params.previous, params.next)) return "changed";
+    const { data: saved, error } = await inventoryWrite("inventory_update_with_audit_v1", {
+      p_item_id: params.itemId, p_expected_item: item.data, p_payload: { supplier: params.next.name, supplier_partner_id: params.next.partnerId },
+      p_business_date: params.businessDate, p_actor_user_id: params.actorId, p_reason: "other", p_source: "edit_form", p_price_business_date: params.businessDate,
+    });
+    if (error) throw error;
+    return saved?.status === "ok" ? "changed" : saved?.status === "inventory_conflict" ? "edited_elsewhere" : "failed";
+  } catch (error) {
+    console.error("[INVENTORY_DEFAULT_SUPPLIER_FAILED]", { itemId: params.itemId, code: getSupabaseErrorField(error, "code") });
+    return "failed";
+  }
 }
 
 async function purchaseCorrectionCountIssue(itemId:number,root:{id:number;created_at:string}) {
@@ -698,6 +738,14 @@ async function handlePatch(req: Request) {
           !Object.hasOwn(body, "expectedUpdatedAt") || Object.keys(payload).some(key => !editKeys.has(key))) {
         return jsonError("invalid_purchase_correction", "Invalid receipt edit.", 400);
       }
+      // The item's default supplier follows only on this explicit choice, and only to a registered partner.
+      const changeDefault = body.changeDefaultSupplier === true;
+      if (Object.hasOwn(body, "changeDefaultSupplier") && (typeof body.changeDefaultSupplier !== "boolean" || (changeDefault && payload.supplierPartnerId == null))) {
+        return jsonError("invalid_purchase_correction", "Invalid default supplier choice.", 400);
+      }
+      if (changeDefault && actor.role !== "owner" && actor.role !== "master") {
+        return jsonError("supplier_change_forbidden", "Default supplier change requires admin permission.", 403);
+      }
       // A selected partner is validated and named by the shared resolver. A name-only receipt
       // supplier is passed as recorded: resolving it here would attach a partner id and turn
       // an unchanged supplier into a supplier change (owner/master only in the RPC).
@@ -707,6 +755,7 @@ async function handlePatch(req: Request) {
         payload: { supplier: payload.supplier ?? null, supplierPartnerId: partnerId },
       })) ?? { supplier: payload.supplier ?? null, supplier_partner_id: partnerId };
       const { businessDate } = await resolveInventoryBusinessDate();
+      const previousSupplier = changeDefault ? await currentReceiptSupplier(purchaseLogId) : null;
       writeStarted = true;
       const { data: edited, error } = await inventoryWrite("inventory_apply_purchase_receipt_edit_v1", {
         p_item_id: Number(id), p_purchase_log_id: purchaseLogId,
@@ -733,7 +782,9 @@ async function handlePatch(req: Request) {
         return jsonError(edited?.status ?? "purchase_correction_failed", "Receipt edit was not saved.", status,
           edited?.blockReason ? { blockReason: edited.blockReason, reviewCode: edited.code, reviewSqlState: edited.sqlState } : undefined);
       }
-      return NextResponse.json({ ok: true, mode, completion: edited.completion, ledgerSync: edited.ledgerSync,
+      const defaultSupplier = previousSupplier ? await changeDefaultSupplier({ itemId: Number(id), rootId: purchaseLogId, previous: previousSupplier,
+        next: { name: resolvedSupplier.supplier, partnerId: resolvedSupplier.supplier_partner_id }, businessDate, actorId: actor.id }) : undefined;
+      return NextResponse.json({ ok: true, mode, completion: edited.completion, ledgerSync: edited.ledgerSync, ...(defaultSupplier ? { defaultSupplier } : null),
         billedAmount: { mode: edited.billedAmountMode, amount: edited.amount, calculated: edited.calculatedAmount } });
     }
     const supplierResolution = await resolveInventorySupplier({ supabase: supabaseAdmin, payload, actorUserId: actor.id });

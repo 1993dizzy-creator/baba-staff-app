@@ -238,7 +238,7 @@ test('first detection: one event with the receipt\'s own business date, KO/VI de
   const { cron } = loadCron(h.db, engine(rows, states), pushed);
   const result = await run(cron, '2026-11-30');
   // 10E-UI-FIX: the table of the very row that proved the hold unchanged; an item without a part is not dropped.
-  assert.deepEqual(h.calls.targets, [[{ table: 'BAR9', itemCount: 1 }, { id: 7, part: null, name: 'Tiger 330ml', unit: 'can', shortage: 4 }]]);
+  assert.deepEqual(h.calls.targets, [[{ table: 'BAR9', itemCount: 1, first: true }, { id: 7, part: null, name: 'Tiger 330ml', unit: 'can', shortage: 4, required: 6, stock: 2 }]]);
   assert.equal(result.status, 200);
   const [e] = await events(pg);
   assert.equal(e.dedupe_key, 'receipt:1:stock'); assert.equal(e.status, 'open'); assert.equal(e.subject_id, '1');
@@ -268,6 +268,8 @@ test('create failure (both attempts) is recovered by the next existing cron run;
   failCreates = false; later(rows);
   await run(cron);
   assert.equal((await events(pg)).length, 1); assert.equal(pushed.length, 1);
+  // Only the detecting run says "first": a later one may judge other figures already.
+  assert.deepEqual(h.calls.targets.map(([meta]) => meta.first ?? null), [true, true, null]);
   // repeat observations: one state read per run, no create, no push, same event
   for (const more of [1, 3]) {
     states[1].more = more; later(rows);

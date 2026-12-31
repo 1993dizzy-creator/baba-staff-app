@@ -459,6 +459,7 @@ export async function runSalesDeductionCron(params: {
                 shortageMarkers.push({
                   receiptId,
                   detectedAt,
+                  firstDetection: typeof shortageDetectedAt === "string",
                   businessDate: written.businessDate,
                   observedUpdatedAt: written.updatedAt,
                   refNo: result.refNo ?? null,

@@ -8,6 +8,7 @@ import type { PartnerSelectOption } from "@/lib/partners/select-options";
 
 import { normalizeInventoryEditText } from "@/lib/inventory/edit-validation";
 import { inventoryDisplayName, type InventoryItemNames, type SavedInventoryItemNames } from "@/lib/inventory/current-item-names";
+import { defaultSupplierNotice, sameSupplier, type SupplierRef } from "@/lib/inventory/default-supplier";
 import { ledgerSyncNotice } from "@/lib/inventory/ledger-sync-contract";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLanguage } from "@/lib/language-context";
@@ -413,6 +414,8 @@ export default function InventorySnapshotsPage() {
         quantity: string; price: string; partnerId: string; note: string; reason: string;
         billed: BilledAmountDraft;
         partners: PartnerSelectOption[]; busy: boolean; error: string;
+        // The item's default supplier as read with the form; it changes only on the explicit choice.
+        itemSupplier: SupplierRef | null; changeDefault: boolean;
     } | null>(null);
     const [languageMissingItems, setLanguageMissingItems] = useState<SnapshotLanguageMissingItem[]>([]);
     const [languageMissingExpanded, setLanguageMissingExpanded] = useState(false);
@@ -1631,12 +1634,15 @@ export default function InventorySnapshotsPage() {
             partners: [],
             busy: false,
             error: "",
+            itemSupplier: null,
+            changeDefault: false,
         });
         try {
             const res = await fetch(`/api/inventory/items?itemId=${itemId}`, { cache: "no-store" });
             const json = await res.json().catch(() => ({}));
             if (res.ok && json.ok) {
-                setPurchaseEdit((prev) => prev?.rootId === entry.root.id ? { ...prev, partners: json.supplierPartners ?? [] } : prev);
+                setPurchaseEdit((prev) => prev?.rootId === entry.root.id ? { ...prev, partners: json.supplierPartners ?? [],
+                    itemSupplier: json.data?.[0] ? { name: json.data[0].supplier ?? null, partnerId: json.data[0].supplier_partner_id ?? null } : null } : prev);
             }
         } catch (error) {
             console.error("openPurchaseEdit partners", error);
@@ -1687,6 +1693,7 @@ export default function InventorySnapshotsPage() {
                     expectedUpdatedAt: current.updated_at ?? null,
                     payload: { quantity, purchase_price: price, ...supplier, note: note || null, reason },
                     purchaseBilledAmount: billed,
+                    ...(selectedPartner && purchaseEdit.changeDefault ? { changeDefaultSupplier: true } : null),
                 }),
             });
             const result = await res.json().catch(() => ({}));
@@ -1701,7 +1708,10 @@ export default function InventorySnapshotsPage() {
                 : ledgerSyncNotice(result.ledgerSync, vi) ?? (vi
                     ? "Đã lưu kho. Sổ kế toán chưa hoàn tất; cần quản lý xác nhận."
                     : "재고 정보는 저장되었습니다. 장부는 아직 완료되지 않아 관리자 확인이 필요합니다.");
-            setReceiptEditNotice(ledgerNotice ? { rootId: purchaseEdit.rootId, message: ledgerNotice } : null);
+            // The receipt is saved; what became of the default supplier is said separately.
+            const defaultNotice = selectedPartner && purchaseEdit.changeDefault ? defaultSupplierNotice(result.defaultSupplier, vi) : null;
+            const editNotice = [ledgerNotice, defaultNotice].filter(Boolean).join("\n");
+            setReceiptEditNotice(editNotice ? { rootId: purchaseEdit.rootId, message: editNotice } : null);
             setPurchaseEdit(null);
             if (viewMode === "snapshot" && selectedBatchId) void fetchSnapshotItems(selectedBatchId);
             else void fetchMovementItems(activeBusinessDateKey);
@@ -1721,6 +1731,11 @@ export default function InventorySnapshotsPage() {
         const editable = !entry.cancelled && !entry.invalid && !entry.ledgerReviewPending && Number(entry.root.item_id) > 0
             && !!currentBusinessMonth && (entry.root.business_date ?? "").slice(0, 7) === currentBusinessMonth;
         const notice = receiptEditNotice?.rootId === entry.root.id ? receiptEditNotice.message : null;
+        // Offered only while the item still defaults to the very supplier that this receipt is being moved away from.
+        const receiptSupplier = { name: entry.final.new_supplier ?? null, partnerId: entry.final.purchase_supplier_partner_id ?? null };
+        const editedPartner = editing ? editing.partners.find((partner) => String(partner.id) === editing.partnerId) : undefined;
+        const canChangeDefault = !!editing && !!editedPartner && !!editing.itemSupplier?.name && editedPartner.id !== receiptSupplier.partnerId
+            && sameSupplier(editing.itemSupplier, receiptSupplier);
         const billed = entryBilledAmount(entry);
         const chipStyle = {
             ...ui.badgeMini,
@@ -1783,7 +1798,7 @@ export default function InventorySnapshotsPage() {
                 </div>
 
                 {(notice || entry.ledgerReviewPending) && (
-                    <div role="status" data-testid={`receipt-edit-notice-${entry.root.id}`} style={{ fontSize: 12, fontWeight: 700, color: "#b45309", overflowWrap: "anywhere" }}>
+                    <div role="status" data-testid={`receipt-edit-notice-${entry.root.id}`} style={{ fontSize: 12, fontWeight: 700, color: "#b45309", overflowWrap: "anywhere", whiteSpace: "pre-line" }}>
                         {notice ?? (vi
                             ? "Tồn kho đã được sửa nhưng sổ đang chờ quản lý xác nhận. Việc sửa chỉ hoàn tất sau khi quản lý xác nhận trên màn hình sổ."
                             : "재고는 반영됐지만 장부는 관리자 확인 대기 중입니다. 관리자가 장부 화면에서 확인해야 정정이 완료됩니다.")}
@@ -1842,12 +1857,22 @@ export default function InventorySnapshotsPage() {
                         <label style={editFieldStyle}>
                             <span><span aria-hidden="true">🏪 </span>{vi ? "Nhà cung cấp" : "거래처"}</span>
                             <select value={editing.partnerId} disabled={editing.busy}
-                                onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, partnerId: event.target.value, error: "" } : prev)}
+                                onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, partnerId: event.target.value, changeDefault: false, error: "" } : prev)}
                                 style={editInputStyle}>
                                 <option value="">{vi ? "Giữ nguyên: " : "현재 유지: "}{getPurchaseLogSupplierLabel(entry.final)}</option>
                                 {renderPartnerOptionGroups(editing.partners, lang, (partner) => String(partner.id))}
                             </select>
                         </label>
+                        {canChangeDefault && (
+                            <label data-testid={`receipt-edit-default-${entry.root.id}`} style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 44, fontSize: 12.5, fontWeight: 700, color: "#374151", minWidth: 0 }}>
+                                <input type="checkbox" checked={editing.changeDefault} disabled={editing.busy} style={{ flex: "none", width: 20, height: 20 }}
+                                    onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, changeDefault: event.target.checked, error: "" } : prev)} />
+                                <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                                    {vi ? "Đổi cả nhà cung cấp mặc định của mặt hàng" : "품목 기본 거래처도 변경"}
+                                    <span style={{ display: "block", fontWeight: 500, color: "#6b7280" }}>{vi ? "Hiện tại: " : "현재: "}{editing.itemSupplier?.name} → {editedPartner?.name}</span>
+                                </span>
+                            </label>
+                        )}
                         <label style={editFieldStyle}>
                             <span><span aria-hidden="true">✏️ </span>{vi ? "Lý do sửa (bắt buộc)" : "수정 사유 (필수)"}</span>
                             <input type="text" maxLength={200} value={editing.reason} data-testid={`receipt-edit-reason-${entry.root.id}`} disabled={editing.busy}
@@ -1861,7 +1886,9 @@ export default function InventorySnapshotsPage() {
                                 style={editInputStyle} />
                         </label>
                         <div style={{ ...ui.metaText, overflowWrap: "anywhere" }}>
-                            {vi
+                            {canChangeDefault && editing.changeDefault ? (vi
+                                ? "Sửa lô nhập này và đổi nhà cung cấp mặc định của mặt hàng. Đơn giá và ghi chú cơ bản không thay đổi; các lô nhập khác giữ nguyên. Phiếu đã thanh toán hoặc tháng đã chốt sẽ không được lưu."
+                                : "이 입고를 정정하고 품목의 기본 거래처를 함께 바꿉니다. 기본 단가·메모와 다른 입고 기록은 바뀌지 않습니다. 지급 완료·월마감된 입고는 저장되지 않습니다.") : vi
                                 ? "Chỉ sửa lô nhập này. Đơn giá, nhà cung cấp và ghi chú cơ bản của mặt hàng không thay đổi. Phiếu đã thanh toán hoặc tháng đã chốt sẽ không được lưu."
                                 : "이 입고만 정정합니다. 품목의 기본 단가·거래처·메모는 바뀌지 않습니다. 지급 완료·월마감된 입고는 저장되지 않습니다."}
                         </div>

@@ -10,13 +10,13 @@
 
 import { keepingExpiryLabel } from "../bar/keeping.ts";
 import { isReservationNotification } from "./types.ts";
-import type { NotificationCurrent, NotificationDetail } from "./types";
+import type { NotificationCurrent, NotificationDetail, PosShortageItem } from "./types";
 
 export type CardLang = "ko" | "vi";
 /** emphasis: [start, end) of the difference or shortage inside `detail`, shown in red. basis: what the present values count. */
 export type NotificationCardText = { label: string; detail: string | null; summarized: boolean; emphasis?: [number, number]; basis?: string };
 type CardSource = { typeCode: string; titleKo: string; titleVi: string; bodyKo: string | null; bodyVi: string | null; status?: string;
-  detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null; paidAt?: string | null; firstObservedAt?: string };
+  detail?: NotificationDetail | null; customerName?: string; current?: NotificationCurrent | null; paidAt?: string | null; firstObservedAt?: string; lastObservedAt?: string };
 
 const LABELS = {
   leave: { ko: "근태 - 휴무신청", vi: "Chấm công - Đơn xin nghỉ" },
@@ -251,10 +251,30 @@ const SUPPLIER_PAYMENT = { title: { ko: "거래처 결제 확인 필요", vi: "C
   last: { ko: "미납금 현황의 기타에서 결제를 확인해 주세요.", vi: "Vui lòng kiểm tra thanh toán ở mục Khác của công nợ." },
   first: { ko: /^(\S.*) · 알림 시 (\d+)건 · 잔액 ([\d,.]+₫)$/, vi: /^(\S.*) · Lúc báo (\d+) phiếu · nợ ([\d,.]+₫)$/ } };
 
+/** Beside the name: the recommended class, or why there is none. What needs a look of its own stands on its own line. */
+export function candidateText(now: Pick<Extract<NotificationCurrent, { kind: "supplier_candidate" }>, "state" | "subtype" | "mixed"> | null, lang: CardLang): { text: string; separate?: boolean } {
+  const vi = lang === "vi";
+  switch (now?.state) {
+    case "ready": return { text: `${vi ? "Gợi ý" : "추천"}: ${now.subtype?.[lang] || (vi ? "chưa rõ" : "미확인")}${now.mixed ? (vi ? " (nhiều loại)" : " (복합)") : ""}` };
+    case "duplicate": return { text: vi ? "Đã có đối tác cùng tên" : "같은 이름의 거래처 있음" };
+    case "no_items": return { text: vi ? "Không có mặt hàng đang dùng" : "사용 중인 연결 품목 없음" };
+    case "unclear": return { text: vi ? "Chưa rõ phân loại" : "분류 확인 필요" };
+    case "corrected": return { separate: true, text: vi ? "Đã sửa lô nhập · cần kiểm tra NCC mặc định" : "입고 정정됨 · 기본 거래처 확인 필요" };
+    case "unused": return { separate: true, text: vi ? "Không còn lô nhập và mặt hàng · có thể dọn" : "사용 내역 없음 · 정리 가능" };
+    default: return { text: vi ? "Chưa kiểm tra được phân loại" : "추천 분류 확인 불가" };
+  }
+}
+
 const LEAVE_LINE = /^(.+) · (\d{4})-(\d{2})-(\d{2})$/;
 const RESERVE_LINE = /^(.+) · (\d{4})-(\d{2}) · (-?[\d,]+)$/;
 
-type PosFacts = { date: string | null; table: string | null | undefined; items: { name: string; quantity: string }[]; more: number };
+/** need / stock: what the receipt needed and what was there; absent = not known for this item. */
+type PosShort = { name: string; quantity: string; need?: string; stock?: string };
+type PosFacts = { date: string | null; table: string | null | undefined; items: PosShort[]; more: number };
+const posShort = (entry: PosShortageItem): PosShort => {
+  const text = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })}${entry.unit ? ` ${entry.unit}` : ""}`;
+  return { name: entry.name, quantity: text(entry.shortage), ...(typeof entry.required === "number" && typeof entry.stock === "number" ? { need: text(entry.required), stock: text(entry.stock) } : null) };
+};
 /** The shortage of the moment of the notification: every item when the DB kept them, else those of the stored text. */
 function posFacts(item: CardSource, lang: CardLang, lines: string[]): PosFacts | null {
   const first = POS_SHORTAGE.first[lang].exec(lines[0]);
@@ -262,8 +282,7 @@ function posFacts(item: CardSource, lang: CardLang, lines: string[]): PosFacts |
   const facts = item.detail?.source === "pos" ? item.detail : null;
   const base = { date: first[1] ? `${first[1]}-${first[2]}-${first[3]}` : null, table: item.detail === undefined ? undefined : facts?.table ?? null };
   if (facts?.items?.length) {
-    return { ...base, more: Math.max(0, (facts.itemCount ?? 0) - facts.items.length), items: facts.items.map((entry) => ({ name: entry.name,
-      quantity: `${entry.shortage.toLocaleString("en-US", { maximumFractionDigits: 3 })}${entry.unit ? ` ${entry.unit}` : ""}` })) };
+    return { ...base, more: Math.max(0, (facts.itemCount ?? 0) - facts.items.length), items: facts.items.map(posShort) };
   }
   if (lines.length < 3 || lines[lines.length - 1] !== POS_SHORTAGE.last[lang]) return null;
   const rest = lines.slice(1, -1);
@@ -297,10 +316,38 @@ function paidTime(paidAt: string | null | undefined, observedAt: string | undefi
 }
 const POS_TEXT = {
   ko: { paidUnknown: "결제시각 확인 불가", table: (table: string) => (/^\d+$/.test(table) ? `${table}번 테이블` : table), more: (n: number) => ` 외 ${n}개`,
-    short: (quantity: string) => `부족 ${quantity}`, before: (stock: string) => `차감 전 ${stock}`, beforeUnknown: "차감 전 재고 확인 불가" },
+    short: (quantity: string) => `부족 ${quantity}`, before: (stock: string) => `차감 전 ${stock}`, beforeUnknown: "차감 전 재고 확인 불가",
+    first: (quantity: string) => `최초 부족 ${quantity}`, then: (stock: string | null) => (stock ? `당시 재고 ${stock}` : "당시 재고 확인 불가"),
+    latest: (quantity: string) => `최신 부족 ${quantity}`, firstUnknown: "최초 부족 기록 없음", now: (stock: string) => `재고 ${stock}` },
   vi: { paidUnknown: "Chưa rõ giờ thanh toán", table: (table: string) => (/^\d+$/.test(table) ? `Bàn ${table}` : table), more: (n: number) => ` và ${n} mặt hàng khác`,
-    short: (quantity: string) => `Thiếu ${quantity}`, before: (stock: string) => `Tồn trước trừ ${stock}`, beforeUnknown: "Chưa rõ tồn trước khi trừ" },
+    short: (quantity: string) => `Thiếu ${quantity}`, before: (stock: string) => `Tồn trước trừ ${stock}`, beforeUnknown: "Chưa rõ tồn trước khi trừ",
+    first: (quantity: string) => `Thiếu ban đầu ${quantity}`, then: (stock: string | null) => (stock ? `Tồn lúc đó ${stock}` : "Chưa rõ tồn lúc đó"),
+    latest: (quantity: string) => `Thiếu mới nhất ${quantity}`, firstUnknown: "Không có số thiếu ban đầu", now: (stock: string) => `tồn ${stock}` },
 } as const;
+/**
+ * FINAL-QA-FIX-01: the shortage the event began with, kept by the DB apart from the later ones. "unknown": rewritten since
+ * without it, or created by a later run - then the stored figures are the latest ones and are called so. null: neither is
+ * known to differ (an event never rewritten, on a DB that keeps nothing), shown as the figures of the notification.
+ */
+function posFirst(item: CardSource, lang: CardLang): { items: PosShort[]; more: number; at: string } | "unknown" | null {
+  const detail = item.detail?.source === "pos" ? item.detail : null;
+  const first = detail?.first;
+  if (first) {
+    const body = lang === "vi" ? first.bodyVi : first.bodyKo;
+    const lines = body?.split("\n") ?? [];
+    const kept = first.items.map((entry) => { const short = posShort(entry); const line = lines.find((text) => stockBefore(short, text, lang) !== null);
+      return short.stock || !line ? short : { ...short, need: POS_SHORTAGE.item[lang].exec(line)![2], stock: stockBefore(short, line, lang)! }; });
+    if (kept.length) return { at: first.at, items: kept, more: Math.max(0, (first.itemCount ?? 0) - kept.length) };
+    const facts = posFacts({ ...item, detail: undefined }, lang, lines);
+    return facts?.items.length ? { at: first.at, items: facts.items, more: facts.more } : "unknown";
+  }
+  return first === null || (item.firstObservedAt !== undefined && item.lastObservedAt !== undefined && item.firstObservedAt !== item.lastObservedAt) ? "unknown" : null;
+}
+/** The same short items with the same amounts (the first ones are kept up to 20). */
+const sameShort = (first: { items: PosShort[]; more: number }, now: PosFacts) => {
+  const list = (items: PosShort[]) => JSON.stringify(items.slice(0, first.items.length).map((entry) => [entry.name, entry.quantity]));
+  return first.items.length + first.more === now.items.length + now.more && list(first.items) === list(now.items);
+};
 const TABLE_UNKNOWN = { ko: "테이블 미확인", vi: "Chưa rõ bàn" } as const;
 const longDate = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}/${date.slice(0, 4)}` : date);
 
@@ -397,7 +444,11 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
       const suffix = SUPPLIER.suffix[lang];
       if (title !== SUPPLIER.title[lang] || lines.length !== 1 || !body.endsWith(suffix)) return null;
       const name = body.slice(0, -suffix.length);
-      return name.trim() ? { label: LABELS.supplier[lang], detail: name } : null;
+      if (!name.trim()) return null;
+      // Only what the server judged with this list; an older server or a resolved event has the name alone.
+      const now = item.status === "open" ? item.current : undefined;
+      const said = now === undefined ? null : now?.kind === "supplier_candidate" ? candidateText(now, lang) : candidateText(null, lang);
+      return { label: LABELS.supplier[lang], detail: said ? `${name}${said.separate ? "\n" : " · "}${said.text}` : name };
     }
     case "ledger.reserve_allocation_pending": {
       if (title !== RESERVE.title[lang] || lines.length !== 2 || lines[1] !== RESERVE.line2[lang]) return null;
@@ -416,10 +467,26 @@ function summarize(item: CardSource, lang: CardLang): { label: string; detail: s
         const head = [paidTime(item.paidAt, item.firstObservedAt, lang) ?? words.paidUnknown, facts.table ? words.table(facts.table) : TABLE_UNKNOWN[lang]].join(" · ");
         const short = facts.items[0];
         if (!short) return { label: LABELS.pos[lang], detail: `${head}\n${POS_SHORTAGE.noItem[lang]}` };
+        const began = posFirst(item, lang);
+        const card = (names: string, lead: string, red: string, rest: string) => {
+          const before = `${head} · ${names}\n${lead}`;
+          return { label: LABELS.pos[lang], emphasis: [before.length, before.length + red.length] as [number, number], detail: `${before}${red}${rest}` };
+        };
+        const named = (items: PosShort[], hidden: number) => `${items[0].name}${items.length - 1 + hidden ? words.more(items.length - 1 + hidden) : ""}`;
+        const stockNow = short.stock ?? stockBefore(short, lines[1], lang);
+        if (began === "unknown") return card(named(facts.items, facts.more), `${words.firstUnknown} · `, words.latest(posQuantity(short.quantity, lang)), stockNow === null ? "" : ` / ${words.now(posQuantity(stockNow, lang))}`);
+        if (began) {
+          const start = began.items[0], first = words.first(posQuantity(start.quantity, lang)), then = ` · ${words.then(start.stock ? posQuantity(start.stock, lang) : null)}`;
+          if (sameShort(began, facts)) return card(named(began.items, began.more), "", first, then);
+          // The first item that is not as it was; when only the others went, the one that is left.
+          const changed = facts.items.find((entry) => !began.items.some((old) => old.name === entry.name && old.quantity === entry.quantity)) ?? short;
+          const names = named(began.items, began.more), what = changed.name === start.name && facts.items.length + facts.more === began.items.length + began.more ? "" : `${named([changed, ...facts.items.filter((entry) => entry !== changed)], facts.more)} · `;
+          return card(names, `${first}${then}\n${what}`, words.latest(posQuantity(changed.quantity, lang)), "");
+        }
         const more = facts.items.length - 1 + facts.more;
         const before = `${head} · ${short.name}${more ? words.more(more) : ""}\n`;
         const missing = words.short(posQuantity(short.quantity, lang));
-        const stock = stockBefore(short, lines[1], lang);
+        const stock = stockNow;
         return { label: LABELS.pos[lang], emphasis: [before.length, before.length + missing.length],
           detail: `${before}${missing} / ${stock === null ? words.beforeUnknown : words.before(posQuantity(stock, lang))}` };
       }
@@ -441,7 +508,10 @@ export function notificationCardText(item: CardSource, lang: CardLang): Notifica
 export type NotificationDetailView = {
   rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "party" | "issue" | "sheet" | "app" | "gap" | "residual"
     | "paymentStatus" | "businessDate" | "allocation" | "postings" | "content"; value: string; red?: boolean }[];
-  items: { name: string; quantity: string }[];
+  /** The figures of the latest judgement, or those of the notification when nothing is known to differ. */
+  items: PosShort[];
+  /** The shortage the event began with; "unknown" = not recorded, absent = nothing to tell apart. */
+  first?: { items: PosShort[]; more: number; at: string; same: boolean } | "unknown";
   /** Short items an older notification counted without naming them. */
   more: number;
   /** Text that is not one of the known forms, shown as it was written. */
@@ -455,6 +525,12 @@ export function notificationDetailView(item: CardSource, lang: CardLang): Notifi
   const lines = body.split("\n");
   if (item.typeCode === "inventory.pos_deduction_pending" && title === POS_SHORTAGE.title[lang]) {
     const facts = posFacts(item, lang, lines);
+    const began = facts?.items.length ? posFirst(item, lang) : null;
+    const shown = (entries: PosShort[]) => entries.map((entry) => ({ ...entry, quantity: posQuantity(entry.quantity, lang),
+      ...(entry.need && entry.stock ? { need: posQuantity(entry.need, lang), stock: posQuantity(entry.stock, lang) } : null) }));
+    if (facts && began) return { rows: [{ key: "date", value: facts.date ? longDate(facts.date, lang) : "-" }, { key: "table", value: facts.table ?? TABLE_UNKNOWN[lang] }],
+      items: shown(facts.items), more: facts.more, text: null,
+      first: began === "unknown" ? began : { at: began.at, more: began.more, same: sameShort(began, facts), items: shown(began.items) } };
     if (facts) return { rows: [{ key: "date", value: facts.date ? longDate(facts.date, lang) : "-" }, { key: "table", value: facts.table ?? TABLE_UNKNOWN[lang] }],
       items: facts.items, more: facts.more, text: facts.items.length ? null : POS_SHORTAGE.noItem[lang] };
   }

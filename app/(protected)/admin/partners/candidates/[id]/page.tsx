@@ -9,6 +9,8 @@ import { BarField, BarSection, BarSegmentedControl, dangerButtonStyle, keepingFo
 import type { FundAccount, PartnerFormValue, PartnerSubtype } from "@/components/PartnerForm";
 import type { InventoryCategoryGroup } from "@/lib/inventory/category-groups";
 import { useLanguage } from "@/lib/language-context";
+import type { CandidateState } from "@/lib/partners/candidate-recommendation";
+import { supplierCandidateText } from "@/lib/text/notifications";
 import DuplicatePartnerNotice from "@/components/partners/DuplicatePartnerNotice";
 import { findDuplicatePartner, type DuplicatePartner } from "@/lib/partners/duplicate-partner";
 import { ledgerSettingsHref } from "@/lib/partners/settings-view";
@@ -48,6 +50,7 @@ export default function SupplierCandidatePage() {
   const [fundAccounts, setFundAccounts] = useState<FundAccount[]>([]);
   const [partnerSubtypes, setPartnerSubtypes] = useState<PartnerSubtype[]>([]);
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
+  const [candidateState, setCandidateState] = useState<CandidateState | null>(null);
   const [action, setAction] = useState<Action>("create_partner");
   const [existingPartnerId, setExistingPartnerId] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,7 +60,7 @@ export default function SupplierCandidatePage() {
     const response = await fetch(`/api/admin/partners/aliases/${id}`, { cache: "no-store" });
     const body = await response.json();
     if (!response.ok) throw new Error(body.code);
-    setAlias(body.alias); setPartners(body.partners); setFundAccounts(body.fundAccounts); setPartnerSubtypes(body.partnerSubtypes); setInventoryItems(body.inventoryItems ?? []);
+    setAlias(body.alias); setPartners(body.partners); setFundAccounts(body.fundAccounts); setPartnerSubtypes(body.partnerSubtypes); setInventoryItems(body.inventoryItems ?? []); setCandidateState(body.candidate?.state ?? null);
     // Same name key as a registered partner (e.g. THỦY NAM vs Thuỷ Nam): offer linking it, not a new one.
     const existing = body.alias?.status === "pending" ? findDuplicatePartner(body.partners ?? [], body.alias.supplierName) : null;
     setDuplicate(existing ? { partner: existing } : null);
@@ -121,6 +124,7 @@ export default function SupplierCandidatePage() {
   return page(<div style={keepingFormCardStyle}>
     <BarSection title={labels.review} icon="📋" first>
       {identity(labels.pending)}
+      {candidateState === "corrected" || candidateState === "unused" ? <p className={styles.error} role="note" data-testid="candidate-state" style={{ whiteSpace: "pre-line" }}>{supplierCandidateText[lang].state[candidateState]}</p> : null}
       {duplicate ? <DuplicatePartnerNotice lang={lang} partner={duplicate.partner} action={duplicate.partner?.isActive ? <button type="button" disabled={busy} data-testid="duplicate-partner-link" onClick={() => void review({ action: "link_existing", existingPartnerId: duplicate.partner!.id })} style={{ ...primaryButtonStyle, width: "100%", marginTop: 8, opacity: busy ? .6 : 1 }}>{labels.linkDuplicate}</button> : undefined} /> : null}
       <BarSegmentedControl<Action> label={lang === "vi" ? "Cách xét duyệt" : "검토 방식"} value={action} disabled={busy} onChange={setAction} options={lang === "vi" ? [{ value: "create_partner", label: "Tạo mới" }, { value: "link_existing", label: "Liên kết" }] : [{ value: "create_partner", label: "새 거래처" }, { value: "link_existing", label: "기존 거래처" }]} />
     </BarSection>

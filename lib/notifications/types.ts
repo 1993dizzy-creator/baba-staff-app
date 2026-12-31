@@ -1,6 +1,9 @@
 // Common notification contracts (01-A in-app center; 01-B Web Push reuses ids, recipients,
 // type codes, dedupe keys and the internal href contract).
 
+import type { CandidateState } from "../partners/candidate-recommendation";
+import type { PartnerType } from "../partners/policy";
+
 export const NOTIFICATION_SEVERITIES = ["urgent", "warning", "normal"] as const;
 export type NotificationSeverity = (typeof NOTIFICATION_SEVERITIES)[number];
 
@@ -93,7 +96,12 @@ export type NotificationCurrent =
   | { kind: "early_leave"; minutes: number }
   /** The unpaid purchases of this supplier that the notification is about (24 hours after receipt), never all its unpaid ones. */
   | { kind: "supplier_payment"; count: number; amount: number; /** The received item, only when it is the one purchase. */ item?: { ko: string; vi: string } }
+  /** FINAL-QA-FIX-01: what a supplier waiting for registration most likely is, and whether it is still one. */
+  | { kind: "supplier_candidate"; state: CandidateState; partnerType?: PartnerType; subtype?: { ko: string; vi: string }; mixed?: boolean }
   | { kind: "low_stock"; quantity: number; threshold: number; unit: string };
+
+/** required / stock: what the receipt needed and what was there; absent = only in the text. */
+export type PosShortageItem = { name: string; unit: string | null; shortage: number; required?: number; stock?: number };
 
 export type NotificationDetail =
   | {
@@ -105,7 +113,9 @@ export type NotificationDetail =
     facts?: { differences?: Record<string, { sheet?: unknown; app?: unknown }>; amount?: { sheet: number | null; app: number | null } | null };
   }
   /** itemCount: all short items, also those not listed. */
-  | { source: "pos"; table: string | null; itemCount: number | null; items: { name: string; unit: string | null; shortage: number }[] | null }
+  | { source: "pos"; table: string | null; itemCount: number | null; items: PosShortageItem[] | null;
+    /** The figures the event began with; null = not known, absent = the DB does not provide them. */
+    first?: { at: string; itemCount: number | null; items: PosShortageItem[]; /** Of an event older than the kept figures. */ bodyKo?: string; bodyVi?: string } | null }
   /** expiresAt: the date the text is about; null = no usable date. */
   | { source: "keeping"; keepingId: number; expiresAt: string | null }
   /** Nothing could be read when the event was written. */
@@ -184,6 +194,10 @@ export function notificationWork(item: Pick<NotificationItem, "typeCode" | "doma
 export function supplierPaymentParty(item: Pick<NotificationItem, "typeCode" | "subjectType" | "subjectId">): number | null {
   if (item.typeCode !== SUPPLIER_PAYMENT_NOTIFICATION_TYPE || item.subjectType !== "ledger_party" || !/^[1-9]\d{0,14}$/.test(item.subjectId ?? "")) return null;
   return Number(item.subjectId);
+}
+/** The unregistered supplier name of a registration notification. */
+export function supplierCandidateId(item: Pick<NotificationItem, "typeCode" | "subjectType" | "subjectId">): number | null {
+  return item.typeCode === SUPPLIER_ALIAS_NOTIFICATION_TYPE && item.subjectType === "supplier_alias" && /^[1-9]\d{0,14}$/.test(item.subjectId ?? "") ? Number(item.subjectId) : null;
 }
 /** Where a notification leads. A supplier payment opens that supplier on the ledger page; its stored address stays the old list. */
 export const notificationHref = (item: Pick<NotificationItem, "typeCode" | "subjectType" | "subjectId" | "href">): string | null => {

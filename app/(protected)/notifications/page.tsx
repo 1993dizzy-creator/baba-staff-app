@@ -25,6 +25,7 @@ import {
   NOTIFICATION_WORK_FILTERS,
   notificationHref,
   notificationWork,
+  supplierCandidateId,
   supplierPaymentParty,
   type NotificationFilter,
   type NotificationItem,
@@ -75,7 +76,7 @@ const severityTone = {
   normal: { color: "#475569", background: "#f1f5f9" },
 } as const;
 /** 10E-UI: cards read (and decided) in the detail window; every other type keeps its card and its link. */
-const opensDetail = (item: NotificationItem) => isCheckWindowType(item.typeCode) || reviewSubject(item) !== null;
+const opensDetail = (item: NotificationItem) => isCheckWindowType(item.typeCode) || reviewSubject(item) !== null || (item.status === "open" && supplierCandidateId(item) !== null);
 const resolvedTone = { color: "#94a3b8", background: "#f1f5f9" } as const;
 
 function formatTime(value: string, lang: "ko" | "vi") {
@@ -366,6 +367,14 @@ function NotificationCenter() {
     void refreshNotificationSummary("manual");
   }
 
+  /** The supplier was registered or cleared in the window. Whether its notification ended is the server's: the list is read again. */
+  function onHandled(id: number, message: string) {
+    setSelected(null);
+    setNotice(message);
+    if (filter === "open") setItems((current) => current.filter((item) => item.id !== id));
+    void refreshNotificationSummary("manual");
+  }
+
   const shown = work === "all" ? items : items.filter((item) => notificationWork(item) === work);
 
   return (
@@ -507,7 +516,8 @@ function NotificationCenter() {
         ids={extraWorkGroup.reviews.map((review) => review.attendanceRecordId)} initial={extraWorkGroup.reviews} onClose={closeExtraWork} /> : null}
       {selected ? <NotificationDetailDialog key={selected.item.id} lang={lang} tick={summary.tick} userKey={selected.userKey}
         item={reviewSubject(selected.item) !== null ? selected.item : items.find((item) => item.id === selected.item.id) ?? selected.item}
-        onClose={() => setSelected(null)} onConfirmed={onConfirmed} /> : null}
+        onClose={() => setSelected(null)} onConfirmed={onConfirmed} onHandled={onHandled}
+        onOpenFull={() => { const { item } = selected; setSelected(null); void openItem(item); }} /> : null}
     </>
   );
 }

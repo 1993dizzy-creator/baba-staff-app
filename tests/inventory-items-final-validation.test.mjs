@@ -6,19 +6,20 @@ import {createHash} from 'node:crypto';
 import {atomicInventoryDatabase} from './helpers/inventory-atomic-fixture.mjs';
 import {safeFixture,snapshot as safeSnapshot} from './helpers/inventory-safe-correction-fixture.mjs';
 import * as partnerSelectOptionsModule from '../lib/partners/select-options.ts';
+import * as defaultSupplierModule from '../lib/inventory/default-supplier.ts';
 import {createQuickSaveRecovery, confirmedQuickSave} from '../lib/inventory/quick-save-recovery.ts';
 const load=(file,deps={})=>{const m={exports:{}};const code=ts.transpileModule(readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;new Function('require','module','exports',code)(name=>{assert.ok(name in deps,'unexpected dependency '+name);return deps[name];},m,m.exports);return m.exports;};
 const version='2026-10-10T03:00:00.000Z';
-function setup({role='owner',authenticated=true,inactive=false,race=false,closed=false,quantity=2,postCommitFailure=false,rpcHandler=null,correctionRows=[],stockCheck=null,paid=false,rootDate="2026-10-03",extraRoots=[],rootOverrides={},itemOverrides={},businessDate="2026-10-10",candidateOverride=undefined,transactionOverride=undefined,payableOverride=undefined,allocations=[],others=[]}={}) {
+function setup({role='owner',authenticated=true,inactive=false,race=false,closed=false,quantity=2,postCommitFailure=false,rpcHandler=null,correctionRows=[],stockCheck=null,paid=false,rootDate="2026-10-03",extraRoots=[],rootOverrides={},itemOverrides={},businessDate="2026-10-10",candidateOverride=undefined,transactionOverride=undefined,payableOverride=undefined,allocations=[],others=[],receiptNow=undefined,laterLogs=[]}={}) {
  const calls=[],writes=[],projections=[];
  const item={id:1,item_name:'Oil',item_name_vi:'Dau',part:'kitchen',quantity,purchase_price:30000,supplier:'QA',supplier_partner_id:null,unit:'bottle',code:'QA',is_active:!inactive,updated_at:version,...itemOverrides};
  const root={id:12407,item_id:1,reason:'purchase',change_quantity:2,correction_of_inventory_log_id:null,business_date:rootDate,created_at:rootDate+'T03:00:00Z',unit:'bottle',new_supplier:'QA',new_purchase_price:30000,purchase_supplier_partner_id:null,...rootOverrides};
- const db={from(table){calls.push(table);let update,insert,filters=[];const q={select(){return q;},eq(k,v){filters.push([k,v]);return q;},is(k,v){filters.push([k,v]);return q;},neq(k,v){filters.push(['!'+k,v]);return q;},in(k,v){filters.push(['in:'+k,v]);return q;},order(){return q;},gt(){return q;},lte(){return q;},limit(){return q;},update(v){update=v;return q;},insert(v){insert=v;return q;},single(){return q;},maybeSingle(){return q;},then(resolve,reject){let data=null;
+ const db={from(table){calls.push(table);let update,insert,filters=[];const q={select(){return q;},eq(k,v){filters.push([k,v]);return q;},is(k,v){filters.push([k,v]);return q;},neq(k,v){filters.push(['!'+k,v]);return q;},in(k,v){filters.push(['in:'+k,v]);return q;},order(){return q;},or(v){filters.push(['or',v]);return q;},gt(k,v){if(k==='id')filters.push(['gt:id',v]);return q;},lte(){return q;},limit(){return q;},update(v){update=v;return q;},insert(v){insert=v;return q;},single(){return q;},maybeSingle(){return q;},then(resolve,reject){let data=null;
  if(table==='inventory'){
   if(update){if(race)item.updated_at='2026-10-10T04:00:00.000Z';if(filters.every(([k,v])=>k.startsWith('!')?item[k.slice(1)]!==v:item[k]===v)){Object.assign(item,update);writes.push({table,update});data={...item};}}
   // The duplicate scan (id <> edited item, active only) sees the other items.
   else data=filters.some(([k])=>k==='!id')?others.filter(row=>filters.every(([k,v])=>k.startsWith('!')?row[k.slice(1)]!==v:row[k]===v)):{...item};
- }else if(table==='inventory_logs'){if(insert){if(postCommitFailure)throw Error('audit transport unavailable');writes.push({table,insert});data={id:101,...insert};}else if(filters.some(([k,v])=>k==='reason'&&v==='stock_check'))data=stockCheck;else if(filters.some(([k,v])=>(k==='correction_of_inventory_log_id'&&v!==null)||k==='in:correction_of_inventory_log_id'))data=correctionRows;else data=[root,...extraRoots];}
+ }else if(table==='inventory_logs'){if(insert){if(postCommitFailure)throw Error('audit transport unavailable');writes.push({table,insert});data={id:101,...insert};}else if(filters.some(([k])=>k==='or'))data=receiptNow===undefined?root:receiptNow;else if(filters.some(([k])=>k==='gt:id'))data=typeof laterLogs==='function'?laterLogs():laterLogs;else if(filters.some(([k,v])=>k==='reason'&&v==='stock_check'))data=stockCheck;else if(filters.some(([k,v])=>(k==='correction_of_inventory_log_id'&&v!==null)||k==='in:correction_of_inventory_log_id'))data=correctionRows;else data=[root,...extraRoots];}
  else if(table==='business_partners')data=[{id:10,name:'QA',partner_type:'food',partner_subtype_id:3,is_active:true}];
  else if(table==='business_partner_subtypes')data=[{id:3,emoji:'🥩'}];
  else if(table==='business_partner_supplier_aliases')data=[{id:20,supplier_name:'Alias',status:'linked',business_partner_id:10}];
@@ -49,11 +50,12 @@ function setup({role='owner',authenticated=true,inactive=false,race=false,closed
  '@/lib/inventory/billed-amount':load('lib/inventory/billed-amount.ts'),
  '@/lib/inventory/price-logs':{insertInventoryPriceLog:async()=>{}},
  '@/lib/ledger/inventory-projection':{projectInventoryPurchaseLog:async(id,actor)=>{projections.push({id,actor});return {status:'synced',code:'REBOOKED',inventoryLogId:id};}},
- '@/lib/inventory/supplier-partners-server':{resolveInventorySupplier:async()=>{calls.push('supplier-resolve');return null;},applyResolvedInventorySupplier:p=>p},
+ '@/lib/inventory/supplier-partners-server':{resolveInventorySupplier:async({payload})=>{calls.push('supplier-resolve');return payload?.supplierPartnerId===10&&receiptNow!==undefined?{supplier:'Chợ',supplier_partner_id:10}:null;},applyResolvedInventorySupplier:p=>p},
  '@/lib/notifications/supplier-alias':{scheduleSupplierAliasNotifications(){}},
  '@/lib/notifications/inventory-projection':{scheduleCommittedProjectionResult(){}},
  '@/lib/notifications/work':{scheduleWorkNotificationSweep(){}},
  '@/lib/partners/select-options':partnerSelectOptionsModule,
+ '@/lib/inventory/default-supplier':defaultSupplierModule,
  '@/lib/inventory/reasons':load('lib/inventory/reasons.ts'),
  '@/lib/inventory/parts':load('lib/inventory/parts.ts'),
  '@/lib/inventory/writer-rpc':load('lib/inventory/writer-rpc.ts',{'server-only':{},'node:crypto':{createHash}}),
@@ -438,4 +440,34 @@ test('billed amount: receipt edit and new-receipt saves forward it; invalid valu
  const g=setup({rootDate:'2026-10-10',rpcHandler:async name=>name==='inventory_apply_purchase_correction_v3'?{data:null,error:{message:'PURCHASE_BILLED_AMOUNT_EDIT_REQUIRED'}}:{data:{status:'ok',inventoryLogId:101},error:null}});
  const gr=await g.patch(edit({mode:'quick-save',source:'quick_save',payload:{quantity:1,unit:'bottle',supplier:'QA',purchase_price:30000},reason:'purchase'}));
  assert.equal(gr.status,409);const gb=await gr.json();assert.equal(gb.error,'purchase_billed_amount_edit_required');assert.equal(gb.blockReason,'billed_amount_manual');
+});
+
+// FINAL-QA-FIX-01 C: the item's default supplier follows a corrected receipt only when asked for, and only while it is still the one that receipt brought.
+const oldSupplier={new_supplier:'Sinh điểm',purchase_supplier_partner_id:null};
+const moveReceipt=overrides=>receiptEdit({payload:{quantity:2,purchase_price:30000,supplier:'Chợ',supplierPartnerId:10,note:null,reason:'x'},changeDefaultSupplier:true,...overrides});
+const moveSetup=(options={},update=null)=>{const rpcs=[];const s=setup({itemOverrides:{supplier:'Sinh điểm'},receiptNow:oldSupplier,...options,rpcHandler:async(name,args)=>{rpcs.push([name,args]);
+ if(name==='inventory_apply_purchase_receipt_edit_v1'){s.item.updated_at='2026-10-10T04:30:00.000Z';return options.edited??{data:{status:'ok',completion:'complete',ledgerSync:{status:'synced',code:'REBOOKED'}},error:null};}
+ assert.equal(name,'inventory_update_with_audit_v1');if(update)return update(args);
+ assert.equal(args.p_expected_item.updated_at,s.item.updated_at,'compared with the item as read after the receipt');Object.assign(s.item,args.p_payload);return {data:{status:'ok',inventoryLogId:102},error:null};}});return {s,rpcs};};
+test('default supplier: the explicit choice writes the supplier alone, once, after the receipt; without it nothing changes',async()=>{
+ const {s,rpcs}=moveSetup();const r=await s.patch(moveReceipt());assert.equal(r.status,200);const body=await r.json();
+ assert.deepEqual([body.ok,body.completion,body.defaultSupplier],[true,'complete','changed']);assert.deepEqual(rpcs.map(([name])=>name),['inventory_apply_purchase_receipt_edit_v1','inventory_update_with_audit_v1']);
+ const args=rpcs[1][1];assert.deepEqual(args.p_payload,{supplier:'Chợ',supplier_partner_id:10});assert.deepEqual([args.p_actor_user_id,args.p_reason,args.p_source],[7,'other','edit_form']);
+ assert.deepEqual([s.item.supplier,s.item.supplier_partner_id,s.item.quantity,s.item.purchase_price],['Chợ',10,2,30000]);
+ for(const flag of [undefined,false]){const plain=moveSetup();const pr=await plain.s.patch(moveReceipt({changeDefaultSupplier:flag}));const pb=await pr.json();
+  assert.equal(pr.status,200);assert.equal('defaultSupplier' in pb,false);assert.equal(plain.rpcs.length,1);assert.equal(plain.s.item.supplier,'Sinh điểm');}
+});
+test('default supplier: later receipts, separate edits and conflicts keep it; the saved receipt is still reported as saved',async()=>{
+ const log=extra=>({id:12500,reason:'purchase',source:'edit_form',change_quantity:3,correction_of_inventory_log_id:null,prev_supplier:'Sinh điểm',new_supplier:'Sinh điểm',...extra});
+ for(const [options,expected] of [[{laterLogs:[log()]},'newer_receipt'],[{laterLogs:[log({reason:'other',prev_supplier:'A'})]},'edited_elsewhere'],[{itemOverrides:{supplier:'Khác'}},'edited_elsewhere'],
+  [{itemOverrides:{supplier:'Sinh điểm',supplier_partner_id:9}},'edited_elsewhere'],[{laterLogs:Array.from({length:1000},()=>log({reason:'sale_deduction'}))},'failed'],[{laterLogs:()=>null},'failed']]){
+  const {s,rpcs}=moveSetup(options);const r=await s.patch(moveReceipt());const body=await r.json();assert.deepEqual([r.status,body.ok,body.defaultSupplier,rpcs.length],[200,true,expected,1]);}
+ for(const [answer,expected] of [[{data:{status:'inventory_conflict'},error:null},'edited_elsewhere'],[{data:{status:'forbidden'},error:null},'failed'],[{data:null,error:{code:'08006'}},'failed']]){
+  const {s,rpcs}=moveSetup({},()=>answer);const r=await s.patch(moveReceipt());const body=await r.json();assert.deepEqual([r.status,body.ok,body.completion,body.defaultSupplier,rpcs.length],[200,true,'complete',expected,2]);assert.equal(s.item.supplier,'Sinh điểm');}
+});
+test('default supplier: other roles, a name without a partner and bad values are refused before any write; a refused receipt changes nothing',async()=>{
+ for(const [options,body,status] of [...['staff','leader','manager'].map(role=>[{role},moveReceipt(),403]),[{},moveReceipt({changeDefaultSupplier:'yes'}),400],
+  [{},moveReceipt({payload:{quantity:2,purchase_price:30000,supplier:'Name',supplierPartnerId:null,reason:'x'}}),400]]){const {s,rpcs}=moveSetup(options);assert.equal((await s.patch(body)).status,status);assert.equal(rpcs.length,0);}
+ const {s,rpcs}=moveSetup({edited:{data:{status:'purchase_correction_review_required',blockReason:'payment_completed'},error:null}});assert.equal((await s.patch(moveReceipt())).status,409);
+ assert.deepEqual([rpcs.length,s.item.supplier],[1,'Sinh điểm']);
 });

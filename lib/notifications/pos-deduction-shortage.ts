@@ -74,6 +74,8 @@ export type ShortageMarker = {
   receiptId: number;
   /** inventory_deduction_shortage_detected_at of the current hold (first detection). */
   detectedAt: string;
+  /** This run is the one that detected the hold: its figures are the first ones (FINAL-QA-FIX-01). */
+  firstDetection?: boolean;
   /** The receipt's own business date (from the receipt row), never the cron argument. */
   businessDate: string | null;
   /** updated_at returned by the finalize write that recorded this hold (DB trigger clock). */
@@ -197,25 +199,28 @@ export function buildShortageNotification(detection: {
 type ShortageTargets = NonNullable<NotificationWriteInput["inventoryTargets"]>;
 type ShortageTarget = Extract<ShortageTargets[number], { id: number }>;
 const MAX_TARGETS = 1000, MAX_NAMED_ITEMS = 100;
+const rounded = (value: number) => (Number.isFinite(value) ? Number(value.toFixed(3)) : null);
 
 /**
  * 10E-UI: the short items of this moment for the detail window (the stored text lists three), with the receipt's table
  * from the same row that proved the hold unchanged, and how many items are short in all. One array, because a DB
  * without the 10E-UI migration accepts no other key and only looks at id + part. The recipients still come from
  * those two alone: an item without a part is shown, never matched.
+ * FINAL-QA-FIX-01: first = these figures are of the run that detected the hold; required and stock are what they come from.
  */
-export function shortageTargets(items: StockShortageItem[], tableName: string | null): ShortageTargets {
+export function shortageTargets(items: StockShortageItem[], tableName: string | null, first = false): ShortageTargets {
   const targets = items.flatMap((item, index): ShortageTarget[] => {
     const part = item.inventoryPart ?? null;
-    const shortage = Number.isFinite(item.shortageQuantity) ? Number(item.shortageQuantity.toFixed(3)) : null;
+    const shortage = rounded(item.shortageQuantity);
     // Behind the listed ones: still part of what a confirmation covers, unless there are too many to send.
     if (index >= MAX_NAMED_ITEMS) {
       return items.length < MAX_TARGETS ? [{ id: item.inventoryItemId, part, shortage }] : part ? [{ id: item.inventoryItemId, part }] : [];
     }
     return [{ id: item.inventoryItemId, part,
-      name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null, shortage }];
+      name: cleanText(item.inventoryItemName, 80) || `#${item.inventoryItemId}`, unit: cleanText(item.inventoryUnit, 12) || null, shortage,
+      required: rounded(item.requiredQuantity), stock: rounded(item.currentQuantity) }];
   });
-  if (targets.length < MAX_TARGETS) return [{ table: cleanText(tableName) || null, itemCount: items.length }, ...targets];
+  if (targets.length < MAX_TARGETS) return [{ table: cleanText(tableName) || null, itemCount: items.length, ...(first ? { first } : null) }, ...targets];
   // Recipients first; the window then shows the stored text and its count.
   const recipients = targets.flatMap((target) => (target.part ? [{ id: target.id, part: target.part }] : []));
   return recipients.length <= MAX_TARGETS ? recipients : [];
@@ -439,7 +444,7 @@ export async function syncPosDeductionShortageNotifications(input: {
           if (!isUnchangedHold(rows.get(entry.receiptId), entry)) { summary.staleDetection += 1; continue; }
           // occurredAt = the persisted first-detection marker this run just re-read unchanged (04A-FINAL):
           // a create delayed past a store-wide / INV push OFF period queues no push.
-          const inventoryTargets = shortageTargets(entry.items, rows.get(entry.receiptId)?.tableName ?? null);
+          const inventoryTargets = shortageTargets(entry.items, rows.get(entry.receiptId)?.tableName ?? null, entry.firstDetection === true);
           const notification = {
             ...buildShortageNotification({
               receiptId: entry.receiptId, businessDate: entry.businessDate, refNo: entry.refNo, items: entry.items,

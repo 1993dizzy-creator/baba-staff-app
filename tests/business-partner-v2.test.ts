@@ -233,7 +233,7 @@ test("candidate review uses a BAR-style page card and native document scrolling"
 
 test("candidate detail includes matched inventory items without changing review writes", () => {
   assert.match(adminApi, /loadSupplierAliasInventory\(alias\.supplierName\)/);
-  assert.match(adminApi, /partnerJson\(\{ ok: true, alias, partners: partnerData\.partners, fundAccounts: partnerData\.fundAccounts, partnerSubtypes: partnerData\.partnerSubtypes, inventoryItems \}\)/);
+  assert.match(adminApi, /partnerJson\(\{ ok: true, alias, partners: partnerData\.partners, fundAccounts: partnerData\.fundAccounts, partnerSubtypes: partnerData\.partnerSubtypes, inventoryItems, candidate \}\)/);
   assert.match(partnerServer, /select\("id,supplier,item_name,item_name_vi,part,category,category_vi,is_active"\)/);
   assert.match(partnerServer, /filter\(row => normalizeSupplierName\(row\.supplier\) === normalizedName\)/);
   assert.match(partnerServer, /String\(value \?\? ""\)\.trim\(\)\.toLowerCase\(\)/);

@@ -150,7 +150,8 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       await page.screenshot({ path: `${shots}/${lang}-${width}-many.png` });
       await dialog(page).locator('header button').click(); await gone(page);
 
-      assert.deepEqual([await requests(page), await page.evaluate(() => window.qa.pushed)], [before, []], 'open, keep, Escape and close send and read nothing');
+      // FINAL-QA-FIX-01: a POS window reads its receipt, once per opening; nothing else is read or sent.
+      assert.deepEqual([await requests(page), await page.evaluate(() => window.qa.pushed)], [[...before, ...Array(2).fill('GET /api/admin/sales/receipts/9612')], []], 'open, keep, Escape and close send nothing');
       assert.equal(await cardOf(page, 14).getAttribute('data-status'), 'open');
     }
   } finally { await fixture.close(); }

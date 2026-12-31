@@ -2,7 +2,8 @@ import "server-only";
 import { loadEarlyLeaveReviewContexts } from "@/lib/attendance/early-leave-review-server";
 import { sumPayableAmounts } from "@/lib/ledger/payables";
 import { supabaseServer } from "@/lib/supabase/server";
-import { supplierPaymentParty, type NotificationCurrent, type NotificationItem } from "./types.ts";
+import { readSupplierCandidates } from "@/lib/partners/candidate-server";
+import { supplierCandidateId, supplierPaymentParty, type NotificationCurrent, type NotificationItem } from "./types.ts";
 
 const LIMIT_MS = 2000;
 /** PostgREST answers at most this many rows: a full answer may be cut, so it proves no total. */
@@ -81,6 +82,17 @@ const supplierPayment: Source = {
   },
 };
 
+/** FINAL-QA-FIX-01: the names waiting for registration of the page, in a fixed number of reads. One that is no longer pending has no value. */
+const supplierCandidate: Source = {
+  subject: supplierCandidateId,
+  async read(aliases) {
+    const candidates = await readSupplierCandidates(aliases, AbortSignal.timeout(LIMIT_MS));
+    return new Map([...candidates].map(([id, { state, recommendation }]) => [id, { kind: "supplier_candidate", state,
+      ...(recommendation ? { partnerType: recommendation.partnerType, mixed: recommendation.mixed,
+        subtype: { ko: recommendation.nameKo || recommendation.nameVi || "", vi: recommendation.nameVi || recommendation.nameKo || "" } } : null) }]));
+  },
+};
+
 /**
  * UI-QA-FIX-03: when the receipts of the POS shortage events of ONE page were paid, by notification id: one read by primary
  * key, none without such an event. The DB gives the receipt only to those who see the whole event (a part leader has none).
@@ -118,7 +130,7 @@ function limited<T>(work: Promise<T>): Promise<T> {
 export async function readCurrentValues(value: unknown): Promise<Map<number, NotificationCurrent | null>> {
   const items = Array.isArray(value) ? (value as NotificationItem[]).filter((item) => item?.status === "open") : [];
   const found = new Map<number, NotificationCurrent | null>();
-  await Promise.all([early, lowStock, supplierPayment].map(async (source) => {
+  await Promise.all([early, lowStock, supplierPayment, supplierCandidate].map(async (source) => {
     const own = items.filter((item) => source.subject(item) !== null);
     if (!own.length) return;
     let values: Values = new Map();

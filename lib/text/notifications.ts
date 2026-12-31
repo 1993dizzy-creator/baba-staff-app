@@ -114,7 +114,9 @@ export const notificationDetailText = {
       sheet: "시트 금액", app: "APP 금액", gap: "차액", content: "비교 내용", party: "거래처", residual: "미확인 차액",
       paymentStatus: "지급 상태", businessDate: "귀속일", allocation: "배분 금액", postings: "기표 건수" },
     shortItems: "부족 품목", shortage: (quantity: string) => ["", quantity, " 부족"] as const,
-    more: (count: number) => `외 ${count}개 품목 (알림에 품목명이 기록되지 않음)`,
+    more: (count: number) => `외 ${count}개 품목 (알림에 품목명이 기록되지 않음)`, moreItems: (count: number) => `외 ${count}개 품목`,
+    firstShort: (time: string) => `최초 발생 당시 (${time})`, latestShort: "최신 판정", needed: (need: string, stock: string) => `필요 ${need} / 재고 ${stock}`,
+    firstUnknown: "최초 발생 당시의 부족량은 기록되지 않았습니다. 아래는 최신 판정값입니다.",
     note: { "ledger.inventory_purchase_review": "처리 완료는 알림 확인 기록입니다. 장부 금액은 변경되지 않습니다.",
       "inventory.pos_deduction_pending": "처리 완료는 알림 확인 기록입니다. 재고는 차감되지 않습니다." } as Record<string, string>,
     checked: (name: string, time: string) => `관리자 확인: ${name} · ${time}`, resolvedAt: (time: string) => `원본 문제 해결: ${time}`,
@@ -129,7 +131,9 @@ export const notificationDetailText = {
       sheet: "Số tiền sheet", app: "Số tiền APP", gap: "Chênh lệch", content: "Nội dung so sánh", party: "NCC", residual: "Lệch chưa rõ",
       paymentStatus: "Trạng thái trả", businessDate: "Ngày ghi sổ", allocation: "Phân bổ", postings: "Số bút toán" },
     shortItems: "Mặt hàng thiếu", shortage: (quantity: string) => ["Thiếu ", quantity, ""] as const,
-    more: (count: number) => `và ${count} mặt hàng khác (thông báo không ghi tên)`,
+    more: (count: number) => `và ${count} mặt hàng khác (thông báo không ghi tên)`, moreItems: (count: number) => `và ${count} mặt hàng khác`,
+    firstShort: (time: string) => `Lúc phát sinh (${time})`, latestShort: "Đánh giá mới nhất", needed: (need: string, stock: string) => `Cần ${need} / tồn ${stock}`,
+    firstUnknown: "Không có số liệu thiếu lúc mới phát sinh. Bên dưới là số liệu mới nhất.",
     note: { "ledger.inventory_purchase_review": "Chỉ ghi nhận đã xem thông báo. Số tiền trong sổ không thay đổi.",
       "inventory.pos_deduction_pending": "Chỉ ghi nhận đã xem thông báo. Tồn kho không bị trừ." } as Record<string, string>,
     checked: (name: string, time: string) => `Quản lý xác nhận: ${name} · ${time}`, resolvedAt: (time: string) => `Vấn đề gốc đã xử lý: ${time}`,
@@ -137,6 +141,46 @@ export const notificationDetailText = {
     saved: "Đã ghi nhận xử lý.", changed: "Chưa ghi nhận vì nội dung thông báo đã thay đổi. Vui lòng kiểm tra nội dung mới nhất.",
     ended: "Thông báo này đã được xử lý.", forbidden: "Bạn không có quyền xử lý thông báo này.", failed: "Không xử lý được. Thông báo vẫn ở trạng thái chưa xử lý.",
     unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
+  },
+} as const;
+
+/** FINAL-QA-FIX-01: the POS receipt in the window of a shortage. */
+export const posReceiptText = {
+  ko: { title: "영수증", loading: "영수증을 불러오는 중…", denied: "영수증을 볼 권한이 없습니다.", gone: "영수증을 찾을 수 없습니다.", error: "영수증을 불러오지 못했습니다.", retry: "다시 조회",
+    table: "영수증 테이블", paidAt: "결제시각", unpaid: "결제 완료 아님", refNo: "영수증 번호", items: "판매 품목", noLines: "판매 품목이 없습니다.", subtotal: "상품 합계", discount: "할인", total: "총 결제금액",
+    canceled: "취소된 영수증", modified: "수정된 영수증" },
+  vi: { title: "Hóa đơn", loading: "Đang tải hóa đơn…", denied: "Bạn không có quyền xem hóa đơn.", gone: "Không tìm thấy hóa đơn.", error: "Không tải được hóa đơn.", retry: "Thử lại",
+    table: "Bàn trên hóa đơn", paidAt: "Giờ thanh toán", unpaid: "Chưa thanh toán xong", refNo: "Số hóa đơn", items: "Món đã bán", noLines: "Không có món.", subtotal: "Tổng tiền món", discount: "Giảm giá", total: "Tổng thanh toán",
+    canceled: "Hóa đơn đã hủy", modified: "Hóa đơn đã sửa" },
+} as const;
+
+/** FINAL-QA-FIX-01: a supplier name waiting for registration, confirmed in the center or sent to the full form. */
+export const supplierCandidateText = {
+  ko: {
+    title: "거래처 간편 등록", loading: "등록 정보를 불러오는 중…", denied: "거래처를 등록할 권한이 없습니다.", gone: "등록대기를 찾을 수 없습니다.", error: "등록 정보를 불러오지 못했습니다.", retry: "다시 조회",
+    recommended: "추천 분류", none: "추천 없음", mixed: " (복합)", payment: "결제 방식", paymentNote: "결제 방식과 정산 조건은 지정하지 않고 등록합니다. 등록 후 거래처 화면에서 설정해 주세요.",
+    items: (count: number) => `연결 품목 ${count}개`, inactive: " · 미사용", full: "상세보기", working: "처리 중…",
+    confirm: { register: "등록 확인", clean: "등록대기 정리" }, done: { register: "거래처를 등록했습니다.", clean: "사용 내역이 없는 등록대기를 정리했습니다." },
+    linked: "이미 등록된 거래처입니다.", ended: "이미 처리된 등록대기입니다.",
+    state: { ready: "", duplicate: "같은 이름의 거래처가 이미 있습니다. 상세보기에서 기존 거래처에 연결해 주세요.", no_items: "사용 중인 연결 품목이 없어 분류를 추천할 수 없습니다. 상세보기에서 확인해 주세요.",
+      unclear: "품목 분류만으로 거래처 유형을 정할 수 없습니다. 상세보기에서 직접 선택해 주세요.",
+      corrected: "입고 정정됨 · 기본 거래처 확인 필요\n이 이름의 유효한 입고가 없고 품목의 기본 거래처로만 남아 있습니다. 새로 등록하기 전에 아래 품목의 기본 거래처를 확인해 주세요.",
+      unused: "이 이름을 쓰는 입고와 품목이 모두 없습니다. 등록하지 않고 정리할 수 있습니다.", unknown: "기존 데이터를 확인할 수 없어 간편 등록할 수 없습니다. 상세보기에서 확인해 주세요." },
+    changed: "내용이 변경되어 처리하지 않았습니다. 최신 내용을 확인해 주세요.", notSaved: "처리되지 않았습니다. 확인 후 다시 시도해 주세요.",
+    unknownResult: "처리 결과를 확인하지 못했습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.",
+  },
+  vi: {
+    title: "Đăng ký nhanh NCC", loading: "Đang tải thông tin đăng ký…", denied: "Bạn không có quyền đăng ký nhà cung cấp.", gone: "Không tìm thấy mục chờ đăng ký.", error: "Không tải được thông tin đăng ký.", retry: "Thử lại",
+    recommended: "Phân loại gợi ý", none: "Không có gợi ý", mixed: " (nhiều loại)", payment: "Cách thanh toán", paymentNote: "Đăng ký mà chưa chọn cách thanh toán và chu kỳ. Vui lòng thiết lập ở màn hình đối tác sau khi đăng ký.",
+    items: (count: number) => `${count} mặt hàng liên kết`, inactive: " · ngừng dùng", full: "Xem chi tiết", working: "Đang xử lý…",
+    confirm: { register: "Xác nhận đăng ký", clean: "Dọn mục chờ" }, done: { register: "Đã đăng ký nhà cung cấp.", clean: "Đã dọn mục chờ đăng ký không còn sử dụng." },
+    linked: "Nhà cung cấp này đã được đăng ký.", ended: "Mục chờ đăng ký này đã được xử lý.",
+    state: { ready: "", duplicate: "Đã có đối tác cùng tên. Vui lòng liên kết với đối tác hiện có trong phần chi tiết.", no_items: "Không có mặt hàng đang dùng nên không thể gợi ý phân loại. Vui lòng kiểm tra phần chi tiết.",
+      unclear: "Không thể xác định loại nhà cung cấp từ phân loại mặt hàng. Vui lòng tự chọn trong phần chi tiết.",
+      corrected: "Đã sửa lô nhập · cần kiểm tra NCC mặc định\nTên này không còn lô nhập hợp lệ, chỉ còn là nhà cung cấp mặc định của mặt hàng. Hãy kiểm tra mặt hàng bên dưới trước khi đăng ký mới.",
+      unused: "Không còn lô nhập và mặt hàng nào dùng tên này. Có thể dọn mà không cần đăng ký.", unknown: "Chưa kiểm tra được dữ liệu hiện có nên không thể đăng ký nhanh. Vui lòng kiểm tra phần chi tiết." },
+    changed: "Chưa xử lý vì nội dung đã thay đổi. Vui lòng kiểm tra nội dung mới nhất.", notSaved: "Chưa xử lý được. Vui lòng kiểm tra rồi thử lại.",
+    unknownResult: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
   },
 } as const;
 
