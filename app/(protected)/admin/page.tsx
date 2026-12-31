@@ -76,16 +76,20 @@ const adminMenus = [
   },
   {
     title: {
-      ko: "POS 설정",
-      vi: "Cài đặt POS",
+      ko: "레시피 등록",
+      vi: "Đăng ký công thức",
     },
     description: {
-      ko: "CUKCUK POS 연동, 상품 매핑, 재고 차감 설정을 관리합니다.",
-      vi: "Quản lý liên kết POS, ánh xạ món và trừ kho.",
+      ko: "메뉴별 레시피 및 POS 차감 연결을 관리합니다.",
+      vi: "Quản lý công thức món và liên kết trừ kho POS.",
     },
     href: "/admin/pos/mappings",
-    badge: "POS",
-    emoji: "⚙️",
+    badge: "RECIPE",
+    icon: (
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M12 5 3 2.5v17L12 22l9-2.5v-17L12 5Zm0 0v17M6.5 10l2 .6m7 0 2-.6" />
+      </svg>
+    ),
     access: "leader-or-admin" as AdminMenuAccess,
   },
   {
@@ -104,14 +108,14 @@ const adminMenus = [
 const adminPageText = {
   ko: {
     title: "관리자 메뉴",
-    description: "매출, 직원, 급여, POS 설정을 한곳에서 관리합니다.",
+    description: "매출, 직원, 급여, 레시피 등을 한곳에서 관리합니다.",
     pendingTitle: "운영 기능 준비 중",
     pendingDescription:
       "현재 manager 권한으로 접근 가능한 운영 메뉴를 준비하고 있습니다.",
   },
   vi: {
     title: "Menu quản trị",
-    description: "Quản lý doanh thu, nhân viên, lương và POS tại một nơi.",
+    description: "Quản lý doanh thu, nhân viên, lương và công thức tại một nơi.",
     pendingTitle: "Chức năng vận hành đang chuẩn bị",
     pendingDescription:
       "Hiện chỉ có menu kiểm tra doanh thu dành cho quyền manager.",
@@ -168,8 +172,8 @@ export default function AdminPage() {
         <section style={styles.menuList}>
           {visibleMenus.map((menu) => (
             <Link key={menu.href} href={menu.href} style={styles.menuCard}>
-              <span style={styles.emojiBox} aria-hidden="true">
-                {menu.emoji}
+              <span style={menu.icon ? styles.recipeIconBox : styles.emojiBox} aria-hidden="true">
+                {menu.icon ?? menu.emoji}
               </span>
 
               <span style={styles.menuBody}>
@@ -177,7 +181,7 @@ export default function AdminPage() {
                   <strong style={styles.menuTitle}>{menu.title[lang]}</strong>
                   <span style={styles.menuBadge}>{menu.badge}</span>
                 </span>
-                <span style={styles.menuDescription}>
+                <span style={menu.icon ? styles.recipeDescription : styles.menuDescription}>
                   {menu.description[lang]}
                 </span>
               </span>
@@ -266,6 +270,16 @@ const styles = {
     fontSize: 17,
     flexShrink: 0,
   },
+  recipeIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    background: "#FFF3DC",
+    color: "#A76A1B",
+    display: "grid",
+    placeItems: "center",
+    flexShrink: 0,
+  },
   menuBody: {
     flex: 1,
     minWidth: 0,
@@ -297,6 +311,12 @@ const styles = {
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
+  },
+  recipeDescription: {
+    ...ui.metaText,
+    fontSize: 12,
+    fontWeight: 700,
+    overflowWrap: "anywhere",
   },
   arrow: {
     color: "#9ca3af",

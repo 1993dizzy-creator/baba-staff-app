@@ -5,6 +5,8 @@ const ko = {
   separate: "원가 분석 전용입니다. 여기서 저장해도 재고차감 설정과 재고는 바뀌지 않습니다.",
   storageMissing: "저장 기능은 DB 적용 후 사용할 수 있습니다. 지금은 기존 연결 기준 추정만 표시합니다.",
   search: "메뉴명·코드·분류 검색",
+  searchPlaceholder: "메뉴명·코드 검색",
+  filterTitle: "상세 필터", filterClear: "초기화",
   category: "카테고리", categories: {
     A: "피자", B: "치킨", C: "오븐요리", D: "튀김", E: "샐러드", F: "가벼운 안주", G: "식사류", H: "과일", I: "마른안주", J: "한식", CB: "세트메뉴",
     R: "클래식 칵테일", S: "시그니처 칵테일", T: "믹스 드링크", U: "리프레셔", V: "논알코올 칵테일", W: "샷 드링크", X: "BABA 자체 제조 주류",
@@ -73,13 +75,15 @@ const vi: typeof ko = {
   separate: "Chỉ dùng để phân tích giá vốn. Lưu ở đây không thay đổi cài đặt trừ kho và tồn kho.",
   storageMissing: "Chức năng lưu dùng được sau khi áp dụng DB. Hiện chỉ hiển thị ước tính theo liên kết có sẵn.",
   search: "Tìm tên món, mã, nhóm",
+  searchPlaceholder: "Tìm tên món, mã",
+  filterTitle: "Bộ lọc chi tiết", filterClear: "Đặt lại",
   category: "Danh mục", categories: {
     A: "Pizza", B: "Gà rán", C: "Món nướng lò", D: "Món chiên", E: "Salad", F: "Đồ ăn nhẹ", G: "Món ăn chính", H: "Trái cây", I: "Đồ khô", J: "Món Hàn Quốc", CB: "Combo",
     R: "Cocktail cổ điển", S: "Cocktail signature", T: "Mix drink", U: "Refresher", V: "Mocktail", W: "Shot drink", X: "Rượu BABA tự pha",
     K: "Bia thủ công", L: "Bia tươi · tháp", M: "Bia chai", N: "Soju", O: "Nước uống", P: "Whisky", Q: "Rượu vang", Y: "Gin & Vodka", Z: "Tequila & Cognac", ETC: "Sản phẩm khác", EVENT: "Sự kiện", none: "Chưa phân loại",
   },
   categoryShort: { C: "Nướng", F: "Ăn nhẹ", G: "Món chính", J: "Món Hàn", CB: "Combo", R: "Cổ điển", S: "Signature", T: "Mix", V: "Mocktail", W: "Shot", X: "Tự pha", ETC: "Khác" },
-  statusFilter: "Trạng thái công thức", allStatuses: "Mọi trạng thái", filter: "Lọc", filterReset: "Bỏ lọc", elsewhere: "Kết quả ở nơi khác:", info: "Chi tiết giá vốn", posName: "Tên trên POS",
+  statusFilter: "Trạng thái công thức", allStatuses: "Tất cả", filter: "Lọc", filterReset: "Bỏ lọc", elsewhere: "Kết quả ở nơi khác:", info: "Chi tiết giá vốn", posName: "Tên trên POS",
   costOpen: { partial: "Giá vốn mới biết một phần", unavailable: "Chưa rõ giá vốn" },
   all: "Tất cả", empty: "Không có món phù hợp.",
   status: { none: "Chưa đăng ký", draft: "Đang soạn", needs_fix: "Cần bổ sung", partly_verified: "Xác nhận một phần", verified: "Đã xác nhận công thức", excluded: "Không trừ kho" },
@@ -139,7 +143,7 @@ export type MenuCostText = typeof ko;
 export const menuDeductionText = {
   ko: {
     advanced: "고급 차감 관리", back: "메뉴 목록으로", allMappings: "전체 고급 관리",
-    title: "POS 차감 연결", state: "현재 연결 상태", all: "모든 연결 상태", recipeFilter: "레시피 상태", recipeUnknown: "레시피 미확인",
+    title: "POS 차감 연결", state: "현재 연결 상태", all: "전체 연결", recipeFilter: "레시피 상태", recipeUnknown: "레시피 미확인",
     statuses: { unlinked: "미연결", recipe: "차감 연결", direct: "직접 연결", keg: "케그 연결", combo: "세트 연결",
       option: "옵션 연결", ignored: "차감 제외", manual: "수동 관리", review: "연결 검토 필요", unknown: "연결 미확인" },
     include: "차감 포함", selected: "연결 대상 재료", auto: "실제 자동차감", review: "연결 비교", draft: "차감 선택 초안",
@@ -166,7 +170,7 @@ export const menuDeductionText = {
   },
   vi: {
     advanced: "Quản lý trừ kho nâng cao", back: "Về danh sách món", allMappings: "Mở toàn bộ quản lý nâng cao",
-    title: "Liên kết trừ kho POS", state: "Trạng thái liên kết", all: "Mọi trạng thái liên kết", recipeFilter: "Trạng thái công thức", recipeUnknown: "Chưa xác minh công thức",
+    title: "Liên kết trừ kho POS", state: "Trạng thái liên kết", all: "Tất cả", recipeFilter: "Trạng thái công thức", recipeUnknown: "Chưa xác minh công thức",
     statuses: { unlinked: "Chưa liên kết", recipe: "Đã liên kết trừ kho", direct: "Liên kết trực tiếp", keg: "Liên kết keg", combo: "Liên kết set",
       option: "Liên kết tùy chọn", ignored: "Không trừ kho", manual: "Quản lý thủ công", review: "Cần kiểm tra liên kết", unknown: "Chưa rõ liên kết" },
     include: "Tính vào trừ kho", selected: "Nguyên liệu chọn để trừ", auto: "Trừ kho tự động", review: "Đối chiếu liên kết", draft: "Bản nháp chọn trừ kho",
