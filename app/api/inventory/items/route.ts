@@ -39,6 +39,7 @@ import {
   validateInventoryPartPayload,
 } from "@/lib/inventory/parts";
 import { scheduleWorkNotificationSweep } from "@/lib/notifications/work";
+import { findDuplicatePartner } from "@/lib/partners/duplicate-partner";
 import { defaultSupplierBlock, sameSupplier, type DefaultSupplierResult, type SupplierRef } from "@/lib/inventory/default-supplier";
 
 const supabaseAdmin = createClient(
@@ -54,28 +55,48 @@ async function inventoryWrite(name: string, args: Record<string, unknown>, event
 
 const DEFAULT_SUPPLIER_ITEM = "id,item_name,item_name_vi,part,category,category_vi,quantity,purchase_price,note,unit,code,supplier,supplier_partner_id,low_stock_threshold,low_stock_enabled,package_content_quantity,package_content_unit,image_path,updated_at,is_active";
 
-/** The supplier a receipt has now: that of its latest correction, else its own. */
-async function currentReceiptSupplier(rootId: number): Promise<SupplierRef> {
+/** The latest state of a receipt: its latest correction, else the receipt itself. */
+async function currentReceipt(rootId: number): Promise<{ logId: number; supplier: SupplierRef }> {
   const { data, error } = await supabaseAdmin.from("inventory_logs").select("id,new_supplier,purchase_supplier_partner_id")
     .or(`id.eq.${rootId},correction_of_inventory_log_id.eq.${rootId}`).order("id", { ascending: false }).limit(1).maybeSingle();
   if (error || !data) throw error ?? new Error("receipt_supplier_unavailable");
-  return { name: data.new_supplier ?? null, partnerId: data.purchase_supplier_partner_id === null ? null : Number(data.purchase_supplier_partner_id) };
+  return { logId: Number(data.id), supplier: { name: data.new_supplier ?? null, partnerId: data.purchase_supplier_partner_id === null ? null : Number(data.purchase_supplier_partner_id) } };
+}
+
+/** FINAL-QA-FIX-02: what the user chose in the receipt edit. The ids are looked up again here; the names sent are never trusted. */
+type SupplierChoice = { kind: "keep" } | { kind: "partner" | "alias"; id: number };
+function parseSupplierChoice(value: unknown): SupplierChoice | null {
+  const choice = value as { kind?: unknown; id?: unknown } | null;
+  if (choice?.kind === "keep") return { kind: "keep" };
+  return (choice?.kind === "partner" || choice?.kind === "alias") && Number.isSafeInteger(choice.id) && Number(choice.id) > 0 ? { kind: choice.kind, id: Number(choice.id) } : null;
+}
+/**
+ * A name waiting for registration, still waiting now. It is written as that name without a partner: nothing is created, linked
+ * or classified. With an active partner of the same name the Ledger would link the two by itself, so that partner has to be chosen.
+ */
+async function pendingSupplier(id: number): Promise<{ name: string } | { error: "supplier_choice_changed" | "supplier_registered" }> {
+  const [alias, partners] = await Promise.all([
+    supabaseAdmin.from("business_partner_supplier_aliases").select("id,supplier_name,status").eq("id", id).maybeSingle(),
+    supabaseAdmin.from("business_partners").select("id,name,is_active").eq("is_active", true),
+  ]);
+  if (alias.error || partners.error || !partners.data) throw alias.error ?? partners.error ?? new Error("supplier_choice_unavailable");
+  if (!alias.data || alias.data.status !== "pending" || !String(alias.data.supplier_name ?? "").trim()) return { error: "supplier_choice_changed" };
+  return findDuplicatePartner(partners.data, alias.data.supplier_name) ? { error: "supplier_registered" } : { name: alias.data.supplier_name };
 }
 
 /**
  * FINAL-QA-FIX-01: only after the receipt edit is saved and only when asked for in it. The receipt stays saved whatever
- * happens here, so the result is reported on its own. Written by the existing audited update against the item as just read.
+ * happens here, so the result is reported on its own. FIX-02: the item first, then its logs, then the existing audited update
+ * against that item: a receipt or an edit in between is either in the logs or refused by the writer (defaultSupplierBlock).
  */
-async function changeDefaultSupplier(params: { itemId: number; rootId: number; previous: SupplierRef; next: SupplierRef; businessDate: string; actorId: number }): Promise<DefaultSupplierResult> {
+async function changeDefaultSupplier(params: { itemId: number; rootId: number; editedLogId: number; previous: SupplierRef; next: SupplierRef; businessDate: string; actorId: number }): Promise<DefaultSupplierResult> {
   try {
-    const [item, later] = await Promise.all([
-      supabaseAdmin.from("inventory").select(DEFAULT_SUPPLIER_ITEM).eq("id", params.itemId).maybeSingle(),
-      supabaseAdmin.from("inventory_logs").select("id,reason,source,change_quantity,correction_of_inventory_log_id,prev_supplier,new_supplier")
-        .eq("item_id", params.itemId).gt("id", params.rootId).order("id", { ascending: false }).limit(1000),
-    ]);
+    const item = await supabaseAdmin.from("inventory").select(DEFAULT_SUPPLIER_ITEM).eq("id", params.itemId).maybeSingle();
+    const later = await supabaseAdmin.from("inventory_logs").select("id,reason,source,change_quantity,correction_of_inventory_log_id,prev_supplier,new_supplier")
+      .eq("item_id", params.itemId).gt("id", params.rootId).order("id", { ascending: false }).limit(1000);
     // 1000 rows may be cut: then nothing is proven.
     if (item.error || !item.data || later.error || !later.data || later.data.length >= 1000) return "failed";
-    const block = defaultSupplierBlock({ previous: params.previous, later: later.data,
+    const block = defaultSupplierBlock({ previous: params.previous, later: later.data, rootId: params.rootId, editedLogId: params.editedLogId,
       item: { name: item.data.supplier ?? null, partnerId: item.data.supplier_partner_id === null ? null : Number(item.data.supplier_partner_id) } });
     if (block) return block;
     if (sameSupplier(params.previous, params.next)) return "changed";
@@ -749,13 +770,33 @@ async function handlePatch(req: Request) {
       // A selected partner is validated and named by the shared resolver. A name-only receipt
       // supplier is passed as recorded: resolving it here would attach a partner id and turn
       // an unchanged supplier into a supplier change (owner/master only in the RPC).
-      const partnerId = payload.supplierPartnerId ?? null;
-      const resolvedSupplier = (partnerId === null ? null : await resolveInventorySupplier({
-        supabase: supabaseAdmin, actorUserId: actor.id,
-        payload: { supplier: payload.supplier ?? null, supplierPartnerId: partnerId },
-      })) ?? { supplier: payload.supplier ?? null, supplier_partner_id: partnerId };
+      // FIX-02: the form says what was chosen and which state of the receipt it showed. Both are checked against the present
+      // ones, read after the item: a change after this is refused by the RPC, which compares the item under its lock.
+      const choice = Object.hasOwn(body, "supplierChoice") ? parseSupplierChoice(body.supplierChoice) : undefined;
+      if (choice === null || (choice && (!Number.isSafeInteger(body.expectedReceiptLogId) || body.expectedReceiptLogId <= 0
+        || (choice.kind === "partner" ? choice.id !== payload.supplierPartnerId : choice.kind === "alias" ? payload.supplierPartnerId != null : changeDefault)))) {
+        return jsonError("invalid_purchase_correction", "Invalid supplier choice.", 400);
+      }
+      const receipt = choice || changeDefault ? await currentReceipt(purchaseLogId) : null;
+      if (choice && receipt && receipt.logId !== body.expectedReceiptLogId) return jsonError("receipt_changed", "Receipt changed. Reload before saving.", 409);
+      let requested: SupplierRef = { name: payload.supplier ?? null, partnerId: payload.supplierPartnerId ?? null };
+      if (choice?.kind === "keep" && receipt) requested = receipt.supplier;
+      if (choice?.kind === "alias") {
+        const pending = await pendingSupplier(choice.id);
+        if ("error" in pending) return jsonError(pending.error, "Supplier choice is no longer valid.", 409);
+        requested = { name: pending.name, partnerId: null };
+      }
+      let resolvedSupplier = { supplier: requested.name, supplier_partner_id: requested.partnerId };
+      if (requested.partnerId !== null && choice?.kind !== "keep") {
+        try {
+          resolvedSupplier = await resolveInventorySupplier({ supabase: supabaseAdmin, actorUserId: actor.id,
+            payload: { supplier: requested.name, supplierPartnerId: requested.partnerId } }) ?? resolvedSupplier;
+        } catch (error) {
+          if (error instanceof Error && error.message === "invalid_partner") return jsonError("supplier_choice_changed", "Supplier is no longer active.", 409);
+          throw error;
+        }
+      }
       const { businessDate } = await resolveInventoryBusinessDate();
-      const previousSupplier = changeDefault ? await currentReceiptSupplier(purchaseLogId) : null;
       writeStarted = true;
       const { data: edited, error } = await inventoryWrite("inventory_apply_purchase_receipt_edit_v1", {
         p_item_id: Number(id), p_purchase_log_id: purchaseLogId,
@@ -782,7 +823,8 @@ async function handlePatch(req: Request) {
         return jsonError(edited?.status ?? "purchase_correction_failed", "Receipt edit was not saved.", status,
           edited?.blockReason ? { blockReason: edited.blockReason, reviewCode: edited.code, reviewSqlState: edited.sqlState } : undefined);
       }
-      const defaultSupplier = previousSupplier ? await changeDefaultSupplier({ itemId: Number(id), rootId: purchaseLogId, previous: previousSupplier,
+      if (choice?.kind === "alias") scheduleSupplierAliasNotifications(choice.id);
+      const defaultSupplier = changeDefault && receipt ? await changeDefaultSupplier({ itemId: Number(id), rootId: purchaseLogId, editedLogId: Number(edited.inventoryLogId), previous: receipt.supplier,
         next: { name: resolvedSupplier.supplier, partnerId: resolvedSupplier.supplier_partner_id }, businessDate, actorId: actor.id }) : undefined;
       return NextResponse.json({ ok: true, mode, completion: edited.completion, ledgerSync: edited.ledgerSync, ...(defaultSupplier ? { defaultSupplier } : null),
         billedAmount: { mode: edited.billedAmountMode, amount: edited.amount, calculated: edited.calculatedAmount } });

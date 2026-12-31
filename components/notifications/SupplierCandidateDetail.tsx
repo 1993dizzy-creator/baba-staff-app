@@ -107,7 +107,8 @@ export function SupplierCandidateDetail({ item, aliasId, lang, userKey, onClose,
           return <li key={entry.id} data-candidate-item style={styles.row}>
             {/* Where its default supplier is changed: the item itself. */}
             {state === "corrected" ? <Link href={`/inventory?itemId=${entry.id}`} style={{ ...styles.name, color: "#1d4ed8", fontWeight: 700, minHeight: 28 }}>{label}</Link> : <span style={styles.name}>{label}</span>}
-            <span style={{ ...styles.value, fontWeight: 600, fontSize: 13, color: "#475569" }}>{getInventoryCategoryLabel(entry.part, entry.category, entry.categoryVi, lang) || "-"}{entry.isActive ? "" : t.inactive}</span>
+            <span style={{ ...styles.value, fontWeight: 600, fontSize: 13, color: "#475569" }}><span style={{ display: "block", fontSize: 12, fontWeight: 500 }} data-candidate-source>{[entry.received ? t.received : null, entry.isDefault ? t.isDefault : null].filter(Boolean).join(" · ")}</span>
+              {getInventoryCategoryLabel(entry.part, entry.category, entry.categoryVi, lang) || "-"}{entry.isActive ? "" : t.inactive}</span>
           </li>;
         })}</ul>
       </section> : null}

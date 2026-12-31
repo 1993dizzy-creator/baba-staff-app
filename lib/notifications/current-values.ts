@@ -88,7 +88,7 @@ const supplierCandidate: Source = {
   async read(aliases) {
     const candidates = await readSupplierCandidates(aliases, AbortSignal.timeout(LIMIT_MS));
     return new Map([...candidates].map(([id, { state, recommendation }]) => [id, { kind: "supplier_candidate", state,
-      ...(recommendation ? { partnerType: recommendation.partnerType, mixed: recommendation.mixed,
+      ...(recommendation ? { partnerType: recommendation.partnerType,
         subtype: { ko: recommendation.nameKo || recommendation.nameVi || "", vi: recommendation.nameVi || recommendation.nameKo || "" } } : null) }]));
   },
 };

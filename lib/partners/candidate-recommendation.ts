@@ -3,16 +3,19 @@
 import { resolveInventoryCategoryOption } from "../inventory/categories.ts";
 import type { PartnerType } from "./policy.ts";
 
-export type CandidateItem = { id: number; itemName: string | null; itemNameVi: string | null; part: string | null; category: string | null; categoryVi: string | null; isActive: boolean };
+export type CandidateItem = { id: number; itemName: string | null; itemNameVi: string | null; part: string | null; category: string | null; categoryVi: string | null; isActive: boolean;
+  /** A valid receipt of the item came from this name: what the class is judged by. */ received: boolean;
+  /** The item defaults to this name: says where it is used, not what the supplier delivers. */ isDefault: boolean };
 export type CandidateSubtype = { id: number; code: string; partnerType: string; nameKo: string | null; nameVi: string | null; isActive: boolean };
 export type CandidateRecommendation = { partnerType: PartnerType; subtypeId: number; subtypeCode: string; nameKo: string | null; nameVi: string | null; /** Several kinds of food. */ mixed: boolean };
 /**
  * ready: one confirmation registers it. Everything else is looked at in the full form:
- * duplicate (a partner has this name), no_items, unclear (no single class), corrected (its receipts were moved to another
- * supplier while an item still defaults to it), unused (neither a receipt nor an item is left), unknown (could not be read, or an
- * item with this name already belongs to a partner).
+ * duplicate (a partner has this name), no_receipt (only a default: nothing shows what it delivers), no_items (nor an active
+ * item), unclear (no single class), mixed (it delivers several kinds), corrected (its receipts were moved to another supplier
+ * while an item still defaults to it), unused (neither a receipt nor an item is left), unknown (could not be read, or an item
+ * with this name already belongs to a partner). None of them ends the candidate: a corrected one may be a real supplier.
  */
-export type CandidateState = "ready" | "duplicate" | "no_items" | "unclear" | "corrected" | "unused" | "unknown";
+export type CandidateState = "ready" | "duplicate" | "no_receipt" | "no_items" | "unclear" | "mixed" | "corrected" | "unused" | "unknown";
 export type SupplierCandidate = {
   name: string;
   state: CandidateState;
@@ -35,11 +38,11 @@ const SUBTYPE_OF: Record<string, readonly [typeof FOOD | typeof ALCOHOL, string]
   ...Object.fromEntries(["맥주", "생맥주", "병맥주", "수제맥주", "소주"].map((name) => [`hall:${name}`, [ALCOHOL, "alcohol_other"]])),
 };
 
-/** null = unclear: an item without a usable category, two partner types, two kinds of alcohol, or no such active subtype. */
+/** By the received items alone, active or not: they were delivered. null = unclear: an item without a usable category, two partner types, two kinds of alcohol, or no such active subtype. */
 export function recommendCandidate(items: readonly CandidateItem[], subtypes: readonly CandidateSubtype[]): CandidateRecommendation | null {
-  const active = items.filter((item) => item.isActive);
-  if (!active.length) return null;
-  const found = active.map((item) => {
+  const received = items.filter((item) => item.received);
+  if (!received.length) return null;
+  const found = received.map((item) => {
     const option = resolveInventoryCategoryOption(item.part, item.category, item.categoryVi);
     return option ? SUBTYPE_OF[`${(item.part ?? "").trim().toLocaleLowerCase()}:${option.ko}`] ?? null : null;
   });
@@ -62,11 +65,12 @@ export const supplierKey = (name: unknown) => String(name ?? "").trim().toLowerC
  * The receipts that ever carried this name, by the rule of supplier_alias_receipt_evidence: the quantity of a receipt is the
  * sum of its original and corrections, its supplier that of the latest correction. null = malformed or too long: not judged.
  */
-export function receiptEvidence(name: string, logs: readonly CandidateReceiptLog[]): { valid: number; moved: number } | null {
+export function receiptEvidence(name: string, logs: readonly CandidateReceiptLog[]): { valid: number; moved: number; items: Set<number> } | null {
   const key = supplierKey(name);
   const families = new Map<number, CandidateReceiptLog[]>();
   for (const log of logs) families.set(log.rootId ?? log.id, [...(families.get(log.rootId ?? log.id) ?? []), log]);
   let valid = 0, moved = 0;
+  const items = new Set<number>();
   for (const [rootId, family] of families) {
     if (!family.some((log) => log.partnerId === null && supplierKey(log.supplier) === key)) continue;
     const root = family.find((log) => log.id === rootId);
@@ -74,10 +78,10 @@ export function receiptEvidence(name: string, logs: readonly CandidateReceiptLog
       || family.some((log) => log.itemId !== root.itemId || log.reason !== "purchase" || log.change === null)) return null;
     const latest = family.reduce((left, right) => (right.id > left.id ? right : left));
     const quantity = family.reduce((sum, log) => sum + Math.round(log.change! * 1000), 0);
-    if (quantity > 0 && latest.partnerId === null && supplierKey(latest.supplier) === key) valid += 1;
+    if (quantity > 0 && latest.partnerId === null && supplierKey(latest.supplier) === key) { valid += 1; if (root.itemId !== null) items.add(root.itemId); }
     else if (quantity > 0) moved += 1;
   }
-  return { valid, moved };
+  return { valid, moved, items };
 }
 
 export function judgeCandidate(input: {
@@ -95,6 +99,7 @@ export function judgeCandidate(input: {
     if (!items.length) return "unused";
     if (receipts.moved > 0) return "corrected";
   }
-  if (!items.some((item) => item.isActive)) return "no_items";
-  return input.recommendation ? "ready" : "unclear";
+  if (receipts.valid === 0) return items.some((item) => item.isActive) ? "no_receipt" : "no_items";
+  if (!input.recommendation) return "unclear";
+  return input.recommendation.mixed ? "mixed" : "ready";
 }

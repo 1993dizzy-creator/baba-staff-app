@@ -92,12 +92,12 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       assert.deepEqual([await detail(page, 14), await detail(page, 13), await detail(page, 6)], ko ? [
         '12/23 · 개인(Cho) · -400₫\n시트 1,374,000₫ / APP 1,374,400₫',
         '12/23 · 매장 현금 · -42,900₫\n시트 6,140,000₫ / APP 6,182,900₫',
-        '결제시각 확인 불가 · BAR9 · Sông Cái Floral Gin\n부족 0.071병 / 차감 전 0병'] : [
+        '결제시각 확인 불가 · BAR9 · Sông Cái Floral Gin\n최초 부족 기록 없음 · 최신 부족 0.071병 / 재고 0병'] : [
         '23/12 · Cho · -400₫\nSheet 1,374,000₫ / APP 1,374,400₫',
         '23/12 · Tiền mặt · -42,900₫\nSheet 6,140,000₫ / APP 6,182,900₫',
-        'Chưa rõ giờ thanh toán · BAR9 · Sông Cái Floral Gin\nThiếu 0.071 Chai / Tồn trước trừ 0 Chai']);
+        'Chưa rõ giờ thanh toán · BAR9 · Sông Cái Floral Gin\nKhông có số thiếu ban đầu · Thiếu mới nhất 0.071 Chai / tồn 0 Chai']);
       assert.deepEqual(await page.locator('[data-emphasis]').evaluateAll(n => n.slice(0, 3).map(x => [x.innerText, getComputedStyle(x).color])),
-        [['-400₫', RED], ['-42,900₫', RED], [ko ? '부족 0.071병' : 'Thiếu 0.071 Chai', RED]], at);
+        [['-400₫', RED], ['-42,900₫', RED], [ko ? '최신 부족 0.071병' : 'Thiếu mới nhất 0.071 Chai', RED]], at);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${at} overflow`);
       await page.screenshot({ path: `${shots}/${lang}-${width}-cards.png` });
       assert.ok(await page.locator('[data-notification-detail]').evaluateAll(n => n.every(x => x.scrollWidth <= x.clientWidth + 1)), `${at} card text`);
@@ -133,7 +133,7 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       await show(page, 6);
       assert.deepEqual((await rows(page)).map(r => r[0]), ['date', 'table']);
       assert.match((await dialog(page).locator('[data-short-item]').innerText()).replace(/\s+/g, ' '),
-        ko ? /^Sông Cái Floral Gin 0\.071 Chai 부족$/ : /^Sông Cái Floral Gin Thiếu 0\.071 Chai$/);
+        ko ? /^Sông Cái Floral Gin 0\.071병 부족$/ : /^Sông Cái Floral Gin Thiếu 0\.071 Chai$/);
       assert.doesNotMatch(await dialog(page).innerText(), /2601008260|알림 시|lúc báo/);
       await page.screenshot({ path: `${shots}/${lang}-${width}-pos.png` });
       await page.keyboard.press('Escape'); await gone(page);
@@ -142,7 +142,7 @@ test('KO/VI at 320, 390 and 1280 px: the cards, the red figures and the read-onl
       await show(page, 5);
       assert.equal(await dialog(page).locator('[data-short-item]').count(), 24);
       assert.equal((await rows(page)).find(r => r[0] === 'table')[1], ko ? '테이블 미확인' : 'Chưa rõ bàn');
-      assert.ok((await dialog(page).innerText()).includes(t.more(7)), 'items that are not listed are counted');
+      assert.ok((await dialog(page).innerText()).includes(t.moreItems(7)), 'items that are not listed are counted');
       assert.match(await detail(page, 5), ko ? /외 30개/ : /và 30 mặt hàng khác/);
       const last = await actions(page).last().boundingBox();
       assert.ok(last.y + last.height <= 760, `${at} footer visible`);

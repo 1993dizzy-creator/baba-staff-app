@@ -5,10 +5,11 @@
 -- detail.first now keeps them, outside detail.facts: a confirmation, its version rule (manual_check_of), duplicates,
 -- resolution and recurrence compare the facts and stay exactly as they are.
 --   first = {at, itemCount, items}   as found by the run that detected the shortage (that run says so);
---   first = null                     not known: created by a later run, or rewritten before this migration.
+--   first = null                     not known: created by a later run, or before this migration.
 -- Once written, first never changes for that event; a new event has its own.
--- An event written before this and never rewritten still holds its own first figures. They are kept at its first rewrite,
--- only when it was created within a minute of the detection (= by the run that detected it). Nothing is backfilled here.
+-- FIX-02: only the statement of the detecting run is evidence. Nothing is concluded from the time or the number of the
+-- observations of an older event, and nothing is backfilled: such an event stays "not known".
+-- A list too long for the column still gives up only what it did before (the list; the facts become the text), never first.
 -- items[].required / stock: what the receipt needs and what was in stock, sent by the app beside the shortage.
 begin;
 set local lock_timeout = '5s';
@@ -16,16 +17,11 @@ set local statement_timeout = '60s';
 
 create function notification_private.pos_keep_first_shortage(n notification_private.notifications, p_detail jsonb) returns jsonb
 language sql stable set search_path = pg_catalog, public as $$
-  -- Over the size limit of the column: the list goes (the text is shown then), never the facts or the first figures.
+  -- n.detail->'first' is null when it was never kept. Over the size limit of the column: the list goes (the text is shown
+  -- then), never the facts or the first figures.
   select case when pg_column_size(d) > 65536 then d - 'items' else d end from (select
     case when n.type_code is distinct from 'inventory.pos_deduction_pending' or p_detail is null then p_detail
-    else p_detail || jsonb_build_object('first', case
-      when n.detail ? 'first' then n.detail->'first'
-      when n.observation_count = 1 and n.body_ko is not null and n.body_vi is not null
-          and n.first_observed_at - n.occurred_at between interval '-1 minute' and interval '1 minute'
-        then jsonb_build_object('at', n.first_observed_at, 'itemCount', n.detail->'itemCount',
-          'items', jsonb_path_query_array(coalesce(n.detail->'items', '[]'), '$[0 to 19]'), 'bodyKo', n.body_ko, 'bodyVi', n.body_vi)
-    end) end d) x
+    else p_detail || jsonb_build_object('first', n.detail->'first') end d) x
 $$;
 revoke all on function notification_private.pos_keep_first_shortage(notification_private.notifications, jsonb) from public, anon, authenticated, service_role;
 
@@ -52,6 +48,11 @@ begin
         'items',jsonb_path_query_array(v_detail->'items','$[0 to 19]')));
     end if;
     if v_detail->'facts' is not null and$new$),
+    ('notification_private.event_detail(text,text,jsonb)',
+      $old$  return jsonb_build_object('facts',v_text);$old$,
+      $new$  return jsonb_build_object('facts',v_text) || case
+    when p_type = 'inventory.pos_deduction_pending' and jsonb_typeof(v_detail->'first') = 'object' then jsonb_build_object(
+      'source','pos','table',v_detail->'table','itemCount',v_detail->'itemCount','first',v_detail->'first') else '{}'::jsonb end;$new$),
     ('public.notification_upsert_v2(text,text,jsonb,timestamptz)',
       $old$then notification_private.event_detail(p_type_code, p_dedupe_key, p_payload) else n.detail end$old$,
       $new$then notification_private.pos_keep_first_shortage(n, notification_private.event_detail(p_type_code, p_dedupe_key, p_payload)) else n.detail end$new$),

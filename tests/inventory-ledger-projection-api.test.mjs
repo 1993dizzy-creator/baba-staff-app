@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import * as partnerSelectOptionsModule from '../lib/partners/select-options.ts';
 import * as defaultSupplierModule from '../lib/inventory/default-supplier.ts';
+import * as duplicatePartnerModule from '../lib/partners/duplicate-partner.ts';
 
 const notificationFollowUp = { scheduleCommittedProjectionResult() {} };
 
@@ -237,6 +238,7 @@ function itemSetup({createFailure=null,correctionFailure=false,role='staff',dupl
     '@/lib/inventory/supplier-partners-server': { resolveInventorySupplier: async ({payload}) => ({ supplier: payload.supplier ?? 'Won Mart', supplier_partner_id: payload.supplierPartnerId ?? 10 }), applyResolvedInventorySupplier: (payload, supplier) => ({ ...payload, ...supplier }) },
     '@/lib/partners/select-options': partnerSelectOptionsModule,
     '@/lib/inventory/default-supplier': defaultSupplierModule,
+    '@/lib/partners/duplicate-partner': duplicatePartnerModule,
     '@/lib/inventory/reasons': load('lib/inventory/reasons.ts'),
     '@/lib/inventory/parts': load('lib/inventory/parts.ts'),
   });

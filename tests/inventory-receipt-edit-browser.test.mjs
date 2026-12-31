@@ -88,13 +88,13 @@ test('당일 로그 merge and 입고 수정 across KO/VI and 360/390/PC',{skip:!
    assert.equal(await input('quantity').inputValue(),'10');assert.equal(await input('price').inputValue(),'31,000');
    const select=form.locator('select');assert.equal(await select.count(),1);
    assert.equal(await select.inputValue(),'','keep-current supplier is the default for every role');
-   assert.equal(await select.locator('option[value=""]').innerText(),(lang==='vi'?'Giữ nguyên: ':'현재 유지: ')+'Chợ A');
+   assert.equal(await select.locator('option[value=""]').innerText(),(lang==='vi'?'Giữ nguyên nhà cung cấp hiện tại':'현재 거래처 유지')+' (Chợ A)');
    assert.doesNotMatch(await form.innerText(),/chỉ owner\/master|변경은 대표·관리자만 가능/);
    // Reason is required: no request is sent without it.
    await form.getByRole('button',{name:lang==='vi'?'Lưu sửa đổi':'수정 저장'}).click();
    await form.getByRole('alert').waitFor();assert.equal(patches.length,0);
    await input('quantity').fill('12');await input('price').fill('32000');await input('reason').fill('QA 정정');await input('note').fill('메모');
-   await page.waitForFunction(()=>document.querySelectorAll('[data-testid="receipt-edit-form-100"] select option').length>3);await select.selectOption('12');
+   await page.waitForFunction(()=>document.querySelectorAll('[data-testid="receipt-edit-form-100"] select option').length>3);await select.selectOption('partner:12');
    await noOverflow();await shot('form');
    await form.getByRole('button',{name:lang==='vi'?'Lưu sửa đổi':'수정 저장'}).click();
    await form.waitFor({state:'detached'});

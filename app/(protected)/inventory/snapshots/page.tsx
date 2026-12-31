@@ -3,12 +3,13 @@ import { inventoryReasonChangeIssue, inventoryPurchaseErrorMessage } from "@/lib
 import type { DailyPurchaseDiagnostic } from "@/lib/inventory/daily-effective-purchases";
 import { isResolvedLinkedCorrection, PURCHASE_REVIEW_STATE_LABEL, purchaseReviewState, shortBusinessDate } from "@/lib/inventory/purchase-review";
 import { buildDailyItemLogEntries, type DailyItemLogEntry } from "@/lib/inventory/daily-item-log-entries";
-import { renderPartnerOptionGroups } from "@/components/partners/PartnerOptionGroups";
+import SupplierSelectOptions from "@/components/inventory/SupplierSelectOptions";
 import type { PartnerSelectOption } from "@/lib/partners/select-options";
 
 import { normalizeInventoryEditText } from "@/lib/inventory/edit-validation";
 import { inventoryDisplayName, type InventoryItemNames, type SavedInventoryItemNames } from "@/lib/inventory/current-item-names";
 import { defaultSupplierNotice, sameSupplier, type SupplierRef } from "@/lib/inventory/default-supplier";
+import { findReceiptSupplier, receiptSuppliers, receiptSupplierStatus, type ReceiptSupplierAlias } from "@/lib/inventory/receipt-supplier-choice";
 import { ledgerSyncNotice } from "@/lib/inventory/ledger-sync-contract";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLanguage } from "@/lib/language-context";
@@ -411,9 +412,11 @@ export default function InventorySnapshotsPage() {
     const [receiptEditNotice, setReceiptEditNotice] = useState<{ rootId: number; message: string } | null>(null);
     const [purchaseEdit, setPurchaseEdit] = useState<{
         rootId: number; itemId: number; final: InventoryLog;
-        quantity: string; price: string; partnerId: string; note: string; reason: string;
+        quantity: string; price: string; note: string; reason: string;
+        // "" keeps the supplier of the receipt; partner:{id} / alias:{id}; __reselect__: the choice is gone and has to be made again.
+        supplier: string;
         billed: BilledAmountDraft;
-        partners: PartnerSelectOption[]; busy: boolean; error: string;
+        partners: PartnerSelectOption[]; aliases: ReceiptSupplierAlias[]; lookup: "loading" | "ready" | "failed"; busy: boolean; error: string;
         // The item's default supplier as read with the form; it changes only on the explicit choice.
         itemSupplier: SupplierRef | null; changeDefault: boolean;
     } | null>(null);
@@ -1626,27 +1629,33 @@ export default function InventorySnapshotsPage() {
             final: entry.final,
             quantity: String(entry.effectiveQuantity),
             price: formatReceiptPriceInput(String(Number(entry.final.new_purchase_price ?? 0) || "")) ?? "",
-            partnerId: "",
+            supplier: "",
             note: "",
             reason: "",
             // The receipt's current 실청구금액 state; a manual amount is carried until restored.
             billed: entryBilledAmount(entry).mode === "manual" ? manualBilledDraft(entryBilledAmount(entry).billed) : AUTO_BILLED_AMOUNT,
             partners: [],
+            aliases: [],
+            lookup: "loading",
             busy: false,
             error: "",
             itemSupplier: null,
             changeDefault: false,
         });
+        await loadReceiptSuppliers(entry.root.id, itemId);
+    };
+
+    /** The suppliers to choose from and the item's own default. A failure is shown: only keeping the present supplier is left then. */
+    const loadReceiptSuppliers = async (rootId: number, itemId: number) => {
+        setPurchaseEdit((prev) => prev?.rootId === rootId ? { ...prev, lookup: "loading" } : prev);
+        let read: ReturnType<typeof receiptSuppliers> = null;
         try {
             const res = await fetch(`/api/inventory/items?itemId=${itemId}`, { cache: "no-store" });
-            const json = await res.json().catch(() => ({}));
-            if (res.ok && json.ok) {
-                setPurchaseEdit((prev) => prev?.rootId === entry.root.id ? { ...prev, partners: json.supplierPartners ?? [],
-                    itemSupplier: json.data?.[0] ? { name: json.data[0].supplier ?? null, partnerId: json.data[0].supplier_partner_id ?? null } : null } : prev);
-            }
+            read = res.ok ? receiptSuppliers(await res.json().catch(() => null)) : null;
         } catch (error) {
-            console.error("openPurchaseEdit partners", error);
+            console.error("openPurchaseEdit suppliers", error);
         }
+        setPurchaseEdit((prev) => prev?.rootId === rootId ? { ...prev, ...(read ? { ...read, lookup: "ready" as const } : { lookup: "failed" as const }) } : prev);
     };
 
     // Edits one original receipt (quantity, unit price, supplier, memo, reason) through
@@ -1655,6 +1664,7 @@ export default function InventorySnapshotsPage() {
     const savePurchaseEdit = async () => {
         if (!purchaseEdit || purchaseEdit.busy) return;
         const vi = lang === "vi";
+        const changeDefault = (selected: { kind: string } | null) => selected?.kind === "partner" && purchaseEdit.changeDefault;
         const fail = (error: string) => setPurchaseEdit((prev) => prev ? { ...prev, busy: false, error } : prev);
         const quantity = Number(purchaseEdit.quantity.trim().replace(",", "."));
         const price = Number(purchaseEdit.price.trim().replace(/[,\s]/g, ""));
@@ -1670,10 +1680,12 @@ export default function InventorySnapshotsPage() {
         const billed = billedAmountRequest(purchaseEdit.billed);
         if (!billed || !resolveBilledAmount(purchaseEdit.billed, calculatePurchaseAmount(quantity, price)).valid)
             return fail(vi ? "Nhập số tiền thực tính lớn hơn 0 hoặc khôi phục tự động." : "0보다 큰 실청구금액을 입력하거나 자동계산을 복원해 주세요.");
-        const selectedPartner = purchaseEdit.partners.find((partner) => String(partner.id) === purchaseEdit.partnerId);
-        const supplier = selectedPartner
-            ? { supplier: selectedPartner.name, supplierPartnerId: selectedPartner.id }
-            : { supplier: purchaseEdit.final.new_supplier ?? null, supplierPartnerId: purchaseEdit.final.purchase_supplier_partner_id ?? null };
+        const chosen = purchaseEdit.supplier;
+        // A choice that is gone is never replaced by the present supplier: it has to be made again.
+        const reselect = (code: string, read?: ReturnType<typeof receiptSuppliers>) => setPurchaseEdit((prev) => prev ? { ...prev, ...(read ?? null), supplier: "__reselect__", changeDefault: false,
+            busy: false, error: inventoryPurchaseErrorMessage(code, lang) ?? c.loadFailed } : prev);
+        if (chosen === "__reselect__") return reselect("supplier_choice_changed");
+        if (chosen && purchaseEdit.lookup !== "ready") return fail(inventoryPurchaseErrorMessage("supplier_lookup_failed", lang) ?? c.loadFailed);
 
         setPurchaseEdit((prev) => prev ? { ...prev, busy: true, error: "" } : prev);
         try {
@@ -1681,6 +1693,12 @@ export default function InventorySnapshotsPage() {
             const itemJson = await itemRes.json().catch(() => ({}));
             const current = itemJson?.data?.[0];
             if (!itemRes.ok || !itemJson.ok || !current) return fail(c.loadFailed);
+            const suppliers = receiptSuppliers(itemJson);
+            if (chosen && !suppliers) return fail(inventoryPurchaseErrorMessage("supplier_lookup_failed", lang) ?? c.loadFailed);
+            const selected = suppliers ? findReceiptSupplier(suppliers, chosen) : null;
+            if (chosen && !selected) return reselect("supplier_choice_changed", suppliers);
+            const supplier = selected ? { supplier: selected.name, supplierPartnerId: selected.partnerId }
+                : { supplier: purchaseEdit.final.new_supplier ?? null, supplierPartnerId: purchaseEdit.final.purchase_supplier_partner_id ?? null };
 
             const res = await fetch("/api/inventory/items", {
                 method: "PATCH",
@@ -1693,11 +1711,25 @@ export default function InventorySnapshotsPage() {
                     expectedUpdatedAt: current.updated_at ?? null,
                     payload: { quantity, purchase_price: price, ...supplier, note: note || null, reason },
                     purchaseBilledAmount: billed,
-                    ...(selectedPartner && purchaseEdit.changeDefault ? { changeDefaultSupplier: true } : null),
+                    supplierChoice: selected ? { kind: selected.kind, id: selected.id } : { kind: "keep" },
+                    expectedReceiptLogId: purchaseEdit.final.id,
+                    ...(changeDefault(selected) ? { changeDefaultSupplier: true } : null),
                 }),
             });
             const result = await res.json().catch(() => ({}));
             if (!res.ok || !result.ok) {
+                if (result.error === "supplier_choice_changed" || result.error === "supplier_registered") {
+                    reselect(result.error);
+                    return void loadReceiptSuppliers(purchaseEdit.rootId, purchaseEdit.itemId);
+                }
+                if (result.error === "receipt_changed") {
+                    // What the form was filled from is out of date: show the present receipt instead.
+                    setReceiptEditNotice({ rootId: purchaseEdit.rootId, message: inventoryPurchaseErrorMessage("receipt_changed", lang) ?? c.loadFailed });
+                    setPurchaseEdit(null);
+                    if (logModalItem) void fetchItemLogs(logModalItem);
+                    return;
+                }
+                if (selected?.kind === "alias" && result.blockReason === "supplier_mapping_required") return fail(inventoryPurchaseErrorMessage("supplier_pending_booked", lang) ?? c.loadFailed);
                 return fail(inventoryPurchaseErrorMessage(result.error ?? result.code, lang, result) || result.message || c.loadFailed);
             }
 
@@ -1709,8 +1741,8 @@ export default function InventorySnapshotsPage() {
                     ? "Đã lưu kho. Sổ kế toán chưa hoàn tất; cần quản lý xác nhận."
                     : "재고 정보는 저장되었습니다. 장부는 아직 완료되지 않아 관리자 확인이 필요합니다.");
             // The receipt is saved; what became of the default supplier is said separately.
-            const defaultNotice = selectedPartner && purchaseEdit.changeDefault ? defaultSupplierNotice(result.defaultSupplier, vi) : null;
-            const editNotice = [ledgerNotice, defaultNotice].filter(Boolean).join("\n");
+            const editNotice = !changeDefault(selected) ? ledgerNotice
+                : `${vi ? "Sửa phiếu nhập" : "입고 수정"}: ${ledgerNotice ?? (vi ? "đã lưu." : "저장했습니다.")}\n${defaultSupplierNotice(result.defaultSupplier, vi)}`;
             setReceiptEditNotice(editNotice ? { rootId: purchaseEdit.rootId, message: editNotice } : null);
             setPurchaseEdit(null);
             if (viewMode === "snapshot" && selectedBatchId) void fetchSnapshotItems(selectedBatchId);
@@ -1733,8 +1765,8 @@ export default function InventorySnapshotsPage() {
         const notice = receiptEditNotice?.rootId === entry.root.id ? receiptEditNotice.message : null;
         // Offered only while the item still defaults to the very supplier that this receipt is being moved away from.
         const receiptSupplier = { name: entry.final.new_supplier ?? null, partnerId: entry.final.purchase_supplier_partner_id ?? null };
-        const editedPartner = editing ? editing.partners.find((partner) => String(partner.id) === editing.partnerId) : undefined;
-        const canChangeDefault = !!editing && !!editedPartner && !!editing.itemSupplier?.name && editedPartner.id !== receiptSupplier.partnerId
+        const edited = editing ? findReceiptSupplier(editing, editing.supplier) : null;
+        const canChangeDefault = !!editing && edited?.kind === "partner" && !!editing.itemSupplier?.name && edited.partnerId !== receiptSupplier.partnerId
             && sameSupplier(editing.itemSupplier, receiptSupplier);
         const billed = entryBilledAmount(entry);
         const chipStyle = {
@@ -1854,22 +1886,44 @@ export default function InventorySnapshotsPage() {
                             testId={`receipt-edit-billed-${entry.root.id}`}
                             labelEmoji="🧾"
                         />
+                        <dl data-testid={`receipt-edit-suppliers-${entry.root.id}`} style={{ display: "grid", gridTemplateColumns: "auto minmax(0, 1fr)", gap: "2px 8px", margin: 0, fontSize: 12.5 }}>
+                            {([[vi ? "NCC của phiếu nhập" : "실제 입고 거래처", receiptSupplier], [vi ? "NCC mặc định của mặt hàng" : "품목 기본 거래처", editing.itemSupplier]] as const).map(([label, ref]) => {
+                                const status = ref && editing.lookup === "ready" ? receiptSupplierStatus(ref, editing.aliases, vi) : null;
+                                return <div key={label} style={{ display: "contents" }}>
+                                    <dt style={{ color: "#6b7280" }}>{label}</dt>
+                                    <dd style={{ margin: 0, fontWeight: 700, color: "#111827", overflowWrap: "anywhere" }}>{ref?.name || "-"}{status ? <span style={{ fontWeight: 600, color: "#b45309" }}> · {status}</span> : null}</dd>
+                                </div>;
+                            })}
+                        </dl>
                         <label style={editFieldStyle}>
-                            <span><span aria-hidden="true">🏪 </span>{vi ? "Nhà cung cấp" : "거래처"}</span>
-                            <select value={editing.partnerId} disabled={editing.busy}
-                                onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, partnerId: event.target.value, changeDefault: false, error: "" } : prev)}
-                                style={editInputStyle}>
-                                <option value="">{vi ? "Giữ nguyên: " : "현재 유지: "}{getPurchaseLogSupplierLabel(entry.final)}</option>
-                                {renderPartnerOptionGroups(editing.partners, lang, (partner) => String(partner.id))}
+                            <span><span aria-hidden="true">🏪 </span>{vi ? "Sửa nhà cung cấp của phiếu nhập" : "입고 거래처 변경"}</span>
+                            <select value={editing.supplier} disabled={editing.busy} aria-busy={editing.lookup === "loading"}
+                                onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, supplier: event.target.value, changeDefault: false, error: "" } : prev)}
+                                style={{ ...editInputStyle, minHeight: 44 }}>
+                                {editing.supplier === "__reselect__" ? <option value="__reselect__" disabled>{vi ? "Vui lòng chọn lại nhà cung cấp" : "거래처를 다시 선택해 주세요"}</option> : null}
+                                <SupplierSelectOptions partners={editing.partners} aliases={editing.aliases.filter((alias) => !alias.registered)} lang={lang} pendingLabel={vi ? "Chờ đăng ký" : "등록대기"}
+                                    placeholder={`${vi ? "Giữ nguyên nhà cung cấp hiện tại" : "현재 거래처 유지"} (${getPurchaseLogSupplierLabel(entry.final)})`} />
                             </select>
                         </label>
+                        {editing.lookup === "loading" ? <div role="status" style={ui.metaText}>{vi ? "Đang tải danh sách nhà cung cấp…" : "거래처 목록을 불러오는 중…"}</div> : null}
+                        {editing.lookup === "failed" ? (
+                            <div role="alert" data-testid={`receipt-edit-suppliers-failed-${entry.root.id}`} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, fontSize: 12, fontWeight: 700, color: "#b45309" }}>
+                                <span style={{ flex: "1 1 160px", minWidth: 0 }}>{vi ? "Không tải được danh sách nhà cung cấp. Hiện chỉ có thể giữ nguyên nhà cung cấp hiện tại." : "거래처 목록을 불러오지 못했습니다. 지금은 현재 거래처 유지만 가능합니다."}</span>
+                                <button type="button" style={{ ...actionButtonStyle, minHeight: 44 }} disabled={editing.busy} onClick={() => void loadReceiptSuppliers(editing.rootId, editing.itemId)}>{vi ? "Tải lại" : "다시 조회"}</button>
+                            </div>
+                        ) : null}
+                        {edited?.kind === "alias" ? (
+                            <div data-testid={`receipt-edit-pending-${entry.root.id}`} style={{ ...ui.metaText, overflowWrap: "anywhere" }}>{vi
+                                ? "Chỉ lưu tên nhà cung cấp chờ đăng ký, không tự đăng ký. Phiếu nhập đã ghi sổ chỉ đổi được sau khi quản lý đăng ký nhà cung cấp này."
+                                : "등록대기 거래처의 이름만 저장하며 자동 등록하지 않습니다. 이미 장부에 기표된 입고는 관리자가 이 거래처를 등록한 뒤 변경할 수 있습니다."}</div>
+                        ) : null}
                         {canChangeDefault && (
                             <label data-testid={`receipt-edit-default-${entry.root.id}`} style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 44, fontSize: 12.5, fontWeight: 700, color: "#374151", minWidth: 0 }}>
                                 <input type="checkbox" checked={editing.changeDefault} disabled={editing.busy} style={{ flex: "none", width: 20, height: 20 }}
                                     onChange={(event) => setPurchaseEdit((prev) => prev ? { ...prev, changeDefault: event.target.checked, error: "" } : prev)} />
                                 <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                                     {vi ? "Đổi cả nhà cung cấp mặc định của mặt hàng" : "품목 기본 거래처도 변경"}
-                                    <span style={{ display: "block", fontWeight: 500, color: "#6b7280" }}>{vi ? "Hiện tại: " : "현재: "}{editing.itemSupplier?.name} → {editedPartner?.name}</span>
+                                    <span style={{ display: "block", fontWeight: 500, color: "#6b7280" }}>{vi ? "Hiện tại: " : "현재: "}{editing.itemSupplier?.name} → {edited?.name}</span>
                                 </span>
                             </label>
                         )}

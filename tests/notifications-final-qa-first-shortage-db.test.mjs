@@ -32,7 +32,7 @@ test('new app on the DB before the migration: everything is accepted and nothing
   const f = await fixture(); t.after(() => f.db.close());
   assert.equal((await f.create(9612, [short(1, 0.71)])).status, 'created');
   assert.deepEqual((await f.stored(9612)).detail.items, [{ name: 'Glenallachie 15', unit: 'Chai', shortage: 0.29 }]);
-  assert.equal((await f.card(9612)).text, '부족 0.29병 / 차감 전 0.71병');
+  assert.equal((await f.card(9612)).text, '최초 부족 기록 없음 · 최신 부족 0.29병 / 재고 0.71병');
   assert.equal((await f.observe(9612, [short(1, 0)])).status, 'observed');
   const lost = await f.card(9612);
   assert.equal('first' in lost.item.detail, false);
@@ -40,6 +40,7 @@ test('new app on the DB before the migration: everything is accepted and nothing
   assert.deepEqual([lost.view.first, lost.view.items.map(i => i.quantity)], ['unknown', ['1병']]);
 
   // Before the migration: one rewritten, one still as it was written, one that a later run created.
+  // FIX-02: 9613 was created in the minute of its detection and never rewritten. That is no evidence.
   await f.create(9613, [short(1, 0.4)]);
   await f.create(9614, [short(1, 0.6)], true, new Date(Date.now() - 3 * 3600_000).toISOString());
   const before = await rows(f.db, 'select to_jsonb(n) n from notification_private.notifications n order by id');
@@ -51,10 +52,12 @@ test('new app on the DB before the migration: everything is accepted and nothing
   assert.equal((await f.stored(9612)).detail.first, null, 'lost figures are never restored');
   assert.match((await f.card(9612)).text, /^최초 부족 기록 없음 · 최신 부족 0\.8병/);
   await f.observe(9613, [short(1, 0.1)]);
-  const kept = await f.card(9613);
-  assert.equal(kept.text, '최초 부족 0.6병 · 당시 재고 0.4병\n최신 부족 0.9병', 'its own unaltered text is the evidence');
-  assert.equal((await f.card(9613, 'vi')).text, 'Thiếu ban đầu 0.6 Chai · Tồn lúc đó 0.4 Chai\nThiếu mới nhất 0.9 Chai');
-  assert.deepEqual(kept.view.first.items, [{ name: 'Glenallachie 15', quantity: '0.6병', need: '1병', stock: '0.4병' }]);
+  const near = await f.card(9613);
+  assert.deepEqual([(await f.stored(9613)).detail.first, near.text, near.view.first], [null, '최초 부족 기록 없음 · 최신 부족 0.9병 / 재고 0.1병', 'unknown'], 'close in time is no evidence');
+  assert.equal((await f.card(9613, 'vi')).text, 'Không có số thiếu ban đầu · Thiếu mới nhất 0.9 Chai / tồn 0.1 Chai');
+  // The same receipt detected again by a run that says so: still the event of before, still unknown.
+  assert.equal((await f.create(9613, [short(1, 0.1)])).status, 'observed');
+  assert.equal((await f.stored(9613)).detail.first, null, 'a statement about a later write is not about the beginning');
   await f.observe(9614, [short(1, 0.1)]);
   assert.equal((await f.stored(9614)).detail.first, null, 'created hours after the detection: not the first figures');
 });
@@ -114,7 +117,8 @@ test('limits and permissions: a very long list keeps the event, its facts and it
   assert.equal((await f.create(9614, many(0, 900, 76))).status, 'created');
   assert.equal((await f.observe(9614, many(1, 900, 76))).status, 'observed');
   const huge = await f.stored(9614);
-  assert.match(huge.detail.first.bodyKo, /부족 4 Chai/); assert.match(huge.body_ko, /부족 5 Chai/); assert.ok(huge.detail.facts);
+  assert.deepEqual([huge.detail.source, huge.detail.itemCount, huge.detail.first.itemCount, huge.detail.first.items.length, huge.detail.first.items[0].shortage], ['pos', 900, 900, 20, 4]);
+  assert.match(huge.body_ko, /부족 5 Chai/); assert.ok(huge.detail.facts); assert.equal('bodyKo' in huge.detail.first, false);
   assert.equal((await f.create(9613, [])).status, 'created');
   assert.equal((await f.stored(9613)).detail.first, null, 'no list, no figures');
   for (const role of ['anon', 'authenticated', 'service_role']) {

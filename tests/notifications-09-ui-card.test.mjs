@@ -50,19 +50,19 @@ test('POS shortage (real TS writer): paid at, table, item; the shortage and the 
     { inventoryItemId: 1, inventoryItemName: 'Bia Tiger', inventoryUnit: 'lon', requiredQuantity: 3, currentQuantity: 1, shortageQuantity: 2, posItemNames: ['Tiger'] },
   ] });
   const ko = notificationCardText(written, 'ko'); const vi = notificationCardText(written, 'vi');
-  assert.deepEqual([ko.label, ko.detail], ['POS 재고 미차감', '결제시각 확인 불가 · 테이블 미확인 · Bia Tiger\n부족 2 lon / 차감 전 1 lon']);
-  assert.deepEqual([vi.label, vi.detail], ['POS chưa trừ kho', 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Bia Tiger\nThiếu 2 lon / Tồn trước trừ 1 lon']);
+  assert.deepEqual([ko.label, ko.detail], ['POS 재고 미차감', '결제시각 확인 불가 · 테이블 미확인 · Bia Tiger\n최초 부족 기록 없음 · 최신 부족 2 lon / 재고 1 lon']);
+  assert.deepEqual([vi.label, vi.detail], ['POS chưa trừ kho', 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Bia Tiger\nKhông có số thiếu ban đầu · Thiếu mới nhất 2 lon / tồn 1 lon']);
   // 10E-UI: the table of the receipt, unknown when the DB does not know it; the shortage itself is the emphasis.
   const table = t => ({ ...written, detail: { source: 'pos', table: t, items: null } });
   assert.deepEqual(['ko', 'vi'].map(l => notificationCardText(table('BAR9'), l).detail.split('\n')[0]), ['결제시각 확인 불가 · BAR9 · Bia Tiger', 'Chưa rõ giờ thanh toán · BAR9 · Bia Tiger']);
   assert.deepEqual(['ko', 'vi'].map(l => notificationCardText({ ...written, detail: null }, l).detail.split('\n')[0]), ['결제시각 확인 불가 · 테이블 미확인 · Bia Tiger', 'Chưa rõ giờ thanh toán · Chưa rõ bàn · Bia Tiger']);
-  assert.deepEqual([ko, vi].map(c => c.detail.slice(...c.emphasis)), ['부족 2 lon', 'Thiếu 2 lon']);
+  assert.deepEqual([ko, vi].map(c => c.detail.slice(...c.emphasis)), ['최신 부족 2 lon', 'Thiếu mới nhất 2 lon']);
   // 10E: more items = the first one and a count; the stock of that moment is never shown as if it were current.
   const shortage = n => ({ inventoryItemId: n, inventoryItemName: `Rượu (chai): ${n}`, inventoryUnit: 'chai', requiredQuantity: 5, currentQuantity: 1, shortageQuantity: 4, posItemNames: ['Set / A'] });
   for (const count of [2, 3, 5]) {
     const many = buildShortageNotification({ receiptId: 77, businessDate: '2026-12-20', refNo: 'R-0077', items: Array.from({ length: count }, (_, i) => shortage(i + 1)) });
-    assert.deepEqual([notificationCardText(many, 'ko').detail, notificationCardText(many, 'vi').detail], [`결제시각 확인 불가 · 테이블 미확인 · Rượu (chai): 1 외 ${count - 1}개\n부족 4병 / 차감 전 1병`,
-      `Chưa rõ giờ thanh toán · Chưa rõ bàn · Rượu (chai): 1 và ${count - 1} mặt hàng khác\nThiếu 4 chai / Tồn trước trừ 1 chai`]);
+    assert.deepEqual([notificationCardText(many, 'ko').detail, notificationCardText(many, 'vi').detail], [`결제시각 확인 불가 · 테이블 미확인 · Rượu (chai): 1 외 ${count - 1}개\n최초 부족 기록 없음 · 최신 부족 4병 / 재고 1병`,
+      `Chưa rõ giờ thanh toán · Chưa rõ bàn · Rượu (chai): 1 và ${count - 1} mặt hàng khác\nKhông có số thiếu ban đầu · Thiếu mới nhất 4 chai / tồn 1 chai`]);
     assert.ok(!/현재|hiện có|영업일|영수증|R-0077/.test(notificationCardText(many, 'ko').detail + notificationCardText(many, 'vi').detail));
   }
   const none = buildShortageNotification({ receiptId: 77, businessDate: null, refNo: 'R-0077', items: [] });
@@ -72,21 +72,21 @@ test('POS shortage (real TS writer): paid at, table, item; the shortage and the 
     requiredQuantity: 1, currentQuantity: 0.71, shortageQuantity: 0.29, posItemNames: ['[P16] rượu whisky glenallchie 15'] }] }), firstObservedAt: '2026-12-30T14:45:31.803Z', paidAt: '2026-12-30T14:30:04.377+00:00' };
   const named = (name, shortage, extra = {}) => ({ ...real, detail: { source: 'pos', table: '4', itemCount: 1, items: [{ name, unit: 'Chai', shortage }] }, ...extra });
   const shown = source => ['ko', 'vi'].map(l => notificationCardText(source, l).detail);
-  assert.deepEqual(shown(named('Glenallachie 15', 0.29)), ['21:30 · 4번 테이블 · Glenallachie 15\n부족 0.29병 / 차감 전 0.71병', '21:30 · Bàn 4 · Glenallachie 15\nThiếu 0.29 Chai / Tồn trước trừ 0.71 Chai']);
+  assert.deepEqual(shown(named('Glenallachie 15', 0.29)), ['21:30 · 4번 테이블 · Glenallachie 15\n최초 부족 기록 없음 · 최신 부족 0.29병 / 재고 0.71병', '21:30 · Bàn 4 · Glenallachie 15\nKhông có số thiếu ban đầu · Thiếu mới nhất 0.29 Chai / tồn 0.71 Chai']);
   assert.deepEqual(shown(named('Glenallachie 15', 0.29, { status: 'resolved' })), shown(named('Glenallachie 15', 0.29)), 'its history says the same');
   // Paid on another day than the notification: with its day. The local day, not the UTC one.
   assert.deepEqual(shown(named('Glenallachie 15', 0.29, { paidAt: '2026-12-29T17:05:00Z' })).map(d => d.split(' · ')[0]), ['00:05', '00:05']);
   assert.deepEqual(shown(named('Glenallachie 15', 0.29, { paidAt: '2026-12-29T16:58:00Z' })).map(d => d.split(' · ')[0]), ['12/29 23:58', '29/12 23:58']);
   for (const paidAt of [null, undefined, 'x']) assert.ok(shown(named('Glenallachie 15', 0.29, { paidAt }))[0].startsWith('결제시각 확인 불가 · 4번 테이블'));
   // The stored stock is of another item, another shortage, or does not add up: said so, never a guess.
-  const unknown = ['부족 0.29병 / 차감 전 재고 확인 불가', 'Thiếu 0.29 Chai / Chưa rõ tồn trước khi trừ'];
+  const unknown = ['최초 부족 기록 없음 · 최신 부족 0.29병', 'Không có số thiếu ban đầu · Thiếu mới nhất 0.29 Chai'];
   assert.deepEqual(shown(named('Macallan 12', 0.29)).map(d => d.split('\n')[1]), unknown);
-  assert.equal(shown(named('Glenallachie 15', 0.3))[0].split('\n')[1], '부족 0.3병 / 차감 전 재고 확인 불가');
+  assert.equal(shown(named('Glenallachie 15', 0.3))[0].split('\n')[1], '최초 부족 기록 없음 · 최신 부족 0.3병');
   assert.deepEqual(shown(named('Glenallachie 15', 0.29, { bodyKo: real.bodyKo.replace('현재 0.71', '현재 0.9'), bodyVi: real.bodyVi.replace('tồn 0.71', 'tồn 0.9') })).map(d => d.split('\n')[1]), unknown);
   const longName = 'Rượu vang đỏ Château Lafite Rothschild Pauillac Premier Cru Classé 750ml';
   const longItem = { ...buildShortageNotification({ receiptId: 1, businessDate: '2026-12-30', refNo: 'R', items: [{ inventoryItemId: 1, inventoryItemName: longName, inventoryUnit: 'Chai', requiredQuantity: 1200, currentQuantity: 100.5, shortageQuantity: 1099.5, posItemNames: [] }] }),
     detail: { source: 'pos', table: 'BAR9', itemCount: 1, items: [{ name: longName, unit: 'Chai', shortage: 1099.5 }] } };
-  assert.ok(shown(longItem)[0].endsWith(`· BAR9 · ${longName}\n부족 1,099.5병 / 차감 전 100.5병`), 'the stored text has the name cut at 40 characters');
+  assert.ok(shown(longItem)[0].endsWith(`· BAR9 · ${longName}\n최초 부족 기록 없음 · 최신 부족 1,099.5병 / 재고 100.5병`), 'the stored text has the name cut at 40 characters');
   // A body clipped at 500 chars loses the closing line: shown unchanged, nothing dropped.
   const clipped = { ...written, bodyKo: written.bodyKo.split('\n').slice(0, 2).join('\n') + '…' };
   assert.deepEqual(notificationCardText(clipped, 'ko'), { label: written.titleKo, detail: clipped.bodyKo, summarized: false });

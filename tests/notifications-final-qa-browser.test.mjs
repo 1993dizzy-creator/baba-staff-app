@@ -30,9 +30,9 @@ const receipt = { ok: true, receipt: { id: 9782, refNo: 'R9782', refDate: '2026-
     { id: 2, itemName: '모둠 안주', unitName: null, quantity: 2, amount: 3500000, finalAmount: 0, isOption: false, parentRefDetailId: null }] };
 const alias = (id, name, current) => ({ ...base, id, typeCode: 'partner.supplier_registration_pending', domain: 'partner', titleKo: '거래처 등록대기', titleVi: 'Nhà cung cấp chờ đăng ký', bodyKo: `${name} · 거래처 등록을 확인해 주세요.`, bodyVi: `${name} · Vui lòng kiểm tra đăng ký.`,
   subjectType: 'supplier_alias', subjectId: String(id), href: `/admin/partners/candidates/${id}`, current: { kind: 'supplier_candidate', ...current } });
-const VEG = { partnerType: 'food', subtype: { ko: '채소·과일', vi: 'Rau củ & trái cây' }, mixed: false };
+const VEG = { partnerType: 'food', subtype: { ko: '채소·과일', vi: 'Rau củ & trái cây' } };
 const candidate = (state, extra = {}) => ({ name: 'Trái cây Hoàng Phương', state, version: V(9), duplicatePartner: null, recommendation: { partnerType: 'food', subtypeId: 15, subtypeCode: 'vegetable_fruit', nameKo: VEG.subtype.ko, nameVi: VEG.subtype.vi, mixed: false },
-  items: [{ id: 323, itemName: '수박', itemNameVi: 'Dưa hấu', part: 'kitchen', category: '과일', categoryVi: null, isActive: true }], ...extra });
+  items: [{ id: 323, itemName: '수박', itemNameVi: 'Dưa hấu', part: 'kitchen', category: '과일', categoryVi: null, isActive: true, received: state !== 'corrected', isDefault: true }], ...extra });
 const pending = (state, extra) => ({ ok: true, alias: { status: 'pending', supplierName: 'Trái cây Hoàng Phương' }, candidate: state && candidate(state, extra) });
 
 async function reply(page, part, body, { status = 200, method = 'GET', fail = false } = {}) {
@@ -105,6 +105,7 @@ for (const lang of ['ko', 'vi']) test(`${lang} at 320, 390 and 1280 px: cards, t
       await dialog(page).locator('[data-candidate-confirm="register"]').waitFor();
       assert.equal(await dialog(page).locator('[data-candidate-payment]').innerText(), ko ? '미지정' : 'Chưa xác định');
       assert.match(await dialog(page).locator('[data-candidate-class]').innerText(), ko ? /채소·과일/ : /Rau củ & trái cây/);
+      assert.equal(await dialog(page).locator('[data-candidate-source]').innerText(), ko ? '실제 입고 · 기본 거래처' : 'Đã nhập · NCC mặc định');
       assert.ok(await inside(page), `${at} registration`); await reachable(page, width);
       await page.screenshot({ path: `${shots}/${lang}-${width}-register.png` });
       await close(page);
@@ -114,9 +115,19 @@ for (const lang of ['ko', 'vi']) test(`${lang} at 320, 390 and 1280 px: cards, t
       await dialog(page).locator('[data-candidate-state="corrected"]').waitFor();
       assert.equal(await dialog(page).locator('[data-candidate-confirm]').count(), 0, 'no one-tap registration');
       assert.equal(await dialog(page).locator('[data-candidate-item] a').getAttribute('href'), '/inventory?itemId=323');
+      assert.equal(await dialog(page).locator('[data-candidate-source]').innerText(), ko ? '기본 거래처' : 'NCC mặc định');
       assert.ok(await inside(page), `${at} corrected`); await reachable(page, width);
       await page.screenshot({ path: `${shots}/${lang}-${width}-corrected.png` });
       await close(page);
+      for (const state of ['mixed', 'no_receipt']) {
+        await show(page, 42);
+        await reply(page, '/aliases/42', pending(state));
+        await dialog(page).locator(`[data-candidate-state="${state}"]`).waitFor();
+        assert.equal(await dialog(page).locator('[data-candidate-confirm]').count(), 0, `${at} ${state}: only the full form`);
+        assert.ok(await inside(page), `${at} ${state}`); await reachable(page, width);
+        await page.screenshot({ path: `${shots}/${lang}-${width}-${state}.png` });
+        await close(page);
+      }
       assert.equal(await count(page, '/api/admin/', 'PATCH'), 0, 'opening and closing write nothing');
     }
   } finally { await fixture.close(); }
