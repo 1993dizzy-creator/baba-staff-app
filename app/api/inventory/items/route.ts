@@ -804,6 +804,8 @@ async function handlePatch(req: Request) {
         p_edit: {
           quantity: payload.quantity, purchase_price: payload.purchase_price,
           supplier: resolvedSupplier.supplier, supplier_partner_id: resolvedSupplier.supplier_partner_id,
+          // FIX-04: the RPC judges this choice again under its own locks; the check above alone can be overtaken.
+          ...(choice?.kind === "alias" ? { supplier_alias_id: choice.id } : {}),
           note: payload.note ?? null, reason: payload.reason ?? null,
           ...(billedRequest ? billedAmountColumns(billedRequest) : {}),
         },

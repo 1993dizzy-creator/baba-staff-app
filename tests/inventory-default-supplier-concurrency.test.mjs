@@ -140,10 +140,11 @@ test('receipt edit and default supplier against a second real session', { timeou
     assert.ok(!cluster.logs.some(line => /deadlock/i.test(line)));
   });
 
-  await t.test('supplier choice: a booked receipt cannot move to a waiting name, a stale form writes nothing, keep changes only the price', async () => {
+  await t.test('supplier choice: a waiting name is refused by a database that cannot judge it, a stale form writes nothing, keep changes only the price', async () => {
     await reset(); const before = await state(db);
     const alias = route(a, { role: 'staff', id: 1 }), refused = await alias.edit({ kind: 'alias', id: 42 });
-    assert.deepEqual([refused.status, refused.body.blockReason, alias.scheduled], [409, 'supplier_mapping_required', []]); assert.deepEqual(await state(db), before);
+    // This database is the one before FIX-04; with it: tests/inventory-supplier-choice-lock-postgres.test.mjs.
+    assert.deepEqual([refused.status, refused.body.error, alias.scheduled], [400, 'invalid_payload', []]); assert.deepEqual(await state(db), before);
     assert.deepEqual([(await alias.edit({ kind: 'keep' }, { expectedReceiptLogId: 99 })).body.error, (await alias.edit({ kind: 'alias', id: 43 })).body.error], ['receipt_changed', 'supplier_choice_changed']); assert.deepEqual(await state(db), before);
     // Another receipt is saved between the checks and the write: the RPC compares the item under its lock.
     let theirs; const raced = await route(a, { at: async now => { if (now === 'before:rpc:inventory_apply_purchase_receipt_edit_v1') { await later.receipt(); theirs = await state(db); } } }).edit({ kind: 'keep' }, {}, { purchase_price: 19000 });
