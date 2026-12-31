@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireRole } from "@/lib/auth/server-auth";
 import { supabaseServer } from "@/lib/supabase/server";
+import { loadReceiptCatalogVat, receiptOptionVatKey } from "@/lib/sales/receipt-catalog-vat";
 
 type ProductRow = {
   id: number;
@@ -151,7 +152,7 @@ function getOptionGroups(product: ProductRow) {
   ];
 }
 
-function serializeProduct(product: ProductRow, includeOptions: boolean) {
+function serializeProduct(product: ProductRow, includeOptions: boolean, optionRates?: ReadonlyMap<string, number>) {
   const serialized = {
     id: product.id,
     source: product.source,
@@ -176,7 +177,10 @@ function serializeProduct(product: ProductRow, includeOptions: boolean) {
   return includeOptions
     ? {
         ...serialized,
-        optionGroups: getOptionGroups(product),
+        optionGroups: getOptionGroups(product).map(group => ({
+          ...group,
+          options: optionRates ? group.options.map(option => ({ ...option, taxRate: optionRates.get(receiptOptionVatKey(product.id, option.id)) ?? null })) : group.options,
+        })),
       }
     : serialized;
 }
@@ -210,14 +214,19 @@ export async function GET(req: Request) {
       products = await fetchProducts({ search, source: "receipt_history" });
       fallbackUsed = products.length > 0;
     }
+    const receiptAt = searchParams.get("receiptAt");
+    const vat = receiptAt ? await loadReceiptCatalogVat(supabaseServer, products, receiptAt,
+      includeOptions ? products.flatMap(product => getOptionGroups(product).flatMap(group => group.type === "addition"
+        ? group.options.map(option => ({ productId: product.id, additionId: option.id })) : [])) : []) : null;
 
     return NextResponse.json({
       ok: true,
       sourcePriority: ["cukcuk", "receipt_history"],
       fallbackUsed,
-      products: products.map((product) =>
-        serializeProduct(product, includeOptions)
-      ),
+      products: products.map((product) => serializeProduct(
+        vat ? { ...product, tax_rate: vat.rates.get(product.id) ?? null } : product,
+        includeOptions, vat?.optionRates,
+      )),
     });
   } catch (error) {
     console.error("[POS_PRODUCTS_GET_ERROR]", error);

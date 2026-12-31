@@ -9,13 +9,29 @@ const product={id:1,pos_item_id:'item',item_code:'ETC3',item_name:'Item',unit_pr
 const current={id:10,quantity:1,unit_price:100000,discount_amount:0,tax_rate:10,ref_detail_type:1,is_option:false,is_excluded:false};
 function fixture(originalQuantity=1, options={}){
  const writes=[],rpcs=[],probes=[];
+ const refDate=options.refDate ?? '2026-12-01T13:00:00Z';
+ const nativeEvidenceTime=options.nativeEvidenceTime ?? '2026-12-01T12:00:00Z';
+ const evidence=Object.hasOwn(options,'evidence')?options.evidence:[{product_id:1,receipt_ref_id:'native',observed_at:nativeEvidenceTime,rates:[8]}];
  const db={from(table){
-  let insert,operation='select';
-  const result=()=>({data:operation==='insert'&&table==='pos_sales_receipts'?{id:1}:table==='pos_products'?[{...product,...options.product}]:table==='pos_sales_receipt_lines'?[{...current,quantity:originalQuantity,...options.current}]:operation==='select'?[]:null,error:null});
-  const q={select(){return q},eq(){return q},in(){return q},order(){return q},like(){return q},limit(){return q},
-   insert(value){insert=value;operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
+  let operation='select';
+  let from, through;
+  let nativeLineQuery;
+  const result=()=>({data:operation==='insert'&&table==='pos_sales_receipts'?{id:1}
+    :table==='pos_product_vat_evidence'?evidence.filter(row=>Date.parse(row.observed_at)>=Date.parse(from)&&Date.parse(row.observed_at)<=Date.parse(through))
+    :table==='pos_sales_receipts'&&operation==='select'?[{ref_id:'native',ref_date:nativeEvidenceTime,is_modified:options.nativeModified??false}]
+    :table==='pos_products'?[{...product,...options.product}]
+    :table==='pos_sales_receipt_lines'&&nativeLineQuery==='parent'?[{receipt_ref_id:'native',ref_detail_id:'native-parent',item_id:'item',is_excluded:false}]
+    :table==='pos_sales_receipt_lines'&&nativeLineQuery==='option'?(options.missingOptionEvidence?[]:[{
+      receipt_ref_id:'native',parent_ref_detail_id:'native-parent',tax_rate:options.optionRate??8,
+      raw_json:{InventoryItemAdditionID:'a',TaxRate:options.optionRate??8},is_excluded:false,
+    }])
+    :table==='pos_sales_receipt_lines'?[{...current,quantity:originalQuantity,...options.current}]:operation==='select'?[]:null,error:null});
+  const q={select(){return q},eq(column,value){if(table==='pos_sales_receipt_lines'&&column==='ref_detail_type')nativeLineQuery='parent';
+   if(table==='pos_sales_receipt_lines'&&column==='is_option'&&value===true)nativeLineQuery='option';return q},
+   in(){return q},order(){return q},like(){return q},limit(){return q},gte(_column,v){from=v;return q},lte(_column,v){through=v;return q},
+   insert(value){operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
    single:async()=>result(),maybeSingle:async()=>table==='pos_sales_receipt_modifications'?{data:options.committed?{result:options.committed}:null,error:null}
-    :table==='pos_inventory_receipt_settlements'?{data:options.settlement??null,error:null}:({data:{id:1,source:'cukcuk',ref_id:'r1',business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0},error:null}),
+    :table==='pos_inventory_receipt_settlements'?{data:options.settlement??null,error:null}:({data:{id:1,source:'cukcuk',ref_id:'r1',ref_date:refDate,business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0,...options.receipt},error:null}),
    then(resolve,reject){return Promise.resolve(result()).then(resolve,reject)}};return q;
  },async rpc(name,args){
   if(name==='sales_custom_receipt_contract_version'){
@@ -26,7 +42,8 @@ function fixture(originalQuantity=1, options={}){
   rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcErrors?.[name] ?? options.rpcError ?? null}}};
  const mocks={'next/server':nextMock,'@/lib/auth/server-auth':options.auth ?? auth,'@/lib/supabase/server':{supabaseServer:db},
   '@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
-  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})},
+  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:options.cutoffHour ?? 6}),
+   resolveAdminSalesBusinessDate:async businessDate=>({businessDate})},
   // POS-01 delta builder is covered by its own tests; here only the payload hand-off matters.
   '@/lib/sales/inventory-deduction-preview':{loadInventoryDeductionCatalog:async()=>({})},
   '@/lib/sales/receipt-edit-inventory-delta':options.delta ?? {getReceiptEditInventoryBasis:lines=>lines.map(l=>({id:l.id})),
@@ -177,7 +194,8 @@ test('new custom VAT derives from sales category in both writers, preserving VAT
    assert.equal(rpc.p_cash_received_amount,preTax+appliedTax);
   }
  }
- const f=fixture(), {taxRate,...withoutRate}=custom;
+ const f=fixture(), withoutRate={...custom};
+ delete withoutRate.taxRate;
  assert.equal((await f.create.POST(request('POST',createBody(1,{lines:[withoutRate]})))).status,200);
  assert.equal((await patch(f,body({lines:[{...withoutRate,mode:'create',clientId:'derived'}]}))).status,200);
  assert.equal(f.rpcs[0][1].p_lines.at(-1).tax_rate,8);
@@ -323,4 +341,99 @@ test('mixed catalog parent, real addition and custom POST/PATCH preserve quantit
  assert.equal((await rejected.create.POST(request('POST',createBody(1,{lines:invalid})))).status,400);
  assert.equal((await patch(rejected,body({lines:invalid.map(line=>({...line,mode:'create'}))}))).status,400);
  assert.equal(rejected.writes.length,0);assert.equal(rejected.rpcs.length,0);assert.equal(rejected.probes.length,0);
+});
+
+test('VAT flips at ICT midnight within one 03:00 business day, for create, edit and the manual preview',async()=>{
+ const nativeEvidenceTime='2026-12-31T16:58:00Z';
+ for(const [saleTime,refDate,rate] of [
+  ['2026-12-31T23:59:59','2026-12-31T16:59:59.000Z',8],
+  ['2026-12-31T00:00:00','2026-12-31T17:00:00.000Z',10],
+ ]){
+  const f=fixture(1,{cutoffHour:3,refDate,nativeEvidenceTime,optionRate:10,product:{tax_rate:10,raw_json:{
+   AdditionCategories:[{Additions:[{Id:'a',Name:'Extra',Price:1000}]}],
+  }}});
+  const lines=[{productId:1,clientId:'menu',quantity:2,taxRate:99,expectedTaxRate:rate},
+   {productId:null,isOption:true,clientId:'add',parentClientId:'menu',additionId:'a',itemName:'Extra',unitPrice:1000,quantity:1,taxRate:99,expectedTaxRate:10},
+   {...custom,clientId:'food',taxRate:99,expectedTaxRate:rate},
+   {...custom,clientId:'drink',salesCategory:'beverage',taxRate:0,expectedTaxRate:10}];
+  const create=await f.create.POST(request('POST',createBody(1,{businessDate:'2026-12-31',saleTime,lines})));
+  assert.equal(create.status,200,await create.text());
+  const receipt=f.writes.find(([table])=>table==='pos_sales_receipts')[1];
+  assert.equal(receipt.ref_date,refDate);
+  assert.equal(receipt.business_date,'2026-12-31');
+  const saved=f.writes.find(([table])=>table==='pos_sales_receipt_lines')[1];
+  assert.deepEqual(saved.map(row=>row.tax_rate),[rate,10,rate,10]);
+  const edit=await patch(f,body({lines:[{mode:'delete',id:10},...lines.map(line=>({...line,mode:'create'}))]}));
+  assert.equal(edit.status,200,await edit.text());
+  assert.deepEqual(f.rpcs[0][1].p_lines.map(row=>row.tax_rate),[rate,10,rate,10]);
+  const query=new URLSearchParams({view:'vat-preview',businessDate:'2026-12-31',saleTime,productId:'1',option:'1:a'});
+  const preview=await f.create.GET(new Request('http://fixture/receipts?'+query));
+  assert.deepEqual(await preview.json(),{ok:true,refDate,rates:{1:rate},optionRates:{'1:a':10}});
+ }
+});
+
+test('historical add-ons require their own original VAT evidence',async()=>{
+ const f=fixture(1,{missingOptionEvidence:true,product:{raw_json:{AdditionCategories:[{Additions:[{Id:'a',Name:'Extra',Price:1000}]}]}}});
+ const items=[{productId:1,quantity:1,clientId:'menu'},
+  {isOption:true,parentClientId:'menu',clientId:'addition',additionId:'a',itemName:'Extra',unitPrice:1000,quantity:1,taxRate:8}];
+ for(const res of [await f.create.POST(request('POST',createBody(1,{lines:items}))),
+  await patch(f,body({lines:items.map(line=>({...line,mode:'create'}))}))]){
+  assert.equal(res.status,422);
+  assert.equal((await res.json()).code,'historical_vat_required');
+ }
+ assert.equal(f.writes.length,0);
+ assert.equal(f.rpcs.length,0);
+});
+
+test('missing, mixed, modified or future POS evidence cannot establish historical VAT or change payment',async()=>{
+ const refDate='2026-12-01T13:00:00Z';
+ const catalog={productId:1,quantity:1,clientId:'menu',taxRate:10};
+ const native={product_id:1,receipt_ref_id:'native',observed_at:'2026-12-01T12:00:00Z',rates:[8]};
+ for(const options of [{evidence:[]},{evidence:[{...native,rates:[8,10]}]},{nativeModified:true},{evidence:[{...native,observed_at:'2026-12-01T14:00:00Z'}]}]){
+  const f=fixture(1,{...options,refDate,product:{tax_rate:10}});
+  for(const res of [await f.create.POST(request('POST',createBody(1,{lines:[catalog]}))),
+   await patch(f,body({lines:[{...catalog,mode:'create'}]}))]){
+   assert.equal(res.status,422);
+   assert.equal((await res.json()).code,'historical_vat_required');
+  }
+  assert.equal(f.writes.length,0);
+  assert.equal(f.rpcs.length,0);
+ }
+ const f=fixture(1,{evidence:[],receipt:{final_amount:108009,tax_override_mode:'apply'},
+  current:{tax_rate:8,tax_amount:8009,amount:100000,final_amount:100000,pre_tax_amount:91991}});
+ const edited=await patch(f,body({note:'historical note only'}));
+ assert.equal(edited.status,200,await edited.text());
+ const args=f.rpcs[0][1];
+ assert.deepEqual([args.p_lines[0].tax_rate,args.p_lines[0].tax_amount,args.p_lines[0].pre_tax_amount,args.p_final_amount_override,args.p_cash_received_amount],
+  [8,8009,91991,108009,108009]);
+ assert.equal((await patch(f,body({useCalculatedFinalAmount:true}))).status,200);
+ assert.equal(f.rpcs.at(-1)[1].p_final_amount_override,null);
+ assert.equal(f.rpcs.at(-1)[1].p_cash_received_amount,108000);
+});
+
+test('an outdated VAT preview is rejected before receipt or payment writes',async()=>{
+ const f=fixture();
+ const line={...custom,expectedTaxRate:10,clientId:'food'};
+ const create=await f.create.POST(request('POST',createBody(1,{lines:[line]})));
+ const edit=await patch(f,body({lines:[{...line,mode:'create'}]}));
+ assert.equal(create.status,409);
+ assert.equal(edit.status,409);
+ assert.equal(f.writes.length,0);
+ assert.equal(f.rpcs.length,0);
+});
+
+test('a receipt-history catalog fallback cannot apply an old rate to a post-cutover transaction',async()=>{
+ const f=fixture(1,{cutoffHour:3,refDate:'2026-12-31T17:00:00Z',product:{source:'receipt_history',tax_rate:8}});
+ const line={productId:1,quantity:1,clientId:'catalog'};
+ for(const res of [await f.create.POST(request('POST',createBody(1,{businessDate:'2026-12-31',saleTime:'00:00',lines:[line]}))),
+  await patch(f,body({lines:[{...line,mode:'create'}]}))]){
+  assert.equal(res.status,422);
+  assert.equal((await res.json()).code,'catalog_vat_required');
+ }
+ assert.equal(f.writes.length,0);
+ assert.equal(f.rpcs.length,0);
+ const noVat=await f.create.POST(request('POST',createBody(1,{businessDate:'2026-12-31',saleTime:'00:00',vatEnabled:false,lines:[line]})));
+ assert.equal(noVat.status,200,await noVat.text());
+ assert.equal(f.writes.find(([table])=>table==='pos_sales_receipts')[1].tax_override_mode,'exclude_all');
+ assert.equal(f.writes.find(([table])=>table==='pos_sales_receipt_lines')[1][0].raw_json.receiptVatUnverified,true);
 });

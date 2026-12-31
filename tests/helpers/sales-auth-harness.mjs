@@ -10,6 +10,7 @@ export function loadTs(path,mocks={}) {
   // Bill comparison of Status 2 orders: the real reader over the test's own database mock.
   :/(^|\/)table-bill-evidence-server$/.test(name)?loadTs('lib/sales/table-bill-evidence-server.ts',mocks)
   :/(^|\/)table-bill-evidence$/.test(name)?loadTs('lib/sales/table-bill-evidence.ts')
+  :/(^|\/)receipt-catalog-vat(?:\.ts)?$/.test(name)?loadTs('lib/sales/receipt-catalog-vat.ts',mocks)
   :/(^|\/)custom-receipt-line(?:\.ts)?$/.test(name)?loadTs('lib/sales/custom-receipt-line.ts'):{},exports);return exports;
 }
 export function authHarness() {

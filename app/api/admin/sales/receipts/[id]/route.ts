@@ -1,4 +1,5 @@
-import { getCustomReceiptTaxRate, isCustomReceiptLine } from "@/lib/sales/custom-receipt-line";
+import { getCustomReceiptTaxRate, getCustomSalesCategory, isCustomReceiptLine, receiptTaxPeriod } from "@/lib/sales/custom-receipt-line";
+import { CATALOG_VAT_MESSAGE, CATALOG_VAT_REQUIRED, HISTORICAL_VAT_MESSAGE, HISTORICAL_VAT_REQUIRED, loadReceiptCatalogVat, receiptOptionVatKey } from "@/lib/sales/receipt-catalog-vat";
 import { isPositiveReceiptQuantity, isReceiptQuantityUpdateAllowed } from "@/lib/sales/receipt-quantity";
 import { requireRole, type AuthenticatedActor } from "@/lib/auth/server-auth";
 import { NextResponse } from "next/server";
@@ -85,6 +86,7 @@ type PaymentRow = {
 
 type ProductRow = {
   id: number;
+  source: string | null;
   pos_item_id: string | null;
   item_id: string | null;
   item_code: string | null;
@@ -112,6 +114,7 @@ type UpdateReceiptBody = {
   lines?: unknown;
   taxOverrideMode?: unknown;
   finalAmountOverride?: unknown;
+  useCalculatedFinalAmount?: unknown;
   expectedRevision?: unknown;
   requestId?: unknown;
 };
@@ -128,6 +131,7 @@ type EditableLineInput = {
   quantity?: unknown;
   unitPrice?: unknown;
   taxRate?: unknown;
+  expectedTaxRate?: unknown;
   clientId?: unknown;
   parentClientId?: unknown;
   isOption?: unknown;
@@ -153,12 +157,12 @@ type NormalizedLineInput =
     clientId: string;
     parentClientId: string | null;
     productId: number | null;
+    expectedTaxRate?: unknown;
     itemCode: string | null;
     itemName: string;
     unitName: string | null;
     unitPrice: number;
     quantity: number;
-    taxRate: number | null;
     isOption: boolean;
     refDetailType: number;
     inventoryItemType: number | null;
@@ -328,6 +332,21 @@ function parseReceiptId(value: string) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function unresolvedReceiptVat(historical = true) {
+  return NextResponse.json({ ok: false,
+    code: historical ? HISTORICAL_VAT_REQUIRED : CATALOG_VAT_REQUIRED,
+    error: historical ? HISTORICAL_VAT_MESSAGE : CATALOG_VAT_MESSAGE }, { status: 422 });
+}
+
+function receiptEditVatOptions(lines: Extract<NormalizedLineInput, { mode: "create" }>[]) {
+  const byClient = new Map(lines.map(line => [line.clientId, line]));
+  return lines.flatMap(line => {
+    const parent = line.parentClientId ? byClient.get(line.parentClientId) : null;
+    return line.isOption && parent?.productId && line.additionId
+      ? [{ productId: parent.productId, additionId: line.additionId }] : [];
+  });
+}
+
 
 
 function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
@@ -361,9 +380,8 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
     const hasProductId = item.productId !== null && item.productId !== undefined;
     if (hasProductId && (!Number.isSafeInteger(productId) || productId <= 0 || !["number", "string"].includes(typeof item.productId))) return null;
     const custom = item.custom === true || (!hasProductId && item.isOption !== true);
-    const customRate = custom ? getCustomReceiptTaxRate(item.salesCategory) : null;
     if (custom && (hasProductId || item.isOption === true || item.parentClientId || item.additionId ||
-        customRate === null || typeof item.unitPrice !== "number" || !Number.isSafeInteger(item.unitPrice) ||
+        (item.salesCategory !== "food" && item.salesCategory !== "beverage") || typeof item.unitPrice !== "number" || !Number.isSafeInteger(item.unitPrice) ||
         item.unitPrice < 0 || item.unitPrice > MAX_VND_RECEIPT_AMOUNT)) return null;
     const itemCode =
       typeof item.itemCode === "string" && item.itemCode.trim()
@@ -398,7 +416,6 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
       !Array.isArray(item.rawJson)
         ? (item.rawJson as Record<string, unknown>)
         : null;
-    const taxRateValue = custom ? customRate : Number(item.taxRate);
 
     if (!isPositiveReceiptQuantity(item.quantity)) return null;
     if (!clientId) return null;
@@ -419,12 +436,12 @@ function normalizeEditableLines(value: unknown): NormalizedLineInput[] | null {
       clientId,
       parentClientId,
       productId: Number.isInteger(productId) && productId > 0 ? productId : null,
+      expectedTaxRate: item.expectedTaxRate,
       itemCode: custom ? null : itemCode,
       itemName,
       unitName,
       unitPrice: Number.isFinite(unitPrice) ? unitPrice : 0,
       quantity,
-      taxRate: Number.isFinite(taxRateValue) ? taxRateValue : null,
       isOption,
       refDetailType: custom ? 3 : isOption ? 2 : 1,
       inventoryItemType: custom ? 9 : Number.isInteger(inventoryItemType)
@@ -496,7 +513,7 @@ async function getProductsById(productIds: number[]) {
 
   const { data, error } = await supabaseServer
     .from("pos_products")
-    .select("id, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, tax_amount, item_type, raw_json")
+    .select("id, source, pos_item_id, item_id, item_code, item_name, unit_name, unit_price, tax_rate, tax_amount, item_type, raw_json")
     .eq("is_active", true)
     .in("id", productIds);
 
@@ -727,6 +744,7 @@ export async function GET(
         discountAmount: toNumber(line.discount_amount),
         finalAmount: toNumber(line.final_amount),
         taxRate: toNumber(line.tax_rate),
+        ...(asObject(line.raw_json)?.receiptVatUnverified === true ? { receiptVatUnverified: true } : {}),
         taxAmount: toNumber(line.tax_amount),
         preTaxAmount: toNumber(line.pre_tax_amount),
         taxReductionAmount: toNumber(line.tax_reduction_amount),
@@ -968,6 +986,14 @@ export async function PATCH(
         .map((line) => line.productId)
         .filter((id): id is number => typeof id === "number")
     );
+    const period = receiptTaxPeriod(receiptRow.ref_date);
+    const { rates: productRates, optionRates } = await loadReceiptCatalogVat(
+      supabaseServer, [...productMap.values()], receiptRow.ref_date, receiptEditVatOptions(createLines),
+    );
+    if ((createLines.length > 0 && !period) ||
+      [...productMap.keys()].some(id => !productRates.has(id))) return unresolvedReceiptVat(period !== "current");
+    if (activeCurrentLineRows.some(line => asObject(line.raw_json)?.receiptVatUnverified === true &&
+      !nextLines.some(input => input.mode === "delete" && input.id === line.id))) return unresolvedReceiptVat();
     const createLineByClientId = new Map(
       createLines.map((line) => [line.clientId, line])
     );
@@ -992,6 +1018,9 @@ export async function PATCH(
             { status: 400 }
           );
         }
+        if (line.expectedTaxRate !== undefined && line.expectedTaxRate !== (productRates.get(line.productId) ?? null)) {
+          return NextResponse.json({ ok: false, code: "receipt_vat_changed", error: "VAT changed. Refresh the product catalog." }, { status: 409 });
+        }
         continue;
       }
 
@@ -1014,6 +1043,11 @@ export async function PATCH(
           },
           { status: 400 }
         );
+      }
+      const optionRate = optionRates.get(receiptOptionVatKey(parentProduct.id, line.additionId!)) ?? null;
+      if (optionRate === null) return unresolvedReceiptVat(period !== "current");
+      if (line.expectedTaxRate !== undefined && line.expectedTaxRate !== optionRate) {
+        return NextResponse.json({ ok: false, code: "receipt_vat_changed", error: "VAT changed. Refresh the product catalog." }, { status: 409 });
       }
 
       resolvedOptions.set(line.clientId, option);
@@ -1239,11 +1273,10 @@ export async function PATCH(
           : line.unitPrice;
       const quantity =
         line.isOption && parentLine ? parentLine.quantity : line.quantity;
-      const taxRate = product
-        ? toNumber(product.tax_rate)
-        : parentProduct
-          ? toNumber(parentProduct.tax_rate)
-          : toNumber(line.taxRate);
+      const vatProduct = product ?? parentProduct;
+      const taxRate = !vatProduct ? null : line.isOption
+        ? optionRates.get(receiptOptionVatKey(vatProduct.id, line.additionId!)) ?? null
+        : productRates.get(vatProduct.id) ?? null;
       const amount = quantity * unitPrice;
       const taxAmount = calculateTaxAmount(amount, taxRate);
       const preTaxAmount = calculatePreTaxAmount(amount, taxAmount);
@@ -1275,7 +1308,7 @@ export async function PATCH(
           amount,
           discount_amount: 0,
           final_amount: amount,
-          tax_rate: taxRate > 0 ? taxRate : null,
+          tax_rate: taxRate,
           tax_amount: taxAmount,
           pre_tax_amount: preTaxAmount,
           tax_reduction_amount: 0,
@@ -1674,7 +1707,7 @@ async function handleAtomicReceiptPatch(
 
     const { data: receipt, error: receiptError } = await supabaseServer
       .from("pos_sales_receipts")
-      .select("id,source,ref_id,ref_no,business_date,ref_date,payment_status,is_canceled,is_modified,review_status,updated_at,revision")
+      .select("id,source,ref_id,ref_no,business_date,ref_date,payment_status,is_canceled,is_modified,review_status,updated_at,revision,final_amount,tax_override_mode")
       .eq("id", receiptId).maybeSingle();
     if (receiptError) throw receiptError;
     if (!receipt) return NextResponse.json({ ok: false, error: "Receipt not found" }, { status: 404 });
@@ -1707,6 +1740,11 @@ async function handleAtomicReceiptPatch(
 
     const creates = inputs.filter((line): line is Extract<NormalizedLineInput, { mode: "create" }> => line.mode === "create");
     const products = await getProductsById(creates.map((line) => line.productId).filter((value): value is number => Boolean(value)));
+    const period = receiptTaxPeriod(receipt.ref_date);
+    if (creates.length && !period) return unresolvedReceiptVat();
+    const { rates: productRates, optionRates } = await loadReceiptCatalogVat(supabaseServer,
+      taxMode === "apply" || period === "current" ? [...products.values()] : [], receipt.ref_date, receiptEditVatOptions(creates));
+    if (taxMode === "apply" && [...products.keys()].some(id => !productRates.has(id))) return unresolvedReceiptVat(period !== "current");
     if (new Set(creates.map(line => line.clientId)).size !== creates.length)
       return NextResponse.json({ ok: false, error: "Duplicate clientId." }, { status: 400 });
     const createByClientId = new Map(creates.map((line) => [line.clientId, line]));
@@ -1733,17 +1771,18 @@ async function handleAtomicReceiptPatch(
     const appendExisting = (line: (typeof active)[number], quantity: number) => {
       const unitPrice = toNumber(line.unit_price);
       const discount = toNumber(line.discount_amount);
-      const amount = Math.round(unitPrice * quantity);
-      const finalAmount = Math.max(0, amount - discount);
-      const rate = toNumber(line.tax_rate);
-      const tax = calculateTaxAmount(finalAmount, rate);
+      const unchanged = quantity === toNumber(line.quantity);
+      const amount = unchanged && line.amount != null ? toNumber(line.amount) : Math.round(unitPrice * quantity);
+      const finalAmount = Math.max(0, unchanged && line.final_amount != null ? toNumber(line.final_amount) : amount - discount);
+      const rate = line.tax_rate == null ? null : toNumber(line.tax_rate);
+      const tax = unchanged && line.tax_amount != null ? toNumber(line.tax_amount) : calculateTaxAmount(finalAmount, rate);
       rpcLines.push({
         id: line.id, sort_order: sortOrder++, ref_detail_id: line.ref_detail_id,
         parent_ref_detail_id: getParentRefDetailId(line), item_id: line.item_id ?? null,
         item_code: line.item_code, item_name: line.item_name || "", unit_name: line.unit_name,
         quantity, unit_price: unitPrice, amount, discount_amount: discount,
-        final_amount: finalAmount, tax_rate: isCustomReceiptLine(line) && line.tax_rate != null ? rate : rate || null, tax_amount: tax,
-        pre_tax_amount: calculatePreTaxAmount(finalAmount, tax),
+        final_amount: finalAmount, tax_rate: rate, tax_amount: tax,
+        pre_tax_amount: unchanged && line.pre_tax_amount != null ? toNumber(line.pre_tax_amount) : calculatePreTaxAmount(finalAmount, tax),
         tax_reduction_amount: toNumber(line.tax_reduction_amount),
         ref_detail_type: line.ref_detail_type ?? 1, inventory_item_type: line.inventory_item_type,
         is_option: isOptionLine(line), mapping_status: line.mapping_status || (isOptionLine(line) ? "option" : "unmapped"),
@@ -1767,11 +1806,18 @@ async function handleAtomicReceiptPatch(
     const orderedCreates = creates.filter((line) => !line.isOption).flatMap((parent) => [parent, ...creates.filter((line) => line.parentClientId === parent.clientId)]);
     for (const line of orderedCreates) {
       const parent = line.parentClientId ? createByClientId.get(line.parentClientId) : null;
-      const product = line.productId ? products.get(line.productId) : parent?.productId ? products.get(parent.productId) : null;
+      const catalogId = line.isOption ? parent?.productId : line.productId;
+      const product = catalogId ? products.get(catalogId) : null;
       const option = line.isOption ? resolvedOptions.get(line.clientId) : null;
       const unitPrice = option?.unitPrice ?? (line.isOption ? line.unitPrice : toNumber(product?.unit_price ?? line.unitPrice));
       const quantity = line.isOption && parent ? parent.quantity : line.quantity;
-      const rate = toNumber(line.isOption ? line.taxRate ?? product?.tax_rate : product?.tax_rate ?? line.taxRate);
+      const rate = !product ? getCustomReceiptTaxRate(getCustomSalesCategory(line.rawJson), receipt.ref_date)
+        : line.isOption ? optionRates.get(receiptOptionVatKey(product.id, line.additionId!)) ?? null
+        : productRates.get(product.id) ?? null;
+      if (product && rate === null && taxMode === "apply") return unresolvedReceiptVat(period !== "current");
+      if (taxMode === "apply" && line.expectedTaxRate !== undefined && line.expectedTaxRate !== rate) {
+        return NextResponse.json({ ok: false, code: "receipt_vat_changed", error: "VAT changed. Refresh the product catalog." }, { status: 409 });
+      }
       const amount = Math.round(unitPrice * quantity);
       const tax = calculateTaxAmount(amount, rate);
       rpcLines.push({
@@ -1781,16 +1827,26 @@ async function handleAtomicReceiptPatch(
         item_code: option?.code || product?.item_code || line.itemCode,
         item_name: option?.name || product?.item_name || line.itemName,
         unit_name: product?.unit_name || line.unitName, quantity, unit_price: unitPrice,
-        amount, discount_amount: 0, final_amount: amount, tax_rate: line.refDetailType === 3 && line.inventoryItemType === 9 ? rate : rate || null,
+        amount, discount_amount: 0, final_amount: amount, tax_rate: rate,
         tax_amount: tax, pre_tax_amount: calculatePreTaxAmount(amount, tax), tax_reduction_amount: 0,
         ref_detail_type: line.isOption ? 2 : product ? 1 : line.refDetailType,
         inventory_item_type: line.isOption ? line.inventoryItemType ?? 6 : product ? product.item_type : line.inventoryItemType,
         is_option: line.isOption, mapping_status: line.isOption ? "option" : "manual",
         raw_json: { ...(line.refDetailType === 3 && line.inventoryItemType === 9 ? line.rawJson : {}), source: "manual-receipt-edit", productId: product?.id ?? null,
+          ...(product && rate === null ? { receiptVatUnverified: true } : {}),
           InventoryItemAdditionID: line.additionId, OptionGroupName: line.optionGroupName },
       });
     }
     if (!rpcLines.length) return NextResponse.json({ ok: false, error: "At least one sales line must remain." }, { status: 400 });
+    if (taxMode === "apply" && rpcLines.some(line => asObject(line.raw_json)?.receiptVatUnverified === true)) return unresolvedReceiptVat(period !== "current");
+
+    const sameSale = creates.length === 0 && inputs.every(input => input.mode === "update" &&
+      input.quantity === toNumber(byId.get(input.id)?.quantity));
+    const existingFinal = receipt.final_amount == null ? null : Number(receipt.final_amount);
+    const preservedFinal = body.useCalculatedFinalAmount !== true
+      && period === "historical" && sameSale && taxMode === (receipt.tax_override_mode ?? "apply")
+      && existingFinal !== null && Number.isSafeInteger(existingFinal) && existingFinal >= 0 && existingFinal <= MAX_VND_RECEIPT_AMOUNT
+      ? existingFinal : null;
 
     const financials = calculateReceiptFinancials({
       lines: rpcLines.map((line) => ({
@@ -1799,7 +1855,7 @@ async function handleAtomicReceiptPatch(
       })),
       taxMode,
       originalTaxAmount: 0,
-      finalAmountOverride: override,
+      finalAmountOverride: override ?? preservedFinal,
     });
     if (rpcLines.some(line =>
         [Math.round(Number(line.unit_price) * Number(line.quantity)), Number(line.amount)]

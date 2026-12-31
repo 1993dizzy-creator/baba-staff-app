@@ -40,8 +40,28 @@ export function getCustomSalesCategory(raw: unknown): "food" | "beverage" | null
   return category === "food" || category === "beverage" ? category : null;
 }
 
-export function getCustomReceiptTaxRate(category: unknown): 8 | 10 | null {
-  if (category === "food") return 8;
-  if (category === "beverage") return 10;
-  return null;
+export const VAT_CUTOVER_ICT = "2027-01-01T00:00:00+07:00";
+
+export function receiptTaxPeriod(refDate: unknown): "historical" | "current" | null {
+  if (typeof refDate !== "string" || !/T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/i.test(refDate)) return null;
+  const timestamp = Date.parse(refDate);
+  if (!Number.isFinite(timestamp)) return null;
+  return timestamp < Date.parse(VAT_CUTOVER_ICT) ? "historical" : "current";
+}
+
+export function getCustomReceiptTaxRate(category: unknown, refDate: unknown): 8 | 10 | null {
+  const period = receiptTaxPeriod(refDate);
+  if (!period || (category !== "food" && category !== "beverage")) return null;
+  return period === "historical" && category === "food" ? 8 : 10;
+}
+
+/** The configured cutoff determines the calendar date, never the VAT period. */
+export function resolveManualReceiptTime(value: unknown, businessDate: string, cutoffHour: number) {
+  if (typeof value !== "string") return null;
+  const match = /^(?:(\d{4}-\d{2}-\d{2})T)?([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/.exec(value.trim());
+  if (!match || (match[1] && match[1] !== businessDate)) return null;
+  const date = new Date(`${businessDate}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== businessDate) return null;
+  if (Number(match[2]) < cutoffHour) date.setUTCDate(date.getUTCDate() + 1);
+  return new Date(`${date.toISOString().slice(0, 10)}T${match[2]}:${match[3]}:${match[4] ?? "00"}+07:00`).toISOString();
 }

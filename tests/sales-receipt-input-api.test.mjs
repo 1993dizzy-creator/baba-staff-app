@@ -10,16 +10,21 @@ const current={id:10,quantity:1,unit_price:100000,discount_amount:0,tax_rate:10,
 function fixture(originalQuantity=1){
  const writes=[],rpcs=[];
  const db={from(table){
-  let insert,operation='select';
-  const result=()=>({data:operation==='insert'&&table==='pos_sales_receipts'?{id:1}:table==='pos_products'?[product]:table==='pos_sales_receipt_lines'?[{...current,quantity:originalQuantity}]:operation==='select'?[]:null,error:null});
-  const q={select(){return q},eq(){return q},in(){return q},order(){return q},like(){return q},limit(){return q},
-   insert(value){insert=value;operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
-   single:async()=>result(),maybeSingle:async()=>({data:{id:1,source:'cukcuk',ref_id:'r1',business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0},error:null}),
+  let operation='select';
+  const result=()=>({data:operation==='insert'&&table==='pos_sales_receipts'?{id:1}
+    :table==='pos_product_vat_evidence'?[{product_id:1,receipt_ref_id:'native',observed_at:'2026-12-01T12:00:00Z',rates:[8]}]
+    :table==='pos_sales_receipts'&&operation==='select'?[{ref_id:'native',ref_date:'2026-12-01T12:00:00Z',is_modified:false}]
+    :table==='pos_products'?[product]:table==='pos_sales_receipt_lines'?[{...current,quantity:originalQuantity}]:operation==='select'?[]:null,error:null});
+  const q={select(){return q},eq(){return q},in(){return q},order(){return q},like(){return q},limit(){return q},gte(){return q},lte(){return q},
+   insert(value){operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
+   single:async()=>result(),maybeSingle:async()=>({data:{id:1,source:'cukcuk',ref_id:'r1',ref_date:'2026-12-01T13:00:00Z',business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0},error:null}),
    then(resolve,reject){return Promise.resolve(result()).then(resolve,reject)}};return q;
  },async rpc(name,args){rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:null}}};
  const mocks={'next/server':nextMock,'@/lib/auth/server-auth':auth,'@/lib/supabase/server':{supabaseServer:db},
   '@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
-  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})}};
+  '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:6})},
+  '@/lib/sales/receipt-edit-inventory-delta':{getReceiptEditInventoryBasis:lines=>lines.map(line=>({id:line.id})),
+   hasReceiptEditInventoryLineChange:()=>false}};
  return {writes,rpcs,edit:loadTs('app/api/admin/sales/receipts/[id]/route.ts',mocks),create:loadTs('app/api/admin/sales/receipts/route.ts',mocks)};
 }
 const body=(extra={})=>({expectedRevision:0,requestId:'11111111-1111-4111-8111-111111111111',taxOverrideMode:'apply',paymentMethod:'other',lines:[{mode:'update',id:10,quantity:1}],...extra});
