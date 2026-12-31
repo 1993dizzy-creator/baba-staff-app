@@ -1,4 +1,11 @@
 export type SalesReceiptTaxMode = "apply" | "exclude_all";
+/** Older manual receipts recorded VAT exclusion on the creation snapshot only. */
+export function effectiveReceiptTaxMode(savedMode: unknown, source: unknown, raw: unknown): SalesReceiptTaxMode | null {
+  if (savedMode === "apply" || savedMode === "exclude_all") return savedMode;
+  return source === "manual" && raw !== null && typeof raw === "object" &&
+    "vatEnabled" in raw && raw.vatEnabled === false ? "exclude_all" : null;
+}
+
 export const MAX_VND_RECEIPT_AMOUNT = 999_999_999_999;
 
 export type SalesReceiptFinancialLine = {

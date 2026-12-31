@@ -35,9 +35,13 @@ function fixture(originalQuantity=1, options={}){
    if(table==='pos_sales_receipt_lines'&&column==='is_option'&&value===true)nativeLineQuery='option';return q},
    in(){return q},order(){return q},like(){return q},limit(){return q},gte(_column,v){from=v;return q},lte(_column,v){through=v;return q},
    insert(value){operation='insert';writes.push([table,value]);return q},update(){operation='update';return q},
-   single:async()=>result(),maybeSingle:async()=>table==='pos_sales_receipt_modifications'?{data:options.committed?{result:options.committed}:null,error:null}
+   single:async()=>result(),maybeSingle:async()=>table==='pos_sales_receipt_modifications'?{data:options.noteAudit??(options.committed?{result:options.committed}:null),error:null}
     :table==='pos_inventory_receipt_settlements'?{data:options.settlement??null,error:null}:({data:{id:1,source:'cukcuk',ref_id:'r1',ref_date:refDate,business_date:'2026-12-01',payment_status:3,is_canceled:false,revision:0,...options.receipt},error:null}),
-   then(resolve,reject){return Promise.resolve(result()).then(resolve,reject)}};return q;
+   then(resolve,reject){
+   const rows=result();
+   if(Array.isArray(rows.data)) rows.count=options.counts && Object.hasOwn(options.counts,nativeLineQuery??table) ? options.counts[nativeLineQuery??table] : rows.data.length;
+   return Promise.resolve(rows).then(resolve,reject)
+  }};return q;
  },async rpc(name,args){
   if(name==='sales_custom_receipt_contract_version'){
    probes.push(name);
@@ -46,7 +50,7 @@ function fixture(originalQuantity=1, options={}){
   }
   rpcs.push([name,args]);return {data:{revision:1,finalAmount:100000},error:options.rpcErrors?.[name] ?? options.rpcError ?? null}}};
  const mocks={'next/server':nextMock,'@/lib/auth/server-auth':options.auth ?? auth,'@/lib/supabase/server':{supabaseServer:db},
-  '@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
+  '@/lib/sales/tax-saving':loadTs('lib/sales/tax-saving.ts'),'@/lib/sales/receipt-quantity':quantity,'@/lib/sales/receipt-financials':financials,'@/lib/sales/receipt-split-payment':split,
   '@/lib/sales/admin-sales-business-time':{resolveAdminSalesCutoffHour:async()=>({cutoffHour:options.cutoffHour ?? 6}),
    resolveAdminSalesBusinessDate:async businessDate=>({businessDate})},
   // POS-01 delta builder is covered by its own tests; here only the payload hand-off matters.
@@ -523,4 +527,66 @@ test('03:00 starts the next business day without moving the midnight tax cutover
  assert.equal(prior,'2026-12-31T19:59:59.000Z');
  assert.equal(next,'2026-12-31T20:00:00.000Z');
  assert.deepEqual([getCustomReceiptTaxRate('food',prior),getCustomReceiptTaxRate('food',next)],[10,10]);
+});
+
+const readDetail=async f=>{
+ const response=await f.edit.GET(new Request('http://fixture/receipts/1'),{params:Promise.resolve({id:'1'})});
+ assert.equal(response.status,200,await response.clone().text());
+ return response.json();
+};
+
+test('legacy manual exclusion is consistent in detail and edits, and never promotes an unknown rate to zero',async()=>{
+ const receipt={source:'manual',raw_json:{vatEnabled:false},tax_override_mode:null,vat_amount:0,final_amount:100003};
+ const unknown=fixture(1,{receipt,current:{source:'manual',tax_rate:null,tax_amount:0},
+  noteAudit:{modification_note:'retained memo',after_state:{noteRevision:2}}});
+ const detail=await readDetail(unknown);
+ assert.equal(detail.receipt.taxOverrideMode,'exclude_all');
+ assert.equal(detail.receipt.modificationNote,'retained memo');
+ assert.equal(detail.receipt.noteRevision,2);
+ assert.equal(detail.lines[0].taxRate,null);
+ assert.equal(detail.taxSummary.totalTaxAmount,0);
+ assert.equal(detail.receipt.finalAmount,100003);
+ const blocked=await patch(unknown,body({expectedExistingVatRates:{10:0}}));
+ assert.equal(blocked.status,422);
+ assert.equal(unknown.rpcs.length,0);
+ const exclusion=await patch(unknown,body({taxOverrideMode:'exclude_all',expectedNoteRevision:2}));
+ assert.equal(exclusion.status,200,await exclusion.text());
+ assert.equal(unknown.rpcs[0][1].p_final_amount_override,100003);
+ assert.equal(unknown.rpcs[0][1].p_lines[0].tax_rate,null);
+ const verified=fixture(1,{receipt,current:{source:'manual',tax_rate:0,tax_amount:0}});
+ assert.equal((await patch(verified,body())).status,409);
+ assert.equal((await patch(verified,body({expectedExistingVatRates:{10:0}}))).status,200);
+ const explicit=await readDetail(fixture(1,{receipt:{...receipt,tax_override_mode:'apply',calculated_vat_amount:10000}}));
+ assert.equal(explicit.receipt.taxOverrideMode,'apply');
+});
+
+test('native original and adjusted VAT use independent totals and breakdowns; manual reapply uses calculated VAT',async()=>{
+ const native={source:'cukcuk',is_modified:true,tax_override_mode:'apply',vat_amount:8009,calculated_vat_amount:10000,
+  original_tax_summary:{totalTaxAmount:8009,taxByRate:[{taxRate:8,taxAmount:8000,lineCount:1}]}};
+ const line={tax_rate:10,tax_amount:8009,final_amount:100000};
+ const detail=await readDetail(fixture(1,{receipt:native,current:line}));
+ assert.equal(detail.receipt.vatAmount,8009);
+ assert.deepEqual(detail.originalTaxSummary,{basis:'original',totalTaxAmount:8009,
+  taxByRate:[{taxRate:8,taxAmount:8000,lineCount:1}],unallocatedTaxAmount:9});
+ assert.deepEqual(detail.adjustedTaxSummary,{basis:'adjusted',totalTaxAmount:10000,
+  taxByRate:[{taxRate:10,taxAmount:10000,lineCount:1}],unallocatedTaxAmount:0});
+ assert.deepEqual(detail.taxSummary.taxByRate,detail.adjustedTaxSummary.taxByRate);
+ const manual=await readDetail(fixture(1,{receipt:{...native,source:'manual',vat_amount:0,original_tax_summary:{totalTaxAmount:0,taxByRate:[]}},current:line}));
+ assert.equal(manual.taxSummary.totalTaxAmount,10000);
+ assert.equal(manual.taxSummary.taxByRate[0].taxRate,10);
+ const unknown=await readDetail(fixture(1,{receipt:{vat_amount:8009},current:{tax_rate:null,tax_amount:8009}}));
+ assert.deepEqual(unknown.taxSummary.taxByRate,[]);
+ assert.equal(unknown.taxSummary.unallocatedTaxAmount,8009);
+});
+
+test('historical VAT refuses a truncated observation, receipt, parent or option response even under a lower server cap',async()=>{
+ const parent={productId:1,clientId:'parent',quantity:1,expectedTaxRate:8};
+ const option={isOption:true,clientId:'extra',parentClientId:'parent',additionId:'a',itemName:'Extra',quantity:1,unitPrice:1000,expectedTaxRate:8};
+ const productWithOption={raw_json:{AdditionCategories:[{Id:'g',Additions:[{Id:'a',Name:'Extra',Price:1000}]}]}};
+ for(const [table,count] of [['pos_product_vat_evidence',501],['pos_sales_receipts',2],['parent',1001],['option',1001],['option',null]]){
+  const f=fixture(1,{counts:{[table]:count},product:productWithOption});
+  const response=await f.create.POST(request('POST',createBody(1,{lines:[parent,option]})));
+  assert.equal(response.status,422,table);
+  assert.equal(f.writes.length,0);
+ }
 });

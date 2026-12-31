@@ -132,7 +132,8 @@ type ReceiptDetailResponse = {
   receipt?: ReceiptDetail;
   payments?: PaymentDetail[];
   taxSummary?: TaxSummary;
-  adjustedTaxSummary?: TaxSummary;
+  adjustedTaxSummary?: TaxSummary | null;
+  originalTaxSummary?: TaxSummary;
   lines?: LineDetail[];
 };
 
@@ -186,6 +187,8 @@ type PaymentDetail = {
 
 type TaxSummary = {
   totalTaxAmount: number;
+  basis?: "original" | "adjusted" | "excluded";
+  unallocatedTaxAmount?: number;
   taxSavingAmount?: number;
   amountDifferenceAmount?: number;
   taxByRate: {
@@ -4151,12 +4154,6 @@ function ReceiptDropdown({
     previewLinesByReceiptLineId.set(previewLine.receiptLineId, rows);
   }
 
-  // 원본 세금 표시: taxSummary는 API의 original_tax_summary/vat_amount 기준
-  const taxRows = detail.taxSummary?.taxByRate || [];
-  const originalTotalTaxAmount = toFiniteNumber(
-    detail.taxSummary?.totalTaxAmount ?? receipt.vatAmount
-  );
-
   const taxSavingAmount = toFiniteNumber(detail.taxSummary?.taxSavingAmount);
   const amountDifferenceAmount = toFiniteNumber(
     detail.taxSummary?.amountDifferenceAmount
@@ -4249,10 +4246,8 @@ function ReceiptDropdown({
             <span style={miniLabelStyle}>{text.salesAmount}</span>
             <strong style={miniValueStyle}>{formatVnd(detail.receipt.totalAmount)}</strong>
           </div>
-          <div style={miniRowStyle}>
-            <span style={miniLabelStyle}>{text.totalTax}</span>
-            <strong style={miniValueStyle}>{formatVnd(originalTotalTaxAmount)}</strong>
-          </div>
+          <ReceiptVatBreakdown summary={detail.taxSummary ?? { totalTaxAmount: receipt.vatAmount, taxByRate: [] }}
+            text={text} native={receipt.source === "cukcuk"} />
           {detail.receipt.taxOverrideMode ? (
             <div style={miniRowStyle}>
               <span style={miniLabelStyle}>VAT</span>
@@ -4263,15 +4258,9 @@ function ReceiptDropdown({
               </strong>
             </div>
           ) : null}
-          {taxRows.map((tax) => (
-            <div key={tax.taxRate} style={miniRowStyle}>
-              <span style={miniLabelStyle}>{text.vat} {formatNumber(tax.taxRate)}%</span>
-              <strong style={miniValueStyle}>{formatVnd(tax.taxAmount)}</strong>
-              <span style={lineCountStyle}>
-                {formatNumber(tax.lineCount)}{text.productCountSuffix}
-              </span>
-            </div>
-          ))}
+          {receipt.source === "cukcuk" && detail.taxSummary?.basis !== "original" && detail.originalTaxSummary ? (
+            <ReceiptVatBreakdown summary={detail.originalTaxSummary} text={text} native />
+          ) : null}
           <div style={miniRowStyle}>
             <span style={miniLabelStyle}>{text.totalPaymentAmount}</span>
             <strong style={miniValueStyle}>{formatVnd(detail.receipt.finalAmount)}</strong>
@@ -4748,8 +4737,8 @@ function ReceiptEditPanel({
   const saveDisabled = isSaving || !noteOnly && (quantityInvalid || customAmountInvalid || unknownHistoricalVat
     || draftSalesSubtotal <= 0 || cashPaymentInvalid || splitPaymentInvalid || finalAmountInvalid);
 
-  const savedTax = receipt.source === "manual" && receipt.taxOverrideMode === "apply"
-    ? receipt.calculatedVatAmount ?? receipt.vatAmount : receipt.vatAmount;
+  const savedTax = receipt.taxOverrideMode === "exclude_all" ? 0
+    : receipt.taxOverrideMode === "apply" ? receipt.calculatedVatAmount ?? receipt.vatAmount : receipt.vatAmount;
   const shownTax = noteOnly ? savedTax : draftAdjustedTaxAmount;
   const shownCalculatedTotal = noteOnly ? receipt.calculatedFinalAmount ?? receipt.finalAmount : draftCalculatedTotal;
   const shownPaymentTotal = noteOnly ? receipt.finalAmount : draftPaymentTotal;
@@ -5480,6 +5469,40 @@ type CustomItemSuggestion = {
   unitPrice: number;
   salesCategory: "food" | "beverage" | null;
 };
+
+export function ReceiptVatBreakdown({ summary, text, native }: {
+  summary: TaxSummary;
+  text: Pick<SalesReceiptsViewText, "totalTax" | "vat" | "productCountSuffix">;
+  native?: boolean;
+}) {
+  const { lang } = useLanguage();
+  const label = summary.basis === "adjusted"
+    ? lang === "vi" ? "VAT sau điều chỉnh" : "조정 후 부가세"
+    : summary.basis === "original" && native
+      ? lang === "vi" ? "VAT gốc CUKCUK" : "CUKCUK 원본 부가세"
+      : text.totalTax;
+  return (
+    <>
+      <div style={miniRowStyle}>
+        <span style={miniLabelStyle}>{label}</span>
+        <strong style={miniValueStyle}>{formatVnd(summary.totalTaxAmount)}</strong>
+      </div>
+      {summary.taxByRate.map(tax => (
+        <div key={tax.taxRate} style={miniRowStyle}>
+          <span style={miniLabelStyle}>{text.vat} {formatNumber(tax.taxRate)}%</span>
+          <strong style={miniValueStyle}>{formatVnd(tax.taxAmount)}</strong>
+          <span style={lineCountStyle}>{formatNumber(tax.lineCount)}{text.productCountSuffix}</span>
+        </div>
+      ))}
+      {summary.unallocatedTaxAmount ? (
+        <div style={miniRowStyle}>
+          <span style={miniLabelStyle}>{lang === "vi" ? "Chênh lệch chưa phân theo thuế suất" : "세율별 미분류 차액"}</span>
+          <strong style={miniValueStyle}>{formatVnd(summary.unallocatedTaxAmount)}</strong>
+        </div>
+      ) : null}
+    </>
+  );
+}
 
 function HistoricalVatNotice() {
   const { lang } = useLanguage();

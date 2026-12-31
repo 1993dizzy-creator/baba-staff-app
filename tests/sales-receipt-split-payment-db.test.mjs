@@ -51,6 +51,7 @@ test('edited menu VAT can differ from preserved original receipt VAT',async()=>{
 test('note-only PATCH uses the real isolated RPC, preserves every amount and payment row, and serializes with edits',async()=>{
  const db=await database();
  try {
+  await db.exec('alter table pos_sales_receipts add column raw_json jsonb');
   await db.exec(readFileSync('supabase/migrations/20261231175730_pos_sales_receipt_note_only.sql','utf8'));
   await db.exec(`update pos_sales_receipts set source='cukcuk', tax_override_mode='apply', vat_amount=8019,
     final_amount=173777,calculated_vat_amount=8021,calculated_final_amount=173021,final_amount_override=173777,
@@ -66,7 +67,7 @@ test('note-only PATCH uses the real isolated RPC, preserves every amount and pay
      for each row execute function reject_financial_touch();
    create trigger reject_financial_revision before update of revision,vat_amount,final_amount on pos_sales_receipts
      for each row execute function reject_financial_touch();`);
-  const snapshot=async()=> (await db.query(`select to_jsonb(r)-'modification_note'-'note_revision' as header,
+  const snapshot=async()=> (await db.query(`select to_jsonb(r) as header,
     (select jsonb_agg(to_jsonb(l) order by l.id) from pos_sales_receipt_lines l where receipt_id=r.id) as lines,
     (select jsonb_agg(to_jsonb(p) order by p.id) from pos_sales_receipt_payments p where receipt_id=r.id) as payments
     from pos_sales_receipts r where r.id=1`)).rows[0];
@@ -106,7 +107,7 @@ test('note-only PATCH uses the real isolated RPC, preserves every amount and pay
   const financial=await db.query(`select public.admin_update_paid_sales_receipt_checked_v1(
     1,0,1,$1,'owner','historical note','apply',null,'split',165000,$2,100000,'{}') as result`,[secondId,JSON.stringify(line())]);
   assert.equal(financial.rows[0].result.revision,1);
-  assert.equal(financial.rows[0].result.noteRevision,1);
+  assert.equal(financial.rows[0].result.noteRevision,0);
   assert.deepEqual((await payments(db)).map(payment=>Number(payment.amount)),[100000,65000]);
   assert.equal((await patch({requestId:'33333333-3333-4333-8333-333333333333',expectedNoteRevision:1})).status,409);
   await db.exec('set role authenticated;');

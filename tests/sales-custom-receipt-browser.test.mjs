@@ -17,7 +17,7 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
   const { chromium } = require(tools + '/playwright');
   mkdirSync(output, { recursive: true });
   const entry = `import React from 'react'; import {createRoot} from 'react-dom/client';
-    import {ReceiptEditPanel,ManualReceiptCreateModal} from './app/(protected)/admin/sales/receipts/page';
+    import {ReceiptEditPanel,ManualReceiptCreateModal,ReceiptVatBreakdown} from './app/(protected)/admin/sales/receipts/page';
     import {salesText,commonText} from './lib/text';
     const root=createRoot(document.getElementById('root'));
     const receipt={id:1,refId:'r1',refDate:'2026-12-02T13:00:00Z',paymentStatus:3,isCanceled:false,finalAmount:108000,totalAmount:100000,vatAmount:8000,
@@ -28,9 +28,17 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
       const common={...salesText[lang].common,...commonText[lang],other:commonText[lang].etc};
       const text={...common,...salesText[lang].receipts};const editText={...common,...salesText[lang].receiptsEdit};
       window.labels={...text,...editText};
+      if(mode==='vat'){
+        root.render(<div key={key}><ReceiptVatBreakdown text={text} native
+          summary={{basis:'adjusted',totalTaxAmount:10000,taxByRate:[{taxRate:10,taxAmount:10000,lineCount:1}]}}/>
+          <ReceiptVatBreakdown text={text} native summary={{basis:'original',totalTaxAmount:8009,unallocatedTaxAmount:9,
+            taxByRate:[{taxRate:8,taxAmount:8000,lineCount:1}]}}/></div>);
+        return;
+      }
       root.render(mode==='create'?<ManualReceiptCreateModal key={key} businessDate={day} text={text} editText={editText}
         isSaving={false} saveError='' onClose={()=>{}} onSubmit={value=>window.saved=value}/>:
-        <ReceiptEditPanel key={key} text={editText} receipt={receipt} lines={[line]} payments={[]} taxSavingAmount={0}
+        <ReceiptEditPanel key={key} text={editText} receipt={mode==='legacy'?{...receipt,taxOverrideMode:'exclude_all',vatAmount:0,finalAmount:100003}:receipt}
+          lines={[mode==='legacy'?{...line,taxRate:null,receiptVatUnverified:true}:line]} payments={[]} taxSavingAmount={0}
           amountDifferenceAmount={0} initialEditing={true} isSaving={false} errorMessage='' isPosChecking={false}
           posCheckError='' hasOptionLines={false} onSave={value=>window.saved=value} onRequestEdit={async()=>null}
           onResolvePendingPayment={()=>{}}/>);};window.mount('edit','ko');`;
@@ -116,6 +124,19 @@ test('CUSTOM-UI-01: KO/VI edit/create at 360/1280 with direct entry and history'
         await page.goto('http://localhost/');
         await page.evaluate(({ mode, lang }) => window.mount(mode, lang), { mode, lang });
         if (mode === 'edit') {
+          await page.evaluate(lang => window.mount('legacy', lang), lang);
+          const labels = await page.evaluate(() => ({save:window.labels.save, apply:window.labels.vatApply}));
+          await page.locator('textarea').fill('legacy memo');
+          await page.getByRole('button',{name:labels.save,exact:true}).click();
+          assert.equal((await page.evaluate(()=>window.saved)).taxOverrideMode,'exclude_all');
+          assert.equal((await page.evaluate(()=>window.saved)).noteOnly,true);
+          await page.getByRole('button',{name:labels.apply,exact:true}).click();
+          assert.equal(await page.getByRole('button',{name:labels.save,exact:true}).isDisabled(),true);
+          await page.evaluate(lang => window.mount('vat',lang),lang);
+          await page.locator('strong').filter({hasText:/^9[^0-9]*$/}).waitFor();
+          const taxAmounts=await page.locator('strong').allTextContents();
+          assert.deepEqual(taxAmounts.map(amount=>amount.replace(/[^0-9]/g,'')),['10000','10000','8009','8000','9']);
+          await page.evaluate(lang => window.mount('edit',lang),lang);
           await page.locator('textarea').fill('historical memo');
           await page.getByRole('button', {name: await page.evaluate(() => window.labels.save), exact: true}).click();
           const memo = await page.evaluate(() => window.saved);

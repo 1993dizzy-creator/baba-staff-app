@@ -7,6 +7,7 @@ import { calculateModifiedReceiptTaxSaving } from "@/lib/sales/tax-saving";
 import { supabaseServer } from "@/lib/supabase/server";
 import {
   calculateReceiptFinancials,
+  effectiveReceiptTaxMode,
   MAX_VND_RECEIPT_AMOUNT,
 } from "@/lib/sales/receipt-financials";
 import { splitReceiptPayment } from "@/lib/sales/receipt-split-payment";
@@ -215,14 +216,16 @@ function calculatePreTaxAmount(finalAmount: number, taxAmount: number) {
   return Math.max(0, finalAmount - taxAmount);
 }
 
-function buildTaxSummary(lines: LineRow[]) {
+function buildTaxSummary(lines: LineRow[], calculate = false) {
   const map = new Map<number, TaxBucket>();
 
   lines.forEach((line) => {
+    if (line.tax_rate == null) return;
     const taxRate = toNumber(line.tax_rate);
-    const taxAmount = toNumber(line.tax_amount);
+    const taxAmount = calculate
+      ? calculateTaxAmount(toNumber(line.final_amount), taxRate) : toNumber(line.tax_amount);
 
-    if (taxRate === 0 && taxAmount === 0) {
+    if (taxRate === 0) {
       return;
     }
 
@@ -252,6 +255,8 @@ function buildTaxSummary(lines: LineRow[]) {
 type TaxSummary = {
   totalTaxAmount: number;
   taxByRate: TaxBucket[];
+  unallocatedTaxAmount?: number;
+  basis?: "original" | "adjusted" | "excluded";
   taxSavingAmount?: number;
   amountDifferenceAmount?: number;
 };
@@ -289,8 +294,15 @@ function normalizeTaxSummary(value: unknown): TaxSummary | null {
           lineCount: toNumber(row.lineCount),
         };
       })
-      .filter((item) => item.taxAmount > 0 || item.lineCount > 0),
+      .filter((item) => item.taxRate > 0 && (item.taxAmount > 0 || item.lineCount > 0)),
   };
+}
+
+function reconcileTaxBreakdown(totalTaxAmount: number, buckets: TaxBucket[], basis: NonNullable<TaxSummary["basis"]>): TaxSummary {
+  // A native header or old snapshot can differ from the available item detail.
+  // Keep its amount and identify the discrepancy without inventing a tax rate.
+  const itemized = buckets.reduce((sum, item) => sum + item.taxAmount, 0);
+  return { basis, totalTaxAmount, taxByRate: buckets, unallocatedTaxAmount: totalTaxAmount - itemized };
 }
 
 function normalizeAmountSummary(value: unknown): AmountSummarySnapshot | null {
@@ -591,12 +603,10 @@ export async function GET(
       );
     }
 
-    const columns = "id, source, branch_id, ref_id, ref_no, business_date, ref_date, payment_status, is_canceled, total_amount, discount_amount, vat_amount, final_amount, receive_amount, return_amount, customer_name, table_name, is_modified, modified_at, modified_by, modification_note, review_status, admin_note, original_tax_summary, original_amount_summary, tax_override_mode, calculated_vat_amount, calculated_final_amount, final_amount_override, revision";
-    const readReceipt = (withNoteRevision: boolean) => supabaseServer.from("pos_sales_receipts")
-      .select(withNoteRevision ? `${columns}, note_revision` as const : columns).eq("id", receiptId).maybeSingle();
-    let { data: receipt, error: receiptError } = await readReceipt(true);
-    if (receiptError?.code === "42703" && receiptError.message.includes("note_revision"))
-      ({ data: receipt, error: receiptError } = await readReceipt(false));
+    const { data: receipt, error: receiptError } = await supabaseServer
+      .from("pos_sales_receipts")
+      .select("id, source, branch_id, ref_id, ref_no, business_date, ref_date, payment_status, is_canceled, total_amount, discount_amount, vat_amount, final_amount, receive_amount, return_amount, customer_name, table_name, is_modified, modified_at, modified_by, modification_note, review_status, admin_note, original_tax_summary, original_amount_summary, tax_override_mode, calculated_vat_amount, calculated_final_amount, final_amount_override, revision, raw_json")
+      .eq("id", receiptId).maybeSingle();
 
     if (receiptError) {
       throw new Error(`Failed to fetch sales receipt: ${receiptError.message}`);
@@ -632,42 +642,42 @@ export async function GET(
       throw new Error(`Failed to fetch sales receipt payments: ${paymentsError.message}`);
     }
 
-    const receiptRow = receipt as unknown as ReceiptRow & { source?: string; branch_id?: string | null; note_revision?: number };
+    const receiptRow = receipt as unknown as ReceiptRow & { source?: string; branch_id?: string | null; raw_json?: unknown };
+    const { data: noteEdit, error: noteError } = await supabaseServer.from("pos_sales_receipt_modifications")
+      .select("modification_note,after_state").eq("receipt_id", receiptId).eq("revision_after", receiptRow.revision)
+      .eq("after_state->>editIntent", "note").order("id", { ascending: false }).limit(1).maybeSingle();
+    if (noteError) throw noteError;
+    const taxMode = effectiveReceiptTaxMode(receiptRow.tax_override_mode, receiptRow.source, receiptRow.raw_json);
     const lineRows = (lines || []) as LineRow[];
     const activeLineRows = lineRows.filter((line) => line.is_excluded !== true);
     const paymentRows = (payments || []) as PaymentRow[];
 
-    const adjustedTaxSummary = buildTaxSummary(activeLineRows);
-    const savedOriginalTaxSummary = normalizeTaxSummary(
-      receiptRow.original_tax_summary
+    const savedOriginal = normalizeTaxSummary(receiptRow.original_tax_summary);
+    const originalTaxSummary = reconcileTaxBreakdown(
+      savedOriginal?.totalTaxAmount ?? toNumber(receiptRow.vat_amount),
+      savedOriginal?.taxByRate ?? (receiptRow.is_modified ? [] : buildTaxSummary(activeLineRows).taxByRate),
+      "original"
     );
-
-    const isVatExcluded = receiptRow.tax_override_mode === "exclude_all";
-    const originalTaxAmount =
-      savedOriginalTaxSummary?.totalTaxAmount ?? toNumber(receiptRow.vat_amount);
-    // The writer retains original POS VAT for audit. Manual receipts display the
-    // recalculated tax once VAT has been explicitly applied.
-    const appliedTaxAmount = isVatExcluded ? 0 : toNumber(receiptRow.source === "manual" && receiptRow.tax_override_mode === "apply"
-      ? receiptRow.calculated_vat_amount ?? receiptRow.vat_amount : receiptRow.vat_amount);
+    const calculatedTax = receiptRow.calculated_vat_amount;
+    const adjustedTaxSummary = taxMode === "exclude_all"
+      ? reconcileTaxBreakdown(0, [], "excluded")
+      : calculatedTax != null && taxMode === "apply"
+        ? reconcileTaxBreakdown(toNumber(calculatedTax), buildTaxSummary(activeLineRows, true).taxByRate, "adjusted")
+        : null;
+    const displayedTax = adjustedTaxSummary ?? originalTaxSummary;
     const taxSummary = {
-      totalTaxAmount: appliedTaxAmount,
-      taxByRate: isVatExcluded
-        ? []
-        : receiptRow.tax_override_mode === "apply" ? adjustedTaxSummary.taxByRate
-          : savedOriginalTaxSummary?.taxByRate || adjustedTaxSummary.taxByRate,
-      taxSavingAmount:
-        receiptRow.is_modified === true
-          ? calculateModifiedReceiptTaxSaving({
-              taxOverrideMode: receiptRow.tax_override_mode,
-              originalTaxAmount,
-              adjustedTaxAmount: adjustedTaxSummary.totalTaxAmount,
-              appliedTaxAmount,
-            })
-          : 0,
-      amountDifferenceAmount:
-        receiptRow.is_modified === true
-          ? toNumber(receiptRow.final_amount) - getOriginalFinalAmount(receiptRow)
-          : 0,
+      ...displayedTax,
+      taxSavingAmount: receiptRow.is_modified === true
+        ? calculateModifiedReceiptTaxSaving({
+            taxOverrideMode: taxMode,
+            originalTaxAmount: originalTaxSummary.totalTaxAmount,
+            adjustedTaxAmount: displayedTax.totalTaxAmount,
+            appliedTaxAmount: displayedTax.totalTaxAmount,
+          })
+        : 0,
+      amountDifferenceAmount: receiptRow.is_modified === true
+        ? toNumber(receiptRow.final_amount) - getOriginalFinalAmount(receiptRow)
+        : 0,
     };
     const originalAmountSummary = normalizeAmountSummary(
       receiptRow.original_amount_summary
@@ -696,11 +706,11 @@ export async function GET(
         isModified: receiptRow.is_modified === true,
         modifiedAt: receiptRow.modified_at,
         modifiedBy: receiptRow.modified_by,
-        modificationNote: receiptRow.modification_note,
+        modificationNote: noteEdit ? noteEdit.modification_note : receiptRow.modification_note,
         reviewStatus: receiptRow.review_status,
         adminNote: receiptRow.admin_note,
         originalAmountSummary,
-        taxOverrideMode: receiptRow.tax_override_mode,
+        taxOverrideMode: taxMode,
         calculatedVatAmount:
           receiptRow.calculated_vat_amount === null
             ? null
@@ -714,7 +724,7 @@ export async function GET(
             ? null
             : toNumber(receiptRow.final_amount_override),
         revision: toNumber(receiptRow.revision),
-        noteRevision: toNumber(receiptRow.note_revision),
+        noteRevision: toNumber(noteEdit?.after_state?.noteRevision),
       },
       payments: paymentRows.map((payment) => ({
         id: payment.id,
@@ -724,6 +734,7 @@ export async function GET(
         amount: toNumber(payment.amount),
       })),
       taxSummary,
+      originalTaxSummary,
       adjustedTaxSummary,
       hasOptionLines: activeLineRows.some((line) => {
         const parentRefDetailId = getParentRefDetailId(line);
@@ -1743,7 +1754,7 @@ async function handleAtomicReceiptPatch(
 
     const { data: receipt, error: receiptError } = await supabaseServer
       .from("pos_sales_receipts")
-      .select("id,source,branch_id,ref_id,ref_no,business_date,ref_date,payment_status,is_canceled,is_modified,review_status,updated_at,revision,final_amount,tax_override_mode")
+      .select("id,source,branch_id,ref_id,ref_no,business_date,ref_date,payment_status,is_canceled,is_modified,review_status,updated_at,revision,final_amount,tax_override_mode,raw_json")
       .eq("id", receiptId).maybeSingle();
     if (receiptError) throw receiptError;
     if (!receipt) return NextResponse.json({ ok: false, error: "Receipt not found" }, { status: 404 });
@@ -1775,7 +1786,8 @@ async function handleAtomicReceiptPatch(
     }
 
     const creates = inputs.filter((line): line is Extract<NormalizedLineInput, { mode: "create" }> => line.mode === "create");
-    const reapplyVat = receipt.tax_override_mode === "exclude_all" && taxMode === "apply";
+    const savedTaxMode = effectiveReceiptTaxMode(receipt.tax_override_mode, receipt.source, receipt.raw_json) ?? "apply";
+    const reapplyVat = savedTaxMode === "exclude_all" && taxMode === "apply";
     const deletedParents = new Set(inputs.filter(line => line.mode === "delete")
       .map(line => byId.get(line.id)?.ref_detail_id).filter(Boolean));
     const retained = active.filter(line => requested.get(line.id)?.mode !== "delete" &&
@@ -1838,7 +1850,7 @@ async function handleAtomicReceiptPatch(
       const amount = unchanged && line.amount != null ? toNumber(line.amount) : Math.round(unitPrice * quantity);
       const finalAmount = Math.max(0, unchanged && line.final_amount != null ? toNumber(line.final_amount) : amount - discount);
       const rate = line.tax_rate == null ? null : toNumber(line.tax_rate);
-      const preserveLineTax = unchanged && taxMode === (receipt.tax_override_mode ?? "apply");
+      const preserveLineTax = unchanged && taxMode === savedTaxMode;
       const tax = taxMode === "exclude_all" ? 0 : preserveLineTax && line.tax_amount != null
         ? toNumber(line.tax_amount) : calculateTaxAmount(finalAmount, rate);
       rpcLines.push({
@@ -1906,7 +1918,7 @@ async function handleAtomicReceiptPatch(
       input.quantity === toNumber(byId.get(input.id)?.quantity));
     const existingFinal = receipt.final_amount == null ? null : Number(receipt.final_amount);
     const preservedFinal = body.useCalculatedFinalAmount !== true
-      && period === "historical" && sameSale && taxMode === (receipt.tax_override_mode ?? "apply")
+      && period === "historical" && sameSale && taxMode === savedTaxMode
       && existingFinal !== null && Number.isSafeInteger(existingFinal) && existingFinal >= 0 && existingFinal <= MAX_VND_RECEIPT_AMOUNT
       ? existingFinal : null;
 
@@ -2003,7 +2015,7 @@ async function handleAtomicReceiptPatch(
       finalAmountOverride: saved.finalAmountOverride === null ? null : toNumber(saved.finalAmountOverride),
       taxOverrideMode: taxMode, finalAmount: toNumber(saved.finalAmount),
       receiveAmount: toNumber(saved.receiveAmount), returnAmount: toNumber(saved.returnAmount),
-      revision: toNumber(saved.revision), noteRevision: toNumber(saved.noteRevision ?? expectedNoteRevision), isModified: true, modifiedAt: saved.modifiedAt,
+      revision: toNumber(saved.revision), noteRevision: toNumber(saved.noteRevision), isModified: true, modifiedAt: saved.modifiedAt,
       modifiedBy: actor.username, modificationNote: note,
     }, ...(inventoryDelta ? { inventory: {
       result: inventoryDelta.result ?? null, failureCode: inventoryDelta.failureCode ?? null,

@@ -1,6 +1,9 @@
 ﻿import { CURRENT_RECEIPT_VAT_RATE, receiptTaxPeriod } from "./custom-receipt-line.ts";
 import type { supabaseServer } from "@/lib/supabase/server";
 
+const MAX_OBSERVATIONS = 500;
+const MAX_NATIVE_LINES = 1000;
+
 type Database = Pick<typeof supabaseServer, "from">;
 type Product = {
   id: number;
@@ -67,22 +70,26 @@ export async function loadReceiptCatalogVat(db: Database, products: readonly Pro
   if (!candidates.length) return result;
   const productById = new Map(candidates.map(product => [product.id, product]));
   const localDay = new Date(Date.parse(refDate) + 7 * 3600000).toISOString().slice(0, 10);
-  const { data: observations, error } = await db.from("pos_product_vat_evidence")
-    .select("product_id,receipt_ref_id,observed_at,rates")
+  const { data: observations, count: observationCount, error } = await db.from("pos_product_vat_evidence")
+    .select("product_id,receipt_ref_id,observed_at,rates", { count: "exact" })
     .in("product_id", [...productById.keys()])
-    .gte("observed_at", `${localDay}T00:00:00+07:00`).lte("observed_at", refDate).limit(501);
+    .gte("observed_at", `${localDay}T00:00:00+07:00`).lte("observed_at", refDate).limit(MAX_OBSERVATIONS);
   if (error) throw error;
-  if (!observations?.length || observations.length > 500) return result;
+  // A REST row cap may be lower than the requested limit. An exact count is
+  // needed before accepting agreement across the returned historical evidence.
+  if (!observations?.length || observationCount !== observations.length || observationCount > MAX_OBSERVATIONS) return result;
 
   const receiptRefs = [...new Set(observations.map(row => row.receipt_ref_id))];
-  const { data: receipts, error: receiptError } = await db.from("pos_sales_receipts")
-    .select("id,ref_id,ref_date,branch_id,is_modified,raw_json")
+  const { data: receipts, count: receiptCount, error: receiptError } = await db.from("pos_sales_receipts")
+    .select("id,ref_id,ref_date,branch_id,is_modified,raw_json", { count: "exact" })
     .eq("source", "cukcuk").eq("payment_status", 3).eq("is_canceled", false).in("ref_id", receiptRefs);
   if (receiptError) throw receiptError;
-  const receiptsByRef = new Map((receipts ?? []).map(row => [row.ref_id, row]));
+  if (!receipts?.length || receiptCount !== receipts.length) return result;
+  const receiptsByRef = new Map(receipts.map(row => [row.ref_id, row]));
+  if (receiptsByRef.size !== receipts.length) return result;
   const nativeDetails = new Map<string, Record<string, unknown> | null>();
   const lineKey = (receipt: string, line: string) => JSON.stringify([receipt, line]);
-  for (const receipt of receipts ?? []) {
+  for (const receipt of receipts) {
     const raw = receipt.raw_json;
     const details = [raw?.SAInvoiceDetails, raw?.saInvoiceDetails, raw?.Details, raw?.details,
       raw?.InvoiceDetails, raw?.invoiceDetails].find(Array.isArray) ?? [];
@@ -93,12 +100,12 @@ export async function loadReceiptCatalogVat(db: Database, products: readonly Pro
       nativeDetails.set(key, nativeDetails.has(key) ? null : detail);
     }
   }
-  const { data: parents, error: parentError } = await db.from("pos_sales_receipt_lines")
-    .select("receipt_id,receipt_ref_id,ref_detail_id,ref_date,item_id,item_code,quantity,final_amount,tax_rate,is_excluded,is_canceled,payment_status,ref_detail_type,parent_ref_detail_id,is_option,raw_json")
+  const { data: parents, count: parentCount, error: parentError } = await db.from("pos_sales_receipt_lines")
+    .select("receipt_id,receipt_ref_id,ref_detail_id,ref_date,item_id,item_code,quantity,final_amount,tax_rate,is_excluded,is_canceled,payment_status,ref_detail_type,parent_ref_detail_id,is_option,raw_json", { count: "exact" })
     .eq("source", "cukcuk").in("receipt_ref_id", receiptRefs)
-    .in("item_id", [...new Set(candidates.map(product => product.pos_item_id))]).limit(1001);
+    .in("item_id", [...new Set(candidates.map(product => product.pos_item_id))]).limit(MAX_NATIVE_LINES);
   if (parentError) throw parentError;
-  if (!parents?.length || parents.length > 1000) return result;
+  if (!parents?.length || parentCount !== parents.length || parentCount > MAX_NATIVE_LINES) return result;
 
   const conflicts = new Set<number>();
   const parentProducts = new Map<string, { productId: number; receiptId: number; time: string }>();
@@ -135,11 +142,11 @@ export async function loadReceiptCatalogVat(db: Database, products: readonly Pro
     .map(option => receiptOptionVatKey(option.productId, option.additionId)));
   if (!requested.size || !parentProducts.size) return result;
 
-  const { data: additions, error: additionError } = await db.from("pos_sales_receipt_lines")
-    .select("receipt_id,receipt_ref_id,ref_detail_id,parent_ref_detail_id,ref_date,tax_rate,is_excluded,is_canceled,payment_status,ref_detail_type,raw_json")
-    .eq("source", "cukcuk").eq("is_option", true).in("receipt_ref_id", receiptRefs).limit(1001);
+  const { data: additions, count: additionCount, error: additionError } = await db.from("pos_sales_receipt_lines")
+    .select("receipt_id,receipt_ref_id,ref_detail_id,parent_ref_detail_id,ref_date,tax_rate,is_excluded,is_canceled,payment_status,ref_detail_type,raw_json", { count: "exact" })
+    .eq("source", "cukcuk").eq("is_option", true).in("receipt_ref_id", receiptRefs).limit(MAX_NATIVE_LINES);
   if (additionError) throw additionError;
-  if (!additions?.length || additions.length > 1000) return result;
+  if (!additions?.length || additionCount !== additions.length || additionCount > MAX_NATIVE_LINES) return result;
   const optionConflicts = new Set<string>();
   const optionLines = new Set<string>();
   for (const addition of additions) {
