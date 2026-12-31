@@ -113,9 +113,11 @@ export function orderBillEvidence(input: { order: CollectedOrder; receipts: (Rec
     && Number.isFinite(issued) && Date.parse(order.orderDate) <= issued && issued <= input.now.getTime() && input.sameDay(new Date(issued));
   const current = !!row && row.paymentStatus === receipt.paymentStatus && row.isCanceled === receipt.isCanceled
     && Date.parse(row.refDate ?? "") === issued;
+  // An amount below zero is no bill of a finished or unpaid order, whatever its lines say.
+  const abnormal = !!row && [row.receivedAmount, row.itemAmount, row.finalAmount].some(value => value !== null && !(finite(value) && value >= 0));
   const facts = row ? { receiptId: row.receiptId, number: row.number, issuedAt: row.refDate, itemAmount: row.itemAmount, finalAmount: row.finalAmount } : {};
   if (paid) {
-    const relation = matches && current ? compareOrderBill(order, row) : null;
+    const relation = matches && current && !abnormal ? compareOrderBill(order, row) : null;
     // CUKCUK often leaves the received amount of a paid bill at 0; only a smaller positive one contradicts it.
     const partial = !!row && (row.receivedAmount === null || row.finalAmount === null || row.receivedAmount > 0 && row.receivedAmount < row.finalAmount);
     if (relation === "same" && !partial) return null;
@@ -127,6 +129,7 @@ export function orderBillEvidence(input: { order: CollectedOrder; receipts: (Rec
   if (receipt.paymentStatus !== 1 || !matches) return { relation: "review", reason: "bill_mismatch", ...facts };
   // A bill issued after the order was last seen cannot be compared with that order yet.
   if (!current || !(observed >= issued)) return { relation: "review", reason: "unavailable" };
+  if (abnormal) return { relation: "review", reason: "bill_mismatch", ...facts };
   if (row.receivedAmount !== 0) return { relation: "review", reason: row.receivedAmount === null ? "unavailable" : "partial_payment", ...facts };
   const relation = compareOrderBill(order, row);
   return !relation ? { relation: "review", reason: "items_changed", ...facts }

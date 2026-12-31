@@ -67,16 +67,8 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
   const receipts = context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
     paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled }));
   // Status 2 only: bills proven to be the very version this context (and the DB's later write check) holds.
-  const versionsOf = (rows: Context["receipts"]) => new Map(rows.map(r => [r.id, r.version]));
-  const contextRpc = stage === "auto_context" ? "tables_auto_context_v1" : "tables_cleaning_context_v1";
-  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, versions: versionsOf(context.receipts), budget,
-    rereadVersions: async signal => {
-      const again = await supabaseServer.rpc(contextRpc, { p_scope: scope, p_day: day,
-        ...(stage === "auto_context" ? { p_activation: activation } : {}) }).abortSignal(signal);
-      if (again.error) throw again.error;
-      const rows = (again.data as Context | null)?.receipts;
-      return Array.isArray(rows) ? versionsOf(rows) : new Map();
-    } });
+  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, budget,
+    versions: new Map(context.receipts.map(r => [r.id, r.version])) });
   const base = buildTableOverview({ businessDate: day, now: effectiveNow, catalog: babaTableCatalog(), sync, orders, receipts,
     bills,
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,

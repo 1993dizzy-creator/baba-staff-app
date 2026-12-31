@@ -151,6 +151,12 @@ test('paid afterwards: the finished bill ends the order; a remainder seen after 
     assert.equal(tile(view).state, 'unknown', name);
     assert.equal(view.tables.filter(t => t.state === 'unknown').length, 1, name);
   }
+  // Amounts below zero prove nothing, paid or not.
+  for (const abnormal of [{ receivedAmount: -1 }, { finalAmount: -1 }, { receivedAmount: 0, finalAmount: -1799000 }, { itemAmount: -1 }]) {
+    review(build({ receipts: [receipt(paid)], bills: [{ ...full, ...abnormal }] }), 'paid_unverified');
+    review(build({ receipts: [receipt(paid)], bills: [{ ...split, ...abnormal }] }), 'paid_unverified');
+    review(build({ bills: [bill(abnormal)] }), 'bill_mismatch');
+  }
   // CUKCUK leaves the received amount of many paid bills at 0.
   assert.equal(tile(build({ receipts: [receipt(paid)], bills: [{ ...full, receivedAmount: 0 }] })).state, 'paid');
   // Order content missing, no table name on the order, or another table on the bill.
@@ -204,28 +210,31 @@ test('failed, old and out-of-day evidence never certifies the table', () => {
 });
 
 test('reader: only the context version is accepted; a verified version is not read again; failures stay local', async () => {
-  const calls = []; let fail = false, rereads = 0;
+  const calls = []; let error = null, version = 'v1', extra = {};
   const row = { id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
-    final_amount: '1799000.00', is_modified: false, item_count: '4', lines: issuedLines().map(l => ({ item_id: l.itemId, quantity: String(l.quantity), unit_price: l.price, amount: l.amount,
+    final_amount: '1799000.00', is_modified: false, item_count: '4', other_lines: 0, lines: issuedLines().map(l => ({ item_id: l.itemId, quantity: String(l.quantity), unit_price: l.price, amount: l.amount,
       discount_amount: 0, is_canceled: false, order_detail_id: l.orderDetailId, addition_id: l.additionId })) };
-  const query = { select() { return query; }, eq() { return query; }, in(column, ids) { calls.push(ids); return query; },
-    abortSignal: async () => fail ? { data: null, error: { code: '57014' } } : { data: [row], error: null } };
-  const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { from: table => { assert.equal(table, 'pos_sales_receipts'); return query; } } } });
+  const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => {
+    assert.equal(name, 'tables_bill_evidence_v1'); calls.push(args.p_receipts);
+    return { abortSignal: async signal => { assert.ok(signal instanceof AbortSignal); return error ? { data: null, error } : { data: [{ ...row, version, ...extra }], error: null }; } }; } } } });
   const budget = { allows: () => true, remaining: () => 5000 };
-  const read = (version, after = version, extra = {}) => readVerifiedBills({ orders: [order()], receipts: [receipt()], businessDate: day, budget,
-    versions: new Map(version ? [[9802, version]] : []), rereadVersions: async () => { rereads++; if (after instanceof Error) throw after; return new Map(after ? [[9802, after]] : []); }, ...extra });
-  assert.deepEqual(await read('v1', 'v1', { orders: [order({ status: 3 })] }), []); assert.deepEqual(await read(null), []);
-  assert.deepEqual(await read('v1', 'v1', { budget: { allows: () => false, remaining: () => 0 } }), []);
-  assert.deepEqual([calls.length, rereads], [0, 0]);
-  // Same id, payment state and date, but another version after the read.
-  assert.deepEqual(await read('v1', 'v2'), []); assert.deepEqual(await read('v1', null), []); assert.deepEqual([calls.length, rereads], [2, 2]);
-  assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual([calls.length, rereads], [3, 3]);
-  assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual([calls.length, rereads], [3, 3]);
+  const read = (wanted, options = {}) => readVerifiedBills({ orders: [order()], receipts: [receipt()], businessDate: day, budget, versions: new Map(wanted ? [[9802, wanted]] : []), ...options });
+  assert.deepEqual(await read('v1', { orders: [order({ status: 3 })] }), []); assert.deepEqual(await read(null), []);
+  assert.deepEqual(await read('v1', { budget: { allows: () => false, remaining: () => 0 } }), []);
+  assert.equal(calls.length, 0);
+  // The bill names another version than the context (also while changing A -> B -> A), or none.
+  for (const other of ['v2', null, '']) { version = other; assert.deepEqual(await read('v1'), []); }
+  version = 'v1'; extra = { lines: null }; assert.deepEqual(await read('v1'), []); extra = {};
+  assert.equal(calls.length, 4);
+  assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual(calls.slice(4), [[9802]]);
   const original = console.error, logs = []; console.error = (...args) => logs.push(args);
   try {
-    fail = true; assert.deepEqual(await read('v2'), []); // the v1 copy never answers for v2
-    fail = false; assert.deepEqual(await read('v2', Object.assign(Error('x'), { code: '57014' })), []);
+    version = 'v2'; error = { code: '57014' }; assert.deepEqual(await read('v2'), []); // the v1 copy never answers for v2
+    error = { code: 'PGRST202' }; assert.deepEqual(await read('v2'), []); // function not installed yet
   } finally { console.error = original; }
-  assert.equal(logs.length, 2); for (const log of logs) assert.match(log[1], /"stage":"bill_evidence","code":"57014"/);
-  assert.deepEqual(await read('v2'), [bill()]);
+  assert.deepEqual(logs.map(log => JSON.parse(log[1])).map(({ stage, code }) => [stage, code]), [['bill_evidence', '57014'], ['bill_evidence', 'PGRST202']]);
+  error = null; assert.deepEqual(await read('v2'), [bill()]);
+  // Lines the version does not cover: the bill is not the POS bill alone.
+  version = 'v3'; extra = { other_lines: 1 }; assert.equal(compareOrderBill(order(), (await read('v3'))[0]), null);
+  version = 'v4'; extra = { other_lines: undefined }; assert.equal(compareOrderBill(order(), (await read('v4'))[0]), null);
 });

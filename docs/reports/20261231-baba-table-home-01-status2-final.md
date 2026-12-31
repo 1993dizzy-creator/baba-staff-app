@@ -41,3 +41,14 @@ Status 1/3/4/5, 합산·이동·격리·종료 규칙과 공통 매출 분류(`c
 - DB `evidence_v1`은 Status 2 주문도 수납되면 종료로 보아 key를 발급한다. 그러나 호출 권한은 서버(service_role)에만 있고 앱이 위 판정으로 먼저 거절하며, `confirm_v1`·`observe_payments_v1`이 snapshot과 계산서 version을 잠금 안에서 다시 대조한다.
 - 계산서 품목 수는 POS 원본 `TotalItem`과 같아야 한다(0₫ 품목 누락 검출). 수량×단가=금액, 할인·취소·수기정정 값의 존재를 확인한다. 0₫ 품목만 추가된 경우는 미확인으로 둔다.
 - 비교할 Status 2 계산서의 version이 처음 보이거나 바뀐 때에만 계산서 1회와 context 1회를 더 읽는다. POS 추가 호출은 없다.
+
+## FIX-02 (GPT 원문 재검수 보완)
+
+FIX-01의 "context → 계산서 → context 재조회" 방식과 "Migration 불필요" 판단을 아래로 대체한다.
+
+- 재조회 방식은 계산서가 A→B→A로 돌아오면 B의 품목을 A의 version으로 저장할 수 있었다. 또 version은 `source='cukcuk'` 품목만 해시하는데 앱은 `manual` 품목까지 읽었다.
+- 기존 RPC에는 version과 품목을 함께 주는 것이 없고 `receipt_version_v1`은 service_role이 직접 실행할 수 없어, 읽기 전용 RPC 하나를 추가한다: `supabase/migrations/20261231161805_tables_bill_evidence.sql` (**미적용, 별도 승인 필요**).
+- `tables_bill_evidence_v1(bigint[])`는 단일 SQL 문의 같은 snapshot에서 헤더·품목·version을 반환한다. 품목은 version 산정 대상과 같은 조건이고, 다른 출처 품목은 개수(`other_lines`)만 반환하며 1건이라도 있으면 비교하지 않는다. `receipt_version_v1` 본문이 확인한 해시와 다르면 Migration이 중단된다.
+- 앱은 반환된 version이 context의 version과 같을 때만 판정·캐시에 쓴다. 추가 읽기는 계산서가 처음 보이거나 바뀐 때 1회다.
+- 수납액·품목금액·최종금액이 음수이면 증빙으로 쓰지 않는다. 수납 0은 기존대로 허용한다.
+- 배포 순서는 무관하다. 미적용 상태에서는 Status 2 주문이 미확인으로 남으므로, 6번 같은 "사용 중" 판정은 Migration 적용 뒤에 동작한다. 되돌리기는 두 함수를 삭제하면 된다.
