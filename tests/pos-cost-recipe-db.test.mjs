@@ -43,10 +43,10 @@ test('the unified read sees legacy, inactive and archived rules without changing
   await admin.query(`
     update pos_item_mappings set mapping_version=8 where id=1;
     update pos_item_mapping_recipes set is_required=false, version=6 where id=1;
-    insert into pos_item_mappings(id,pos_product_id,mapping_type,is_active,archived_at,pos_item_code)
-      values(6,1,'recipe',false,now(),'A1'),(7,null,'direct',true,null,'R1'),(8,5,'direct',false,null,'A7');
-    insert into pos_item_mapping_recipes(id,mapping_id,inventory_item_id,quantity_per_pos_unit,is_active) values(2,1,5,1,false);
     insert into pos_products(id,pos_item_id,item_code,item_name) values(5,'p5','A7','Inactive rule'),(6,'p6','R1','Legacy rule'),(7,'p7','R2','No rule');
+    insert into pos_item_mappings(id,pos_product_id,mapping_type,is_active,archived_at,pos_item_code,inventory_item_id)
+      values(6,1,'recipe',false,now(),'A1-ARCH',null),(7,null,'direct',true,null,'R1',1),(8,5,'direct',false,null,'A7',1);
+    insert into pos_item_mapping_recipes(id,mapping_id,inventory_item_id,quantity_per_pos_unit,is_active) values(2,1,5,1,false);
   `);
   try {
     const before = await snapshot();

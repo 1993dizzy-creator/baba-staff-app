@@ -7,7 +7,7 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { INVENTORY_PART_VALUES } from "@/lib/inventory/parts";
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel } from "@/lib/pos/ingredient-categories";
 import { connectionInventory, ConnectionWriteError, sendConnection, type ConnectionEdit, type ConnectionRequest } from "@/lib/pos/connection-request";
-import { ambiguousConnectionQuantity, connectionQuantity, connectionUnits, displayConnectionQuantity, isKegItem, kegNameVolume, plainConnectionQuantity, previewConnection, type menuConnection } from "@/lib/pos/menu-connection";
+import { ambiguousConnectionQuantity, connectionQuantity, connectionUnits, directConnectionQuantity, displayConnectionQuantity, formatDirectConnectionQuantity, isKegItem, kegNameVolume, plainConnectionQuantity, previewConnection, type menuConnection } from "@/lib/pos/menu-connection";
 import { type CostInventoryItem, type CostMenu, type MenuCosts } from "@/lib/pos/menu-cost";
 import { classifyMenu, menuTitle } from "@/lib/pos/menu-part";
 import { menuConnectionText, menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
@@ -71,7 +71,9 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
   const preview = item && unitAllowed && quantity !== null && dataCurrent && (status !== "review" || changed)
     ? previewConnection(item, quantity, values.unit, costs.itemById) : null;
   const storedManaged = keg ? connection.sourceQuantity : connection.managedQuantity;
-  const displayedManaged = keg ? quantity : preview?.managed;
+  const displayedManaged = keg ? quantity : item && quantity !== null
+    ? directConnectionQuantity(quantity, values.unit, item.unit, item.contentQuantity, item.contentUnit) : null;
+  const validQuantity = displayedManaged != null && preview != null;
   const discrepancy = keg ? kegNameVolume(menu) : null;
   const keyword = normalizeVietnameseText(query.trim());
   const selectable = picking ? Array.from(costs.itemById.values()).filter((candidate) => candidate.isActive &&
@@ -82,8 +84,8 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
     && normalizeVietnameseText([candidate.name, candidate.nameVi, candidate.code, candidate.category, candidate.categoryVi]
       .filter(Boolean).join(" ")).includes(keyword));
   const managedText = (value: number | null | undefined, unit?: string | null) =>
-    value != null && value >= 0.000001 && !keg
-      ? [value.toLocaleString("en-US", { maximumFractionDigits: 6 }), unit].filter(Boolean).join(" ") : amount(value, unit);
+    value != null && !keg
+      ? [formatDirectConnectionQuantity(value), unit].filter(Boolean).join(" ") : amount(value, unit);
   const beforeManaged = managedText(storedManaged, keg ? "ml" : status === "direct" ? current?.unit : null);
   const afterManaged = managedText(preview ? displayedManaged : null, keg ? "ml" : item?.unit);
   const savedSource = amount(connection.sourceQuantity, stored.unit);
@@ -95,7 +97,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
       && parent.type === "manual" && kegLink?.id && kegLink.updatedAt
     : parent.type === "direct" && status !== "unknown"));
   const edit: ConnectionEdit | null = eligible && parent?.id && parent.version && menu.code && menu.posItemId
-    && current?.isActive && item && preview && quantity !== null ? {
+    && current?.isActive && item && validQuantity && quantity !== null ? {
       action: "edit", productId: menu.id, posItemId: menu.posItemId, code: menu.code,
       mappingId: parent.id, version: parent.version, oldItem: inventoryBasis(current), newItem: inventoryBasis(item),
       quantity: plainConnectionQuantity(quantity), unit: values.unit,
@@ -268,7 +270,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
           </label>
         </div>
         {ambiguousPaste ? <p className={styles.hint} role="status">{t.ambiguousQuantity}</p> : null}
-        {needsEntry ? <p className={styles.hint} role="status">{c.review}</p> : changed && !preview ? <p className={styles.hint} role="status">{c.invalid}</p> : null}
+        {needsEntry ? <p className={styles.hint} role="status">{c.review}</p> : changed && !validQuantity ? <p className={styles.hint} role="status">{c.invalid}</p> : null}
         <dl className={styles.connectionBasis}>
           <div><dt>{keg ? c.kegCapacity : item?.contentQuantity ? c.package : c.measure}</dt><dd>
             {item?.contentQuantity ? amount(item.contentQuantity, keg ? item.contentUnit : [item.contentUnit, item.unit].filter(Boolean).join("/")) : item?.unit || "—"}
@@ -285,7 +287,7 @@ export default function MenuConnectionEditor({ menu, connection, costs, lang, da
             <div><dt>{c.after}</dt><dd>{changed && preview && item ? `${itemName(item)} · ${amount(quantity, values.unit)}` : "—"}
               {!keg && preview && afterManaged !== amount(quantity, values.unit) ? <small>{afterManaged}</small> : null}</dd></div>
           </dl>
-          <label><input type="checkbox" checked={confirmed} disabled={!changed || !preview || locked || ambiguousPaste} onChange={(event) => setConfirmed(event.target.checked)} />{c.confirm}</label>
+          <label><input type="checkbox" checked={confirmed} disabled={!changed || !validQuantity || locked || ambiguousPaste} onChange={(event) => setConfirmed(event.target.checked)} />{c.confirm}</label>
         </section> : null}
         <div className={styles.connectionWarning} role="status">
           <strong>{c.hold}</strong>

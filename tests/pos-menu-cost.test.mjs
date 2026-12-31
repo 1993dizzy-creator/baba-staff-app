@@ -62,7 +62,7 @@ const short = value => [value.status, value.basis, value.level, value.total === 
 test('A1 classification uses active inventory, mapping shape and package evidence', () => {
   const product = menu(1, { code: 'W5' });
   const direct = mapping(1, 'direct', { active: true, targetType: 'product', inventoryItemId: 1,
-    multiplier: 0.071429, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' });
+    multiplier: 0.0714, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' });
   const manual = mapping(1, 'manual', { active: true, targetType: 'product' });
   const kegLink = { productId: 1, inventoryItemId: 9, quantity: 2700, unit: 'ml' };
   const classify = (patch = {}, target = product) => menuConnection(target, createMenuDeduction({
@@ -82,6 +82,33 @@ test('A1 classification uses active inventory, mapping shape and package evidenc
   assert.equal(classify({ mappings: [] }), null);
   assert.equal(classify({}, { ...product, options: [{ id: 'shot' }] }), null);
   assert.equal(classify({}, { ...product, children: [{ productId: 2 }] }), null);
+});
+
+test('A1-FIX-02 the production mix of 30 fractional direct links matches only canonical stored quantities', () => {
+  // Observed with a read-only production aggregate. Names and IDs are synthetic.
+  const shapes = [[30, 700, 0.0429, 1], [50, 700, 0.0714, 20], [50, 750, 0.0667, 9]];
+  let id = 1000;
+  for (const [quantity, pack, stored, count] of shapes) for (let i = 0; i < count; i++) {
+    const product = menu(id, { code: i === 0 ? 'W5' : i === 1 ? 'W6' : `P${id}` });
+    const stock = { ...gin, contentQuantity: pack };
+    const direct = mapping(id, 'direct', { active:true, targetType:'product', inventoryItemId:stock.id, codeSnapshot:product.code,
+      multiplier:stored, sourceQuantity:quantity, sourceUnit:'ml', sourcePackageQuantity:pack, sourcePackageUnit:'ml' });
+    const classify = (stockRows = [stock], mappings = [direct]) => createMenuDeduction({
+      menus:[product], inventory:stockRows, mappings, kegs:[], deductionLegacyCodes:[],
+    }).statusFor(product);
+    assert.equal(classify(), 'direct');
+    assert.equal(classify([{ ...stock, contentQuantity: pack + 1 }]), 'review');
+    assert.equal(classify([{ ...stock, isActive: false }]), 'review');
+    assert.equal(classify([stock], [{ ...direct, connectionManagedUnit: 'Kg' }]), 'review');
+    assert.equal(classify([stock], [{ ...direct, multiplier: stored + 0.0001 }]), 'review');
+    assert.equal(classify([stock], [{ ...direct, sourcePackageUnit: null }]), 'review');
+    assert.equal(classify([stock], [{ ...direct, sourceQuantity: null }]), 'review');
+    assert.equal(classify([stock], [{ ...direct, codeSnapshot: 'OTHER' }]), 'review');
+    assert.equal(classify([stock], [direct, direct]), 'review');
+    assert.equal(classify([]), 'review');
+    id++;
+  }
+  assert.equal(id, 1030);
 });
 
 test('A1 decimal input and unit previews preserve quantities without silently repairing invalid text', () => {

@@ -1,5 +1,6 @@
-import { evaluateLines, toManagedQuantity, type CostInventoryItem, type CostMenu } from "./menu-cost.ts";
+import { evaluateLines, metricOf, toManagedQuantity, type CostInventoryItem, type CostMenu } from "./menu-cost.ts";
 import type { MenuDeduction } from "./menu-deduction.ts";
+import { recipeQuantity } from "./recipe-quantity.ts";
 
 export function menuConnection(menu: CostMenu, deduction: MenuDeduction) {
   if (menu.options.length || menu.children.length) return null;
@@ -33,6 +34,27 @@ export function connectionUnits(item: CostInventoryItem, kind: "direct" | "keg")
     ? pack === "ml" ? ["ml", "L"] : pack === "g" ? ["g", "kg"] : [] : [];
   return [...new Set([item.unit, ...content])].filter((unit) => unit.trim());
 }
+
+// Storage quantity for a product direct link. Cost estimates continue to use
+// the unrounded source quantity and the existing cost engine.
+export function directConnectionQuantity(quantity: number | string, unit: string, managedUnit: string, pack: number | string | null, packUnit: string | null) {
+  const used = unit.trim().toLowerCase();
+  const native = managedUnit.trim().toLowerCase();
+  if (!used || !native) return null;
+  const basis = packUnit?.trim().toLowerCase();
+  const managedMetric = metricOf(native), packMetric = metricOf(basis);
+  if (managedMetric && packMetric && Number(pack) > 0
+    && (managedMetric.kind !== packMetric.kind || managedMetric.base !== packMetric.base * Number(pack))) return null;
+  if (used === native) return recipeQuantity(quantity);
+  const source = used === "l" ? "ml" : used === "kg" ? "g" : used;
+  if ((basis !== "ml" && basis !== "g") || source !== basis) return null;
+  const factor = used === "l" || used === "kg" ? 1000 : 1;
+  return Number(quantity) > Number.MAX_SAFE_INTEGER / factor ? null : recipeQuantity(quantity, pack, factor);
+}
+
+export const formatDirectConnectionQuantity = (value: number) => value.toLocaleString("en-US", {
+  minimumFractionDigits: Number.isInteger(value) ? 0 : 4, maximumFractionDigits: 4,
+});
 
 export function plainConnectionQuantity(value: number) {
   const [mantissa, exponent] = String(value).split("e");

@@ -21,7 +21,7 @@ import type { CostTarget } from "@/components/pos/MenuCostEditor";
 import costStyles from "@/components/pos/MenuCost.module.css";
 import { menuConnectionText, menuDeductionText } from "@/lib/text/menu-cost";
 import { connectionInventory, ConnectionWriteError, sendConnection, type ConnectionDisable, type ConnectionEdit, type ConnectionRequest } from "@/lib/pos/connection-request";
-import { plainConnectionQuantity } from "@/lib/pos/menu-connection";
+import { directConnectionQuantity, formatDirectConnectionQuantity, plainConnectionQuantity } from "@/lib/pos/menu-connection";
 import { deductionPackage, managedUnitKey } from "@/lib/pos/menu-deduction";
 import { metricOf } from "@/lib/pos/menu-cost";
 import { recipeQuantity } from "@/lib/pos/recipe-quantity";
@@ -1034,11 +1034,19 @@ function normalizeDirectQuantity(value: number) {
   return normalizeRecipeQuantity(value);
 }
 
+function productDirectQuantity(state: Pick<EditorState, "directQuantityMode" | "sourceQuantity" | "quantityMultiplier">, inventoryItem?: InventoryItem | null) {
+  const pack = getPackageContent(inventoryItem);
+  return state.directQuantityMode === "content" && pack
+    ? directConnectionQuantity(state.sourceQuantity, pack.unit, inventoryItem?.unit ?? "", pack.quantity, pack.unit)
+    : recipeQuantity(state.quantityMultiplier);
+}
+
 function DirectQuantityControls({
   inventoryItem,
   quantityMultiplier,
   sourceQuantity,
   mode,
+  productConnection = false,
   onQuantityMultiplierChange,
   onSourceQuantityChange,
   onModeChange,
@@ -1048,6 +1056,7 @@ function DirectQuantityControls({
   quantityMultiplier: string;
   sourceQuantity: string;
   mode: DirectQuantityMode;
+  productConnection?: boolean;
   onQuantityMultiplierChange: (value: string) => void;
   onSourceQuantityChange: (value: string) => void;
   onModeChange: (value: DirectQuantityMode) => void;
@@ -1061,14 +1070,17 @@ function DirectQuantityControls({
     packageContent &&
     Number.isFinite(parsedSourceQuantity) &&
     parsedSourceQuantity > 0
-      ? normalizeDirectQuantity(parsedSourceQuantity / packageContent.quantity)
+      ? productConnection
+        ? directConnectionQuantity(sourceQuantity, packageContent.unit, inventoryUnit, packageContent.quantity, packageContent.unit)
+        : normalizeDirectQuantity(parsedSourceQuantity / packageContent.quantity)
       : null;
   const conversionText =
     packageContent && convertedQuantity !== null
-      ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit} · ${text.recipeAutoConversionLabel}: ${formatRecipeNumber(convertedQuantity)} ${inventoryUnit}`
+      ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit} · ${text.recipeAutoConversionLabel}: ${productConnection ? formatDirectConnectionQuantity(convertedQuantity) : formatRecipeNumber(convertedQuantity)} ${inventoryUnit}`
       : packageContent
         ? `1 ${inventoryUnit} = ${formatRecipeNumber(packageContent.quantity)}${packageContent.unit}`
         : "";
+  const managedQuantity = productConnection ? recipeQuantity(quantityMultiplier) : null;
 
   return (
     <div className={styles.directQuantityField}>
@@ -1109,7 +1121,7 @@ function DirectQuantityControls({
           <div className={styles.recipeQuantityInputRow}>
             <input
               type="number"
-              min="0.0001"
+              min={productConnection ? undefined : "0.0001"}
               step="any"
               value={sourceQuantity}
               onChange={(event) => onSourceQuantityChange(event.target.value)}
@@ -1125,7 +1137,7 @@ function DirectQuantityControls({
           <div className={styles.recipeQuantityInputRow}>
             <input
               type="number"
-              min="0.0001"
+              min={productConnection ? "0.00005" : "0.0001"}
               step="any"
               value={quantityMultiplier}
               onChange={(event) =>
@@ -1135,6 +1147,9 @@ function DirectQuantityControls({
             />
             <span className={styles.recipeUnit}>{inventoryUnit}</span>
           </div>
+          {managedQuantity !== null && managedQuantity !== Number(quantityMultiplier) ? (
+            <span className={styles.recipeQuantityHint}>{text.recipeAutoConversionLabel} {formatDirectConnectionQuantity(managedQuantity)} {inventoryUnit}</span>
+          ) : null}
         </label>
       )}
     </div>
@@ -2035,7 +2050,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         : "",
       quantityMultiplier: basisChanged ? "" : String(item.mapping?.quantityMultiplier || 1),
       directQuantityMode: usesContentSource ? "content" : "inventory",
-      sourceQuantity: basisChanged ? "" : getDirectSourceInitialValue(item.mapping),
+      sourceQuantity: basisChanged || item.mapping?.sourceQuantity == null ? "" : plainConnectionQuantity(item.mapping.sourceQuantity),
       isActive: item.mapping?.isActive ?? true,
     });
   }
@@ -2073,7 +2088,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
     quantityMultiplier: string;
     directQuantityMode: DirectQuantityMode;
     sourceQuantity: string;
-  }) {
+  }, productConnection = false) {
     if (state.mappingType !== "direct") {
       return {
         quantityMultiplier: Number(state.quantityMultiplier),
@@ -2088,10 +2103,10 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         setError(pageText.recipeUsageLabel);
         return null;
       }
-      const quantityMultiplier = normalizeDirectQuantity(
-        sourceQuantity / packageContent.quantity
-      );
-      if (!Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
+      const quantityMultiplier = productConnection
+        ? productDirectQuantity(state, inventoryItem)
+        : normalizeDirectQuantity(sourceQuantity / packageContent.quantity);
+      if (quantityMultiplier === null || !Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
         setError(pageText.recipeUsageLabel);
         return null;
       }
@@ -2104,9 +2119,9 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       };
     }
 
-    const quantityMultiplier = Number(state.quantityMultiplier);
-    if (!Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
-      setError("quantityMultiplier must be greater than zero.");
+    const quantityMultiplier = productConnection ? productDirectQuantity(state, inventoryItem) : Number(state.quantityMultiplier);
+    if (quantityMultiplier === null || !Number.isFinite(quantityMultiplier) || quantityMultiplier <= 0) {
+      setError(pageText.recipeUsageLabel);
       return null;
     }
     return {
@@ -2151,11 +2166,14 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       [stock.package_content_quantity, stock.package_content_unit].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
     const c = menuConnectionText[lang];
     const before = kind === "keg" ? `${keg?.quantityPerPosUnit} ml`
-      : parent.sourceQuantity != null ? `${parent.sourceQuantity} ${parent.sourceUnit} · ${parent.quantityMultiplier} ${old.unit}`
-        : `${parent.quantityMultiplier} ${old.unit}`;
-    const after = kind === "direct" && unit !== next.unit && next.package_content_quantity
-      ? `${quantity} ${unit} · ${normalizeDirectQuantity(quantity / Number(next.package_content_quantity))} ${next.unit}`
-      : `${quantity} ${unit}`;
+      : parent.sourceQuantity != null ? `${parent.sourceQuantity} ${parent.sourceUnit} · ${formatDirectConnectionQuantity(parent.quantityMultiplier)} ${old.unit}`
+        : `${formatDirectConnectionQuantity(parent.quantityMultiplier)} ${old.unit}`;
+    const managed = kind === "direct"
+      ? directConnectionQuantity(quantity, unit, next.unit ?? "", next.package_content_quantity ?? null, next.package_content_unit ?? null)
+      : quantity;
+    if (managed === null) throw new Error(c.rejected);
+    const after = kind === "direct" && (unit !== next.unit || quantity !== managed)
+      ? `${quantity} ${unit} · ${formatDirectConnectionQuantity(managed)} ${next.unit}` : `${quantity} ${unit}`;
     return { change, confirmation: `${c.before} \n${label(old)} · ${before}\n\n${c.after}\n${label(next)} · ${after}\n\n${c.confirm}` };
   }
 
@@ -2195,7 +2213,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
       setError(pageText.directNeedsInventory);
       return;
     }
-    const directQuantityPayload = getDirectQuantityPayload(editor);
+    const directQuantityPayload = getDirectQuantityPayload(editor, true);
     if (!directQuantityPayload) return;
 
     setSaving(true);
@@ -2212,7 +2230,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
         const unit = directQuantityPayload.sourceUnit ?? inventoryById.get(inventoryId)?.unit;
         if (!unit) throw new Error(menuConnectionText[lang].rejected);
         const { change, confirmation } = existingConnection(item, "direct", inventoryId,
-          directQuantityPayload.sourceQuantity ?? directQuantityPayload.quantityMultiplier, unit);
+          directQuantityPayload.sourceQuantity ?? Number(editor.quantityMultiplier), unit);
         const result = await writeConnection(change, confirmation);
         if (!result) return;
         setEditor(null);
@@ -3774,6 +3792,7 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                         </p>
                       ) : (
                         <DirectQuantityControls
+                          productConnection
                           inventoryItem={inventoryById.get(
                             Number(editor.inventoryItemId)
                           )}
@@ -3825,7 +3844,8 @@ function PosDeductionMappings({ target }: { target?: CostTarget }) {
                         <button
                           type="submit"
                           className={styles.primaryButton}
-                          disabled={saving}
+                          disabled={saving || (editor.mappingType === "direct"
+                            && productDirectQuantity(editor, inventoryById.get(Number(editor.inventoryItemId))) === null)}
                         >
                           {saving ? pageText.savingButton : pageText.saveButton}
                         </button>

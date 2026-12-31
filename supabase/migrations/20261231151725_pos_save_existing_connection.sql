@@ -1,6 +1,15 @@
 -- A1-FIX-01: configure one existing product connection without touching stock or recipes.
 begin;
 
+do $$
+begin
+  if (select format_type(atttypid, atttypmod) from pg_attribute
+      where attrelid='public.pos_item_mappings'::regclass
+        and attname='quantity_multiplier' and not attisdropped) is distinct from 'numeric(12,4)' then
+    raise exception 'POS direct connections require the existing numeric(12,4) quantity_multiplier column';
+  end if;
+end $$;
+
 alter table public.pos_item_mappings add column connection_managed_unit text;
 alter table public.inventory_keg_tracking_mappings add column connection_package_quantity numeric;
 
@@ -31,12 +40,7 @@ begin
       end if;
     elsif old.target_type = 'product' and old.pos_product_id is not null and old.is_active
       and old.archived_at is null and old.mapping_type = 'direct'
-      and new.is_active and new.archived_at is null and new.mapping_type = 'direct'
-      and row(old.inventory_item_id, old.quantity_multiplier, old.source_quantity, old.source_unit,
-              old.source_package_content_quantity, old.source_package_content_unit, old.connection_managed_unit)
-        is distinct from
-          row(new.inventory_item_id, new.quantity_multiplier, new.source_quantity, new.source_unit,
-              new.source_package_content_quantity, new.source_package_content_unit, new.connection_managed_unit) then
+      and new.is_active and new.archived_at is null and new.mapping_type = 'direct' then
       raise exception 'POS_DEDUCTION_CONFLICT' using errcode = '40001';
     end if;
   end if;
@@ -50,7 +54,11 @@ begin
   return new;
 end $$;
 revoke all on function public.pos_guard_existing_connection_v1() from public, anon, authenticated, service_role;
-create trigger pos_guard_existing_direct before update on public.pos_item_mappings
+-- UPDATE OF detects an old save even if coercion makes the new basis identical.
+-- Catalog reconciliation touches only identity snapshots and timestamps.
+create trigger pos_guard_existing_direct before update of mapping_type, is_active, archived_at,
+  inventory_item_id, quantity_multiplier, source_quantity, source_unit, source_package_content_quantity,
+  source_package_content_unit, connection_managed_unit on public.pos_item_mappings
   for each row execute function public.pos_guard_existing_connection_v1();
 create trigger pos_guard_existing_keg before update or delete on public.inventory_keg_tracking_mappings
   for each row execute function public.pos_guard_existing_connection_v1();
@@ -82,6 +90,8 @@ declare
   v_unit text;
   v_quantity numeric;
   v_multiplier numeric;
+  v_numerator numeric;
+  v_divisor numeric;
   v_source numeric;
   v_source_unit text;
   v_pack numeric;
@@ -203,7 +213,8 @@ begin
         raise exception 'POS_CONNECTION_INVALID' using errcode = '22023';
       end if;
       if v_unit = lower(btrim(v_new.unit)) then
-        v_multiplier := v_quantity;
+        v_numerator := v_quantity;
+        v_divisor := 1;
       else
         v_pack := v_new.package_content_quantity;
         v_pack_unit := lower(btrim(v_new.package_content_unit));
@@ -213,10 +224,14 @@ begin
           raise exception 'POS_CONNECTION_INVALID' using errcode = '22023';
         end if;
         v_source := v_quantity * case when v_unit in ('l','kg') then 1000 else 1 end;
-        v_multiplier := (div(v_source*1000000,v_pack) +
-          case when mod(v_source*1000000,v_pack)*2 >= v_pack then 1 else 0 end) * 0.000001;
+        v_numerator := v_source;
+        v_divisor := v_pack;
       end if;
-      if v_multiplier <= 0 or v_multiplier > 9007199254740991 or v_source > 9007199254740991 then
+      -- Match the column before comparing or writing. Quotient/remainder keeps
+      -- the half-up decision exact even when numeric division would round a near tie.
+      v_multiplier := (div(v_numerator*10000,v_divisor) +
+        case when mod(v_numerator*10000,v_divisor)*2 >= v_divisor then 1 else 0 end) * 0.0001;
+      if v_multiplier <= 0 or v_multiplier > 99999999.9999 or v_source > 9007199254740991 then
         raise exception 'POS_CONNECTION_QUANTITY' using errcode = '22023';
       end if;
       v_changed := row(v_new.id,v_multiplier,v_source,v_source_unit,v_pack,v_pack_unit, v_new.unit)
@@ -227,8 +242,9 @@ begin
           source_quantity=v_source,source_unit=v_source_unit,source_package_content_quantity=v_pack,source_package_content_unit=v_pack_unit,
           connection_managed_unit=v_new.unit,mapping_version=mapping_version+1,updated_by=v_actor,updated_at=clock_timestamp()
           where id=v_parent.id returning * into v_parent;
-        if row(v_parent.quantity_multiplier,v_parent.source_quantity,v_parent.source_package_content_quantity)
-          is distinct from row(v_multiplier,v_source,v_pack) then
+        if row(v_parent.quantity_multiplier,v_parent.source_quantity,v_parent.source_unit,
+          v_parent.source_package_content_quantity,v_parent.source_package_content_unit,v_parent.connection_managed_unit)
+          is distinct from row(v_multiplier,v_source,v_source_unit,v_pack,v_pack_unit,v_new.unit) then
           raise exception 'POS_CONNECTION_QUANTITY' using errcode = '22023';
         end if;
       end if;

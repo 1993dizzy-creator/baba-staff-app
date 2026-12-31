@@ -1,11 +1,11 @@
 import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostCoreData } from "./menu-cost.ts";
 import { recipeQuantity } from "./recipe-quantity.ts";
+import { directConnectionQuantity } from "./menu-connection.ts";
 
 export const DEDUCTION_STATUSES = ["unlinked", "recipe", "direct", "keg", "combo", "option", "ignored", "manual", "review", "unknown"] as const;
 export type DeductionStatus = typeof DEDUCTION_STATUSES[number];
 const keyOf = (productId: number, optionId: string | null) => JSON.stringify([productId, optionId]);
 const positive = (value: number | null): value is number => value !== null && Number.isFinite(value) && value > 0;
-const sameQuantity = (a: number, b: number) => Math.abs(a - b) <= 0.0000005;
 const unitKey = (value: string) => value.normalize("NFC").trim().toLowerCase();
 const metricUnit = (metric: NonNullable<ReturnType<typeof metricOf>>) => metric.kind === "mass" ? "g" : "ml";
 
@@ -37,7 +37,7 @@ function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, 
   if (!item?.isActive || !item.unit || !positive(line.quantity)) return false;
   if (line.managedUnitSnapshot != null && line.managedUnitSnapshot !== managedUnitKey(item.unit)) return false;
   if (line.sourceQuantity == null && !line.sourceUnit && line.sourcePackageQuantity == null && !line.sourcePackageUnit) {
-    return !requirePackage || recipeQuantity(line.quantity) === line.quantity;
+    return recipeQuantity(line.quantity) === line.quantity;
   }
   if (!positive(line.sourceQuantity) || !line.sourceUnit) return false;
   if (requirePackage) {
@@ -45,13 +45,13 @@ function matchesUnits(line: DeductionLine, item: CostInventoryItem | undefined, 
     if (!pack || line.sourcePackageQuantity !== pack.quantity
       || !line.sourcePackageUnit || unitKey(line.sourcePackageUnit) !== pack.unit
       || unitKey(line.sourceUnit) !== pack.unit) return false;
-  } else if (line.sourcePackageQuantity != null || line.sourcePackageUnit != null) {
-    if (line.sourcePackageQuantity !== item.contentQuantity
+  } else {
+    if (!positive(line.sourcePackageQuantity ?? null) || !line.sourcePackageUnit
+      || line.sourcePackageQuantity !== item.contentQuantity
       || line.sourcePackageUnit?.trim().toLowerCase() !== item.contentUnit?.trim().toLowerCase()) return false;
   }
   if (requirePackage) return deductionRecipeQuantity(line.sourceQuantity, line.sourceUnit, item) === line.quantity;
-  const quantity = toManagedQuantity(line.sourceQuantity, line.sourceUnit, item);
-  return quantity !== null && sameQuantity(quantity, line.quantity);
+  return directConnectionQuantity(line.sourceQuantity, line.sourceUnit, item.unit, item.contentQuantity, item.contentUnit) === line.quantity;
 }
 
 function directLine(mapping?: DeductionMapping): DeductionLine[] {

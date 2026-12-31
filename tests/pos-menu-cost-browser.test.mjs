@@ -116,7 +116,7 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
             parent.sourceUnit = 'ml';
             parent.sourcePackageQuantity = body.newItem.pack;
             parent.sourcePackageUnit = 'ml';
-            parent.multiplier = Math.round(parent.sourceQuantity / body.newItem.pack * 1e6) / 1e6;
+            parent.multiplier = Math.round(parent.sourceQuantity / body.newItem.pack * 1e4) / 1e4;
           }
           result = window.connectionRequests[body.requestId] = { changed:true, version: parent.version };
         }
@@ -202,14 +202,14 @@ const search = async (page, t) => { const d = page.getByRole('dialog'); if (!awa
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
 
-test('A1-FIX-01 confirmed save, uncertain retry, stale re-read and draft preservation in KO and VI', async () => {
+test('A1-FIX-02 confirmed save, uncertain retry, stale re-read and draft preservation in KO and VI', async () => {
   const f = await fixture();
   const data = {
     ...DATA, connectionWrites: true,
     menus: [...DATA.menus, menu(11, 'W5', 'Long direct title / 긴 잔술 메뉴', 'Bar', 100000)],
     mappings: [...DATA.mappings.filter(({ productId }) => productId !== 1),
       mapping(1, 'manual', { id: 15, version: 1, active: true, codeSnapshot: 'L3' }),
-      mapping(11, 'direct', { id: 25, version: 1, active: true, codeSnapshot: 'W5', inventoryItemId: 1, multiplier: 0.071429,
+      mapping(11, 'direct', { id: 25, version: 1, active: true, codeSnapshot: 'W5', inventoryItemId: 1, multiplier: 0.0714,
         sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' }),
     ],
     kegs: [{ ...DATA.kegs[0], id: 9, updatedAt: '2026-12-31T10:00:00.123456+00:00' }],
@@ -224,7 +224,14 @@ test('A1-FIX-01 confirmed save, uncertain retry, stale re-read and draft preserv
         const amount = dialog.locator('input[inputmode=decimal]');
         const save = dialog.getByRole('button', { name: c.save, exact: true });
         assert.equal(await save.isDisabled(), true);
+        if (id === 11) {
+          assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.0714 Chai');
+          await amount.fill('0.0349');
+          assert.equal(await dialog.getByRole('checkbox', { name: c.confirm }).isDisabled(), true);
+          assert.equal(await save.isDisabled(), true);
+        }
         await amount.fill(quantity);
+        if (id === 11) assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.0643 Chai');
         await dialog.getByRole('checkbox', { name: c.confirm }).check();
         await page.evaluate(mode => { window.connectionMode = mode; }, id === 11 ? 'lost' : 'conflict');
         await save.click();
@@ -242,6 +249,7 @@ test('A1-FIX-01 confirmed save, uncertain retry, stale re-read and draft preserv
           await save.click();
         }
         await dialog.getByText(c.saved, { exact: true }).waitFor();
+        if (id === 11) assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.0643 Chai');
         await dialog.getByRole('button', { name: t.close, exact: true }).click();
         await dialog.waitFor({ state: 'detached' });
       }
@@ -259,6 +267,7 @@ test('A1-FIX-01 confirmed save, uncertain retry, stale re-read and draft preserv
     const advancedQuantity = advanced.locator('form input[type=number]').first();
     await advancedQuantity.fill('42');
     const form = advancedQuantity.locator('xpath=ancestor::form');
+    await form.getByText(/0\.0600 Chai/).waitFor();
     await advanced.evaluate(() => { window.confirmAnswer = false; });
     await form.getByRole('button', { name: '저장', exact: true }).click();
     assert.deepEqual(await advanced.evaluate(() => window.sent), []);
@@ -287,9 +296,9 @@ for (const width of [320, 390, 1280]) test(`A1 connection details and guarded dr
     mappings: [...DATA.mappings,
       mapping(11, 'direct', { inventoryItemId: 11, active: true, version: 2, codeSnapshot: 'N1' }),
       mapping(12, 'direct', { inventoryItemId: 11, active: true, version: 3, codeSnapshot: 'W5',
-        multiplier: 0.066667, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 750, sourcePackageUnit: 'ml' }),
+        multiplier: 0.0667, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 750, sourcePackageUnit: 'ml' }),
       mapping(13, 'direct', { inventoryItemId: 11, active: true, version: 3, codeSnapshot: 'S6',
-        multiplier: 0.071429, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' }),
+        multiplier: 0.0714, sourceQuantity: 50, sourceUnit: 'ml', sourcePackageQuantity: 700, sourcePackageUnit: 'ml' }),
     ],
     kegs: [{ ...DATA.kegs[0], quantity: 2700 }],
   };
@@ -346,7 +355,7 @@ for (const width of [320, 390, 1280]) test(`A1 connection details and guarded dr
       await amount.fill('50');
       assert.equal(await amount.inputValue(), '50');
       await amount.blur();
-      assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.071429 Chai');
+      assert.equal(await dialog.locator('[data-connection-quantity] dd').innerText(), '0.0714 Chai');
       await dialog.getByRole('checkbox', { name: c.confirm }).check();
       await amount.fill('45');
       assert.equal(await dialog.getByRole('checkbox', { name: c.confirm }).isChecked(), false);
@@ -670,7 +679,7 @@ for (const width of [320, 390, 1280]) {
         ...entry, children: [entry.children[0], { productId: 7, name: 'Soju / 소주', quantity: 1 }],
       } : entry);
       const data = { ...DATA, recipes: [pizza], menus: [...menus, menu(7, 'P3', 'Soju / 소주', 'Chai', 120000)],
-        mappings: [...DATA.mappings.map((entry) => entry.optionId === 'jack' ? { ...entry, multiplier: 0.064286 } : entry),
+        mappings: [...DATA.mappings.map((entry) => entry.optionId === 'jack' ? { ...entry, multiplier: 0.0643, sourcePackageQuantity: 700, sourcePackageUnit: 'ml' } : entry),
           mapping(7, 'direct', { inventoryItemId: 1 }), mapping(3, 'ignore', { optionId: 'jim' })] };
       for (const lang of ['ko', 'vi']) {
         const page = await open(f, { width, lang, data });
