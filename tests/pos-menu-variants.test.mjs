@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { costRecipeFixture, MIGRATION, post } from './helpers/cost-recipe-fixture.mjs';
+import { body, costRecipeFixture, MIGRATION, post } from './helpers/cost-recipe-fixture.mjs';
 import { load } from './helpers/extra-work-notification-fixture.mjs';
 import { startPushCluster } from './helpers/push-native-pg.mjs';
 import { applyPos, posCandidate, writerFixture } from './helpers/inventory-writer-integration-fixture.mjs';
 import { createMenuCosts } from '../lib/pos/menu-cost.ts';
+import { createMenuDeduction } from '../lib/pos/menu-deduction.ts';
 
 const stubs = new Map([['server-only', {}], ['@/lib/supabase/server', {}]]);
 const { evaluateInventoryDeductionPreview } = load('lib/sales/inventory-deduction-preview.ts', stubs);
@@ -127,6 +128,59 @@ test('strict set cost gives partial cost without inventing a quantity, identity,
   assert.deepEqual([duplicate.total, duplicate.known, duplicate.level], [null, 0, 'unavailable']);
 });
 
+test('strict catalog quantity follows source field priority and never substitutes for erroneous values or IDs', () => {
+  const pizza = product(4, 'A5');
+  const other = product(8, 'F5');
+  const rows = [
+    { Quantity: 2, QuantityByParent: 3, Amount: 9 }, { QuantityByParent: '1.25', Amount: 9 },
+    { Quantity: null, Amount: '3.125e0' }, { Amount: 0 }, { Quantity: -1 }, { Quantity: 'wrong', Amount: 1 },
+    {}, { Quantity: false }, { Quantity: '0x10' },
+  ].map(row => ({ Id: 'p4', Code: 'A5', ...row }));
+  rows.push({ Id: 'p4', Code: 'F5', Quantity: 1 }, { Code: 'A5', Quantity: 1 },
+    { Id: 'p4', Code: 'A5', Quantity: 1, InActive: true },
+    { Id: 'p4', InventoryItemID: 'p8', Code: 'A5', Quantity: 1 });
+  const parsed = readCostSetChildren({ raw_json: { Detail: { Children: rows } } }, [pizza, other]);
+  assert.deepEqual(parsed.map(row => row.quantity), [2, 1.25, 3.125, null, null, null, null, null, null, 1, 1, 1, 1]);
+  assert.deepEqual(parsed.slice(-4).map(row => row.productId), [null, null, null, null]);
+  assert.equal(parsed.at(-2).inactive, true);
+  assert.equal(readCostSetChildren(product(9, 'CB1', [child(4, 'A5')]), [pizza, { ...pizza, id: 44 }])[0].productId, null);
+});
+
+test('outer sets cannot inherit a normal state from mapped strict sets or invalid members', () => {
+  const component = { id: 1, code: 'A5', options: [], children: [] };
+  const parent = { id: 2, code: 'CB1', options: [], strictSet: true,
+    children: [{ productId: 1, name: 'Pizza', quantity: 1.25 }] };
+  const inventory = [{ id: 1, unit: 'kg', price: 1000, isActive: true }];
+  const mappings = [
+    { productId: 2, optionId: null, type: 'combo', rows: [] },
+    { productId: 1, optionId: null, type: 'direct', inventoryItemId: 1, multiplier: 2, rows: [] },
+  ];
+  const data = { menus: [component, parent], inventory, mappings, recipes: [], kegs: [], deductionLegacyCodes: [] };
+  assert.equal(createMenuDeduction(data).statusFor(parent), 'combo');
+  assert.equal(createMenuCosts(data).evaluate(parent.id).total, 2500);
+  for (const type of ['direct', 'recipe', 'ignore']) {
+    const nested = { ...component, strictSet: true, children: [{ productId: 2, name: 'Set', quantity: 1 }] };
+    const dto = { ...data, menus: [nested, parent], mappings: [
+      mappings[0], { ...mappings[1], type, rows: [{ inventoryItemId: 1, quantity: 2 }] },
+    ] };
+    assert.equal(createMenuDeduction(dto).target(nested, null).status, type === 'ignore' ? 'ignored' : type);
+    assert.equal(createMenuDeduction(dto).statusFor(parent), 'review');
+    assert.equal(createMenuCosts(dto).evaluate(parent.id).children[0].issue, 'nested');
+  }
+  const normalMember = parent.children[0];
+  const invalid = [[normalMember, normalMember], [{ ...normalMember, productId: null }],
+    [{ ...normalMember, inactive: true }], [{ ...normalMember, quantity: null }], [{ ...normalMember, productId: 2 }]];
+  for (const children of invalid) {
+    const setMenu = { ...parent, children };
+    const dto = { ...data, menus: [component, setMenu] };
+    assert.equal(createMenuDeduction(dto).statusFor(setMenu), 'review');
+    assert.equal(createMenuCosts(dto).evaluate(setMenu.id).total, null);
+  }
+  const options = { ...data, menus: [{ ...component, options: [{ id: 'choose' }] }, parent] };
+  assert.equal(createMenuDeduction(options).statusFor(parent), 'review');
+  assert.equal(createMenuCosts(options).evaluate(parent.id).children[0].issue, 'options');
+});
+
 test('source sets fail closed through the new HTTP API and the installed guard also protects old callers', async () => {
   const f = await costRecipeFixture();
   try {
@@ -156,6 +210,136 @@ test('source sets fail closed through the new HTTP API and the installed guard a
     assert.equal(option.http, 200, 'zero selling price does not prevent a recipe');
     assert.equal((await post(f.listRoute, { ...request, productId: 2, optionId: 'gone', requestId: randomUUID() })).http, 404);
     assert.equal((await f.admin.query("select count(*) from pos_cost_recipes where pos_product_id=3")).rows[0].count, 0);
+  } finally {
+    await f.cluster.stop();
+  }
+});
+
+test('cost recipe guards preserve legacy RPC contracts and history across POS set conversions', async () => {
+  const f = await costRecipeFixture();
+  const { admin } = f;
+  const oldRevision = '4122fa004a15bc0be5902f0c21c952ea9d68a583';
+  const oldSave = f.routeAt(oldRevision, 'app/api/admin/pos/menu-costs/route.ts');
+  const oldVerify = f.routeAt(oldRevision, 'app/api/admin/pos/menu-costs/[recipeId]/route.ts');
+  const request = (productId, optionId = null, expectedVersion = 0) => ({
+    productId, optionId, expectedVersion, requestId: randomUUID(), note: '', lines: [{ inventoryItemId: 2, quantity: 1000, unit: 'g' }],
+  });
+  const verify = (recipe, route = f.recipeRoute) => post(route, {
+    expectedVersion: recipe.version, confirmed: true, shownCost: 25000, shownPrices: [[2, 25000]],
+  }, { recipeId: String(recipe.id) });
+  const verifyRpc = (recipe, on) => f.rpc('pos_verify_cost_recipe_v1', {
+    p_recipe_id: recipe.id, p_expected_version: recipe.version, p_actor_user_id: 1,
+    p_lines: [{ inventoryItemId: 2, unitPrice: 25000, managedQuantity: 1 }],
+  }, on);
+  const setError = { http: 409, ok: false, code: 'COST_RECIPE_SET' };
+  const productToSet = (id) => admin.query(
+    "update pos_products set raw_json=raw_json || '{\"Children\":[{\"Id\":\"p4\",\"Quantity\":1}]}'::jsonb where id=$1", [id],
+  );
+  const recipeState = async () => (await admin.query(`
+    select (select jsonb_agg(to_jsonb(r) order by id) from pos_cost_recipes r) as recipes,
+      (select jsonb_agg(to_jsonb(v) order by id) from pos_cost_recipe_versions v) as versions,
+      (select jsonb_agg(to_jsonb(l) order by version_id, position) from pos_cost_recipe_lines l) as lines
+  `)).rows[0];
+  const rpcCatalog = async () => (await admin.query(`
+    select p.oid, p.proacl::text, p.prosecdef, p.proconfig, pg_get_functiondef(p.oid)
+    from pg_proc p where p.pronamespace='public'::regnamespace and p.proname in
+      ('pos_save_cost_recipe_v1','pos_confirm_no_ingredient_cost_v1','pos_verify_cost_recipe_v1') order by p.oid
+  `)).rows;
+  try {
+    await admin.query(MIGRATION);
+    const legacy = await post(oldSave, request(4));
+    assert.equal(legacy.http, 200, 'old app and old DB save normally');
+    await productToSet(4);
+    assert.deepEqual(await verify(legacy.recipe), setError, 'new app and old DB rejects a set during its read');
+    assert.equal((await verify(legacy.recipe, oldVerify)).status, 'verified', 'reproduce the old verification gap');
+
+    const baseRequest = request(1);
+    const initial = await post(f.listRoute, baseRequest);
+    assert.equal(initial.http, 200);
+    assert.equal((await verify(initial.recipe)).status, 'verified');
+    const draftRequest = { ...request(1, null, 1), note: 'new draft' };
+    const draft = await post(f.listRoute, draftRequest);
+    assert.equal(draft.http, 200);
+    const optionRequest = request(2, 'jack');
+    const option = await post(f.listRoute, optionRequest);
+    assert.equal(option.http, 200);
+    const noCostRequest = { ...request(2, 'ice'), reason: 'no extra ingredients', confirmed: true };
+    const noCost = await post(f.noCostRoute, noCostRequest);
+    assert.equal(noCost.status, 'verified');
+    const beforeRpc = await rpcCatalog();
+    await admin.query(readFileSync('supabase/migrations/20270101063045_pos_cost_set_parent_guard.sql', 'utf8'));
+    assert.deepEqual(await rpcCatalog(), beforeRpc);
+    await productToSet(1);
+    await productToSet(2);
+    const stable = await recipeState();
+
+    assert.deepEqual(await verify(draft.recipe), setError);
+    assert.deepEqual(await verify(option.recipe), setError);
+    assert.equal((await verify(draft.recipe, oldVerify)).http, 500, 'old API surfaces a safe DB rejection');
+    assert.equal((await verifyRpc(draft.recipe)).error?.message, 'COST_RECIPE_SET');
+    assert.equal((await verifyRpc(option.recipe)).error?.message, 'COST_RECIPE_SET');
+    assert.deepEqual(await post(f.listRoute, { ...request(1, null, 2), note: 'blocked version' }), setError);
+    assert.deepEqual(await post(f.listRoute, { ...request(2, 'jack', 1), note: 'blocked option version' }), setError);
+    assert.deepEqual(await post(f.listRoute, request(2, 'unused')), setError);
+    assert.equal((await post(oldSave, { ...request(1, null, 2), note: 'blocked legacy version' })).http, 500);
+    assert.deepEqual(await post(f.noCostRoute, { ...noCostRequest, expectedVersion: 1, requestId: randomUUID(), reason: 'changed' }), setError);
+    assert.deepEqual(await post(f.noCostRoute, { ...noCostRequest, optionId: null, requestId: randomUUID() }), setError);
+    const noCostDirect = await f.rpc('pos_confirm_no_ingredient_cost_v1', {
+      p_target_type: 'option', p_pos_product_id: 2, p_pos_option_id: 'ice', p_expected_version: 1,
+      p_request_id: randomUUID(), p_reason: 'blocked directly', p_actor_user_id: 1,
+    });
+    assert.equal(noCostDirect.error?.message, 'COST_RECIPE_SET');
+
+    assert.equal((await post(f.listRoute, draftRequest)).recipe.version, 2, 'saved request can be replayed');
+    assert.equal((await post(f.listRoute, { ...draftRequest, note: 'different content' })).http, 400);
+    assert.equal((await post(f.listRoute, { ...draftRequest, expectedVersion: 2, requestId: randomUUID() })).status, 'unchanged');
+    assert.equal((await post(f.noCostRoute, noCostRequest)).recipe.verifiedAt, noCost.recipe.verifiedAt);
+    assert.equal((await verify(legacy.recipe)).status, 'already_verified');
+    assert.equal((await verifyRpc(legacy.recipe)).data.status, 'already_verified');
+    const history = await body(await f.recipeRoute.GET(new Request('http://local'), { params: Promise.resolve({ recipeId: String(draft.recipe.id) }) }));
+    assert.deepEqual(history.versions.map(row => [row.version, Boolean(row.verifiedAt)]), [[2, false], [1, true]]);
+    assert.deepEqual(await recipeState(), stable, 'failed verification rolls back line price basis and preserves versions');
+
+    const anon = await f.cluster.connect('anon');
+    assert.equal((await verifyRpc(draft.recipe, anon)).error?.code, '42501');
+    assert.equal((await f.rpc('pos_cost_set_guard_ready_v1', {}, anon)).error?.code, '42501');
+    f.hooks.actor = { id: 6, role: 'manager' };
+    assert.equal((await verify(draft.recipe)).http, 403);
+    f.hooks.actor = { id: 1, role: 'owner' };
+
+    await admin.query(`
+      insert into pos_products(id,pos_item_id,item_code,item_name,raw_json)
+      values (30,'p30','J30','Concurrent draft','{}'),(31,'p31','J31','Non-set with option',
+        '{"AdditionCategories":[{"Additions":[{"Id":"o31","Name":"Option"}]}]}')
+    `);
+    const race = await post(f.listRoute, request(30));
+    assert.equal(race.http, 200);
+    f.hooks.beforeRpc = async (name) => { if (name === 'pos_verify_cost_recipe_v1') await productToSet(30); };
+    try {
+      assert.deepEqual(await verify(race.recipe), setError, 'source change after the HTTP read is still rejected');
+    } finally {
+      f.hooks.beforeRpc = null;
+    }
+    const normal = await post(f.listRoute, request(31, 'o31'));
+    assert.equal(normal.http, 200);
+    await admin.query('begin');
+    try {
+      await productToSet(31);
+      assert.deepEqual(await verify(normal.recipe), { http: 409, ok: false, code: 'COST_RECIPE_CONFLICT' });
+    } finally {
+      await admin.query('rollback');
+    }
+    const con = await f.cluster.connect();
+    await con.query('begin');
+    try {
+      assert.equal((await verifyRpc(normal.recipe, con)).data.status, 'verified');
+      await assert.rejects(admin.query('select id from pos_products where id=31 for update nowait'), { code: '55P03' });
+      await con.query('commit');
+    } finally {
+      await con.query('rollback');
+    }
+    await productToSet(31);
+    assert.equal((await verify(normal.recipe)).status, 'already_verified');
   } finally {
     await f.cluster.stop();
   }

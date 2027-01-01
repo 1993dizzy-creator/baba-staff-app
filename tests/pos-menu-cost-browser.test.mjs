@@ -223,11 +223,18 @@ for (const width of [320, 390, 1280]) test(`A2 option and set details in KO and 
       menu(10, 'J7', 'Món có tùy chọn / 옵션 메뉴', 'Kitchen', 270000, { options: [option('spicy', 'Cay / 매운맛', 0)] }),
       menu(11, 'CB4', 'Combo', 'Combo', 500000, {
         strictSet: true, children: [{ productId: 10, quantity: 1, name: 'Món có tùy chọn' }],
+      }),
+      menu(12, 'CB2', 'Inner set', 'Combo', 500000, {
+        strictSet: true, children: [{ productId: 5, quantity: 1, name: 'Pizza salami' }],
+      }),
+      menu(13, 'CB3', 'Outer set', 'Combo', 500000, {
+        strictSet: true, children: [{ productId: 12, quantity: 1.25, name: 'Inner set' }],
       }));
     const data = { ...DATA, menus, mappings: [
       ...DATA.mappings.filter(entry => entry.productId !== 3 || entry.optionId === null),
       ...menus.find(entry => entry.id === 3).options.map(({ id }) => mapping(3, 'recipe', { optionId: id, active: true })),
       mapping(8, 'recipe', { optionId: 'historical' }), mapping(11, 'combo'),
+      mapping(12, 'direct', { inventoryItemId: 3 }), mapping(13, 'combo'),
     ], inventory: [...DATA.inventory,
       item(8, 'Bombay Sapphire Gin', 'Bombay Sapphire Gin', 'Chai', 560000, { contentQuantity: 750, contentUnit: 'ml' }),
       item(9, 'Tonic water', 'Tonic water', 'Lon', null, { contentQuantity: 330, contentUnit: 'ml' }),
@@ -270,6 +277,21 @@ for (const width of [320, 390, 1280]) test(`A2 option and set details in KO and 
       await dialog.locator('[data-set-members] button').click();
       assert.match(await dialog.locator('[data-option-rows]').innerText(), /\+0₫/);
       await close();
+      const pickDeduction = async (value) => {
+        await page.locator('[data-filter]').click();
+        await page.locator('[data-deduction-filter]').selectOption(value);
+      };
+      await pickDeduction('combo');
+      assert.equal(await row(page, 13).count(), 0, 'nested set is not a normal connection');
+      await pickDeduction('review');
+      assert.equal(await row(page, 13).getAttribute('data-deduction-status'), 'review');
+      await row(page, 13).click();
+      assert.match(await dialog.locator('[data-set-members]').innerText(), /1\.25/);
+      assert.ok((await dialog.locator('[data-set-members]').innerText()).includes(v.setIssues.nested));
+      assert.equal(await dialog.locator('[data-set-members] button').count(), 0);
+      assert.equal(await dialog.locator('[data-total]').innerText(), v.unavailable);
+      await close();
+      await pickDeduction('all');
       await (await see(page, 3)).click();
       assert.equal(await dialog.locator('[data-add]').count(), 0);
       assert.match(await dialog.locator('[data-option-rows]').innerText(), /170,000₫[\s\S]*220,000₫/);
@@ -288,6 +310,9 @@ for (const width of [320, 390, 1280]) test(`A2 option and set details in KO and 
       assert.equal(await deductionCard.evaluate(el => el === el.parentElement.lastElementChild), true);
       await deductionCard.scrollIntoViewIfNeeded();
       await shot(page, `${prefix}-bar-deduction`);
+      await expandDeduction(dialog);
+      assert.ok(await deductionCard.getByText(v.hold, { exact: true }).isVisible());
+      assert.ok(await deductionCard.getByRole('button', { name: menuDeductionText[lang].saveConnection }).isDisabled());
       assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs/core']);
       assert.deepEqual((await page.evaluate(() => window.sent)).map(({ body }) => [body.productId, body.optionId]), [[8, 'whole'], [3, 'gin1']]);
       await close();

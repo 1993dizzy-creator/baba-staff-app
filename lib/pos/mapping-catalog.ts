@@ -135,10 +135,13 @@ export function readCostSetChildren(product: PosProductRow, products: PosProduct
   if (!Array.isArray(source)) return [];
   return source.map((entry) => {
     const child = asObject(entry);
-    const id = getString(child?.Id) || getString(child?.InventoryItemID);
+    const primaryId = getString(child?.Id);
+    const inventoryId = getString(child?.InventoryItemID);
+    const id = primaryId && inventoryId && primaryId !== inventoryId ? null : primaryId ?? inventoryId;
     const code = getString(child?.Code);
-    const rawQuantity = child?.Quantity ?? child?.QuantityByParent;
-    const quantity = typeof rawQuantity === "number" || typeof rawQuantity === "string" && /^\d+(?:\.\d+)?$/.test(rawQuantity.trim())
+    const rawQuantity = child?.Quantity ?? child?.QuantityByParent ?? child?.Amount;
+    const quantity = typeof rawQuantity === "number" || typeof rawQuantity === "string"
+      && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(rawQuantity.trim())
       ? Number(rawQuantity) : NaN;
     const matches = id === null ? [] : products.filter((candidate) => candidate.pos_item_id === id);
     const match = matches.length === 1 ? matches[0] : null;

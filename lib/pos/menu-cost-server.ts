@@ -246,3 +246,11 @@ export async function loadCostRecipeTarget(productId: number) {
     options: ids.filter((id, index) => ids.indexOf(id) === index && ids.lastIndexOf(id) === index),
   };
 }
+
+export async function canReplayCostSetRequest() {
+  const name = "pos_cost_set_guard_ready_v1";
+  const { data, error } = await supabaseServer.rpc(name, {});
+  if (isInventoryRpcMissing(error, name)) return false;
+  if (error) throw error;
+  return data === true;
+}

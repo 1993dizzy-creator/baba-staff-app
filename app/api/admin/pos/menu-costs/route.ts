@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, isUnitChoice, type CostRecipe } from "@/lib/pos/menu-cost";
-import { COST_VERIFY_ROLES, loadCostItems, loadMenuCostData, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
+import { canReplayCostSetRequest, COST_VERIFY_ROLES, loadCostItems, loadMenuCostData, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -53,9 +53,9 @@ export async function POST(req: Request) {
       loadCostItems(lines.map((line) => line.inventoryItemId)),
       loadCostRecipeTarget(productId),
     ]);
-    if (optionId !== null && !target?.options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
+    if (optionId !== null && !target?.isSet && !target?.options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
     if (!target) return fail("COST_RECIPE_INVALID", 400);
-    if (target.isSet) return fail("COST_RECIPE_SET", 409);
+    if (target.isSet && !(await canReplayCostSetRequest())) return fail("COST_RECIPE_SET", 409);
     const itemById = new Map(items.map((item) => [item.id, item]));
     if (lines.some((line) => !itemById.has(line.inventoryItemId))) return fail("COST_RECIPE_ITEM_NOT_FOUND", 400);
     // An unfinished recipe may be saved, a unit that this item cannot have may not.

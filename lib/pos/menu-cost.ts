@@ -301,8 +301,7 @@ export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
     return rows.length === 1 ? rows[0] : null;
   };
   const isSet = (productId: number) =>
-    Boolean(menuById.get(productId)?.strictSet)
-    || (mappingByKey.get(targetKey(productId, null)) ?? []).some((mapping) => mapping.type === "combo");
+    isCostSet(menuById.get(productId), mappingByKey.get(targetKey(productId, null)) ?? []);
 
   // The stock links say that something is used here, so "no ingredient cost" cannot be true.
   const namesIngredients = (productId: number, optionId: string | null) =>
@@ -347,15 +346,14 @@ export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
         const members = menu?.children ?? [];
         const children: MenuCost["children"] = members.map((child) => {
           const linked = child.productId === null ? undefined : menuById.get(child.productId);
+          const nested = linked !== undefined && isSet(linked.id);
           if (menu?.strictSet) {
-            const issue = child.inactive ? "inactive" : !linked ? "identity" : !positive(child.quantity) ? "quantity"
-              : isSet(linked.id) ? "nested" : members.filter((member) => member.productId === linked.id).length > 1 ? "duplicate"
-              : linked.options.length ? "options" : undefined;
+            const issue = costSetMemberIssue(child, members, linked, nested);
             if (issue) return { ...child, cost: null, issue };
           }
           return {
             ...child, cost: !linked || !positive(child.quantity) ? null
-              : isSet(linked.id) ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(linked.id),
+              : nested ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(linked.id),
           };
         });
         // Which option goes into the set is not known, so a menu made of its options leaves the set open.
@@ -452,4 +450,20 @@ export function menuStatus(costs: MenuCosts, menu: CostMenu): MenuStatus {
   if (statuses.includes("verified")) return statuses.every((status) => status === "verified") ? "verified" : "partly_verified";
   if (statuses.includes("draft")) return "draft";
   return cost.reason === "excluded" ? "excluded" : "none";
+}
+
+export function isCostSet(menu: CostMenu | undefined, mappings: DeductionMapping[]) {
+  return Boolean(menu?.strictSet)
+    || mappings.some((mapping) => mapping.type === "combo" && mapping.active !== false && !mapping.archived);
+}
+
+export function costSetMemberIssue(
+  child: CostSetChild, members: CostSetChild[], linked: CostMenu | undefined, nested: boolean,
+): MenuCost["children"][number]["issue"] {
+  if (child.inactive) return "inactive";
+  if (!linked) return "identity";
+  if (nested) return "nested";
+  if (!positive(child.quantity)) return "quantity";
+  if (members.filter((member) => member.productId === linked.id).length > 1) return "duplicate";
+  if (linked.options.length) return "options";
 }
