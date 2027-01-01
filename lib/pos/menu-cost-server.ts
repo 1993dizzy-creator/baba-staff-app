@@ -7,6 +7,7 @@ import {
   extractProductOptions,
   findProductForChild,
   getCatalogCode,
+  readCostSetChildren,
   type PosProductRow,
 } from "@/lib/pos/mapping-catalog";
 import { addStoreDays, calculateStoreBusinessDate } from "@/lib/store-settings/business-time-core";
@@ -93,12 +94,12 @@ export async function loadMenuCostData(now = new Date()): Promise<MenuCostData> 
 }
 
 export async function loadMenuCostCoreData(signal: AbortSignal): Promise<MenuCostCoreData | null> {
-  const { core, context } = await readMenuCostData(readCoreContext(signal), signal);
+  const { core, context } = await readMenuCostData(readCoreContext(signal), { signal, strictSets: true });
   return context ? core : null;
 }
 
 // Both consumers use the same DTO assembly and paginated catalog reads.
-async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, signal?: AbortSignal) {
+async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, { signal, strictSets }: { signal?: AbortSignal; strictSets?: boolean } = {}) {
   const [products, inventory, mappings, recipeRows, kegs, context] = await Promise.all([
     readAll<PosProductRow & { unit_price: number | string }>((from, to) => supabaseServer.from("pos_products")
       .select("id, pos_item_id, item_code, item_name, item_name_vi, category_name, unit_price, is_active, raw_json")
@@ -140,19 +141,23 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
   const core: MenuCostCoreData = {
     storage: context ? "ready" : "missing",
     ...(mappings.some((mapping) => Object.hasOwn(mapping, "connection_managed_unit")) ? { connectionWrites: true } : {}),
-    menus: products.map((product) => ({
-      id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
-      nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
-      options: extractProductOptions(product).filter((option) => option.optionType === "addition" && option.isActive)
-        .map((option) => ({
-          id: option.id, name: option.name, group: option.groupName, price: option.unitPrice,
-          ...(option.optionType === "addition" && !option.hasProviderId ? { identified: false as const } : {}),
-        })),
-      children: extractProductChildren(product).filter((child) => child.isActive).map((child) => {
-        const matches = findProductForChild(child, products);
-        return { productId: matches.length === 1 ? Number(matches[0].id) : null, name: child.name, quantity: child.quantity };
-      }),
-    })),
+    menus: products.map((product) => {
+      const strictChildren = strictSets ? readCostSetChildren(product, products) : null;
+      return {
+        id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
+        nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
+        options: extractProductOptions(product).filter((option) => option.optionType === "addition" && option.isActive)
+          .map((option) => ({
+            id: option.id, name: option.name, group: option.groupName, price: option.unitPrice,
+            ...(option.optionType === "addition" && !option.hasProviderId ? { identified: false as const } : {}),
+          })),
+        ...(strictChildren?.length ? { strictSet: true } : {}),
+        children: strictChildren ?? extractProductChildren(product).filter((child) => child.isActive).map((child) => {
+          const matches = findProductForChild(child, products);
+          return { productId: matches.length === 1 ? Number(matches[0].id) : null, name: child.name, quantity: child.quantity };
+        }),
+      };
+    }),
     inventory: inventory.map((item) => ({
       id: Number(item.id), name: item.item_name?.trim() || null, nameVi: item.item_name_vi?.trim() || null, code: item.code?.trim() || null,
       part: item.part, category: item.category ?? null, categoryVi: item.category_vi ?? null, unit: item.unit ?? "", price: nullableNumber(item.purchase_price),
@@ -227,14 +232,25 @@ export async function loadCostItems(ids: number[]): Promise<MenuCostData["invent
   }));
 }
 
-async function loadOptions(productId: number) {
+export async function loadCostRecipeTarget(productId: number) {
   const { data, error } = await supabaseServer.from("pos_products")
-    .select("id, pos_item_id, item_code, item_name, is_active, raw_json").eq("id", productId).maybeSingle();
+    .select("id, pos_item_id, item_code, item_name, is_active, raw_json")
+    .eq("id", productId).eq("source", "cukcuk").eq("is_active", true).maybeSingle();
   if (error) throw error;
-  return data ? extractProductOptions(data as unknown as PosProductRow) : [];
+  if (!data) return null;
+  const product = data as unknown as PosProductRow;
+  const ids = extractProductOptions(product).filter((option) =>
+    option.optionType === "addition" && option.isActive && option.hasProviderId).map((option) => option.id);
+  return {
+    isSet: readCostSetChildren(product, []).length > 0,
+    options: ids.filter((id, index) => ids.indexOf(id) === index && ids.lastIndexOf(id) === index),
+  };
 }
-export const optionExists = async (productId: number, optionId: string) =>
-  (await loadOptions(productId)).some((option) => option.id === optionId);
-// The options that the screen shows and that count for the state of the menu.
-export const loadActiveOptionIds = async (productId: number) =>
-  (await loadOptions(productId)).filter((option) => option.optionType === "addition" && option.isActive).map((option) => option.id);
+
+export async function canReplayCostSetRequest() {
+  const name = "pos_cost_set_guard_ready_v1";
+  const { data, error } = await supabaseServer.rpc(name, {});
+  if (isInventoryRpcMissing(error, name)) return false;
+  if (error) throw error;
+  return data === true;
+}

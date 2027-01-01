@@ -14,10 +14,10 @@ import {
 import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, NO_CATEGORY } from "@/lib/pos/ingredient-categories";
 import { classifyMenu, ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
 import { compareDeductionLine, deductionRecipeQuantity, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
-import { menuDeductionText, type MenuCostText } from "@/lib/text/menu-cost";
+import { menuDeductionText, menuVariantsText, type MenuCostText } from "@/lib/text/menu-cost";
 import styles from "./MenuCost.module.css";
 
-export type CostTarget = { productId: number; optionId: string | null };
+export type CostTarget = { productId: number; optionId: string | null; baseDetail?: boolean };
 type DraftLine = { inventoryItemId: number; quantity: string; unit: string };
 type Props = {
   target: CostTarget; data: MenuCostCoreData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi"; dataCurrent: boolean;
@@ -69,6 +69,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const snapshot = deduction.target(menu, target.optionId);
   const deductionStatus = dataCurrent ? deduction.statusFor(menu, target.optionId) : "unknown";
   const deductionText = menuDeductionText[lang];
+  const variant = menuVariantsText[lang];
+  const optionContainer = deduction.isOptionContainer(menu);
+  const optionOverview = !isSet && !option && !target.baseDetail && menu.options.length > 0;
+  const readOnlyOverview = isSet || optionOverview;
   const special = isSet || snapshot.kegLinks.length > 0 || snapshot.records.some((mapping) =>
     !mapping.archived && ["direct", "manual", "ignore", "combo"].includes(mapping.type));
   const initialSelection = (recipe: CostRecipe | null) => new Set(snapshot.mapping?.active !== false
@@ -91,7 +95,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const [category, setCategory] = useState("all");
   const [shown, setShown] = useState(PAGE);
   // Open at once where the first step is to add something; a menu with options may need nothing of its own.
-  const [adding, setAdding] = useState(() => !special && !stored?.lines.length && !(menu.options.length && !target.optionId));
+  const [adding, setAdding] = useState(() => !special && !stored?.lines.length && !optionOverview);
   const addedRef = useRef<number | null>(null);
   const [busy, setBusy] = useState<"save" | "verify" | "reload" | "deduction" | null>(null);
   const [message, setMessage] = useState<{ kind: "ok" | "error"; text: string; reload?: boolean } | null>(null);
@@ -139,7 +143,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const quantityOutOfRange = evaluated.lines.some((line) => selected.includes(line.inventoryItemId) && line.item?.isActive
     && line.managedQuantity !== null && deductionRecipeQuantity(line.quantity, line.unit, line.item) === null);
   const disabledDeduction = !dataCurrent ? deductionText.stale
-    : !canUseDeduction ? deductionText.advancedOnly
+    : !canUseDeduction ? (option || target.baseDetail ? variant.hold : deductionText.advancedOnly)
     : deductionStatus === "unknown" || staleDeduction ? deductionText.stale
     : !base || base.kind !== "recipe" || !base.lines.length || dirty || needsResave || superseded ? deductionText.notSaved
     : deductionRead === null ? deductionText.checkState
@@ -356,8 +360,19 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   };
 
   // The badge is about the recipe on this screen; the options below carry their own.
-  const optionRows = option || isSet ? [] : menuOptions(costs, menu);
+  const optionRows = optionOverview ? menuOptions(costs, menu) : [];
   const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : cost.status;
+  const recipeBadge = (value: typeof cost, badgeStatus: Parameters<typeof StatusBadge>[0]["status"] = value.status) => dataCurrent ? <StatusBadge status={badgeStatus} t={t} cost={value} />
+    : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>;
+  const registration = (registered: number, total: number) => <small>{variant.registered} {registered}/{total}</small>;
+  const openParent = () => leave(() => onOpen({ productId: menu.id, optionId: null }));
+  const childWarnings = cost.children.flatMap((child) => {
+    const linked = child.productId === null ? undefined : costs.menuById.get(child.productId);
+    const state = linked && deduction.statusFor(linked);
+    const label = linked?.code || child.code || child.name || "—";
+    return child.issue ? [`${label} · ${variant.setIssues[child.issue]}`]
+      : state && !["direct", "recipe", "ignored"].includes(state) ? [`${label} · ${deductionText.statuses[state]}`] : [];
+  });
 
   // Two items can share a name. Code, part, category, package or unit tell them apart; where even these are
   // the same, the other name and the price are added and it is said. The number of an item is never shown.
@@ -376,21 +391,21 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
       {/* That nothing is entered yet is said by the state and by the empty list. */}
       <header className={styles.dialogHeader}>
         <div>
-          {option ? <button type="button" className={styles.link} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null }))}>{t.backTo(title)}</button> : null}
           <h2>
-            {!option && menu.code ? (
+            {menu.code ? (
               <span className={`${styles.menuCode} ${styles.headerCode}`} data-category-color={classifyMenu(menu.code).category}
                 data-code-length={menu.code.length > 5 ? "long" : menu.code.length > 3 ? "medium" : undefined}>
                 <span>{menu.code}</span>
               </span>
             ) : null}
-            <span>{name}</span>
+            <span>{title}</span>
           </h2>
           <p className={styles.state}>
-            {dataCurrent ? <StatusBadge status={status} t={t} cost={cost} /> : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>}
-            {isSet ? null : <span>{option ? t.perOption : t.perUnit}</span>}
+            {isSet ? <span>{deductionText.statuses.combo} · {t.price} {won(menu.price)}</span>
+              : optionContainer ? <><span>{variant.optionRecipes}</span>{optionOverview && ["partly_verified", "verified"].includes(status) ? recipeBadge(cost, status) : null}</>
+                : <>{!option ? recipeBadge(cost, status) : null}<span>{option ? t.perOption : t.perUnit}</span></>}
           </p>
-          {cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
+          {!readOnlyOverview && cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
         </div>
         <button type="button" className={styles.closeButton} aria-label={t.close} title={t.close} onClick={() => leave(onClose)}>
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M4 4l12 12M16 4L4 16" /></svg>
@@ -399,20 +414,37 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
 
       <div className={styles.dialogBody}>
         {!dataCurrent ? <p className={styles.notice} role="status">{t.staleRead} <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={reload}>{t.reload}</button></p> : null}
+        {option || target.baseDetail ? (
+          <section className={styles.variantHeading}>
+            <button type="button" className={styles.link} onClick={openParent}>{t.backTo(title)}</button>
+            <h3>{option ? name : variant.base}</h3>
+            <div>{option ? <span>{optionContainer ? "" : "+"}{won(option.price)}</span> : <span>{t.perUnit}</span>}{recipeBadge(cost)}</div>
+            {option && !optionContainer ? <p className={styles.hint}>{variant.addOn}</p> : null}
+          </section>
+        ) : null}
         {isSet ? (
           <section>
-            <h3>{t.children}</h3><p className={styles.hint}>{t.setNotice}</p>
-            <ul className={styles.subList}>
+            <div className={styles.variantTitle}><h3>{t.children} · {cost.children.length}</h3>{registration(cost.children.filter((child) => child.cost?.recipe).length, cost.children.length)}</div>
+            <ul className={styles.variantList} data-set-members>
               {cost.children.map((child, index) => {
                 const linked = child.productId === null ? undefined : costs.menuById.get(child.productId);
-                return <li key={index}>
-                  <span>{linked?.code ? <span className={styles.code}>{linked.code}</span> : null} <strong>{linked ? menuTitle({ ...linked, name: child.name }, lang) : nameIn(child.name, lang)}</strong> × {amount(child.quantity)}{child.cost ? null : <small className={styles.issue}>{t.unknownChild}</small>}</span>
-                  {child.cost ? <><CostValue cost={child.cost} t={t} /><button type="button" className={styles.secondary} onClick={() => onOpen({ productId: child.productId!, optionId: null })}>{t.open}</button></> : null}
-                </li>;
+                const code = linked?.code ?? child.code;
+                const connection = linked && dataCurrent ? deduction.statusFor(linked) : "unknown";
+                const content = <>
+                  {code ? <span className={styles.menuCode} data-category-color={classifyMenu(code).category}><span>{code}</span></span> : null}
+                  <span className={styles.variantLabel}><strong>{linked ? menuTitle(linked, lang) : nameIn(child.name, lang) || t.unknownChild}</strong>
+                    <small>× {child.quantity === null ? "—" : child.quantity.toLocaleString("en-US", { maximumSignificantDigits: 21 })}</small>
+                    <small>{child.issue ? variant.setIssues[child.issue] : deductionText.statuses[connection]}</small></span>
+                  {child.cost ? recipeBadge(child.cost) : child.issue ? <span className={styles.issue}>{variant.review}</span> : null}
+                </>;
+                return <li key={index}>{linked && child.issue !== "nested" && linked.id !== menu.id
+                  ? <button type="button" className={styles.variantRow} onClick={() => leave(() => onOpen({ productId: linked.id, optionId: null }))}>{content}<span aria-hidden="true">›</span></button>
+                  : <div className={styles.variantRow}>{content}</div>}</li>;
               })}
             </ul>
+            {childWarnings.length ? <div className={styles.variantWarning}><strong>{variant.review}</strong><ul>{childWarnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul></div> : null}
           </section>
-        ) : (
+        ) : optionOverview ? null : (
           <section className={styles.ingredientsSection}>
             <div className={styles.sectionHead}>
               <h3>{t.ingredients.beforeCount}<strong>{lines.length}</strong>{t.ingredients.afterCount}</h3>
@@ -514,43 +546,39 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           </section>
         )}
 
-        {confirmed && confirmed.kind !== "recipe" ? (
-          <section className={styles.noCost} data-none="confirmed">
-            <h3>{t.kind[confirmed.kind]}</h3>
-            <p className={styles.hint}>{t.confirmedBy(confirmed.verifiedBy ?? "", at(confirmed.verifiedAt!))}<br />{t.reasonLine(confirmed.note ?? "")}<br />{t.reverify}</p>
-            {superseded ? null : <button type="button" className={styles.link} disabled={!dataCurrent || Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
-          </section>
-        ) : canBeNone ? (
-          <details className={styles.fold} data-none="open">
-            <summary>{noneText.title}</summary>
-            <p className={styles.hint}>{noneText.hint}</p>
-            {data.canVerify ? <>
-              <label className={styles.field}>{t.confirmReason}
-                <input value={reason} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setReason(event.target.value); setChecked(false); }} />
-              </label>
-              <label className={styles.check}><input type="checkbox" checked={checked} disabled={Boolean(busy)} onChange={(event) => setChecked(event.target.checked)} /> {noneText.check}</label>
-              <button type="button" className={styles.secondary} disabled={!dataCurrent || !checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
-            </> : <p className={styles.hint}>{t.verifierOnly}</p>}
-          </details>
-        ) : null}
-
-        {optionRows.length ? (
+        {optionOverview ? (
           <section>
-            <h3>{t.options} <b>{optionRows.length}</b></h3>
-            <ul className={styles.subList}>
+            {!optionContainer ? <>
+              <div className={styles.variantTitle}><h3>{variant.base}</h3></div>
+              <button type="button" className={styles.variantRow} aria-label={variant.base}
+                onClick={() => leave(() => onOpen({ productId: menu.id, optionId: null, baseDetail: true }))}>
+                <span className={styles.variantLabel}><strong>{title}</strong><small>{deductionText.statuses[dataCurrent ? snapshot.status : "unknown"]}</small></span>
+                {recipeBadge(cost)}<span aria-hidden="true">›</span>
+              </button>
+            </> : null}
+            <div className={styles.variantTitle}><h3>{optionContainer ? variant.optionRecipes : variant.options} · {optionRows.length}</h3>
+              {registration(optionRows.filter(({ cost }) => cost.recipe).length, optionRows.length)}</div>
+            <ul className={styles.variantList} data-option-rows>
               {optionRows.map((row) => (
-                <li key={row.option.id}>
-                  <span><strong>{nameIn(row.option.name, lang)}</strong><small>{row.option.price > 0 ? `+${won(row.option.price)} · ` : ""}{deductionText.statuses[dataCurrent ? deduction.statusFor(menu, row.option.id) : "unknown"]}</small></span>
-                  <CostValue cost={row.cost} t={t} />
-                  {dataCurrent ? <StatusBadge status={row.cost.status} t={t} cost={row.cost} /> : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>}
-                  <button type="button" className={styles.secondary} onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>{t.open}</button>
+                <li key={row.option.id}><button type="button" className={styles.variantRow} aria-label={`${t.open} ${nameIn(row.option.name, lang)}`}
+                  onClick={() => leave(() => onOpen({ productId: menu.id, optionId: row.option.id }))}>
+                  <span className={styles.variantLabel}><strong>{nameIn(row.option.name, lang)}</strong>
+                    <small>{optionContainer ? "" : "+"}{won(row.option.price)}</small>
+                    <small>{dataCurrent && deduction.target(menu, row.option.id).mapping?.type === "recipe" && deduction.target(menu, row.option.id).active.length === 0
+                      ? variant.emptyConnection : deductionText.statuses[dataCurrent ? deduction.statusFor(menu, row.option.id) : "unknown"]}</small>
+                    {dataCurrent && (row.cost.total !== null || row.cost.known > 0) ? <CostValue cost={row.cost} t={t} /> : null}</span>
+                  {recipeBadge(row.cost)}<span aria-hidden="true">›</span>
+                </button>
                 </li>
               ))}
             </ul>
+            {dataCurrent && (deductionStatus === "review" || deduction.hasStaleOptions(menu)) ? <div className={styles.variantWarning}>
+              <strong>{variant.review}</strong>{deduction.hasStaleOptions(menu) ? <p>{variant.historical}</p> : null}
+            </div> : null}
           </section>
         ) : null}
 
-        {!isSet && (verified || canVerify || (lines.length && !superseded && (verifiable || data.canVerify))) ? (
+        {!readOnlyOverview && (verified || canVerify || (lines.length && !superseded && (verifiable || data.canVerify))) ? (
           <section className={styles.noCost} data-verify>
             <h3>{t.verifySection}</h3>
             {verified ? <p className={styles.hint}>{t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}<br />{priceChanged ? <><strong data-price-changed>{t.priceChanged}</strong><br /></> : null}{t.reverify}</p>
@@ -562,7 +590,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
         ) : null}
 
         <details className={styles.fold} data-fold="cost">
-          <summary>{option ? t.costDetail : t.info} <CostValue cost={cost} t={t} caption={dirty ? t.savedBasis : optionRows.length ? t.baseCost : undefined} /></summary>
+          <summary>{option ? t.costDetail : t.info} {optionContainer && optionOverview ? <small>{cost.level === "by_option" ? t.level.by_option : variant.perOption}</small>
+            : <CostValue cost={cost} t={t} caption={dirty ? t.savedBasis : optionRows.length ? t.baseCost : undefined} />}</summary>
           {option ? null : (
             <dl className={styles.info} data-info>
               <div><dt>{t.posName}</dt><dd>{menu.name}</dd></div>
@@ -585,7 +614,27 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             </ul>
           ) : null}
         </details>
-        {!isSet && (own.length || sources.length) ? (
+        {!isSet && confirmed && confirmed.kind !== "recipe" ? (
+          <section className={styles.noCost} data-none="confirmed">
+            <h3>{t.kind[confirmed.kind]}</h3>
+            <p className={styles.hint}>{t.confirmedBy(confirmed.verifiedBy ?? "", at(confirmed.verifiedAt!))}<br />{t.reasonLine(confirmed.note ?? "")}<br />{t.reverify}</p>
+            {superseded ? null : <button type="button" className={styles.link} disabled={!dataCurrent || Boolean(busy)} onClick={revoke}>{t.revoke}</button>}
+          </section>
+        ) : canBeNone ? (
+          <details className={styles.fold} data-none="open">
+            <summary>{noneText.title}</summary>
+            <p className={styles.hint}>{noneText.hint}</p>
+            {data.canVerify ? <>
+              <label className={styles.field}>{t.confirmReason}
+                <input value={reason} maxLength={500} disabled={Boolean(busy)} onChange={(event) => { setReason(event.target.value); setChecked(false); }} />
+              </label>
+              <label className={styles.check}><input type="checkbox" checked={checked} disabled={Boolean(busy)} onChange={(event) => setChecked(event.target.checked)} /> {noneText.check}</label>
+              <button type="button" className={styles.secondary} disabled={!dataCurrent || !checked || !reason.trim() || Boolean(busy)} onClick={() => void confirmNone()}>{busy === "verify" ? t.verifying : t.confirm}</button>
+            </> : <p className={styles.hint}>{t.verifierOnly}</p>}
+          </details>
+        ) : null}
+
+        {!readOnlyOverview && (own.length || sources.length) ? (
           <details className={styles.fold} data-fold="copy">
             <summary>{t.copy}</summary>
             <label className={styles.field}>{t.copyPlaceholder}
@@ -597,7 +646,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
             </label>
           </details>
         ) : null}
-        {isSet || confirmed ? null : (
+        {isSet || confirmed || optionOverview ? null : (
           <details className={styles.fold} data-fold="note">
             <summary>{t.note} <small>{note}</small></summary>
             <input className={styles.noteInput} value={note} maxLength={500} disabled={Boolean(busy)} aria-label={t.note} onChange={(event) => { setNote(event.target.value); setChecked(false); }} />
@@ -626,9 +675,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           )
         ) : null}
 
-        <MenuDeductionSummary showCard={stored?.kind === "recipe"} snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
+        {isSet ? <p className={styles.hint}>{t.setNotice}</p> : null}
+        <MenuDeductionSummary showCard={dataCurrent && !readOnlyOverview && stored?.kind === "recipe" && stored.lines.length > 0} snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
           draft={draftDeduction}
-          ingredients={special ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
+          ingredients={special || readOnlyOverview ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
           recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
           nameOf={(_, item) => item ? itemName(item) : deductionText.itemMissing}
           text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)}
@@ -637,7 +687,17 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} />
       </div>
 
-      {isSet ? null : (
+      {readOnlyOverview ? (
+        <footer className={styles.dialogFooter}>
+          {message ? <p role={message.kind === "error" ? "alert" : "status"} className={message.kind === "error" ? styles.error : styles.notice}>{message.text}
+            {message.reload ? <> <button type="button" className={styles.link} onClick={reload}>{t.reload}</button></> : null}</p> : null}
+          <div className={`${styles.total} ${styles.variantTotal}`}><span>{isSet ? variant.setTotal : t.total}</span>
+            {optionContainer ? <strong data-total>{cost.level === "by_option" ? t.level.by_option : variant.perOption}</strong>
+              : cost.total === null ? <strong data-total>{cost.known > 0 ? `${variant.partial} ${won(cost.known)}` : variant.unavailable}</strong>
+              : <strong data-total>{won(cost.total)}</strong>}
+          </div>
+        </footer>
+      ) : (
         <footer className={styles.dialogFooter}>
           {message ? <p role={message.kind === "error" ? "alert" : "status"} className={message.kind === "error" ? styles.error : styles.notice}>{message.text}
             {message.reload ? <> <button type="button" className={styles.link} onClick={reload}>{t.reload}</button></> : null}</p> : null}

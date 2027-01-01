@@ -144,6 +144,25 @@ const vi: typeof ko = {
 export const menuCostText = { ko, vi };
 export type MenuCostText = typeof ko;
 
+export const menuVariantsText = {
+  ko: {
+    base: "기본 레시피", options: "옵션", optionRecipes: "옵션 레시피", perOption: "옵션별 산정",
+    registered: "등록", review: "연결 검토 필요", historical: "과거 옵션 ID 불일치",
+    emptyConnection: "연결 있음 · 재료 없음", addOn: "기본 메뉴에 추가되는 실제 사용량을 입력하세요.",
+    hold: "옵션 선택과 사용량의 차감 처리를 확인할 때까지 연결 저장 보류",
+    setTotal: "세트 재료 원가", unavailable: "산정 불가", partial: "부분 원가",
+    setIssues: { nested: "중첩 또는 순환 세트", duplicate: "중복 구성품", identity: "구성품 ID 또는 코드 불일치", quantity: "원천 수량 오류", inactive: "비활성 구성품", options: "구성품의 옵션 선택 불명확" },
+  },
+  vi: {
+    base: "Công thức món chính", options: "Tùy chọn", optionRecipes: "Công thức theo tùy chọn", perOption: "Tính theo tùy chọn",
+    registered: "Đã đăng ký", review: "Cần kiểm tra liên kết", historical: "ID tùy chọn cũ không khớp",
+    emptyConnection: "Đã liên kết · Chưa có nguyên liệu", addOn: "Nhập lượng nguyên liệu thực tế bổ sung cho món chính.",
+    hold: "Tạm dừng lưu liên kết cho đến khi xác minh cách trừ kho theo tùy chọn và số lượng",
+    setTotal: "Giá vốn nguyên liệu của set", unavailable: "Chưa tính được", partial: "Giá vốn một phần",
+    setIssues: { nested: "Set lồng nhau hoặc tham chiếu vòng", duplicate: "Món thành phần bị trùng", identity: "ID hoặc mã món không khớp", quantity: "Số lượng nguồn không hợp lệ", inactive: "Món thành phần đã ngừng bán", options: "Chưa xác định tùy chọn của món thành phần" },
+  },
+};
+
 export const menuDeductionText = {
   ko: {
     advanced: "고급 차감 관리", back: "메뉴 목록으로", allMappings: "전체 고급 관리",

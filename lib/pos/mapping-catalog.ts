@@ -127,6 +127,35 @@ export function extractProductChildren(product: PosProductRow) {
   });
 }
 
+// The recipe manager needs the uncorrected source shape to report invalid set rows.
+// The existing deduction Writer continues to use extractProductChildren.
+export function readCostSetChildren(product: PosProductRow, products: PosProductRow[]) {
+  const raw = asObject(product.raw_json);
+  const source = raw?.Children ?? asObject(raw?.Detail)?.Children;
+  if (!Array.isArray(source)) return [];
+  return source.map((entry) => {
+    const child = asObject(entry);
+    const primaryId = getString(child?.Id);
+    const inventoryId = getString(child?.InventoryItemID);
+    const id = primaryId && inventoryId && primaryId !== inventoryId ? null : primaryId ?? inventoryId;
+    const code = getString(child?.Code);
+    const rawQuantity = child?.Quantity ?? child?.QuantityByParent ?? child?.Amount;
+    const quantity = typeof rawQuantity === "number" || typeof rawQuantity === "string"
+      && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(rawQuantity.trim())
+      ? Number(rawQuantity) : NaN;
+    const matches = id === null ? [] : products.filter((candidate) => candidate.pos_item_id === id);
+    const match = matches.length === 1 ? matches[0] : null;
+    const inactive = child?.InActive === true || child?.Inactive === true || match?.is_active === false;
+    const productId = !inactive && match?.is_active === true && (!code || getCatalogCode(match.item_code) === code)
+      ? Number(match.id) : null;
+    return {
+      productId, code, name: getString(child?.Name) || match?.item_name || "",
+      quantity: Number.isFinite(quantity) && quantity > 0 ? quantity : null,
+      ...(inactive ? { inactive: true as const } : {}),
+    };
+  });
+}
+
 export function findProductForChild(
   child: PosProductChild,
   products: PosProductRow[]

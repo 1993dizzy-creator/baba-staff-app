@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, type CostRecipe } from "@/lib/pos/menu-cost";
-import { COST_VERIFY_ROLES, loadCostItems, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, loadCostItems, loadCostRecipeTarget, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -40,7 +40,11 @@ export async function POST(req: Request, context: Context) {
     if (recipe.version !== version) return fail("COST_RECIPE_CONFLICT", 409);
     // Someone (or this request before its answer was lost) verified it already: that record stands.
     if (recipe.verifiedAt) return NextResponse.json({ ok: true, status: "already_verified", recipe });
-    const items = await loadCostItems(recipe.lines.map((line) => line.inventoryItemId));
+    const [items, target] = await Promise.all([
+      loadCostItems(recipe.lines.map((line) => line.inventoryItemId)),
+      loadCostRecipeTarget(recipe.productId),
+    ]);
+    if (target?.isSet) return fail("COST_RECIPE_SET", 409);
     const { total, lines } = evaluateLines(recipe.lines, new Map(items.map((item) => [item.id, item])));
     if (total === null) return fail("COST_RECIPE_INCOMPLETE", 409);
     const shown = new Map(shownPrices.map((row) => (Array.isArray(row) ? [row[0], row[1]] : [null, null])));
@@ -52,7 +56,10 @@ export async function POST(req: Request, context: Context) {
       p_lines: lines.map((line) => ({ inventoryItemId: line.inventoryItemId, unitPrice: line.item?.price, managedQuantity: line.managedQuantity })),
     });
     if (error) {
-      if (getSupabaseErrorCode(error) === "42501") return fail("FORBIDDEN", 403);
+      const code = getSupabaseErrorCode(error);
+      if (code === "42501") return fail("FORBIDDEN", 403);
+      if (code === "P0001" && error.message === "COST_RECIPE_SET") return fail("COST_RECIPE_SET", 409);
+      if (code === "55P03") return fail("COST_RECIPE_CONFLICT", 409);
       throw error;
     }
     const result = data as { status: string; recipe: CostRecipe };

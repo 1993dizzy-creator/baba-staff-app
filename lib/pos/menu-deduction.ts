@@ -1,4 +1,4 @@
-import { metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostCoreData } from "./menu-cost.ts";
+import { costSetMemberIssue, isCostSet, metricOf, toManagedQuantity, type CostInventoryItem, type CostLineInput, type CostMenu, type DeductionLine, type DeductionMapping, type MenuCostCoreData } from "./menu-cost.ts";
 import { recipeQuantity } from "./recipe-quantity.ts";
 import { directConnectionQuantity } from "./menu-connection.ts";
 
@@ -119,19 +119,21 @@ export function createMenuDeduction(data: MenuCostCoreData) {
   function statusFor(menu: CostMenu, optionId: string | null = null): DeductionStatus {
     const base = target(menu, optionId);
     if (optionId !== null || base.status === "unknown") return base.status;
+    if (menu.strictSet && base.status !== "combo") return "review";
     if (staleOptions.has(menu.id)) return "review";
     const options = menu.options.map((option) => target(menu, option.id));
     if (base.status === "combo") {
-      const children = menu.children.map((child) => child.productId);
-      // Nested or option-dependent children require the existing catalog validation.
-      if (new Set(children).size !== children.length || children.some((id, index) => {
-        const child = id === null ? undefined : menus.get(id);
-        return !child || child.id === menu.id || !positive(menu.children[index].quantity) || child.options.length > 0
-          || !["direct", "recipe", "ignored"].includes(target(child, null).status);
+      if (menu.children.some((member) => {
+        const child = member.productId === null ? undefined : menus.get(member.productId);
+        if (!child) return true;
+        const connection = target(child, null);
+        return Boolean(costSetMemberIssue(member, menu.children, child, isCostSet(child, connection.records)))
+          || !["direct", "recipe", "ignored"].includes(connection.status);
       })) return "review";
     }
     if (!options.length) return base.status;
     if (base.status === "unlinked" && options.every((option) => option.status === "unlinked")) return "unlinked";
+    if (isOptionContainer(menu) && options.every((option) => option.status === "ignored")) return "review";
     if (base.status === "ignored" && options.every((option) => option.status === "ignored")) return "ignored";
     if (!["ignored", "direct", "recipe"].includes(base.status)
       || options.some((option) => !["ignored", "direct", "recipe"].includes(option.status))) return "review";
@@ -152,7 +154,11 @@ export function createMenuDeduction(data: MenuCostCoreData) {
     });
   }
 
-  return { target, statusFor, canSaveOption };
+  function isOptionContainer(menu: CostMenu) {
+    return menu.options.length > 0 && menu.price === 0 && target(menu, null).status === "ignored";
+  }
+
+  return { target, statusFor, canSaveOption, isOptionContainer, hasStaleOptions: (menu: CostMenu) => staleOptions.has(menu.id) };
 }
 
 export type MenuDeduction = ReturnType<typeof createMenuDeduction>;

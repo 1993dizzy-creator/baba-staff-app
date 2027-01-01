@@ -191,6 +191,30 @@ dl.deductionMeta { padding: 4px 0; border-top: 1px solid #d8dde5; }
 .subList li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 0; border-bottom: 1px solid #edf0f4; font-size: 13px; }
 .subList li > span:first-child { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
 .subList small { margin-left: 6px; color: #667085; font-size: 11px; }
+.variantHeading { border-bottom: 1px solid #d8dfe7; padding-bottom: 12px; }
+.variantHeading .link { min-height: 44px; padding-inline: 0; text-align: start; overflow-wrap: anywhere; }
+.variantHeading h3 { font-size: 18px; overflow-wrap: anywhere; }
+.variantHeading > div, .variantTitle { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.variantHeading > div > span:first-child, .variantTitle small, .variantLabel small { color: #59677a; }
+.variantTitle { margin: 12px 0 8px; }
+.variantTitle small { white-space: nowrap; }
+.variantList { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.variantRow { display: flex; align-items: center; gap: 8px; min-height: 56px; width: 100%; padding: 10px; border: 1px solid #d8dfe7; border-radius: 8px; background: #fff; color: inherit; text-align: start; }
+button.variantRow { cursor: pointer; }
+button.variantRow:hover, button.variantRow:focus-visible { background: #f4f8fb; }
+.variantRow > .menuCode { flex-shrink: 0; }
+.variantRow > :last-child { flex-shrink: 0; }
+.variantLabel { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.variantLabel small { display: block; margin-top: 3px; }
+.variantLabel .costValue { justify-content: flex-start; max-width: 100%; }
+.variantLabel .costValue small { white-space: normal; }
+.variantWarning { margin-top: 12px; padding: 12px; border-radius: 8px; background: #fff0d7; color: #80510e; font-size: 13px; overflow-wrap: anywhere; }
+.variantWarning ul { padding-inline-start: 18px; }
+.variantWarning p, .variantWarning ul { margin: 4px 0 0; }
+.variantList[data-set-members] { gap: 0; border: 1px solid #d8dfe7; border-radius: 8px; }
+.variantList[data-set-members] .variantRow { border: 0; border-radius: 0; min-height: 64px; }
+.variantList[data-set-members] li + li { border-top: 1px solid #d8dfe7; }
+.total.variantTotal { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .noCost { margin-top: 14px; padding: 2px 12px 12px; border: 1px solid #d8dde5; border-radius: 6px; background: #fafbfc; }
 .noCost h3 { margin-top: 10px; }
 /* What an ordinary entry does not need stays folded. */
