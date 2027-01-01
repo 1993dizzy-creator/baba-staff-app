@@ -10,7 +10,7 @@ pg.types.setTypeParser(1082, value => value); pg.types.setTypeParser(20, Number)
 export const MIGRATION = readFileSync('supabase/migrations/20261226160234_pos_cost_recipes.sql', 'utf8');
 // The columns this feature reads, with production types, plus the tables that must never change.
 const BASE = `
-  create table users(id bigint primary key, username text, name text, role text, is_active boolean not null);
+  create table users(id bigint primary key, username text, name text, role text, is_active boolean not null, app_login_enabled boolean default true);
   create table inventory(id bigint primary key, item_name text not null, item_name_vi text, code text, part text not null, unit text not null, quantity numeric not null default 5,
     purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true, category text, category_vi text);
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);

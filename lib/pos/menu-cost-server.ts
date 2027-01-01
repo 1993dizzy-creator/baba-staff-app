@@ -1,7 +1,7 @@
 import "server-only";
 
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
-import { isMenuDisplaySnapshotList } from "@/lib/pos/menu-display-classification";
+import { isMenuDisplaySnapshotList, reviewInvalidMenuDisplayIdentity } from "@/lib/pos/menu-display-classification";
 import type { CostRecipe, DeductionMapping, MenuCostCoreData, MenuCostData, SaleRow } from "@/lib/pos/menu-cost";
 import {
   extractProductChildren,
@@ -202,7 +202,7 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
     })),
     recipes: context?.recipes ?? [],
     ...(Array.isArray(context?.optionPreparations) ? { optionPreparations: context.optionPreparations } : {}),
-    ...(displayClassifications ? { displayClassifications } : {}),
+    ...(displayClassifications ? { displayClassifications: displayClassifications.map(reviewInvalidMenuDisplayIdentity) } : {}),
   };
   return { core, context };
 }

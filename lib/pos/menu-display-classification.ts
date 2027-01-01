@@ -26,7 +26,16 @@ export const MAX_MENU_DISPLAY_BATCH = 500;
 
 const object = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
-const nullableText = (value: unknown) => value === null || typeof value === "string" && value.length <= 256;
+const nullableText = (value: unknown) => value === null || typeof value === "string";
+// Match PostgreSQL char_length and the SQL identity predicate. Accept the exact
+// value only, with no edge whitespace, control characters or lone surrogates.
+const invalidIdentityCharacter = /[\u0000-\u001f\u007f-\u009f\ud800-\udfff]/u;
+const validIdentityText = (value: string | null) => typeof value === "string" && value.length > 0
+  && value.trim() === value && !invalidIdentityCharacter.test(value) && Array.from(value).length <= 256;
+
+function hasWritableIdentity(state: MenuDisplaySnapshot) {
+  return validIdentityText(state.branchId) && validIdentityText(state.posItemId) && validIdentityText(state.code);
+}
 
 export function isMenuDisplay(value: unknown, allowUnclassified = false): value is MenuDisplay {
   if (!object(value) || Object.keys(value).length !== 2 || typeof value.category !== "string") return false;
@@ -47,6 +56,16 @@ export function isMenuDisplaySnapshot(value: unknown): value is MenuDisplaySnaps
 export function isMenuDisplaySnapshotList(value: unknown): value is MenuDisplaySnapshot[] {
   return Array.isArray(value) && value.every(isMenuDisplaySnapshot)
     && new Set(value.map((row) => row.productId)).size === value.length;
+}
+
+export function isMenuDisplayWriteList(value: unknown): value is MenuDisplaySnapshot[] {
+  return isMenuDisplaySnapshotList(value) && value.every(hasWritableIdentity);
+}
+
+export function reviewInvalidMenuDisplayIdentity(state: MenuDisplaySnapshot): MenuDisplaySnapshot {
+  if (hasWritableIdentity(state)) return state;
+  const defaultDisplay = classifyMenu(state.code);
+  return { ...state, editable: false, status: "review", defaultDisplay, display: defaultDisplay };
 }
 
 export function isMenuDisplaySaveResult(value: unknown): value is MenuDisplaySaveResult {

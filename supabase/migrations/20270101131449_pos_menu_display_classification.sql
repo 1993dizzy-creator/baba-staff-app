@@ -25,12 +25,22 @@ as $$
   cross join lateral (select pos_menu_display.category_part(parsed.category) as part) allowed
 $$;
 
+-- Match the application's Unicode scalar count and edge whitespace predicate.
+create function pos_menu_display.valid_identity_text(p_value text) returns boolean
+language sql immutable set search_path = pg_catalog
+as $$
+  select coalesce(char_length(p_value) between 1 and 256
+    and p_value = btrim(p_value,
+      U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF')
+    and p_value collate "C" !~ U&'[\0001-\001F\007F-\009F]', false)
+$$;
+
 create table pos_menu_display.classifications (
   product_id bigint primary key references public.pos_products(id) on delete restrict,
   source text not null check (source = 'cukcuk'),
-  branch_id text not null check (btrim(branch_id) <> ''),
-  pos_item_id text not null check (btrim(pos_item_id) <> ''),
-  code text,
+  branch_id text not null check (pos_menu_display.valid_identity_text(branch_id)),
+  pos_item_id text not null check (pos_menu_display.valid_identity_text(pos_item_id)),
+  code text not null check (pos_menu_display.valid_identity_text(code)),
   part text,
   category text,
   revision integer not null check (revision > 0),
@@ -66,7 +76,9 @@ as $$
   with products as (
     select p.id, p.source, p.branch_id, p.pos_item_id, p.item_code,
       pos_menu_display.default_category(p.item_code) as default_display,
-      nullif(btrim(p.branch_id), '') is not null and nullif(btrim(p.pos_item_id), '') is not null
+      pos_menu_display.valid_identity_text(p.branch_id)
+        and pos_menu_display.valid_identity_text(p.pos_item_id)
+        and pos_menu_display.valid_identity_text(p.item_code)
         and not exists (select from public.pos_products other where other.id <> p.id
           and (other.source, other.branch_id, other.pos_item_id) = (p.source, p.branch_id, p.pos_item_id)) as editable
     from public.pos_products p
@@ -106,7 +118,7 @@ declare
   v_restored integer;
 begin
   select u.id into v_actor from public.users u where u.id = p_actor_id
-    and u.is_active and u.role in ('owner', 'master') for share nowait;
+    and u.is_active and u.app_login_enabled is true and u.role in ('owner', 'master') for share nowait;
   if not found then raise exception 'POS_DISPLAY_FORBIDDEN' using errcode = '42501'; end if;
   if p_request_id is null or p_change->'confirmed' is distinct from 'true'::jsonb
     or jsonb_typeof(p_change->'items') is distinct from 'array' or v_destination is null
@@ -117,6 +129,12 @@ begin
       or coalesce(i->>'productId','') !~ '^[1-9][0-9]{0,15}$'
       or jsonb_typeof(i->'revision') is distinct from 'number'
       or coalesce(i->>'revision','') !~ '^(0|[1-9][0-9]{0,9})$'
+      or jsonb_typeof(i->'branchId') is distinct from 'string'
+      or jsonb_typeof(i->'posItemId') is distinct from 'string'
+      or jsonb_typeof(i->'code') is distinct from 'string'
+      or not pos_menu_display.valid_identity_text(i->>'branchId')
+      or not pos_menu_display.valid_identity_text(i->>'posItemId')
+      or not pos_menu_display.valid_identity_text(i->>'code')
   ) then raise exception 'POS_DISPLAY_INVALID' using errcode = '22023'; end if;
   if v_destination <> 'null'::jsonb and (
     jsonb_typeof(v_destination) <> 'object'

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getSupabaseErrorCode, isMappingWriteConflict } from "@/lib/pos/mapping-admin";
 import {
-  isMenuDisplay, isMenuDisplaySaveResult, isMenuDisplaySnapshotList, MAX_MENU_DISPLAY_BATCH, MENU_DISPLAY_ROLES,
+  isMenuDisplay, isMenuDisplaySaveResult, isMenuDisplayWriteList, MAX_MENU_DISPLAY_BATCH, MENU_DISPLAY_ROLES,
 } from "@/lib/pos/menu-display-classification";
 import { supabaseServer } from "@/lib/supabase/server";
 
@@ -18,7 +18,7 @@ export async function POST(req: Request) {
   const body = await req.json().catch(() => null);
   if (!body || body.confirmed !== true || typeof body.requestId !== "string" || !UUID.test(body.requestId)
     || !Array.isArray(body.items) || body.items.length < 1 || body.items.length > MAX_MENU_DISPLAY_BATCH
-    || !isMenuDisplaySnapshotList(body.items) || (body.destination !== null && !isMenuDisplay(body.destination))) {
+    || !isMenuDisplayWriteList(body.items) || (body.destination !== null && !isMenuDisplay(body.destination))) {
     return fail("POS_DISPLAY_INVALID", 400);
   }
   const rpc = "pos_save_menu_display_classification_v1";

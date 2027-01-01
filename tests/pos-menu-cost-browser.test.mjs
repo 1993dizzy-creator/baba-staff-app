@@ -256,10 +256,13 @@ for (const width of [320, 390, 1280]) test(`B menu display move and restore in K
   try {
     const menus = [...DATA.menus, ...['B52', 'B54', 'B55', 'Một tên món rất dài không được tràn ngang ở màn hình nhỏ', 'Rượu absinthe 69', 'Rượu Tequila Shot']
       .map((name, i) => menu(71 + i, `W${i + 1}`, name, 'Shot', 60000))].map(menu => ({ ...menu, displayBranchId: 'synthetic' }));
+    const reviewCode = 'W' + '9'.repeat(256);
+    menus.push({ ...menu(77, reviewCode, '긴이름검토'.repeat(16), 'Shot', 1),
+      nameVi: 'Tên dài cần kiểm tra '.repeat(16), displayBranchId: 'synthetic' });
     const displayClassifications = menus.map(({ id, posItemId, code }) => {
       const display = classifyMenu(code);
       return { productId: id, source: 'cukcuk', branchId: 'synthetic', posItemId, code, revision: 0,
-        editable: true, defaultDisplay: display, display, status: 'default' };
+        editable: id !== 77, defaultDisplay: display, display, status: id === 77 ? 'review' : 'default' };
     });
     const data = { ...DATA, menus, displayClassifications, canManageDisplayClassifications: true };
     for (const lang of ['ko', 'vi']) {
@@ -274,12 +277,19 @@ for (const width of [320, 390, 1280]) test(`B menu display move and restore in K
       await mainGear.click();
       await dialog.locator('[data-display-part=bar]').click();
       await dialog.locator('[data-display-category=W]').click();
+      const review = dialog.locator('[data-display-menu="77"]');
+      const searchbox = dialog.getByRole('searchbox', { name: p.search });
+      await searchbox.fill(reviewCode);
+      await review.getByText(p.review, { exact: false }).waitFor();
+      assert.equal(await review.getByRole('checkbox').isDisabled(), true);
+      assert.equal(await dialog.getByRole('checkbox', { name: p.selectVisible }).isDisabled(), true);
+      assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await searchbox.clear();
       await w6.focus();
       await w6.press('Space');
       assert.equal(await dialog.getByRole('checkbox', { name: p.selectVisible }).evaluate(el => el.indeterminate), true);
       if (lang === 'vi' && width === 320) await shot(page, 'B-VI-320-select');
       if (lang === 'ko' && width === 390) await shot(page, 'B-KO-390-select');
-      const searchbox = dialog.getByRole('searchbox', { name: p.search });
       await searchbox.fill('B52');
       assert.equal(await dialog.locator('[data-display-menu="76"]').count(), 0);
       await dialog.getByText(p.hidden(1), { exact: true }).waitFor();

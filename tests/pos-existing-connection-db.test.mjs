@@ -68,7 +68,6 @@ test('A1-FIX-02 production precision, connection writes, independent PostgreSQL 
   const bPid = (await b.query('select pg_backend_pid() pid')).rows[0].pid;
   try {
     await admin.query(`
-      alter table users add app_login_enabled boolean not null default true;
       alter table pos_item_mappings add archived_by text, add archive_reason text, add pos_item_name text, add pos_unit_name text,
         add pos_product_name_snapshot text, add pos_option_name_snapshot text, add last_reconciled_at timestamptz;
       alter table pos_products add unit_name text, add is_sold boolean default true;
