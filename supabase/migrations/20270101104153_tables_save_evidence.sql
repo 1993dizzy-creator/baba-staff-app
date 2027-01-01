@@ -1,4 +1,4 @@
--- BABA-TABLE-ACCURACY-02-FIX-01 and FIX-02. NOT APPLIED: production apply needs separate approval.
+-- BABA-TABLE-ACCURACY-02-FIX-01 to FIX-03. NOT APPLIED: production apply needs separate approval.
 -- Apply right AFTER 20270101095953_tables_bill_evidence_v3 (it provides bill_evidence_version_v1) and BEFORE the app.
 --
 -- 1. Saving. confirm_v1 / observe_payments_v1 compare orders and receipt versions under their locks, but a
@@ -140,14 +140,14 @@ alter table table_operations_private.cleaning_events add column orders jsonb;
 create index payment_observations_day on table_operations_private.payment_observations(business_date);
 create index cleaning_events_day on table_operations_private.cleaning_events(business_date);
 
--- Items only of the latest bill's order and of orders not proven to have ended. Of one the POS finished only the ID:
--- another bill of it matters, its items do not. Merged orders keep merged_event_void_v1.
+-- Every paid bill of the table, also one whose order ended or was never collected (FIX-03): another bill of that order
+-- takes the payment back. Items only of the latest bill's order and of orders not proven to have ended; of the others
+-- just the order and bill IDs, so their items never matter. Merges keep merged_event_void_v1 as well.
 create function table_operations_private.note_orders_v1() returns trigger language plpgsql security definer set search_path='' as $$
 begin
  select coalesce(jsonb_object_agg(b.order_id,jsonb_build_object('receipt',b.receipt_id)||case when b.latest or b.state<>'ended' then
    jsonb_build_object('total',b.total,'content',table_operations_private.order_content_v1(new.scope,new.business_date,b.order_key)) else '{}'::jsonb end),'{}'::jsonb)
-  into new.orders from table_operations_private.table_bills_v1(new.scope,new.business_date,jsonb_build_array(jsonb_build_object('tableId',new.table_id,'receiptId',new.receipt_id))) b
-  where b.latest or b.state<>'ended' or b.status=4;
+  into new.orders from table_operations_private.table_bills_v1(new.scope,new.business_date,jsonb_build_array(jsonb_build_object('tableId',new.table_id,'receiptId',new.receipt_id))) b;
  return new;
 end $$;
 create trigger tables_auto_note_order before insert on table_operations_private.payment_observations
@@ -208,13 +208,16 @@ begin
 end $$;
 create trigger tables_other_bill_invalidation after insert or update or delete on public.pos_sales_receipts
  for each row execute function table_operations_private.invalidate_other_bill_v1();
+-- Only lines of a bill that counts (FIX-03), by the same rule as above; of a moved line each bill by itself. What changed
+-- on a canceled bill takes effect when the bill becomes active again, and that change of the bill ends the event.
 create function table_operations_private.invalidate_other_line_v1() returns trigger language plpgsql security definer set search_path='' as $$
 declare v_ids bigint[]:='{}'; r record;
 begin
  if tg_op='UPDATE' and table_operations_private.line_business_v1(to_jsonb(new)) is not distinct from table_operations_private.line_business_v1(to_jsonb(old)) then return null;end if;
  if tg_op<>'INSERT' then v_ids:=v_ids||old.receipt_id;end if;
  if tg_op<>'DELETE' then v_ids:=v_ids||new.receipt_id;end if;
- for r in select x.id,x.branch_id,x.business_date,x.raw_json->>'OrderId' order_id from public.pos_sales_receipts x where x.id=any(v_ids) and x.source='cukcuk' loop
+ for r in select x.id,x.branch_id,x.business_date,x.raw_json->>'OrderId' order_id from public.pos_sales_receipts x where x.id=any(v_ids) and x.source='cukcuk'
+  and x.is_canceled is not true and (x.payment_status is null or x.payment_status not in(4,5)) loop
   perform table_operations_private.invalidate_bill_v1(r.id,r.branch_id,r.business_date,r.order_id,true);end loop;
  return null;
 end $$;

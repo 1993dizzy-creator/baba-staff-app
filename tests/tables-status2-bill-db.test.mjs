@@ -563,6 +563,7 @@ test('native PostgreSQL: saves, timers and the collector with tables_save_eviden
     const collect = (lines = BASE, options) => commit(admin, lines, options);
     /** Two paid tables whose orders the POS still lists: both are decided by their bills. */
     const reset = async () => {
+      await writer.query('rollback'); await admin.query("update pos_open_orders_private.runs set status='failed' where status='collecting'"); // whatever a failed case left open
       await admin.query(`delete from table_operations_private.auto_invalidations; delete from table_operations_private.invalidations; delete from table_operations_private.payment_observations; delete from table_operations_private.cleaning_events;
         delete from pos_sales_receipt_lines; delete from pos_sales_receipts; delete from pos_open_orders_private.orders where order_id='first-order';
         insert into pos_sales_receipts(id,source,branch_id,business_date,payment_status,is_canceled,total_amount,final_amount,receive_amount,is_modified,ref_date,ref_no,raw_json)
@@ -675,9 +676,10 @@ test('native PostgreSQL: saves, timers and the collector with tables_save_eviden
     // FIX-02: two finished parties at one table. Both bills decide, only the later one (100) has the keys.
     const second = (lines = BASE, more = {}) => ({ orderId: 'first-order', orderNo: '3', status: 3, statusClass: 'unknown', orderDate: started, businessDate: day, totalAmount: (lines ?? BASE).reduce((sum, l) => sum + l.amount, 0), tableName: 'BAR4', lines, ...more });
     const again = (client, lines, more) => commit(client, BASE, { extra: [second(lines, more)] }), collectBoth = (lines, more) => again(admin, lines, more);
-    const resetBoth = async first => {
-      await reset(); await admin.query(`insert into pos_sales_receipts select (jsonb_populate_record(r,jsonb_build_object('id',102,'ref_no','102','ref_date',r.ref_date-interval '1 minute','raw_json',r.raw_json||'{"OrderId":"first-order"}'))).* from pos_sales_receipts r where id=100;
+    const earlierBill = () => admin.query(`insert into pos_sales_receipts select (jsonb_populate_record(r,jsonb_build_object('id',102,'ref_no','102','ref_date',r.ref_date-interval '1 minute','raw_json',r.raw_json||'{"OrderId":"first-order"}'))).* from pos_sales_receipts r where id=100;
         ${POS_LINE} values(3,102,'cukcuk','beer','beer',1,100000,100000,100000,0,false,'{"OrderDetailID":"beer"}')`);
+    const resetBoth = async first => {
+      await reset(); await earlierBill();
       if (first) await admin.query(`${first}; update pos_sales_receipts set is_modified=true where id=102`);
       await collectBoth(); assert.deepEqual([await tile(), await tile(other.MapObjectID)], ['paid', 'paid']);
     };
@@ -769,6 +771,63 @@ test('native PostgreSQL: saves, timers and the collector with tables_save_eviden
       await one('select public.tables_observe_payments_v1($1,$2,$3,$4,$5,$6) r', [scope, day, activation, JSON.stringify([{ tableId, receiptId: 100, autoKey: key.autoKey }]), ...args]);
       await one('select public.tables_cleaning_confirm_v1($1,$2,$3,1,$4,100,$5,$6,$7) r', [scope, day, tableId, randomUUID(), key.evidenceKey, ...args]);
       await collectBoth([posLine('wine')]); await collectBoth(); assert.deepEqual(await ended(), [1, 1]);
+    });
+
+    // FIX-03. A copy of a bill of this order: where it lies, whether it counts.
+    const billCopy = (id, from, { table = '17', canceled = false, status = canceled ? 5 : 3, branchId = branch, days = 0, orderId, minutes = 5 } = {}) => `insert into pos_sales_receipts select (jsonb_populate_record(r,jsonb_build_object('id',${id},'ref_no','${id}','branch_id','${branchId}','business_date',r.business_date+${days},'payment_status',${status},'is_canceled',${canceled},
+      'ref_date',r.ref_date-interval '${minutes} minutes','raw_json',r.raw_json||'{"TableName":"${table}"${orderId ? `,"OrderId":"${orderId}"` : ''}}'))).* from pos_sales_receipts r where id=${from}`;
+    const expired = async () => { await active(16 * 60); assert.deepEqual([await states(), await ended()], [['idle', 'idle'], [0, 0]]); };
+    const saveV1 = async () => { const view = (await one('select public.tables_auto_context_v2($1,$2,$3) r', [scope, day, activation])).r, args = [JSON.stringify(view.snapshot), JSON.stringify(view.receipts)];
+      await one('select public.tables_observe_payments_v1($1,$2,$3,$4,$5,$6) r', [scope, day, activation, JSON.stringify([tableId, other.MapObjectID].map(id => ({ tableId: id, receiptId: view.keys[id].receiptId, autoKey: view.keys[id].autoKey }))), ...args]);
+      await one('select public.tables_cleaning_confirm_v1($1,$2,$3,1,$4,100,$5,$6,$7) r', [scope, day, tableId, randomUUID(), view.keys[tableId].evidenceKey, ...args]); };
+    const saveV2 = async () => { assert.equal((await observe()).saved, 2); assert.equal((await confirm(await token())).saved, true); };
+    const finished = { status: 4, tableName: null, statusClass: 'paid_candidate' };
+    const endings = { 'never collected': [() => collect()], 'never collected, previous app': [() => collect(), saveV1], 'finished in the POS': [() => collectBoth(null, finished)],
+      'no longer listed, closed by its own bill': [async () => { await collectBoth(); await collectBoth(BASE, { closureReceiptId: 102 }); }, saveV2, () => collectBoth(BASE, { closureReceiptId: 102 })] };
+    for (const [name, [arrange, save = saveV2, again = arrange]] of Object.entries(endings)) await t.test(`FIX-03, earlier bill, its order ${name}: another bill of that order elsewhere ends timer and cleaning for good`, async () => {
+      for (const [how, restore] of Object.entries({ deleted: 'delete from pos_sales_receipts where id=103', canceled: 'update pos_sales_receipts set payment_status=5,is_canceled=true where id=103' })) {
+        await reset(); await earlierBill(); await arrange(); assert.deepEqual(await states(), ['paid', 'paid']); await save(); await expired();
+        // Not held and not compared: collected again, and an item of that old bill changed.
+        await again(); await admin.query('update pos_sales_receipt_lines set quantity=2 where id=3'); await admin.query('update pos_sales_receipt_lines set quantity=1 where id=3'); await expired();
+        // An order the POS finished names no table any more; with two bills the whole board waits, as before.
+        await admin.query(billCopy(103, 102)); assert.deepEqual([await states(), await ended()], [['unknown', name.startsWith('finished') ? 'unknown' : 'idle'], [1, 1]], how); assert.equal((await f.getDetail()).cleaning.enabled, false);
+        await admin.query(restore); assert.deepEqual([await states(), await ended()], [['paid', 'idle'], [1, 1]], how);
+        assert.deepEqual((await f.service.readCleaningState()).evidence.get(tableId).map(x => x.receiptId), [100]);
+        assert.equal((await observe()).saved, 1); for (const [seconds, expected] of [[14 * 60 + 59, 'paid'], [15 * 60, 'idle']]) { await active(seconds); assert.equal(await tile(), expected, `${how} ${seconds}`); }
+        await active(60); assert.equal(await tile(), 'paid'); assert.equal((await confirm(await token())).saved, true); assert.deepEqual([await tile(), await rows(), await ended()], ['idle', [2, 3], [1, 1]]); // cleaned anew
+      }
+    });
+    await t.test('FIX-03, earlier bill, its order never collected: another bill of it lands before the save or while it waits: no row', () =>
+      neverSaved('another bill', billCopy(103, 102), async () => { await reset(); await earlierBill(); await collect(); assert.equal(await tile(), 'paid'); }));
+
+    await t.test('FIX-03: items of a bill that no longer counts end nothing; those of one that does still end its table only', async () => {
+      const line = (id, receipt) => `${POS_LINE} values(${id},${receipt},'cukcuk','wine','wine',1,1,1,1,0,false,'{}')`, move = (id, to) => `update pos_sales_receipt_lines set receipt_id=${to} where id=${id}`;
+      const inactive = { 'canceled (5)': { canceled: true }, 'canceled (4)': { status: 4 }, 'marked canceled only': { canceled: true, status: 3 } };
+      for (const from of [100, 102]) for (const [name, state] of Object.entries(inactive)) {
+        await resetBoth(); await admin.query(`${billCopy(104, from, { ...state, table: 'BAR4' })}; ${line(904, 104)}`); await saveV2(); await expired();
+        for (const change of [line(905, 104), 'update pos_sales_receipt_lines set quantity=3 where receipt_id=104', "update pos_sales_receipt_lines set source='manual' where id=905", 'delete from pos_sales_receipt_lines where receipt_id=104']) { await admin.query(change); assert.deepEqual([await states(), await ended()], [['idle', 'idle'], [0, 0]], `${from} ${name}: ${change}`); }
+      }
+      // Lines moved between bills: each side counts by its own bill.
+      const start = async () => { await resetBoth(); await admin.query([billCopy(104, 102, { canceled: true, table: 'BAR4' }), billCopy(105, 102, { canceled: true, minutes: 6 }), billCopy(106, 102, { branchId: 'another-branch' }), billCopy(107, 102, { days: -1 }), billCopy(108, 102, { orderId: 'someone-else', table: 'takeaway' }),
+        line(903, 102), ...[104, 105, 106, 107, 108].map(id => line(id + 800, id)), 'update pos_sales_receipt_lines set is_excluded=true where id=903'].join(';')); await saveV2(); await expired(); };
+      await start(); for (const [id, to] of [[904, 105], [905, 104], [906, 105], [907, 104], [908, 105], [905, 108], [904, 107], [904, 106]]) { await admin.query(move(id, to)); assert.deepEqual([await states(), await ended()], [['idle', 'idle'], [0, 0]], `${id} to ${to}`); }
+      for (const [name, change, back] of [['from a canceled bill', move(904, 102), move(904, 104)], ['to a canceled bill', move(903, 104), move(903, 102)], ['from another branch', move(906, 102), move(906, 106)], ['to another day', move(903, 107), move(903, 102)], ['changed', 'update pos_sales_receipt_lines set quantity=9 where id=3', 'update pos_sales_receipt_lines set quantity=1 where id=3'],
+        ['added', line(909, 102), 'delete from pos_sales_receipt_lines where id=909']]) {
+        await start(); await admin.query(change); assert.deepEqual(await ended(), [1, 1], name); await admin.query(back); assert.deepEqual([await states(), await ended()], [['paid', 'idle'], [1, 1]], name);
+      }
+    });
+
+    await t.test('FIX-03: canceled, changed while canceled, then valid or issued again: the old timer and cleaning never return', async () => {
+      const cancel = 'update pos_sales_receipts set payment_status=5,is_canceled=true where id=102', items = ['update pos_sales_receipt_lines set quantity=2 where id=3', 'update pos_sales_receipt_lines set quantity=1 where id=3'];
+      for (const [name, steps] of Object.entries({ 'valid again': [cancel, ...items, 'update pos_sales_receipts set payment_status=3,is_canceled=false where id=102'],
+        'issued again as another bill': [cancel, ...items, `${billCopy(109, 102, { table: 'BAR4', minutes: 0 })}; ${POS_LINE} values(919,109,'cukcuk','beer','beer',1,100000,100000,100000,0,false,'{"OrderDetailID":"beer"}')`],
+        'in one transaction': [[cancel, ...items, 'update pos_sales_receipts set payment_status=3,is_canceled=false where id=102'].join(';')] })) {
+        await resetBoth(); await saveV2(); await expired(); for (const step of steps) await admin.query(step);
+        assert.deepEqual([await states(), await ended()], [['paid', 'idle'], [1, 1]], name); assert.equal((await observe()).saved, 1); assert.equal(await tile(), 'paid'); assert.equal((await f.getDetail()).cleaning.enabled, true);
+      }
+      // Two connections: an item changes while the cancellation is not committed yet.
+      await resetBoth(); await saveV2(); await expired(); await writer.query('begin'); await writer.query(cancel); const item = others[0].query(items[0]), waited = await waiting(others[0]); await writer.query('commit'); await item; assert.ok(waited); await admin.query(`${items[1]}; update pos_sales_receipts set payment_status=3,is_canceled=false where id=102`);
+      assert.deepEqual([await states(), await ended()], [['paid', 'idle'], [1, 1]]);
     });
 
     await t.test('previous app on the new database: v1 saves as before, and its timers end with a change too', async () => {
