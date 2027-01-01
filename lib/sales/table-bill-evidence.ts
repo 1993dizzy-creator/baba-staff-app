@@ -117,7 +117,7 @@ export function paidCoverOrder(order: CollectedOrder, orders: CollectedOrder[], 
  * that it ended. The bill's time is no proof of a departure or of received money. The board may show the payment;
  * a cleaning, a timer and an automatic return wait for the next collection. Ended (Status 4/5), closed, merged
  * and quarantined orders keep their own proofs. A missing or unreadable time is no proof either.
- * tables_save_evidence repeats this rule in the database.
+ * tables_save_evidence repeats this rule in the database, for every order of the table.
  */
 export function paidEndingPending(order: CollectedOrder, orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
   if (order.businessDate !== businessDate || order.status === 4 || order.status === 5 || order.quarantinedAt
@@ -127,6 +127,14 @@ export function paidEndingPending(order: CollectedOrder, orders: CollectedOrder[
 /** The paid bills such orders hold back. */
 export const pendingReceiptIds = (orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) => new Set(orders
   .filter(order => paidEndingPending(order, orders, receipts, businessDate)).map(order => billsOf(order, receipts).find(activeBill)!.receiptId));
+
+/** Every bill a table's state rests on: its latest one and the paid bill of each order placed on it. A payment is
+ * only as good as the weakest of them. tables_save_evidence finds the same bills itself and compares. */
+export function tableBillIds(orderIds: readonly string[], latest: number | undefined, receipts: BillReceipt[]) {
+  const orders = new Set(orderIds.map(id)), ids = new Set(latest === undefined ? [] : [latest]);
+  for (const receipt of receipts) if (orders.has(id(receipt.orderId)) && activeBill(receipt) && receipt.paymentStatus === ORDER_RECEIPT_PAID) ids.add(receipt.receiptId);
+  return [...ids].sort((a, b) => a - b);
+}
 
 /** Bills worth reading: normally none, so an ordinary board costs no extra read. */
 export function billReceiptIds(orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {

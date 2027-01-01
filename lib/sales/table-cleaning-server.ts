@@ -4,7 +4,7 @@ import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adap
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import type { CollectedOrder, OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
-import { paidItemTotal, pendingReceiptIds } from "./table-bill-evidence";
+import { paidItemTotal, pendingReceiptIds, tableBillIds } from "./table-bill-evidence";
 import { readVerifiedBills } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
@@ -22,7 +22,8 @@ type Context = { enabled: true; snapshot: { sync: OpenOrderSyncState | null; ord
   manualEnabled?: boolean; serverNow?: string; observations?: Record<string, PaymentObservation>; reviewTableIds?: string[];
   /** POS item total and discounts of every paid receipt, same snapshot as `receipts`. */
   billTotals: Record<string, unknown>;
-  /** 2: tables_save_evidence (20270101104153) guards every save and ends timers of changed orders. */
+  /** 3: tables_save_evidence (20270101104153) checks every bill of a table in each save and ends timers of changed
+   * orders. Any other value, also the never applied 2 that knew the latest bill only, is no such guard. */
   saveContract?: unknown;
   /** Board evidence, parsed by tableDisplayEvidence. Absent before 20261224161754. */
   display?: unknown };
@@ -100,16 +101,22 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
   const overview = structuredClone(base), display = tableDisplayEvidence(context);
   // Shown as paid, but the end of the order is not collected yet: no cleaning, timer or return rests on it.
   // Without the database's save contract no stored timer or cleaning is trusted either.
-  const pending = pendingReceiptIds(orders, receipts, day), guarded = context.saveContract === 2;
-  const waits = (tableId: string) => !guarded || pending.has(display.receipts[tableId]?.receiptId);
+  // One such order holds its table, whichever of the table's bills is the latest.
+  const pendingIds = pendingReceiptIds(orders, receipts, day), guarded = context.saveContract === 3;
+  const tableBills = new Map(base.tables.map(table => [table.id, tableBillIds(table.orders.map(order => order.id), (context.keys[table.id] ?? display.receipts[table.id])?.receiptId, receipts)]));
+  const pending = new Set([...tableBills].filter(([, ids]) => ids.some(id => pendingIds.has(id))).map(([tableId]) => tableId));
+  const waits = (tableId: string) => !guarded || pending.has(tableId);
   for (const table of overview.tables) if (cleaningFeatureEnabled() && context.manualEnabled !== false
     && table.state === "paid" && display.cleanedTableIds.includes(table.id) && display.receipts[table.id] && !waits(table.id)) { table.state = "idle"; delete table.merge; }
   if (activation && context.observations) applyPaymentObservations(overview, Object.fromEntries(Object.entries(display.observations).filter(([tableId]) => !waits(tableId))), display.receipts, display.reviewTableIds);
   if (overview.summary.paid !== null) overview.summary.paid = overview.tables.filter(t => t.state === "paid").length;
-  return { scope, day, context, base, overview, display, guarded, pending, evidence: new Map(bills.map(bill => [bill.receiptId, bill.evidence ?? null])) };
+  return { scope, day, context, base, overview, display, guarded, pending,
+    evidence: new Map([...tableBills].map(([tableId, ids]) => [tableId, bills.flatMap(bill => ids.includes(bill.receiptId) && bill.evidence ? [{ receiptId: bill.receiptId, evidence: bill.evidence }] : [])])) };
 }
-/** What the decision on this table's bill rested on beyond snapshot and receipts. null: no bill had to be read. */
-export const savedEvidence = (state: { evidence: ReadonlyMap<number, string | null> }, receiptId: number) => state.evidence.get(receiptId) ?? null;
+/** What the decision on this table rested on beyond snapshot and receipts: each of its bills that was read, once.
+ * Empty: none had to be. The database refuses the save unless it finds exactly these itself. */
+export type BillProof = { receiptId: number; evidence: string };
+export const savedEvidence = (state: { evidence: ReadonlyMap<string, BillProof[]> }, tableId: string) => state.evidence.get(tableId) ?? [];
 
 export async function decorateCleaningDetail(detail: TableDetail) {
   const state = await readCleaningState();
@@ -117,7 +124,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
   const table = state.overview.tables.find(t => t.id === detail.table.id)!;
   // Execution key only. Display evidence alone never enables the button or creates a token.
   const key = state.context.keys[table.id];
-  const enabled = state.guarded && cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && !state.pending.has(key.receiptId) && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
+  const enabled = state.guarded && cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && !state.pending.has(table.id) && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
   // A merge without a prior link that the DB gave no key (not proven for this table) needs review;
   // while a collection runs every key is withheld, so that alone is not a merge problem.
   const mergeReview = !detail.merges.every(mergeSettled)
@@ -138,7 +145,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
     timer: table.paymentObservation ? { enabled: true as const, firstVerifiedAt: table.paymentObservation.firstVerifiedAt,
       expiresAt: table.paymentObservation.expiresAt, expired: table.paymentObservation.expired } : detail.timer,
     cleaning: { enabled, reason: table.state === "occupied" ? "active_orders" as const : table.state === "unknown" ? "snapshot_unhealthy" as const
-      : !state.guarded ? "storage_not_approved" as const : key && state.pending.has(key.receiptId) ? "ending_pending" as const : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
+      : !state.guarded ? "storage_not_approved" as const : key && state.pending.has(table.id) ? "ending_pending" as const : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
       ...(enabled ? { token: { businessDate: state.day, ...key } } : {}) } };
 }
 
@@ -149,12 +156,12 @@ export async function confirmTableCleaning(tableId: string, actorId: number, req
   if (!state) throw cleaningError("CLEANING_DISABLED", "feature");
   if (!state.guarded) throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc");
   const table = state.base.tables.find(t => t.id === tableId), key = state.context.keys[tableId];
-  if (state.day !== request.businessDate || table?.state !== "paid" || !key || key.receiptId !== request.receiptId || key.evidenceKey !== request.evidenceKey || state.pending.has(key.receiptId)) throw cleaningError("CLEANING_STALE", "evidence");
+  if (state.day !== request.businessDate || table?.state !== "paid" || !key || key.receiptId !== request.receiptId || key.evidenceKey !== request.evidenceKey || state.pending.has(tableId)) throw cleaningError("CLEANING_STALE", "evidence");
   let result;
-  // v2 compares the bill again under the locks of the write. Without it nothing is saved; v1 is never used instead.
+  // v2 compares the table's bills again under the locks of the write. Without it nothing is saved; v1 is never used instead.
   try { result = await supabaseServer.rpc("tables_cleaning_confirm_v2", { p_scope: state.scope, p_day: state.day,
     p_table: tableId, p_actor: actorId, p_request: request.requestId, p_receipt: key.receiptId, p_key: key.evidenceKey,
-    p_snapshot: state.context.snapshot, p_receipts: state.context.receipts, p_evidence: savedEvidence(state, key.receiptId) }).abortSignal(AbortSignal.timeout(15_000));
+    p_snapshot: state.context.snapshot, p_receipts: state.context.receipts, p_evidence: savedEvidence(state, tableId) }).abortSignal(AbortSignal.timeout(15_000));
   } catch { throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc"); }
   if (result.error) throw cleaningError(tablesStaleRefusal(result.error) ? "CLEANING_STALE" : "CLEANING_UNAVAILABLE", "confirm_rpc");
   if (result.data?.saved !== true) throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc");

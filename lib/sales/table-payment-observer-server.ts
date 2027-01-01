@@ -24,9 +24,9 @@ export async function observeVerifiedPayments() {
   try {
     const state = await readCleaningState(new Date(), 2_000, undefined, undefined, true);
     if (!state?.context.observations || !state.guarded || state.base.snapshotStatus !== "ok") return;
-    const tables = state.base.tables.filter(t => t.state === "paid" && state.context.keys[t.id]?.autoKey && !state.pending.has(state.context.keys[t.id].receiptId))
+    const tables = state.base.tables.filter(t => t.state === "paid" && state.context.keys[t.id]?.autoKey && !state.pending.has(t.id))
       .map(t => ({ tableId: t.id, receiptId: state.context.keys[t.id].receiptId, autoKey: state.context.keys[t.id].autoKey,
-        evidence: savedEvidence(state, state.context.keys[t.id].receiptId) }));
+        evidence: savedEvidence(state, t.id) }));
     if (!tables.length) return;
     // Repeated runs re-send already observed tables; the RPC would lock, revalidate and save 0.
     // One new or unproven candidate still sends the whole unchanged batch.

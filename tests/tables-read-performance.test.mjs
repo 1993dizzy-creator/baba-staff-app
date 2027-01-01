@@ -61,7 +61,7 @@ function runtime(before=false,options={}){
       else if(name==='pos_open_orders_read')result.data={orders:data.orders,sync:{...data.sync,businessDate:args.p_business_date}};
       else if(['tables_auto_context_v1','tables_cleaning_context_v1'].includes(name))result.data=data.context;
       else assert.fail('unexpected RPC '+name);
-      if(requested!==name&&result.data?.enabled)result={...result,data:{...result.data,saveContract:2,billTotals:Object.fromEntries(result.data.receipts.filter(r=>r.payment_status===3&&!r.is_canceled).map(r=>[r.id,{itemTotal:null,discounts:[null,null,null]}]))}};
+      if(requested!==name&&result.data?.enabled)result={...result,data:{...result.data,saveContract:3,billTotals:Object.fromEntries(result.data.receipts.filter(r=>r.payment_status===3&&!r.is_canceled).map(r=>[r.id,{itemTotal:null,discounts:[null,null,null]}]))}};
       const resultWithTrace=record(name,args,result,signal);
       if(options.afterRpc)options.afterRpc(name,counts[name],data);
       return resultWithTrace;

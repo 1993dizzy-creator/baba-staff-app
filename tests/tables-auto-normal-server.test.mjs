@@ -56,7 +56,7 @@ test('observer rejects full-policy unknown/merge conflict and catches DB failure
  let called=0,logs=0;const oldLog=console.error;console.error=()=>logs++;
  try{
   const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key'},
-   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??null,readCleaningState:async()=>{throw Error('private secret must not escape');}},
+   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>{throw Error('private secret must not escape');}},
    '@/lib/supabase/server':{supabaseServer:{rpc(){called++;}}}});
   await worker.observeVerifiedPayments();assert.equal(called,0);assert.equal(logs,1);
  }finally{console.error=oldLog;if(saved===undefined)delete process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;else process.env.BABA_TABLE_AUTO_NORMAL_ENABLED=saved;}
@@ -95,7 +95,7 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
  const saved=process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';
  const a='00000000-0000-4000-8000-00000000000a',b='00000000-0000-4000-8000-00000000000b',serverNow='2026-12-17T12:00:00.123456+00:00';
  const ok=(receiptId,start='2026-12-17T11:50:00.654321+00:00',end='2026-12-17T12:20:00.654321+00:00',expired=false)=>({receiptId,firstVerifiedAt:start,expiresAt:end,expired});
- const state=(observations,now=serverNow)=>({scope:'s',day:'2026-12-17',guarded:true,pending:new Set(),evidence:new Map([[1,'hash']]),base:{snapshotStatus:'ok',tables:[{id:a,state:'paid'},{id:b,state:'paid'},{id:'c',state:'idle'}]},
+ const state=(observations,now=serverNow)=>({scope:'s',day:'2026-12-17',guarded:true,pending:new Set(),evidence:new Map([[a,[{receiptId:1,evidence:'hash'}]]]),base:{snapshotStatus:'ok',tables:[{id:a,state:'paid'},{id:b,state:'paid'},{id:'c',state:'idle'}]},
   context:{serverNow:now,snapshot:{},receipts:[],observations,keys:{[a]:{receiptId:1,autoKey:'ka'},[b]:{receiptId:2,autoKey:'kb'},c:{receiptId:3,autoKey:'kc'}}}});
  const cases={
   allStored:[{[a]:ok(1),[b]:ok(2)},false],
@@ -117,14 +117,14 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
   for(const [name,[observations,expectCall]] of Object.entries(cases)){
    const calls=[];
    const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key',observationWindow:autoNormal.observationWindow},
-    './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??null,readCleaningState:async()=>state(observations)},
+    './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>state(observations)},
     '@/lib/supabase/server':{supabaseServer:{rpc(n,args){calls.push(args);return {abortSignal:async()=>({data:{saved:0},error:null})};}}}});
    await worker.observeVerifiedPayments();
    assert.equal(calls.length,expectCall?1:0,name);
-   if(expectCall)assert.deepEqual(calls[0].p_tables,[{tableId:a,receiptId:1,autoKey:'ka',evidence:'hash'},{tableId:b,receiptId:2,autoKey:'kb',evidence:null}],name);
+   if(expectCall)assert.deepEqual(calls[0].p_tables,[{tableId:a,receiptId:1,autoKey:'ka',evidence:[{receiptId:1,evidence:'hash'}]},{tableId:b,receiptId:2,autoKey:'kb',evidence:[]}],name);
   }
   const calls=[];const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key'},
-   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??null,readCleaningState:async()=>state({[a]:ok(1),[b]:ok(2)},null)},
+   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>state({[a]:ok(1),[b]:ok(2)},null)},
    '@/lib/supabase/server':{supabaseServer:{rpc(n,args){calls.push(args);return {abortSignal:async()=>({data:{saved:0},error:null})};}}}});
   await worker.observeVerifiedPayments();assert.equal(calls.length,1,'missing serverNow');
  }finally{if(saved===undefined)delete process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;else process.env.BABA_TABLE_AUTO_NORMAL_ENABLED=saved;}

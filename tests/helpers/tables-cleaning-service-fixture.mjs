@@ -24,7 +24,9 @@ const migration=name=>readFileSync(new URL('../../supabase/migrations/'+name,imp
 export const SAVE_EVIDENCE=migration('20270101104153_tables_save_evidence.sql');
 const fn=(text,name)=>{const at=text.search(new RegExp(`create (or replace )?function ${name.replace('.','\\.')}\\(`));return text.slice(at,text.indexOf('$$;',text.indexOf('$$',at)+2)+3);};
 export const EVIDENCE_VERSION=fn(migration('20270101095953_tables_bill_evidence_v3.sql'),'table_operations_private.bill_evidence_version_v1');
-const MANUAL_SAVE=['table_operations_private.paid_order_state_v1','table_operations_private.save_refused_v1','table_operations_private.confirm_v2','public.tables_cleaning_context_v2','public.tables_cleaning_confirm_v2'].map(name=>fn(SAVE_EVIDENCE,name)).join('\n');
+const MANUAL_SAVE=['table_operations_private.table_bills_v1','table_operations_private.save_refused_v1','table_operations_private.valid_proofs_v1','table_operations_private.confirm_v2','public.tables_cleaning_context_v2','public.tables_cleaning_confirm_v2'].map(name=>fn(SAVE_EVIDENCE,name)).join('\n');
+/** The collector's own split of a composite table name, for an era without it. */
+const TOKENS=fn(migration('20261125123044_pos_open_orders_merge_links.sql'),'pos_open_orders_private.merge_table_tokens_v1').replace('create function','create or replace function');
 export const BILL_COLUMNS=`alter table pos_sales_receipts add column if not exists receive_amount numeric, add column if not exists is_modified boolean;
  alter table pos_sales_receipt_lines add column if not exists item_id text, add column if not exists unit_price numeric, add column if not exists amount numeric,
   add column if not exists discount_amount numeric, add column if not exists raw_json jsonb, add column if not exists is_excluded boolean not null default false;`;
@@ -37,7 +39,7 @@ export async function cleaningServiceFixture({auto=false,totals=true,save=totals
  let activation=null;
  if(auto){await db.exec(AUTO_NORMAL);for(const m of chain)await db.exec(m);if(staleNoRetry)await db.exec(STALE_NO_RETRY);for(const m of after)await db.exec(m);activation=await enableAuto(db);}
  if(totals)await db.exec(auto||LATEST?CONTEXT_TOTALS:MANUAL_TOTALS);
- if(save)await db.exec(ORDER_COLUMNS+EVIDENCE_VERSION+(!(auto||LATEST)?MANUAL_SAVE:staleNoRetry?SAVE_EVIDENCE:SAVE_EVIDENCE.replace(/do \$\$ declare f record;[\s\S]*?end \$\$;/,'')));
+ if(save)await db.exec(ORDER_COLUMNS+TOKENS+EVIDENCE_VERSION+(!(auto||LATEST)?MANUAL_SAVE:staleNoRetry?SAVE_EVIDENCE:SAVE_EVIDENCE.replace(/do \$\$ declare f record;[\s\S]*?end \$\$;/,'')));
  let failWrite=false,changeBeforeWrite=null,failRead=false,failReadAfterWrite=false;
  const adapter={rpc(requested,args){return {abortSignal:async()=>{
   // v2 contexts exist only after 20270101075637; PostgREST names a missing function PGRST202.
