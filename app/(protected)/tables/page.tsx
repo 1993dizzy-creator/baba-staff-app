@@ -270,7 +270,7 @@ export default function TablesPage() {
       <p className={cx(styles.estimate, styles.orderEstimate)}>{t.estimate} <strong>{money(order.amount)}</strong></p>
     </div>
   </article>;
-  // Status 2, or worth more than its paid bill: what the bill covers next to what the order holds now. Never a payment claim.
+  // An order its bill is not proven to cover: what the bill covers next to what the order holds now. Never a payment claim.
   const billView = (order: TableOrder) => {
     const bill = order.bill;
     if (!bill || snapshotStatus !== "ok") return null;
@@ -280,9 +280,11 @@ export default function TablesPage() {
       {issued ? <><dl className={styles.billAmounts}>
         <div><dt>{t.billOrder}</dt><dd>{money(order.amount)}</dd></div>
         <div><dt>{t.billIssued} {clock(bill.issuedAt)}</dt><dd>{money(bill.itemAmount!)}</dd></div>
-        {bill.unbilledAmount !== undefined ? <div><dt>{t.billRemaining}</dt><dd>{money(bill.unbilledAmount)}</dd></div> : null}
+        {bill.unbilledAmount !== undefined || bill.unbilledQuantity ? <div><dt>{t.billRemaining}</dt>
+          <dd>{bill.unbilledAmount !== undefined ? money(bill.unbilledAmount) : t.billRemainingCount.replace("{count}", String(bill.unbilledQuantity))}</dd></div> : null}
       </dl>
       <small>{t.billBasis}{bill.finalAmount != null ? ` · ${t.billFinal} ${money(bill.finalAmount)}` : ""}</small></> : null}
+      {bill.relation === "review" && snapshotAt ? <small data-bill-recheck>{t.billRecheck.replace("{time}", clock(snapshotAt))}</small> : null}
     </div>;
   };
   const receiptView = (receipt: DetailReceipt) => {

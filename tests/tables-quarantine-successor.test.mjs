@@ -19,6 +19,11 @@ const view = changes => buildTableOverview(input({ catalog: babaTableCatalog(), 
 const t14 = r => r.tables.find(t => t.name === '14');
 const paid = (orderId, o = {}) => ({ receiptId: 9001, orderId, paymentStatus: 3, isCanceled: false, businessDate,
   tableName: '14', paidAt: at('2026-11-13T13:20:00Z'), ...o });
+// B is still listed after its payment, so its bill is compared with it (ACCURACY-02).
+const sold = { detailId: 'b1', parentDetailId: null, additionId: null, itemId: 'i', itemName: 'i', unitName: null, quantity: 1, price: 300000, amount: 300000, lineStatus: 1, isOption: false, isOrphanOption: false, isCanceled: false };
+const PB = (o = {}) => B({ lines: [sold], ...o });
+const billB = { receiptId: 9001, number: null, paymentStatus: 3, isCanceled: false, refDate: at('2026-11-13T13:20:00Z'), receivedAmount: 0, itemAmount: 300000, finalAmount: 300000, itemCount: 1, modified: false,
+  lines: [{ lineId: 'r1', parentLineId: null, orderDetailId: 'b1', itemId: 'i', itemName: 'i', additionId: null, explicit: true, quantity: 1, price: 300000, amount: 300000, discount: 0, canceled: false, excluded: false }] };
 const others = r => r.tables.filter(t => t.name !== '14');
 
 test('1. quarantined A alone keeps 14 unknown, collection partial, other tables judged normally', () => {
@@ -63,24 +68,25 @@ test('3. B overlapping the quarantine window or with weak evidence stays unknown
 
 test('4. A + paid B: 14 paid by B receipt once; A stays quarantined, no proof is lent to A', () => {
   const receipts = [paid('order-b')];
-  const r = view({ orders: [A(), B()], receipts });
+  const r = view({ orders: [A(), PB()], receipts, bills: [billB] });
   const tile = t14(r);
   assert.equal(tile.state, 'paid');
   assert.equal(tile.lastPaidAt, receipts[0].paidAt);
   assert.equal(r.summary.paidCumulative, 1);
-  const classified = classifyOrdersForBusinessDate([A(), B()], receipts, businessDate);
+  const classified = classifyOrdersForBusinessDate([A(), PB()], receipts, businessDate);
   assert.equal(classified.converted, 1);
   assert.equal(classified.uncertainReasons?.vanished_unconfirmed ?? classified.uncertain.filter(u => u.orderId === 'order-a').length, 1);
   assert.equal(tile.orders.find(o => o.id === 'order-a').quarantined, true);
   // B started inside the quarantine window: payment is shown nowhere as table completion.
-  assert.equal(t14(view({ orders: [A(), B({ orderDate: at('2026-11-13T12:44:00Z') })], receipts })).state, 'unknown');
+  assert.equal(t14(view({ orders: [A(), PB({ orderDate: at('2026-11-13T12:44:00Z') })], receipts, bills: [billB] })).state, 'unknown');
+  assert.equal(t14(view({ orders: [A(), PB()], receipts })).state, 'unknown'); // its bill not read
   // A receipt that is not B's (older generation) cannot retire A.
   assert.equal(t14(view({ orders: [A()], receipts: [paid('order-z', { paidAt: at('2026-11-13T11:00:00Z') })] })).state, 'unknown');
 });
 
 test('5. C after paid B takes precedence', () => {
   const C = order('order-c', '14', { orderDate: at('2026-11-13T13:25:00Z') });
-  const tile = t14(view({ orders: [A(), B(), C], receipts: [paid('order-b')] }));
+  const tile = t14(view({ orders: [A(), PB(), C], receipts: [paid('order-b')], bills: [billB] }));
   assert.equal(tile.state, 'occupied');
   assert.deepEqual(tile.orders.filter(o => o.verifiedOpen).map(o => o.id), ['order-c']);
 });

@@ -27,7 +27,7 @@ const sum = lines => lines.reduce((total, l) => total + l.amount, 0);
 const order = (extra = {}) => { const lines = extra.lines === undefined ? table6() : extra.lines;
   return { orderId: 'order-6', orderNo: '1.7', status: 2, statusClass: 'unknown', orderDate: at('20:10:13'), totalAmount: sum(lines ?? []), raw: {},
     businessDate: day, tableName: '6', lines, providerObservedAt: observed, ...extra }; };
-const billed = (l, quantity = l.quantity) => ({ orderDetailId: l.detailId, itemId: l.itemId, additionId: l.additionId, quantity, price: l.price,
+const billed = (l, quantity = l.quantity) => ({ lineId: `ref-${l.detailId}`, parentLineId: l.parentDetailId ? `ref-${l.parentDetailId}` : null, itemName: l.itemName, explicit: true, orderDetailId: l.detailId, itemId: l.itemId, additionId: l.additionId, quantity, price: l.price,
   amount: quantity * l.price, discount: 0, canceled: false, excluded: false });
 const issuedLines = () => { const [pizza, , beer, tonic, option] = table6(); return [billed(pizza), billed(tonic), billed(option), billed(beer, 6)]; };
 const bill = (extra = {}) => { const lines = extra.lines ?? issuedLines();
@@ -50,7 +50,7 @@ test('2026-12-31 table 6: items ordered after the bill keep the table in use; am
   assert.equal(t.state, 'occupied'); assert.equal(current.verifiedOpen, true); assert.equal(t.paymentPending, undefined);
   assert.equal(current.amount, 3380000);
   assert.deepEqual(current.bill, { relation: 'unbilled', receiptId: 9802, number: '2601008444', issuedAt: at('20:58:28.203'),
-    itemAmount: 1640000, finalAmount: 1799000, unbilledAmount: 1740000 });
+    itemAmount: 1640000, finalAmount: 1799000, unbilledAmount: 1740000, unbilledQuantity: 10 });
   assert.equal(view.collection.health, 'healthy'); assert.equal(view.summary.unknown, 0); assert.equal(view.summary.occupied, 1);
   assert.equal(view.summary.paidCumulative, 0);
   assert.equal(verifiedCurrentOrderAmount(t, view.snapshotAt, view.serverNow, view.snapshotStatus, day), 3380000);
@@ -101,7 +101,7 @@ test('a bill is comparable only when every line and total agrees', () => {
   const lines = issuedLines(), alter = (index, extra) => bill({ lines: lines.map((l, i) => i === index ? { ...l, ...extra } : l), itemAmount: 1640000 });
   assert.equal(compareOrderBill(order(), bill()), 'unbilled');
   for (const [name, row] of Object.entries({
-    'line without its order line': alter(0, { orderDetailId: null }), 'line of another order': alter(0, { orderDetailId: did(77) }),
+    'line without its order line': alter(0, { orderDetailId: null }), 'line of another order': alter(0, { orderDetailId: did(77), itemId: did(78) }),
     'other item': alter(0, { itemId: did(1) }), 'other option': alter(2, { additionId: did(1) }), 'other price': alter(3, { price: 80000, amount: 480000 }),
     'discounted line': alter(0, { discount: 1000 }), 'billed more than ordered': bill({ lines: [...lines.slice(0, 3), billed(table6()[2], 8)] }),
     'leftover line of an earlier issue': bill({ lines: [...lines, billed(table6()[0])], itemAmount: 1640000 }),
@@ -110,13 +110,13 @@ test('a bill is comparable only when every line and total agrees', () => {
     'option billed without its free parent': bill({ lines: lines.filter((_, i) => i !== 1) }),
     'discount not stored': alter(0, { discount: null }), 'cancel state not stored': alter(0, { canceled: null }), 'correction state not stored': bill({ modified: null }),
     'corrected by hand': bill({ modified: true }), 'no total': bill({ itemAmount: null }),
-  })) { assert.equal(compareOrderBill(order(), row), null, name); }
-  review(build({ bills: [bill({ modified: true })] }), 'items_changed');
+  })) { assert.equal(compareOrderBill(order(), row), ['line of another order', 'other item', 'other option', 'other price', 'billed more than ordered'].includes(name) ? 'changed' : null, name); }
+  review(build({ bills: [bill({ modified: true })] }), 'unavailable');
   // Order line whose amount is not quantity x price, although the order total still adds up.
   assert.equal(compareOrderBill(order({ lines: table6().map((l, i) => i === 1 ? { ...l, quantity: 2 } : l) }), bill()), null);
-  // A priceless addition alone proves neither use nor an ending; a canceled line counts for neither side.
+  // A free addition is a remainder of its own kind; a canceled line counts for neither side.
   const all = bill({ lines: table6().map(l => billed(l)) });
-  assert.equal(compareOrderBill(order({ lines: [...table6(), line(30, 'Free', 1, 0)] }), all), null);
+  assert.equal(compareOrderBill(order({ lines: [...table6(), line(30, 'Free', 1, 0)] }), all), 'unbilled_free');
   assert.equal(compareOrderBill(order({ lines: [...table6(), line(30, 'Canceled', 1, 5000, { isCanceled: true })], totalAmount: 3380000 }), all), 'same');
   for (const change of [{ lineStatus: 6 }, { isOrphanOption: true }, { detailId: did(1) }, { quantity: NaN }])
     assert.equal(compareOrderBill(order({ lines: table6().map((l, i) => i === 1 ? { ...l, ...change } : l) }), bill()), null, JSON.stringify(change));
@@ -124,7 +124,7 @@ test('a bill is comparable only when every line and total agrees', () => {
   // An item removed after the bill, even with others added, is a real difference.
   review(build({ orders: [order({ lines: table6().slice(1) })] }), 'items_changed');
   // One order line billed in two rows is one quantity.
-  assert.equal(compareOrderBill(order(), bill({ lines: [...lines.slice(0, 3), billed(table6()[2], 2), billed(table6()[2], 4)] })), 'unbilled');
+  assert.equal(compareOrderBill(order(), bill({ lines: [...lines.slice(0, 3), billed(table6()[2], 2), { ...billed(table6()[2], 4), lineId: 'ref-second' }] })), 'unbilled');
 });
 
 test('paid afterwards: the finished bill ends the order; a remainder seen after the payment does not', () => {
@@ -164,8 +164,9 @@ test('paid afterwards: the finished bill ends the order; a remainder seen after 
   review(build({ orders: [order({ tableName: null })], receipts: [receipt(paid)], bills: [] }), 'paid_unverified');
   const moved = build({ receipts: [receipt({ ...paid, tableName: '8' })], bills: [full] });
   assert.equal(tile(moved).state, 'unknown'); assert.equal(tile(moved, '8').state, 'unknown');
-  // Status 1/3/4 with a paid bill keep the existing rule, without any bill read.
-  for (const status of [1, 3, 4]) assert.equal(tile(build({ orders: [order({ status })], receipts: [receipt(paid)], bills: [] })).state, 'paid', String(status));
+  // Status 4 keeps the existing rule, without any bill read; 1/3 still listed after the bill need it (ACCURACY-02).
+  for (const status of [1, 3, 4]) { assert.equal(tile(build({ orders: [order({ status })], receipts: [receipt(paid)], bills: [] })).state, status === 4 ? 'paid' : 'unknown', String(status));
+    assert.equal(tile(build({ orders: [order({ status })], receipts: [receipt(paid)], bills: [full] })).state, 'paid', String(status)); }
 });
 
 test('2026-12-23 table 16: in use after the bill, unknown once it is canceled, quarantine unchanged', () => {
@@ -211,14 +212,14 @@ test('failed, old and out-of-day evidence never certifies the table', () => {
 
 test('reader: only the context version is accepted; a verified version is not read again; failures stay local', async () => {
   const calls = []; let error = null, version = 'v1', extra = {};
-  const row = { contract: 2, line_count: 4, excluded_count: 0, id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
+  const row = { evidence: 'e', line_count: 4, excluded_count: 0, id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
     final_amount: '1799000.00', is_modified: false, item_count: '4', other_lines: 0, lines: issuedLines().map(l => ({ item_id: l.itemId, quantity: String(l.quantity), unit_price: l.price, amount: l.amount,
-      discount_amount: 0, is_canceled: false, is_excluded: false, order_detail_id: l.orderDetailId, addition_id: l.additionId })) };
+      discount_amount: 0, is_canceled: false, is_excluded: false, order_detail_id: l.orderDetailId, addition_id: l.additionId, line_id: l.lineId, parent_line_id: l.parentLineId, item_name: l.itemName, is_explicit: true })) };
   const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => {
-    assert.equal(name, 'tables_bill_evidence_v2'); calls.push(args.p_receipts);
-    return { abortSignal: async signal => { assert.ok(signal instanceof AbortSignal); return error ? { data: null, error } : { data: [{ ...row, version, ...extra }], error: null }; } }; } } } });
+    assert.equal(name, 'tables_bill_evidence_v3'); calls.push(args.p_receipts);
+    return { abortSignal: async signal => { assert.ok(signal instanceof AbortSignal); return error ? { data: null, error } : { data: { contract: 3, bills: args.p_receipts.length ? [{ ...row, version, ...extra }] : [], orders: [{ order_id: 'order-6', observed_at: observed, free_lines: [] }] }, error: null }; } }; } } } });
   const budget = { allows: () => true, remaining: () => 5000 };
-  const read = (wanted, options = {}) => readVerifiedBills({ orders: [order()], receipts: [receipt()], businessDate: day, budget, versions: new Map(wanted ? [[9802, wanted]] : []), ...options });
+  const read = (wanted, options = {}) => readVerifiedBills({ orders: [order()], receipts: [receipt()], businessDate: day, scope: 's', budget, versions: new Map(wanted ? [[9802, wanted]] : []), ...options });
   assert.deepEqual(await read('v1', { orders: [order({ status: 3 })] }), []); assert.deepEqual(await read(null), []);
   assert.deepEqual(await read('v1', { budget: { allows: () => false, remaining: () => 0 } }), []);
   assert.equal(calls.length, 0);
@@ -226,15 +227,18 @@ test('reader: only the context version is accepted; a verified version is not re
   for (const other of ['v2', null, '']) { version = other; assert.deepEqual(await read('v1'), []); }
   version = 'v1'; extra = { lines: null }; assert.deepEqual(await read('v1'), []); extra = {};
   assert.equal(calls.length, 4);
-  assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual(await read('v1'), [bill()]); assert.deepEqual(calls.slice(4), [[9802]]);
+  const known = { ...bill(), evidence: 'e', freeOrderLines: [] };
+  assert.deepEqual(await read('v1'), [known]); assert.deepEqual(await read('v1'), [known]); assert.deepEqual(calls.slice(4), [[9802]]);
   const original = console.error, logs = []; console.error = (...args) => logs.push(args);
   try {
     version = 'v2'; error = { code: '57014' }; assert.deepEqual(await read('v2'), []); // the v1 copy never answers for v2
     error = { code: 'PGRST202' }; assert.deepEqual(await read('v2'), []); // function not installed yet
   } finally { console.error = original; }
   assert.deepEqual(logs.map(log => JSON.parse(log[1])).map(({ stage, code }) => [stage, code]), [['bill_evidence', '57014'], ['bill_evidence', 'PGRST202']]);
-  error = null; assert.deepEqual(await read('v2'), [bill()]);
+  error = null; assert.deepEqual(await read('v2'), [known]);
   // Lines the version does not cover: the bill is not the POS bill alone.
   version = 'v3'; extra = { other_lines: 1 }; assert.equal(compareOrderBill(order(), (await read('v3'))[0]), null);
-  version = 'v4'; extra = { other_lines: undefined }; assert.equal(compareOrderBill(order(), (await read('v4'))[0]), null);
+  // With the mark of a correction that always comes with them, it is a corrected bill; without it, a contradiction.
+  assert.equal((await read('v3'))[0].modified, null); version = 'v5'; extra = { other_lines: 1, is_modified: true }; assert.equal((await read('v5'))[0].modified, true);
+  version = 'v4'; extra = { other_lines: undefined }; assert.deepEqual(await read('v4'), []);
 });

@@ -449,7 +449,7 @@ for(const lang of ['ko','vi'])test(`${lang}: a Status 2 order shows its bill nex
  const t=tablesText[lang],line={detailId:'l1',itemId:'i1',additionId:null,parentDetailId:null,itemName:'Synthetic menu',unitName:null,quantity:3,price:50000,amount:150000,lineStatus:1,isOption:false,isOrphanOption:false,isCanceled:false};
  const scene=(quantity,received=0)=>{const base=overview({catalog:babaTableCatalog(),orders:[]}),at=base.serverNow;
   const row={receiptId:7,number:'S7',paymentStatus:1,isCanceled:false,refDate:at,receivedAmount:received,itemAmount:quantity*50000,finalAmount:quantity*55000,itemCount:1,modified:false,
-   lines:[{orderDetailId:'l1',itemId:'i1',additionId:null,quantity,price:50000,amount:quantity*50000,discount:0,canceled:false,excluded:false}]};
+   lines:[{lineId:'r1',parentLineId:null,itemName:'Synthetic menu',explicit:true,orderDetailId:'l1',itemId:'i1',additionId:null,quantity,price:50000,amount:quantity*50000,discount:0,canceled:false,excluded:false}]};
   const data=overview({catalog:babaTableCatalog(),orders:[order('s2','6',{status:2,statusClass:'unknown',totalAmount:150000,lines:[line]})],
    receipts:[{orderId:'s2',receiptId:7,paymentStatus:1,isCanceled:false,businessDate:base.businessDate,tableName:'6',paidAt:at}],bills:[row]});
   const table=data.tables.find(x=>x.name==='6');return {table,board:render(data,lang),html:render(data,lang,{selected:{kind:'table',id:table.id}})};};
@@ -472,4 +472,21 @@ for(const lang of ['ko','vi'])test(`${lang}: a Status 2 order shows its bill nex
  const shared=both.tables.find(x=>x.name==='6'),sharedHtml=render(both,lang,{selected:{kind:'table',id:shared.id}});
  assert.equal(shared.state,'unknown');assert.equal(shared.orders.filter(o=>o.verifiedOpen).length,1);
  assert.ok(sharedHtml.includes('data-bill="no_bill"'));assert.ok(sharedHtml.includes(`[9.2] ${t.billReasons.no_bill}`));assert.ok(sharedHtml.includes(t.retainedOrders));
+});
+
+for(const lang of ['ko','vi'])test(`${lang}: ACCURACY-02 a paid order that differs from its bill says why, without an amount for a change or a free item`,()=>{
+ const t=tablesText[lang],make=(id,item,quantity,price)=>({detailId:id,itemId:item,additionId:null,parentDetailId:null,itemName:item,unitName:null,quantity,price,amount:quantity*price,lineStatus:1,isOption:false,isOrphanOption:false,isCanceled:false});
+ const scene=(lines,read=true)=>{const base=overview({catalog:babaTableCatalog(),orders:[]}),at=new Date(Date.parse(base.serverNow)-60_000).toISOString();
+  const row={receiptId:7,number:'S7',paymentStatus:3,isCanceled:false,refDate:at,receivedAmount:0,itemAmount:100000,finalAmount:110000,itemCount:1,modified:false,
+   lines:[{lineId:'r1',parentLineId:null,itemName:'beer',explicit:true,orderDetailId:'l1',itemId:'beer',additionId:null,quantity:2,price:50000,amount:100000,discount:0,canceled:false,excluded:false}]};
+  const data=overview({catalog:babaTableCatalog(),orders:[order('s1','6',{status:3,totalAmount:lines.reduce((sum,l)=>sum+l.amount,0),lines,providerObservedAt:base.serverNow,orderDate:new Date(Date.parse(at)-60_000).toISOString()})],
+   receipts:[{orderId:'s1',receiptId:7,paymentStatus:3,isCanceled:false,businessDate:base.businessDate,tableName:'6',paidAt:at,itemTotal:100000}],bills:read?[row]:[]});
+  const table=data.tables.find(x=>x.name==='6');return {table,html:render(data,lang,{selected:{kind:'table',id:table.id}})};};
+ const beer=make('l1','beer',2,50000),recheck=t.billRecheck.split('{time}')[0];
+ const ordinary=scene([beer]);assert.equal(ordinary.table.state,'paid');assert.ok(!ordinary.html.includes('data-bill='));assert.ok(!ordinary.html.includes('data-bill-recheck'));
+ for(const [lines,read,reason,left] of [[[make('l2','cola',2,50000)],true,'paid_changed',null],[[beer,make('l3','nuts',2,0)],true,'paid_remaining',t.billRemainingCount.replace('{count}','2')],[[beer],false,'paid_unverified',null]]){
+  const {table,html}=scene(lines,read);assert.equal(table.state,'unknown',reason);assert.ok(html.includes(`data-bill="${reason}"`),reason);assert.ok(html.includes(t.billReasons[reason]),reason);
+  assert.ok(html.includes('data-bill-recheck')&&html.includes(recheck),reason);assert.equal(html.includes(t.billRemaining+'</dt>'),!!left,reason);if(left)assert.ok(html.includes(left));
+ }
+ assert.ok(!JSON.stringify(t).includes('미수납'));
 });

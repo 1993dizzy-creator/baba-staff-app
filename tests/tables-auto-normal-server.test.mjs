@@ -56,7 +56,7 @@ test('observer rejects full-policy unknown/merge conflict and catches DB failure
  let called=0,logs=0;const oldLog=console.error;console.error=()=>logs++;
  try{
   const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key'},
-   './table-cleaning-server':{readCleaningState:async()=>{throw Error('private secret must not escape');}},
+   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>{throw Error('private secret must not escape');}},
    '@/lib/supabase/server':{supabaseServer:{rpc(){called++;}}}});
   await worker.observeVerifiedPayments();assert.equal(called,0);assert.equal(logs,1);
  }finally{console.error=oldLog;if(saved===undefined)delete process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;else process.env.BABA_TABLE_AUTO_NORMAL_ENABLED=saved;}
@@ -66,7 +66,7 @@ test('observer skips the observe RPC only when the same context proves every can
  const env=['POS_OPEN_ORDERS_READ_ENABLED','BABA_TABLE_AUTO_NORMAL_ENABLED','BABA_TABLE_AUTO_NORMAL_ACTIVATION'],saved=env.map(n=>process.env[n]);
  const f=await cleaningServiceFixture({auto:true});const batches=[];
  process.env.POS_OPEN_ORDERS_READ_ENABLED='true';process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';process.env.BABA_TABLE_AUTO_NORMAL_ACTIVATION=f.activation;
- const adapter={rpc(name,args){if(name==='tables_observe_payments_v1')batches.push(args.p_tables);return f.adapter.rpc(name,args);}};
+ const adapter={rpc(name,args){if(name==='tables_observe_payments_v2')batches.push(args.p_tables);return f.adapter.rpc(name,args);}};
  const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'@/lib/supabase/server':{supabaseServer:adapter},
   './table-auto-normal':autoNormal,'./table-cleaning-server':f.service});
  const rows=async()=>(await f.db.query('select id,table_id::text,receipt_id,first_verified_at from table_operations_private.payment_observations order by id')).rows;
@@ -95,7 +95,7 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
  const saved=process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';
  const a='00000000-0000-4000-8000-00000000000a',b='00000000-0000-4000-8000-00000000000b',serverNow='2026-12-17T12:00:00.123456+00:00';
  const ok=(receiptId,start='2026-12-17T11:50:00.654321+00:00',end='2026-12-17T12:20:00.654321+00:00',expired=false)=>({receiptId,firstVerifiedAt:start,expiresAt:end,expired});
- const state=(observations,now=serverNow)=>({scope:'s',day:'2026-12-17',base:{snapshotStatus:'ok',tables:[{id:a,state:'paid'},{id:b,state:'paid'},{id:'c',state:'idle'}]},
+ const state=(observations,now=serverNow)=>({scope:'s',day:'2026-12-17',guarded:true,pending:new Set(),evidence:new Map([[a,[{receiptId:1,evidence:'hash'}]]]),base:{snapshotStatus:'ok',tables:[{id:a,state:'paid'},{id:b,state:'paid'},{id:'c',state:'idle'}]},
   context:{serverNow:now,snapshot:{},receipts:[],observations,keys:{[a]:{receiptId:1,autoKey:'ka'},[b]:{receiptId:2,autoKey:'kb'},c:{receiptId:3,autoKey:'kc'}}}});
  const cases={
   allStored:[{[a]:ok(1),[b]:ok(2)},false],
@@ -117,14 +117,14 @@ test('observer sends the full batch on any missing, mismatched or malformed stor
   for(const [name,[observations,expectCall]] of Object.entries(cases)){
    const calls=[];
    const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key',observationWindow:autoNormal.observationWindow},
-    './table-cleaning-server':{readCleaningState:async()=>state(observations)},
+    './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>state(observations)},
     '@/lib/supabase/server':{supabaseServer:{rpc(n,args){calls.push(args);return {abortSignal:async()=>({data:{saved:0},error:null})};}}}});
    await worker.observeVerifiedPayments();
    assert.equal(calls.length,expectCall?1:0,name);
-   if(expectCall)assert.deepEqual(calls[0].p_tables,[{tableId:a,receiptId:1,autoKey:'ka'},{tableId:b,receiptId:2,autoKey:'kb'}],name);
+   if(expectCall)assert.deepEqual(calls[0].p_tables,[{tableId:a,receiptId:1,autoKey:'ka',evidence:[{receiptId:1,evidence:'hash'}]},{tableId:b,receiptId:2,autoKey:'kb',evidence:[]}],name);
   }
   const calls=[];const worker=loadTs('lib/sales/table-payment-observer-server.ts',{'server-only':{},'./table-auto-normal':{autoNormalActivation:()=> 'key'},
-   './table-cleaning-server':{readCleaningState:async()=>state({[a]:ok(1),[b]:ok(2)},null)},
+   './table-cleaning-server':{savedEvidence:(state,id)=>state.evidence.get(id)??[],readCleaningState:async()=>state({[a]:ok(1),[b]:ok(2)},null)},
    '@/lib/supabase/server':{supabaseServer:{rpc(n,args){calls.push(args);return {abortSignal:async()=>({data:{saved:0},error:null})};}}}});
   await worker.observeVerifiedPayments();assert.equal(calls.length,1,'missing serverNow');
  }finally{if(saved===undefined)delete process.env.BABA_TABLE_AUTO_NORMAL_ENABLED;else process.env.BABA_TABLE_AUTO_NORMAL_ENABLED=saved;}

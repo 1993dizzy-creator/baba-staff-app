@@ -25,7 +25,7 @@ const BILLS = {
     ['o', 1, 170000, X, 'a'], ['p', 1, 170000, X, 'd'], ['o', 1, 170000, false, 'a'], ['p', 1, 170000, false, 'd']]],
 };
 const day = '2026-12-31', at = hm => `${day}T${hm}+07:00`, observed = at('22:12:20'), now = new Date(at('22:13:00')), issued = at('22:00:00');
-const billLine = ([key, quantity, price, excluded = false, parent]) => ({ orderDetailId: key, itemId: parent ? null : `item-${key}`, additionId: parent ? `add-${key}` : null,
+const billLine = ([key, quantity, price, excluded = false, parent]) => ({ lineId: `${excluded ? 'old' : 'ref'}-${key}`, parentLineId: parent ? `ref-${parent}` : null, itemName: key, explicit: true, orderDetailId: key, itemId: parent ? null : `item-${key}`, additionId: parent ? `add-${key}` : null,
   quantity, price, amount: quantity * price, discount: 0, canceled: false, excluded });
 const bill = (id, extra = {}) => ({ receiptId: Number(id), number: String(id), paymentStatus: 3, isCanceled: false, refDate: issued, receivedAmount: 0, itemAmount: BILLS[id][1],
   finalAmount: Math.round(BILLS[id][1] * 1.1), itemCount: BILLS[id][0], modified: false, lines: BILLS[id][2].map(billLine), ...extra });
@@ -63,9 +63,11 @@ test('an item only an excluded line names is still in the order: never paid', ()
   // The earlier, larger quantity is still ordered.
   const bigger = bill(9817, { itemCount: 2, itemAmount: 350000, lines: [['a', 2, 150000, X], ['b', 1, 200000], ['a', 1, 150000]].map(billLine) });
   assert.equal(state(orderOf([['a', 2, 150000], ['b', 1, 200000]]), bigger), 'paid_remaining');
-  // A free item: no proof either way.
+  // A free item has no amount, yet it is an item the bill does not list.
   const free = bill(9740, { lines: [...bill(9740).lines, billLine(['z', 1, 0, X])] });
-  assert.equal(state(orderOf([...currentRows(9740), ['z', 1, 0]]), free), 'paid_unverified');
+  assert.equal(state(orderOf([...currentRows(9740), ['z', 1, 0]]), free), 'paid_remaining');
+  assert.equal(state(orderOf([...currentRows(9740), ['z', 1, 0]]), { ...free, paymentStatus: 1 }), 'unavailable'); // unpaid: in use only with the POS's own 0
+  assert.equal(state(orderOf([...currentRows(9740), ['z', 1, 0]]), { ...free, paymentStatus: 1, freeOrderLines: ['z'] }), 'occupied');
   assert.equal(state(orderOf(currentRows(9740)), free), 'paid');
 });
 
@@ -87,34 +89,43 @@ test('exclusion is not cancellation, and no other check is relaxed', () => {
   const canceled = billLine(['q', 1, 20000]); canceled.canceled = true;
   assert.equal(compareOrderBill(order, bill(9740, { lines: [...lines, canceled], itemCount: 5 })), 'same');
   assert.equal(compareOrderBill(order, bill(9740, { lines: [...lines, canceled] })), null);
+  const changed = ['other item, same amount', 'other order line', 'other option', 'quantity', 'price'];
   for (const [name, row] of Object.entries({
-    'other item, same amount': first({ itemId: 'item-z' }), 'other order line': first({ orderDetailId: 'z' }), 'no order line': first({ orderDetailId: null }), 'other option': first({ additionId: 'add-z' }),
-    discount: first({ discount: 1000 }), 'discount unknown': first({ discount: null }), 'cancel state unknown': first({ canceled: null }), quantity: first({ quantity: 2 }), 'zero quantity': first({ quantity: 0, amount: 0 }),
+    'line without its own ID': first({ lineId: null }), 'two lines with one ID': first({ lineId: 'ref-b' }), 'numbers the POS did not send': first({ explicit: false }), 'sending unknown': first({ explicit: null }),
+    'option of a line the order does not link': first({ parentLineId: 'ref-b' }), 'name only, item ID lost': first({ itemId: null, itemName: 'other' }),
+    'other item, same amount': first({ itemId: 'item-z' }), 'other order line': first({ orderDetailId: 'z', itemId: 'item-z' }), 'same item under a lost order line': first({ orderDetailId: 'z' }), 'no order line': first({ orderDetailId: null }), 'other option': first({ additionId: 'add-z' }),
+    discount: first({ discount: 1000 }), 'discount unknown': first({ discount: null }), 'cancel state unknown': first({ canceled: null }), quantity: first({ quantity: 2, amount: 300000 }), 'zero quantity': first({ quantity: 0, amount: 0 }),
     price: first({ price: 75000, quantity: 2 }), amount: first({ amount: 149000 }), 'negative amount': first({ quantity: -1, amount: -150000 }),
     'current line twice': bill(9740, { lines: [...lines, lines[0]] }), 'current line missing': bill(9740, { lines: lines.slice(1) }),
     'corrected by hand': bill(9740, { modified: true }), 'TotalItem counts the excluded line': bill(9740, { itemCount: 5 }), 'no TotalItem': bill(9740, { itemCount: null }), 'other total': bill(9740, { itemAmount: 750000 }),
-  })) assert.equal(compareOrderBill(order, row), null, name);
+  })) assert.equal(compareOrderBill(order, row), changed.includes(name) ? 'changed' : null, name);
+  assert.equal(compareOrderBill(order, first({ itemId: null })), 'same'); // typed in by hand on the POS: no item ID, the same name on the same order line
   // An option stays current although its free parent was excluded.
   const orphan = bill(9737, { itemCount: 3, lines: bill(9737).lines.map(l => l.orderDetailId === 'a' ? { ...l, excluded: true } : l) });
   assert.equal(compareOrderBill(orderOf(currentRows(9737)), orphan), null);
   for (const amounts of [{ receivedAmount: -1 }, { finalAmount: -1 }, { receivedAmount: 1000 }]) assert.equal(state(order, bill(9740, amounts)), 'paid_unverified');
 });
 
-test('reader: only a complete v2 answer is kept; one bad bill does not touch another', async () => {
-  const wire = id => ({ contract: 2, id, version: `v-${id}`, ref_no: String(id), payment_status: 3, is_canceled: false, ref_date: issued, receive_amount: 0, total_amount: BILLS[id][1],
+test('reader: only a complete v3 answer is kept; one bad bill does not touch another', async () => {
+  const wire = id => ({ id, version: `v-${id}`, evidence: `e-${id}`, ref_no: String(id), payment_status: 3, is_canceled: false, ref_date: issued, receive_amount: 0, total_amount: BILLS[id][1],
     final_amount: bill(id).finalAmount, is_modified: false, item_count: String(BILLS[id][0]), other_lines: 0, line_count: BILLS[id][2].length, excluded_count: BILLS[id][2].filter(r => r[3]).length,
     lines: bill(id).lines.map(l => ({ item_id: l.itemId, quantity: l.quantity, unit_price: l.price, amount: l.amount, discount_amount: 0, is_canceled: false, is_excluded: l.excluded,
-      order_detail_id: l.orderDetailId, addition_id: l.additionId })) });
-  let data = [], calls = 0;
+      order_detail_id: l.orderDetailId, addition_id: l.additionId, line_id: l.lineId, parent_line_id: l.parentLineId, item_name: l.itemName, is_explicit: true })) });
+  let data = [], calls = 0, envelope = bills => ({ contract: 3, bills, orders: [] });
   const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: name => {
-    assert.equal(name, 'tables_bill_evidence_v2'); calls++; return { abortSignal: async () => ({ data, error: null }) }; } } } });
+    assert.equal(name, 'tables_bill_evidence_v3'); calls++; return { abortSignal: async () => ({ data: envelope(data), error: null }) }; } } } });
   const orders = [9821, 9740].map(id => orderOf(currentRows(id), { orderId: `o${id}` })), receipts = [9821, 9740].map(id => ({ orderId: `o${id}`, receiptId: id, paymentStatus: 3, isCanceled: false, businessDate: day }));
-  const read = async () => (await readVerifiedBills({ orders, receipts, businessDate: day, budget: { allows: () => true, remaining: () => 5000 },
+  const read = async () => (await readVerifiedBills({ orders, receipts, businessDate: day, scope: 's', budget: { allows: () => true, remaining: () => 5000 },
     versions: new Map([[9821, 'v-9821'], [9740, 'v-9740']]) })).map(row => row.receiptId).sort();
   const good = wire(9740), line = change => ({ ...wire(9821), lines: wire(9821).lines.map((l, i) => i === 1 ? { ...l, ...change } : l) });
-  const v1 = wire(9821); delete v1.contract;
-  for (const [name, row] of Object.entries({ 'v1 answer': v1, 'later contract': { ...wire(9821), contract: 3 }, 'mark null': line({ is_excluded: null }), 'mark as text': line({ is_excluded: 'true' }),
-    'mark missing': line({ is_excluded: undefined }), 'cancel state null': line({ is_canceled: null }), 'id as number': line({ order_detail_id: 7 }), 'line null': { ...wire(9821), lines: [null] },
+  const original = console.error; console.error = () => {};
+  try { for (const wrong of [rows => rows, bills => ({ contract: 2, bills, orders: [] }), bills => ({ contract: 4, bills, orders: [] }), bills => ({ contract: 3, bills }), () => null]) {
+    const right = envelope; envelope = wrong; data = [wire(9821), good]; assert.deepEqual(await read(), []); envelope = right; } } finally { console.error = original; }
+  for (const [name, row] of Object.entries({ 'line ID as number': line({ line_id: 7 }), 'parent missing': line({ parent_line_id: undefined }), 'name missing': line({ item_name: undefined }), 'sent unknown': line({ is_explicit: null }), 'mark null': line({ is_excluded: null }), 'mark as text': line({ is_excluded: 'true' }),
+    'mark missing': line({ is_excluded: undefined }), 'cancel state null': line({ is_canceled: null }), 'id as number': line({ order_detail_id: 7 }), 'discount null': line({ discount_amount: null }), 'discount missing': line({ discount_amount: undefined }), 'discount NaN': line({ discount_amount: 'NaN' }), 'quantity as text': line({ quantity: 'x' }), 'amount boolean': line({ amount: true }),
+    ...Object.fromEntries([['is_modified', [null, undefined, 'false', 0]], ['other_lines', [null, undefined, '0', -1, 0.5, 'x']], ['evidence', [null, undefined, '']], ['total_amount', [undefined, 'NaN', true, 'x']], ['receive_amount', [undefined, 'NaN']]]
+      .flatMap(([field, values]) => values.map(value => [`${field} ${typeof value} ${value}`, { ...wire(9821), [field]: value }]))),
+    'line null': { ...wire(9821), lines: [null] },
     'line lost': { ...wire(9821), lines: wire(9821).lines.slice(1) }, 'excluded count': { ...wire(9821), excluded_count: 3 }, 'counts missing': { ...wire(9821), line_count: undefined },
     'not an object': 'x', 'null': null })) {
     data = [row]; assert.deepEqual(await read(), [], name);
@@ -139,9 +150,13 @@ for (const status of [1, 3]) test(`Status ${status} order beside its bills`, () 
   const guest = order([['g', 1, 70000]], { orderId: 'guest', orderDate: at('22:05:00') });
   const next = order([['n', 1, 80000]], { orderId: 'next', status: 4, statusClass: 'paid_candidate', orderDate: at('22:01:00') }), nextBill = paidBill({ orderId: 'next', receiptId: 2, itemTotal: 80000, paidAt: at('22:10:00') });
   const member = order(rows, { orderId: 'member', tableName: '8', mergeTargetOrderId: 'order', mergeTargetTable: '6, 8' });
-  const review = 'unknown paid_unverified', rest = 'unknown paid_remaining', full = { bills: [evidence()] };
+  const printed = order([...rows, ['b2', 3, 50000]]); printed.lines[2].itemId = 'item-b';
+  const review = 'unknown paid_unverified', rest = 'unknown paid_remaining', changed = 'unknown paid_changed', full = { bills: [evidence()] };
   for (const [name, orders, receipts, expected, options] of [
-    ['bill covers the order', [order(rows)], [paidBill()], 'paid'],
+    ['bill covers the order', [order(rows)], [paidBill()], 'paid', full],
+    ['bill covers the order, not read', [order(rows)], [paidBill()], review],
+    ['last seen before the bill: the existing rule, no read', [order(rows, { providerObservedAt: at('21:58:00') })], [paidBill()], 'paid'],
+    ['two order lines printed as one', [printed], [paidBill({ itemTotal: 400000 })], 'paid', { bills: [evidence([rows[0], ['b', 5, 50000]], { itemAmount: 400000 })] }],
     ['item added', [order(later)], [paidBill()], rest, full],
     ['quantity raised', [order([['a', 1, 150000], ['b', 3, 50000]])], [paidBill()], rest, full],
     ['added beside an excluded line of an earlier issue', [order(later)], [paidBill()], rest, { bills: [evidence([...rows, ['new', 1, 90000, X]], { itemCount: 2 })] }],
@@ -153,18 +168,34 @@ for (const status of [1, 3]) test(`Status ${status} order beside its bills`, () 
     ['order item not stored', [order(later, { lines: null })], [paidBill()], review],
     ['last seen before the bill', [order(later, { providerObservedAt: at('21:58:00') })], [paidBill()], review, full],
     ['bill says the same lines but another total', [order(later)], [paidBill()], review, { bills: [evidence(later, { itemAmount: 340000 })] }],
-    // Not proven by the amount: the existing rule.
-    ['free item added', [order([...rows, ['z', 1, 0]])], [paidBill()], 'paid'],
-    ['other item, same amount', [order([['a', 1, 150000], ['c', 2, 50000]])], [paidBill()], 'paid'],
-    ['item removed', [order(rows.slice(0, 1))], [paidBill()], 'paid'],
-    ['bill total not comparable', [order(later)], [paidBill({ itemTotal: null })], 'paid'],
+    // ACCURACY-02: the amount alone does not show these.
+    ['free item added', [order([...rows, ['z', 1, 0]])], [paidBill()], rest, full],
+    ['other item, same amount', [order([['a', 1, 150000], ['c', 2, 50000]])], [paidBill()], changed, full],
+    ['item removed', [order(rows.slice(0, 1))], [paidBill()], changed, full],
+    ['price changed, quantity too', [order([['a', 1, 150000], ['b', 1, 100000]])], [paidBill()], changed, full],
+    // Corrected by hand: this module judges nothing, the POS amounts decide as before.
+    ['equal, corrected by hand', [order(rows)], [paidBill()], 'paid', { bills: [evidence(rows, { modified: true })] }],
+    // Discounted: no amount is judged. Only an order that holds more than the bill is held.
+    ['discounted, not read', [order(rows)], [paidBill({ itemTotal: null })], review],
+    ['discounted, same items', [order(rows)], [paidBill({ itemTotal: null })], 'paid', { bills: [evidence(rows, { itemAmount: 225000 })] }],
+    ['discounted line, same items', [order(rows)], [paidBill()], 'paid', { bills: [evidence(rows, { lines: rows.map(billLine).map(l => ({ ...l, discount: 1000 })) })] }],
+    ...[null, undefined, -1, NaN, Infinity, '0'].map(discount => [`no readable discount ${discount}`, [order(rows)], [paidBill({ itemTotal: null })], review, { bills: [evidence(rows, { lines: rows.map(billLine).map((l, i) => i ? l : { ...l, discount }) })] }]),
+    ...[null, undefined].map(modified => [`correction unknown ${modified}`, [order(rows)], [paidBill({ itemTotal: null })], review, { bills: [evidence(rows, { modified })] }]),
+    ...Object.entries({ 'header amount missing': { itemAmount: null }, 'final amount missing': { finalAmount: null }, 'negative header': { itemAmount: -1 }, 'no lines': { lines: [] }, 'mark missing': { lines: rows.map(billLine).map(l => ({ ...l, excluded: null })) }, 'NaN quantity': { lines: rows.map(billLine).map(l => ({ ...l, quantity: NaN })) } })
+      .flatMap(([name, wrong]) => [['discounted', { itemTotal: null }, {}], ['corrected', {}, { modified: true }]].map(([kind, bill, row]) => [`${kind}: ${name}`, [order(rows)], [paidBill(bill)], review, { bills: [evidence(rows, { ...row, ...wrong })] }])),
+    ...Object.entries({ 'a bill line missing': { itemCount: 3 }, 'unknown parent': { lines: rows.map(billLine).map((l, i) => i ? { ...l, parentLineId: 'none' } : l) }, 'line twice': { itemCount: 3, lines: [...rows, rows[0]].map(billLine) } })
+      .map(([name, wrong]) => [`discounted: ${name}`, [order(rows)], [paidBill({ itemTotal: null })], review, { bills: [evidence(rows, wrong)] }]),
+    ['POS total not delivered', [order(rows)], [paidBill({ itemTotal: undefined })], 'paid', full], ['POS total not delivered, bill incomparable', [order(rows)], [paidBill({ itemTotal: undefined })], review, { bills: [evidence(rows, { itemCount: 3 })] }],
+    ['discounted, a gift only the bill has', [order(rows)], [paidBill({ itemTotal: null })], 'paid', { bills: [evidence([...rows, ['gift', 1, 0]])] }],
+    ['discounted, item added', [order(later)], [paidBill({ itemTotal: null })], rest, full],
+    ['discounted, item swapped', [order([['a', 1, 150000], ['c', 2, 50000]])], [paidBill({ itemTotal: null })], rest, full],
     // Existing rules, unchanged.
     ['issued, not paid', [order(later)], [paidBill({ paymentStatus: 1 })], 'occupied'],
     ['canceled bill', [order(later)], [paidBill({ paymentStatus: 4, isCanceled: true })], 'unknown'],
     ['two active bills', [order(later)], [paidBill(), paidBill({ receiptId: 2, paymentStatus: 1 })], 'unknown'],
     ['receipt not collected yet', [order(later)], [], 'occupied'],
     ['quarantined', [order(later, { quarantinedAt: observed })], [paidBill()], 'unknown'],
-    ['a new guest after the payment', [order(rows), guest], [paidBill()], 'occupied'],
+    ['a new guest after the payment', [order(rows), guest], [paidBill()], 'occupied', full],
     ['merged pair, one paid bill', [order(rows, { tableName: '6, 8' }), member], [paidBill({ tableName: '6, 8' })], 'paid'],
     // Never hidden by another order of the table.
     ['remainder beside a new guest', [order(later), guest], [paidBill()], rest, full],
@@ -196,11 +227,19 @@ for (const status of [1, 3]) test(`Status ${status} order beside its bills`, () 
 });
 
 test('the amount rule reads no bill unless it holds, and Status 4 and 2 keep their own rules', () => {
-  const ids = (lines, extra, receipt) => billReceiptIds([orderOf(lines, extra)], [paidBill(receipt)], day);
+  // Last seen before the bill's time, so only the amount can name it.
+  const ids = (lines, extra, receipt) => billReceiptIds([orderOf(lines, { providerObservedAt: at('21:58:00'), ...extra })], [paidBill(receipt)], day);
   assert.deepEqual([ids(later, { status: 3 }), ids(later, { status: 1 })], [[1], [1]]);
   for (const [lines, extra, receipt] of [[rows, { status: 3 }], [rows, { status: 1 }], [later, { status: 4 }], [later, { status: 3, quarantinedAt: observed }], [later, { status: 3, mergeTargetOrderId: 'x' }],
     [later, { status: 3, closureReceiptId: 1 }], [later, { status: 3, businessDate: '2026-12-30' }], [later, { status: 3 }, { paymentStatus: 1 }], [later, { status: 3 }, { itemTotal: null }]])
     assert.deepEqual(ids(lines, extra, receipt), [], JSON.stringify([extra, receipt]));
+  // Still listed after it: read, whatever the amounts say; everything else stays out.
+  const after = (extra, receipt, others = []) => billReceiptIds([orderOf(rows, { status: 3, providerObservedAt: observed, ...extra }), ...others], [paidBill(receipt)], day);
+  assert.deepEqual([after(), after({ status: 1 }), after({}, { itemTotal: null })], [[1], [1], [1]]);
+  for (const [extra, receipt] of [[{ status: 4 }], [{ quarantinedAt: observed }], [{ mergeTargetOrderId: 'x' }], [{ closureReceiptId: 1 }], [{ closureMergedIntoOrderId: 'x' }], [{ tableName: '6, 8' }, { tableName: '6, 8' }], [{ tableName: null }], [{}, { tableName: '8' }],
+    [{ providerObservedAt: issued }], [{ providerObservedAt: null }], [{}, { paidAt: null }], [{}, { paymentStatus: 1 }], [{}, { businessDate: '2027-01-01' }], [{ businessDate: '2026-12-30' }]])
+    assert.deepEqual(after(extra, receipt), [], JSON.stringify([extra, receipt]));
+  assert.deepEqual(after({}, {}, [orderOf(rows, { orderId: 'm', status: 3, mergeTargetOrderId: 'order' })]), []); // the surviving order of a merge
   assert.equal(seen(board([orderOf(later, { status: 4, statusClass: 'paid_candidate' })], [paidBill()])), 'paid');
   // Order amounts carry two decimals: that much and no more is rounding.
   const by = total => ids(rows, { status: 3, totalAmount: total }); assert.deepEqual([by(250000), by(250000.004), by(250000.01), by(249999)], [[], [], [1], []]);
@@ -239,7 +278,7 @@ for (const status of [1, 2, 3]) test(`Status ${status}: a canceled bill of the s
   }
 });
 
-// FIX-02: options are ordinary lines with a parent. Amounts decide for Status 1/3, as for any other item.
+// Options are ordinary lines with a parent.
 for (const status of [1, 3]) test(`Status ${status}: options`, () => {
   const base = [['p', 1, 100000], ['o', 1, 30000, false, 'p']], full = evidence(base, { itemAmount: 130000 });
   const order = lines => orderOf(lines, { status, statusClass: status === 1 ? 'open' : 'unknown' });
@@ -254,9 +293,11 @@ for (const status of [1, 3]) test(`Status ${status}: options`, () => {
     ['parent and option only on excluded lines', order([...base, ['q', 1, 50000], ['x', 1, 20000, false, 'q']]), 'unknown paid_remaining', evidence([...base, ['q', 1, 50000, X], ['x', 1, 20000, X, 'q']], { itemAmount: 130000, itemCount: 2 })],
     ['excluded lines the order no longer has', order(base), 'paid', evidence([...base, ['q', 1, 50000, X], ['x', 1, 20000, X, 'q']], { itemAmount: 130000, itemCount: 2 })],
     ['canceled option, not in the total', canceledOption([...base, ['x', 1, 20000, false, 'p']]), 'paid'],
-    // Known limits, recorded and not extended: the amounts are equal.
-    ['other option, same amount', order([base[0], ['y', 1, 30000, false, 'p']]), 'paid'],
-    ['free option added', order([...base, ['z', 1, 0, false, 'p']]), 'paid'],
+    // ACCURACY-02: equal amounts.
+    ['other option, same amount', order([base[0], ['y', 1, 30000, false, 'p']]), 'unknown paid_changed'],
+    ['free option added', order([...base, ['z', 1, 0, false, 'p']]), 'unknown paid_remaining'],
+    ['option under another item', { ...order([...base, ['q', 1, 0]]), lines: order([...base, ['q', 1, 0]]).lines.map(l => l.detailId === 'o' ? { ...l, parentDetailId: 'q' } : l) }, 'unknown paid_changed', evidence([...base, ['q', 1, 0]], { itemAmount: 130000 })],
+    ['option billed without its parent line', order(base), 'unknown paid_unverified', { ...full, lines: full.lines.map(l => ({ ...l, parentLineId: null })) }],
   ]) assert.equal(show(o, bill === undefined ? full : bill), expected, name);
-  assert.equal(seen(board([order([...base, ['x', 1, 20000, false, 'p']])], [paidBill({ itemTotal: null })])), 'paid'); // discounted bill: not compared
+  assert.equal(seen(board([order([...base, ['x', 1, 20000, false, 'p']])], [paidBill({ itemTotal: null })], { bills: [full] })), 'unknown paid_remaining'); // discounted bill: items only
 });

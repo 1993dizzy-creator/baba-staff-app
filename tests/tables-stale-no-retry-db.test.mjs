@@ -65,7 +65,7 @@ async function incident(staleNoRetry){
  process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';process.env.BABA_TABLE_AUTO_NORMAL_ACTIVATION=f.activation;
  let requests=0,transactions=0,refused=0,race=true;
  const adapter={rpc(name,args){return {abortSignal:async signal=>{
-  if(name!=='tables_observe_payments_v1')return f.adapter.rpc(name,args).abortSignal(signal);
+  if(name!=='tables_observe_payments_v2')return f.adapter.rpc(name,args).abortSignal(signal);
   requests++;
   // Receipt detail sync commits between the context read and the observe call.
   if(race){race=false;await f.db.exec('update pos_sales_receipts set final_amount=120000');}
