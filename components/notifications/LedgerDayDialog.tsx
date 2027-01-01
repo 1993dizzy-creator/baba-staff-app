@@ -16,7 +16,7 @@ import { ledgerDayText, notificationDetailText, notificationText } from "@/lib/t
 export function LedgerDayDialog({ title, day, counts, lang, unfolded, notice, onToggle, onOpen, onMore, onReload, onClose }: {
   title: string; counts: string; lang: CardLang; notice: string;
   /** total: of the whole day, null = not known. */
-  day: { date: string | null; items: NotificationItem[]; partial: boolean; total: number | null; reading: boolean; failed: boolean; stale: boolean; more: boolean };
+  day: { date: string | null; items: NotificationItem[]; partial: boolean; total: number | null; reading: boolean; failed: boolean; stale: "changed" | "unverified" | null; more: boolean };
   /** Kept by the page, so that the window comes back as it was left for a single notification. */
   unfolded: ReadonlySet<string>; onToggle: (key: string) => void;
   onOpen: (item: NotificationItem) => void; onMore: () => void; onReload: () => void; onClose: () => void;
@@ -42,7 +42,7 @@ export function LedgerDayDialog({ title, day, counts, lang, unfolded, notice, on
     <p data-ledger-day style={styles.subject}>{counts}</p>
     {notice ? <p role="status" style={{ ...styles.note, color: "#15803d", fontWeight: 700 }}>{notice}</p> : null}
     {day.failed ? <p role="alert" style={{ ...styles.note, color: "#b91c1c", fontWeight: 700 }}>{t.failed}</p>
-      : day.stale ? <p data-ledger-stale role="status" style={{ ...styles.note, color: "#b45309", fontWeight: 700 }}>{t.stale}</p> : null}
+      : day.stale ? <p data-ledger-stale={day.stale} role="status" style={{ ...styles.note, color: "#b45309", fontWeight: 700 }}>{day.stale === "changed" ? t.stale : t.unverified}</p> : null}
     {(day.failed || day.stale) && !day.reading ? <button type="button" style={{ ...styles.button, flex: "none" }} onClick={onReload}>{t.retry}</button> : null}
     {day.items.length ? <p style={styles.note}>{t.then}</p> : !day.reading && !day.failed ? <p style={styles.note}>{t.none}</p> : null}
     {day.items.length && day.partial ? <p data-ledger-partial style={styles.note}>{t.partialNote(day.items.length, day.total)}</p> : null}

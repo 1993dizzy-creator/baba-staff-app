@@ -29,6 +29,16 @@ export function mergeDayPage(loaded: NotificationItem[], page: { items: Notifica
 }
 export const sameDaySummary = (a: LedgerDaySummary, b: LedgerDaySummary) => a.open === b.open && a.total === b.total
   && (a.changedAt === b.changedAt || Date.parse(a.changedAt ?? "") === Date.parse(b.changedAt ?? ""));
+/**
+ * FIX-02: what an open day may claim against the list as it was read last. latest = the day's numbers in it; a day that is
+ * missing there proves nothing by itself: it may be resolved, moved, or only out of the loaded pages.
+ * noneOpen: the list has every unresolved one that this day could have, so a day read as resolved still is.
+ */
+export function dayFreshness(day: { known: LedgerDaySummary | null; absent: boolean; unsure: boolean }, latest: LedgerDaySummary | undefined, noneOpen: boolean): "current" | "changed" | "unverified" {
+  if (day.unsure) return "unverified";
+  if (latest) return day.absent || (day.known && !sameDaySummary(day.known, latest)) ? "changed" : "current";
+  return day.absent || (day.known?.open === 0 && noneOpen) ? "current" : "unverified";
+}
 /** After this user confirmed one that was unresolved. */
 export const confirmedInDay = (day: LedgerDaySummary, at: string | undefined): LedgerDaySummary => ({ ...day, open: Math.max(0, day.open - 1),
   changedAt: at && !(Date.parse(at) <= Date.parse(day.changedAt ?? "")) ? at : day.changedAt });

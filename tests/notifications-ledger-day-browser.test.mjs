@@ -11,7 +11,7 @@ const CHECK = '/api/notifications/check';
 const stubs = {
   '@/components/Container': 'module.exports=({children})=>require("react").createElement("main",{style:{padding:12,maxWidth:720,margin:"0 auto",fontFamily:"sans-serif"}},children);',
   '@/components/notifications/PushDeviceSettings': 'module.exports=()=>null;',
-  '@/components/notifications/NotificationRefreshButton': 'exports.NotificationRefreshButton=props=>require("react").createElement("button",props,"R");',
+  '@/components/notifications/NotificationRefreshButton': 'exports.NotificationRefreshButton=()=>require("react").createElement("button",{"data-refresh":true,onClick:()=>void require("@/lib/notifications/client").refreshNotificationSummary("manual")},"R");',
   '@/lib/auth/client-session': 'exports.attendanceFetch=(...args)=>window.qa.fetch(...args);',
   '@/components/attendance/useMonthlyAttendanceSummary': 'exports.invalidateMonthlyAttendanceSummary=()=>{};',
 };
@@ -198,4 +198,87 @@ test('pages and tabs: one card with exact numbers, a mixed day is never resolved
   await page.getByRole('button', { name: '해결', exact: true }).click(); await list(page, [done]); await page.locator('[data-ledger-day-card][data-status="unknown"]').waitFor();
   assert.deepEqual(await cards(page), [['2026-12-31', '12/31 · 미해결 여부 미확인 · 확인된 해결 1건', 'unknown']]);
   assert.equal(await page.locator('[data-ledger-day-card] [data-notification-status]').innerText(), T.unknownState);
+}));
+
+// FIX-02: the list was read again while the window of a day is open, as the bell does (every 120 s, on return, by hand).
+const refresh = async page => { await page.locator('[data-refresh]').evaluate(b => b.click()); await reply(page, '/api/notifications/summary', { ok: true, available: true, unreadCount: 0, openCount: 0 }); };
+const state = async page => { await settled(page); await page.waitForTimeout(80); const note = dialog(page).locator('[data-ledger-stale]'); return [await note.count() ? await note.getAttribute('data-ledger-stale') : null, await dialog(page).locator('[data-ledger-day]').innerText()]; };
+const reload = page => dialog(page).getByRole('button', { name: T.retry, exact: true }).click({ timeout: 3000 });
+const pos = id => ({ ...day[0], id, typeCode: 'sales.payment_mismatch', domain: 'sales', titleKo: 'POS', titleVi: 'POS', bodyKo: 'x', bodyVi: 'x', detail: null, subjectType: 'x' });
+const closed = day.map(i => ({ ...i, status: 'resolved', checkVersion: null })), checked = (at, n = 5) => ({ ledgerDays: [sum(0, n, { changedAt: at })] }), LATER = '2027-01-01T05:00:00Z';
+const PREVIOUS = '12/31 · 이전 조회 기준 미해결 4건 / 전체 5건', dayReads = async page => (await requests(page)).filter(r => r.includes('ledger_day')).length;
+async function opened(page, listed = day.map(bare), more = DAYS) { await open(page, listed, more); await openDay(page); await answer(page, [...day, done]); await section(page, CASH_KEY).waitFor(); }
+
+test('the last unresolved one ends by itself or by another administrator: the day leaves the list, what is shown is called earlier, and is read again only when asked', options, with_(async page => {
+  for (const [who, rows] of [['by itself', closed], ['another administrator', closed.map((i, n) => (n ? i : { ...i, check: { at: LATER, by: 'QA Master' } }))]]) {
+    await opened(page); await section(page, CASH_KEY).locator('[aria-expanded]').click();
+    await refresh(page); await list(page, [bare(other)], { ledgerDays: [sum(1, 1, { date: '2026-12-25' })] });
+    assert.deepEqual(await state(page), ['unverified', PREVIOUS], who);
+    assert.deepEqual([await dialog(page).locator('[data-ledger-item="85"]').getAttribute('data-status'), await dayReads(page)], ['open', 1], 'kept as it was read, nothing asked by itself');
+    // Failed: still the earlier state, no zero and nothing resolved.
+    await reload(page); await answer(page, [], {}, { status: 503 }); await dialog(page).getByRole('alert').waitFor();
+    assert.equal((await state(page))[1], PREVIOUS); assert.doesNotMatch(await text(page), /모두 해결| 0건/); assert.equal(await dialog(page).locator('[data-ledger-item="85"]').count(), 1);
+    await reload(page); await answer(page, [...rows, done], checked(LATER));
+    assert.deepEqual(await state(page), [null, '12/31 · 전체 5건 모두 해결']); assert.equal(await dialog(page).locator('[data-ledger-item="85"]').getAttribute('data-status'), 'resolved');
+    // The next refreshes say nothing else: the whole unresolved list has none of it.
+    await refresh(page); await list(page, [bare(other)], { ledgerDays: [sum(1, 1, { date: '2026-12-25' })] });
+    assert.deepEqual([await state(page), await dayReads(page)], [[null, '12/31 · 전체 5건 모두 해결'], 3]);
+  }
+}));
+
+test('out of the pages of the list is not resolved; a failed refresh proves nothing; some resolved and a new one are told as before', options, with_(async page => {
+  const button = [pos(99), pos(98)];
+  await opened(page, day.map(bare), { ...DAYS, nextBeforeId: 82 });
+  await refresh(page); await list(page, button, { nextBeforeId: 98, ledgerDays: [] }); assert.deepEqual(await state(page), ['unverified', PREVIOUS]);
+  await reload(page); await answer(page, [...day, done]); assert.deepEqual(await state(page), [null, '12/31 · 미해결 4건 / 전체 5건']);
+  await refresh(page); await reply(page, '/api/notifications?days=1&filter=open', { ok: false }, { status: 500 }); assert.deepEqual(await state(page), ['unverified', PREVIOUS]);
+  await refresh(page); await list(page, day.map(bare), DAYS); assert.deepEqual(await state(page), [null, '12/31 · 미해결 4건 / 전체 5건'], 'seen again unchanged');
+  await refresh(page); await list(page, day.slice(1).map(bare), { ledgerDays: [sum(3, 5, { changedAt: LATER })] }); assert.deepEqual(await state(page), ['changed', '12/31 · 미해결 3건 / 전체 5건']);
+  // Read as resolved, but the list does not reach down to it: a reopened one could be below.
+  await reload(page); await answer(page, [...closed, done], checked(LATER));
+  await refresh(page); await list(page, button, { nextBeforeId: 98, ledgerDays: [] }); assert.deepEqual(await state(page), ['unverified', '12/31 · 이전 조회 기준 전체 5건 모두 해결']);
+  await refresh(page); await list(page, button, { nextBeforeId: 60, ledgerDays: [] }); assert.deepEqual(await state(page), [null, '12/31 · 전체 5건 모두 해결']);
+  await refresh(page); await list(page, [bare(expense(97, 'store_cash', 1000))], { ledgerDays: [sum(1, 6, { changedAt: '2027-01-01T06:00:00Z' })] }); assert.deepEqual(await state(page), ['changed', '12/31 · 미해결 1건 / 전체 6건']);
+}));
+
+test('moved to another day or no longer allowed: no number and nothing resolved is claimed; lost rights and another account close it', options, with_(async page => {
+  await opened(page); await refresh(page); await list(page, [bare(other)], { ledgerDays: [sum(5, 5, { date: '2027-01-01' })] }); assert.deepEqual(await state(page), ['unverified', PREVIOUS]);
+  await reload(page); await answer(page, [], { ledgerDays: [] });
+  assert.deepEqual(await state(page), [null, `12/31 · ${T.absent}`]); assert.ok((await text(page)).includes(T.none)); assert.doesNotMatch(await text(page), /해결|0건/);
+  await refresh(page); await list(page, [bare(other)], { ledgerDays: [] }); assert.equal((await state(page))[0], null);
+  await refresh(page); await list(page, day.map(bare), DAYS); assert.deepEqual(await state(page), ['changed', '12/31 · 미해결 4건 / 전체 5건'], 'back again');
+  await reload(page); await answer(page, [], { ok: false }, { status: 403 }); await dialog(page).waitFor({ state: 'detached' }); assert.deepEqual(await cards(page), []);
+  await opened(page); await refresh(page); await list(page, [], { ledgerDays: [] }); assert.equal((await state(page))[0], 'unverified'); await reload(page);
+  await page.evaluate(() => { localStorage.setItem('baba_user', JSON.stringify({ id: 2, role: 'owner' })); window.dispatchEvent(new Event('baba_user_updated')); });
+  await dialog(page).waitFor({ state: 'detached' }); await list(page, [], { ledgerDays: [] }); await settled(page); assert.deepEqual([await dialog(page).count(), await cards(page)], [0, []]);
+}));
+
+test('the own last confirmation: resolved at once and after the refresh, without a warning or another read of the day', options, with_(async page => {
+  const last = [day[0], ...closed.slice(1), done];
+  await open(page, [bare(day[0])], { ledgerDays: [sum(1, 5)] }); await openDay(page); await answer(page, last, { ledgerDays: [sum(1, 5)] });
+  await section(page, CASH_KEY).locator('[aria-expanded]').click(); await showItem(page, 85); await confirmButton(page).click();
+  await reply(page, CHECK, { ok: true, available: true, already: false, check: { at: LATER, by: 'QA Owner' } }, { method: 'POST' });
+  await dialog(page).locator('[data-ledger-item="85"][data-status="resolved"]').waitFor();
+  assert.equal(await dialog(page).locator('[data-ledger-day]').innerText(), '12/31 · 전체 5건 모두 해결');
+  await reply(page, '/api/notifications/summary', { ok: true, available: true, unreadCount: 0, openCount: 0 }); await list(page, [], { ledgerDays: [] });
+  assert.deepEqual([await state(page), await dayReads(page)], [[null, '12/31 · 전체 5건 모두 해결'], 1]);
+}));
+
+test('a first read that fails after the day left the list, more than one page, and KO/VI at 320, 390 and 1280 px', options, with_(async page => {
+  await open(page, day.map(bare), DAYS); await openDay(page); await refresh(page); await reply(page, '/api/notifications?days=1&filter=open', { ok: true, available: true, items: [], nextBeforeId: null, ledgerDays: [] }); await answer(page, [], {}, { status: 500 });
+  await dialog(page).getByRole('alert').waitFor(); assert.equal((await state(page))[1], PREVIOUS); assert.doesNotMatch(await text(page), / 0건|모두 해결/);
+  const many = Array.from({ length: 70 }, (_, n) => expense(1000 - n, 'store_cash', 1000 + n)), numbers = { ledgerDays: [sum(70, 70)] };
+  await open(page, many.slice(0, 30).map(bare), { nextBeforeId: 971, ...numbers }); await openDay(page); await answer(page, many.slice(0, 50), { nextBeforeId: 951, ...numbers });
+  await refresh(page); await list(page, [], { ledgerDays: [] }); assert.equal((await state(page))[0], 'unverified');
+  const more = dialog(page).locator('[data-ledger-more]'); await more.click(); await answer(page, many.slice(50).map(i => ({ ...i, status: 'resolved', checkVersion: null })), { ledgerDays: [sum(0, 70, { changedAt: LATER })] });
+  assert.deepEqual(await state(page), ['changed', '12/31 · 전체 70건 모두 해결'], 'the first page is still the earlier one'); await reload(page); await answer(page, many.slice(0, 50), { nextBeforeId: 951, ledgerDays: [sum(70, 70, { changedAt: LATER })] });
+  assert.deepEqual([await state(page), await more.count()], [[null, '12/31 · 미해결 70건 / 전체 70건'], 1]);
+  const shots = mkdtempSync('.local/notification-ledger-day-stale-');
+  for (const lang of ['ko', 'vi']) for (const width of [320, 390, 1280]) {
+    const t = ledgerDayText[lang]; await open(page, day.map(bare), DAYS, { lang, width }); await openDay(page); await answer(page, [...day, done]); await section(page, CASH_KEY).waitFor();
+    await refresh(page); await list(page, [], { ledgerDays: [] }); await state(page); const shown = await text(page);
+    assert.ok(shown.includes(t.unverified) && shown.includes(t.previous(t.open(4, 5, false))) && shown.includes(t.retry), `${lang} ${width}`);
+    assert.ok(await page.evaluate(() => { const d = document.querySelector('[data-notification-detail-dialog]'); return document.documentElement.scrollWidth <= innerWidth && d.scrollWidth <= d.clientWidth; }), `${lang} ${width} fits`);
+    await page.screenshot({ path: `${shots}/${lang}-${width}.png` });
+  }
 }));

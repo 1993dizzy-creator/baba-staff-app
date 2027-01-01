@@ -16,7 +16,7 @@ import { useLanguage } from "@/lib/language-context";
 import { ledgerDayText, notificationDetailText, notificationText } from "@/lib/text/notifications";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
 import { dayMonth, notificationCardText } from "@/lib/notifications/card";
-import { confirmedInDay, dayState, ledgerDayKey, loadedDayCounts, mergeDayPage, ofLedgerDay, sameDaySummary, type LedgerDayCounts } from "@/lib/notifications/ledger-day";
+import { confirmedInDay, dayFreshness, dayState, ledgerDayKey, loadedDayCounts, mergeDayPage, ofLedgerDay, sameDaySummary, type LedgerDayCounts } from "@/lib/notifications/ledger-day";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
 import { ExtraWorkApprovalResult, slimButtonStyles, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
@@ -62,8 +62,9 @@ const addDays = (known: DaySummaries, days: LedgerDaySummary[] | null): DaySumma
 /**
  * The open window of one audited day. read = the notifications come from the day itself (asked when it was opened, one
  * page at a time), otherwise only the loaded ones are known. known: the numbers that belong to what is shown.
+ * last: its numbers when it was opened or read last. absent: the day was read and has nothing for this user. unsure: the list could not be read again since.
  */
-type OpenLedgerDay = { key: string; date: string | null; title: string; read: boolean; items: NotificationItem[]; next: number | null; known: LedgerDaySummary | null;
+type OpenLedgerDay = { key: string; date: string | null; title: string; read: boolean; items: NotificationItem[]; next: number | null; known: LedgerDaySummary | null; last: LedgerDaySummary | null; absent: boolean; unsure: boolean;
   reading: boolean; failed: boolean; unfolded: ReadonlySet<string> };
 const LEDGER_DAY_PAGE = 50;
 
@@ -239,6 +240,7 @@ function NotificationCenter() {
     if (!current()) return;
     setRefreshing(false);
     if (outcome.kind === "denied") return deny();
+    setLedgerDay((day) => day && { ...day, unsure: outcome.kind !== "ok" });
     if (outcome.kind === "unavailable") { setItems([]); setState("unavailable"); return; }
     if (outcome.kind === "error") { setActionError(t.refreshFailed); return; }
     listReadRef.current = true;
@@ -361,8 +363,8 @@ function NotificationCenter() {
   function openDay(key: string, title: string) {
     setNotice("");
     dayControllerRef.current?.abort();
-    const date = key.startsWith("id:") ? null : key, read = date !== null && daySummaries?.has(date) === true;
-    setLedgerDay({ key, date, title, read, items: read ? [] : ofLedgerDay(items, key), next: null, known: null, reading: read, failed: false, unfolded: NONE });
+    const date = key.startsWith("id:") ? null : key, read = date !== null && daySummaries !== null;
+    setLedgerDay({ key, date, title, read, items: read ? [] : ofLedgerDay(items, key), next: null, known: null, last: (date !== null && daySummaries?.get(date)) || null, absent: false, unsure: false, reading: read, failed: false, unfolded: NONE });
     if (read) void readDay(date, null, true);
   }
 
@@ -381,12 +383,17 @@ function NotificationCenter() {
     if (result.kind === "denied") return deny();
     if (result.kind !== "ok" || result.days === null) return change((day) => ({ ...day, reading: false, failed: true }));
     const { nextBeforeId: next } = result, page = result.items;
-    const summary = result.days.find((day) => day.date === date) ?? { date, open: 0, total: 0, severity: null, latestAt: null, changedAt: null };
+    const summary = result.days.find((day) => day.date === date);
+    if (!summary) {
+      // Nothing of this day for this user (moved, or no longer allowed): neither a number nor a resolution.
+      setDaySummaries((known) => known && new Map([...known].filter(([other]) => other !== date)));
+      return change((day) => ({ ...day, reading: false, items: [], next: null, known: null, last: null, absent: true, unsure: false }));
+    }
     setDaySummaries((known) => addDays(known, [summary]));
     change((day) => {
       const first = day.known === null || fresh || (before === null && next === null);
       const loaded = fresh ? [] : day.items, lowest = loaded.at(-1)?.id ?? Infinity;
-      return { ...day, reading: false, items: mergeDayPage(loaded, { items: page, next }, before), known: first ? summary : day.known,
+      return { ...day, reading: false, items: mergeDayPage(loaded, { items: page, next }, before), known: first ? summary : day.known, last: summary, absent: false, unsure: false,
         // A page read again above the last one leaves the end where it was.
         next: next !== null && next > lowest ? day.next : next };
     });
@@ -438,7 +445,7 @@ function NotificationCenter() {
     const own = ledgerDay?.items.find((item) => item.id === id);
     if (ledgerDay && own?.status === "open") {
       const { date, known } = ledgerDay;
-      setLedgerDay((day) => day && { ...day, items: day.items.map(handled), known: day.known && confirmedInDay(day.known, check?.at) });
+      setLedgerDay((day) => day && { ...day, items: day.items.map(handled), known: day.known && confirmedInDay(day.known, check?.at), last: day.last && confirmedInDay(day.last, check?.at) });
       setDaySummaries((current) => {
         const latest = date === null ? undefined : current?.get(date);
         return latest && known && sameDaySummary(latest, known) ? addDays(current, [confirmedInDay(latest, check?.at)]) : current;
@@ -460,15 +467,22 @@ function NotificationCenter() {
     const summary = daySummaries?.get(key);
     return summary ? { open: summary.open, total: summary.total, atLeast: false } : loadedDayCounts(key, loaded, { filter, more: nextBeforeId !== null || daySummaries !== null });
   };
-  const dayText = (key: string, loaded: NotificationItem[]) => {
-    const words = ledgerDayText[lang], counts = countsOf(key, loaded), state = dayState(counts), date = key.startsWith("id:") ? words.dayUnknown : dayMonth(key, lang);
-    return `${date} · ${state === "open" ? words.open(counts.open, counts.total, counts.atLeast) : state === "unknown" ? words.unknown(loaded.length) : words.resolved(counts.total ?? loaded.length, counts.total !== null)}`;
+  const dayText = (key: string, loaded: NotificationItem[], counts = countsOf(key, loaded), earlier = false) => {
+    const words = ledgerDayText[lang], state = dayState(counts), date = key.startsWith("id:") ? words.dayUnknown : dayMonth(key, lang);
+    const numbers = state === "open" ? words.open(counts.open, counts.total, counts.atLeast) : state === "unknown" ? words.unknown(loaded.length) : words.resolved(counts.total ?? loaded.length, counts.total !== null);
+    return `${date} · ${earlier ? words.previous(numbers) : numbers}`;
   };
   // Without the day itself (older DB) the loaded list is the newest there is; those it no longer has keep only a proven end.
   const dayItems = !ledgerDay ? [] : ledgerDay.read ? ledgerDay.items
     : [...ofLedgerDay(items, ledgerDay.key), ...ledgerDay.items.filter((item) => item.status !== "open" && !items.some((loaded) => loaded.id === item.id))].sort((a, b) => b.id - a.id);
   const dayLatest = ledgerDay?.date ? daySummaries?.get(ledgerDay.date) : undefined;
-  const dayCounts = ledgerDay ? countsOf(ledgerDay.key, dayItems) : null;
+  // The unresolved list holds every unresolved one from its last id on.
+  const noneOpen = filter === "open" && (nextBeforeId === null || (ledgerDay?.next === null && dayItems.every((item) => item.id >= nextBeforeId)));
+  const freshness = ledgerDay?.read ? dayFreshness(ledgerDay, dayLatest, noneOpen) : "current";
+  // The numbers of the list, or those of the earlier read, which are called so.
+  const dayNumbers = ledgerDay?.read ? dayLatest ?? ledgerDay.last : null;
+  const dayCounts: LedgerDayCounts | null = !ledgerDay ? null : dayNumbers ? { open: dayNumbers.open, total: dayNumbers.total, atLeast: false } : countsOf(ledgerDay.key, dayItems);
+  const dayHead = !ledgerDay || !dayCounts ? "" : ledgerDay.absent && !dayLatest ? `${dayMonth(ledgerDay.key, lang)} · ${ledgerDayText[lang].absent}` : dayText(ledgerDay.key, dayItems, dayCounts, freshness === "unverified");
   const shown = work === "all" ? items : items.filter((item) => notificationWork(item) === work);
 
   return (
@@ -617,9 +631,9 @@ function NotificationCenter() {
 
       {extraWorkGroup ? <ExtraWorkReviewDialog key={extraWorkGroup.key} lang={lang} name={extraWorkGroup.name} userId={extraWorkGroup.userId} month={extraWorkGroup.month} isOpenEvent={extraWorkOpen}
         ids={extraWorkGroup.reviews.map((review) => review.attendanceRecordId)} initial={extraWorkGroup.reviews} onClose={closeExtraWork} /> : null}
-      {ledgerDay && dayCounts && !selected ? <LedgerDayDialog title={ledgerDay.title} counts={dayText(ledgerDay.key, dayItems)} lang={lang} unfolded={ledgerDay.unfolded} notice={notice}
+      {ledgerDay && dayCounts && !selected ? <LedgerDayDialog title={ledgerDay.title} counts={dayHead} lang={lang} unfolded={ledgerDay.unfolded} notice={notice}
         day={{ date: ledgerDay.date, items: dayItems, total: dayCounts.total, reading: ledgerDay.reading, failed: ledgerDay.failed, more: ledgerDay.next !== null,
-          stale: Boolean(ledgerDay.known && dayLatest && !sameDaySummary(ledgerDay.known, dayLatest)),
+          stale: freshness === "current" ? null : freshness,
           partial: ledgerDay.read ? ledgerDay.next !== null || ledgerDay.failed || dayItems.length < (ledgerDay.known?.total ?? 0) : dayCounts.atLeast || dayCounts.total === null }}
         onToggle={(key) => setLedgerDay((current) => { if (!current) return current; const next = new Set(current.unfolded); if (!next.delete(key)) next.add(key); return { ...current, unfolded: next }; })}
         onMore={() => { if (ledgerDay.date && ledgerDay.next) void readDay(ledgerDay.date, ledgerDay.next, false); }}
