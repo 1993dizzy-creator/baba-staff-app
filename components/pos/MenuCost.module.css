@@ -228,6 +228,47 @@ button.variantRow:hover, button.variantRow:focus-visible { background: #f4f8fb; 
 .preparationActions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .preparationActions button, .preparationCard button, .fold[data-option-relationship] input, .fold[data-option-relationship] select, .noCost[data-verify] button { min-height: 44px; }
 .field [data-preparation-scope] { min-height: 44px; max-width: 100%; }
+.displayToolbar { display: contents; }
+.displayToolbar:has(.displayGear) { display: flex; align-items: stretch; gap: 8px; }
+.displayToolbar:has(.displayGear) > .menuParts { flex: 1; min-width: 0; min-height: 44px; }
+.displayGear { display: grid; place-items: center; align-self: center; min-width: 44px; min-height: 44px; margin-top: 10px; padding: 0; border: 1px solid #cbd5e1; border-radius: 9px; background: #fff; color: #141c29; cursor: pointer; }
+.displayGear:disabled { opacity: .5; cursor: not-allowed; }
+.displayDialog { height: min(860px, calc(100dvh - 32px)); }
+.displayHeading { display: flex; align-items: center; gap: 4px; flex: 1; }
+.displayHeading h2 { margin: 0; font-size: 18px; }
+.displayHeading .closeButton { font-size: 21px; }
+.displayBody { padding-top: 12px; }
+.displayBody .displayParts { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin-top: 10px; }
+.displayParts button { min-width: 0; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+.displayParts button[aria-pressed="true"] { background: #206660; color: #fff; }
+.displayTargetParts button[aria-pressed="true"] { background: #141c29; }
+.displayBody .categories { margin-top: 8px; }
+.displayBody .categories button { min-height: 44px; }
+.displayBody .categories button:first-child { position: sticky; left: 0; z-index: 1; }
+.displaySelectAll { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; margin-top: 5px; color: #526079; font-size: 13px; cursor: pointer; }
+.displaySelectAll input, .displayRow input { width: 18px; height: 18px; margin: 0; accent-color: #206660; }
+.displayList li + li { border-top: 1px solid #dce1e7; }
+.displayRow { display: grid; grid-template-columns: 20px 43px minmax(0, 1fr); gap: 8px; align-items: center; min-height: 56px; padding: 8px; cursor: pointer; }
+.displayRow[data-selected="true"] { background: #e8f4f1; }
+.displayRow:focus-within { outline: 2px solid #206660; outline-offset: -2px; }
+.displayRow span, .displayTarget span { min-width: 0; }
+.displayRow strong, .displayTarget strong, .displayRow small, .displayTarget small { display: block; overflow-wrap: anywhere; }
+.displayRow small, .displayTarget small, .displayComparison small { color: #526079; }
+.displaySelection { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; margin-top: 5px; color: #206660; }
+.displaySelection small { display: block; color: #526079; }
+.displaySelection button, .displayMessage button { min-height: 44px; }
+.displayTarget { display: grid; grid-template-columns: 43px minmax(0, 1fr); align-items: center; gap: 8px; padding: 10px; background: #f6f8fa; }
+.displayDestination select { min-height: 44px; max-width: 100%; }
+.displayComparison { padding: 10px; overflow-wrap: anywhere; }
+.displayComparison div { display: grid; gap: 4px; }
+.displayComparison div + div { border-top: 1px solid #dce1e7; margin-top: 8px; padding-top: 8px; color: #206660; }
+.displayNotice { padding: 10px; border-radius: 8px; background: #e8f4f1; color: #206660; font-size: 13px; }
+.displayFooter { flex: none; }
+.displayFooter p { margin-bottom: 0; text-align: center; overflow-wrap: anywhere; }
+.displayActions { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px; }
+.displayActions button { min-height: 44px; min-width: 0; padding-inline: 6px; white-space: normal; overflow-wrap: anywhere; }
+.displayMessage { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; margin-bottom: 8px; color: #9a3412; font-size: 13px; }
+@media (max-width: 760px) { .displayDialog { height: 100dvh; } }
 .fold[data-option-relationship] input, .fold[data-option-relationship] select { max-width: 100%; }
 .fold[data-option-relationship] input[type="checkbox"] { min-height: 0; }
 .preparationMaterials { margin: 8px 0; padding: 0; list-style: none; }

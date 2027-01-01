@@ -10,11 +10,11 @@ pg.types.setTypeParser(1082, value => value); pg.types.setTypeParser(20, Number)
 export const MIGRATION = readFileSync('supabase/migrations/20261226160234_pos_cost_recipes.sql', 'utf8');
 // The columns this feature reads, with production types, plus the tables that must never change.
 const BASE = `
-  create table users(id bigint primary key, username text, name text, role text, is_active boolean not null);
+  create table users(id bigint primary key, username text, name text, role text, is_active boolean not null, app_login_enabled boolean default true);
   create table inventory(id bigint primary key, item_name text not null, item_name_vi text, code text, part text not null, unit text not null, quantity numeric not null default 5,
     purchase_price numeric, package_content_quantity numeric, package_content_unit text, is_active boolean not null default true, category text, category_vi text);
   create table inventory_price_logs(id bigint generated always as identity, item_id bigint not null, new_price numeric not null, business_date date not null, changed_at timestamptz not null);
-  create table pos_products(id bigint primary key, source text not null default 'cukcuk', pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
+  create table pos_products(id bigint primary key, source text not null default 'cukcuk', branch_id text, pos_item_id text, item_code text, item_name text not null, item_name_vi text, category_name text, unit_price numeric not null default 0, is_active boolean not null default true, raw_json jsonb);
   create table pos_item_mappings(id bigint primary key, pos_product_id bigint references pos_products(id) on update cascade on delete restrict,
     target_type text not null default 'product', pos_option_id text, mapping_type text not null, inventory_item_id bigint references inventory(id) on delete restrict,
     quantity_multiplier numeric(12,4) not null default 1, source_quantity numeric check(source_quantity > 0), source_unit text,
@@ -123,6 +123,7 @@ async function rpc(name, args, on = service) {
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const coreRoute = load('app/api/admin/pos/menu-costs/core/route.ts', stubs, cache);
   const optionPreparationRoute = load('app/api/admin/pos/option-preparation/route.ts', stubs, cache);
+  const displayClassificationRoute = load('app/api/admin/pos/menu-display-classification/route.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
   const connectionRoute = load('app/api/admin/pos/menu-connection/route.ts', stubs, cache);
   const legacyMappingRoute = load('app/api/admin/pos/mappings/[id]/route.ts', stubs, cache);
@@ -130,11 +131,11 @@ async function rpc(name, args, on = service) {
   const catalogRoute = load('app/api/admin/pos/mappings/route.ts', stubs, cache);
   const legacyRecipeRoute = load('app/api/admin/pos/mappings/[id]/recipes/[recipeId]/route.ts', stubs, cache);
   const legacyRecipesRoute = load('app/api/admin/pos/mappings/[id]/recipes/route.ts', stubs, cache);
-  const routeAt = (revision, path) => load(path, stubs, new Map(),
+  const routeAt = (revision, path, overrides = []) => load(path, new Map([...stubs, ...overrides]), new Map(),
     execFileSync('git', ['show', `${revision}:${path}`], { encoding: 'utf8', windowsHide: true }));
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot, routeAt, optionPreparationRoute };
+return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot, routeAt, optionPreparationRoute, displayClassificationRoute };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

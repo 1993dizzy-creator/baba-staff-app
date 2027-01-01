@@ -8,6 +8,7 @@ import { classifyMenu, menuTitle } from '../lib/pos/menu-part.ts';
 import { POS_MENU_NAMES } from './helpers/pos-menu-names.mjs';
 import { stockItems } from './helpers/inventory-stock.mjs';
 import { optionPreparationText } from '../lib/text/option-preparation.ts';
+import { displayClassificationText, menuDisplayName } from '../lib/text/menu-display-classification.ts';
 
 const css = 'body{margin:0;font-family:Arial,sans-serif} *{box-sizing:border-box} button,input,select{font-family:inherit}\n'
   + '@scope (.page) {\n' + readFileSync('app/(protected)/admin/pos/mappings/page.module.css', 'utf8') + '\n}\n'
@@ -40,6 +41,7 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
     window.deductionMode = ''; window.deductionRequests = {}; window.deductionEnabled = deductionEnabled;
     window.connectionMode = ''; window.connectionRequests = {};
     window.preparationMode = '';
+    window.displayMode = ''; window.displayRequests = {};
     window.confirm = () => window.confirmAnswer;
     const json = (body, status = 200) => Response.json(body, { status });
     window.fetch = async (url, init) => { url = String(url);
@@ -100,6 +102,29 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
         }
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
+      if (url.endsWith('/menu-display-classification')) {
+        const previous = window.displayRequests[body.requestId];
+        if (previous) return json(previous);
+        if (window.displayMode === 'conflict') {
+          window.displayMode = '';
+          return json({ ok: false, code: 'POS_DISPLAY_CONFLICT' }, 409);
+        }
+        const rows = body.items.map(({ productId }) => {
+          const current = window.db.displayClassifications.find(row => row.productId === productId);
+          const after = body.destination ?? current.defaultDisplay;
+          const changed = current.display.part !== after.part || current.display.category !== after.category;
+          if (changed) current.revision += 1;
+          current.display = after;
+          current.status = after.part === current.defaultDisplay.part && after.category === current.defaultDisplay.category ? 'default' : 'custom';
+          return { current, changed };
+        });
+        const result = structuredClone({ ok: true, rows: rows.map(row => row.current),
+          changed: rows.filter(row => row.changed).length, unchanged: rows.filter(row => !row.changed).length,
+          restored: rows.filter(row => row.changed && row.current.status === 'default').length });
+        window.displayRequests[body.requestId] = result;
+        if (window.displayMode === 'lost') { window.displayMode = ''; throw new Error('response lost'); }
+        return json(result);
+      }
       if (url.endsWith('/option-preparation')) {
         const state = window.db.optionPreparations?.find(({ context }) => context.productId === body.productId && context.optionId === body.optionId);
         if (!state) return json({ ok: false, code: 'POS_OPTION_UNAVAILABLE' }, 503);
@@ -225,6 +250,122 @@ const info = async (page, id) => {
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+for (const width of [320, 390, 1280]) test(`B menu display move and restore in KO and VI at ${width}px`, async () => {
+  const f = await fixture();
+  try {
+    const menus = [...DATA.menus, ...['B52', 'B54', 'B55', 'Một tên món rất dài không được tràn ngang ở màn hình nhỏ', 'Rượu absinthe 69', 'Rượu Tequila Shot']
+      .map((name, i) => menu(71 + i, `W${i + 1}`, name, 'Shot', 60000))].map(menu => ({ ...menu, displayBranchId: 'synthetic' }));
+    const reviewCode = 'W' + '9'.repeat(256);
+    menus.push({ ...menu(77, reviewCode, '긴이름검토'.repeat(16), 'Shot', 1),
+      nameVi: 'Tên dài cần kiểm tra '.repeat(16), displayBranchId: 'synthetic' });
+    const displayClassifications = menus.map(({ id, posItemId, code }) => {
+      const display = classifyMenu(code);
+      return { productId: id, source: 'cukcuk', branchId: 'synthetic', posItemId, code, revision: 0,
+        editable: id !== 77, defaultDisplay: display, display, status: id === 77 ? 'review' : 'default' };
+    });
+    const data = { ...DATA, menus, displayClassifications, canManageDisplayClassifications: true };
+    for (const lang of ['ko', 'vi']) {
+      const p = displayClassificationText[lang];
+      const page = await open(f, { lang, width, data });
+      const dialog = page.locator('[data-display-manager]');
+      const w6 = dialog.locator('[data-display-menu="76"]').getByRole('checkbox');
+      const mainGear = page.getByRole('button', { name: p.title });
+      await mainGear.waitFor();
+      assert.ok(await mainGear.evaluate(el => el.getBoundingClientRect().width >= 44 && el.getBoundingClientRect().height >= 44));
+      if (lang === 'ko' && width === 390) await shot(page, 'B-KO-390-list');
+      await mainGear.click();
+      await dialog.locator('[data-display-part=bar]').click();
+      await dialog.locator('[data-display-category=W]').click();
+      const review = dialog.locator('[data-display-menu="77"]');
+      const searchbox = dialog.getByRole('searchbox', { name: p.search });
+      await searchbox.fill(reviewCode);
+      await review.getByText(p.review, { exact: false }).waitFor();
+      assert.equal(await review.getByRole('checkbox').isDisabled(), true);
+      assert.equal(await dialog.getByRole('checkbox', { name: p.selectVisible }).isDisabled(), true);
+      assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      await searchbox.clear();
+      await w6.focus();
+      await w6.press('Space');
+      assert.equal(await dialog.getByRole('checkbox', { name: p.selectVisible }).evaluate(el => el.indeterminate), true);
+      if (lang === 'vi' && width === 320) await shot(page, 'B-VI-320-select');
+      if (lang === 'ko' && width === 390) await shot(page, 'B-KO-390-select');
+      await searchbox.fill('B52');
+      assert.equal(await dialog.locator('[data-display-menu="76"]').count(), 0);
+      await dialog.getByText(p.hidden(1), { exact: true }).waitFor();
+      await dialog.getByRole('checkbox', { name: p.selectVisible }).check();
+      await dialog.getByText(p.selected(2), { exact: true }).waitFor();
+      await page.evaluate(() => { window.confirmAnswer = false; });
+      await page.keyboard.press('Escape');
+      await dialog.getByText(p.selected(2), { exact: true }).waitFor();
+      await page.evaluate(() => { window.confirmAnswer = true; });
+      const nextLang = lang === 'ko' ? 'vi' : 'ko';
+      await page.evaluate(next => { window.qa.lang = next; window.mount(); }, nextLang);
+      await dialog.getByText(displayClassificationText[nextLang].selected(2), { exact: true }).waitFor();
+      await page.evaluate(lang => { window.qa.lang = lang; window.mount(); }, lang);
+      assert.equal(await searchbox.inputValue(), 'B52');
+      assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs/core']);
+      await dialog.getByRole('button', { name: p.moveSelected(2) }).click();
+      await dialog.getByRole('button', { name: p.cancel, exact: true }).click();
+      assert.equal(await page.evaluate(() => window.sent.length), 0);
+      if (lang === 'ko' && width === 390) {
+        await dialog.getByRole('button', { name: p.clear }).click();
+        await searchbox.clear();
+        await w6.check();
+        await dialog.getByRole('button', { name: p.moveSelected(1) }).click();
+        await dialog.locator('[data-target-part=etc]').click();
+        await dialog.getByLabel(p.targetCategory).selectOption('Z');
+        await shot(page, 'B-KO-390-preview');
+        await dialog.getByRole('button', { name: p.cancel, exact: true }).click();
+        await searchbox.fill('B52');
+        await dialog.getByRole('checkbox', { name: p.selectVisible }).check();
+      }
+      await dialog.getByRole('button', { name: p.moveSelected(2) }).click();
+      await dialog.locator('[data-target-part=etc]').click();
+      await dialog.getByLabel(p.targetCategory).selectOption('Z');
+      assert.ok((await dialog.locator('[data-display-comparison]').innerText()).includes(p.changed(2)));
+      assert.ok((await dialog.innerText()).includes(menuDisplayName({ part: 'bar', category: 'W' }, lang)));
+      assert.ok((await dialog.innerText()).includes(menuDisplayName({ part: 'etc', category: 'Z' }, lang)));
+      assert.equal(await dialog.evaluate(el => el.scrollWidth > el.clientWidth), false);
+      if (width === 390) {
+        await page.evaluate(() => { window.displayMode = 'conflict'; });
+        await dialog.getByRole('button', { name: p.save(2) }).click();
+        await dialog.getByRole('alert').getByText(p.conflict, { exact: false }).waitFor();
+        await dialog.getByRole('button', { name: p.refresh }).click();
+        await dialog.getByText(p.selected(2), { exact: true }).waitFor();
+        await dialog.getByRole('button', { name: p.moveSelected(2) }).click();
+        assert.equal(await dialog.getByLabel(p.targetCategory).inputValue(), 'Z');
+      }
+      await page.evaluate(() => { window.displayMode = 'lost'; });
+      await dialog.getByRole('button', { name: p.save(2) }).click();
+      await dialog.getByRole('alert').getByText(p.uncertainty, { exact: false }).waitFor();
+      await dialog.getByRole('button', { name: p.retry, exact: true }).click();
+      await dialog.getByRole('status').getByText(p.saved, { exact: false }).waitFor();
+      const attempts = await page.evaluate(() => window.sent);
+      assert.deepEqual(attempts.at(-1), attempts.at(-2));
+      await dialog.getByRole('button', { name: p.close, exact: true }).click();
+      await row(page, 76).waitFor();
+      assert.equal(await row(page, 76).locator('.menuCode').getAttribute('data-category-color'), 'W');
+      await page.locator('[data-part=bar]').click();
+      assert.equal(await row(page, 76).count(), 0);
+      await mainGear.click();
+      await dialog.locator('[data-display-part=etc]').click();
+      await dialog.locator('[data-display-category=Z]').click();
+      await w6.check();
+      await dialog.locator('[data-display-menu="71"]').getByRole('checkbox').check();
+      await dialog.getByRole('button', { name: p.restore, exact: true }).click();
+      await dialog.getByRole('button', { name: p.saveRestore(2) }).click();
+      await dialog.getByRole('status').getByText(p.restored(2), { exact: false }).waitFor();
+      await dialog.getByRole('button', { name: p.close, exact: true }).click();
+      await row(page, 76).click();
+      await page.getByRole('dialog').getByText('Rượu Tequila Shot', { exact: true }).waitFor();
+      await page.getByRole('dialog').getByRole('button', { name: menuCostText[lang].close, exact: true }).click();
+      assert.deepEqual(await page.evaluate(() => window.gets),
+        Array.from({ length: width === 390 ? 2 : 1 }, () => '/api/admin/pos/menu-costs/core'));
+      assert.equal(await page.locator('[data-advanced]').count(), 1);
+    }
+  } finally { await f.close(); }
+});
 
 const prepOption = (id, name, price) => ({ id, name, price, group: 'POS' });
 const prepRelation = (approved) => ({ version: approved ? 2 : null, valid: approved, source: approved ? 'cukcuk' : null,
