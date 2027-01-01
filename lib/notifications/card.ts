@@ -490,7 +490,7 @@ export function notificationCardText(item: CardSource, lang: CardLang): Notifica
 export type NotificationDetailView = {
   rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "party" | "issue" | "sheet" | "app" | "gap" | "residual"
     | "paymentStatus" | "businessDate" | "allocation" | "postings" | "content"
-    | "description" | "records" | "entries" | "processing" | "reason" | "attempts" | "source" | "evidence"; value: string; red?: boolean }[];
+    | "partyReported" | "previous" | "description" | "records" | "entries" | "processing" | "reason" | "attempts" | "source" | "evidence"; value: string; red?: boolean }[];
   /** The figures of the latest judgement. */
   items: PosShort[];
   /** The shortage the event began with; "unknown" = not recorded, absent = no short item to tell. */
@@ -526,6 +526,8 @@ export function localMinute(value: string | undefined, lang: CardLang): string {
 }
 function ledgerEvidence(detail: SheetDetail, lang: CardLang): Row[] {
   const words = PROCESSING_TEXT[lang], { info, entries } = detail, rows: Row[] = [];
+  const attemptText = (entry: { at?: string; result: string; requestId?: string; ref?: string }) =>
+    [localMinute(entry.at, lang), words.result[entry.result] ?? entry.result, entry.ref ?? entry.requestId].filter(Boolean).join(" · ");
   if (info?.description) rows.push({ key: "description", value: info.description });
   const amount = detail.facts?.amount;
   // Both sides absent is not a difference; with no amount compared nothing is known of the records.
@@ -543,8 +545,13 @@ function ledgerEvidence(detail: SheetDetail, lang: CardLang): Row[] {
     rows.push({ key: "processing", value: `${words.status[processing.status] ?? processing.status}${processing.at ? ` (${words.confirmed(localMinute(processing.at, lang))})` : ""}` },
       { key: "reason", value: [words.reason[processing.reason] ?? processing.reason, processing.note].filter(Boolean).join(" · ") });
   }
-  const attempts = processing?.attempts ?? (detail.attempt ? [{ result: "", ...detail.attempt }] : []);
-  if (attempts.length) rows.push({ key: "attempts", value: attempts.map((entry) => [localMinute(entry.at, lang), words.result[entry.result] ?? entry.result, entry.ref ?? entry.requestId].filter(Boolean).join(" · ")).join("\n") });
+  const attempts = processing?.attempts ?? [];
+  if (attempts.length) rows.push({ key: "attempts", value: attempts.map(attemptText).join("\n") });
+  // Before the latest state: an earlier one of the run, or the attempt the difference itself is about.
+  const before = info?.previous, known = detail.attempt && ![...attempts, ...(before?.attempts ?? [])].some((entry) => Date.parse(entry.at) === Date.parse(detail.attempt?.at ?? "")) ? detail.attempt : null;
+  const earlier = [...(before ? [[words.status[before.status] ?? before.status, before.at ? words.confirmed(localMinute(before.at, lang)) : null, words.reason[before.reason] ?? before.reason, before.note].filter(Boolean).join(" · "),
+    ...(before.attempts ?? []).map((entry) => attemptText(entry))] : []), ...(known ? [attemptText({ result: "", ...known })] : [])];
+  if (earlier.length) rows.push({ key: processing || before ? "previous" : "attempts", value: earlier.join("\n") });
   if (info?.source) rows.push({ key: "source", value: info.source });
   if (info?.evidence?.length) rows.push({ key: "evidence", value: info.evidence.join("\n") });
   return rows;
@@ -577,8 +584,11 @@ export function notificationDetailView(item: CardSource, lang: CardLang): Notifi
       if (facts.area) rows.push({ key: "area", value: facts.area });
       const differences = facts.stored ? ledgerDifferences(facts.stored, facts.amounts, lang) : null;
       if (differences) {
-        const party = facts.stored?.party ?? facts.stored?.info?.party?.name;
+        // The party of the ledger, apart from the one that only the check reported.
+        const stated = facts.stored?.info?.party;
+        const party = facts.stored?.party ?? (stated?.basis === "app" ? stated.name : null);
         if (party) rows.push({ key: "party", value: party });
+        if (stated && stated.basis !== "app") rows.push({ key: "partyReported", value: stated.name });
         rows.push({ key: "issue", value: differences.issue }, ...differences.rows, ...ledgerEvidence(facts.stored!, lang));
         return { rows, items: [], more: 0, text: null };
       }

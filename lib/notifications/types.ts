@@ -104,10 +104,15 @@ export type NotificationCurrent =
 export type PosShortageItem = { name: string; unit: string | null; shortage: number; required?: number; stock?: number };
 
 /** What the checking run said about one difference; none of it is derived on the screen. */
+export type LedgerReviewProcessing = { status: string; reason: string; note?: string; at?: string; attempts?: { at: string; result: string; requestId?: string; ref?: string }[] };
 export type LedgerReviewInfo = {
-  description?: string; party?: { kind: string; id: string | number; name: string }; source?: string; evidence?: string[];
-  processing?: { status: string; reason: string; note?: string; at?: string; attempts?: { at: string; result: string; requestId?: string; ref?: string }[] };
+  /** basis: "app" = the ledger has this very party; otherwise it is what the check reported. */
+  description?: string; party?: { kind: string; id: string | number; name: string; basis?: string }; source?: string; evidence?: string[];
+  /** The latest state of the automatic posting, and an earlier different one. */
+  processing?: LedgerReviewProcessing; previous?: LedgerReviewProcessing;
 };
+/** All ledger reviews of one audited day this user may see, as the DB counts them. changedAt: the last time one of them moved. */
+export type LedgerDaySummary = { date: string; open: number; total: number; severity: NotificationItem["severity"] | null; latestAt: string | null; changedAt: string | null };
 /** One account as that run compared it, up to the end of `through`. reason: the split could not be proven. */
 export type LedgerReviewBalance = { account: string; sheet: number; app: number; explained?: number; residual?: number; reason?: string; through: string; at: string };
 
@@ -295,6 +300,17 @@ export const isNotificationDedupeKey = (value: unknown): value is string =>
   typeof value === "string" && DEDUPE_KEY.test(value);
 export const isNotificationFilter = (value: unknown): value is NotificationFilter =>
   NOTIFICATION_FILTERS.includes(value as NotificationFilter);
+/** FIX-01: the notifications of one audited day (GET /api/notifications?filter=ledger_day:YYYY-MM-DD). */
+export const ledgerDayFilter = (date: string) => `ledger_day:${date}`;
+export const isLedgerDayFilter = (value: string) => {
+  const date = /^ledger_day:(\d{4}-\d{2}-\d{2})$/.exec(value)?.[1];
+  return date !== undefined && new Date(`${date}T00:00:00Z`).toJSON()?.slice(0, 10) === date;
+};
+/** The day the text begins with (the same rule as notification_private.ledger_sheet_review_day); "" = not stated. undefined = no such notification. */
+export function ledgerReviewDay(item: Pick<NotificationItem, "typeCode" | "subjectType" | "bodyKo">): string | undefined {
+  if (item.typeCode !== "ledger.inventory_purchase_review" || item.subjectType !== "ledger_sheet_review") return undefined;
+  return /^(\d{4}-\d{2}-\d{2}) · /.exec(item.bodyKo ?? "")?.[1] ?? "";
+}
 export const isNotificationId = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 

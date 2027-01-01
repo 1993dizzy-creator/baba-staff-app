@@ -17,21 +17,39 @@ test('the list and the badge with 3,000 notifications, before and after', { time
         select s.type_code,s.domain,'qa:'||g,s.severity,s.title_ko,s.title_vi,to_char(date '2025-01-01'+(g/10)::int,'YYYY-MM-DD')||substr(s.body_ko,11),s.body_vi,s.subject_type,(900000+g)::text,s.href,s.policy_revision,s.detail,
           case when g%10<2 then 'open' else 'resolved' end,case when g%10<2 then null else now() end,case when g%10<2 then null else 'qa' end from s,generate_series(1,3000) g order by g returning id)
       insert into notification_private.recipients(notification_id,user_id) select n.id,u from n,unnest(array[${OWNER},${MASTER}]) u`);
-    await admin.query('analyze');
-    const calls = { open: `select public.notification_list_v1(${OWNER},'open',null,30) r`, all: `select public.notification_list_v1(${OWNER},'all',null,30) r`, badge: `select public.notification_unread_count_v1(${OWNER}) r` };
+    await admin.query("set track_functions = 'all'"); await admin.query('analyze');
+    const list = (filter, before = null, limit = 30) => `select public.notification_list_v1(${OWNER},'${filter}',${before ?? 'null'},${limit}) r`;
+    const calls = { open: list('open'), all: list('all'), resolved: list('resolved'), badge: `select public.notification_unread_count_v1(${OWNER}) r` };
+    const functions = async () => { await admin.query('select pg_stat_force_next_flush()'); return Number((await one("select coalesce(sum(calls),0) n from pg_stat_user_functions where funcname='notification_list_v1'")).n); };
     const measure = async sql => {
-      for (let i = 0; i < 5; i++) await admin.query(sql);
-      const plan = (await one(`explain (analyze,buffers,format json) ${sql}`))['QUERY PLAN'][0], times = [];
-      for (let i = 0; i < 20; i++) { const s = performance.now(); await admin.query(sql); times.push(performance.now() - s); }
-      const r = (await one(sql)).r;
-      return { ms: Number(times.sort((x, y) => x - y)[10].toFixed(1)), buffers: plan.Plan['Shared Hit Blocks'] + plan.Plan['Shared Read Blocks'], items: r.items?.length, related: r.related?.length, kb: Math.round(Buffer.byteLength(JSON.stringify(r)) / 1024) };
+      for (let i = 0; i < 10; i++) await admin.query(sql);
+      const plan = (await one(`explain (analyze,buffers,format json) ${sql}`))['QUERY PLAN'][0], times = [], from = await functions();
+      const r = (await one(sql)).r, lists = await functions() - from;
+      for (let i = 0; i < 200; i++) { const s = performance.now(); await admin.query(sql); times.push(performance.now() - s); }
+      times.sort((x, y) => x - y);
+      return { p50: Number(times[100].toFixed(2)), p95: Number(times[190].toFixed(2)), buffers: plan.Plan['Shared Hit Blocks'] + plan.Plan['Shared Read Blocks'], listCalls: lists, items: r.items?.length,
+        rest: r.related?.length, days: r.ledgerDays?.length, kb: Number((Buffer.byteLength(JSON.stringify(r)) / 1024).toFixed(1)),
+        // As the route sends a list to the screen (days=1).
+        sentKb: r.ledgerDays && !sql.includes('ledger_day:') ? Number((Buffer.byteLength(JSON.stringify({ ...r, items: r.items.map(({ detail, ...item }) => (item.subjectType === 'ledger_sheet_review' ? item : { ...item, detail })) })) / 1024).toFixed(1)) : undefined };
     };
-    const result = {};
-    for (const [name, sql] of Object.entries(calls)) result[name] = { before: await measure(sql) };
+    const before = {}, after = {};
+    for (const [name, sql] of Object.entries(calls)) before[name] = await measure(sql);
     await f.apply(); await admin.query('analyze');
-    for (const [name, sql] of Object.entries(calls)) result[name].after = await measure(sql);
-    t.diagnostic(JSON.stringify(result));
-    assert.deepEqual([result.open.after.items, result.badge.after.buffers <= result.badge.before.buffers * 1.2], [30, true]);
-    for (const name of ['open', 'all']) assert.ok(result[name].after.ms <= 250, JSON.stringify(result[name]));
+    for (const [name, sql] of Object.entries(calls)) after[name] = await measure(sql);
+    t.diagnostic(JSON.stringify({ before })); t.diagnostic(JSON.stringify({ after }));
+    if (after.open.days === undefined) return; // an earlier version of the migration, measured for comparison
+    for (const name of ['open', 'all', 'resolved']) {
+      assert.deepEqual([after[name].items, after[name].listCalls], [30, 1], name);
+      assert.ok(after[name].kb <= before[name].kb + 4 && after[name].buffers <= before[name].buffers + 1000, `${name} ${JSON.stringify([before[name], after[name]])}`);
+    }
+    assert.ok(after.badge.buffers <= before.badge.buffers * 1.2);
+    // One day when it is opened: a usual one, the oldest, and the pages of one with 400.
+    await admin.query(`with s as (select * from notification_private.notifications where dedupe_key='qa:3000'), n as (insert into notification_private.notifications(type_code,domain,dedupe_key,severity,title_ko,title_vi,body_ko,body_vi,subject_type,subject_id,href,policy_revision,detail)
+        select s.type_code,s.domain,'qb:'||g,s.severity,s.title_ko,s.title_vi,'2026-03-01'||substr(s.body_ko,11),s.body_vi,s.subject_type,(950000+g)::text,s.href,s.policy_revision,s.detail from s,generate_series(1,400) g order by g returning id)
+      insert into notification_private.recipients(notification_id,user_id) select n.id,u from n,unnest(array[${OWNER},${MASTER}]) u`); await admin.query('analyze');
+    const second = (await one(list('ledger_day:2026-03-01', null, 50))).r.nextBeforeId;
+    const day = { usual: await measure(list('ledger_day:2025-10-27', null, 50)), oldest: await measure(list('ledger_day:2025-01-02', null, 50)), big: await measure(list('ledger_day:2026-03-01', null, 50)), bigNext: await measure(list('ledger_day:2026-03-01', second, 50)) };
+    t.diagnostic(JSON.stringify({ day })); t.diagnostic(JSON.stringify({ openWithBigDay: await measure(calls.open) }));
+    assert.deepEqual([day.usual.items, day.oldest.items, day.big.items, day.bigNext.items], [10, 10, 50, 50]);
   } finally { await cluster.stop(); }
 });

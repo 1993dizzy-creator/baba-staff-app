@@ -3,20 +3,23 @@
 import type { CSSProperties } from "react";
 import { DetailDialog } from "@/components/notifications/DetailDialog";
 import { detailStyles as styles } from "@/components/notifications/detail-styles";
-import { localMinute, longDate, notificationCardText, signedWon, won, type CardLang } from "@/lib/notifications/card";
-import { ledgerItemRows, ledgerSections, processingUnknown, type LedgerDay, type LedgerSection } from "@/lib/notifications/ledger-day";
+import { localMinute, longDate, signedWon, won, type CardLang } from "@/lib/notifications/card";
+import { ledgerItemRows, ledgerSections, processingUnknown, type LedgerSection } from "@/lib/notifications/ledger-day";
 import type { NotificationItem } from "@/lib/notifications/types";
 import { ledgerDayText, notificationDetailText, notificationText } from "@/lib/text/notifications";
 
 /**
- * BABA-NOTIFICATION-UI-REFINE-01-A: the ledger reviews of one audited day by account, folded at first. Read only and
- * without a request of its own; each one is confirmed in its own window, never the day or an account as a whole.
+ * BABA-NOTIFICATION-UI-REFINE-01-A: the ledger reviews of one audited day by account, folded at first. Read only; each one
+ * is confirmed in its own window, never the day or an account as a whole.
+ * FIX-01: the page reads the day when it is opened and hands over what it has; a part is always called a part.
  */
-export function LedgerDayDialog({ day, counts, lang, unfolded, notice, onToggle, onOpen, onClose }: {
-  day: LedgerDay; counts: string; lang: CardLang; notice: string;
+export function LedgerDayDialog({ title, day, counts, lang, unfolded, notice, onToggle, onOpen, onMore, onReload, onClose }: {
+  title: string; counts: string; lang: CardLang; notice: string;
+  /** total: of the whole day, null = not known. */
+  day: { date: string | null; items: NotificationItem[]; partial: boolean; total: number | null; reading: boolean; failed: boolean; stale: boolean; more: boolean };
   /** Kept by the page, so that the window comes back as it was left for a single notification. */
   unfolded: ReadonlySet<string>; onToggle: (key: string) => void;
-  onOpen: (item: NotificationItem) => void; onClose: () => void;
+  onOpen: (item: NotificationItem) => void; onMore: () => void; onReload: () => void; onClose: () => void;
 }) {
   const t = ledgerDayText[lang], rowText = notificationDetailText[lang].rows;
   const nameOf = (section: LedgerSection) => section.name ?? (section.kind === "check" ? t.check : t.accountUnknown);
@@ -35,16 +38,20 @@ export function LedgerDayDialog({ day, counts, lang, unfolded, notice, onToggle,
     </div>;
   };
 
-  return <DetailDialog title={notificationCardText(day.items[0], lang).label} closeLabel={notificationDetailText[lang].close} busy={false} onClose={onClose}>
+  return <DetailDialog title={title} closeLabel={notificationDetailText[lang].close} busy={false} onClose={onClose}>
     <p data-ledger-day style={styles.subject}>{counts}</p>
     {notice ? <p role="status" style={{ ...styles.note, color: "#15803d", fontWeight: 700 }}>{notice}</p> : null}
-    <p style={styles.note}>{t.then}</p>
-    {ledgerSections(day, lang).map((section) => {
+    {day.failed ? <p role="alert" style={{ ...styles.note, color: "#b91c1c", fontWeight: 700 }}>{t.failed}</p>
+      : day.stale ? <p data-ledger-stale role="status" style={{ ...styles.note, color: "#b45309", fontWeight: 700 }}>{t.stale}</p> : null}
+    {(day.failed || day.stale) && !day.reading ? <button type="button" style={{ ...styles.button, flex: "none" }} onClick={onReload}>{t.retry}</button> : null}
+    {day.items.length ? <p style={styles.note}>{t.then}</p> : !day.reading && !day.failed ? <p style={styles.note}>{t.none}</p> : null}
+    {day.items.length && day.partial ? <p data-ledger-partial style={styles.note}>{t.partialNote(day.items.length, day.total)}</p> : null}
+    {ledgerSections(day.items, lang).map((section) => {
       const isOpen = unfolded.has(section.key), open = section.items.filter((item) => item.status === "open").length, name = nameOf(section);
       return <section key={section.key} data-ledger-account={section.key} style={own.section}>
         <button type="button" aria-expanded={isOpen} style={own.toggle} onClick={() => onToggle(section.key)}>
           <span style={own.name}>{name}</span>
-          <span style={{ ...own.count, color: open ? "#b45309" : "#15803d" }}>{t.count(open, section.items.length)}</span>
+          <span style={{ ...own.count, color: open ? "#b45309" : day.partial ? "#64748b" : "#15803d" }}>{day.partial ? t.partial(open, section.items.length) : t.count(open, section.items.length)}</span>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false" style={{ flex: "none" }}>
             <path d={isOpen ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} /></svg>
         </button>
@@ -68,6 +75,8 @@ export function LedgerDayDialog({ day, counts, lang, unfolded, notice, onToggle,
         })}</ul> : null}
       </section>;
     })}
+    {day.reading ? <p role="status" data-ledger-reading style={styles.note}>{t.loading}</p>
+      : day.more && !day.failed ? <button type="button" data-ledger-more style={{ ...styles.button, flex: "none" }} onClick={onMore}>{t.more}</button> : null}
   </DetailDialog>;
 }
 

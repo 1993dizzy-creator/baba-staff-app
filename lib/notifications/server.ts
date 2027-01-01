@@ -18,6 +18,8 @@ import { schedulePushDispatch } from "./push/server.ts";
 // Per-user data: never cached by shared caches.
 const NO_STORE = { "Cache-Control": "private, no-store, max-age=0", Vary: "Cookie" };
 const RPC_TIMEOUT_MS = 5000;
+/** The most one call of notification_list_v1 gives. */
+const LEDGER_DAY_PAGE_SIZE = 50;
 
 export const notificationJson = (data: unknown, status = 200) => NextResponse.json(data, { status, headers: NO_STORE });
 
@@ -80,7 +82,7 @@ export function rpcResponse(outcome: RpcOutcome, map: (data: Record<string, unkn
 export const notificationRpc = {
   unreadCount: (actorId: number) => callRpc("notification_unread_count_v1", { p_actor_user_id: actorId }),
   list: (actorId: number, filter: string, beforeId: number | null) => callRpc("notification_list_v1", {
-    p_actor_user_id: actorId, p_filter: filter, p_before_id: beforeId, p_limit: NOTIFICATION_PAGE_SIZE,
+    p_actor_user_id: actorId, p_filter: filter, p_before_id: beforeId, p_limit: filter.startsWith("ledger_day:") ? LEDGER_DAY_PAGE_SIZE : NOTIFICATION_PAGE_SIZE,
   }),
   markRead: (actorId: number, id: number) => callRpc("notification_mark_read_v1", { p_actor_user_id: actorId, p_notification_id: id }),
   markAllRead: (actorId: number, upToId: number) => callRpc("notification_mark_all_read_v1", { p_actor_user_id: actorId, p_up_to_id: upToId }),

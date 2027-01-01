@@ -158,7 +158,8 @@ pos:2026-12-29:other  id 6695, also [6707, 6708]   2,078,800 + 490,200 + 462,000
 항목에 선택적으로 붙인다. 판정·매칭·본문·PUSH에는 쓰지 않고 상세 화면에만 나온다. 적용 전 DB는 `item_shape`로 회차를 거부한다.
 확인하지 못한 값은 적지 않는다. 적지 않으면 화면에 정보 없음으로 표시된다.
 
-```json
+```jsonc
+// 항목의 한 키
 "info": {
   "description": "얼음 구매",
   "party": { "kind": "partner", "id": 10 },
@@ -174,16 +175,21 @@ pos:2026-12-29:other  id 6695, also [6707, 6708]   2,078,800 + 490,200 + 462,000
 
 | 키 | 규칙 | 거부 사유 |
 |---|---|---|
-| `description` | 시트 거래 내용 1~200자, 줄바꿈 없음. 불필요한 개인정보 금지 | `info_description` |
-| `party` | 확인된 거래처만. `partner` 또는 `ledger_party`의 ID. 이름은 DB가 읽으며 `relation`의 거래처와 다르면 거부 | `info_party` |
-| `source` / `evidence` | 참조 문자열(8~200자), 증빙은 1~5개 | `info_source` / `info_evidence` |
+| `description` | 시트 거래 내용 1~200자, 줄바꿈 없음. 개인정보 금지(`@`와 9자리 이상 연속 숫자는 거부) | `info_description` |
+| `party` | 원천에서 ID까지 확인한 거래처만. `partner` 또는 `ledger_party`의 ID. 이름이 같다는 이유로 적지 않는다. DB가 `relation`(없으면 전표·입고·채무를 가리키는 `sourceKey`)의 거래처와 **ID로** 대조한다: 같으면 APP 확인, 비교할 거래처가 APP에 없으면 "검산 보고"로 구분 표시, 다르면 이름이 같아도 거부 | `info_party` |
+| `source` / `evidence` | 참조 문자열(8~200자), 증빙은 1~5개. `description`이나 `party`를 적으면 `source`(그 시트 줄의 참조)는 필수 | `info_source` / `info_evidence` |
 | `processing.status` | `failed` 시도 후 실패, `unknown` 시도했으나 결과 미확인, `held` 의도적 보류, `not_attempted` 시도 안 함. `compared.posting.app`과 모순되면 거부 | `info_processing` |
 | `processing.reason` | `failed`: auth timeout http_error unavailable rejected month_closed conflict other · `unknown`: timeout http_error unavailable no_response other · `held`·`not_attempted`: evidence_missing party_unverified amount_unclear ambiguous_match unsupported approval_required policy_hold other. `other`는 `note`(1~200자) 필수 | `info_processing` |
-| `processing.attempts` | 실제 시도만 오래된 순 1~5개 `at`·`result`·`requestId` 또는 `ref`. `failed`·`unknown`은 필수이고 마지막 결과가 status와 같아야 함. `not_attempted`에는 금지 | `info_attempts` |
+| `processing.attempts` | 실제 시도만 오래된 순 1~5개 `at`·`result`·`requestId` 또는 `ref`. `failed`·`unknown`은 필수이고 마지막 결과가 status와 같아야 함. 같은 항목에 `compared.posting`이 있으면 마지막 시도는 `attempt`와 같은 시각·식별자여야 함. `not_attempted`에는 금지 | `info_attempts` |
 | 〃 | `requestId`의 전표가 장부에 있으면 실패가 아님 | `info_attempt_succeeded` |
 
 - 불일치 원인(`compared`)과 처리 사유(`processing`)는 별개다. 원인을 처리 사유에 적지 않는다.
-- 같은 회차 안에서 다시 보내지 않은 키는 마지막 값을 유지한다. `processing`은 새 `compared.posting`이 오면 끝난다. 해결 후 재발하면 모두 비운다.
+- 미해결 상태가 이어지는 동안 다시 보내지 않은 키는 마지막 값을 유지한다. `fingerprint`가 바뀌거나 해결 후 재발하면 모두 비운다. `relation`이 바뀌면 거래처를 비운다.
+- 불완전 회차에서는 `processing`만 반영한다. 나머지 키와, 기존과 다른 `fingerprint`·`relation`으로 온 `processing`은 무시한다.
+- 기존 사건의 `posting`·`attempt`와 모순되는 `processing`은 무시한다: 이미 시도가 있는데 `not_attempted`, 기존과 다른 실패/결과불명, 알려진 시도보다 이전이거나 같은 시각의 다른 시도.
+- 무시된 키는 해당 항목 결과의 `infoIgnored`에 나온다. 회차와 판정은 그대로 진행되며 재게시할 필요가 없다.
+- 새 처리 상태가 오면 이전 상태는 "이전 처리"로 한 건 남는다.
+- `matched`와 `held` 항목의 `info`는 저장하지 않는다.
 - 계좌별 검산 금액은 기존 `accounts`에서 DB가 보관한다. 새로 보낼 것은 없다. 분해가 보류된 계좌는 양쪽 잔액과 보류 사유만 남는다.
 
 ## 응답

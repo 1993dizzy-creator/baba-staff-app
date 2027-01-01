@@ -2,42 +2,36 @@
 // accounts. Display only: every notification keeps its own id, state, confirmation, push and place in the badge.
 // Amounts are those of the check, taken from one balance each; amounts of several notifications are never added up.
 import { ACCOUNT_VI, notificationCardText, notificationDetailView, type CardLang, type NotificationDetailView, type SheetDetail } from "./card.ts";
-import type { LedgerReviewBalance, NotificationFilter, NotificationItem } from "./types";
+import { ledgerReviewDay, type LedgerDaySummary, type LedgerReviewBalance, type NotificationFilter, type NotificationItem } from "./types.ts";
 
-/** The day the text begins with (the same rule as notification_private.ledger_sheet_review_day); "" = not stated. undefined = no such notification. */
-export function ledgerReviewDay(item: Pick<NotificationItem, "typeCode" | "subjectType" | "bodyKo">): string | undefined {
-  if (item.typeCode !== "ledger.inventory_purchase_review" || item.subjectType !== "ledger_sheet_review") return undefined;
-  return /^(\d{4}-\d{2}-\d{2}) · /.exec(item.bodyKo ?? "")?.[1] ?? "";
-}
-
-export type LedgerDay = { key: string; date: string | null; items: NotificationItem[] };
-/** By day, newest notification first. One without a day stands alone: nothing says what it belongs to. */
-export function ledgerDays(loaded: NotificationItem[], related: NotificationItem[]): Map<string, LedgerDay> {
-  const days = new Map<string, LedgerDay>(), seen = new Set<number>();
-  // A loaded one wins over its copy beside another page.
-  for (const item of [...loaded, ...related]) {
-    const date = ledgerReviewDay(item);
-    if (date === undefined || seen.has(item.id)) continue;
-    seen.add(item.id);
-    const key = ledgerDayKey(item)!;
-    const day = days.get(key) ?? { key, date: date || null, items: [] };
-    day.items.push(item);
-    days.set(key, day);
-  }
-  for (const day of days.values()) day.items.sort((a, b) => b.id - a.id);
-  return days;
-}
 export const ledgerDayKey = (item: NotificationItem): string | null => {
   const date = ledgerReviewDay(item);
+  // One without a day stands alone: nothing says what it belongs to.
   return date === undefined ? null : date || `id:${item.id}`;
 };
+export const ofLedgerDay = (items: NotificationItem[], key: string) => items.filter((item) => ledgerDayKey(item) === key);
 
-/** open / total of a day; total null = the resolved ones are not all known, atLeast = there may be more unresolved ones. */
-export function ledgerDayCounts(day: LedgerDay, list: { filter: NotificationFilter; complete: boolean; more: boolean }) {
-  const open = day.items.filter((item) => item.status === "open").length;
-  if (day.date === null || list.complete) return { open, total: day.items.length, atLeast: false };
-  return { open, total: list.filter === "all" && !list.more ? day.items.length : null, atLeast: list.filter === "resolved" || list.more };
+/** total null = the resolved ones are not all known; atLeast = there may be more unresolved ones. Both false only with the DB's own numbers or the whole list. */
+export type LedgerDayCounts = { open: number; total: number | null; atLeast: boolean };
+/** Without the numbers of the DB (older than 20270101162014): only what the loaded notifications prove. */
+export function loadedDayCounts(key: string, items: NotificationItem[], list: { filter: NotificationFilter; more: boolean }): LedgerDayCounts {
+  const open = items.filter((item) => item.status === "open").length;
+  if (key.startsWith("id:")) return { open, total: items.length, atLeast: false };
+  return { open, total: list.filter === "all" && !list.more ? items.length : null, atLeast: (list.filter !== "open" && list.filter !== "all") || list.more };
 }
+/** What a day may be called. unknown: no unresolved one is known, and nothing says there is none. */
+export const dayState = ({ open, atLeast }: LedgerDayCounts): "open" | "resolved" | "unknown" => (open ? "open" : atLeast ? "unknown" : "resolved");
+
+/** One read page into the loaded ones of a day: it replaces what it covers, [its last id, before), and nothing else. */
+export function mergeDayPage(loaded: NotificationItem[], page: { items: NotificationItem[]; next: number | null }, before: number | null): NotificationItem[] {
+  const low = page.next ?? 0, read = new Set(page.items.map((item) => item.id));
+  return [...loaded.filter((item) => !read.has(item.id) && ((before !== null && item.id >= before) || item.id < low)), ...page.items].sort((a, b) => b.id - a.id);
+}
+export const sameDaySummary = (a: LedgerDaySummary, b: LedgerDaySummary) => a.open === b.open && a.total === b.total
+  && (a.changedAt === b.changedAt || Date.parse(a.changedAt ?? "") === Date.parse(b.changedAt ?? ""));
+/** After this user confirmed one that was unresolved. */
+export const confirmedInDay = (day: LedgerDaySummary, at: string | undefined): LedgerDaySummary => ({ ...day, open: Math.max(0, day.open - 1),
+  changedAt: at && !(Date.parse(at) <= Date.parse(day.changedAt ?? "")) ? at : day.changedAt });
 
 export type LedgerSection = {
   key: string; kind: "account" | "pair" | "check" | "unknown";
@@ -60,10 +54,10 @@ function storedBalance(item: NotificationItem): LedgerReviewBalance | null {
   return { account, sheet, app, residual, explained: exact(sheet - app - residual), through: detail.date, at: item.lastObservedAt };
 }
 
-/** The accounts of a day, each notification in exactly one of them. */
-export function ledgerSections(day: LedgerDay, lang: CardLang): LedgerSection[] {
+/** The accounts of the loaded notifications of a day, each notification in exactly one of them. */
+export function ledgerSections(items: NotificationItem[], lang: CardLang): LedgerSection[] {
   const balances = new Map<string, LedgerReviewBalance>(), names: Record<string, string> = {};
-  for (const item of day.items) {
+  for (const item of items) {
     const detail = sheetOf(item);
     Object.assign(names, detail?.accountNames);
     for (const balance of detail?.balances ?? [storedBalance(item)]) {
@@ -74,7 +68,7 @@ export function ledgerSections(day: LedgerDay, lang: CardLang): LedgerSection[] 
   }
   const name = (codes: string) => codes.split(">").map((code) => (lang === "vi" ? ACCOUNT_VI[code] : undefined) ?? names[code] ?? code).join("→");
   const sections = new Map<string, LedgerSection>();
-  for (const item of day.items) {
+  for (const item of items) {
     const detail = sheetOf(item), pair = detail?.account, one = pair?.sheet ?? pair?.app;
     const [sheet, app] = [pair?.sheet ?? one, pair?.app ?? one];
     const kind = detail?.kind === "check" ? "check" : !sheet || !app ? "unknown" : sheet !== app || sheet.includes(">") ? "pair" : "account";
@@ -100,4 +94,4 @@ export function ledgerItemRows(item: NotificationItem, lang: CardLang): { rows: 
   return { rows: view.rows.filter((row) => row.key !== "account"), text: view.rows.length ? null : view.text ?? notificationCardText(item, lang).detail };
 }
 /** A transaction whose run said nothing about its automatic processing. */
-export const processingUnknown = (item: NotificationItem) => { const detail = sheetOf(item); return !detail || (detail.kind === "transaction" && !detail.info?.processing && !detail.attempt); };
+export const processingUnknown = (item: NotificationItem) => { const detail = sheetOf(item); return !detail || (detail.kind === "transaction" && !detail.info?.processing && !detail.info?.previous && !detail.attempt); };

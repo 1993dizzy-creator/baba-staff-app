@@ -20,6 +20,8 @@ type Props = {
   userKey: string | null;
   onClose: () => void;
   onConfirmed: (id: number, check: NotificationItem["check"]) => void;
+  /** The confirmation was refused or its answer was lost: what is shown may be old. */
+  onRefused?: (id: number) => void;
   /** The full screen of this notification. */
   onOpenFull: () => void;
   /** Its work was done through the window; the notification itself is resolved by the server. */
@@ -47,7 +49,7 @@ function AttendanceDetail({ item, lang, tick, onClose }: Props) {
   </DetailDialog>;
 }
 
-function ReadOnlyDetail({ item, lang, userKey, onClose, onConfirmed }: Props) {
+function ReadOnlyDetail({ item, lang, userKey, onClose, onConfirmed, onRefused }: Props) {
   const t = notificationDetailText[lang];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -69,6 +71,7 @@ function ReadOnlyDetail({ item, lang, userKey, onClose, onConfirmed }: Props) {
     setError(t[outcome.kind]);
     // Show what is true now: the changed text, another administrator's confirmation, or an answer that was lost.
     void refreshNotificationSummary("manual");
+    onRefused?.(item.id);
   }
 
   const time = (value: string) => dateTime(value, lang);
