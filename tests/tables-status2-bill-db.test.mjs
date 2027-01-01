@@ -10,8 +10,9 @@ import { autoContext } from './helpers/tables-auto-normal-fixture.mjs';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
 import * as autoNormal from '../lib/sales/table-auto-normal.ts';
 
-/** The official migration file itself (FIX-02): version, header and lines from one snapshot. */
-const BILL_EVIDENCE = readFileSync(new URL('../supabase/migrations/20261231161805_tables_bill_evidence.sql', import.meta.url), 'utf8');
+/** The official migration files themselves: v1 (FIX-02, applied) and v2 (BABA-TABLE-ACCURACY-01). */
+const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
+const BILL_EVIDENCE_V1 = sql('20261231161805_tables_bill_evidence.sql'), BILL_EVIDENCE = sql('20270101072229_tables_bill_evidence_v2.sql');
 
 async function setup({ migrated = true } = {}) {
   const names = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
@@ -19,21 +20,22 @@ async function setup({ migrated = true } = {}) {
   const f = await cleaningServiceFixture({ auto: true, chain: CHAIN, after: NEWEST }), db = f.db, state = { fail: false, before: null, after: null, reads: 0 };
   await db.exec(`alter table pos_sales_receipts add column if not exists receive_amount numeric, add column if not exists is_modified boolean;
    alter table pos_sales_receipt_lines add column if not exists item_id text, add column if not exists unit_price numeric, add column if not exists amount numeric,
-    add column if not exists discount_amount numeric, add column if not exists raw_json jsonb;
+    add column if not exists discount_amount numeric, add column if not exists raw_json jsonb, add column if not exists is_excluded boolean not null default false;
    update pos_sales_receipts set receive_amount=0,is_modified=false,raw_json=raw_json||'{"TotalItem":1}' where id=100;
    insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,item_id,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json)
     values(1,100,'cukcuk','Synthetic menu',null,1,100000,100000,100000,0,false,'{"OrderDetailID":"line"}');`);
   await addOrder(db, f.day, { id: 'paid-order', status: 2 });
   await db.exec("update pos_open_orders_private.orders set order_date=clock_timestamp()-interval '10 minutes'");
+  await db.exec(BILL_EVIDENCE_V1);
   if (migrated) await db.exec(BILL_EVIDENCE);
   const rpc = f.adapter.rpc, run = async name => { const change = state[name]; state[name] = null; if (change) await db.exec(change); };
   // state.before / state.after: a change committed just before / after the bill is read.
-  f.adapter.rpc = (name, args) => name !== 'tables_bill_evidence_v1' ? rpc(name, args) : { abortSignal: async () => {
+  f.adapter.rpc = (name, args) => name !== 'tables_bill_evidence_v2' ? rpc(name, args) : { abortSignal: async () => {
     state.reads++;
     if (state.fail) return { data: null, error: { code: '57014' } };
     await run('before');
     try {
-      const data = (await db.query('select public.tables_bill_evidence_v1($1::bigint[]) r', [args.p_receipts])).rows[0].r;
+      const data = (await db.query('select public.tables_bill_evidence_v2($1::bigint[]) r', [args.p_receipts])).rows[0].r;
       await run('after');
       return { data, error: null };
     } catch (error) { return { data: null, error: { code: error.code } }; }
@@ -113,26 +115,31 @@ test('A -> B -> A: a bill that covers the order only for a moment is never store
 test('migration: read only, service role only, the same lines as the version, and safe while absent', async () => {
   const f = await setup({ migrated: false });
   try {
-    await quiet(() => blocked(f, 'paid_unverified')); // the new app before the migration
-    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v1','tables_bill_evidence_v1') order by 1")).rows;
+    await quiet(() => blocked(f, 'paid_unverified')); // the new app with v1 only: unknown, and v1 is not used instead
+    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v2','tables_bill_evidence_v2') order by 1")).rows;
     const before = await others();
     await f.db.exec(BILL_EVIDENCE); assert.deepEqual(await others(), before);
     assert.equal((await f.tile()).state, 'paid');
-    for (const row of (await f.db.query("select p.provolatile v,p.proconfig::text c,has_function_privilege('service_role',p.oid,'execute') s,has_function_privilege('authenticated',p.oid,'execute') u,has_function_privilege('anon',p.oid,'execute') n from pg_proc p where proname in ('bill_evidence_v1','tables_bill_evidence_v1')")).rows)
+    for (const row of (await f.db.query("select p.provolatile v,p.proconfig::text c,has_function_privilege('service_role',p.oid,'execute') s,has_function_privilege('authenticated',p.oid,'execute') u,has_function_privilege('anon',p.oid,'execute') n from pg_proc p where proname in ('bill_evidence_v2','tables_bill_evidence_v2')")).rows)
       assert.deepEqual([row.v, row.s, row.u, row.n, /search_path/.test(row.c)], ['s', true, false, false, true]);
-    const read = async ids => (await f.db.query('select public.tables_bill_evidence_v1($1::bigint[]) r', [ids])).rows[0].r;
+    const read = async ids => (await f.db.query('select public.tables_bill_evidence_v2($1::bigint[]) r', [ids])).rows[0].r;
     await f.db.exec('set role service_role');
     const [row] = await read([100, 100]); assert.deepEqual([(await read([100, 100])).length, await read([999]), await read(null), await read(Array(65).fill(100))], [1, [], [], []]);
     await f.db.exec('reset role');
+    // The previous app keeps its v1 answer: the same bill, without the marks.
+    const [old] = (await f.db.query("select public.tables_bill_evidence_v1('{100}'::bigint[]) r")).rows[0].r;
+    const { contract, line_count: count, excluded_count: excluded, ...rest } = row;
+    assert.deepEqual([contract, count, excluded], [2, 1, 0]);
+    assert.deepEqual({ ...rest, lines: rest.lines.map(l => { const line = { ...l }; delete line.is_excluded; return line; }) }, old);
     assert.equal(row.version, (await f.db.query('select table_operations_private.receipt_version_v1(100) v')).rows[0].v);
     assert.deepEqual([row.lines.length, row.other_lines], [1, 0]);
     // A line of another source is outside the version: counted, never listed as a POS line.
     await f.db.exec("insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled) values(3,100,'manual','Extra',1,1,1,1,0,false)");
     const [mixed] = await read([100]); assert.equal(mixed.version, row.version); assert.deepEqual([mixed.lines, mixed.other_lines], [row.lines, 1]);
     // A changed version definition stops the migration instead of pairing it with other lines.
-    await f.db.exec('drop function public.tables_bill_evidence_v1(bigint[]); drop function table_operations_private.bill_evidence_v1(bigint[]); alter function table_operations_private.receipt_version_v1(bigint) rename to receipt_version_old;'
+    await f.db.exec('drop function public.tables_bill_evidence_v2(bigint[]); drop function table_operations_private.bill_evidence_v2(bigint[]); alter function table_operations_private.receipt_version_v1(bigint) rename to receipt_version_old;'
       + "create function table_operations_private.receipt_version_v1(p_id bigint) returns text language sql stable as $$ select 'x' $$");
-    await assert.rejects(() => f.db.exec(BILL_EVIDENCE), /tables_bill_evidence_source_mismatch/); await f.db.exec('rollback');
+    await assert.rejects(() => f.db.exec(BILL_EVIDENCE), /tables_bill_evidence_v2_source_mismatch/); await f.db.exec('rollback');
   } finally { await f.close(); }
 });
 
@@ -171,4 +178,115 @@ test('a bill changed between the context and its detail read is no evidence; oth
       assert.equal((await f.tile()).state, 'idle');
     });
   } finally { await f.close(); }
+});
+
+// --- BABA-TABLE-ACCURACY-01. Synthetic facts only.
+const setOrder = (f, quantity) => f.db.exec(`update pos_open_orders_private.order_lines set quantity=${quantity},amount=${quantity * 100000} where order_id='paid-order' and detail_id='line';
+  update pos_open_orders_private.orders set total_amount=${quantity * 100000} where order_id='paid-order'`);
+const addItem = f => f.db.query(`insert into pos_open_orders_private.order_lines(scope,business_date,order_id,detail_id,item_name,quantity,price,amount,is_option,is_orphan_option,is_canceled)
+  select scope,business_date,order_id,'extra','Later item',1,50000,50000,false,false,false from pos_open_orders_private.orders where order_id='paid-order'`)
+  .then(() => f.db.exec("update pos_open_orders_private.orders set total_amount=150000 where order_id='paid-order'"));
+/** The bill was issued for two, then again: the first issue's line stays as an excluded one. */
+const reissue = f => f.db.exec(`insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,is_excluded,raw_json)
+  values(2,100,'cukcuk','Synthetic menu',2,100000,200000,200000,0,false,true,'{"OrderDetailID":"line"}')`);
+const mark = excluded => `update pos_sales_receipt_lines set is_excluded=${excluded} where id=2`;
+const billVersion = async f => (await f.db.query('select table_operations_private.receipt_version_v1(100) v')).rows[0].v;
+const age = (f, seconds) => f.db.exec(`update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-interval '${seconds} seconds'`);
+
+test('reissued bill: its excluded line is listed with its mark, versioned, and no longer blocks the proof', async t => {
+  const f = await setup();
+  try {
+    await reissue(f);
+    await t.test('database: v2 marks it, v1 does not', async () => {
+      const read = async v => (await f.db.query(`select public.tables_bill_evidence_${v}('{100}'::bigint[]) r`)).rows[0].r[0];
+      const now = await read('v2'), old = await read('v1');
+      assert.deepEqual([now.line_count, now.excluded_count, now.item_count, now.lines.map(l => l.is_excluded)], [2, 1, '1', [false, true]]);
+      assert.equal(now.version, old.version); assert.equal(old.lines.length, 2); assert.equal('is_excluded' in old.lines[0], false);
+    });
+    await t.test('paid, cleanable and observed', async () => {
+      assert.equal((await f.tile()).state, 'paid'); assert.equal((await f.getDetail()).cleaning.enabled, true);
+      await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
+    });
+    await t.test('mark removed: another version, blocked; restored: proven again from one read', async () => {
+      const a = await billVersion(f); await f.db.exec(mark(false)); assert.notEqual(await billVersion(f), a);
+      await blocked(f, 'paid_unverified');
+      await f.db.exec(mark(true)); assert.equal(await billVersion(f), a);
+      const reads = f.state.reads; // one copy per bill: the blocked version replaced it
+      assert.equal((await f.tile()).state, 'paid'); await f.tile(); assert.equal(f.state.reads, reads + 1);
+    });
+    await t.test('mark changed between the decision and the write: refused', async () => {
+      const token = (await f.getDetail()).cleaning.token;
+      f.setBeforeWrite(db => db.exec(mark(false)));
+      await assert.rejects(() => f.confirm(token, 11), /CLEANING_STALE/); f.setBeforeWrite(null);
+      assert.equal(await f.count('cleaning_events'), 0); await f.db.exec(mark(true));
+    });
+    await t.test('items still in the order that only the excluded line names are not paid', async () => {
+      await setOrder(f, 2); await blocked(f, 'paid_remaining'); await setOrder(f, 1);
+      assert.equal((await f.tile()).state, 'paid');
+    });
+    await t.test('rows are kept as they were', async () => {
+      assert.deepEqual((await f.db.query('select id::int,quantity::int q,is_excluded x from pos_sales_receipt_lines order by id')).rows, [{ id: 1, q: 1, x: false }, { id: 2, q: 2, x: true }]);
+    });
+  } finally { await f.close(); }
+});
+
+test('mark A -> B -> A around the read: the state that covers the order for a moment is not kept', async () => {
+  const f = await setup();
+  try {
+    await reissue(f); await setOrder(f, 2);
+    // A: one item billed, the line for two excluded. B: the other way round, which covers the whole order.
+    const swap = (one, two, total) => `update pos_sales_receipt_lines set is_excluded=${one} where id=1; update pos_sales_receipt_lines set is_excluded=${two} where id=2;
+      update pos_sales_receipts set total_amount=${total},final_amount=${total} where id=100`;
+    const a = await billVersion(f);
+    f.state.before = swap(true, false, 200000); f.state.after = swap(false, true, 100000);
+    const during = await f.tile(); assert.equal(await billVersion(f), a);
+    assert.deepEqual([during.state, during.orders[0].bill.reason], ['unknown', 'paid_unverified']);
+    await blocked(f, 'paid_remaining');
+    await f.db.exec(swap(true, false, 200000)); assert.equal((await f.tile()).state, 'paid');
+  } finally { await f.close(); }
+});
+
+test('Phase C: every state recovers, or closes again, from the next ordinary read alone; another table never moves', async () => {
+  const f = await setup();
+  try {
+    await reissue(f); await addOrder(f.db, f.day, { name: 'BAR5', id: 'other-order' });
+    const states = async () => { const view = (await f.service.readCleaningState()).overview;
+      assert.equal(view.tables.find(x => x.name === 'BAR5').state, 'occupied'); assert.ok(view.tables.filter(x => x.state === 'unknown').length <= 1);
+      return view.tables.find(x => x.id === tableId).state; };
+    f.state.fail = true; await quiet(async () => assert.equal(await states(), 'unknown')); await quiet(() => blocked(f, 'paid_unverified')); // read failed
+    f.state.fail = false; assert.equal(await states(), 'paid'); // next read
+    await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
+    await age(f, 15 * 60 - 20); assert.equal(await states(), 'paid');
+    await addItem(f); await age(f, 15 * 60 + 1); assert.equal(await states(), 'unknown'); await blocked(f, 'paid_remaining'); // ordered after the payment
+    // The same bill is issued and paid again with everything on it.
+    await f.db.exec(`update pos_sales_receipts set total_amount=150000,final_amount=150000,raw_json=raw_json||'{"TotalItem":2}' where id=100;
+      insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json)
+       values(3,100,'cukcuk','Later item',1,50000,50000,50000,0,false,'{"OrderDetailID":"extra"}')`);
+    assert.equal(await states(), 'paid'); // not idle: the old timer belongs to the earlier content
+    await f.worker.observeVerifiedPayments();
+    await age(f, 15 * 60 - 20); assert.equal(await states(), 'paid'); await age(f, 15 * 60 + 1); assert.equal(await states(), 'idle');
+    // Cleaned or returned, a new order at the table decides again.
+    await addOrder(f.db, f.day, { id: 'next-guest' }); assert.equal(await states(), 'occupied');
+  } finally { await f.close(); }
+});
+
+// Phase B, HOLD: documents today's rule. No such case is proven in production. When the rule is changed
+// by a separate decision, these expectations are the ones to change.
+for (const status of [1, 3]) test(`Phase B (HOLD, synthetic): a paid Status ${status} order with unbilled items is still paid, cleanable and returned`, async t => {
+  for (const [name, change] of [['new item', addItem], ['quantity increase', f => setOrder(f, 2)]]) await t.test(name, async () => {
+    const f = await setup();
+    try {
+      await f.db.exec(`update pos_open_orders_private.orders set status=${status},status_class='${status === 1 ? 'open' : 'unknown'}'`); await change(f);
+      const tile = await f.tile(); assert.deepEqual([tile.state, tile.orders[0].bill, f.state.reads], ['paid', undefined, 0]);
+      assert.equal((await f.getDetail()).cleaning.enabled, true);
+      await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
+      await age(f, 15 * 60 - 20); assert.equal((await f.tile()).state, 'paid');
+      assert.equal((await f.confirm((await f.getDetail()).cleaning.token, 21)).saved, true); assert.equal((await f.tile()).state, 'idle');
+      await f.db.exec('alter table table_operations_private.cleaning_events disable trigger user; delete from table_operations_private.cleaning_events');
+      await age(f, 15 * 60 + 1); assert.equal((await f.tile()).state, 'idle');
+      // The same facts under Status 2 are caught.
+      await f.db.exec("update pos_open_orders_private.orders set status=2,status_class='unknown'");
+      assert.deepEqual([(await f.tile()).state, (await f.tile()).orders[0].bill.reason], ['unknown', 'paid_remaining']);
+    } finally { await f.close(); }
+  });
 });

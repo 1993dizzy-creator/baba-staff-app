@@ -28,7 +28,7 @@ const order = (extra = {}) => { const lines = extra.lines === undefined ? table6
   return { orderId: 'order-6', orderNo: '1.7', status: 2, statusClass: 'unknown', orderDate: at('20:10:13'), totalAmount: sum(lines ?? []), raw: {},
     businessDate: day, tableName: '6', lines, providerObservedAt: observed, ...extra }; };
 const billed = (l, quantity = l.quantity) => ({ orderDetailId: l.detailId, itemId: l.itemId, additionId: l.additionId, quantity, price: l.price,
-  amount: quantity * l.price, discount: 0, canceled: false });
+  amount: quantity * l.price, discount: 0, canceled: false, excluded: false });
 const issuedLines = () => { const [pizza, , beer, tonic, option] = table6(); return [billed(pizza), billed(tonic), billed(option), billed(beer, 6)]; };
 const bill = (extra = {}) => { const lines = extra.lines ?? issuedLines();
   return { receiptId: 9802, number: '2601008444', paymentStatus: 1, isCanceled: false, refDate: at('20:58:28.203'), receivedAmount: 0,
@@ -211,11 +211,11 @@ test('failed, old and out-of-day evidence never certifies the table', () => {
 
 test('reader: only the context version is accepted; a verified version is not read again; failures stay local', async () => {
   const calls = []; let error = null, version = 'v1', extra = {};
-  const row = { id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
+  const row = { contract: 2, line_count: 4, excluded_count: 0, id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
     final_amount: '1799000.00', is_modified: false, item_count: '4', other_lines: 0, lines: issuedLines().map(l => ({ item_id: l.itemId, quantity: String(l.quantity), unit_price: l.price, amount: l.amount,
-      discount_amount: 0, is_canceled: false, order_detail_id: l.orderDetailId, addition_id: l.additionId })) };
+      discount_amount: 0, is_canceled: false, is_excluded: false, order_detail_id: l.orderDetailId, addition_id: l.additionId })) };
   const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => {
-    assert.equal(name, 'tables_bill_evidence_v1'); calls.push(args.p_receipts);
+    assert.equal(name, 'tables_bill_evidence_v2'); calls.push(args.p_receipts);
     return { abortSignal: async signal => { assert.ok(signal instanceof AbortSignal); return error ? { data: null, error } : { data: [{ ...row, version, ...extra }], error: null }; } }; } } } });
   const budget = { allows: () => true, remaining: () => 5000 };
   const read = (wanted, options = {}) => readVerifiedBills({ orders: [order()], receipts: [receipt()], businessDate: day, budget, versions: new Map(wanted ? [[9802, wanted]] : []), ...options });

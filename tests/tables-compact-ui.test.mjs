@@ -449,7 +449,7 @@ for(const lang of ['ko','vi'])test(`${lang}: a Status 2 order shows its bill nex
  const t=tablesText[lang],line={detailId:'l1',itemId:'i1',additionId:null,parentDetailId:null,itemName:'Synthetic menu',unitName:null,quantity:3,price:50000,amount:150000,lineStatus:1,isOption:false,isOrphanOption:false,isCanceled:false};
  const scene=(quantity,received=0)=>{const base=overview({catalog:babaTableCatalog(),orders:[]}),at=base.serverNow;
   const row={receiptId:7,number:'S7',paymentStatus:1,isCanceled:false,refDate:at,receivedAmount:received,itemAmount:quantity*50000,finalAmount:quantity*55000,itemCount:1,modified:false,
-   lines:[{orderDetailId:'l1',itemId:'i1',additionId:null,quantity,price:50000,amount:quantity*50000,discount:0,canceled:false}]};
+   lines:[{orderDetailId:'l1',itemId:'i1',additionId:null,quantity,price:50000,amount:quantity*50000,discount:0,canceled:false,excluded:false}]};
   const data=overview({catalog:babaTableCatalog(),orders:[order('s2','6',{status:2,statusClass:'unknown',totalAmount:150000,lines:[line]})],
    receipts:[{orderId:'s2',receiptId:7,paymentStatus:1,isCanceled:false,businessDate:base.businessDate,tableName:'6',paidAt:at}],bills:[row]});
   const table=data.tables.find(x=>x.name==='6');return {table,board:render(data,lang),html:render(data,lang,{selected:{kind:'table',id:table.id}})};};

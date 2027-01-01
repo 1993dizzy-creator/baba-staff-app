@@ -11,7 +11,9 @@ export const ORDER_STATUS_UNDOCUMENTED = 2;
 const ORDER_RECEIPT_PAID = 3;
 
 export type BillLine = { orderDetailId: string | null; itemId: string | null; additionId: string | null;
-  quantity: number | null; price: number | null; amount: number | null; discount: number | null; canceled: boolean | null };
+  quantity: number | null; price: number | null; amount: number | null; discount: number | null; canceled: boolean | null;
+  /** Replaced by a later issue of the same bill and kept for audit: no longer on the bill. Not a cancellation. */
+  excluded: boolean | null };
 export type BillRow = { receiptId: number; number: string | null; paymentStatus: number | null; isCanceled: boolean | null;
   refDate: string | null; receivedAmount: number | null;
   /** Before VAT, same basis as an order header. */
@@ -58,7 +60,11 @@ export function billReceiptIds(orders: CollectedOrder[], receipts: ReceiptLink[]
 /** Exact comparison by POS order line. A missing fact, a gap, a changed price or a removed item is not
  * comparable. A remainder without a price is no proof either way (a free line may be missing). */
 export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[] | null }, bill: BillRow): "unbilled" | "same" | null {
-  if (bill.modified !== false || !order.lines?.length || !finite(bill.itemAmount) || !bill.lines.length || bill.itemCount !== bill.lines.length) return null;
+  if (bill.modified !== false || !order.lines?.length || !finite(bill.itemAmount)) return null;
+  // Lines of an earlier issue are no evidence, in either direction: an order line that only they name is unbilled.
+  if (bill.lines.some(line => typeof line.excluded !== "boolean")) return null;
+  const billLines = bill.lines.filter(line => line.excluded === false);
+  if (!billLines.length || bill.itemCount !== billLines.length) return null;
   const current = new Map<string, OrderLine>();
   let orderSum = 0;
   for (const line of order.lines) {
@@ -73,7 +79,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
   if (!near(orderSum, order.totalAmount)) return null;
   const billed = new Map<string, number>();
   let billSum = 0;
-  for (const line of bill.lines) {
+  for (const line of billLines) {
     if (line.canceled === true) continue;
     const key = id(line.orderDetailId), source = current.get(key);
     if (line.canceled !== false || !source || !finite(line.quantity) || line.quantity <= 0 || !finite(line.price) || !finite(line.amount) || line.discount !== 0
@@ -82,7 +88,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
     billed.set(key, (billed.get(key) ?? 0) + line.quantity);
     billSum += line.amount;
   }
-  // Leftover lines of an earlier issue of this bill, or a partly stored bill, do not add up.
+  // Unmarked leftovers of an earlier issue, or a partly stored bill, do not add up.
   if (!billed.size || !near(billSum, bill.itemAmount)) return null;
   let remaining = false, priced = false;
   for (const [key, line] of current) {
