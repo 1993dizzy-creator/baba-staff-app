@@ -128,6 +128,7 @@ test('old prepayment applied to the new settlement reduces payable once on appli
   assert.equal(prepay.status,'created');const converted=await convert(db),funds=await cash(db),cost=await profit(db);
   const applied=(await one(db,'select ledger_apply_supplier_prepayment_v1(gen_random_uuid(),5,$1::jsonb,2) r',[JSON.stringify([{prepaymentTransactionId:prepay.prepaymentTransactionId,payableId:converted.payableId,allocatedAmount:100000}])])).r;
   assert.equal(applied.status,'applied');
+  await db.exec("update ledger_payable_balance_anchors set created_at='2026-11-19T14:50:52+07'");
   await db.query("update ledger_payable_allocations set created_at='2026-11-20T12:00:00+07' where payment_transaction_id=$1",[prepay.prepaymentTransactionId]);
   assert.equal(coca(await view(db)).closingOutstanding,4882000);
   assert.equal(coca(await view(db,'2026-11','2026-11-17')).closingOutstanding,4982000);

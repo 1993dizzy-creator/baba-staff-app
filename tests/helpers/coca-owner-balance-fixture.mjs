@@ -14,8 +14,8 @@ async function receipt(db,id,tx,amount,date,party=5){
  values($1,gen_random_uuid(),'expense',$2::date+time '12:00',$2,date_trunc('month',$2::date)::date,$3,4,$4,'inventory_purchase_candidate',md5('fixture-receipt:'||$1::bigint::text),now(),2,2)`,[tx,date,amount,party]);
  await db.query("insert into ledger_payables(id,expense_transaction_id,party_id,original_amount) values($1,$2,$3,$4)",[id,tx,party,amount]);
 }
-async function setup(){
- const db=await database();
+async function setup(Database){
+ const db=await database(Database);
  // Reproduce the exact Production CHECK from its original migration, including manual rows.
  const sourceContract=read('202608210002_add_ledger_pos_sales_sync.sql').match(/add constraint ledger_transaction_source_sync_metadata check \([\s\S]*?\n  \);/);
  if(!sourceContract)throw new Error('Production source metadata CHECK not found');

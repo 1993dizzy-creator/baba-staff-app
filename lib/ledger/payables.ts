@@ -78,6 +78,16 @@ export function payableDisplayAsOf(originalAmount:number|string,allocations:read
 export type PayablePeriodSummary={openingOutstanding:number;periodPurchases:number;periodPayments:number;periodPrepaymentApplied?:number;periodBalanceAdjustment?:number;closingOutstanding:number};
 // Immutable reconciliation evidence; an optional audited link replaces its display delta with a noncash payable.
 export type PayableBalanceAnchor={id:number;party_id:number;business_date:string;owner_balance:number|string;app_balance:number|string;adjustment_amount:number|string;evidence_kind:string;source_unverified:boolean;evidence_reference:string;created_at:string;settlement?:{payable_id:number;transaction_id:number}};
+// The only two Owner-confirmed balances (DB: owner_balance_anchor_scope); anything else is a HOLD.
+// Coca-Cola's basis is its open payables, frozen on its date. Trung Dong's basis is the net of open payables and the
+// unapplied payment of 12/31, recorded together with its payable and allocations: later receipt edits are ordinary changes.
+const OWNER_BALANCES=[
+  {partyId:5,businessDate:"2026-11-17",ownerBalance:4982000,appBalance:4647952,adjustment:334048,sourceKey:"owner-payable-anchor:1:settlement",frozenBaseline:true},
+  {partyId:12,businessDate:"2026-12-28",ownerBalance:454000,appBalance:-448100,adjustment:902100,sourceKey:"owner-payable-anchor:party-12:2026-12-28:settlement",frozenBaseline:false},
+] as const;
+const ownerBalanceOf=(anchor:PayableBalanceAnchor)=>OWNER_BALANCES.find(b=>b.partyId===anchor.party_id&&b.businessDate===anchor.business_date
+  &&b.ownerBalance===Number(anchor.owner_balance)&&b.appBalance===Number(anchor.app_balance)&&b.adjustment===Number(anchor.adjustment_amount)
+  &&(b.partyId===5)===(anchor.id===1));
 // A supplier prepayment counts toward a payable on its application date = greatest(prepayment
 // date, receipt date). Every other allocation keeps its payment business_date.
 function allocationPeriodDate(allocation:Pick<DatedPayableAllocation,"payment">,receiptDate:string){
@@ -92,7 +102,7 @@ export function payableAllocationsForBalanceAnchors<A extends DatedPayableAlloca
   // row untouched and date only this balance event by the 03:00 Vietnam cutoff.
   return allocations.map(a=>{
     const source=sourceById.get(Number(a.payable_id)),payment=a.payment;
-    const anchor=anchors.find(x=>x.party_id===Number(source?.party_id));
+    const anchor=anchors.find(x=>x.party_id===Number(source?.party_id)&&ownerBalanceOf(x)?.frozenBaseline);
     if(!anchor||!payment||payment.source_snapshot?.prepayment!==true||!source?.expense||
       payment.business_date>anchor.business_date||source.expense.business_date>anchor.business_date||
       !a.created_at||Date.parse(a.created_at)<=Date.parse(anchor.created_at))return a;
@@ -112,7 +122,8 @@ export function calculatePayableBalances<T extends PayableBalanceSource>(sources
     const items=byPayable.get(allocation.payable_id)??[];items.push(allocation);byPayable.set(allocation.payable_id,items);
   }
   let opening=BigInt(0),purchases=BigInt(0),payments=BigInt(0),prepaymentApplied=BigInt(0),closing=BigInt(0),periodBalanceAdjustment=BigInt(0);
-  const settlementPayableIds=new Set<number>();
+  const settlementPayableIds=new Set<number>(),partyAdjustments=new Map<number,bigint>();
+  const addAdjustment=(partyId:number,amount:bigint)=>{periodBalanceAdjustment+=amount;partyAdjustments.set(partyId,(partyAdjustments.get(partyId)??BigInt(0))+amount)};
   const partyTotals=new Map<number,{opening:bigint;purchases:bigint;payments:bigint;prepaymentApplied:bigint;closing:bigint}>();
   const payables:Array<T & {allocatedAmount:number;outstandingAmount:number}>=[];
   for(const source of sources){
@@ -122,7 +133,8 @@ export function calculatePayableBalances<T extends PayableBalanceSource>(sources
     const ownerSettlement=source.expense.type==="owner_payable_settlement";
     if(ownerSettlement){
       const anchor=anchors.find(a=>Number(a.settlement?.payable_id)===Number(source.id));
-      if(!anchor||anchor.id!==1||Number(source.party_id)!==5||Number(source.original_amount)!==334048||date!==anchor.business_date||Number(source.expense.id)!==Number(anchor.settlement?.transaction_id)||source.expense.source_type!=="owner_payable_balance_settlement"||source.expense.source_key!=="owner-payable-anchor:1:settlement"||Number(source.expense.source_snapshot?.ownerBalanceAnchorId)!==1)throw new Error("OWNER_PAYABLE_SETTLEMENT_INVALID");
+      const owner=anchor&&ownerBalanceOf(anchor);
+      if(!anchor||!owner||Number(source.party_id)!==owner.partyId||Number(source.original_amount)!==owner.adjustment||date!==anchor.business_date||Number(source.expense.id)!==Number(anchor.settlement?.transaction_id)||source.expense.source_type!=="owner_payable_balance_settlement"||source.expense.source_key!==owner.sourceKey||Number(source.expense.source_snapshot?.ownerBalanceAnchorId)!==Number(anchor.id))throw new Error("OWNER_PAYABLE_SETTLEMENT_INVALID");
       settlementPayableIds.add(Number(source.id));
     }
     const original=amountUnits(source.original_amount);
@@ -142,7 +154,7 @@ export function calculatePayableBalances<T extends PayableBalanceSource>(sources
     if(bounds){
       const party=partyTotals.get(Number(source.party_id))??{opening:BigInt(0),purchases:BigInt(0),payments:BigInt(0),prepaymentApplied:BigInt(0),closing:BigInt(0)};
       if(date<bounds.monthStart){const balance=original>before?original-before:BigInt(0);opening+=balance;party.opening+=balance}
-      else if(ownerSettlement)periodBalanceAdjustment+=original;
+      else if(ownerSettlement)addAdjustment(Number(source.party_id),original);
       else {purchases+=original;party.purchases+=original}
       purchases+=periodAdjustment;party.purchases+=periodAdjustment;
       payments+=inPeriod;prepaymentApplied+=inPeriodPrepayment;
@@ -154,7 +166,13 @@ export function calculatePayableBalances<T extends PayableBalanceSource>(sources
   const balanceAnchors:PayableBalanceAnchor[]=[];
   for(const anchor of anchors){
     if((bounds&&anchor.business_date>=bounds.nextMonthStart)||(asOfDate&&anchor.business_date>asOfDate))continue;
-    if(anchor.party_id!==5||anchor.business_date!=="2026-11-17"||Number(anchor.owner_balance)!==4982000||Number(anchor.app_balance)!==4647952||Number(anchor.adjustment_amount)!==334048||anchor.evidence_kind!=="owner_confirmation"||anchor.source_unverified!==true||balanceAnchors.length)throw new Error("PAYABLE_BALANCE_ANCHOR_INVALID");
+    const owner=ownerBalanceOf(anchor);
+    if(!owner||anchor.evidence_kind!=="owner_confirmation"||anchor.source_unverified!==true||balanceAnchors.some(a=>a.party_id===anchor.party_id))throw new Error("PAYABLE_BALANCE_ANCHOR_INVALID");
+    if(!owner.frozenBaseline){
+      // Written in one transaction with its payable, which the rows above already counted.
+      if(!anchor.settlement||!settlementPayableIds.has(Number(anchor.settlement.payable_id)))throw new Error("OWNER_PAYABLE_SETTLEMENT_INVALID");
+      balanceAnchors.push(anchor);continue;
+    }
     if(anchor.settlement&&!settlementPayableIds.has(Number(anchor.settlement.payable_id)))throw new Error("OWNER_PAYABLE_SETTLEMENT_INVALID");
     const baselineSources=sources.filter(s=>Number(s.party_id)===anchor.party_id&&s.expense&&s.expense.business_date<=anchor.business_date&&Number(s.id)!==Number(anchor.settlement?.payable_id));
     const baselineAllocations=allocations.filter(a=>a.payment&&a.payment.business_date<=anchor.business_date);
@@ -168,14 +186,14 @@ export function calculatePayableBalances<T extends PayableBalanceSource>(sources
       const party=partyTotals.get(anchor.party_id)??{opening:BigInt(0),purchases:BigInt(0),payments:BigInt(0),prepaymentApplied:BigInt(0),closing:BigInt(0)};
       party.closing+=delta;
       if(anchor.business_date<bounds.monthStart){opening+=delta;party.opening+=delta}
-      else periodBalanceAdjustment+=delta;
+      else addAdjustment(anchor.party_id,delta);
       partyTotals.set(anchor.party_id,party);
     }
   }
   // Keep the old response/snapshot byte shape when no anchor is active.
   const prepaymentField=(value:bigint)=>value>BigInt(0)?{periodPrepaymentApplied:amountValue(value)}:{};
   const adjustmentField=(value:bigint)=>value!==BigInt(0)?{periodBalanceAdjustment:amountValue(value)}:{};
-  const partySummaries=[...partyTotals].filter(([,row])=>row.opening>BigInt(0)||row.purchases>BigInt(0)||row.payments>BigInt(0)||row.prepaymentApplied>BigInt(0)||row.closing>BigInt(0)).map(([partyId,row])=>({partyId,openingOutstanding:amountValue(row.opening),periodPurchases:amountValue(row.purchases),periodPayments:amountValue(row.payments),...prepaymentField(row.prepaymentApplied),...adjustmentField(balanceAnchors.some(a=>a.party_id===partyId)?periodBalanceAdjustment:BigInt(0)),closingOutstanding:amountValue(row.closing)}));
+  const partySummaries=[...partyTotals].filter(([,row])=>row.opening>BigInt(0)||row.purchases>BigInt(0)||row.payments>BigInt(0)||row.prepaymentApplied>BigInt(0)||row.closing>BigInt(0)).map(([partyId,row])=>({partyId,openingOutstanding:amountValue(row.opening),periodPurchases:amountValue(row.purchases),periodPayments:amountValue(row.payments),...prepaymentField(row.prepaymentApplied),...adjustmentField(partyAdjustments.get(partyId)??BigInt(0)),closingOutstanding:amountValue(row.closing)}));
   return {payables,totalOutstanding:amountValue(closing),...(balanceAnchors.length?{balanceAnchors}:{}),...(bounds?{summary:{openingOutstanding:amountValue(opening),periodPurchases:amountValue(purchases),periodPayments:amountValue(payments),...prepaymentField(prepaymentApplied),...adjustmentField(periodBalanceAdjustment),closingOutstanding:amountValue(closing)},partySummaries}:{})};
 }
 export type PayableAllocation={payableId:number;allocatedAmount:number};

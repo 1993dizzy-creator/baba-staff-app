@@ -731,6 +731,8 @@ export function buildLedgerEntries(
   const appliedToListedPayables = new Map<number, (number | string)[]>();
   const linkedPayablesByPayment = new Map<number, number[]>();
   for (const row of transactions) {
+    // Not a purchase and never listed (see below): what was paid toward it stays in the payment's own row.
+    if (row.type === "owner_payable_settlement") continue;
     if (!row.payable || row.status !== "confirmed" || reversedInventoryIds.has(value(row.id)) ||
         fullyReversedManualIds.has(value(row.id))) continue;
     const allocations = viewMonth ? confirmedAllocationsThroughMonth(row.payable.allocations ?? [], viewMonth) : row.payable.allocations ?? [];

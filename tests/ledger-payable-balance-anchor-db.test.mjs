@@ -115,6 +115,7 @@ test('earlier prepayment applied later to old debt uses application day at 03:00
   const prepay=(await one(db,"select ledger_create_supplier_prepayment_v1(gen_random_uuid(),5,2,'2026-11-16T12:00:00+07',100000,'unused before basis',2) as r")).r;
   assert.equal(prepay.status,'created');
   await db.exec(migration);await register(db);
+  await db.exec("update ledger_payable_balance_anchors set created_at='2026-11-19T14:50:52+07'");
   const anchor=(await inputs(db)).anchors[0];
   const applied=(await one(db,'select ledger_apply_supplier_prepayment_v1(gen_random_uuid(),5,$1::jsonb,2) as r',[JSON.stringify([{prepaymentTransactionId:prepay.prepaymentTransactionId,payableId:1526,allocatedAmount:100000}])])).r;
   assert.equal(applied.status,'applied');
