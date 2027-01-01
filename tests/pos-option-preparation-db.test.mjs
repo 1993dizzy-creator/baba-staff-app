@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test, { before, after } from 'node:test';
 import { MIGRATION, body, costRecipeFixture, post } from './helpers/cost-recipe-fixture.mjs';
+import { createMenuCosts, menuStatus } from '../lib/pos/menu-cost.ts';
 
 const migration = (name) => readFileSync(`supabase/migrations/${name}.sql`, 'utf8');
 let fixture, admin, observed;
@@ -12,7 +13,7 @@ const A2_BASE = '28830363102d4bb252547b34b26aaf1bd100bafd';
 const readCore = async () => body(await fixture.coreRoute.GET(new Request('http://local/core')));
 const call = (action, row, payload = {}, requestId = randomUUID()) => post(fixture.optionPreparationRoute, {
   action, productId: row.context.productId, optionId: row.context.optionId, requestId,
-  expected: row, confirmed: true, ...payload,
+  expected: row, confirmed: true, receiptSource: 'cukcuk', optionOrigin: 'pos-original', ...payload,
 });
 const read = async (row) => (await call('review', row)).state;
 const save = (row, lines, expectedVersion = 0) => post(fixture.listRoute, {
@@ -22,7 +23,7 @@ const save = (row, lines, expectedVersion = 0) => post(fixture.listRoute, {
 const evidence = 'Synthetic staff measurement and independent source verification';
 const approved = (row, overrides = {}) => ({
   receiptSource: 'cukcuk', optionOrigin: 'pos-original', rawId: row.observedRawId, basis: 'approved_alias', evidence,
-  expectedRelationVersion: row.relationship.version, validUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
+  expectedRelationVersion: row.sources.pos.relationship.version, validUntil: new Date(Date.now() + 7 * 86400000).toISOString(),
   ...overrides,
 });
 const material = (inventoryItemId, quantity, unit) => ({ inventoryItemId, quantity, unit });
@@ -85,7 +86,7 @@ test('the candidate register remains 18 unapproved and four unobserved on isolat
   assert.equal(observed.length, 22);
   assert.equal(observed.filter(row => row.observedRawId).length, 18);
   assert.equal(observed.filter(row => !row.observedRawId).length, 4);
-  assert.equal(observed.filter(row => row.relationship.valid).length, 0);
+  assert.equal(observed.filter(row => row.sources.pos.relationship.valid).length, 0);
   assert.equal(fixture.hooks.calls.length, 6);
   const common = observed.filter(row => row.context.optionId === 'b29a6ad6-ba12-40a0-85f2-9fa58fc24d5f');
   assert.equal(new Set(common.map(row => row.context.posId)).size, 3);
@@ -107,8 +108,8 @@ const legacyVerifier = (recipe) => fixture.rpc('pos_verify_cost_recipe_v1', {
   p_lines: [{ inventoryItemId: 1, unitPrice: 380000, managedQuantity: 1 },
     { inventoryItemId: 2, unitPrice: 25000, managedQuantity: 1 }],
 });
-const measure = (row, prices) => call('verify', row, {
-  policy: row.context.policy, measuredItems: row.context.materials, prices, evidence,
+const measure = (row, prices, scope = {}) => call('verify', row, {
+  policy: row.context.policy, measuredItems: row.context.materials, prices, evidence, ...scope,
 });
 
 test('Owner approves scoped evidence only, with manual relationships kept separate', async () => {
@@ -142,21 +143,21 @@ test('Owner approves scoped evidence only, with manual relationships kept separa
     receiptSource: 'manual', optionOrigin: 'app-manual', rawId: b1.context.optionId, expectedRelationVersion: null,
   }));
   assert.equal(manual.http, 200, JSON.stringify(manual));
-  assert.equal(manual.state.manualRelationship.valid, true);
-  assert.equal(manual.state.relationship.rawId, b1.observedRawId);
+  assert.equal(manual.state.sources.manual.relationship.valid, true);
+  assert.equal(manual.state.sources.pos.relationship.rawId, b1.observedRawId);
   const edited = await call('approve', manual.state, approved(manual.state, {
     optionOrigin: 'app-manual', rawId: b1.context.optionId, expectedRelationVersion: null,
   }));
   assert.equal(edited.http, 200, JSON.stringify(edited));
-  assert.equal(edited.state.editedRelationship.valid, true);
-  assert.equal(edited.state.relationship.rawId, b1.observedRawId);
-  for (const sibling of [b2, b3]) assert.equal((await read(sibling)).relationship.valid, false);
+  assert.equal(edited.state.sources.edited.relationship.valid, true);
+  assert.equal(edited.state.sources.pos.relationship.rawId, b1.observedRawId);
+  for (const sibling of [b2, b3]) assert.equal((await read(sibling)).sources.pos.relationship.valid, false);
   await admin.query(`update pos_products set raw_json=jsonb_set(raw_json,
     '{AdditionCategories,0,Additions,0,Price}', '1') where id=$1`, [b1.context.productId]);
   const drift = await read(b1);
-  assert.equal(drift.relationship.valid, false);
-  assert.equal(drift.manualRelationship.valid, false);
-  assert.equal(drift.editedRelationship.valid, false);
+  assert.equal(drift.sources.pos.relationship.valid, false);
+  assert.equal(drift.sources.manual.relationship.valid, false);
+  assert.equal(drift.sources.edited.relationship.valid, false);
 });
 
 test('draft save is independent, old RPC cannot verify an unmeasured option, BAR measurement and prep stay isolated', async () => {
@@ -166,7 +167,7 @@ test('draft save is independent, old RPC cannot verify an unmeasured option, BAR
   assert.equal(draft.http, 200, JSON.stringify(draft));
   row = await read(row);
   assert.equal(row.verified, false);
-  assert.equal(row.relationship.valid, false);
+  assert.equal(row.sources.pos.relationship.valid, false);
   assert.equal(row.plan, null);
   assert.equal((await legacyVerifier(draft.recipe)).error?.message, 'POS_OPTION_MEASUREMENT_REQUIRED');
   assert.equal((await post(fixture.noCostRoute, { productId: row.context.productId, optionId: row.context.optionId,
@@ -176,7 +177,7 @@ test('draft save is independent, old RPC cannot verify an unmeasured option, BAR
   const approval = await call('approve', row, approved(row));
   assert.equal(approval.http, 200, JSON.stringify(approval));
   row = approval.state;
-  assert.equal(row.canMeasure, true);
+  assert.equal(row.sources.pos.canMeasure, true);
   assert.equal((await call('verify', row, { evidence, policy: 'increment_only', measuredItems: row.context.materials, prices })).http, 409);
   assert.equal((await call('verify', row, { evidence, policy: 'complete_drink',
     measuredItems: row.context.materials.slice(1), prices })).http, 409);
@@ -206,7 +207,7 @@ test('draft save is independent, old RPC cannot verify an unmeasured option, BAR
   const prepared = await call('prepare', row, { itemIds: [1, 2] }, requestId);
   assert.equal(prepared.http, 200, JSON.stringify(prepared));
   assert.equal(prepared.state.plan.version, 1);
-  assert.equal(prepared.state.plan.current, true);
+  assert.equal(prepared.state.sources.pos.current, true);
   assert.deepEqual(await call('prepare', row, { itemIds: [1, 2] }, requestId), prepared);
   assert.equal((await call('prepare', row, { itemIds: [2] }, requestId)).http, 409);
   assert.equal((await call('prepare', row, { itemIds: [1] })).http, 409);
@@ -217,7 +218,7 @@ test('draft save is independent, old RPC cannot verify an unmeasured option, BAR
   try {
     const afterDrift = await call('prepare', row, { itemIds: [1, 2] }, requestId);
     assert.deepEqual(afterDrift.state, prepared.state, 'same request still recovers its committed result');
-    assert.equal(afterDrift.latest.plan.current, false, 'historical replay does not claim current readiness');
+    assert.equal(afterDrift.latest.sources.pos.current, false, 'historical replay does not claim current readiness');
   } finally { await admin.query('update inventory set package_content_quantity=700 where id=1'); }
   assert.deepEqual(await fixture.snapshot(), protectedBefore);
 });
@@ -245,7 +246,7 @@ test('an audit insert failure rolls back changes and locks fail closed in both d
   try {
     const committed = await fixture.rpc('pos_option_preparation_v1', {
       p_actor: 1, p_action: 'prepare', p_request: randomUUID(), p_change: {
-        productId: row.context.productId, optionId: row.context.optionId, expected: row, confirmed: true, itemIds: [1],
+        productId: row.context.productId, optionId: row.context.optionId, expected: row, confirmed: true, receiptSource: 'cukcuk', optionOrigin: 'pos-original', itemIds: [1],
       },
     }, first);
     assert.equal(committed.data.changed, true);
@@ -258,7 +259,7 @@ test('an audit insert failure rolls back changes and locks fail closed in both d
   assert.equal((await save(stale, [material(1, 60, 'ml')], 1)).http, 200);
   const changed = await read(stale);
   assert.equal(changed.verified, false);
-  assert.equal(changed.plan.current, false);
+  assert.equal(changed.sources.pos.current, false);
   assert.equal((await call('prepare', changed, { itemIds: [1] })).http, 409);
 });
 
@@ -268,12 +269,12 @@ test('package drift, round-to-zero, overflow, ambiguous liquor and set structure
   try {
     row = await read(row);
     assert.equal(row.context.materials[0].usable, false);
-    assert.equal(row.canMeasure, false);
+    assert.equal(row.sources.pos.canMeasure, false);
   } finally { await admin.query("update inventory set item_name='Synthetic liquor 700ml' where id=1"); }
   assert.equal((await save(row, [material(1, 0.0001, 'ml')], 2)).http, 200);
   row = await read(row);
   assert.equal(row.context.materials[0].managedQuantity, 0);
-  assert.equal(row.canMeasure, false);
+  assert.equal(row.sources.pos.canMeasure, false);
   assert.equal((await save(row, [material(2, 100000000, 'Kg')], 3)).http, 200);
   row = await read(row);
   assert.equal(row.context.materials[0].usable, false);
@@ -282,7 +283,7 @@ test('package drift, round-to-zero, overflow, ambiguous liquor and set structure
   assert.equal((await save(ambiguous, [material(1, 45, 'ml')])).http, 200);
   const approvedAmbiguous = await call('approve', await read(ambiguous), approved(ambiguous));
   assert.equal(approvedAmbiguous.http, 200);
-  assert.equal(approvedAmbiguous.state.canMeasure, false);
+  assert.equal(approvedAmbiguous.state.sources.pos.canMeasure, false);
   await admin.query("update pos_products set raw_json=raw_json || '{\"Children\":[{\"Id\":\"p1\",\"Quantity\":1}]}' where id=$1", [row.context.productId]);
   assert.equal((await read(row)).policyAllowed, false);
   assert.equal((await save(row, [material(1, 40, 'ml')], 4)).http, 409);
@@ -297,31 +298,187 @@ test('two free kitchen options attest separate increments against the shared bas
     assert.equal(draft.http, 200);
     const row = await read(choice);
     const approval = await call('approve', row, approved(row));
-    assert.equal(approval.state.canMeasure, false, 'unverified base is not evidence');
+    assert.equal(approval.state.sources.pos.canMeasure, false, 'unverified base is not evidence');
   }
   assert.equal((await post(fixture.recipeRoute, { expectedVersion: 1, confirmed: true, shownCost: 2500,
     shownPrices: [[2, 25000]] }, { recipeId: String(base.recipe.id) })).status, 'verified');
   const ids = [];
   for (const [i, choice] of choices.slice(0, 2).entries()) {
     const current = await read(choice);
-    assert.equal(current.canMeasure, true);
+    assert.equal(current.sources.pos.canMeasure, true);
     const result = await measure(current, [[2, 25000]]);
     assert.equal(result.http, 200, JSON.stringify(result));
     assert.equal(result.state.context.materials[0].quantity, 2 + 3 * i);
     assert.equal(result.recipe.verifiedUnitCost, (2 + 3 * i) * 25);
     const prepared = await call('prepare', result.state, { itemIds: [2] });
-    assert.equal(prepared.state.plan.current, true);
+    assert.equal(prepared.state.sources.pos.current, true);
     ids.push(prepared.state.context.optionId);
   }
   const first = await read(choices[0]);
   const revoked = await call('revoke', first, { receiptSource: 'cukcuk', optionOrigin: 'pos-original', expectedRelationVersion: 1, evidence });
-  assert.equal(revoked.state.relationship.valid, false);
-  assert.equal(revoked.state.plan.current, false);
+  assert.equal(revoked.state.sources.pos.relationship.valid, false);
+  assert.equal(revoked.state.sources.pos.current, false);
   const sibling = await read(choices[1]);
-  assert.equal(sibling.plan.current, true);
+  assert.equal(sibling.sources.pos.current, true);
   const expired = await admin.query(`update pos_option_preparation.relations
     set valid_from=now()-interval '2 days', valid_until=now()-interval '1 day'
     where canonical_id=$1 and receipt_source='cukcuk'`, [ids[1]]);
   assert.equal(expired.rowCount, 1);
-  assert.equal((await read(sibling)).plan.current, false);
+  assert.equal((await read(sibling)).sources.pos.current, false);
+});
+
+test('FIX-A keeps malformed ID claims, compares root and Detail, and invalidates only the affected identity', async () => {
+  const target = barOption('f0470471-d43d-4d7e-a808-ad0be7a1f1bc');
+  const sibling = barOption('bec05c28-ef1e-47b2-8122-39f768dba958');
+  const id = target.context.productId;
+  const original = (await admin.query('select raw_json as raw from pos_products where id=$1', [id])).rows[0].raw;
+  const replace = async raw => admin.query('update pos_products set raw_json=$2 where id=$1', [id, raw]);
+  const categories = structuredClone(original.AdditionCategories);
+  const root = { Id: target.context.posId, AdditionCategories: categories };
+  try {
+    await replace({ Detail: root });
+    assert.equal((await read(target)).optionActive, true);
+    await replace(root);
+    assert.equal((await read(target)).optionActive, true);
+    await replace({ ...root, Detail: structuredClone(root) });
+    assert.equal((await read(target)).optionActive, true);
+    const detail = structuredClone(root);
+    detail.AdditionCategories[0].Additions.find(o => o.Id === target.context.optionId).Inactive = true;
+    await replace({ ...root, Detail: detail });
+    assert.equal((await read(target)).optionActive, false);
+    assert.equal((await read(sibling)).optionActive, true);
+    await replace({ ...root, Detail: { ...root, Id: 'other-product' } });
+    assert.equal((await read(target)).optionActive, false);
+    await replace({ ...root, Detail: { ...root, AdditionCategories: {} } });
+    assert.equal((await read(target)).optionActive, false);
+    const malformed = structuredClone(root);
+    malformed.AdditionCategories[0].Additions.push({ Id: 'malformed-option', InventoryItemAdditionID: target.observedRawId, Inactive: true });
+    await replace(malformed);
+    const conflict = await read(target);
+    assert.equal(conflict.optionActive, true);
+    assert.ok(conflict.catalogIds.includes('malformed-option'));
+    assert.ok(conflict.catalogIds.includes(target.observedRawId));
+    assert.equal((await call('approve', conflict, approved(conflict))).http, 409);
+    const direct = await fixture.rpc('pos_option_preparation_v1', { p_actor: 1, p_action: 'approve', p_request: randomUUID(),
+      p_change: { productId: id, optionId: conflict.context.optionId, expected: conflict, confirmed: true, ...approved(conflict) } });
+    assert.equal(direct.error?.message, 'POS_OPTION_REVIEW');
+    await replace(root);
+    const approvedRow = (await call('approve', await read(target), approved(target))).state;
+    assert.equal(approvedRow.sources.pos.relationship.valid, true);
+    await replace(malformed);
+    const drift = await read(target);
+    assert.equal(drift.sources.pos.relationship.version, 1);
+    assert.equal(drift.sources.pos.relationship.valid, false);
+    const duplicate = structuredClone(root);
+    duplicate.AdditionCategories[0].Additions.push({ Id: target.context.optionId, Inactive: true });
+    await replace(duplicate);
+    assert.equal((await read(target)).optionActive, false);
+    assert.equal((await read(sibling)).optionActive, true);
+  } finally { await replace(original); }
+});
+
+test('FIX-C independently approves and prepares three sources using one recipe and one material plan', async () => {
+  const seed = barOption('6d9f3ad7-e57e-41e6-89c7-20ce9fdd6daf');
+  const original = { receiptSource: 'cukcuk', optionOrigin: 'pos-original' };
+  const manual = { receiptSource: 'manual', optionOrigin: 'app-manual' };
+  const edited = { receiptSource: 'cukcuk', optionOrigin: 'app-manual' };
+  const prices = [[1, 380000]];
+  const protect = await fixture.snapshot();
+  assert.equal((await save(seed, [material(1, 45, 'ml')])).http, 200);
+  let row = await read(seed);
+  assert.equal((await call('prepare', row, { itemIds: [1], receiptSource: undefined })).http, 400);
+  assert.equal((await call('prepare', row, { itemIds: [1], optionOrigin: undefined })).http, 400);
+  row = (await call('approve', row, approved(row, { ...manual, rawId: row.context.optionId, expectedRelationVersion: null }))).state;
+  assert.equal((await measure(row, prices)).http, 409);
+  const verification = await measure(row, prices, manual);
+  assert.equal(verification.http, 200, JSON.stringify(verification));
+  row = verification.state;
+  assert.equal(row.sources.manual.verified, true);
+  assert.equal(row.sources.edited.verified, false);
+  assert.equal(row.sources.pos.verified, false);
+  assert.equal((await call('prepare', row, { itemIds: [1], ...edited })).http, 409);
+  row = (await call('prepare', row, { itemIds: [1], ...manual })).state;
+  assert.equal(row.sources.manual.current, true);
+  row = (await call('approve', row, approved(row))).state;
+  row = (await call('approve', row, approved(row, { ...edited, rawId: row.context.optionId, expectedRelationVersion: null }))).state;
+  await admin.query(`create trigger fail_audit before insert on pos_option_preparation.requests
+    for each row execute function pos_option_preparation.fail_audit()`);
+  try {
+    assert.equal((await call('prepare', row, { itemIds: [1], ...edited })).http, 409);
+    assert.equal((await read(row)).sources.edited.planVersion, null);
+    assert.equal((await read(row)).sources.manual.current, true);
+  } finally { await admin.query('drop trigger fail_audit on pos_option_preparation.requests'); }
+  for (const source of [original, edited]) row = (await call('prepare', row, { itemIds: [1], ...source })).state;
+  assert.equal(row.plan.version, 1, 'same materials reuse the same revision');
+  assert.ok(Object.values(row.sources).every(source => source.current));
+  const oldCatalog = (await admin.query('select raw_json from pos_products where id=$1', [row.context.productId])).rows[0].raw_json;
+  const conflicted = structuredClone(oldCatalog);
+  conflicted.AdditionCategories[0].Additions.push({ Id: 'bad-option', InventoryItemAdditionID: row.observedRawId });
+  await admin.query('update pos_products set raw_json=$2 where id=$1', [row.context.productId, conflicted]);
+  const drift = await read(row);
+  assert.equal(drift.sources.pos.current, false);
+  assert.equal(drift.sources.manual.current, true);
+  assert.equal(drift.sources.edited.current, true);
+  await admin.query('update pos_products set raw_json=$2 where id=$1', [row.context.productId, oldCatalog]);
+  await admin.query('update inventory set package_content_quantity=725 where id=1');
+  assert.ok(Object.values((await read(row)).sources).every(source => !source.current && !source.verified));
+  await admin.query('update inventory set package_content_quantity=700 where id=1');
+  assert.equal((await call('prepare', row, { itemIds: [1], ...edited })).changed, false);
+  row = (await call('revoke', row, { ...manual, expectedRelationVersion: 1, evidence })).state;
+  assert.equal(row.sources.manual.current, false);
+  assert.equal(row.sources.pos.current, true);
+  assert.equal(row.sources.edited.current, true);
+  assert.deepEqual(await fixture.snapshot(), protect);
+  await admin.query(`update pos_option_preparation.relations set valid_from=now()- interval '2 days',valid_until=now()- interval '1 day'
+    where canonical_id=$1 and receipt_source='cukcuk' and option_origin='app-manual'`, [row.context.optionId]);
+  row = await read(row);
+  assert.equal(row.sources.edited.current, false);
+  assert.equal(row.sources.pos.current, true);
+  assert.equal(row.verified, true);
+  const stored = (await readCore()).data.recipes.find(recipe => recipe.id === verification.recipe.id);
+  assert.deepEqual(stored, verification.recipe);
+  assert.equal((await save(row, [material(1, 46, 'ml')], 1)).http, 200);
+  const changed = await read(row);
+  assert.equal(changed.measured, false);
+  assert.ok(Object.values(changed.sources).every(source => !source.current && !source.verified));
+  const counts = (await admin.query(`select (select count(*) from pos_option_preparation.plans where product_id=$1 and option_id=$2) plans,
+    (select count(*) from pos_option_preparation.measurements where version_id=$3) measurements`,
+  [row.context.productId, row.context.optionId, row.context.recipeVersionId])).rows[0];
+  assert.deepEqual(counts, { plans: 1, measurements: 1 });
+});
+
+test('FIX-B base revision downgrades option, menu and filter status while preserving historical values', async () => {
+  const seed = kitchenOptions().find(row => row.context.productId === 266);
+  const id = seed.context.productId;
+  const baseTarget = { context: { productId: id, optionId: null } };
+  const base = await save(baseTarget, [material(2, 100, 'g')]);
+  assert.equal(base.http, 200);
+  const baseVerification = await post(fixture.recipeRoute, { expectedVersion: 1, confirmed: true, shownCost: 2500,
+    shownPrices: [[2, 25000]] }, { recipeId: String(base.recipe.id) });
+  assert.equal(baseVerification.http, 200);
+  assert.equal((await save(seed, [material(2, 10, 'g')])).http, 200);
+  const approvedRow = (await call('approve', await read(seed), approved(seed))).state;
+  const verifiedOption = await measure(approvedRow, [[2, 25000]]);
+  assert.equal(verifiedOption.http, 200);
+  const prepared = (await call('prepare', verifiedOption.state, { itemIds: [2] })).state;
+  assert.equal(prepared.sources.pos.current, true);
+  const before = (await readCore()).data;
+  const oldView = createMenuCosts(before);
+  const menu = before.menus.find(menu => menu.id === id);
+  assert.equal(menuStatus(oldView, menu), 'verified');
+  const withoutOption = { ...menu, options: [] };
+  assert.equal(menuStatus(createMenuCosts({ ...before, menus: before.menus.map(entry => entry.id === id ? withoutOption : entry) }), withoutOption),
+    'needs_fix');
+  assert.equal((await save(baseTarget, [material(2, 110, 'g')], 1)).http, 200);
+  const after = (await readCore()).data;
+  const view = createMenuCosts(after);
+  const cost = view.evaluate(id, seed.context.optionId);
+  assert.equal(menuStatus(view, menu), 'needs_fix');
+  assert.equal(cost.status, 'needs_fix');
+  assert.equal(cost.recipe.verifiedAt, verifiedOption.recipe.verifiedAt);
+  assert.equal(cost.total, 250);
+  assert.equal((await read(seed)).sources.pos.current, false);
+  // An older snapshot arriving after the new base recipe cannot restore the badge.
+  assert.equal(createMenuCosts({ ...after, optionPreparations: before.optionPreparations }).evaluate(id, seed.context.optionId).status, 'needs_fix');
+  assert.equal(createMenuCosts({ ...after, sales: null }).evaluate(id, seed.context.optionId).status, 'verified');
 });

@@ -1,12 +1,29 @@
 "use client";
 
 import { useState } from "react";
-import type { OptionPreparationAction, OptionPreparationState, PreparationMaterial } from "@/lib/pos/option-preparation";
+import { OPTION_SOURCES, type OptionPreparationAction, type OptionPreparationState, type OptionSource, type PreparationMaterial } from "@/lib/pos/option-preparation";
 import { optionPreparationText } from "@/lib/text/option-preparation";
 import styles from "./MenuCost.module.css";
 
 type Lang = keyof typeof optionPreparationText;
 export type PreparationSubmit = (action: OptionPreparationAction, change: Record<string, unknown>) => Promise<boolean>;
+export function optionSourceLabel(source: OptionSource, lang: Lang) {
+  return source === "pos" ? "CUKCUK POS" : optionPreparationText[lang][source];
+}
+
+export function PreparationSourceSelect({ scope, lang, disabled, onChange }: {
+  scope: OptionSource | ""; lang: Lang; disabled: boolean; onChange: (scope: OptionSource | "") => void;
+}) {
+  const t = optionPreparationText[lang];
+  return <label className={styles.field}>{t.scope}
+    <select data-preparation-scope value={scope} disabled={disabled} onChange={(event) => onChange(event.target.value as OptionSource | "")}>
+      <option value="">{t.chooseScope}</option>
+      {(Object.keys(OPTION_SOURCES) as OptionSource[]).map((source) => (
+        <option key={source} value={source}>{optionSourceLabel(source, lang)}</option>
+      ))}
+    </select>
+  </label>;
+}
 const amount = (n: number | null) => n?.toLocaleString("en-US", { maximumFractionDigits: 4 }) ?? "–";
 
 export function PreparationMaterials({ items, lang }: { items: PreparationMaterial[]; lang: Lang }) {
@@ -20,35 +37,39 @@ export function PreparationMaterials({ items, lang }: { items: PreparationMateri
   ))}</ul>;
 }
 
-export function OptionRelation({ state, lang, mayApprove, disabled, submit, onDirty }: {
+export function OptionRelation({ state, lang, mayApprove, disabled, submit, onDirty, relationCurrent }: {
   state: OptionPreparationState; lang: Lang; mayApprove: boolean; disabled: boolean;
   submit: PreparationSubmit; onDirty: (dirty: boolean) => void;
+  relationCurrent: (source: OptionSource) => boolean;
 }) {
   const t = optionPreparationText[lang];
-  const [source, setSource] = useState<"original" | "manual" | "edited">("original");
+  const [source, setSource] = useState<OptionSource>("pos");
   const [evidence, setEvidence] = useState("");
   const [expires, setExpires] = useState("");
   const [basis, setBasis] = useState("approved_alias");
   const [confirmed, setConfirmed] = useState(false);
-  const relation = source === "original" ? state.relationship : source === "manual" ? state.manualRelationship : state.editedRelationship;
-  const rawId = source === "original" ? state.observedRawId : state.context.optionId;
+  const relation = state.sources[source].relationship;
+  const rawId = source === "pos" ? state.observedRawId : state.context.optionId;
   const date = (value: string | null) => value ? new Date(value).toLocaleString(lang === "ko" ? "ko-KR" : "vi-VN", { timeZone: "Asia/Ho_Chi_Minh" }) : "–";
   async function persist(action: "approve" | "revoke") {
     const validUntil = expires ? new Date(`${expires}T23:59:59+07:00`).toISOString() : null;
-    if (await submit(action, { receiptSource: source === "manual" ? "manual" : "cukcuk",
-      optionOrigin: source === "original" ? "pos-original" : "app-manual", rawId, evidence: evidence.trim(), validUntil,
-      basis: source === "original" ? basis : "approved_alias", expectedRelationVersion: relation.version })) {
+    if (await submit(action, { ...OPTION_SOURCES[source], rawId, evidence: evidence.trim(), validUntil,
+      basis: source === "pos" ? basis : "approved_alias", expectedRelationVersion: relation.version })) {
       setEvidence(""); setExpires(""); setConfirmed(false); onDirty(false);
     }
   }
   return (
     <details className={styles.fold} data-option-relationship>
-      <summary>{t.relation}<small>{state.relationship.valid ? t.approved : state.observedRawId ? t.candidate : t.unobserved}</small></summary>
+      <summary>{t.relation}<small>{relationCurrent(source) ? t.approved : relation.version ? t.review : state.observedRawId ? t.candidate : t.unobserved}</small></summary>
+      {state.stale ? <button type="button" className={styles.link} disabled={disabled} onClick={() => void submit("review", {})}>{t.refresh}</button> : null}
       <label className={styles.field}>{t.source}
         <select value={source} disabled={disabled}
-          onChange={(event) => { setSource(event.target.value as typeof source); setConfirmed(false); }}>
-          <option value="original">CUKCUK POS</option><option value="manual">{t.manual}</option>
-          <option value="edited">{t.edited}</option>
+          onChange={(event) => {
+            setSource(event.target.value as OptionSource); setEvidence(""); setExpires("");
+            setBasis("approved_alias"); setConfirmed(false); onDirty(false);
+          }}>
+          {(Object.keys(OPTION_SOURCES) as OptionSource[]).map((scope) =>
+            <option key={scope} value={scope}>{optionSourceLabel(scope, lang)}</option>)}
         </select>
       </label>
       <p className={styles.hint}>{t.sourceConflict}</p>
@@ -59,8 +80,8 @@ export function OptionRelation({ state, lang, mayApprove, disabled, submit, onDi
         <dt>{t.from}</dt><dd>{date(relation.validFrom)}</dd><dt>{t.until}</dt><dd>{date(relation.validUntil)}</dd>
         <dt>{t.evidence}</dt><dd>{relation.evidence ?? "–"}</dd>
       </dl>
-      {mayApprove && state.optionActive && state.observedRawId ? <>
-        {source === "original" ? <label className={styles.field}>{t.evidence}
+      {mayApprove && ((state.optionActive && state.observedRawId) || relation.version !== null) ? <>
+        {source === "pos" ? <label className={styles.field}>{t.evidence}
           <select value={basis} disabled={disabled} onChange={(event) => { setBasis(event.target.value); setConfirmed(false); }}>
             <option value="approved_alias">{t.alias}</option><option value="provider">{t.provider}</option>
           </select>
@@ -76,7 +97,7 @@ export function OptionRelation({ state, lang, mayApprove, disabled, submit, onDi
         <label className={styles.check}><input type="checkbox" checked={confirmed} disabled={disabled}
           onChange={(event) => setConfirmed(event.target.checked)} />{t.confirm}</label>
         <div className={styles.preparationActions}>
-          <button type="button" className={styles.secondary} disabled={disabled || !confirmed || evidence.trim().length < 12 || !expires}
+          <button type="button" className={styles.secondary} disabled={disabled || !state.optionActive || !state.observedRawId || !confirmed || evidence.trim().length < 12 || !expires}
             onClick={() => void persist("approve")}>{t.approve}</button>
           {relation.version !== null ? <button type="button" className={styles.secondary} disabled={disabled || !confirmed || evidence.trim().length < 12}
             onClick={() => void persist("revoke")}>{t.revoke}</button> : null}

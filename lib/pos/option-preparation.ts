@@ -1,6 +1,17 @@
 export const OPTION_PREPARATION_ACTIONS = ["review", "approve", "revoke", "verify", "prepare"] as const;
 export type OptionPreparationAction = (typeof OPTION_PREPARATION_ACTIONS)[number];
 export type OptionPreparationPolicy = "increment_only" | "complete_drink";
+export const OPTION_SOURCES = {
+  pos: { receiptSource: "cukcuk", optionOrigin: "pos-original" },
+  manual: { receiptSource: "manual", optionOrigin: "app-manual" },
+  edited: { receiptSource: "cukcuk", optionOrigin: "app-manual" },
+} as const;
+export type OptionSource = keyof typeof OPTION_SOURCES;
+
+export function optionSource(receiptSource: unknown, optionOrigin: unknown) {
+  return (Object.keys(OPTION_SOURCES) as OptionSource[]).find((source) =>
+    OPTION_SOURCES[source].receiptSource === receiptSource && OPTION_SOURCES[source].optionOrigin === optionOrigin);
+}
 
 // The pre-migration app also needs to identify the protected scope. Candidate
 // receipt keys and approval records stay in the database.
@@ -47,34 +58,47 @@ type RelationState = {
   validUntil: string | null;
 };
 
+type SourceState = { relationship: RelationState; canMeasure: boolean; verified: boolean; current: boolean; planVersion: number | null };
+
 export type OptionPreparationState = {
+  // Client-only flag. Keep the last server snapshot for exact retries.
+  stale?: true;
   context: {
     productId: number;
     posId: string;
     optionId: string;
-    catalogIds: string[];
     policy: OptionPreparationPolicy;
+    recipeId: number | null;
     recipeVersionId: number | null;
     recipeVersion: number | null;
-    relationshipVersion: number | null;
+    baseRecipeVersion: number | null;
     materials: PreparationMaterial[];
   };
+  catalogIds: string[];
   optionActive: boolean;
   observedRawId: string | null;
   policyHold: boolean;
   policyAllowed: boolean;
-  canMeasure: boolean;
   verified: boolean;
+  measured: boolean;
   recipeSaved: boolean;
-  relationship: RelationState;
-  manualRelationship: RelationState;
-  editedRelationship: RelationState;
+  sources: Record<OptionSource, SourceState>;
   plan: {
     version: number;
-    current: boolean;
     itemIds: number[];
     recipeVersion: number;
-    relationshipVersion: number;
     materials: PreparationMaterial[];
   } | null;
 };
+
+type RecipeIdentity = { id: number; version: number } | null;
+export function optionSnapshotMatches(state: OptionPreparationState, recipe: RecipeIdentity, base: RecipeIdentity) {
+  const { context } = state;
+  return context.recipeId === (recipe?.id ?? null) && context.recipeVersion === (recipe?.version ?? null)
+    && (context.policy !== "increment_only" || context.baseRecipeVersion === (base?.version ?? null));
+}
+
+export function isCurrentOptionSource(state: OptionPreparationState, source: OptionSource, now: number) {
+  const relation = state.sources[source]?.relationship;
+  return !state.stale && relation?.valid === true && relation.validUntil !== null && Date.parse(relation.validUntil) > now;
+}

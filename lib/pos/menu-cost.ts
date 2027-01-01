@@ -2,6 +2,8 @@
 // screen (live preview) and the server (verification), so both always agree.
 // Cost analysis only: nothing here is used by, or writes to, the inventory deduction path.
 
+import { getOptionPreparationPolicy, isCurrentOptionSource, OPTION_SOURCES, optionSnapshotMatches, type OptionSource } from "./option-preparation.ts";
+
 export type CostInventoryItem = {
   id: number;
   name: string | null;
@@ -274,10 +276,29 @@ export const pricesAsVerified = (recipe: CostRecipe, itemById: ReadonlyMap<numbe
 const targetKey = (productId: number, optionId: string | null) => `${productId}:${optionId ?? ""}`;
 const NO_LINES: LinesCost = { lines: [], total: null, known: 0, issueCount: 0, oldestPriceDate: null };
 
-export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
+export function createMenuCosts(data: MenuCostCoreData | MenuCostData, now = Date.now()) {
   const itemById = new Map(data.inventory.map((item) => [item.id, item]));
   const menuById = new Map(data.menus.map((menu) => [menu.id, menu]));
   const recipeByKey = new Map(data.recipes.map((recipe) => [targetKey(recipe.productId, recipe.optionId), recipe]));
+  const storedOptionIds = new Map<number, string[]>();
+  for (const recipe of data.recipes) {
+    if (recipe.optionId && (recipe.verifiedAt || recipe.lines.length)) {
+      const stored = storedOptionIds.get(recipe.productId) ?? [];
+      stored.push(recipe.optionId);
+      storedOptionIds.set(recipe.productId, stored);
+    }
+  }
+  const preparationByKey = new Map(data.optionPreparations?.map((state) =>
+    [targetKey(state.context.productId, state.context.optionId), state]));
+  const optionPreparation = (productId: number, optionId: string) => {
+    const key = targetKey(productId, optionId);
+    const state = preparationByKey.get(key);
+    const current = Boolean(state && !state.stale && optionSnapshotMatches(state,
+      recipeByKey.get(key) ?? null, recipeByKey.get(targetKey(productId, null)) ?? null));
+    const relationCurrent = (source: OptionSource) => Boolean(state && current && isCurrentOptionSource(state, source, now));
+    const verified = (Object.keys(OPTION_SOURCES) as OptionSource[]).some((source) => state?.sources[source]?.verified && relationCurrent(source));
+    return { state, current, relationCurrent, verified };
+  };
   const menuIds = new Set(data.menus.flatMap((menu) => (menu.posItemId ? [menu.posItemId] : [])));
   const saleById = new Map<string, SaleRow>(), unmatchedSales: SaleRow[] = [];
   for (const sale of ("sales" in data ? data.sales : null) ?? []) {
@@ -421,12 +442,19 @@ export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
       return unavailable(mapping.type === "manual" ? "manual" : "mapping_unclear");
     };
     const result = build();
+    const isManagedOption = optionId && !("sales" in data)
+      && (preparationByKey.has(key) || getOptionPreparationPolicy(productId, menuById.get(productId)?.posItemId ?? null));
+    if (isManagedOption && result.status === "verified" && !optionPreparation(productId, optionId).verified) {
+      result.status = "needs_fix";
+    }
     cache.set(key, result);
     return result;
   }
 
   return {
-    itemById, menuById, evaluate, mappingLines, namesIngredients, isSet,
+    itemById, menuById, evaluate, mappingLines, namesIngredients, isSet, optionPreparation,
+    missingManagedOption: (menu: CostMenu) => !("sales" in data) && getOptionPreparationPolicy(menu.id, menu.posItemId)
+      && (storedOptionIds.get(menu.id) ?? []).some((id) => !menu.options.some((option) => option.id === id)),
     recipeOf: (productId: number, optionId: string | null) => recipeByKey.get(targetKey(productId, optionId)) ?? null,
     unmatchedSales,
     saleOf: (menu: CostMenu): MenuSale | null => {
@@ -446,6 +474,7 @@ export const menuOptions = (costs: MenuCosts, menu: CostMenu) => menu.options
 // The menu as a whole: the menu itself and all of its options. "verified" needs every one of them. That the
 // menu is excluded from the deduction does not settle its own cost: that takes a recipe or a confirmation.
 export function menuStatus(costs: MenuCosts, menu: CostMenu): MenuStatus {
+  if (costs.missingManagedOption(menu)) return "needs_fix";
   const cost = costs.evaluate(menu.id), options = menuOptions(costs, menu).map((row) => row.cost.status);
   const statuses = [cost.status, ...options];
   if (statuses.includes("needs_fix")) return "needs_fix";

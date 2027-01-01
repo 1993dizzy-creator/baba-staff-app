@@ -227,6 +227,7 @@ button.variantRow:hover, button.variantRow:focus-visible { background: #f4f8fb; 
 .preparationFacts dt { color: #475467; }
 .preparationActions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .preparationActions button, .preparationCard button, [data-option-relationship] input, [data-option-relationship] select, [data-verify] button { min-height: 44px; }
+[data-preparation-scope] { min-height: 44px; max-width: 100%; }
 [data-option-relationship] input, [data-option-relationship] select { max-width: 100%; }
 [data-option-relationship] input[type="checkbox"] { min-height: 0; }
 .preparationMaterials { margin: 8px 0; padding: 0; list-style: none; }

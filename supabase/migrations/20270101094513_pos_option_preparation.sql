@@ -73,6 +73,18 @@ create table pos_option_preparation.plans (
   primary key (product_id, option_id)
 );
 
+-- One material plan is shared. Each receipt scope confirms a specific
+-- revision against its own relationship snapshot.
+create table pos_option_preparation.plan_scopes (
+  product_id bigint not null,
+  option_id text not null,
+  scope text not null check (scope in ('pos', 'manual', 'edited')),
+  plan_version integer not null check (plan_version > 0),
+  relationship jsonb not null,
+  primary key (product_id, option_id, scope),
+  foreign key (product_id, option_id) references pos_option_preparation.plans(product_id, option_id)
+);
+
 -- The same transaction records the actor, before/after, and replay result.
 create table pos_option_preparation.requests (
   id uuid primary key,
@@ -87,23 +99,62 @@ create table pos_option_preparation.requests (
 revoke all on all tables in schema pos_option_preparation from public, anon, authenticated, service_role;
 revoke all on all functions in schema pos_option_preparation from public, anon, authenticated, service_role;
 
+create function pos_option_preparation.active_claims(basis jsonb)
+returns boolean language sql immutable set search_path = pg_catalog
+as $$
+  select not exists (
+    select from (values ('InActive', false), ('Inactive', false), ('IsActive', true)) f(field, positive)
+    where nullif(basis->f.field, 'null') is not null
+      and (jsonb_typeof(basis->f.field) not in ('boolean','string','number')
+        or lower(btrim(basis->>f.field)) not in ('true','false','1','0','yes','no')
+        or (lower(btrim(basis->>f.field)) in ('true','1','yes')) <> f.positive)
+  )
+$$;
+
+create function pos_option_preparation.product_claims(raw jsonb, expected_id text)
+returns boolean language sql immutable set search_path = pg_catalog
+as $$
+  select jsonb_typeof(raw) = 'object'
+    and (nullif(raw->'Detail','null') is null or jsonb_typeof(raw->'Detail') = 'object')
+    and not exists (
+      select from (values (raw), (raw->'Detail')) source(basis)
+      cross join (values ('Id'), ('InventoryItemID'), ('InventoryItemId'), ('ItemID'), ('ItemId')) f(field)
+      where nullif(source.basis->f.field, 'null') is not null
+        and (jsonb_typeof(source.basis->f.field) <> 'string' or nullif(btrim(source.basis->>f.field),'') is distinct from expected_id)
+    )
+    and pos_option_preparation.active_claims(raw)
+    and pos_option_preparation.active_claims(raw->'Detail')
+$$;
+
+-- Keep both identifier claims even when the row cannot supply a canonical option.
 create function pos_option_preparation.options(raw jsonb)
-returns table (option_id text, catalog jsonb, is_active boolean)
+returns table (location text, option_id text, claims text[], catalog jsonb, usable boolean, incomplete boolean)
 language sql immutable set search_path = pg_catalog
 as $$
-  select coalesce(nullif(btrim(a->>'Id'), ''), nullif(btrim(a->>'InventoryItemAdditionID'), '')),
-    jsonb_build_object('option', a, 'group', c - 'Additions'),
-    lower(btrim(coalesce(a->>'InActive', 'false'))) not in ('true','1','yes')
-      and lower(btrim(coalesce(a->>'Inactive', 'false'))) not in ('true','1','yes')
-  from (select coalesce(nullif(raw->'AdditionCategories', 'null'::jsonb), raw->'Detail'->'AdditionCategories') categories) src
-  cross join lateral jsonb_array_elements(case jsonb_typeof(src.categories)
-    when 'array' then src.categories else '[]'::jsonb end) c
-  cross join lateral jsonb_array_elements(case jsonb_typeof(c->'Additions')
-    when 'array' then c->'Additions' else '[]'::jsonb end) a
-  where (not (a ? 'Id') or jsonb_typeof(a->'Id') in ('string', 'null'))
-    and (not (a ? 'InventoryItemAdditionID') or jsonb_typeof(a->'InventoryItemAdditionID') in ('string', 'null'))
-    and (nullif(btrim(a->>'Id'), '') is null or nullif(btrim(a->>'InventoryItemAdditionID'), '') is null
-      or btrim(a->>'Id') = btrim(a->>'InventoryItemAdditionID'))
+  select src.location, coalesce(ids.primary_id, ids.addition_id),
+    array_remove(array[ids.primary_id, ids.addition_id], null),
+    jsonb_build_object('option', (a - 'Id' - 'InventoryItemAdditionID' - 'InActive' - 'Inactive' - 'IsActive'),
+      'group', g - 'Additions'),
+    coalesce(jsonb_typeof(a) = 'object'
+      and (not (a ? 'Id') or jsonb_typeof(a->'Id') in ('string', 'null'))
+      and (not (a ? 'InventoryItemAdditionID') or jsonb_typeof(a->'InventoryItemAdditionID') in ('string', 'null'))
+      and (ids.primary_id is null or ids.addition_id is null or ids.primary_id = ids.addition_id)
+      and pos_option_preparation.active_claims(a), false),
+    jsonb_typeof(src.categories) <> 'array'
+      or g is not null and (jsonb_typeof(g) <> 'object' or jsonb_typeof(g->'Additions') is distinct from 'array')
+      or a is not null and (jsonb_typeof(a) <> 'object' or coalesce(ids.primary_id, ids.addition_id) is null
+        or coalesce(jsonb_typeof(a->'Id') not in ('string','number','null'), false)
+        or coalesce(jsonb_typeof(a->'InventoryItemAdditionID') not in ('string','number','null'), false))
+  from (values ('root', nullif(raw->'AdditionCategories','null')), ('detail', nullif(raw#>'{Detail,AdditionCategories}','null'))) src(location, categories)
+  left join lateral jsonb_array_elements(case jsonb_typeof(src.categories)
+    when 'array' then src.categories else '[]'::jsonb end) g on true
+  left join lateral jsonb_array_elements(case jsonb_typeof(g->'Additions')
+    when 'array' then g->'Additions' else '[]'::jsonb end) a on true
+  cross join lateral (select
+    case when jsonb_typeof(a->'Id') in ('string','number') then nullif(btrim(a->>'Id'),'') end primary_id,
+    case when jsonb_typeof(a->'InventoryItemAdditionID') in ('string','number')
+      then nullif(btrim(a->>'InventoryItemAdditionID'),'') end addition_id) ids
+  where src.categories is not null
 $$;
 
 -- Compute the physical basis from the same units and packaging as live mapping
@@ -153,7 +204,7 @@ as $$
     coalesce(active_catalog is not null and r.active and r.catalog = active_catalog
       and now() >= r.valid_from and now() < r.valid_until
       and (r.raw_id = r.canonical_id or not (ids ? r.raw_id)), false),
-    'source', r.receipt_source, 'origin', r.option_origin, 'rawId', r.raw_id, 'evidence', r.evidence,
+    'source', r.receipt_source, 'origin', r.option_origin, 'rawId', r.raw_id, 'evidence', r.evidence, 'basis', r.basis,
     'approvedBy', r.approved_by, 'validFrom', r.valid_from, 'validUntil', r.valid_until)
 $$;
 
@@ -166,19 +217,30 @@ as $$
       and (p_product is null or p.id = p_product)
       and exists (select from pos_option_preparation.observations() o
         where o.product_id = p.id and o.pos_id = p.pos_item_id)
+  ), inventory_options as materialized (
+    select p.id as product_id, o.* from products p cross join lateral pos_option_preparation.options(p.raw_json) o
+  ), locations as (
+    select product_id, count(distinct location) as count, bool_or(incomplete) as incomplete
+    from inventory_options group by product_id
   ), catalog as materialized (
-    select p.id as product_id, o.option_id, (jsonb_agg(o.catalog)->0) as option,
-      count(*) = 1 and bool_and(o.is_active) as unambiguous
-    from products p cross join lateral pos_option_preparation.options(p.raw_json) o
-    where o.option_id is not null group by p.id, o.option_id
+    select o.product_id, claim.id as option_id, (jsonb_agg(o.catalog order by o.location)->0) as option
+    from inventory_options o
+    cross join lateral (select distinct unnest(o.claims) as id) claim
+    join locations src on src.product_id = o.product_id
+    group by o.product_id, claim.id, src.count, src.incomplete
+    having not src.incomplete and count(*) = src.count and count(distinct o.location) = src.count
+      and count(distinct o.catalog) = 1 and bool_and(o.usable and o.option_id = claim.id)
   ), catalog_ids as (
-    select product_id, jsonb_agg(option_id order by option_id) as ids
-      from catalog group by product_id
+    select o.product_id, jsonb_agg(distinct claim.id order by claim.id) as ids
+    from inventory_options o cross join lateral unnest(o.claims) claim(id)
+    group by o.product_id
   ), targets as materialized (
     select p.id as product_id, p.item_code, p.pos_item_id, p.raw_json, o.canonical_id as option_id,
-      o.raw_candidate, o.policy, o.policy_hold, c.option, ids.ids as option_ids
+      o.raw_candidate, o.policy, o.policy_hold,
+      case when pos_option_preparation.product_claims(p.raw_json, p.pos_item_id) then c.option end as option,
+      coalesce(ids.ids, '[]') as option_ids
     from products p join pos_option_preparation.observations() o on o.product_id = p.id
-    left join catalog c on c.product_id = p.id and c.option_id = o.canonical_id and c.unambiguous
+    left join catalog c on c.product_id = p.id and c.option_id = o.canonical_id
     left join catalog_ids ids on ids.product_id = p.id
     where (p_option is null or o.canonical_id = p_option)
   ), recipes as materialized (
@@ -201,25 +263,33 @@ as $$
     from products p join public.pos_item_mappings m on m.pos_product_id = p.id
       join public.pos_item_mapping_recipes l on l.mapping_id = m.id
     group by l.mapping_id
-  ), maps as (
-    select p.id as product_id, jsonb_agg(jsonb_build_array(m.id, m.target_type, m.pos_option_id,
+  ), map_rows as (
+    select p.id as product_id, p.item_code, m.id, m.target_type, m.pos_option_id, m.mapping_type, m.is_active, m.archived_at,
+      m.pos_product_code_snapshot, jsonb_build_array(m.id, m.target_type, m.pos_option_id,
       m.mapping_type, m.mapping_version, m.is_active, m.archived_at, m.pos_product_code_snapshot,
       m.inventory_item_id, m.quantity_multiplier, m.source_quantity, m.source_unit,
       m.source_package_content_quantity, m.source_package_content_unit,
-      coalesce(l.basis, '[]')) order by m.id) as basis,
-      count(*) filter (where m.target_type = 'product' and m.is_active and m.archived_at is null) as parent_count,
-      count(*) filter (where m.target_type = 'product' and m.is_active and m.archived_at is null
-        and m.mapping_type = 'ignore' and m.pos_product_code_snapshot is not distinct from p.item_code) as ignored_parents,
-      count(*) filter (where m.target_type = 'product' and m.is_active and m.archived_at is null
-        and m.mapping_type <> 'recipe') as nonrecipe_parents
+      coalesce(l.basis, '[]')) as basis
     from products p join public.pos_item_mappings m on m.pos_product_id = p.id
-    left join map_lines l on l.mapping_id = m.id group by p.id
+    left join map_lines l on l.mapping_id = m.id
+  ), parent_maps as (
+    select product_id, jsonb_agg(basis order by id) as basis,
+      count(*) filter (where is_active and archived_at is null) as parent_count,
+      count(*) filter (where is_active and archived_at is null
+        and mapping_type = 'ignore' and pos_product_code_snapshot is not distinct from item_code) as ignored_parents,
+      count(*) filter (where is_active and archived_at is null and mapping_type <> 'recipe') as nonrecipe_parents
+    from map_rows where target_type = 'product' group by product_id
+  ), option_maps as (
+    select product_id, pos_option_id, jsonb_agg(basis order by id) as basis
+    from map_rows where target_type = 'option' group by product_id, pos_option_id
   ), facts as (
-    select t.*, r.version_id, r.version, r.kind, r.verified_at,
+    select t.*, r.recipe_id, r.version_id, r.version, r.kind, r.verified_at,
+      case when t.policy = 'increment_only' then base.version end as base_version,
       case when t.policy = 'increment_only' and base.kind = 'recipe' and base.verified_at is not null
         and coalesce(bs.usable, false)
         then jsonb_build_array(base.recipe_id, base.version, base.version_id, base.verified_at, bs.materials) end as base_recipe,
-      coalesce(m.basis, '[]') as mapping_basis, coalesce(s.materials, '[]') as materials, coalesce(s.usable, false) as stock_usable,
+      coalesce(m.basis, '[]') || coalesce(om.basis, '[]') as mapping_basis,
+      coalesce(s.materials, '[]') as materials, coalesce(s.usable, false) as stock_usable,
       t.option is not null and nullif(btrim(t.item_code), '') is not null
         and not exists (select from public.inventory_keg_tracking_mappings k where k.pos_product_id = t.product_id and k.is_active)
         and coalesce(nullif(t.raw_json->'Children','null'::jsonb),
@@ -234,7 +304,8 @@ as $$
     left join recipes base on base.product_id = t.product_id and base.option_id = ''
     left join stock s on s.version_id = r.version_id
     left join stock bs on bs.version_id = base.version_id
-    left join maps m on m.product_id = t.product_id
+    left join parent_maps m on m.product_id = t.product_id
+    left join option_maps om on om.product_id = t.product_id and om.pos_option_id = t.option_id
     left join pos_option_preparation.relations rel on rel.provider = 'cukcuk' and rel.receipt_source = 'cukcuk'
       and rel.option_origin = 'pos-original'
       and rel.pos_id = t.pos_item_id and rel.canonical_id = t.option_id
@@ -246,30 +317,40 @@ as $$
       and edited.pos_id = t.pos_item_id and edited.canonical_id = t.option_id
   ), contexts as (
     select f.*, jsonb_build_object('productId', product_id, 'posId', pos_item_id, 'productCode', item_code,
-      'optionId', option_id, 'catalog', option, 'catalogIds', coalesce(option_ids, '[]'),
-      'policy', policy, 'relationshipVersion', case when (relationship->>'valid')::boolean then relationship->'version' end,
-      'recipeVersionId', version_id, 'recipeVersion', version, 'baseRecipe', base_recipe,
+      'optionId', option_id, 'catalog', option, 'policy', policy,
+      'recipeId', recipe_id, 'recipeVersionId', version_id, 'recipeVersion', version,
+      'baseRecipeVersion', base_version, 'baseRecipe', base_recipe,
       'mappingBasis', mapping_basis, 'materials', materials) as context,
-      policy_allowed and (relationship->>'valid')::boolean and not policy_hold and kind = 'recipe' and stock_usable
+      policy_allowed and not policy_hold and kind = 'recipe' and stock_usable
         and (policy <> 'increment_only' or base_recipe is not null) as can_measure
     from facts f
   ), checked as (
-    select c.*, coalesce(c.can_measure and c.verified_at is not null and m.context = c.context, false) as verified
+    select c.*, coalesce(c.can_measure and c.verified_at is not null and m.context = c.context, false) as measured
       from contexts c left join pos_option_preparation.measurements m on m.version_id = c.version_id
+  ), scoped as (
+    select c.product_id, c.option_id, jsonb_object_agg(s.scope, jsonb_build_object(
+      'relationship', s.relationship, 'canMeasure', coalesce(c.can_measure, false) and (s.relationship->>'valid')::boolean,
+      'verified', c.measured and (s.relationship->>'valid')::boolean,
+      'planVersion', a.plan_version,
+      'current', coalesce(c.measured and p.context = c.context and a.plan_version = p.version
+        and (s.relationship->>'valid')::boolean and a.relationship = s.relationship, false)
+    )) as states, bool_or(c.measured and (s.relationship->>'valid')::boolean) as verified
+    from checked c cross join lateral (values
+      ('pos', c.relationship), ('manual', c.manual_relationship), ('edited', c.edited_relationship)
+    ) s(scope, relationship)
+    left join pos_option_preparation.plans p on p.product_id = c.product_id and p.option_id = c.option_id
+    left join pos_option_preparation.plan_scopes a on a.product_id = c.product_id and a.option_id = c.option_id and a.scope = s.scope
+    group by c.product_id, c.option_id
   )
-  select jsonb_build_object('context', c.context, 'optionActive', c.option is not null,
+  select jsonb_build_object('context', c.context, 'catalogIds', c.option_ids, 'optionActive', c.option is not null,
     'observedRawId', c.raw_candidate, 'policyHold', c.policy_hold, 'policyAllowed', c.policy_allowed,
-    'verified', c.verified, 'recipeSaved', c.version_id is not null,
-    'canMeasure', coalesce(c.can_measure, false),
-    'relationship', c.relationship,
-    'manualRelationship', c.manual_relationship,
-    'editedRelationship', c.edited_relationship,
+    'verified', sc.verified, 'measured', c.measured, 'recipeSaved', c.version_id is not null, 'sources', sc.states,
     'plan', case when p.version is not null then jsonb_build_object('version', p.version,
-      'current', c.verified and p.context = c.context, 'itemIds', p.item_ids,
-      'recipeVersion', p.context->'recipeVersion', 'relationshipVersion', p.context->'relationshipVersion',
+      'itemIds', p.item_ids, 'recipeVersion', p.context->'recipeVersion',
       'materials', (select coalesce(jsonb_agg(m), '[]') from jsonb_array_elements(p.context->'materials') m
         where p.item_ids @> jsonb_build_array(m->'itemId'))) end)
-  from checked c left join pos_option_preparation.plans p on p.product_id = c.product_id and p.option_id = c.option_id
+  from checked c join scoped sc using (product_id, option_id)
+  left join pos_option_preparation.plans p on p.product_id = c.product_id and p.option_id = c.option_id
 $$;
 
 create function pos_option_preparation.snapshot(p_product bigint, p_option text)
@@ -308,6 +389,11 @@ declare
   v_option text := p_change->>'optionId';
   v_source text := p_change->>'receiptSource';
   v_origin text := p_change->>'optionOrigin';
+  v_scope text := case
+    when (v_source, v_origin) = ('cukcuk', 'pos-original') then 'pos'
+    when (v_source, v_origin) = ('manual', 'app-manual') then 'manual'
+    when (v_source, v_origin) = ('cukcuk', 'app-manual') then 'edited'
+  end;
   v_raw text := p_change->>'rawId';
   v_reason text := btrim(p_change->>'evidence');
   v_role text;
@@ -317,6 +403,8 @@ declare
   v_stored pos_option_preparation.requests%rowtype;
   v_relation pos_option_preparation.relations%rowtype;
   v_plan pos_option_preparation.plans%rowtype;
+  v_plan_version integer;
+  v_scope_state jsonb;
   v_version bigint;
   v_recipe bigint;
   v_items jsonb;
@@ -328,7 +416,7 @@ begin
   if p_action is null or p_action not in ('review', 'approve', 'revoke', 'verify', 'prepare')
     or v_product is null or v_product <= 0 or coalesce(length(v_option), 0) not between 1 and 100
     or jsonb_typeof(p_change) is distinct from 'object'
-    or (p_action <> 'review' and (p_request is null or p_change->'confirmed' is distinct from 'true'::jsonb))
+    or (p_action <> 'review' and (p_request is null or v_scope is null or p_change->'confirmed' is distinct from 'true'::jsonb))
   then raise exception 'POS_OPTION_INVALID' using errcode = '22023'; end if;
 
   select u.role into v_role from public.users u where u.id = p_actor and u.is_active for share nowait;
@@ -387,15 +475,15 @@ begin
 
   v_before := pos_option_preparation.snapshot(v_product, v_option);
   if v_before is null then raise exception 'POS_OPTION_REVIEW' using errcode = 'P0001'; end if;
-  if v_before is distinct from p_change->'expected'
+  v_scope_state := v_before->'sources'->v_scope;
+  if (v_before->'context', v_before->'catalogIds', v_scope_state)
+    is distinct from (p_change#>'{expected,context}', p_change#>'{expected,catalogIds}', p_change->'expected'->'sources'->v_scope)
+    or (p_action = 'prepare' and v_before->'plan' is distinct from p_change#>'{expected,plan}')
     then raise exception 'POS_OPTION_CONFLICT' using errcode = '40001'; end if;
   v_context := v_before->'context';
 
   if p_action in ('approve', 'revoke') then
-    if v_source is null or v_source not in ('cukcuk', 'manual')
-      or v_origin is null or v_origin not in ('pos-original', 'app-manual')
-      or (v_origin = 'pos-original' and v_source <> 'cukcuk')
-      or coalesce(length(v_reason), 0) not between 12 and 1000
+    if coalesce(length(v_reason), 0) not between 12 and 1000
     then raise exception 'POS_OPTION_INVALID' using errcode = '22023'; end if;
     select * into v_relation from pos_option_preparation.relations where provider = 'cukcuk'
       and receipt_source = v_source and option_origin = v_origin
@@ -414,9 +502,7 @@ begin
         or p_change->>'basis' is null or p_change->>'basis' not in ('provider','approved_alias')
         or v_raw is distinct from (case v_origin when 'app-manual' then v_option else v_before->>'observedRawId' end)
         or (v_origin = 'app-manual' and p_change->>'basis' <> 'approved_alias')
-        or (v_origin = 'pos-original' and v_raw <> v_option and exists (
-          select from public.pos_products p cross join lateral pos_option_preparation.options(p.raw_json) o
-            where p.id = v_product and o.option_id = v_raw))
+        or (v_raw <> v_option and v_before->'catalogIds' ? v_raw)
       then raise exception 'POS_OPTION_REVIEW' using errcode = 'P0001'; end if;
 
       if (v_relation.raw_id, v_relation.basis, v_relation.evidence, v_relation.catalog, v_relation.valid_until, v_relation.active)
@@ -434,7 +520,7 @@ begin
       end if;
     end if;
   else
-    if (v_before->>'canMeasure')::boolean is not true
+    if (v_scope_state->>'canMeasure')::boolean is not true
       then raise exception 'POS_OPTION_REVIEW' using errcode = 'P0001'; end if;
     if p_action = 'verify' then
       if coalesce(length(v_reason), 0) not between 12 and 1000
@@ -458,7 +544,7 @@ begin
       if coalesce(v_result->>'status','') not in ('verified', 'already_verified')
         then raise exception 'COST_CHANGED' using errcode = '40001'; end if;
     else
-      if (v_before->>'verified')::boolean is not true
+      if (v_scope_state->>'verified')::boolean is not true
         then raise exception 'POS_OPTION_MEASUREMENT_REQUIRED' using errcode = 'P0001'; end if;
 
       if jsonb_typeof(p_change->'itemIds') is distinct from 'array'
@@ -470,14 +556,23 @@ begin
         then raise exception 'POS_OPTION_INVALID' using errcode = '22023'; end if;
 
       select * into v_plan from pos_option_preparation.plans where product_id = v_product and option_id = v_option for update nowait;
+      v_plan_version := v_plan.version;
       if (v_plan.context, v_plan.item_ids) is distinct from (v_context, v_items) then
         insert into pos_option_preparation.plans(product_id, option_id, version, recipe_version_id, context, item_ids, actor_id)
         values (v_product, v_option, 1, v_version, v_context, v_items, p_actor)
         on conflict (product_id, option_id) do update
           set version = plans.version + 1, recipe_version_id = excluded.recipe_version_id,
-            context = excluded.context, item_ids = excluded.item_ids, actor_id = excluded.actor_id;
+            context = excluded.context, item_ids = excluded.item_ids, actor_id = excluded.actor_id
+        returning version into v_plan_version;
         v_changed := true;
       end if;
+      insert into pos_option_preparation.plan_scopes(product_id, option_id, scope, plan_version, relationship)
+      values (v_product, v_option, v_scope, v_plan_version, v_scope_state->'relationship')
+      on conflict (product_id, option_id, scope) do update
+        set plan_version = excluded.plan_version, relationship = excluded.relationship
+        where (plan_scopes.plan_version, plan_scopes.relationship)
+          is distinct from (excluded.plan_version, excluded.relationship);
+      v_changed := v_changed or found;
     end if;
   end if;
 

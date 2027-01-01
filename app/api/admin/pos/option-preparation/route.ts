@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { optionRelationshipIdsAgree } from "@/lib/pos/isolated-option-identity";
 import { getMappingAdminActor, getSupabaseErrorCode, isMappingWriteConflict } from "@/lib/pos/mapping-admin";
-import { OPTION_PREPARATION_ACTIONS, type OptionPreparationAction, type OptionPreparationState } from "@/lib/pos/option-preparation";
+import { OPTION_PREPARATION_ACTIONS, optionSource, type OptionPreparationAction, type OptionPreparationState } from "@/lib/pos/option-preparation";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -21,14 +21,16 @@ export async function POST(req: Request) {
     || !Number.isSafeInteger(change.productId) || Number(change.productId) <= 0
     || typeof change.optionId !== "string" || !change.optionId || change.optionId.length > 100
     || (action !== "review" && (typeof requestId !== "string" || !UUID.test(requestId)
-      || change.confirmed !== true || !change.expected || JSON.stringify(change).length > 64000))) {
+      || change.confirmed !== true || !change.expected || !optionSource(change.receiptSource, change.optionOrigin)
+      || JSON.stringify(change).length > 64000))) {
     return fail("POS_OPTION_INVALID", 400);
   }
   if (((action === "approve" || action === "revoke") && auth.actor.role !== "owner")
     || (action === "verify" && !["owner", "master"].includes(auth.actor.role))) return fail("FORBIDDEN", 403);
   if (action === "approve") {
-    const ids = (change.expected as OptionPreparationState)?.context?.catalogIds;
-    if (typeof change.rawId !== "string" || !Array.isArray(ids)
+    const snapshot = change.expected as OptionPreparationState;
+    const ids = snapshot?.catalogIds;
+    if (snapshot?.optionActive !== true || typeof change.rawId !== "string" || !Array.isArray(ids)
       || !optionRelationshipIdsAgree(change.rawId, change.optionId, ids)) return fail("POS_OPTION_REVIEW", 409);
   }
 
