@@ -358,8 +358,12 @@ for (const status of [1, 3]) test(`FIX-02, Status ${status}: a missing function 
         await f.db.exec('alter function public.hidden_auto(text,date,uuid) rename to tables_auto_context_v2');
       });
       await t.test(`${added ? 'remainder' : 'after a good answer'}: an amount that is no number holds this table only`, async () => {
-        for (const value of ['abc', '', '-1', 'NaN', '1e5']) { f.state.answer = shape({ ...good, itemTotal: value }); await blocked(f, added ? 'paid_remaining' : 'paid_unverified'); }
-        f.state.answer = shape({ ...good, discounts: ['0', 'x', '0'] }); assert.equal((await f.tile()).state, 'unknown');
+        for (const value of ['abc', '', '-1', 'NaN', '1e5', '9'.repeat(309)]) { f.state.answer = shape({ ...good, itemTotal: value }); await blocked(f, added ? 'paid_remaining' : 'paid_unverified'); }
+        for (const value of ['x', '-100', '9'.repeat(309)]) for (let i = 0; i < 3; i++) {
+          f.state.answer = shape({ ...good, discounts: good.discounts.map((zero, at) => at === i ? value : zero) }); f.state.calls.length = 0;
+          await blocked(f, added ? 'paid_remaining' : 'paid_unverified');
+          assert.deepEqual(f.state.calls.filter(name => /confirm|observe/.test(name)), []);
+        }
         f.state.answer = null; assert.equal((await f.tile()).state, added ? 'unknown' : 'idle');
       });
     }

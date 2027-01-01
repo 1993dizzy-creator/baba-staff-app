@@ -58,7 +58,7 @@ export function posItemTotal(facts: unknown): number | null | "invalid" | undefi
   if (!Array.isArray(discounts) || discounts.length !== 3) return undefined;
   const values = [itemTotal, ...discounts];
   if (!values.every(value => value === null || typeof value === "string" || typeof value === "number")) return undefined;
-  if (values.some(value => value !== null && !/^-?\d+(\.\d+)?$/.test(String(value))) || Number(itemTotal) < 0) return "invalid";
+  if (values.some(value => value !== null && (!/^-?\d+(\.\d+)?$/.test(String(value)) || !Number.isFinite(Number(value)) || Number(value) < 0))) return "invalid";
   return itemTotal !== null && discounts.every(value => value !== null && Number(value) === 0) ? Number(itemTotal) : null;
 }
 /** itemTotal of a receipt row; only a paid bill needs one. Throws when its facts did not arrive complete. */

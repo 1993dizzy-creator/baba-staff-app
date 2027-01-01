@@ -209,6 +209,11 @@ test('the amount rule reads no bill unless it holds, and Status 4 and 2 keep the
   // Sent by the POS, not comparable / sent, but no amount / the answer itself is incomplete.
   for (const value of [facts('250000', '1000', '0', '0'), facts('250000', '0', '0', '5'), facts('250000', '0', '0', null), facts(null, '0', '0', '0')]) assert.equal(value, null);
   for (const value of [facts('', '0', '0', '0'), facts('-1', '0', '0', '0'), facts('0x10', '0', '0', '0'), facts(NaN, '0', '0', '0'), facts('1', ' ', '0', '0')]) assert.equal(value, 'invalid');
+  // FIX-03: each of the four amounts must be finite and not negative.
+  const huge = '9'.repeat(309);
+  for (const bad of ['-100', '-0.01', huge, -1, Infinity]) for (let i = 0; i < 4; i++) { const four = ['250000', '0', '0', '0']; four[i] = bad; assert.equal(facts(...four), 'invalid', `${i}`); }
+  assert.equal(facts('250000', '1000', '-100', null), 'invalid'); assert.equal(facts(null, '0', huge, '0'), 'invalid');
+  assert.deepEqual([facts('250000', '0.00', 0, '0'), facts('250000', '0', '0', '1000.5')], [250000, null]);
   for (const value of [facts('250000', '0', '0'), facts(undefined, '0', '0', '0'), facts('1', '0', undefined, '0'), facts(true, '0', '0', '0'), posItemTotal({}), posItemTotal({ itemTotal: '1' }), posItemTotal([]), posItemTotal(null), posItemTotal('1')])
     assert.equal(value, undefined);
 });
