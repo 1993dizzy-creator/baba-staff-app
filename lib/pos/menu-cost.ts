@@ -91,6 +91,7 @@ export type CostSetChild = { productId: number | null; name: string; quantity: n
 export type CostMenu = {
   id: number;
   posItemId: string | null;
+  displayBranchId?: string | null;
   code: string | null;
   name: string;
   nameVi: string | null;
@@ -112,6 +113,8 @@ export type MenuCostCoreData = {
   canVerify?: boolean;
   canApproveOptionRelations?: boolean;
   optionPreparations?: import("./option-preparation").OptionPreparationState[];
+  displayClassifications?: import("./menu-display-classification").MenuDisplaySnapshot[];
+  canManageDisplayClassifications?: boolean;
   connectionWrites?: boolean;
   // Present when the response includes inactive/archived settings and unresolved legacy codes.
   deductionLegacyCodes?: string[];

@@ -5,6 +5,7 @@ import Container from "@/components/Container";
 import LoadingState from "@/components/LoadingState";
 import MenuCostEditor, { type CostTarget } from "@/components/pos/MenuCostEditor";
 import MenuConnectionEditor from "@/components/pos/MenuConnectionEditor";
+import MenuDisplayManager from "@/components/pos/MenuDisplayManager";
 import { StatusBadge } from "@/components/pos/MenuCostParts";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
@@ -16,7 +17,9 @@ import { optionSnapshotMatches, type OptionPreparationState } from "@/lib/pos/op
 import { menuConnection } from "@/lib/pos/menu-connection";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
+import { menuDisplayIdentityMatches, resolveMenuDisplay, type MenuDisplay, type MenuDisplaySaveResult } from "@/lib/pos/menu-display-classification";
 import { menuConnectionText, menuCostText, menuDeductionText } from "@/lib/text/menu-cost";
+import { displayClassificationText, menuDisplayName } from "@/lib/text/menu-display-classification";
 import styles from "./MenuCost.module.css";
 
 type RecipeStatus = Exclude<MenuStatus, "excluded"> | "unknown";
@@ -39,6 +42,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const filterRef = useRef<HTMLButtonElement>(null);
   const [target, setTarget] = useState<CostTarget | null>(null);
   const [showRecipe, setShowRecipe] = useState(false);
+  const [managingDisplay, setManagingDisplay] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState<Map<number, Set<string | null>>>(() => new Map());
   const request = useRef<AbortController | null>(null);
   const revision = useRef(0);
@@ -98,17 +102,23 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     });
   }, []);
   // The POS name and both languages stay searchable, whichever is on screen.
-  const rows = useMemo(() => costs && data && deduction ? data.menus.map((menu) => {
-    const status = menuStatus(costs, menu);
-    const connection = costs.isSet(menu.id) ? null : menuConnection(menu, deduction);
-    return {
-      menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code),
-      status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
-      deductionStatus: failed || refreshing || unconfirmed.has(menu.id) ? "unknown" as const : connection?.status ?? deduction.statusFor(menu),
-      connection,
-      text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category].filter(Boolean).join(" ")),
-    };
-  }) : [], [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
+  const rows = useMemo(() => {
+    if (!costs || !data || !deduction) return [];
+    const displayById = new Map(data.displayClassifications?.map((state) => [state.productId, state]));
+    return data.menus.map((menu) => {
+      const status = menuStatus(costs, menu);
+      const connection = costs.isSet(menu.id) ? null : menuConnection(menu, deduction);
+      const display = resolveMenuDisplay(menu, displayById.get(menu.id));
+      return {
+        menu, title: menuTitle(menu, lang), ...display, codeCategory: classifyMenu(menu.code).category,
+        status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
+        deductionStatus: failed || refreshing || unconfirmed.has(menu.id) ? "unknown" as const : connection?.status ?? deduction.statusFor(menu),
+        connection,
+        text: normalizeVietnameseText([menu.name, menuTitle(menu, "ko"), menuTitle(menu, "vi"), menu.nameVi, menu.code, menu.category,
+          menuDisplayName(display, "ko"), menuDisplayName(display, "vi")].filter(Boolean).join(" ")),
+      };
+    });
+  }, [costs, data, deduction, failed, refreshing, lang, unconfirmed]);
   const keyword = normalizeVietnameseText(search);
   const inPart = rows.filter((row) => row.part === part);
   const inCategory = inPart.filter((row) => category === "all" || row.category === category);
@@ -175,6 +185,30 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   };
   const close = useCallback(() => setTarget(null), []);
   const open = (value: CostTarget) => { setShowRecipe(false); setTarget(value); };
+  const saveDisplay = (result: MenuDisplaySaveResult, destination: MenuDisplay | null) => {
+    revision.current += 1;
+    const latest = result.latest ?? result.rows;
+    const byId = new Map(latest.map((row) => [row.productId, row]));
+    if (result.latest && (latest.length !== result.rows.length || latest.some((row) => {
+      const menu = costs?.menuById.get(row.productId);
+      return !menu || !menuDisplayIdentityMatches(menu, row);
+    }))) setFailed(true);
+    setData((current) => {
+      if (!current?.displayClassifications) return current;
+      const classifications = new Map(current.displayClassifications.map((row) => [row.productId, row]));
+      for (const saved of result.rows) {
+        const row = byId.get(saved.productId);
+        if ((classifications.get(saved.productId)?.revision ?? 0) > (row?.revision ?? saved.revision)) continue;
+        if (row) classifications.set(row.productId, row);
+        else classifications.delete(saved.productId);
+      }
+      return { ...current, displayClassifications: [...classifications.values()] };
+    });
+    if (destination && !result.latest) {
+      setPart(destination.part);
+      setCategory(destination.category);
+    }
+  };
   const currentMenu = target && costs?.menuById.get(target.productId);
   const connection = currentMenu && target?.optionId === null && deduction && !costs?.isSet(currentMenu.id)
     ? menuConnection(currentMenu, deduction) : null;
@@ -189,6 +223,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
       {!data && !failed ? <div className={styles.initialLoading}><LoadingState label={t.loading} /></div> : null}
       {data && costs && deduction ? (
         <>
+          <div className={styles.displayToolbar}>
           <div className={styles.menuParts} role="group" aria-label={t.part}>
             {MENU_PARTS.map((value) => (
               <button key={value} type="button" aria-pressed={part === value} data-part={value} onClick={() => selectPart(value)}
@@ -196,6 +231,16 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
                 {PART_META[value].emoji} {t.parts[value]}
               </button>
             ))}
+          </div>
+          {data.canManageDisplayClassifications && data.displayClassifications ? (
+            <button type="button" className={styles.displayGear} aria-label={displayClassificationText[lang].title}
+              title={displayClassificationText[lang].title} disabled={failed || refreshing} onClick={() => setManagingDisplay(true)}>
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="2.5" />
+                <path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2" />
+              </svg>
+            </button>
+          ) : null}
           </div>
           <div key={part} className={`${styles.categories} ${styles.menuCategories}`} role="group" aria-label={t.category}>
             {categories.map((value) => {
@@ -216,7 +261,8 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
                 <circle cx="10.5" cy="10.5" r="6.5" />
                 <path d="m15.5 15.5 5 5" />
               </svg>
-              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t.searchPlaceholder} aria-label={t.search} />
+              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)}
+                placeholder={data.displayClassifications ? displayClassificationText[lang].search : t.searchPlaceholder} aria-label={t.search} />
             </div>
             <button ref={filterRef} type="button" className={styles.filterButton} aria-expanded={filtering} aria-controls={filtering ? filterPanelId : undefined}
               data-filter onClick={() => setFiltering(!filtering)}>
@@ -274,11 +320,11 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : null}
           {visible.length ? (
             <ul className={styles.list}>
-              {visible.map(({ menu, title, category, status, deductionStatus, connection }) => (
+              {visible.map(({ menu, title, codeCategory, status, deductionStatus, connection }) => (
                 <li key={menu.id}>
                   <button type="button" className={styles.row} onClick={() => open({ productId: menu.id, optionId: null })}
                     data-menu={menu.id} data-deduction-status={deductionStatus}>
-                    <span className={styles.menuCode} data-category-color={category} data-code-length={menu.code && menu.code.length > 5 ? "long" : menu.code && menu.code.length > 3 ? "medium" : undefined}>
+                    <span className={styles.menuCode} data-category-color={codeCategory} data-code-length={menu.code && menu.code.length > 5 ? "long" : menu.code && menu.code.length > 3 ? "medium" : undefined}>
                       <span>{menu.code || "-"}</span>
                     </span>
                     <strong className={styles.rowName}>{title}</strong>
@@ -305,6 +351,12 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
               onOpen={open} onClose={close} onSaved={saveRecipe} onPreparation={updatePreparation} onPreparationStale={stalePreparation}
               onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
+          ) : null}
+          {active && managingDisplay && data.displayClassifications ? (
+            <MenuDisplayManager menus={data.menus} snapshots={data.displayClassifications} initialPart={part}
+              lang={lang} dataCurrent={!failed && !refreshing && data.canManageDisplayClassifications === true}
+              onClose={() => setManagingDisplay(false)} onReload={load} onSaved={saveDisplay}
+              onUnconfirmed={() => { revision.current += 1; setFailed(true); }} />
           ) : null}
         </>
       ) : null}

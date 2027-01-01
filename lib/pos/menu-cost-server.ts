@@ -1,6 +1,7 @@
 import "server-only";
 
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
+import { isMenuDisplaySnapshotList } from "@/lib/pos/menu-display-classification";
 import type { CostRecipe, DeductionMapping, MenuCostCoreData, MenuCostData, SaleRow } from "@/lib/pos/menu-cost";
 import {
   extractProductChildren,
@@ -45,6 +46,7 @@ type CoreContext = {
   priceDates: Array<[number, string | null]>;
   recipes: CostRecipe[];
   optionPreparations?: MenuCostCoreData["optionPreparations"];
+  displayClassifications?: MenuCostCoreData["displayClassifications"];
 };
 type Context = CoreContext & {
   sales: Array<Omit<SaleRow, "quantity" | "amount"> & { quantity: number | string; amount: number | string }>;
@@ -109,8 +111,8 @@ export async function loadMenuCostCoreData(signal: AbortSignal): Promise<MenuCos
 // Both consumers use the same DTO assembly and paginated catalog reads.
 async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, { signal, strictSets }: { signal?: AbortSignal; strictSets?: boolean } = {}) {
   const [products, inventory, mappings, recipeRows, kegs, context] = await Promise.all([
-    readAll<PosProductRow & { unit_price: number | string }>((from, to) => supabaseServer.from("pos_products")
-      .select("id, pos_item_id, item_code, item_name, item_name_vi, category_name, unit_price, is_active, raw_json")
+    readAll<PosProductRow & { unit_price: number | string; branch_id?: string | null }>((from, to) => supabaseServer.from("pos_products")
+      .select("id, pos_item_id, item_code, item_name, item_name_vi, category_name, unit_price, is_active, raw_json" + (strictSets ? ", branch_id" : ""))
       .eq("source", "cukcuk").eq("is_active", true).order("id").range(from, to), signal),
     readAll<InventoryRow>((from, to) => supabaseServer.from("inventory")
       .select("id, item_name, item_name_vi, code, part, unit, purchase_price, package_content_quantity, package_content_unit, is_active, category, category_vi")
@@ -145,6 +147,10 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
   }
   const priceDates = new Map((context?.priceDates ?? []).map(([id, date]) => [Number(id), date]));
   const productIds = new Set(products.map((product) => Number(product.id)));
+  const displayClassifications = context?.displayClassifications;
+  if (displayClassifications !== undefined && !isMenuDisplaySnapshotList(displayClassifications)) {
+    throw new Error("Invalid POS menu display classifications");
+  }
 
   const core: MenuCostCoreData = {
     storage: context ? "ready" : "missing",
@@ -154,6 +160,7 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
       return {
         id: Number(product.id), posItemId: product.pos_item_id, code: product.item_code, name: product.item_name,
         nameVi: product.item_name_vi, category: product.category_name, price: Number(product.unit_price ?? 0),
+        ...(displayClassifications ? { displayBranchId: product.branch_id ?? null } : {}),
         options: extractProductOptions(product).filter((option) => option.optionType === "addition" && option.isActive)
           .map((option) => ({
             id: option.id, name: option.name, group: option.groupName, price: option.unitPrice,
@@ -195,6 +202,7 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
     })),
     recipes: context?.recipes ?? [],
     ...(Array.isArray(context?.optionPreparations) ? { optionPreparations: context.optionPreparations } : {}),
+    ...(displayClassifications ? { displayClassifications } : {}),
   };
   return { core, context };
 }

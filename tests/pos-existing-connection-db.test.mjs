@@ -71,7 +71,7 @@ test('A1-FIX-02 production precision, connection writes, independent PostgreSQL 
       alter table users add app_login_enabled boolean not null default true;
       alter table pos_item_mappings add archived_by text, add archive_reason text, add pos_item_name text, add pos_unit_name text,
         add pos_product_name_snapshot text, add pos_option_name_snapshot text, add last_reconciled_at timestamptz;
-      alter table pos_products add branch_id text, add unit_name text, add is_sold boolean default true;
+      alter table pos_products add unit_name text, add is_sold boolean default true;
       insert into inventory(id,item_name,part,unit,package_content_quantity,package_content_unit) values(10,'Bottle','bar','Chai',750,'ml');
       insert into pos_products(id,pos_item_id,item_code,item_name,raw_json) values(11,'p11','P1-1','Shot','{}'),(12,'p12','N1','Bottle','{}');
       insert into pos_item_mappings(id,pos_product_id,mapping_type,inventory_item_id,pos_item_code) values(11,11,'direct',10,'P1-1'),(12,12,'direct',10,'N1');
