@@ -482,3 +482,81 @@ test('FIX-B base revision downgrades option, menu and filter status while preser
   assert.equal(createMenuCosts({ ...after, optionPreparations: before.optionPreparations }).evaluate(id, seed.context.optionId).status, 'needs_fix');
   assert.equal(createMenuCosts({ ...after, sales: null }).evaluate(id, seed.context.optionId).status, 'verified');
 });
+
+test('FIX-02 malformed JSON stays in review without taking core or unrelated editing offline', async () => {
+  const target = barOption('4b3d2b43-58d2-40f6-8c98-a8b434b0235c');
+  const healthy = barOption('bec05c28-ef1e-47b2-8122-39f768dba958');
+  const productId = target.context.productId;
+  const original = (await admin.query('select raw_json from pos_products where id=$1', [productId])).rows[0].raw_json;
+  const replace = (raw) => admin.query('update pos_products set raw_json=$2::jsonb where id=$1',
+    [productId, raw === undefined ? null : JSON.stringify(raw)]);
+  const group = original.AdditionCategories[0];
+  const malformed = [null, 'text', 17, true, ['Id', 'Additions']];
+  const cases = malformed.flatMap((value) => [
+    ['group', value, { ...original, AdditionCategories: [...original.AdditionCategories, value] }],
+    ['option', value, { ...original, AdditionCategories: [{ ...group, Additions: [...group.Additions, value] }] }],
+    ['Additions', value, { ...original, AdditionCategories: [...original.AdditionCategories, { Additions: value }] }],
+  ]);
+  cases.push(['SQL NULL', undefined, undefined], ['JSON null root', null, null],
+    ['empty groups', [], { AdditionCategories: [] }], ['empty options', [], { AdditionCategories: [{ Additions: [] }] }]);
+  const readAuditCount = async () => (await admin.query('select count(*) from pos_option_preparation.requests')).rows[0].count;
+  try {
+    const parsed = async (raw) => (await admin.query(
+      'select catalog, incomplete from pos_option_preparation.options($1::jsonb)',
+      [raw === undefined ? null : JSON.stringify(raw)],
+    )).rows;
+    assert.deepEqual(await parsed(undefined), []);
+    assert.deepEqual(await parsed(null), []);
+    assert.deepEqual(await parsed({ AdditionCategories: [] }), [{ catalog: null, incomplete: false }]);
+    assert.deepEqual(await parsed({ AdditionCategories: [{ Additions: [] }] }), [{ catalog: null, incomplete: false }]);
+    assert.deepEqual(await parsed({ AdditionCategories: [{ Additions: [null] }] }), [{ catalog: null, incomplete: true }]);
+    const saved = await save(target, [material(1, 45, 'ml')]);
+    assert.equal(saved.http, 200, JSON.stringify(saved));
+    let row = await read(target);
+    row = (await call('approve', row, approved(row))).state;
+    const measured = await measure(row, [[1, 380000]]);
+    assert.equal(measured.http, 200, JSON.stringify(measured));
+    const prepared = await call('prepare', measured.state, { itemIds: [1] });
+    assert.equal(prepared.state.sources.pos.current, true);
+    const auditCount = await readAuditCount();
+    for (const [location, value, raw] of cases) {
+      const label = `${location}: ${JSON.stringify(value)}`;
+      await replace(raw);
+      const rpc = await fixture.rpc('pos_menu_cost_core_v1', {});
+      assert.equal(rpc.error, null, `core RPC failed for ${label}: ${JSON.stringify(rpc.error)}`);
+      const core = await readCore();
+      assert.equal(core.http, 200, label);
+      row = core.data.optionPreparations.find(({ context }) => context.optionId === target.context.optionId);
+      assert.equal(row.optionActive, false, label);
+      assert.equal(row.sources.pos.relationship.valid, false, label);
+      assert.equal(row.sources.pos.current, false, label);
+      assert.equal(row.plan.version, 1, label);
+      assert.equal(row.sources.pos.relationship.version, 1, label);
+      assert.deepEqual(core.data.recipes.find(({ id }) => id === saved.recipe.id), measured.recipe, label);
+      const view = createMenuCosts(core.data);
+      assert.equal(menuStatus(view, view.menuById.get(productId)), 'needs_fix', label);
+      assert.equal(core.data.optionPreparations.find(({ context }) => context.optionId === healthy.context.optionId).optionActive,
+        true, label);
+      assert.deepEqual(await read(target), row, label);
+    }
+    await replace(cases[0][2]);
+    row = await read(target);
+    for (const [action, payload] of [
+      ['approve', approved(row)],
+      ['verify', { policy: row.context.policy, measuredItems: row.context.materials, prices: [[1, 380000]], evidence }],
+      ['prepare', { itemIds: [1] }],
+    ]) {
+      assert.equal((await call(action, row, payload)).http, 409, action);
+      const result = await fixture.rpc('pos_option_preparation_v1', {
+        p_actor: 1, p_request: randomUUID(), p_action: action, p_change: {
+          productId, optionId: row.context.optionId, receiptSource: 'cukcuk', optionOrigin: 'pos-original',
+          expected: row, confirmed: true, ...payload,
+        },
+      });
+      assert.equal(result.error?.message, 'POS_OPTION_REVIEW', action);
+    }
+    assert.equal(await readAuditCount(), auditCount);
+    assert.deepEqual(await read(target), row);
+    assert.equal((await save(healthy, [material(1, 30, 'ml')])).http, 200);
+  } finally { await replace(original); }
+});

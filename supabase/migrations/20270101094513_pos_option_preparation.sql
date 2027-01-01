@@ -133,8 +133,10 @@ language sql immutable set search_path = pg_catalog
 as $$
   select src.location, coalesce(ids.primary_id, ids.addition_id),
     array_remove(array[ids.primary_id, ids.addition_id], null),
-    jsonb_build_object('option', (a - 'Id' - 'InventoryItemAdditionID' - 'InActive' - 'Inactive' - 'IsActive'),
-      'group', g - 'Additions'),
+    case when jsonb_typeof(a) = 'object' and jsonb_typeof(g) = 'object' then
+      jsonb_build_object('option', a - 'Id' - 'InventoryItemAdditionID' - 'InActive' - 'Inactive' - 'IsActive',
+        'group', g - 'Additions')
+    end,
     coalesce(jsonb_typeof(a) = 'object'
       and (not (a ? 'Id') or jsonb_typeof(a->'Id') in ('string', 'null'))
       and (not (a ? 'InventoryItemAdditionID') or jsonb_typeof(a->'InventoryItemAdditionID') in ('string', 'null'))
