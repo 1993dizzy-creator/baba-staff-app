@@ -82,7 +82,7 @@ test('normal GET and cleaning/automatic paths share receipt counts across manual
   '@/lib/pos/cukcuk/open-orders-core':core,'@/lib/pos/cukcuk/open-orders-cron-policy':{evaluateOpenOrdersCronWindow},
   '@/lib/supabase/server':{supabaseServer:{rpc(){return {abortSignal:async()=>({data:(await snapshot()).snapshot,error:null})};},from(){
    normalQueries++;const q={};for(const name of ['select','eq','in','order','abortSignal'])q[name]=()=>q;
-   q.range=async()=>{const ctx=await snapshot();return {data:readFailed?null:ctx.receipts,error:readFailed?{message:'offline'}:null,count:ctx.receipts.length};};return q;
+   q.range=async()=>{const ctx=await snapshot();return {data:readFailed?null:ctx.receipts.map(r=>({...r,item_total:null,discount:null,promotion:null,promotion_items:null})),error:readFailed?{message:'offline'}:null,count:ctx.receipts.length};};return q;
   }}}});
  const compare=async expected=>{
   process.env.BABA_TABLE_CLEANING_ENABLED='true';process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';

@@ -11,7 +11,9 @@ export const ORDER_STATUS_UNDOCUMENTED = 2;
 const ORDER_RECEIPT_PAID = 3;
 
 export type BillLine = { orderDetailId: string | null; itemId: string | null; additionId: string | null;
-  quantity: number | null; price: number | null; amount: number | null; discount: number | null; canceled: boolean | null };
+  quantity: number | null; price: number | null; amount: number | null; discount: number | null; canceled: boolean | null;
+  /** Replaced by a later issue of the same bill and kept for audit: no longer on the bill. Not a cancellation. */
+  excluded: boolean | null };
 export type BillRow = { receiptId: number; number: string | null; paymentStatus: number | null; isCanceled: boolean | null;
   refDate: string | null; receivedAmount: number | null;
   /** Before VAT, same basis as an order header. */
@@ -44,11 +46,49 @@ export const paidBill = (order: CollectedOrder, receipts: ReceiptLink[]) => {
   return active.length === 1 && active[0].paymentStatus === ORDER_RECEIPT_PAID;
 };
 
+/** itemTotal: the POS's own item total of a paid bill, before VAT. null: the POS sent no amount comparable
+ * with an order (none, or discounted). "invalid": the POS value is there but is no amount. */
+export type BillReceipt = ReceiptLink & { itemTotal?: number | null | "invalid" };
+/** The POS facts of a bill as received, so a correction made in the app does not change them.
+ * undefined: the answer itself is incomplete (a field or discount missing, or a wrong type). That is a
+ * failed read, which the caller must treat as one; it never means "nothing to compare". */
+export function posItemTotal(facts: unknown): number | null | "invalid" | undefined {
+  if (!facts || typeof facts !== "object" || Array.isArray(facts)) return undefined;
+  const { itemTotal, discounts } = facts as { itemTotal?: unknown; discounts?: unknown };
+  if (!Array.isArray(discounts) || discounts.length !== 3) return undefined;
+  const values = [itemTotal, ...discounts];
+  if (!values.every(value => value === null || typeof value === "string" || typeof value === "number")) return undefined;
+  if (values.some(value => value !== null && (!/^-?\d+(\.\d+)?$/.test(String(value)) || !Number.isFinite(Number(value)) || Number(value) < 0))) return "invalid";
+  return itemTotal !== null && discounts.every(value => value !== null && Number(value) === 0) ? Number(itemTotal) : null;
+}
+/** itemTotal of a receipt row; only a paid bill needs one. Throws when its facts did not arrive complete. */
+export function paidItemTotal(row: { payment_status: number | null; is_canceled: boolean | null }, facts: unknown) {
+  if (row.payment_status !== ORDER_RECEIPT_PAID || row.is_canceled !== false) return null;
+  const total = posItemTotal(facts);
+  if (total === undefined) throw Error("BILL_TOTALS_INVALID");
+  return total;
+}
+
+/**
+ * A documented open order (Status 1/3) worth more than its single paid bill, both before VAT as the POS
+ * sent them. Equal for every kept paid order without exception (2026-12-24..31, 152 of 152), so any
+ * difference beyond the two stored decimals is real. An unreadable POS amount proves no payment
+ * either. Uses only the facts the board itself is built from: a failed bill read, an empty cache or another
+ * server gives the same answer. It says that the payment is not proven to cover the order; only the line
+ * comparison can say what is missing.
+ */
+export function paidBelowOrder(order: CollectedOrder, receipts: BillReceipt[], businessDate: string) {
+  if (order.businessDate !== businessDate || order.status !== 1 && order.status !== 3 || order.quarantinedAt
+    || order.closureReceiptId || order.closureMergedIntoOrderId || order.mergeTargetOrderId || !paidBill(order, receipts)) return false;
+  const total = billsOf(order, receipts).find(activeBill)!.itemTotal;
+  return total === "invalid" || finite(total) && order.totalAmount - total > 0.005;
+}
+
 /** Bills worth reading: normally none, so an ordinary board costs no extra read. */
-export function billReceiptIds(orders: CollectedOrder[], receipts: ReceiptLink[], businessDate: string) {
+export function billReceiptIds(orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
   const ids = new Set<number>();
   for (const order of orders) {
-    if (!billReviewOrder(order, businessDate) || !order.lines?.length) continue;
+    if (!billReviewOrder(order, businessDate) && !paidBelowOrder(order, receipts, businessDate) || !order.lines?.length) continue;
     const active = billsOf(order, receipts).filter(activeBill);
     if (active.length === 1 && (active[0].paymentStatus === ORDER_RECEIPT_PAID || active[0].paymentStatus === 1 && order.tableName?.trim())) ids.add(active[0].receiptId);
   }
@@ -58,7 +98,11 @@ export function billReceiptIds(orders: CollectedOrder[], receipts: ReceiptLink[]
 /** Exact comparison by POS order line. A missing fact, a gap, a changed price or a removed item is not
  * comparable. A remainder without a price is no proof either way (a free line may be missing). */
 export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[] | null }, bill: BillRow): "unbilled" | "same" | null {
-  if (bill.modified !== false || !order.lines?.length || !finite(bill.itemAmount) || !bill.lines.length || bill.itemCount !== bill.lines.length) return null;
+  if (bill.modified !== false || !order.lines?.length || !finite(bill.itemAmount)) return null;
+  // Lines of an earlier issue are no evidence, in either direction: an order line that only they name is unbilled.
+  if (bill.lines.some(line => typeof line.excluded !== "boolean")) return null;
+  const billLines = bill.lines.filter(line => line.excluded === false);
+  if (!billLines.length || bill.itemCount !== billLines.length) return null;
   const current = new Map<string, OrderLine>();
   let orderSum = 0;
   for (const line of order.lines) {
@@ -73,7 +117,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
   if (!near(orderSum, order.totalAmount)) return null;
   const billed = new Map<string, number>();
   let billSum = 0;
-  for (const line of bill.lines) {
+  for (const line of billLines) {
     if (line.canceled === true) continue;
     const key = id(line.orderDetailId), source = current.get(key);
     if (line.canceled !== false || !source || !finite(line.quantity) || line.quantity <= 0 || !finite(line.price) || !finite(line.amount) || line.discount !== 0
@@ -82,7 +126,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
     billed.set(key, (billed.get(key) ?? 0) + line.quantity);
     billSum += line.amount;
   }
-  // Leftover lines of an earlier issue of this bill, or a partly stored bill, do not add up.
+  // Unmarked leftovers of an earlier issue, or a partly stored bill, do not add up.
   if (!billed.size || !near(billSum, bill.itemAmount)) return null;
   let remaining = false, priced = false;
   for (const [key, line] of current) {
@@ -94,7 +138,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
 }
 
 /**
- * The bill evidence of one billReviewOrder. null only for a paid bill proven to cover the whole order:
+ * The bill evidence of one billReviewOrder or paidBelowOrder. null only for a paid bill proven to cover the whole order:
  * the existing paid rules then apply. A paid bill that cannot be compared never ends the order.
  * bills holds verified versions only (table-bill-evidence-server); sameTable/sameDay are the board's rules.
  */

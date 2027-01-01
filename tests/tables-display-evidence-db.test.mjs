@@ -31,7 +31,7 @@ test('22:42 board: identical before, during and after a collection; permission s
     f.calls.length = 0;
     assert.deepEqual(await f.states(), before);
     // One context, plus one bill read for the Status 2 order s2 (not installed in this fixture: it stays unknown).
-    const reads = ['tables_auto_context_v1', 'tables_bill_evidence_v1'];
+    const reads = ['tables_auto_context_v2', 'tables_bill_evidence_v2'];
     assert.deepEqual(f.calls, reads);
     const during = await f.auto();
     assert.deepEqual([during.keys, during.cleanedTableIds, during.observations], [{}, [], {}]);

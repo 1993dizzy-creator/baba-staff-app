@@ -13,6 +13,8 @@ import * as projection from '../lib/sales/table-overview.ts';
 import * as detail from '../lib/sales/table-detail.ts';
 import { evaluateOpenOrdersCronWindow } from '../lib/pos/cukcuk/open-orders-cron-policy.ts';
 
+/** The POS amounts the server reads beside each receipt. */
+const posTotals={item_total:'100000',discount:'0',promotion:'0',promotion_items:'0'};
 export const receipt = (id, changes={}) => ({id,order_id:'paid-'+id,ref_no:String(id),business_date:businessDate,
  table_name:'BAR4',ref_date:now.toISOString(),final_amount:'100000',payment_status:3,is_canceled:false,status_changed_at:null,...changes});
 export function fixture({rows=[],orders=[],name='BAR4',at=now,day=businessDate,sync}={}) {
@@ -112,8 +114,8 @@ test('detail server uses only local snapshot and narrow receipt/line projections
  const old=process.env.POS_OPEN_ORDERS_READ_ENABLED,originalFetch=globalThis.fetch;
  globalThis.fetch=async()=>assert.fail('no CUKCUK or external calls');
  try{
-  const calls=[],base=overview({catalog:babaTableCatalog(),orders:[]}),r=receipt(1);
-  let failLines=false;
+  const calls=[],base=overview({catalog:babaTableCatalog(),orders:[]}),r={...receipt(1),...posTotals};let orders=[];
+  let failLines=false,lineRows=[{id:1,receipt_id:1,item_name:'Synthetic menu',quantity:'2',final_amount:'100000',is_canceled:false,is_excluded:false}];
   const service=loadTs('lib/sales/table-detail-server.ts',{
    'server-only':{},'./table-detail':detail,'./table-overview':projection,
    './table-overview-server':{validOrders:orders=>Array.isArray(orders)},'./baba-table-catalog':{babaTableCatalog},
@@ -121,9 +123,9 @@ test('detail server uses only local snapshot and narrow receipt/line projections
    '@/lib/store-settings/business-time-core':{addStoreDays},'@/lib/pos/cukcuk/open-orders-core':core,
    '@/lib/pos/cukcuk/open-orders-cron-policy':{evaluateOpenOrdersCronWindow},'@/lib/pos/cukcuk/open-orders-scope':{openOrdersScope:()=> 'offline'},
    './daily-sales-summary':{fetchAllExactPages:async fn=>fn(0,999)},
-   '@/lib/supabase/server':{supabaseServer:{rpc(name,args){calls.push(['rpc',name,args]);return {abortSignal:async()=>({data:{sync:{businessDate,lastSuccessAt:now.toISOString(),lastAttemptAt:now.toISOString(),lastErrorCode:null},orders:[]},error:null})};},
-    from(table){const q={};for(const m of ['select','eq','gte','lte','in','order','abortSignal'])q[m]=(...args)=>{calls.push([table,m,...args]);return q;};
-     q.range=async()=>({data:table==='pos_sales_receipts'?[r]:[{id:1,receipt_id:1,item_name:'Synthetic menu',quantity:'2',final_amount:'100000',is_canceled:false}],error:failLines&&table==='pos_sales_receipt_lines'?{message:'offline'}:null});return q;}}},
+   '@/lib/supabase/server':{supabaseServer:{rpc(name,args){calls.push(['rpc',name,args]);return {abortSignal:async()=>({data:{sync:{businessDate,lastSuccessAt:now.toISOString(),lastAttemptAt:now.toISOString(),lastErrorCode:null},orders},error:null})};},
+    from(table){const q={},only=[];for(const m of ['select','eq','gte','lte','in','order','abortSignal'])q[m]=(...args)=>{calls.push([table,m,...args]);if(m==='eq'&&args[0]==='is_excluded')only.push(args[1]);return q;};
+     q.range=async()=>({data:table==='pos_sales_receipts'?[r]:lineRows.filter(l=>only.every(value=>l.is_excluded===value)),error:failLines&&table==='pos_sales_receipt_lines'?{message:'offline'}:null});return q;}}},
   });
   process.env.POS_OPEN_ORDERS_READ_ENABLED='false';await assert.rejects(service.readTableDetail(base.tables[3].id,now),/DISABLED/);assert.equal(calls.length,0);
   process.env.POS_OPEN_ORDERS_READ_ENABLED='true';assert.equal(await service.readTableDetail('unknown',now),null);
@@ -132,6 +134,21 @@ test('detail server uses only local snapshot and narrow receipt/line projections
   assert.equal(d.historyFrom,businessDate);assert.deepEqual(d.previous,[]);
   assert.ok(calls.some(c=>c[0]==='pos_sales_receipt_lines'&&c[1]==='in'&&c[2]==='receipt_id'));
   for(const call of calls.filter(c=>c[1]==='select'))assert.doesNotMatch(call[2],/customer|raw_json(?!->>)/);
+  // Shape of receipt 9821 (2026-12-31): 11 stored lines, 4 replaced by a later issue. Plus one canceled line of the current bill.
+  lineRows=[[0],[170000,1],[90000],[99000],[0],[170000,1],[60000],[170000,1],[170000,1],[170000],[170000]].map(([amount,excluded],i)=>({id:i+1,receipt_id:1,
+   item_name:`line ${i+1}`,quantity:'1',final_amount:String(amount),is_canceled:false,is_excluded:!!excluded}));
+  const reads=calls.filter(c=>c[1]==='select').length,current=(await service.readTableDetail(base.tables[3].id,now)).latest;
+  assert.deepEqual([lineRows.length,current.lines.length,current.lines.reduce((sum,l)=>sum+l.amount,0),current.lines.filter(l=>l.amount===0).length],[11,7,589000,2]);
+  assert.equal(calls.filter(c=>c[1]==='select').length,reads+2); // receipts and lines, as before
+  assert.equal(current.amount,d.latest.amount); // the bill's own amount is not recomputed
+  lineRows.push({id:12,receipt_id:1,item_name:'canceled',quantity:'1',final_amount:'5000',is_canceled:true,is_excluded:false},{id:13,receipt_id:1,item_name:'unknown mark',quantity:'1',final_amount:'1',is_canceled:false,is_excluded:null});
+  assert.deepEqual((await service.readTableDetail(base.tables[3].id,now)).latest.lines.slice(7).map(l=>[l.name,l.canceled]),[['canceled',true]]);
+  // The separate read alone shows a remainder in the window; it never offers cleaning.
+  for(const status of [1,3])for(const [total,state] of [[100000,'paid'],[150000,'unknown']]){
+   orders=[{orderId:r.order_id,orderNo:'1',status,statusClass:status===1?'open':'unknown',orderDate:new Date(Date.parse(r.ref_date)-60_000).toISOString(),totalAmount:total,raw:{},businessDate,tableName:'BAR4',lines:[],providerObservedAt:now.toISOString()}];
+   const shown=await service.readTableDetail(base.tables[3].id,now);
+   assert.deepEqual([shown.table.state,shown.table.orders[0]?.bill?.reason,shown.cleaning.enabled],[state,state==='unknown'?'paid_unverified':undefined,false]);
+  }orders=[];
   failLines=true;await assert.rejects(service.readTableDetail(base.tables[3].id,now),/LINES_UNAVAILABLE/);
   assert.equal(d.cleaning.enabled,false);
  }finally{globalThis.fetch=originalFetch;if(old===undefined)delete process.env.POS_OPEN_ORDERS_READ_ENABLED;else process.env.POS_OPEN_ORDERS_READ_ENABLED=old;}
@@ -154,13 +171,13 @@ test('detail service and HTTP distinguish context, snapshot, receipts, lines and
   }};},from(table){const q={};for(const m of ['select','eq','gte','lte','in','order','abortSignal'])q[m]=()=>q;
    q.range=async()=>{if(table==='pos_sales_receipt_lines')lineReads++;
     if(stage==='receipts-reject'&&table==='pos_sales_receipts')throw Error(secret);
-    return {data:table==='pos_sales_receipts'?(stage==='empty'?[]:[receipt(1)]):[],error:stage===(table==='pos_sales_receipts'?'receipts':'lines')?{message:secret}:null};
+    return {data:table==='pos_sales_receipts'?(stage==='empty'?[]:[{...receipt(1),...posTotals,...(stage==='receipts-incomplete'?{promotion:undefined}:{})}]):[],error:stage===(table==='pos_sales_receipts'?'receipts':'lines')?{message:secret}:null};
    };return q;}}},
  });
  const api=loadTs('app/api/tables/[id]/detail/route.ts',{'next/server':nextMock,'@/lib/auth/server-auth':{getAuthenticatedActor:async()=>({ok:true})},'@/lib/sales/table-detail-refresh':refresh,
   '@/lib/sales/table-detail-server':{readTableDetail:async()=>{if(stage==='unknown')throw Object.assign(Error(secret),{detailStage:secret});return service.readTableDetail(id,now);}}});
  try{
-  for(const [value,expected]of [['empty',null],['success',null],['context','context'],['snapshot','snapshot'],['snapshot-reject','snapshot'],['receipts','receipts'],['receipts-reject','receipts'],['lines','lines'],['unknown','detail']]){
+  for(const [value,expected]of [['empty',null],['success',null],['context','context'],['snapshot','snapshot'],['snapshot-reject','snapshot'],['receipts','receipts'],['receipts-reject','receipts'],['receipts-incomplete','receipts'],['lines','lines'],['unknown','detail']]){
    stage=value;const res=await api.GET(null,{params:Promise.resolve({id})}),body=await res.json();
    assert.equal(res.status,expected?503:200,value);assert.doesNotMatch(JSON.stringify(body),new RegExp(secret));
    if(expected)assert.deepEqual(body,{ok:false,...refresh.detailFailure(expected)});
