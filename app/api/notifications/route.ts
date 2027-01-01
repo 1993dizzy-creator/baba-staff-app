@@ -6,6 +6,7 @@ import { isNotificationFilter } from "@/lib/notifications/types";
 export const dynamic = "force-dynamic";
 
 // GET /api/notifications?filter=all|unread|open|resolved&before=<id>  (30 per page, newest first)
+// related: the other ledger reviews of the business days on the page (UI-REFINE-01-A); absent before 20270101162014.
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
@@ -26,7 +27,8 @@ export async function GET(request: Request) {
       outcome.data.items = current.size || paid.size ? (items as { id: number }[]).map((item) => ({ ...item,
         ...(current.has(item.id) ? { current: current.get(item.id) } : null), ...(paid.has(item.id) ? { paidAt: paid.get(item.id) } : null) })) : items;
     }
-    return rpcResponse(outcome, (data) => ({ items: data.items, hasMore: data.hasMore === true, nextBeforeId: data.nextBeforeId ?? null }));
+    return rpcResponse(outcome, (data) => ({ items: data.items, hasMore: data.hasMore === true, nextBeforeId: data.nextBeforeId ?? null,
+      ...(Array.isArray(data.related) ? { related: data.related, relatedComplete: data.relatedComplete === true } : null) }));
   } catch (error) {
     console.error("[NOTIFICATION_LIST_FAILED]", (error as Error)?.name);
     return notificationJson({ ok: false, code: "NOTIFICATIONS_UNAVAILABLE" }, 503);

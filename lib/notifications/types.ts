@@ -103,6 +103,14 @@ export type NotificationCurrent =
 /** required / stock: what the receipt needed and what was there; absent = only in the text. */
 export type PosShortageItem = { name: string; unit: string | null; shortage: number; required?: number; stock?: number };
 
+/** What the checking run said about one difference; none of it is derived on the screen. */
+export type LedgerReviewInfo = {
+  description?: string; party?: { kind: string; id: string | number; name: string }; source?: string; evidence?: string[];
+  processing?: { status: string; reason: string; note?: string; at?: string; attempts?: { at: string; result: string; requestId?: string; ref?: string }[] };
+};
+/** One account as that run compared it, up to the end of `through`. reason: the split could not be proven. */
+export type LedgerReviewBalance = { account: string; sheet: number; app: number; explained?: number; residual?: number; reason?: string; through: string; at: string };
+
 export type NotificationDetail =
   | {
     source: "sheet"; kind: "transaction" | "account" | "check"; area: string | null; date: string; party: string | null;
@@ -110,7 +118,11 @@ export type NotificationDetail =
     account: { sheet: string | null; app: string | null } | null;
     accountNames: Record<string, string> | null;
     /** A transaction: both sides of every compared value that differs, and its amounts. */
-    facts?: { differences?: Record<string, { sheet?: unknown; app?: unknown }>; amount?: { sheet: number | null; app: number | null } | null };
+    facts?: { kind?: string; differences?: Record<string, { sheet?: unknown; app?: unknown }>; amount?: { sheet: number | null; app: number | null } | null; residual?: number | null };
+    /** UI-REFINE-01-A (20270101162014), each absent when the run did not state it or the event is older. */
+    info?: LedgerReviewInfo; balances?: LedgerReviewBalance[]; attempt?: { at?: string; requestId?: string; ref?: string };
+    /** The related ledger entries as they were then (up to 10 of entryCount). */
+    entries?: { id: number; date?: string; ko?: string; vi?: string; party?: string; amount?: number }[]; entryCount?: number;
   }
   /** itemCount: all short items, also those not listed. */
   | { source: "pos"; table: string | null; itemCount: number | null; items: PosShortageItem[] | null;

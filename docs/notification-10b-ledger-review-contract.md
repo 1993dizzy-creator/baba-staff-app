@@ -153,6 +153,39 @@ pos:2026-12-29:other  id 6695, also [6707, 6708]   2,078,800 + 490,200 + 462,000
 
 `explained`와 잔차는 모두 `시트 − APP` 부호를 쓴다. 이전 실패를 해결하려면 실패했던 영업일까지 포함한 범위로 다시 검산한다.
 
+## 표시용 근거 `info` (UI-REFINE-01-A, Migration 20270101162014 적용 후에만)
+
+항목에 선택적으로 붙인다. 판정·매칭·본문·PUSH에는 쓰지 않고 상세 화면에만 나온다. 적용 전 DB는 `item_shape`로 회차를 거부한다.
+확인하지 못한 값은 적지 않는다. 적지 않으면 화면에 정보 없음으로 표시된다.
+
+```json
+"info": {
+  "description": "얼음 구매",
+  "party": { "kind": "partner", "id": 10 },
+  "source": "sheet2026:tab20261231:line-ice",
+  "evidence": ["evidence:photo-20261231-001"],
+  "processing": {
+    "status": "failed",
+    "reason": "timeout",
+    "attempts": [{ "at": "2027-01-01T05:58:00+07:00", "result": "failed", "ref": "workflow:run-20270101-0600" }]
+  }
+}
+```
+
+| 키 | 규칙 | 거부 사유 |
+|---|---|---|
+| `description` | 시트 거래 내용 1~200자, 줄바꿈 없음. 불필요한 개인정보 금지 | `info_description` |
+| `party` | 확인된 거래처만. `partner` 또는 `ledger_party`의 ID. 이름은 DB가 읽으며 `relation`의 거래처와 다르면 거부 | `info_party` |
+| `source` / `evidence` | 참조 문자열(8~200자), 증빙은 1~5개 | `info_source` / `info_evidence` |
+| `processing.status` | `failed` 시도 후 실패, `unknown` 시도했으나 결과 미확인, `held` 의도적 보류, `not_attempted` 시도 안 함. `compared.posting.app`과 모순되면 거부 | `info_processing` |
+| `processing.reason` | `failed`: auth timeout http_error unavailable rejected month_closed conflict other · `unknown`: timeout http_error unavailable no_response other · `held`·`not_attempted`: evidence_missing party_unverified amount_unclear ambiguous_match unsupported approval_required policy_hold other. `other`는 `note`(1~200자) 필수 | `info_processing` |
+| `processing.attempts` | 실제 시도만 오래된 순 1~5개 `at`·`result`·`requestId` 또는 `ref`. `failed`·`unknown`은 필수이고 마지막 결과가 status와 같아야 함. `not_attempted`에는 금지 | `info_attempts` |
+| 〃 | `requestId`의 전표가 장부에 있으면 실패가 아님 | `info_attempt_succeeded` |
+
+- 불일치 원인(`compared`)과 처리 사유(`processing`)는 별개다. 원인을 처리 사유에 적지 않는다.
+- 같은 회차 안에서 다시 보내지 않은 키는 마지막 값을 유지한다. `processing`은 새 `compared.posting`이 오면 끝난다. 해결 후 재발하면 모두 비운다.
+- 계좌별 검산 금액은 기존 `accounts`에서 DB가 보관한다. 새로 보낼 것은 없다. 분해가 보류된 계좌는 양쪽 잔액과 보류 사유만 남는다.
+
 ## 응답
 
 회차: `ok` `duplicate` `conflict` `incomplete` `stale`(24시간 초과) `invalid_input` `invalid_items` `busy`(같은 회차 재시도).

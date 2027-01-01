@@ -8,13 +8,15 @@ import LoadingState from "@/components/LoadingState";
 import PushDeviceSettings from "@/components/notifications/PushDeviceSettings";
 import { NotificationDetailDialog } from "@/components/notifications/NotificationDetailDialog";
 import { ExtraWorkReviewPanel, useExtraWorkReviews, type ExtraWorkGroup } from "@/components/notifications/ExtraWorkReviewPanel";
+import { LedgerDayDialog } from "@/components/notifications/LedgerDayDialog";
 import ExtraWorkReviewDialog, { type ExtraWorkDialogResult } from "@/components/payroll/ExtraWorkReviewDialog";
 import PushWorkIcon, { NotificationWorkIcon } from "@/components/notifications/PushWorkIcon";
 import { NotificationRefreshButton } from "@/components/notifications/NotificationRefreshButton";
 import { useLanguage } from "@/lib/language-context";
-import { notificationDetailText, notificationText } from "@/lib/text/notifications";
+import { ledgerDayText, notificationDetailText, notificationText } from "@/lib/text/notifications";
 import { extraWorkDialogText } from "@/lib/text/extra-work-review";
-import { notificationCardText } from "@/lib/notifications/card";
+import { dayMonth, notificationCardText } from "@/lib/notifications/card";
+import { ledgerDayCounts, ledgerDayKey, ledgerDays, type LedgerDay } from "@/lib/notifications/ledger-day";
 import { reviewSubject } from "@/lib/notifications/attendance-review";
 import { ExtraWorkApprovalResult, slimButtonStyles, useExtraWorkApproval } from "@/components/payroll/ExtraWorkApproval";
 import { extraWorkSubject } from "@/lib/notifications/extra-work-review";
@@ -43,7 +45,7 @@ import {
 
 type LoadState = "loading" | "ready" | "error" | "unavailable" | "denied";
 type PageResult =
-  | { kind: "ok"; items: NotificationItem[]; nextBeforeId: number | null }
+  | { kind: "ok"; items: NotificationItem[]; nextBeforeId: number | null; related: Related }
   | { kind: "unavailable" | "denied" | "error" };
 
 // A periodic refresh re-reads at most this many loaded pages; anything older is dropped and can be
@@ -51,6 +53,10 @@ type PageResult =
 const MAX_REFRESH_PAGES = 5;
 const PAGE_SIZE = 30;
 const NONE: ReadonlySet<string> = new Set();
+/** UI-REFINE-01-A: the other ledger reviews of the days on the loaded pages. complete = they are all there. */
+type Related = { items: NotificationItem[]; complete: boolean };
+const NO_RELATED: Related = { items: [], complete: true };
+const addRelated = (a: Related, b: Related): Related => ({ items: [...b.items, ...a.items], complete: a.complete && b.complete });
 
 async function fetchPage(filter: NotificationFilter, before: number | null, signal: AbortSignal): Promise<PageResult> {
   const query = new URLSearchParams({ filter });
@@ -60,7 +66,8 @@ async function fetchPage(filter: NotificationFilter, before: number | null, sign
   if (response.status === 401 || response.status === 403) return { kind: "denied" };
   if (response.ok && json?.ok === true && json.available === false) return { kind: "unavailable" };
   if (!response.ok || json?.ok !== true || json.available !== true || !Array.isArray(json.items)) return { kind: "error" };
-  return { kind: "ok", items: json.items as NotificationItem[], nextBeforeId: (json.nextBeforeId as number | null) ?? null };
+  return { kind: "ok", items: json.items as NotificationItem[], nextBeforeId: (json.nextBeforeId as number | null) ?? null,
+    related: { items: Array.isArray(json.related) ? json.related as NotificationItem[] : [], complete: json.relatedComplete === true } };
 }
 
 // 09-STATUS tabs: All (every visible notification, open and resolved), Unresolved (default) and Resolved,
@@ -104,6 +111,7 @@ function NotificationCenter() {
   const router = useRouter();
   const [filter, setFilter] = useState<NotificationFilter>("open");
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [related, setRelated] = useState(NO_RELATED);
   const [state, setState] = useState<LoadState>("loading");
   const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
   const [work, setWork] = useState<NotificationWorkFilter>("all");
@@ -125,6 +133,8 @@ function NotificationCenter() {
   const [extraWorkGroup, setExtraWorkGroup] = useState<ExtraWorkGroup | null>(null);
   /** UI-QA-FIX-02: the extra-work cards (their payroll link) that are unfolded; none at first and for another account. */
   const [expanded, setExpanded] = useState(NONE);
+  /** UI-REFINE-01-A: the open window of one audited day and its unfolded accounts. A single notification opens over it. */
+  const [ledgerDay, setLedgerDay] = useState<{ key: string; unfolded: ReadonlySet<string> } | null>(null);
   const [notice, setNotice] = useState("");
   const [checkError, setCheckError] = useState("");
   const [checkingId, setCheckingId] = useState<number | null>(null);
@@ -138,6 +148,7 @@ function NotificationCenter() {
     for (const item of items) if (extraWorkSubject(item) !== null) groups.set(item.href ?? "", [...(groups.get(item.href ?? "") ?? []), item]);
     return groups;
   }, [items]);
+  const days = useMemo(() => ledgerDays(items, related.items), [items, related]);
 
   useEffect(() => {
     mounted.current = true;
@@ -163,7 +174,9 @@ function NotificationCenter() {
     setSelected(null);
     setExtraWorkGroup(null);
     setExpanded(NONE);
+    setLedgerDay(null);
     setItems([]);
+    setRelated(NO_RELATED);
     setNextBeforeId(null);
     setRefreshing(false);
     setActionError("");
@@ -184,6 +197,7 @@ function NotificationCenter() {
     }
     listReadRef.current = true;
     setItems(result.items);
+    setRelated(result.related);
     setNextBeforeId(result.nextBeforeId);
     setState("ready");
   }, [begin, deny]);
@@ -194,6 +208,7 @@ function NotificationCenter() {
     const { signal, current } = begin();
     setRefreshing(true);
     const collected: NotificationItem[] = [];
+    let beside = NO_RELATED;
     let cursor: number | null = null;
     let outcome: PageResult = { kind: "error" };
     try {
@@ -202,6 +217,7 @@ function NotificationCenter() {
         outcome = result;
         if (result.kind !== "ok") break;
         collected.push(...result.items);
+        beside = addRelated(beside, result.related);
         cursor = result.nextBeforeId;
         if (!cursor) break;
       }
@@ -213,6 +229,7 @@ function NotificationCenter() {
     if (outcome.kind === "error") { setActionError(t.refreshFailed); return; }
     listReadRef.current = true;
     setItems(collected);
+    setRelated(beside);
     setNextBeforeId(cursor);
     setState("ready");
     setActionError("");
@@ -228,14 +245,14 @@ function NotificationCenter() {
   useEffect(() => {
     if (summary.tick === lastTickRef.current) return;
     lastTickRef.current = summary.tick;
-    if (summary.userKey !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setItems([]); void loadFirst(filter); return; }
+    if (summary.userKey !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setLedgerDay(null); setItems([]); setRelated(NO_RELATED); void loadFirst(filter); return; }
     void reloadLoaded(filter);
   }, [summary.tick, summary.userKey, filter, loadFirst, reloadLoaded, clearApproval]);
 
   useEffect(() => {
     // Another user on this device: never show the previous user's list.
     const onUser = () => {
-      if (readCachedUserKey() !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setItems([]); void loadFirst(filter); }
+      if (readCachedUserKey() !== userKeyRef.current) { clearApproval(); setSelected(null); setExtraWorkGroup(null); setExpanded(NONE); setLedgerDay(null); setItems([]); setRelated(NO_RELATED); void loadFirst(filter); }
     };
     window.addEventListener("baba_user_updated", onUser);
     window.addEventListener("storage", onUser);
@@ -253,6 +270,7 @@ function NotificationCenter() {
     const complete = listReadRef.current;
     const { signal, current } = begin();
     const found: NotificationItem[] = [];
+    let beside = NO_RELATED;
     let cursor: number | null = nextBeforeId;
     let failed: "denied" | "error" | null = null;
     for (let page = 0; cursor && page < MAX_REFRESH_PAGES; page++) {
@@ -261,6 +279,7 @@ function NotificationCenter() {
       if (!current()) { setLoadingMore(false); return; }
       if (result.kind !== "ok") { failed = result.kind === "denied" ? "denied" : "error"; break; }
       found.push(...result.items);
+      beside = addRelated(beside, result.related);
       cursor = result.nextBeforeId;
       if (wanted === "all" || result.items.some((item) => notificationWork(item) === wanted)) break;
     }
@@ -274,6 +293,7 @@ function NotificationCenter() {
       const seen = new Set(existing.map((item) => item.id));
       return [...existing, ...found.filter((item) => !seen.has(item.id))];
     });
+    setRelated((existing) => addRelated(existing, beside));
     setNextBeforeId(cursor);
   }
 
@@ -321,6 +341,11 @@ function NotificationCenter() {
     if (mounted.current && readCachedUserKey() === userKey) router.push(href);
   }
 
+  function openDay(day: LedgerDay) {
+    setNotice("");
+    setLedgerDay({ key: day.key, unfolded: NONE });
+  }
+
   function openDetail(item: NotificationItem) {
     setNotice("");
     setSelected({ userKey: readCachedUserKey(), item });
@@ -362,8 +387,11 @@ function NotificationCenter() {
   function onConfirmed(id: number, check: NotificationItem["check"], saved: string = notificationDetailText[lang].saved) {
     setSelected(null);
     setNotice(saved);
-    setItems((current) => (filter === "open" ? current.filter((item) => item.id !== id)
-      : current.map((item) => (item.id === id ? { ...item, status: "resolved" as const, check, checkVersion: null } : item))));
+    const handled = (item: NotificationItem) => (item.id === id ? { ...item, status: "resolved" as const, check, checkVersion: null } : item);
+    // Its day keeps it among all of that day.
+    const own = items.find((item) => item.id === id && ledgerDayKey(item) !== null);
+    setRelated((current) => ({ ...current, items: [...(own && filter === "open" ? [handled(own)] : []), ...current.items.map(handled)] }));
+    setItems((current) => (filter === "open" ? current.filter((item) => item.id !== id) : current.map(handled)));
     void refreshNotificationSummary("manual");
   }
 
@@ -375,6 +403,11 @@ function NotificationCenter() {
     void refreshNotificationSummary("manual");
   }
 
+  const dayText = (day: LedgerDay) => {
+    const words = ledgerDayText[lang], { open, total, atLeast } = ledgerDayCounts(day, { filter, complete: related.complete, more: nextBeforeId !== null });
+    return `${day.date ? dayMonth(day.date, lang) : words.dayUnknown} · ${open ? words.open(open, total, atLeast) : words.resolved(day.items.length, total !== null)}`;
+  };
+  const shownDay = ledgerDay ? days.get(ledgerDay.key) : undefined;
   const shown = work === "all" ? items : items.filter((item) => notificationWork(item) === work);
 
   return (
@@ -436,10 +469,16 @@ function NotificationCenter() {
 
       {state === "ready" && shown.length > 0 ? (
         <ul style={styles.list}>
-          {shown.map((item) => {
+          {shown.map((first) => {
+            // One card for a day, at its newest loaded notification, with the state of the most serious unresolved one.
+            const day = days.get(ledgerDayKey(first) ?? "");
+            if (day && shown.find((other) => ledgerDayKey(other) === day.key) !== first) return null;
+            const rank = (entry: NotificationItem) => (entry.status === "open" ? ["normal", "warning", "urgent"].indexOf(entry.severity) + 2 : 0);
+            const item = day ? { ...day.items.reduce((a, b) => (rank(b) > rank(a) ? b : a)), id: first.id, check: null, firstObservedAt: day.items[0].firstObservedAt } : first;
             const title = lang === "vi" ? item.titleVi : item.titleKo;
-            const card = notificationCardText(item, lang);
-            const detail = opensDetail(item);
+            const plain = notificationCardText(item, lang);
+            const card = day ? { ...plain, detail: dayText(day), emphasis: undefined } : plain;
+            const detail = day !== undefined || opensDetail(item);
             // The low stock card is only read: it leads nowhere.
             const readOnly = item.typeCode === "inventory.low_stock";
             const canOpen = detail || (!readOnly && isSafeInternalHref(item.href));
@@ -449,14 +488,14 @@ function NotificationCenter() {
             // The whole card is the button's target. The extra-work card unfolds its own rows, which are not part of that target.
             const unfolded = extraWorkItems !== undefined && expanded.has(item.href ?? "");
             const toggle = () => setExpanded((current) => { const next = new Set(current); if (!next.delete(item.href ?? "")) next.add(item.href ?? ""); return next; });
-            const openCard = extraWorkItems ? toggle : !canOpen ? undefined : detail ? () => openDetail(item) : () => void openItem(item);
+            const openCard = extraWorkItems ? toggle : !canOpen ? undefined : day ? () => openDay(day) : detail ? () => openDetail(item) : () => void openItem(item);
             const month = extraWorkItems ? payrollMonthOf(item.href) : undefined;
             const summaryLine = extraWorkItems ? [month, extraWorkDialogText[lang].reason(extraWorkItems.length)].filter(Boolean).join(" · ") : card.detail;
             const tone = resolved ? resolvedTone : severityTone[item.severity] ?? severityTone.normal;
             const severity = t.severity[item.severity] ?? item.severity;
             const keeping = item.typeCode === KEEPING_NOTIFICATION_TYPE ? notificationDetailText[lang].keeping : null;
             return (
-              <li key={extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
+              <li key={day ? `ledger-day:${day.key}` : extraWorkItems ? `extra-work:${item.href}` : item.id} data-notification-id={item.id} data-ledger-day-card={day?.key} data-status={item.status} data-read={item.readAt ? "read" : "unread"}
                 data-summarized={card.summarized ? "1" : "0"} style={{ ...styles.card, ...(resolved ? styles.cardResolved : null), ...(extraWorkItems ? styles.cardDirect : null), ...(openCard ? styles.cardOpens : null) }}
                 onClick={openCard && ((event) => { if (!(event.target as Element).closest("button, [data-extra-work-review]")) openCard(); })}>
                 <div style={styles.side}>
@@ -493,7 +532,7 @@ function NotificationCenter() {
                 ) : canOpen ? (
                   <button type="button" style={styles.openButton} aria-label={`${detail ? notificationDetailText[lang].open : t.open}: ${detail || keeping || supplierPaymentParty(item) !== null ? card.label : title}`}
                     title={detail ? notificationDetailText[lang].open : t.open} aria-haspopup={detail ? "dialog" : undefined}
-                    disabled={busyId !== null} onClick={() => (detail ? openDetail(item) : void openItem(item))}>
+                    disabled={busyId !== null} onClick={openCard}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
                       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="m9 6 6 6-6 6" /></svg>
                   </button>
@@ -514,8 +553,11 @@ function NotificationCenter() {
 
       {extraWorkGroup ? <ExtraWorkReviewDialog key={extraWorkGroup.key} lang={lang} name={extraWorkGroup.name} userId={extraWorkGroup.userId} month={extraWorkGroup.month} isOpenEvent={extraWorkOpen}
         ids={extraWorkGroup.reviews.map((review) => review.attendanceRecordId)} initial={extraWorkGroup.reviews} onClose={closeExtraWork} /> : null}
+      {ledgerDay && shownDay && !selected ? <LedgerDayDialog day={shownDay} counts={dayText(shownDay)} lang={lang} unfolded={ledgerDay.unfolded} notice={notice}
+        onToggle={(key) => setLedgerDay((current) => { if (!current) return current; const next = new Set(current.unfolded); if (!next.delete(key)) next.add(key); return { ...current, unfolded: next }; })}
+        onOpen={openDetail} onClose={() => setLedgerDay(null)} /> : null}
       {selected ? <NotificationDetailDialog key={selected.item.id} lang={lang} tick={summary.tick} userKey={selected.userKey}
-        item={reviewSubject(selected.item) !== null ? selected.item : items.find((item) => item.id === selected.item.id) ?? selected.item}
+        item={reviewSubject(selected.item) !== null ? selected.item : [...items, ...related.items].find((item) => item.id === selected.item.id) ?? selected.item}
         onClose={() => setSelected(null)} onConfirmed={onConfirmed} onHandled={onHandled}
         onOpenFull={() => { const { item } = selected; setSelected(null); void openItem(item); }} /> : null}
     </>

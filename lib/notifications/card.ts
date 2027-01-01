@@ -115,7 +115,7 @@ const LEDGER_AMOUNTS = {
   vi: /^Sheet (-?[\d,.]+₫|chưa xác định) \/ APP (-?[\d,.]+₫|chưa xác định)(?: · Lệch (?:chưa rõ )?([+-][\d,.]+₫))?$/,
 };
 /** Vietnamese names as in the stored text (ledger_sheet_review_body); other accounts keep their own name. */
-const ACCOUNT_VI: Record<string, string> = { store_cash: "Tiền mặt", baba_corporate_bank: "TK công ty", card_clearing: "Thẻ chờ về",
+export const ACCOUNT_VI: Record<string, string> = { store_cash: "Tiền mặt", baba_corporate_bank: "TK công ty", card_clearing: "Thẻ chờ về",
   cho_personal_custody: "Cho", vuong_personal_custody: "Vương" };
 const AREAS: Record<string, Record<CardLang, string>> = {
   purchase: { ko: "입고·거래처 지급", vi: "Nhập hàng, trả NCC" }, expense: { ko: "일반 운영경비", vi: "Chi phí vận hành" },
@@ -133,9 +133,10 @@ const DIFFERENCE_TEXT = {
     amount: "Lệch số tiền", paymentStatus: "Lệch trạng thái trả tiền", account: "Lệch tài khoản", businessDate: "Lệch ngày ghi sổ", allocation: "Lệch phân bổ",
     balance: "Chưa rõ nguyên nhân lệch", residual: "Lệch chưa rõ", count: (n: number) => `${n} bút toán`, status: { paid: "đã trả", partial: "trả một phần", unpaid: "chưa trả" } as Record<string, string> },
 } as const;
-type SheetDetail = Extract<NotificationDetail, { source: "sheet" }>;
+export type SheetDetail = Extract<NotificationDetail, { source: "sheet" }>;
 type Row = NotificationDetailView["rows"][number];
-const won = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })}₫`;
+export const won = (value: number) => `${value.toLocaleString("en-US", { maximumFractionDigits: 3 })}₫`;
+export const signedWon = (value: number) => `${value > 0 ? "+" : ""}${won(value)}`;
 
 /** The problems of one event and their two sides; null when these facts are absent or hold anything unknown (the text is shown then). */
 function ledgerDifferences(detail: SheetDetail, text: LedgerFacts["amounts"], lang: CardLang): { issue: string; rows: Row[] } | null {
@@ -214,7 +215,7 @@ function ledgerFacts(item: CardSource, lang: CardLang, lines: string[]): LedgerF
     amounts: amounts ? { sheet: amounts[1], app: amounts[2], gap: amounts[3] ?? null } : null,
   };
 }
-const dayMonth = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}` : `${date.slice(5, 7)}/${date.slice(8)}`);
+export const dayMonth = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}` : `${date.slice(5, 7)}/${date.slice(8)}`);
 
 // UI-QA: an open event shows the present values that the server read with the list. Without them the stored ones are
 // shown as those of the notification, and the present ones as not known; a resolved event keeps its stored facts.
@@ -338,7 +339,7 @@ const sameShort = (first: { items: PosShort[]; more: number }, now: PosFacts) =>
   return first.items.length + first.more === now.items.length + now.more && list(first.items) === list(now.items);
 };
 const TABLE_UNKNOWN = { ko: "테이블 미확인", vi: "Chưa rõ bàn" } as const;
-const longDate = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}/${date.slice(0, 4)}` : date);
+export const longDate = (date: string, lang: CardLang) => (lang === "vi" ? `${date.slice(8)}/${date.slice(5, 7)}/${date.slice(0, 4)}` : date);
 
 function summarize(item: CardSource, lang: CardLang): { label: string; detail: string; emphasis?: [number, number] } | null {
   const title = lang === "vi" ? item.titleVi : item.titleKo;
@@ -488,7 +489,8 @@ export function notificationCardText(item: CardSource, lang: CardLang): Notifica
 
 export type NotificationDetailView = {
   rows: { key: "date" | "table" | "account" | "accountSheet" | "accountApp" | "area" | "party" | "issue" | "sheet" | "app" | "gap" | "residual"
-    | "paymentStatus" | "businessDate" | "allocation" | "postings" | "content"; value: string; red?: boolean }[];
+    | "paymentStatus" | "businessDate" | "allocation" | "postings" | "content"
+    | "description" | "records" | "entries" | "processing" | "reason" | "attempts" | "source" | "evidence"; value: string; red?: boolean }[];
   /** The figures of the latest judgement. */
   items: PosShort[];
   /** The shortage the event began with; "unknown" = not recorded, absent = no short item to tell. */
@@ -498,6 +500,55 @@ export type NotificationDetailView = {
   /** Text that is not one of the known forms, shown as it was written. */
   text: string | null;
 };
+
+// UI-REFINE-01-A: what the run and the ledger said beside the difference. Codes as in ledger_sheet_review_info; one that is
+// not known here is shown as it is, never as another one.
+const PROCESSING_TEXT = {
+  ko: { status: { failed: "자동 처리 실패", unknown: "처리 결과 미확인", held: "처리 보류", not_attempted: "처리 시도 안 함" } as Record<string, string>,
+    reason: { auth: "인증 오류", timeout: "응답 시간 초과", http_error: "서버 오류", unavailable: "접속 불가", rejected: "요청 거절", month_closed: "월마감된 장부", conflict: "다른 처리와 충돌",
+      no_response: "응답 없음", evidence_missing: "증빙 부족", party_unverified: "거래처 미확인", amount_unclear: "금액 불명확", ambiguous_match: "일치 거래 특정 불가",
+      unsupported: "자동 처리 대상 아님", approval_required: "승인 필요", policy_hold: "운영 정책상 보류", other: "기타" } as Record<string, string>,
+    result: { failed: "실패", unknown: "결과 미확인" } as Record<string, string>, records: { both: "시트 기록 있음 / APP 기록 있음", sheet: "시트 기록 있음 / APP 기록 미확인", app: "시트 기록 미확인 / APP 기록 있음" },
+    more: (n: number) => `외 ${n}건`, confirmed: (at: string) => `${at} 확인` },
+  vi: { status: { failed: "Xử lý tự động thất bại", unknown: "Chưa rõ kết quả xử lý", held: "Tạm giữ xử lý", not_attempted: "Chưa thử xử lý" } as Record<string, string>,
+    reason: { auth: "Lỗi đăng nhập", timeout: "Quá thời gian phản hồi", http_error: "Lỗi máy chủ", unavailable: "Không truy cập được", rejected: "Yêu cầu bị từ chối", month_closed: "Sổ tháng đã khóa", conflict: "Xung đột với xử lý khác",
+      no_response: "Không có phản hồi", evidence_missing: "Thiếu chứng từ", party_unverified: "Chưa xác minh đối tác", amount_unclear: "Số tiền chưa rõ", ambiguous_match: "Không xác định được giao dịch khớp",
+      unsupported: "Không thuộc diện tự động", approval_required: "Cần phê duyệt", policy_hold: "Tạm giữ theo quy định", other: "Khác" } as Record<string, string>,
+    result: { failed: "thất bại", unknown: "chưa rõ kết quả" } as Record<string, string>, records: { both: "Sheet có / APP có", sheet: "Sheet có / APP chưa thấy", app: "Sheet chưa thấy / APP có" },
+    more: (n: number) => `và ${n} bút toán khác`, confirmed: (at: string) => `xác nhận ${at}` },
+} as const;
+/** The local (ICT) minute of a moment. */
+export function localMinute(value: string | undefined, lang: CardLang): string {
+  const time = Date.parse(value ?? "");
+  if (!Number.isFinite(time)) return LEDGER_TEXT[lang].unknown;
+  const local = new Date(time + 7 * 60 * 60 * 1000).toISOString();
+  return `${dayMonth(local.slice(0, 10), lang)} ${local.slice(11, 16)}`;
+}
+function ledgerEvidence(detail: SheetDetail, lang: CardLang): Row[] {
+  const words = PROCESSING_TEXT[lang], { info, entries } = detail, rows: Row[] = [];
+  if (info?.description) rows.push({ key: "description", value: info.description });
+  const amount = detail.facts?.amount;
+  // Both sides absent is not a difference; with no amount compared nothing is known of the records.
+  if ((detail.info || entries || detail.balances) && amount && (amount.sheet !== null || amount.app !== null)) {
+    rows.push({ key: "records", value: words.records[amount.app === null ? "sheet" : amount.sheet === null ? "app" : "both"] });
+  }
+  if (entries?.length) {
+    const hidden = (detail.entryCount ?? entries.length) - entries.length;
+    rows.push({ key: "entries", value: [...entries.map((entry) => [entry.date ? dayMonth(entry.date, lang) : null, (lang === "vi" ? entry.vi ?? entry.ko : entry.ko ?? entry.vi) ?? `#${entry.id}`,
+      entry.party && entry.party !== detail.party ? entry.party : null, typeof entry.amount === "number" ? won(entry.amount) : null].filter(Boolean).join(" · ")),
+      ...(hidden > 0 ? [words.more(hidden)] : [])].join("\n") });
+  }
+  const processing = info?.processing;
+  if (processing) {
+    rows.push({ key: "processing", value: `${words.status[processing.status] ?? processing.status}${processing.at ? ` (${words.confirmed(localMinute(processing.at, lang))})` : ""}` },
+      { key: "reason", value: [words.reason[processing.reason] ?? processing.reason, processing.note].filter(Boolean).join(" · ") });
+  }
+  const attempts = processing?.attempts ?? (detail.attempt ? [{ result: "", ...detail.attempt }] : []);
+  if (attempts.length) rows.push({ key: "attempts", value: attempts.map((entry) => [localMinute(entry.at, lang), words.result[entry.result] ?? entry.result, entry.ref ?? entry.requestId].filter(Boolean).join(" · ")).join("\n") });
+  if (info?.source) rows.push({ key: "source", value: info.source });
+  if (info?.evidence?.length) rows.push({ key: "evidence", value: info.evidence.join("\n") });
+  return rows;
+}
 
 /** 10E-UI: the read-only window of a ledger review or POS shortage, from the item already on screen (no request). */
 export function notificationDetailView(item: CardSource, lang: CardLang): NotificationDetailView {
@@ -526,8 +577,9 @@ export function notificationDetailView(item: CardSource, lang: CardLang): Notifi
       if (facts.area) rows.push({ key: "area", value: facts.area });
       const differences = facts.stored ? ledgerDifferences(facts.stored, facts.amounts, lang) : null;
       if (differences) {
-        if (facts.stored?.party) rows.push({ key: "party", value: facts.stored.party });
-        rows.push({ key: "issue", value: differences.issue }, ...differences.rows);
+        const party = facts.stored?.party ?? facts.stored?.info?.party?.name;
+        if (party) rows.push({ key: "party", value: party });
+        rows.push({ key: "issue", value: differences.issue }, ...differences.rows, ...ledgerEvidence(facts.stored!, lang));
         return { rows, items: [], more: 0, text: null };
       }
       rows.push({ key: "issue", value: facts.balance ? DIFFERENCE_TEXT[lang].balance : facts.issue });

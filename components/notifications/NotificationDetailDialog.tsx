@@ -92,7 +92,7 @@ function ReadOnlyDetail({ item, lang, userKey, onClose, onConfirmed }: Props) {
     </div> : null}>
     {view.rows.length ? <dl style={styles.rows}>{view.rows.map((row) => <div key={row.key} style={styles.row}>
       <dt style={styles.label}>{t.rows[row.key]}</dt>
-      <dd data-detail-row={row.key} style={{ ...styles.value, ...(row.red ? styles.red : null) }}>{row.value}</dd>
+      <dd data-detail-row={row.key} style={{ ...styles.value, whiteSpace: "pre-line", ...(row.red ? styles.red : null) }}>{row.value}</dd>
     </div>)}</dl> : null}
     {view.first === "unknown" ? <p data-first-unknown style={styles.note}>{t.firstUnknown}</p> : null}
     {first ? shortList("first", t.firstShort(time(first.at)), first.items, first.more) : null}

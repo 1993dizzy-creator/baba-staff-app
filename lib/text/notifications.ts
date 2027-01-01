@@ -112,7 +112,8 @@ export const notificationDetailText = {
     open: "상세 확인", close: "닫기", keep: "미해결 유지", complete: "처리 완료", working: "처리 중…",
     rows: { date: "영업일", table: "테이블", account: "계좌", accountSheet: "시트 계좌", accountApp: "APP 계좌", area: "장부 분류", issue: "문제 유형",
       sheet: "시트 금액", app: "APP 금액", gap: "차액", content: "비교 내용", party: "거래처", residual: "미확인 차액",
-      paymentStatus: "지급 상태", businessDate: "귀속일", allocation: "배분 금액", postings: "기표 건수" },
+      paymentStatus: "지급 상태", businessDate: "귀속일", allocation: "배분 금액", postings: "기표 건수",
+      description: "거래 내역", records: "기록 상태", entries: "APP 전표", processing: "자동 처리", reason: "처리 사유", attempts: "실행 시도", source: "원천 참조", evidence: "증빙" },
     shortItems: "부족 품목", shortage: (quantity: string) => ["", quantity, " 부족"] as const,
     more: (count: number) => `외 ${count}개 품목 (알림에 품목명이 기록되지 않음)`, moreItems: (count: number) => `외 ${count}개 품목`,
     firstShort: (time: string) => `최초 발생 당시 (${time})`, latestShort: "최신 판정", needed: (need: string, stock: string) => `필요 ${need} / 재고 ${stock}`,
@@ -129,7 +130,8 @@ export const notificationDetailText = {
     open: "Xem chi tiết", close: "Đóng", keep: "Giữ chưa xử lý", complete: "Đã xử lý", working: "Đang xử lý…",
     rows: { date: "Ngày KD", table: "Bàn", account: "Tài khoản", accountSheet: "TK theo sheet", accountApp: "TK theo APP", area: "Loại sổ", issue: "Vấn đề",
       sheet: "Số tiền sheet", app: "Số tiền APP", gap: "Chênh lệch", content: "Nội dung so sánh", party: "NCC", residual: "Lệch chưa rõ",
-      paymentStatus: "Trạng thái trả", businessDate: "Ngày ghi sổ", allocation: "Phân bổ", postings: "Số bút toán" },
+      paymentStatus: "Trạng thái trả", businessDate: "Ngày ghi sổ", allocation: "Phân bổ", postings: "Số bút toán",
+      description: "Nội dung", records: "Tình trạng ghi", entries: "Bút toán APP", processing: "Xử lý tự động", reason: "Lý do xử lý", attempts: "Lần thử", source: "Nguồn", evidence: "Chứng từ" },
     shortItems: "Mặt hàng thiếu", shortage: (quantity: string) => ["Thiếu ", quantity, ""] as const,
     more: (count: number) => `và ${count} mặt hàng khác (thông báo không ghi tên)`, moreItems: (count: number) => `và ${count} mặt hàng khác`,
     firstShort: (time: string) => `Lúc phát sinh (${time})`, latestShort: "Đánh giá mới nhất", needed: (need: string, stock: string) => `Cần ${need} / tồn ${stock}`,
@@ -141,6 +143,30 @@ export const notificationDetailText = {
     saved: "Đã ghi nhận xử lý.", changed: "Chưa ghi nhận vì nội dung thông báo đã thay đổi. Vui lòng kiểm tra nội dung mới nhất.",
     ended: "Thông báo này đã được xử lý.", forbidden: "Bạn không có quyền xử lý thông báo này.", failed: "Không xử lý được. Thông báo vẫn ở trạng thái chưa xử lý.",
     unknown: "Chưa xác nhận được kết quả. Vui lòng kiểm tra trạng thái mới nhất rồi thử lại.",
+  },
+} as const;
+
+/** UI-REFINE-01-A: the ledger reviews of one audited day. open null = not known. */
+export const ledgerDayText = {
+  ko: {
+    dayUnknown: "영업일 미확인", check: "검산 단계", accountUnknown: "계좌 미확인",
+    open: (open: number, total: number | null, atLeast: boolean) => `미해결 ${open}건${atLeast ? " 이상" : ""}${total === null ? "" : ` / 전체 ${total}건`}`,
+    resolved: (count: number, all: boolean) => (all ? `전체 ${count}건 모두 해결` : `해결 ${count}건`),
+    count: (open: number, total: number) => (open ? `미해결 ${open} / ${total}건` : `${total}건 해결`),
+    then: "금액은 검산 당시 값이며 현재 잔액이 아닙니다.", total: "전체 차액", explained: "설명된 차액", residual: "미설명 잔차", unproven: "확인 불가",
+    comparedAt: (time: string, through: string | null) => `${time} 검산${through ? ` · ${through}까지의 잔액` : ""}`, noBalance: "검산 당시 이 계좌의 전체 잔액 비교 정보가 없습니다.",
+    balanceHeld: { app_balance: "게시된 APP 잔액이 장부 합계와 달라 차액을 나누지 않았습니다.", effect_unknown: "계좌 영향을 확정할 수 없는 거래가 있어 차액을 나누지 않았습니다.", explained: "설명된 금액이 거래 합계와 달라 차액을 나누지 않았습니다." },
+    noProcessing: "자동 처리 시도 여부와 사유가 전달되지 않았습니다.",
+  },
+  vi: {
+    dayUnknown: "Chưa rõ ngày KD", check: "Bước đối chiếu", accountUnknown: "Chưa rõ tài khoản",
+    open: (open: number, total: number | null, atLeast: boolean) => `${atLeast ? "Ít nhất " : ""}${open} chưa xử lý${total === null ? "" : ` / tổng ${total}`}`,
+    resolved: (count: number, all: boolean) => (all ? `Đã xử lý cả ${count}` : `Đã xử lý ${count}`),
+    count: (open: number, total: number) => (open ? `${open} / ${total} chưa xử lý` : `Đã xử lý ${total}`),
+    then: "Số tiền tại thời điểm đối chiếu, không phải số dư hiện tại.", total: "Tổng chênh lệch", explained: "Lệch đã rõ", residual: "Lệch chưa rõ", unproven: "chưa xác định",
+    comparedAt: (time: string, through: string | null) => `Đối chiếu ${time}${through ? ` · số dư đến ${through}` : ""}`, noBalance: "Không có dữ liệu so sánh số dư của tài khoản này.",
+    balanceHeld: { app_balance: "Số dư APP đã gửi khác tổng sổ nên chưa tách chênh lệch.", effect_unknown: "Có giao dịch chưa rõ ảnh hưởng đến tài khoản nên chưa tách chênh lệch.", explained: "Số tiền giải thích khác tổng giao dịch nên chưa tách chênh lệch." },
+    noProcessing: "Chưa có thông tin về việc thử xử lý tự động và lý do.",
   },
 } as const;
 
