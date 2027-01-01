@@ -26,7 +26,7 @@ test('real PostgreSQL: service role only, one snapshot under concurrent marks, r
       insert into pos_sales_receipt_lines(id,receipt_id,source,quantity,unit_price,amount,discount_amount,is_canceled,is_excluded,raw_json)
        select n,100,'cukcuk',n,100000,n*100000,0,false,n=2,jsonb_build_object('OrderDetailID','line','RefDetailId','ref-'||n,'Quantity',n,'UnitPrice',100000,'Amount',n*100000) from generate_series(1,2) n`);
     await admin.query(V1); await admin.query(V2);
-    const functions = async () => (await admin.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v3','tables_bill_evidence_v3') order by 1")).rows;
+    const functions = async () => (await admin.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v3','tables_bill_evidence_v3','bill_evidence_version_v1') order by 1")).rows;
     const before = await functions(); await admin.query(V3); assert.deepEqual(await functions(), before);
     const read = async (client, ids, orders = []) => (await client.query('select public.tables_bill_evidence_v3($1::bigint[],$2,$3::date,$4::text[]) r', [ids, scope, day, orders])).rows[0].r;
     const old = async ids => (await admin.query('select public.tables_bill_evidence_v2($1::bigint[]) r', [ids])).rows[0].r;
@@ -47,7 +47,7 @@ test('real PostgreSQL: service role only, one snapshot under concurrent marks, r
     });
 
     await t.test('the v2 answer plus the new line facts; raw numbers that are missing or differ are not explicit', async () => {
-      const [row] = (await read(admin, [100])).bills, [v2] = await old([100]);
+      const [{ evidence, ...row }] = (await read(admin, [100])).bills, [v2] = await old([100]); assert.match(evidence, /^[0-9a-f]{32}$/);
       assert.deepEqual({ contract: 2, ...row, lines: row.lines.map(({ item_name, line_id, parent_line_id, is_explicit, ...l }) => l) }, v2);
       assert.deepEqual(row.lines.map(l => [l.line_id, l.parent_line_id, l.is_explicit]), [['ref-1', null, true], ['ref-2', null, true]]);
       const keep = (await admin.query('select raw_json from pos_sales_receipt_lines where id=1')).rows[0].raw_json;

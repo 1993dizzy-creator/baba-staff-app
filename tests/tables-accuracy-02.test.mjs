@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildTableOverview } from '../lib/sales/table-overview.ts';
-import { compareItems, compareOrderBill } from '../lib/sales/table-bill-evidence.ts';
+import { compareItems, compareOrderBill, pendingReceiptIds } from '../lib/sales/table-bill-evidence.ts';
 import { classifyOrdersForBusinessDate, normalizeOrderLines, runOpenOrderSync, withFreeLines, MAX_FREE_LINES, MAX_FREE_LINE_ORDERS } from '../lib/pos/cukcuk/open-orders-core.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
@@ -140,11 +140,11 @@ test('collector run: no extra POS call, unchanged payload, one small manifest ke
   assert.deepEqual([free.sends, JSON.stringify(orderFreeLines).includes('secret')], [['page', 'detail'], false]);
 });
 
-test('reader: at most one call, 0 without a candidate; a full cache never drops a bill in use; over 64 nothing is certified', async () => {
-  const wire = n => { const row = bill([['a', 'beer', 1, 50000]]); return { id: n, version: `v${n}`, ref_no: '1', payment_status: 3, is_canceled: false, ref_date: issued, receive_amount: 0, total_amount: 50000, final_amount: 50000, is_modified: false, item_count: '1', other_lines: 0, line_count: 1, excluded_count: 0,
+test('reader: at most one call, 0 without a candidate; a full cache never drops a bill in use; over 64 the newest 64 are read and the rest stays unproven', async () => {
+  const wire = n => { const row = bill([['a', 'beer', 1, 50000]]); return { id: n, version: `v${n}`, evidence: `e${n}`, ref_no: '1', payment_status: 3, is_canceled: false, ref_date: issued, receive_amount: 0, total_amount: 50000, final_amount: 50000, is_modified: false, item_count: '1', other_lines: 0, line_count: 1, excluded_count: 0,
     lines: row.lines.map(l => ({ item_id: l.itemId, item_name: l.itemName, quantity: 1, unit_price: 50000, amount: 50000, discount_amount: 0, is_canceled: false, is_excluded: false, is_explicit: true, order_detail_id: 'a', addition_id: null, line_id: l.lineId, parent_line_id: null })) }; };
-  const calls = [];
-  const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => { calls.push(args.p_receipts.length);
+  const calls = []; let last;
+  const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => { calls.push(args.p_receipts.length); last = args.p_receipts;
     return { abortSignal: async () => ({ data: { contract: 3, bills: args.p_receipts.length > 64 ? [] : args.p_receipts.map(wire), orders: [] }, error: null }) }; } } } });
   const read = (from, count, seen = observed) => { const ids = Array.from({ length: count }, (_, i) => from + i);
     return readVerifiedBills({ orders: ids.map(n => order([['a', 'beer', 1, 50000]], { orderId: `o${n}`, providerObservedAt: seen })), receipts: ids.map(n => receipt(bill([['a', 'beer', 1, 50000]], { receiptId: n }), { orderId: `o${n}` })),
@@ -153,7 +153,8 @@ test('reader: at most one call, 0 without a candidate; a full cache never drops 
   assert.deepEqual(await count(1, 0), [0, []]); assert.deepEqual(await count(1, 27, at('21:59:00')), [0, []]); // all seen before their bill
   assert.deepEqual(await count(1, 1), [1, [1]]); assert.deepEqual(await count(1, 27), [27, [26]]); assert.deepEqual(await count(1, 27), [27, []]);
   assert.deepEqual(await count(101, 40), [40, [40]]); assert.deepEqual(await count(1, 64), [64, [64 - 24]]); assert.deepEqual(await count(1, 64), [64, []]);
-  assert.deepEqual(await count(1001, 65), [0, [65]]);
+  assert.deepEqual(await count(1001, 70), [64, [64]]); assert.deepEqual([last[0], last.at(-1)], [1070, 1007]); // the six oldest: unknown, no other table
+  assert.deepEqual(await count(1001, 70), [70, [6]]); // and the next read completes them
 });
 
 test('cost of the comparison itself', t => {
@@ -163,4 +164,65 @@ test('cost of the comparison itself', t => {
   for (const n of [0, 1, 27, 64]) { const all = []; for (let i = 0; i < 40; i++) { const start = performance.now(); board(orders.slice(0, n), receipts.slice(0, n), bills.slice(0, n)); all.push(performance.now() - start); }
     all.sort((a, b) => a - b); result[n] = [all[20], all[37]].map(ms => Number(ms.toFixed(2))); }
   t.diagnostic(`whole board, candidates of 40 lines: [p50, p95] ms ${JSON.stringify(result)}`); assert.ok(result[64][1] < 500);
+});
+
+test('FIX-01 C: options are compared with the very line they belong to', () => {
+  const burger = (id, quantity = 1) => [id, 'burger', quantity, 90000], option = (id, name, parent, quantity = 1, price = 10000) => [id, name, quantity, price, parent];
+  const base = [burger('a'), burger('b'), option('c', 'cheese', 'a'), option('d', 'bacon', 'a')];
+  const result = (now, billed, change = row => row) => { const { relation, unbilledQuantity } = compareItems(order(now), change(bill(billed))); return relation === null ? 'inconclusive' : unbilledQuantity ? `${relation} ${unbilledQuantity}` : relation; };
+  const without = (rows, ...ids) => rows.filter(([id]) => !ids.includes(id));
+  for (const [name, now, billed, expected, change] of [
+    ['unchanged', base, base, 'same'],
+    ['bacon moved to the other burger, a new line', [...without(base, 'd'), option('d2', 'bacon', 'b')], base, 'inconclusive'],
+    ['bacon moved, the same line', [...without(base, 'd'), option('d', 'bacon', 'b')], base, 'changed'],
+    ['0 option moved', [...base.slice(0, 3), option('d', 'no ice', 'b', 1, 0)], [...base.slice(0, 3), option('d', 'no ice', 'a', 1, 0)], 'changed'],
+    ['0 option added', [...base, option('e', 'no ice', 'b', 1, 0)], base, 'unbilled_free 1'],
+    ['option added', [...base, option('e', 'egg', 'b')], base, 'unbilled 1'],
+    ['option replaced for the same money', [...without(base, 'd'), option('e', 'egg', 'a')], base, 'changed'],
+    ['option raised', [...without(base, 'd'), option('d', 'bacon', 'a', 2)], base, 'unbilled 1'],
+    ['option lowered', base, [...without(base, 'd'), option('d', 'bacon', 'a', 2)], 'changed'],
+    ['option removed', without(base, 'd'), base, 'changed'],
+    ['only the parent replaced', [['n', 'pizza', 1, 90000], burger('b'), option('c', 'cheese', 'n'), option('d', 'bacon', 'n')], base, 'inconclusive'],
+    ['orphan option', [...without(base, 'd'), option('d', 'bacon', 'gone')], base, 'inconclusive'],
+    ['options crossed between equal burgers', [burger('a'), burger('b'), option('c', 'cheese', 'b'), option('d', 'cheese', 'a')], [burger('a'), burger('b'), option('c', 'cheese', 'a'), option('d', 'cheese', 'b')], 'inconclusive'],
+    // Printed as one line: real bills (56 of 56) give such a line as many options as items.
+    ['equal burgers printed as one', [burger('a', 4), burger('b', 6), option('c', 'cheese', 'a', 4), option('d', 'cheese', 'b', 6)], [burger('a', 10), option('c', 'cheese', 'a', 10)], 'same'],
+    ['no options, printed as one', [burger('a', 4), burger('b', 6)], [burger('a', 10)], 'same'],
+    ['different burgers printed as one', [burger('a'), burger('b'), option('c', 'cheese', 'a'), option('d', 'bacon', 'b')], [burger('a', 2), option('c', 'cheese', 'a'), option('d', 'bacon', 'a')], 'inconclusive'],
+    ['the same, and one more option', [burger('a'), burger('b'), option('c', 'cheese', 'a'), option('d', 'bacon', 'b'), option('e', 'egg', 'b')], [burger('a', 2), option('c', 'cheese', 'a'), option('d', 'bacon', 'a')], 'unbilled 1'],
+    ['one order line on two bill lines', [burger('a', 5), option('c', 'cheese', 'a', 5)], [burger('a', 2), option('c', 'cheese', 'a', 2), burger('z', 3), option('y', 'cheese', 'z', 3)], 'same',
+      row => { row.lines[2].orderDetailId = 'a'; row.lines[3].orderDetailId = 'c'; return row; }],
+    ['bill option without a parent', base, base, 'inconclusive', row => { row.lines[3].parentLineId = null; return row; }],
+    ['bill line ID twice', base, base, 'inconclusive', row => { row.lines[1].lineId = row.lines[0].lineId; return row; }],
+    ['parent excluded', base, base, 'inconclusive', row => { row.lines[0].excluded = true; row.itemCount--; return row; }],
+    ['option excluded, still ordered', base, base, 'inconclusive', row => { row.lines[3].excluded = true; row.itemCount--; return row; }],
+    ['option excluded, still ordered, bill total follows', base, base, 'unbilled 1', row => { row.lines[3].excluded = true; row.itemCount--; row.itemAmount -= 10000; return row; }],
+    ['option canceled, still ordered, bill total follows', base, base, 'unbilled 1', row => { row.lines[3].canceled = true; row.itemAmount -= 10000; return row; }],
+  ]) {
+    const got = result(now, billed, change);
+    assert.equal(got, expected, name);
+    // On the board: only "same" is a finished payment.
+    const row = (change ?? (x => x))(bill(billed));
+    for (const status of [1, 2, 3]) assert.equal(show([order(now, { status })], [receipt(row, { itemTotal: order(now).totalAmount })], [row]).split(' ')[0], got === 'same' ? 'paid' : 'unknown', `${name} ${status}`);
+  }
+  // Discounted: amounts are not judged, a moved option still is a change.
+  const moved = order([...base.slice(0, 3), option('d', 'bacon', 'b')]), row = bill(base);
+  assert.equal(show([moved], [receipt(row, { itemTotal: null })], [row]), 'unknown paid_changed');
+  assert.equal(show([order(base)], [receipt(row, { itemTotal: null })], [row]), 'paid');
+  assert.equal(show([order(base.slice(0, 3))], [receipt(row, { itemTotal: null })], [row]), 'paid'); // holds less than billed: the existing rule
+});
+
+test('FIX-01 D-1: which paid bills still wait for the next collection', () => {
+  const rows = [['a', 'beer', 1, 50000]], row = bill(rows), pending = (o, r = {}, others = []) => pendingReceiptIds([order(rows, o), ...others], [receipt(row, r)], day).has(1);
+  for (const status of [1, 2, 3, null, 9]) {
+    assert.equal(pending({ status, providerObservedAt: observed }), false, `after ${status}`);
+    for (const providerObservedAt of [at('21:59:59'), issued, null, undefined, 'x']) assert.equal(pending({ status, providerObservedAt }), true, `${status} ${providerObservedAt}`);
+    assert.equal(pending({ status }, { paidAt: null }), true);
+  }
+  const before = { providerObservedAt: at('21:59:59') };
+  for (const ended of [{ status: 4 }, { status: 5 }, { closureReceiptId: 1 }, { closureMergedIntoOrderId: 'x' }, { mergeTargetOrderId: 'x' }, { quarantinedAt: observed }]) assert.equal(pending({ ...before, ...ended }), false, JSON.stringify(ended));
+  assert.equal(pending(before, { paymentStatus: 1 }), false); assert.equal(pending(before, { orderId: 'other' }), false);
+  assert.equal(pending(before, {}, [order(rows, { orderId: 'member', mergeTargetOrderId: 'ORDER' })]), false);
+  // The payment itself is still shown.
+  assert.equal(show([order(rows, before)], [receipt(row)], []), 'paid');
 });

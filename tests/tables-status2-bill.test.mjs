@@ -212,7 +212,7 @@ test('failed, old and out-of-day evidence never certifies the table', () => {
 
 test('reader: only the context version is accepted; a verified version is not read again; failures stay local', async () => {
   const calls = []; let error = null, version = 'v1', extra = {};
-  const row = { line_count: 4, excluded_count: 0, id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
+  const row = { evidence: 'e', line_count: 4, excluded_count: 0, id: 9802, ref_no: '2601008444', payment_status: 1, is_canceled: false, ref_date: at('20:58:28.203'), receive_amount: '0', total_amount: '1640000.00',
     final_amount: '1799000.00', is_modified: false, item_count: '4', other_lines: 0, lines: issuedLines().map(l => ({ item_id: l.itemId, quantity: String(l.quantity), unit_price: l.price, amount: l.amount,
       discount_amount: 0, is_canceled: false, is_excluded: false, order_detail_id: l.orderDetailId, addition_id: l.additionId, line_id: l.lineId, parent_line_id: l.parentLineId, item_name: l.itemName, is_explicit: true })) };
   const { readVerifiedBills } = loadTs('lib/sales/table-bill-evidence-server.ts', { '@/lib/supabase/server': { supabaseServer: { rpc: (name, args) => {
@@ -227,7 +227,7 @@ test('reader: only the context version is accepted; a verified version is not re
   for (const other of ['v2', null, '']) { version = other; assert.deepEqual(await read('v1'), []); }
   version = 'v1'; extra = { lines: null }; assert.deepEqual(await read('v1'), []); extra = {};
   assert.equal(calls.length, 4);
-  const known = { ...bill(), freeOrderLines: [] };
+  const known = { ...bill(), evidence: 'e', freeOrderLines: [] };
   assert.deepEqual(await read('v1'), [known]); assert.deepEqual(await read('v1'), [known]); assert.deepEqual(calls.slice(4), [[9802]]);
   const original = console.error, logs = []; console.error = (...args) => logs.push(args);
   try {
@@ -238,5 +238,7 @@ test('reader: only the context version is accepted; a verified version is not re
   error = null; assert.deepEqual(await read('v2'), [known]);
   // Lines the version does not cover: the bill is not the POS bill alone.
   version = 'v3'; extra = { other_lines: 1 }; assert.equal(compareOrderBill(order(), (await read('v3'))[0]), null);
-  version = 'v4'; extra = { other_lines: undefined }; assert.equal(compareOrderBill(order(), (await read('v4'))[0]), null);
+  // With the mark of a correction that always comes with them, it is a corrected bill; without it, a contradiction.
+  assert.equal((await read('v3'))[0].modified, null); version = 'v5'; extra = { other_lines: 1, is_modified: true }; assert.equal((await read('v5'))[0].modified, true);
+  version = 'v4'; extra = { other_lines: undefined }; assert.deepEqual(await read('v4'), []);
 });

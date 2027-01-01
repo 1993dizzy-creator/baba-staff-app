@@ -4,11 +4,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { cleaningServiceFixture, CONTEXT_TOTALS } from './helpers/tables-cleaning-service-fixture.mjs';
-import { addOrder, tableId, CHAIN, NEWEST } from './helpers/tables-cleaning-fixture.mjs';
+import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
+import { startPushCluster } from './helpers/push-native-pg.mjs';
+import { cleaningServiceFixture, CONTEXT_TOTALS, SAVE_EVIDENCE, BILL_COLUMNS } from './helpers/tables-cleaning-service-fixture.mjs';
+import { addOrder, tableId, scope, branch, CHAIN, NEWEST } from './helpers/tables-cleaning-fixture.mjs';
 import { autoContext } from './helpers/tables-auto-normal-fixture.mjs';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
 import * as autoNormal from '../lib/sales/table-auto-normal.ts';
+import { BABA_TABLES } from '../lib/sales/baba-table-catalog.ts';
 
 /** The official migration files themselves: v1 (FIX-02, applied) and v2 (BABA-TABLE-ACCURACY-01). */
 const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
@@ -19,13 +24,11 @@ const POS_RAW = `create function pos_raw_fixture() returns trigger language plpg
   if new.source='cukcuk' then new.raw_json=coalesce(new.raw_json,'{}')||jsonb_build_object('RefDetailId','ref-'||new.id,'Quantity',new.quantity,'UnitPrice',new.unit_price,'Amount',new.amount); end if;
   return new; end $$; create trigger pos_raw_fixture before insert or update on pos_sales_receipt_lines for each row execute function pos_raw_fixture();`;
 
-async function setup({ migrated = true, totals = true, v3 = migrated } = {}) {
+async function setup({ migrated = true, totals = true, v3 = migrated, save = v3 && totals, ...options } = {}) {
   const names = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
   const saved = names.map(name => process.env[name]);
-  const f = await cleaningServiceFixture({ auto: true, totals, chain: CHAIN, after: NEWEST }), db = f.db, state = { fail: false, before: null, after: null, reads: 0, calls: [], answer: null };
-  await db.exec(`alter table pos_sales_receipts add column if not exists receive_amount numeric, add column if not exists is_modified boolean;
-   alter table pos_sales_receipt_lines add column if not exists item_id text, add column if not exists unit_price numeric, add column if not exists amount numeric,
-    add column if not exists discount_amount numeric, add column if not exists raw_json jsonb, add column if not exists is_excluded boolean not null default false;
+  const f = await cleaningServiceFixture({ auto: true, totals, save: false, chain: CHAIN, after: NEWEST, ...options }), db = f.db, state = { fail: false, before: null, after: null, reads: 0, calls: [], answer: null };
+  await db.exec(`${BILL_COLUMNS}
    update pos_sales_receipts set receive_amount=0,is_modified=false,raw_json=raw_json||'{"TotalItem":1,"TotalItemAmount":100000,"DiscountAmount":0,"PromotionAmount":0,"PromotionItemsAmount":0}' where id=100;
    ${POS_RAW}
    insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,item_id,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json)
@@ -35,6 +38,7 @@ async function setup({ migrated = true, totals = true, v3 = migrated } = {}) {
   await db.exec(BILL_EVIDENCE_V1);
   if (migrated) await db.exec(BILL_EVIDENCE);
   if (v3) await db.exec(BILL_EVIDENCE_V3);
+  if (save) await db.exec(SAVE_EVIDENCE);
   const rpc = f.adapter.rpc, run = async name => { const change = state[name]; state[name] = null; if (change) await db.exec(change); };
   // state.before / state.after: a change committed just before / after the bill is read.
   // state.answer: what the server receives instead of a context's totals; the database itself is unchanged.
@@ -64,13 +68,22 @@ async function setup({ migrated = true, totals = true, v3 = migrated } = {}) {
 const quiet = async run => { const original = console.error; console.error = () => {}; try { return await run(); } finally { console.error = original; } };
 /** The DB offers its key, yet nothing in the app may use it. */
 async function blocked(f, reason) {
+  const refusal = (await f.service.readCleaningState()).guarded ? /CLEANING_STALE/ : /CLEANING_UNAVAILABLE/;
   const key = await f.key(); assert.ok(key?.evidenceKey, 'the database alone would allow it');
   const events = await f.count('cleaning_events'), seen = await f.count('payment_observations');
   const tile = await f.tile(); assert.equal(tile.state, 'unknown'); assert.equal(tile.orders.find(o => o.id === 'paid-order').bill.reason, reason);
   const detail = await f.getDetail(); assert.equal(detail.cleaning.enabled, false); assert.equal(detail.cleaning.token, undefined);
-  await assert.rejects(() => f.confirm(key, 99), /CLEANING_STALE/);
+  await assert.rejects(() => f.confirm(key, 99), refusal);
   await f.worker.observeVerifiedPayments();
   assert.deepEqual([await f.count('cleaning_events'), await f.count('payment_observations')], [events, seen]);
+}
+
+/** New app, database without 20270101104153: a proven payment is shown, but nothing is saved, and v1 is not used instead. */
+async function unguarded(f) {
+  assert.equal((await f.tile()).state, 'paid'); const detail = await f.getDetail(), key = await f.key(); assert.deepEqual([detail.cleaning.enabled, detail.cleaning.reason], [false, 'storage_not_approved']);
+  const rows = async () => [await f.count('cleaning_events'), await f.count('payment_observations')], before = await rows(); f.state.calls.length = 0;
+  await assert.rejects(() => f.confirm(key, 98), /CLEANING_UNAVAILABLE/); await f.worker.observeVerifiedPayments();
+  assert.deepEqual(await rows(), before); assert.deepEqual(f.state.calls.filter(name => /confirm|observe/.test(name)), []);
 }
 
 test('read failure blocks paid, cleaning and the timer; recovery restores all; a changed bill blocks again', async t => {
@@ -93,6 +106,7 @@ test('read failure blocks paid, cleaning and the timer; recovery restores all; a
       await f.db.exec('update pos_open_orders_private.order_lines set quantity=2,amount=200000; update pos_open_orders_private.orders set total_amount=200000');
       await blocked(f, 'paid_remaining');
       await f.db.exec('update pos_open_orders_private.order_lines set quantity=1,amount=100000; update pos_open_orders_private.orders set total_amount=100000');
+      assert.equal((await f.tile()).state, 'paid'); // not idle: the changed order ended that timer
     });
     await t.test('changed bill, unread: the earlier copy is not reused', async () => {
       await f.db.exec("update pos_sales_receipt_lines set raw_json=raw_json||'{\"Note\":\"x\"}'");
@@ -127,11 +141,12 @@ test('v2 migration: read only, service role only, the same lines as the version,
   const f = await setup({ migrated: false });
   try {
     await quiet(() => blocked(f, 'paid_unverified')); // the new app with v1 only: unknown, and v1 is not used instead
-    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v2','tables_bill_evidence_v2','bill_evidence_v3','tables_bill_evidence_v3') order by 1")).rows;
+    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v2','tables_bill_evidence_v2','bill_evidence_v3','tables_bill_evidence_v3','bill_evidence_version_v1') order by 1")).rows;
     const before = await others();
     await f.db.exec(BILL_EVIDENCE); assert.deepEqual(await others(), before);
     await quiet(() => blocked(f, 'paid_unverified')); // the new app with v2 only
     await f.db.exec(BILL_EVIDENCE_V3); assert.deepEqual(await others(), before);
+    await unguarded(f); await f.db.exec(SAVE_EVIDENCE);
     assert.equal((await f.tile()).state, 'paid');
     for (const row of (await f.db.query("select p.provolatile v,p.proconfig::text c,has_function_privilege('service_role',p.oid,'execute') s,has_function_privilege('authenticated',p.oid,'execute') u,has_function_privilege('anon',p.oid,'execute') n from pg_proc p where proname in ('bill_evidence_v2','tables_bill_evidence_v2')")).rows)
       assert.deepEqual([row.v, row.s, row.u, row.n, /search_path/.test(row.c)], ['s', true, false, false, true]);
@@ -194,6 +209,8 @@ test('a bill changed between the context and its detail read is no evidence; oth
 });
 
 // --- BABA-TABLE-ACCURACY-01. Synthetic facts only.
+/** What every collection does besides its change: the order rows are written again. */
+const COLLECTED = '; update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()';
 const setOrder = (f, quantity) => f.db.exec(`update pos_open_orders_private.order_lines set quantity=${quantity},amount=${quantity * 100000} where order_id='paid-order' and detail_id='line';
   update pos_open_orders_private.orders set total_amount=${quantity * 100000} where order_id='paid-order'`);
 const addItem = f => f.db.query(`insert into pos_open_orders_private.order_lines(scope,business_date,order_id,detail_id,item_name,quantity,price,amount,is_option,is_orphan_option,is_canceled)
@@ -204,6 +221,7 @@ const reissue = f => f.db.exec(`insert into pos_sales_receipt_lines(id,receipt_i
   values(2,100,'cukcuk','Synthetic menu',2,100000,200000,200000,0,false,true,'{"OrderDetailID":"line"}')`);
 const mark = excluded => `update pos_sales_receipt_lines set is_excluded=${excluded} where id=2`;
 const billVersion = async f => (await f.db.query('select table_operations_private.receipt_version_v1(100) v')).rows[0].v;
+const ageLast = (f, seconds) => f.db.exec(`update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-interval '${seconds} seconds' where id=(select max(id) from table_operations_private.payment_observations)`);
 const age = (f, seconds) => f.db.exec(`update table_operations_private.payment_observations set first_verified_at=clock_timestamp()-interval '${seconds} seconds'`);
 
 test('reissued bill: its excluded line is listed with its mark, versioned, and no longer blocks the proof', async t => {
@@ -399,8 +417,8 @@ test('context totals: read only, v1 plus one field, service role only; absent, n
     for (const [name, args] of [['auto', [f.activation]], ['cleaning', []]]) {
       const call = async v => (await f.db.query(`select public.tables_${name}_context_${v}((select scope from s),(select d from s)${args.length ? ',$1' : ''}) r`.replace('select public', "with s as (select $SCOPE$ scope,$DAY$ d) select public")
         .replace('$SCOPE$', `'${(await f.service.readCleaningState()).scope}'::text`).replace('$DAY$', `'${f.day}'::date`), args)).rows[0].r;
-      const { billTotals, serverNow: a, ...v2 } = await call('v2'), { serverNow: b, ...v1 } = await call('v1');
-      assert.equal(typeof a, typeof b); assert.deepEqual(v2, v1); assert.deepEqual(billTotals, { 100: { itemTotal: '100000', discounts: ['0', '0', '0'] } });
+      const { billTotals, saveContract, serverNow: a, ...v2 } = await call('v2'), { serverNow: b, ...v1 } = await call('v1');
+      assert.equal(typeof a, typeof b); assert.deepEqual(v2, v1); assert.equal(saveContract, undefined); assert.deepEqual(billTotals, { 100: { itemTotal: '100000', discounts: ['0', '0', '0'] } });
     }
     await f.db.exec('reset role');
     // A correction made in the app changes total_amount, not the POS fact.
@@ -419,7 +437,7 @@ for (const status of [1, 3, 2]) test(`ACCURACY-02, Status ${status}: another ite
     await openStatus(f, status); assert.equal((await f.tile()).state, 'paid');
     await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
     await t.test('swapped, with a live and with an expired observation', async () => {
-      await f.db.exec(swapped); await blocked(f, 'paid_changed'); await age(f, 15 * 60 + 1); await blocked(f, 'paid_changed');
+      await f.db.exec(swapped + COLLECTED); await blocked(f, 'paid_changed'); await age(f, 15 * 60 + 1); await blocked(f, 'paid_changed');
     });
     await t.test('a new server, and one whose bill read fails', async () => {
       const see = async instance => (await instance.readCleaningState()).overview.tables.find(x => x.id === tableId).orders[0].bill.reason;
@@ -427,7 +445,9 @@ for (const status of [1, 3, 2]) test(`ACCURACY-02, Status ${status}: another ite
       f.state.fail = true; assert.equal(await quiet(() => see(f.newInstance())), 'paid_unverified'); f.state.fail = false;
     });
     await t.test('the cause gone: the next ordinary read alone recovers it', async () => {
-      await f.db.exec(settled); assert.equal((await f.tile()).state, 'idle'); // its own expired 15 minutes
+      await f.db.exec(settled + COLLECTED); assert.equal((await f.tile()).state, 'paid'); // the expired timer ended with the change
+      await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 2);
+      await ageLast(f, 15 * 60 - 1); assert.equal((await f.tile()).state, 'paid'); await ageLast(f, 15 * 60); assert.equal((await f.tile()).state, 'idle');
     });
     await t.test('a free item added: held without an amount', async () => {
       await f.db.exec("insert into pos_open_orders_private.order_lines(scope,business_date,order_id,detail_id,item_name,quantity,price,amount,is_option,is_orphan_option,is_canceled) select scope,business_date,order_id,'gift','Gift',2,0,0,false,false,false from pos_open_orders_private.orders where order_id='paid-order'");
@@ -438,9 +458,9 @@ for (const status of [1, 3, 2]) test(`ACCURACY-02, Status ${status}: another ite
       await age(f, 60); const token = (await f.getDetail()).cleaning.token; assert.ok(token);
       // As a collection commits it: new order rows of a new run, and a new success time.
       f.setBeforeWrite(db => db.exec(`${swapped}; update pos_open_orders_private.orders set run_id=gen_random_uuid(),observed_at=clock_timestamp() where order_id='paid-order'; update pos_open_orders_private.sync_state set last_success_at=clock_timestamp(),last_attempt_at=clock_timestamp(),last_success_run_id=gen_random_uuid()`));
-      const saved = await f.confirm(token, 51).then(() => 'saved', error => error.message); f.setBeforeWrite(null);
-      t.diagnostic(`write during that collection: ${saved}`);
-      await blocked(f, 'paid_changed'); // whatever the write did, the table is not idle and nothing more is saved
+      const events = await f.count('cleaning_events');
+      await assert.rejects(() => f.confirm(token, 51), /CLEANING_STALE/); f.setBeforeWrite(null);
+      assert.equal(await f.count('cleaning_events'), events); await blocked(f, 'paid_changed');
     });
   } finally { await f.close(); }
 });
@@ -492,4 +512,175 @@ test('ACCURACY-02: a line of another source is outside the version, yet a rememb
     await f.db.exec("delete from pos_sales_receipt_lines where id=3; update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()");
     assert.equal((await f.tile()).state, 'paid');
   } finally { await f.close(); }
+});
+
+const POS_LINE = 'insert into pos_sales_receipt_lines(id,receipt_id,source,item_id,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json)';
+const posLine = (detailId, quantity = 1, price = 100000, more = {}) => ({ detailId, parentDetailId: null, additionId: null, itemId: detailId, itemName: detailId, unitName: null, quantity, price, amount: quantity * price, lineStatus: 1, isOption: false, isOrphanOption: false, isCanceled: false, ...more });
+const BASE = [posLine('beer')];
+
+// FIX-01 on a real, disposable PostgreSQL: the app's own service and observer on their own connection, a second writer,
+// and the collector's own claim/commit functions. Synthetic data only.
+test('native PostgreSQL: saves, timers and the collector with tables_save_evidence', { timeout: 110000 }, async t => {
+  let cluster, f;
+  try { cluster = await startPushCluster('table-save-evidence', { bare: true }); }
+  catch (error) { if (/Install the pinned/.test(error.message)) return t.skip('local PostgreSQL binaries not installed'); throw error; }
+  const log = console.error;
+  try {
+    const admin = cluster.admin, db = { exec: text => admin.query(text), query: (text, values) => admin.query(text, values), close() {} };
+    await admin.query('create role postgres superuser'); // the production owner; this cluster is thrown away
+    f = await setup({ db, save: false }); const { day, activation } = f, one = async (text, values) => (await admin.query(text, values)).rows[0];
+    const functions = async () => (await admin.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' order by 1")).rows;
+    const before = await functions(); await admin.query(SAVE_EVIDENCE); const after = new Map((await functions()).map(row => [row.f, row]));
+    const pool = await Promise.all(Array.from({ length: 6 }, () => cluster.connect())); for (const client of pool) await client.query('reset role');
+    const [app, writer, ...others] = pool, hook = { save: null, fail: false, results: [] };
+    // hook.save runs between the app's last read and its write; what it returns runs while that write is under way.
+    f.adapter.rpc = (name, args) => ({ abortSignal: async () => {
+      if (name === 'tables_bill_evidence_v3' && hook.fail) return { data: null, error: { code: '57014' } };
+      const fields = Object.keys(args), values = Object.values(args).map(v => v && typeof v === 'object' && !(Array.isArray(v) && name.startsWith('tables_bill')) ? JSON.stringify(v) : v);
+      let release; if (/confirm|observe/.test(name) && hook.save) { const run = hook.save; hook.save = null; release = await run(); }
+      try { const call = app.query(`select public.${name}(${fields.map((k, i) => `${k} => $${i + 1}`).join(',')}) r`, values); call.catch(() => {});
+        if (release) await release();
+        const data = (await call).rows[0].r; hook.results.push([name, data]); return { data, error: null }; }
+      catch (error) { hook.results.push([name, error.code]); return { data: null, error: { code: error.code, message: error.message } }; }
+    } });
+    const observe = async () => { hook.results.length = 0; await quiet(() => f.worker.observeVerifiedPayments()); return hook.results.find(([name]) => name.includes('observe'))?.[1]; };
+    const other = BABA_TABLES[4], tile = async (id = tableId, service = f.service) => (await service.readCleaningState()).overview.tables.find(x => x.id === id).state;
+    const rows = async () => [await f.count('cleaning_events'), await f.count('payment_observations')], ended = async () => [await f.count('invalidations'), await f.count('auto_invalidations')];
+    const confirm = key => f.service.confirmTableCleaning(tableId, 1, { requestId: randomUUID(), businessDate: day, receiptId: key.receiptId, evidenceKey: key.evidenceKey });
+    const token = async () => (await f.getDetail()).cleaning.token;
+    const active = seconds => admin.query('update table_operations_private.payment_observations o set first_verified_at=clock_timestamp()-make_interval(secs=>$1) where not exists(select 1 from table_operations_private.auto_invalidations i where i.event_id=o.id)', [seconds]);
+    const started = (await one("select clock_timestamp()-interval '30 minutes' t")).t;
+    /** One whole collection through the collector's own functions. Nothing else writes orders here. */
+    const commit = async (client, lines, { status = 3, extra = [] } = {}) => {
+      await client.query("update pos_open_orders_private.runs set started_at=clock_timestamp()-interval '10 minutes'; update pos_open_orders_private.sync_state set last_attempt_at=clock_timestamp()-interval '10 minutes',last_success_at=clock_timestamp()-interval '10 minutes'");
+      const run = randomUUID(), owner = randomUUID(), claim = (await client.query('select public.pos_open_orders_claim($1,$2,$3,$4,$5) r', [run, owner, scope, branch, day])).rows[0].r; assert.equal(claim.status, 'collecting', JSON.stringify(claim));
+      const order = (orderId, tableName, items, state) => ({ orderId, orderNo: '1', status: state, statusClass: state === 4 ? 'paid_candidate' : 'unknown', orderDate: started, businessDate: day, totalAmount: (items ?? BASE).reduce((sum, l) => sum + l.amount, 0), tableName, lines: items });
+      const orders = [order('paid-order', 'BAR4', lines, status), order('other-order', other.MapObjectName, BASE, 3), ...extra];
+      const result = (await client.query('select public.pos_open_orders_commit($1,$2,$3,$4) r', [run, owner, JSON.stringify({ mode: 'full', businessDate: day, selectedCount: orders.length, enumeratedCount: orders.length, total: orders.length, quarantinedCount: 0 }), JSON.stringify(orders)])).rows[0].r;
+      assert.equal(result.status, 'committed', JSON.stringify(result));
+    };
+    const collect = (lines = BASE, options) => commit(admin, lines, options);
+    /** Two paid tables whose orders the POS still lists: both are decided by their bills. */
+    const reset = async () => {
+      await admin.query(`delete from table_operations_private.auto_invalidations; delete from table_operations_private.invalidations; delete from table_operations_private.payment_observations; delete from table_operations_private.cleaning_events;
+        delete from pos_sales_receipt_lines; delete from pos_sales_receipts;
+        insert into pos_sales_receipts(id,source,branch_id,business_date,payment_status,is_canceled,total_amount,final_amount,receive_amount,is_modified,ref_date,ref_no,raw_json)
+         select n,'cukcuk','${branch}','${day}',3,false,100000,100000,0,false,clock_timestamp()-interval '1 minute',n::text,jsonb_build_object('OrderId',case n when 100 then 'paid-order' else 'other-order' end,'TableName',case n when 100 then 'BAR4' else '${other.MapObjectName}' end,'TotalItem',1,'TotalItemAmount',100000,'DiscountAmount',0,'PromotionAmount',0,'PromotionItemsAmount',0) from generate_series(100,101) n;
+        ${POS_LINE} select n-99,n,'cukcuk','beer','beer',1,100000,100000,100000,0,false,'{"OrderDetailID":"beer"}' from generate_series(100,101) n`);
+      await collect(); assert.deepEqual([await tile(), await tile(other.MapObjectID)], ['paid', 'paid']);
+    };
+    const extra = source => `${POS_LINE} values(900,100,${source},null,'Extra',1,1,1,1,0,false,'{}')`, manual = extra("'manual'");
+    const changes = { 'other source: inserted': [manual], 'other source: changed': ['update pos_sales_receipt_lines set quantity=2 where id=900', manual], 'other source: deleted': ['delete from pos_sales_receipt_lines where id=900', manual], 'no source: inserted': [extra('null')],
+      'POS line: inserted': [extra("'cukcuk'")], 'POS line: changed': ['update pos_sales_receipt_lines set quantity=2 where id=1'], 'POS line: deleted': ['delete from pos_sales_receipt_lines where id=1'],
+      'bill canceled': ['update pos_sales_receipts set payment_status=5,is_canceled=true where id=100'], 'bill issued again': [`update pos_sales_receipt_lines set is_excluded=true where id=1; ${extra("'cukcuk'")}`],
+      'item ordered, by a collection': [client => commit(client, [...BASE, posLine('wine')])], 'item replaced, by a collection': [client => commit(client, [posLine('wine')])] };
+    const waiting = async client => { for (let i = 0; i < 400; i++) { if ((await admin.query("select 1 from pg_stat_activity where pid=$1 and wait_event_type='Lock'", [client.processID])).rows.length) return true; await delay(3); } return false; };
+    const apply = (client, change) => typeof change === 'function' ? change(client) : client.query(change);
+    const between = change => async () => { await apply(admin, change); };
+    /** The change began first and is still open when the save asks for its locks. */
+    const during = (change, end = 'commit') => async () => { await writer.query('begin'); await apply(writer, change); return async () => { const waited = await waiting(app); await writer.query(end); assert.ok(waited, 'the save never waited for the writer'); }; };
+
+    await t.test('migration: only the two context wrappers changed; service role only; never twice', async () => {
+      assert.deepEqual(before.filter(row => after.get(row.f).h !== row.h || after.get(row.f).a !== row.a).map(row => row.f.replace(/\(.*/, '')), ['tables_auto_context_v2', 'tables_cleaning_context_v2']);
+      const added = [...after.keys()].filter(name => !before.some(row => row.f === name)); assert.equal(added.length, 10);
+      for (const name of [...added, 'table_operations_private.bill_evidence_version_v1(bigint)']) for (const role of ['service_role', 'authenticated', 'anon'])
+        assert.equal((await one('select has_function_privilege($1,$2,$3) ok', [role, name, 'EXECUTE'])).ok, role === 'service_role' && /confirm_v2|payments_v2/.test(name), `${role} ${name}`);
+      await assert.rejects(admin.query(SAVE_EVIDENCE), /source_mismatch/); await admin.query('rollback');
+    });
+
+    for (const [name, [change, first]] of Object.entries(changes)) await t.test(`${name}: no row when it lands between read and save, nor when the save waits for it`, async () => {
+      const start = async () => { await reset(); if (first) await admin.query(`${first}; update pos_sales_receipts set is_modified=true where id=100`); assert.equal(await tile(), 'paid'); };
+      for (const timing of [between, during]) {
+        await start(); const key = await token(); assert.ok(key); hook.save = timing(change);
+        await assert.rejects(() => confirm(key), /CLEANING_STALE/); assert.equal(hook.save, null); assert.deepEqual(await rows(), [0, 0]);
+        await start(); hook.save = timing(change); const answer = await observe(); assert.equal(hook.save, null);
+        // Only the changed table is left out; a POS change refuses the whole outdated snapshot, as before.
+        if (/source/.test(name)) { assert.deepEqual(answer, { saved: 1, enabled: true, skipped: 1 }); assert.equal((await one('select table_id from table_operations_private.payment_observations')).table_id, other.MapObjectID); assert.deepEqual(await rows(), [0, 1]); }
+        else { assert.ok(['PT409', '55P03'].includes(answer), JSON.stringify(answer)); assert.deepEqual(await rows(), [0, 0]); }
+      }
+      await start(); hook.save = during(change, 'rollback'); assert.equal((await confirm(await token())).saved, true); assert.deepEqual(await rows(), [1, 0]); // taken back: saved
+    });
+
+    await t.test('the save first, the change waits: it then ends the saved cleaning and timer of that table only', async () => {
+      await reset(); const answer = await observe(); assert.deepEqual([answer.saved, answer.skipped], [2, 0]); await active(16 * 60); assert.equal(await tile(), 'idle');
+      const view = await f.service.readCleaningState(), key = view.context.keys[tableId]; await writer.query('begin');
+      await writer.query('select public.tables_cleaning_confirm_v2($1,$2,$3,1,$4,100,$5,$6,$7,$8)', [scope, day, tableId, randomUUID(), key.evidenceKey, JSON.stringify(view.context.snapshot), JSON.stringify(view.context.receipts), view.evidence.get(100)]);
+      const change = others[0].query(`update pos_sales_receipts set is_modified=true where id=100; ${manual}`), waited = await waiting(others[0]); await writer.query('commit'); await change; assert.ok(waited);
+      assert.deepEqual(await ended(), [1, 1]); assert.deepEqual([await tile(), await tile(other.MapObjectID)], ['paid', 'idle']);
+    });
+
+    await t.test('direct calls with an old key, old snapshot, missing or foreign evidence, or another day save nothing', async () => {
+      await reset(); const view = await f.service.readCleaningState(), key = view.context.keys[tableId], good = view.evidence.get(100);
+      const call = (change = {}) => { const a = { day, key: key.evidenceKey, snapshot: view.context.snapshot, receipts: view.context.receipts, evidence: good, ...change };
+        return admin.query('select public.tables_cleaning_confirm_v2($1,$2,$3,1,$4,100,$5,$6,$7,$8)', [scope, a.day, tableId, randomUUID(), a.key, JSON.stringify(a.snapshot), JSON.stringify(a.receipts), a.evidence]); };
+      const yesterday = (await one('select ($1::date-1)::text d', [day])).d;
+      for (const change of [{ evidence: null }, { evidence: 'x' }, { evidence: view.evidence.get(101) }, { key: 'f'.repeat(32) }, { snapshot: {} }, { receipts: [] }, { day: yesterday }]) await assert.rejects(call(change), error => error.code === 'PT409', JSON.stringify(change));
+      const batch = (evidence, id = 100) => admin.query('select public.tables_observe_payments_v2($1,$2,$3,$4,$5,$6) r', [scope, day, activation, JSON.stringify([{ tableId, receiptId: id, autoKey: key.autoKey, evidence }]), JSON.stringify(view.context.snapshot), JSON.stringify(view.context.receipts)]);
+      for (const evidence of [null, 'x']) assert.equal((await batch(evidence)).rows[0].r.skipped, 1);
+      for (const [evidence, id] of [[undefined, 100], [1, 100], [good, '100']]) await assert.rejects(batch(evidence, id), error => error.code === '22023');
+      await collect(); await assert.rejects(call(), error => error.code === 'PT409'); await assert.rejects(batch(good), error => error.code === 'PT409'); assert.deepEqual(await rows(), [0, 0]); // after the next collection
+    });
+
+    await t.test('double clicks and repeated observers: one row each', async () => {
+      await reset(); const view = await f.service.readCleaningState(), key = view.context.keys[tableId], request = randomUUID();
+      const clicks = await Promise.all(others.map((client, i) => client.query('select public.tables_cleaning_confirm_v2($1,$2,$3,1,$4,100,$5,$6,$7,$8) r', [scope, day, tableId, i ? request : randomUUID(), key.evidenceKey, JSON.stringify(view.context.snapshot), JSON.stringify(view.context.receipts), view.evidence.get(100)]).then(r => r.rows[0].r.eventId, error => error.code)));
+      assert.equal(await f.count('cleaning_events'), 1, String(clicks)); assert.equal(new Set(clicks).size, 1, String(clicks));
+      assert.equal((await observe()).saved, 2); assert.equal(await observe(), undefined); assert.equal(await f.count('payment_observations'), 2);
+    });
+
+    await t.test('D-1: listed before its bill: shown as paid, not saved until the next collection', async () => {
+      await reset(); await admin.query("update pos_sales_receipts set ref_date=(select max(observed_at) from pos_open_orders_private.orders) where id=100"); // the same moment
+      const { cleaning } = await f.getDetail(); assert.deepEqual([await tile(), cleaning.enabled, cleaning.reason, cleaning.token], ['paid', false, 'ending_pending', undefined]);
+      const view = await f.service.readCleaningState(), key = view.context.keys[tableId]; await assert.rejects(() => confirm(key), /CLEANING_STALE/);
+      const { v } = await one('select table_operations_private.bill_evidence_version_v1(100) v');
+      await assert.rejects(admin.query('select public.tables_cleaning_confirm_v2($1,$2,$3,1,$4,100,$5,$6,$7,$8)', [scope, day, tableId, randomUUID(), key.evidenceKey, JSON.stringify(view.context.snapshot), JSON.stringify(view.context.receipts), v]), error => error.code === 'PT409');
+      assert.equal((await observe()).saved, 1); assert.deepEqual(await rows(), [0, 1]); // the other table only
+      await collect([posLine('wine')]); assert.equal(await tile(), 'unknown'); await observe(); assert.deepEqual(await rows(), [0, 1]); // swapped while the bill was printed
+      await collect(); assert.equal((await f.getDetail()).cleaning.enabled, true); assert.equal((await observe()).saved, 1);
+      await reset(); await collect(null, { status: 4 }); await admin.query('update pos_sales_receipts set ref_date=clock_timestamp() where id=100'); assert.equal((await f.getDetail()).cleaning.enabled, true); // ended in the POS
+    });
+
+    await t.test('D-2: a changed order ends its timer and cleaning for good; a gap or an unchanged collection does not', async () => {
+      await reset(); await observe(); assert.equal((await confirm(await token())).saved, true); await active(16 * 60);
+      const both = async () => [await tile(), await tile(other.MapObjectID)]; assert.deepEqual(await both(), ['idle', 'idle']);
+      await collect(); await collect([posLine('beer', 1, 100000, { lineStatus: 3 })]); assert.deepEqual([await both(), await ended()], [['idle', 'idle'], [0, 0]]);
+      // A failed bill read, then a collection without lines: unknown, no write, and afterwards the same timer.
+      const written = await rows(); hook.fail = true; await collect(); assert.equal(await quiet(() => tile(tableId, f.newInstance())), 'unknown'); hook.fail = false; assert.deepEqual([await both(), await ended(), await rows()], [['idle', 'idle'], [0, 0], written]);
+      await collect(null); assert.equal(await tile(), 'unknown'); await collect(); assert.deepEqual([await both(), await ended(), await rows()], [['idle', 'idle'], [0, 0], written]);
+      for (const [name, lines] of Object.entries({ added: [...BASE, posLine('wine')], replaced: [posLine('wine')], free: [...BASE, posLine('gift', 1, 0)], cheaper: [posLine('beer', 1, 50000)] })) {
+        const was = await ended(); await collect(lines); assert.equal(await tile(), 'unknown', name); assert.equal((await ended())[1], was[1] + 1, name);
+        await observe(); await collect(); assert.deepEqual(await both(), ['paid', 'idle'], name); // changed back: a new wait
+        assert.equal((await observe()).saved, 1, name);
+        for (const [seconds, expected] of [[14 * 60 + 58, 'paid'], [15 * 60, 'idle']]) { await active(seconds); assert.equal(await tile(), expected, `${name} ${seconds}`); }
+        assert.equal(await tile(tableId, f.newInstance()), 'idle'); await active(16 * 60);
+      }
+      assert.equal((await ended())[0], 1);
+    });
+
+    await t.test('D-2: another active bill of the same order under another table ends the timer, also once it is gone', async () => {
+      await reset(); await observe(); await active(16 * 60); assert.equal(await tile(), 'idle');
+      await admin.query(`insert into pos_sales_receipts select (jsonb_populate_record(r,jsonb_build_object('id',102,'ref_no','102','raw_json',r.raw_json||'{"TableName":"17"}'))).* from pos_sales_receipts r where id=100`);
+      assert.equal(await tile(), 'unknown'); await admin.query('delete from pos_sales_receipts where id=102'); assert.deepEqual([await tile(), await tile(other.MapObjectID)], ['paid', 'idle']);
+    });
+
+    await t.test('previous app on the new database: v1 saves as before, and its timers end with a change too', async () => {
+      await reset(); const view = (await one('select public.tables_auto_context_v2($1,$2,$3) r', [scope, day, activation])).r, key = view.keys[tableId], args = [JSON.stringify(view.snapshot), JSON.stringify(view.receipts)];
+      assert.deepEqual((await one('select public.tables_observe_payments_v1($1,$2,$3,$4,$5,$6) r', [scope, day, activation, JSON.stringify([{ tableId, receiptId: 100, autoKey: key.autoKey }]), ...args])).r, { saved: 1, enabled: true });
+      assert.equal((await one('select public.tables_cleaning_confirm_v1($1,$2,$3,1,$4,100,$5,$6,$7) r', [scope, day, tableId, randomUUID(), key.evidenceKey, ...args])).r.saved, true);
+      await collect([...BASE, posLine('wine')]); await collect(); assert.deepEqual(await ended(), [1, 1]);
+    });
+
+    await t.test('cost', async () => {
+      await reset(); await observe(); const ms = {}, timed = async (name, run) => { const start = performance.now(); await run(); (ms[name] ??= []).push(performance.now() - start); };
+      const many = Array.from({ length: 118 }, (_, i) => ({ orderId: `o${i}`, orderNo: '2', status: 4, statusClass: 'paid_candidate', orderDate: started, businessDate: day, totalAmount: 1, tableName: null, lines: null }));
+      for (const name of ['collect', 'collect_without_hook', 'collect']) { await admin.query(`alter table pos_open_orders_private.orders ${name === 'collect' ? 'enable' : 'disable'} trigger tables_order_content_invalidation`); for (let i = 0; i < 8; i++) await timed(name, () => collect(BASE, { extra: many })); }
+      const view = await f.service.readCleaningState(), key = view.context.keys, args = [JSON.stringify(view.context.snapshot), JSON.stringify(view.context.receipts)];
+      const tables = JSON.stringify([[tableId, 100], [other.MapObjectID, 101]].map(([id, receiptId]) => ({ tableId: id, receiptId, autoKey: key[id].autoKey, evidence: view.evidence.get(receiptId) })));
+      for (let i = 0; i < 20; i++) for (const v of ['v1', 'v2']) {
+        await timed(`observe_${v}`, () => admin.query(`select public.tables_observe_payments_${v}($1,$2,$3,$4,$5,$6)`, [scope, day, activation, tables, ...args])); await admin.query('begin');
+        await timed(`confirm_${v}`, () => admin.query(`select public.tables_cleaning_confirm_${v}($1,$2,$3,1,$4,100,$5,$6,$7${v === 'v2' ? ',$8' : ''})`, [scope, day, tableId, randomUUID(), key[tableId].evidenceKey, ...args, ...(v === 'v2' ? [view.evidence.get(100)] : [])])); await admin.query('rollback'); }
+      t.diagnostic(`[p50, p95] ms, 120 orders: ${JSON.stringify(Object.fromEntries(Object.entries(ms).map(([name, all]) => { all.sort((a, b) => a - b); return [name, [0.5, 0.95].map(p => Number(all[Math.floor((all.length - 1) * p)].toFixed(2)))]; })))}`);
+      assert.equal(Number((await one('select deadlocks n from pg_stat_database where datname=current_database()')).n), 0);
+    });
+  } finally { console.error = log; await f?.close(); await cluster.stop(); }
 });

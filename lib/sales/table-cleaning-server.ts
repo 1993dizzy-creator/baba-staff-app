@@ -4,7 +4,7 @@ import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adap
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import type { CollectedOrder, OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
-import { paidItemTotal } from "./table-bill-evidence";
+import { paidItemTotal, pendingReceiptIds } from "./table-bill-evidence";
 import { readVerifiedBills } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
@@ -22,6 +22,8 @@ type Context = { enabled: true; snapshot: { sync: OpenOrderSyncState | null; ord
   manualEnabled?: boolean; serverNow?: string; observations?: Record<string, PaymentObservation>; reviewTableIds?: string[];
   /** POS item total and discounts of every paid receipt, same snapshot as `receipts`. */
   billTotals: Record<string, unknown>;
+  /** 2: tables_save_evidence (20270101104153) guards every save and ends timers of changed orders. */
+  saveContract?: unknown;
   /** Board evidence, parsed by tableDisplayEvidence. Absent before 20261224161754. */
   display?: unknown };
 
@@ -96,12 +98,18 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(context.receipts.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at, r.version])])) });
   const overview = structuredClone(base), display = tableDisplayEvidence(context);
+  // Shown as paid, but the end of the order is not collected yet: no cleaning, timer or return rests on it.
+  // Without the database's save contract no stored timer or cleaning is trusted either.
+  const pending = pendingReceiptIds(orders, receipts, day), guarded = context.saveContract === 2;
+  const waits = (tableId: string) => !guarded || pending.has(display.receipts[tableId]?.receiptId);
   for (const table of overview.tables) if (cleaningFeatureEnabled() && context.manualEnabled !== false
-    && table.state === "paid" && display.cleanedTableIds.includes(table.id) && display.receipts[table.id]) { table.state = "idle"; delete table.merge; }
-  if (activation && context.observations) applyPaymentObservations(overview, display.observations, display.receipts, display.reviewTableIds);
+    && table.state === "paid" && display.cleanedTableIds.includes(table.id) && display.receipts[table.id] && !waits(table.id)) { table.state = "idle"; delete table.merge; }
+  if (activation && context.observations) applyPaymentObservations(overview, Object.fromEntries(Object.entries(display.observations).filter(([tableId]) => !waits(tableId))), display.receipts, display.reviewTableIds);
   if (overview.summary.paid !== null) overview.summary.paid = overview.tables.filter(t => t.state === "paid").length;
-  return { scope, day, context, base, overview, display };
+  return { scope, day, context, base, overview, display, guarded, pending, evidence: new Map(bills.map(bill => [bill.receiptId, bill.evidence ?? null])) };
 }
+/** What the decision on this table's bill rested on beyond snapshot and receipts. null: no bill had to be read. */
+export const savedEvidence = (state: { evidence: ReadonlyMap<number, string | null> }, receiptId: number) => state.evidence.get(receiptId) ?? null;
 
 export async function decorateCleaningDetail(detail: TableDetail) {
   const state = await readCleaningState();
@@ -109,7 +117,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
   const table = state.overview.tables.find(t => t.id === detail.table.id)!;
   // Execution key only. Display evidence alone never enables the button or creates a token.
   const key = state.context.keys[table.id];
-  const enabled = cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
+  const enabled = state.guarded && cleaningFeatureEnabled() && state.context.manualEnabled !== false && table.state === "paid" && !!key && !state.pending.has(key.receiptId) && key.receiptId === detail.latest?.id && detail.merges.every(mergeSettled);
   // A merge without a prior link that the DB gave no key (not proven for this table) needs review;
   // while a collection runs every key is withheld, so that alone is not a merge problem.
   const mergeReview = !detail.merges.every(mergeSettled)
@@ -130,7 +138,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
     timer: table.paymentObservation ? { enabled: true as const, firstVerifiedAt: table.paymentObservation.firstVerifiedAt,
       expiresAt: table.paymentObservation.expiresAt, expired: table.paymentObservation.expired } : detail.timer,
     cleaning: { enabled, reason: table.state === "occupied" ? "active_orders" as const : table.state === "unknown" ? "snapshot_unhealthy" as const
-      : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
+      : !state.guarded ? "storage_not_approved" as const : key && state.pending.has(key.receiptId) ? "ending_pending" as const : mergeReview ? "merge_review" as const : !enabled ? "state_changed" as const : "ready" as const,
       ...(enabled ? { token: { businessDate: state.day, ...key } } : {}) } };
 }
 
@@ -139,12 +147,14 @@ export async function confirmTableCleaning(tableId: string, actorId: number, req
   let state;
   try { state = await readCleaningState(undefined, undefined, undefined, undefined, true); } catch { throw cleaningError("CLEANING_UNAVAILABLE", "context"); }
   if (!state) throw cleaningError("CLEANING_DISABLED", "feature");
+  if (!state.guarded) throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc");
   const table = state.base.tables.find(t => t.id === tableId), key = state.context.keys[tableId];
-  if (state.day !== request.businessDate || table?.state !== "paid" || !key || key.receiptId !== request.receiptId || key.evidenceKey !== request.evidenceKey) throw cleaningError("CLEANING_STALE", "evidence");
+  if (state.day !== request.businessDate || table?.state !== "paid" || !key || key.receiptId !== request.receiptId || key.evidenceKey !== request.evidenceKey || state.pending.has(key.receiptId)) throw cleaningError("CLEANING_STALE", "evidence");
   let result;
-  try { result = await supabaseServer.rpc("tables_cleaning_confirm_v1", { p_scope: state.scope, p_day: state.day,
+  // v2 compares the bill again under the locks of the write. Without it nothing is saved; v1 is never used instead.
+  try { result = await supabaseServer.rpc("tables_cleaning_confirm_v2", { p_scope: state.scope, p_day: state.day,
     p_table: tableId, p_actor: actorId, p_request: request.requestId, p_receipt: key.receiptId, p_key: key.evidenceKey,
-    p_snapshot: state.context.snapshot, p_receipts: state.context.receipts }).abortSignal(AbortSignal.timeout(15_000));
+    p_snapshot: state.context.snapshot, p_receipts: state.context.receipts, p_evidence: savedEvidence(state, key.receiptId) }).abortSignal(AbortSignal.timeout(15_000));
   } catch { throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc"); }
   if (result.error) throw cleaningError(tablesStaleRefusal(result.error) ? "CLEANING_STALE" : "CLEANING_UNAVAILABLE", "confirm_rpc");
   if (result.data?.saved !== true) throw cleaningError("CLEANING_UNAVAILABLE", "confirm_rpc");

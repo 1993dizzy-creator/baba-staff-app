@@ -16,19 +16,24 @@ const CONTRACT = 3;
 type Line = { item_id: string | null; quantity: unknown; unit_price: unknown; amount: unknown; discount_amount: unknown;
   is_canceled: boolean; is_excluded: boolean; order_detail_id: string | null; addition_id: string | null;
   line_id: string | null; parent_line_id: string | null; item_name: string | null; is_explicit: boolean };
-type Row = { id: number; version: string; other_lines: unknown; ref_no: string | null; payment_status: number | null; is_canceled: boolean | null;
+type Row = { id: number; version: string; evidence: string; other_lines: unknown; ref_no: string | null; payment_status: number | null; is_canceled: boolean | null;
   ref_date: string | null; receive_amount: unknown; total_amount: unknown; final_amount: unknown; is_modified: boolean | null; item_count: unknown; lines: Line[] };
 const validLine = (line: unknown): line is Line => object(line) && typeof line.is_excluded === "boolean" && typeof line.is_canceled === "boolean" && typeof line.is_explicit === "boolean"
   && [line.item_id, line.order_detail_id, line.addition_id, line.line_id, line.parent_line_id, line.item_name].every(textOrNull);
+/** SQL numbers arrive as numbers or text. A value that is there but is none (NaN, text) is not "no value". */
+const numeric = (value: unknown) => value !== true && value !== false && number(value) !== null;
 /** Anything but a complete answer of this contract is no evidence. Never repaired, never stored. */
-const validRow = (row: unknown): row is Row => object(row) && typeof row.id === "number" && typeof row.version === "string" && !!row.version
+const validRow = (row: unknown): row is Row => object(row) && typeof row.id === "number" && typeof row.version === "string" && !!row.version && typeof row.evidence === "string" && !!row.evidence
+  && typeof row.is_modified === "boolean" && Number.isSafeInteger(row.other_lines) && Number(row.other_lines) >= 0
+  && [row.receive_amount, row.total_amount, row.final_amount, row.item_count].every(value => value === null || numeric(value))
   && textOrNull(row.ref_no) && textOrNull(row.ref_date) && Array.isArray(row.lines) && row.lines.every(validLine)
+  && row.lines.every(line => [line.quantity, line.unit_price, line.amount, line.discount_amount].every(numeric))
   && row.line_count === row.lines.length && row.excluded_count === row.lines.filter(line => line.is_excluded).length;
 const billRow = (row: Row): BillRow => ({ receiptId: row.id, number: row.ref_no, paymentStatus: row.payment_status, isCanceled: row.is_canceled,
   refDate: row.ref_date, receivedAmount: number(row.receive_amount), itemAmount: number(row.total_amount), finalAmount: number(row.final_amount),
   itemCount: number(row.item_count),
-  // Lines the version does not cover (added in the app) make it something else than the POS bill.
-  modified: number(row.other_lines) === 0 ? row.is_modified : true,
+  // Lines added in the app always come with the mark of a correction; without it the bill contradicts itself.
+  modified: row.is_modified || row.other_lines === 0 ? row.is_modified : null, evidence: row.evidence,
   lines: row.lines.map(line => ({ orderDetailId: line.order_detail_id, itemId: line.item_id, additionId: line.addition_id,
     lineId: line.line_id, parentLineId: line.parent_line_id, itemName: line.item_name, explicit: line.is_explicit,
     quantity: number(line.quantity), price: number(line.unit_price), amount: number(line.amount), discount: number(line.discount_amount),
@@ -68,7 +73,8 @@ export async function readVerifiedBills(input: { orders: CollectedOrder[]; recei
   const freeOrders = new Map(freeLineOrders(input.orders, input.receipts, businessDate).filter(order => asked.has(key(order.orderId)))
     .map(order => [key(order.orderId), order.providerObservedAt!]));
   if (!input.fresh) for (const [order, at] of freeOrders) { const hit = observedFree.get(freeKey(order, at)); if (hit) { free.set(order, hit); remember(observedFree, freeKey(order, at), hit); } }
-  const missing = ids.filter(id => !bills.has(id)), missingFree = [...freeOrders.keys()].filter(order => !free.has(order));
+  // The database answers at most MAX_VERIFIED bills: the newest first, the rest stays unproven (unknown) until the next read.
+  const missing = ids.filter(id => !bills.has(id)).sort((a, b) => b - a).slice(0, MAX_VERIFIED), missingFree = [...freeOrders.keys()].filter(order => !free.has(order)).slice(0, MAX_VERIFIED);
   if ((missing.length || missingFree.length) && budget.allows()) {
     const started = Date.now();
     try {

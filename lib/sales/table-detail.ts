@@ -25,7 +25,7 @@ export type TableDetail = {
   paidUsage?: PaidOrderUsage | null;
   /** linked: every member was linked to the target before payment (contract 6), i.e. an ordinary payment of these tables. */
   merges: { receiptId: number; tables: string[]; receiptTable: string | null; verified: boolean; linked?: boolean }[];
-  cleaning: { enabled: boolean; reason: "active_orders" | "snapshot_unhealthy" | "merge_review" | "no_payment" | "storage_not_approved" | "state_changed" | "ready";
+  cleaning: { enabled: boolean; reason: "active_orders" | "snapshot_unhealthy" | "merge_review" | "no_payment" | "storage_not_approved" | "state_changed" | "ending_pending" | "ready";
     token?: { businessDate: string; receiptId: number; evidenceKey: string } };
   // Only persisted server verification can provide a deadline. Receipt timestamps cannot.
   timer: { enabled: false; reason: "unverified_payment_time" }

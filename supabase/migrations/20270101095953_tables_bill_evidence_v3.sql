@@ -6,7 +6,10 @@
 -- ones). For the asked orders it also returns the lines the POS itself sent at 0, as the collector noted
 -- them in the manifest of the very run that stored the order. Without such a note nothing is claimed.
 --
--- Adds ONE read-only function (public wrapper + private helper). Reads only. v1, v2, receipt_version_v1,
+-- Each bill also carries 'evidence': a hash of the whole stored bill, lines of every source included (the version
+-- covers POS lines only). 20270101104153 compares it again under the locks of a save.
+--
+-- Adds ONE read-only function (public wrapper + private helpers). Reads only. v1, v2, receipt_version_v1,
 -- the contexts, the collection functions, tables, triggers, policies and existing grants are unchanged.
 -- The previous app keeps calling v2. The new app without this function keeps the affected orders unknown,
 -- so apply this BEFORE deploying the app.
@@ -25,12 +28,20 @@ do $$ declare f record; begin
  end loop;
 end $$;
 
+create function table_operations_private.bill_evidence_version_v1(p_id bigint) returns text
+language sql stable set search_path='' as $$
+ select md5(jsonb_build_array(table_operations_private.receipt_version_v1(p_id),coalesce((select jsonb_agg(
+   table_operations_private.line_business_v1(to_jsonb(l)) order by table_operations_private.line_business_v1(to_jsonb(l))::text)
+   from public.pos_sales_receipt_lines l where l.receipt_id=p_id and l.source is distinct from 'cukcuk'),'[]'::jsonb))::text)
+$$;
+
 -- STABLE functions called here run on the calling statement's snapshot, so version, header, lines and orders agree.
 create function table_operations_private.bill_evidence_v3(p_receipts bigint[],p_scope text,p_day date,p_orders text[]) returns jsonb
 language sql stable security definer set search_path='' as $$
  select jsonb_build_object('contract',3,'bills',
   -- A board has at most a few such bills; more ids than its 27 tables is not a board request.
   coalesce((select jsonb_agg(jsonb_build_object('id',r.id,'version',table_operations_private.receipt_version_v1(r.id),
+   'evidence',table_operations_private.bill_evidence_version_v1(r.id),
    'ref_no',r.ref_no,'payment_status',r.payment_status,'is_canceled',r.is_canceled,'ref_date',r.ref_date,
    'receive_amount',r.receive_amount,'total_amount',r.total_amount,'final_amount',r.final_amount,'is_modified',r.is_modified,
    'item_count',r.raw_json->>'TotalItem','line_count',c.pos,'excluded_count',c.excluded,'other_lines',c.other,
@@ -59,7 +70,7 @@ create function public.tables_bill_evidence_v3(p_receipts bigint[],p_scope text,
 language sql stable security invoker set search_path='' as $$
  select table_operations_private.bill_evidence_v3(p_receipts,p_scope,p_day,p_orders) $$;
 
-revoke all on function table_operations_private.bill_evidence_v3(bigint[],text,date,text[]),public.tables_bill_evidence_v3(bigint[],text,date,text[])
+revoke all on function table_operations_private.bill_evidence_version_v1(bigint),table_operations_private.bill_evidence_v3(bigint[],text,date,text[]),public.tables_bill_evidence_v3(bigint[],text,date,text[])
  from public,anon,authenticated,service_role;
 grant execute on function table_operations_private.bill_evidence_v3(bigint[],text,date,text[]),public.tables_bill_evidence_v3(bigint[],text,date,text[]) to service_role;
 notify pgrst,'reload schema';
