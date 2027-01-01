@@ -85,6 +85,7 @@ export type DeductionLine = {
 };
 export type KegLink = { id?: number; updatedAt?: string; savedPack?: number; productId: number; inventoryItemId: number; quantity: number; unit: string };
 export type CostMenuOption = { id: string; name: string; group: string; price: number; identified?: false };
+export type CostSetChild = { productId: number | null; name: string; quantity: number | null; code?: string | null; inactive?: boolean };
 export type CostMenu = {
   id: number;
   posItemId: string | null;
@@ -94,7 +95,8 @@ export type CostMenu = {
   category: string | null;
   price: number;
   options: CostMenuOption[];
-  children: Array<{ productId: number | null; name: string; quantity: number }>;
+  children: CostSetChild[];
+  strictSet?: boolean;
 };
 export type MenuCostCoreData = {
   // "missing": the cost recipe tables are not installed yet; estimates still work, saving does not.
@@ -178,7 +180,7 @@ export type MenuCost = LinesCost & {
   level: "verified" | "current" | "estimate" | "partial" | "unavailable" | "by_option";
   reason: CostReason | null;
   recipe: CostRecipe | null;
-  children: Array<{ productId: number | null; name: string; quantity: number; cost: MenuCost | null }>;
+  children: Array<CostSetChild & { cost: MenuCost | null; issue?: "nested" | "duplicate" | "identity" | "quantity" | "inactive" | "options" }>;
 };
 
 const METRIC: Record<string, { kind: "mass" | "volume"; base: number }> = {
@@ -299,7 +301,8 @@ export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
     return rows.length === 1 ? rows[0] : null;
   };
   const isSet = (productId: number) =>
-    (mappingByKey.get(targetKey(productId, null)) ?? []).some((mapping) => mapping.type === "combo");
+    Boolean(menuById.get(productId)?.strictSet)
+    || (mappingByKey.get(targetKey(productId, null)) ?? []).some((mapping) => mapping.type === "combo");
 
   // The stock links say that something is used here, so "no ingredient cost" cannot be true.
   const namesIngredients = (productId: number, optionId: string | null) =>
@@ -340,14 +343,25 @@ export function createMenuCosts(data: MenuCostCoreData | MenuCostData) {
         // A set costs what its items cost. A recipe of its own would count them twice.
         // A set inside a set (or in itself) is never opened, whatever was calculated before: the
         // deduction does not accept it either. So nothing recurses and no order can matter.
-        const children = (menuById.get(productId)?.children ?? []).map((child) => ({
-          ...child, cost: !child.productId || !menuById.has(child.productId) || !positive(child.quantity) ? null
-            : isSet(child.productId) ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(child.productId),
-        }));
+        const menu = menuById.get(productId);
+        const members = menu?.children ?? [];
+        const children: MenuCost["children"] = members.map((child) => {
+          const linked = child.productId === null ? undefined : menuById.get(child.productId);
+          if (menu?.strictSet) {
+            const issue = child.inactive ? "inactive" : !linked ? "identity" : !positive(child.quantity) ? "quantity"
+              : isSet(linked.id) ? "nested" : members.filter((member) => member.productId === linked.id).length > 1 ? "duplicate"
+              : linked.options.length ? "options" : undefined;
+            if (issue) return { ...child, cost: null, issue };
+          }
+          return {
+            ...child, cost: !linked || !positive(child.quantity) ? null
+              : isSet(linked.id) ? { ...unavailable("set_nested", "combo"), recipe: null } : evaluate(linked.id),
+          };
+        });
         // Which option goes into the set is not known, so a menu made of its options leaves the set open.
         const statuses = children.map((child) => (child.cost?.basis === "option_based" ? "none" : child.cost?.status ?? "none"));
         const complete = children.length > 0 && children.every((child) => typeof child.cost?.total === "number");
-        const known = children.reduce((sum, child) => sum + (child.cost ? child.quantity * child.cost.known : 0), 0);
+        const known = children.reduce((sum, child) => sum + (child.cost && child.quantity !== null ? child.quantity * child.cost.known : 0), 0);
         const dates = children.map((child) => child.cost?.oldestPriceDate ?? null);
         const status: RecipeStatus = statuses.length && statuses.every((value) => value === "verified") ? "verified"
           : statuses.includes("needs_fix") ? "needs_fix"

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import type { CostRecipe } from "@/lib/pos/menu-cost";
-import { COST_VERIFY_ROLES, loadActiveOptionIds } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -23,9 +23,10 @@ export async function POST(req: Request) {
     if (!productId || body?.confirmed !== true || (optionId !== null && (typeof optionId !== "string" || !optionId || optionId.length > 200))
       || typeof reason !== "string" || !reason.trim() || reason.trim().length > 500 || !Number.isInteger(version) || Number(version) < 0
       || typeof requestId !== "string" || !UUID.test(requestId)) return fail("COST_RECIPE_INVALID", 400);
-    const options = await loadActiveOptionIds(productId);
-    if (optionId !== null && !options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
-    if (optionId === null && !options.length) return fail("COST_RECIPE_NO_OPTIONS", 409);
+    const target = await loadCostRecipeTarget(productId);
+    if (!target || optionId !== null && !target.options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
+    if (target.isSet) return fail("COST_RECIPE_SET", 409);
+    if (optionId === null && !target.options.length) return fail("COST_RECIPE_NO_OPTIONS", 409);
     const name = "pos_confirm_no_ingredient_cost_v1";
     const { data, error } = await supabaseServer.rpc(name, {
       p_target_type: optionId === null ? "product" : "option", p_pos_product_id: productId, p_pos_option_id: optionId ?? "",
@@ -34,6 +35,8 @@ export async function POST(req: Request) {
     if (error) {
       if (isInventoryRpcMissing(error, name)) return fail("COST_STORAGE_MISSING", 503);
       const code = getSupabaseErrorCode(error);
+      if (code === "P0001" && error.message === "COST_RECIPE_SET") return fail("COST_RECIPE_SET", 409);
+      if (code === "55P03") return fail("COST_RECIPE_CONFLICT", 409);
       if (code === "42501") return fail("FORBIDDEN", 403);
       if (code.startsWith("22") || code.startsWith("23")) return fail("COST_RECIPE_INVALID", 400);
       throw error;

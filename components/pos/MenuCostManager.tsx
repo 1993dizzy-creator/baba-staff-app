@@ -87,7 +87,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   // The POS name and both languages stay searchable, whichever is on screen.
   const rows = useMemo(() => costs && data && deduction ? data.menus.map((menu) => {
     const status = menuStatus(costs, menu);
-    const connection = menuConnection(menu, deduction);
+    const connection = costs.isSet(menu.id) ? null : menuConnection(menu, deduction);
     return {
       menu, title: menuTitle(menu, lang), ...classifyMenu(menu.code),
       status: data.storage === "missing" || failed || refreshing ? "unknown" as const : status === "excluded" ? "none" as const : status,
@@ -128,7 +128,8 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const close = useCallback(() => setTarget(null), []);
   const open = (value: CostTarget) => { setShowRecipe(false); setTarget(value); };
   const currentMenu = target && costs?.menuById.get(target.productId);
-  const connection = currentMenu && target?.optionId === null && deduction ? menuConnection(currentMenu, deduction) : null;
+  const connection = currentMenu && target?.optionId === null && deduction && !costs?.isSet(currentMenu.id)
+    ? menuConnection(currentMenu, deduction) : null;
   const connectionLabels = menuConnectionText[lang].statuses;
 
   return (
@@ -251,7 +252,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
               onReload={load} onClose={close} onRecipe={() => setShowRecipe(true)}
               onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : active && target && currentMenu ? (
-            <MenuCostEditor key={`${target.productId}:${target.optionId ?? ""}`} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
+            <MenuCostEditor key={JSON.stringify([target.productId, target.optionId, Boolean(target.baseDetail)])} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
               dataCurrent={!failed && !refreshing}
               onOpen={open} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />

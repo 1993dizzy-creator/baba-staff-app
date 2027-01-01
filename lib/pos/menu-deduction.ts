@@ -119,6 +119,7 @@ export function createMenuDeduction(data: MenuCostCoreData) {
   function statusFor(menu: CostMenu, optionId: string | null = null): DeductionStatus {
     const base = target(menu, optionId);
     if (optionId !== null || base.status === "unknown") return base.status;
+    if (menu.strictSet && base.status !== "combo") return "review";
     if (staleOptions.has(menu.id)) return "review";
     const options = menu.options.map((option) => target(menu, option.id));
     if (base.status === "combo") {
@@ -132,6 +133,7 @@ export function createMenuDeduction(data: MenuCostCoreData) {
     }
     if (!options.length) return base.status;
     if (base.status === "unlinked" && options.every((option) => option.status === "unlinked")) return "unlinked";
+    if (isOptionContainer(menu) && options.every((option) => option.status === "ignored")) return "review";
     if (base.status === "ignored" && options.every((option) => option.status === "ignored")) return "ignored";
     if (!["ignored", "direct", "recipe"].includes(base.status)
       || options.some((option) => !["ignored", "direct", "recipe"].includes(option.status))) return "review";
@@ -152,7 +154,11 @@ export function createMenuDeduction(data: MenuCostCoreData) {
     });
   }
 
-  return { target, statusFor, canSaveOption };
+  function isOptionContainer(menu: CostMenu) {
+    return menu.options.length > 0 && menu.price === 0 && target(menu, null).status === "ignored";
+  }
+
+  return { target, statusFor, canSaveOption, isOptionContainer, hasStaleOptions: (menu: CostMenu) => staleOptions.has(menu.id) };
 }
 
 export type MenuDeduction = ReturnType<typeof createMenuDeduction>;

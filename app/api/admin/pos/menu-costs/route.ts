@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, isUnitChoice, type CostRecipe } from "@/lib/pos/menu-cost";
-import { COST_VERIFY_ROLES, loadCostItems, loadMenuCostData, optionExists } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, loadCostItems, loadMenuCostData, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -49,11 +49,13 @@ export async function POST(req: Request) {
     if (!productId || !lines || (optionId !== null && (typeof optionId !== "string" || !optionId || optionId.length > 200))
       || typeof note !== "string" || note.trim().length > 500 || !Number.isInteger(version) || Number(version) < 0
       || typeof requestId !== "string" || !UUID.test(requestId)) return fail("COST_RECIPE_INVALID", 400);
-    const [items, optionOk] = await Promise.all([
+    const [items, target] = await Promise.all([
       loadCostItems(lines.map((line) => line.inventoryItemId)),
-      optionId === null || optionExists(productId, optionId),
+      loadCostRecipeTarget(productId),
     ]);
-    if (!optionOk) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
+    if (optionId !== null && !target?.options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
+    if (!target) return fail("COST_RECIPE_INVALID", 400);
+    if (target.isSet) return fail("COST_RECIPE_SET", 409);
     const itemById = new Map(items.map((item) => [item.id, item]));
     if (lines.some((line) => !itemById.has(line.inventoryItemId))) return fail("COST_RECIPE_ITEM_NOT_FOUND", 400);
     // An unfinished recipe may be saved, a unit that this item cannot have may not.
@@ -68,6 +70,8 @@ export async function POST(req: Request) {
     if (error) {
       if (isInventoryRpcMissing(error, name)) return fail("COST_STORAGE_MISSING", 503);
       const code = getSupabaseErrorCode(error);
+      if (code === "P0001" && error.message === "COST_RECIPE_SET") return fail("COST_RECIPE_SET", 409);
+      if (code === "55P03") return fail("COST_RECIPE_CONFLICT", 409);
       if (code === "42501") return fail("FORBIDDEN", 403);
       if (code.startsWith("22") || code.startsWith("23")) return fail("COST_RECIPE_INVALID", 400);
       throw error;

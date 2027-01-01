@@ -41,6 +41,9 @@ test('core GET has exact read parity, no sales dependency and safe deployment or
     assert.deepEqual(await body(await listRoute.GET()), fullBefore);
     const expected = { ...fullBefore.data };
     for (const key of ['sales', 'salesFrom', 'salesThrough']) delete expected[key];
+    expected.menus = expected.menus.map(menu => menu.code !== 'CB1' ? menu : ({
+      ...menu, strictSet: true, children: [{ productId: 1, code: 'A1', name: 'Pizza', quantity: 1 }],
+    }));
     hooks.calls.length = 0;
     const core = await getCore();
     assert.deepEqual(core, { http: 200, ok: true, data: expected });
