@@ -6,10 +6,10 @@ import {
 import { addStoreDays, calculateStoreBusinessDate } from "../store-settings/business-time-core.ts";
 import type { BusinessTimeSnapshot } from "../store-settings/business-time-adapter-core.ts";
 import { tableCollectionTiming, type TableCollectionState, type TableCollectionHealth } from "./table-collection-policy.ts";
-import { activeBill, billReviewOrder, orderBillEvidence, paidBelowOrder, paidBill, type BillReceipt, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
+import { activeBill, billReviewOrder, orderBillEvidence, paidBelowOrder, paidBill, paidCoverOrder, type BillReceipt, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
 import { projectPaidCumulative, type PaidCumulativeEvidence } from "./table-paid-cumulative.ts";
 
-export type TableReceipt = BillReceipt & { tableName?: string | null; paidAt?: string | null };
+export type TableReceipt = BillReceipt;
 export type TableState = "idle" | "unknown" | "occupied" | "reserved" | "paid" | "free";
 export type CatalogTable = { id: string; name: string; areaId: string; areaName: string; available: boolean | null;
   displayArea?: "bar" | "floor1" | "floor2" };
@@ -24,7 +24,7 @@ export type TableOrder = {
   quarantinedAt?: string;
   /** Pending merge link (contract 6): merged in POS into that order, not paid; never summed or occupying. */
   mergedInto?: { orderId: string; table: string | null };
-  /** Undocumented POS Status 2 only: this order compared with its bill. Never a payment or an ending. */
+  /** Status 2, or a Status 1/3 its paid bill is not proven to cover: compared with its bill. Never a payment or an ending. */
   bill?: OrderBill;
   /** Tables this order is placed at: one, or several when a composite name is explained by its merge links. */
   locations?: string[];
@@ -88,7 +88,7 @@ export function buildTableOverview(input: {
   orders: CollectedOrder[]; receipts: TableReceipt[]; enabled: boolean; readFailed?: boolean;
   cutoff?: string; businessTime?: BusinessTimeSnapshot;
   receiptVersions?: Record<number, string>;
-  /** Verified bills (readVerifiedBills) of Status 2 orders and of paidBelowOrder. A missing one keeps its order unknown. */
+  /** Verified bills (readVerifiedBills) of the orders billReceiptIds names. A missing one keeps its order unknown. */
   bills?: BillRow[];
 }): TableOverview {
   const { businessDate, now, catalog, sync } = input;
@@ -172,19 +172,20 @@ export function buildTableOverview(input: {
   // Verified static identities do not expire like live availability. Order freshness still gates occupancy.
   const catalogOk = catalog.status === "ok" && (catalog.kind === "verified_static" || catalogAge >= 0 && catalogAge <= DEFAULT_STALE_AFTER_MS);
   const openIds = new Set(classified.open.map(order => order.orderId));
-  // Status 2: decided only by its bill, line by line. Status 1/3: only when worth more than its paid bill;
-  // every other paid one keeps the existing rule. The shared sales classification is unchanged.
+  // Status 2: decided only by its bill, item by item. Status 1/3: only when worth more than its paid bill, or
+  // still listed after it; every other one keeps the existing rule. The shared sales classification is unchanged.
   const billRows = new Map((input.bills ?? []).map(bill => [bill.receiptId, bill]));
   const orderBills = new Map<string, OrderBill>();
   /** Paid, but not proven to be the end of the order: its table is neither paid nor cleanable. */
   const unsettledIds = new Set<string>();
   for (const order of orders) {
     const below = paidBelowOrder(order, receipts, businessDate);
-    if (!below && !billReviewOrder(order, businessDate)) continue;
+    const cover = !below && paidCoverOrder(order, orders, receipts, businessDate);
+    if (!below && !cover && !billReviewOrder(order, businessDate)) continue;
     // An unpaid merged or unlocated order keeps its own rules; a paid one must still prove its ending.
     const paid = paidBill(order, receipts);
     if (!paid && (membersByTarget.has(order.orderId) || !uniqueName(order.tableName))) continue;
-    const bill = orderBillEvidence({ order, receipts, bills: billRows, businessDate, now,
+    const bill = orderBillEvidence({ order, receipts, bills: billRows, businessDate, now, cover,
       sameTable: name => !!name && (order.tableName?.trim() ? nameKey(name) === nameKey(order.tableName) : paid),
       sameDay: at => calculateStoreBusinessDate(at, input.cutoff) === businessDate })
       // A bill whose lines agree while its total does not is contradictory, not settled.

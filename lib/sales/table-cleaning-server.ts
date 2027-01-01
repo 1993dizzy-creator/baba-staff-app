@@ -44,7 +44,9 @@ function completeTotals({ receipts, billTotals }: Context) {
 /** Atomic DB read + existing complete v3 policy; DB separately validates the write.
  * timeoutMs is the whole budget of this read (both context RPCs together), not per call. */
 export async function readCleaningState(now = new Date(), timeoutMs = 15_000, budget: TablesReadBudget = tablesReadBudget(timeoutMs),
-  loadBusinessTime?: () => ReturnType<typeof loadBusinessTimeAdapter>) {
+  loadBusinessTime?: () => ReturnType<typeof loadBusinessTimeAdapter>,
+  /** Before a write: bill evidence is read again, not remembered. */
+  fresh = false) {
   const activation = autoNormalActivation();
   if (!cleaningFeatureEnabled() && !activation) return null;
   // Only the overview supplies its same-request/same-timestamp settings. Detail,
@@ -86,8 +88,8 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
       paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled,
       itemTotal: paidItemTotal(r, context.billTotals[r.id]) }));
   } catch (error) { throw cleaningReadError(stage, logTablesReadFailure(stage, error, started)); }
-  // Status 2, and Status 1/3 worth more than its paid bill: bills proven to be the very version this context (and the DB's later write check) holds.
-  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, budget,
+  // Status 2, and Status 1/3 worth more than its paid bill or still listed after it: bills proven to be the very version this context (and the DB's later write check) holds.
+  const bills = await readVerifiedBills({ orders, receipts, businessDate: day, scope, budget, fresh,
     versions: new Map(context.receipts.map(r => [r.id, r.version])) });
   const base = buildTableOverview({ businessDate: day, now: effectiveNow, catalog: babaTableCatalog(), sync, orders, receipts,
     bills,
@@ -135,7 +137,7 @@ export async function decorateCleaningDetail(detail: TableDetail) {
 export async function confirmTableCleaning(tableId: string, actorId: number, request: { requestId: string; businessDate: string; receiptId: number; evidenceKey: string }) {
   if (!cleaningFeatureEnabled()) throw cleaningError("CLEANING_DISABLED", "feature");
   let state;
-  try { state = await readCleaningState(); } catch { throw cleaningError("CLEANING_UNAVAILABLE", "context"); }
+  try { state = await readCleaningState(undefined, undefined, undefined, undefined, true); } catch { throw cleaningError("CLEANING_UNAVAILABLE", "context"); }
   if (!state) throw cleaningError("CLEANING_DISABLED", "feature");
   const table = state.base.tables.find(t => t.id === tableId), key = state.context.keys[tableId];
   if (state.day !== request.businessDate || table?.state !== "paid" || !key || key.receiptId !== request.receiptId || key.evidenceKey !== request.evidenceKey) throw cleaningError("CLEANING_STALE", "evidence");

@@ -10,7 +10,12 @@ import type { CollectedOrder, OrderLine, ReceiptLink } from "../pos/cukcuk/open-
 export const ORDER_STATUS_UNDOCUMENTED = 2;
 const ORDER_RECEIPT_PAID = 3;
 
-export type BillLine = { orderDetailId: string | null; itemId: string | null; additionId: string | null;
+export type BillLine = {
+  /** The bill's own line ID, and that of the line an option belongs to. */
+  lineId: string | null; parentLineId: string | null;
+  orderDetailId: string | null; itemId: string | null; itemName: string | null; additionId: string | null;
+  /** The POS sent quantity, price and amount as numbers, and they are the stored ones. False: a 0 may be a gap. */
+  explicit: boolean | null;
   quantity: number | null; price: number | null; amount: number | null; discount: number | null; canceled: boolean | null;
   /** Replaced by a later issue of the same bill and kept for audit: no longer on the bill. Not a cancellation. */
   excluded: boolean | null };
@@ -21,13 +26,17 @@ export type BillRow = { receiptId: number; number: string | null; paymentStatus:
   /** The POS's own count of bill lines: a line that was not stored is found even when it costs nothing. */
   itemCount: number | null;
   /** Corrected by hand in the app: its lines are no longer the POS bill. */
-  modified: boolean | null; lines: BillLine[] };
+  modified: boolean | null; lines: BillLine[];
+  /** Lines of the linked order, as last collected, whose price and amount the POS itself sent as 0. */
+  freeOrderLines?: string[] };
 export type BillReviewReason = "no_bill" | "bill_canceled" | "multiple_bills" | "bill_mismatch" | "partial_payment"
-  | "items_changed" | "paid_remaining" | "paid_unverified" | "unavailable";
+  | "items_changed" | "paid_remaining" | "paid_changed" | "paid_unverified" | "unavailable";
 /** Display evidence of one order. unbilled: the order holds items its bill does not. same: exactly the bill. */
 export type OrderBill = { relation: "unbilled" | "same" | "review"; reason?: BillReviewReason;
   receiptId?: number; number?: string | null; issuedAt?: string | null;
-  itemAmount?: number | null; finalAmount?: number | null; unbilledAmount?: number };
+  itemAmount?: number | null; finalAmount?: number | null; unbilledAmount?: number;
+  /** Ordered items no bill covers (options only when nothing else is left). Counts free items, which have no amount. */
+  unbilledQuantity?: number };
 
 const id = (value: string | null | undefined) => value?.trim().toLowerCase() ?? "";
 const near = (a: number, b: number) => Math.abs(a - b) <= 0.005;
@@ -48,7 +57,7 @@ export const paidBill = (order: CollectedOrder, receipts: ReceiptLink[]) => {
 
 /** itemTotal: the POS's own item total of a paid bill, before VAT. null: the POS sent no amount comparable
  * with an order (none, or discounted). "invalid": the POS value is there but is no amount. */
-export type BillReceipt = ReceiptLink & { itemTotal?: number | null | "invalid" };
+export type BillReceipt = ReceiptLink & { itemTotal?: number | null | "invalid"; tableName?: string | null; paidAt?: string | null };
 /** The POS facts of a bill as received, so a correction made in the app does not change them.
  * undefined: the answer itself is incomplete (a field or discount missing, or a wrong type). That is a
  * failed read, which the caller must treat as one; it never means "nothing to compare". */
@@ -84,67 +93,152 @@ export function paidBelowOrder(order: CollectedOrder, receipts: BillReceipt[], b
   return total === "invalid" || finite(total) && order.totalAmount - total > 0.005;
 }
 
+const tableKey = (name: string | null | undefined) => name?.normalize("NFC").trim().toLowerCase() ?? "";
+/**
+ * A documented open order (Status 1/3) that the POS still listed AFTER the time of its single paid bill: its
+ * items must be the bill's. Before that time the order is simply older than its final bill, and the existing
+ * paid rule applies. Merged, moved, closed, quarantined and composite-table orders keep their own rules.
+ */
+export function paidCoverOrder(order: CollectedOrder, orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
+  if (order.businessDate !== businessDate || order.status !== 1 && order.status !== 3 || order.quarantinedAt
+    || order.closureReceiptId || order.closureMergedIntoOrderId || order.mergeTargetOrderId || !paidBill(order, receipts)) return false;
+  const receipt = billsOf(order, receipts).find(activeBill)!, table = tableKey(order.tableName);
+  return receipt.businessDate === businessDate && !!table && !table.includes(",") && table === tableKey(receipt.tableName)
+    && Date.parse(order.providerObservedAt ?? "") > Date.parse(receipt.paidAt ?? "")
+    && !orders.some(other => [other.mergeTargetOrderId, other.closureMergedIntoOrderId].some(target => target && id(target) === id(order.orderId)));
+}
+
 /** Bills worth reading: normally none, so an ordinary board costs no extra read. */
 export function billReceiptIds(orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
   const ids = new Set<number>();
   for (const order of orders) {
-    if (!billReviewOrder(order, businessDate) && !paidBelowOrder(order, receipts, businessDate) || !order.lines?.length) continue;
+    if (!order.lines?.length || !billReviewOrder(order, businessDate) && !paidBelowOrder(order, receipts, businessDate)
+      && !paidCoverOrder(order, orders, receipts, businessDate)) continue;
     const active = billsOf(order, receipts).filter(activeBill);
     if (active.length === 1 && (active[0].paymentStatus === ORDER_RECEIPT_PAID || active[0].paymentStatus === 1 && order.tableName?.trim())) ids.add(active[0].receiptId);
   }
   return [...ids].sort((a, b) => a - b);
 }
 
-/** Exact comparison by POS order line. A missing fact, a gap, a changed price or a removed item is not
- * comparable. A remainder without a price is no proof either way (a free line may be missing). */
-export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[] | null }, bill: BillRow): "unbilled" | "same" | null {
-  if (bill.modified !== false || !order.lines?.length || !finite(bill.itemAmount)) return null;
+/** Status 2 orders with an issued, unpaid bill and a line at 0: only there can a free item decide the state. */
+export function freeLineOrders(orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
+  return orders.filter(order => {
+    const active = billsOf(order, receipts).filter(activeBill);
+    return billReviewOrder(order, businessDate) && active.length === 1 && active[0].paymentStatus === 1 && !!order.providerObservedAt
+      && order.lines?.some(line => !line.isCanceled && line.price === 0 && line.amount === 0);
+  });
+}
+
+/** same: exactly the bill. unbilled / unbilled_free: all of the bill and more; free when every item left costs 0.
+ * changed: the bill holds something the order no longer does (removed, replaced, other price or quantity). */
+export type BillRelation = "same" | "unbilled" | "unbilled_free" | "changed";
+type Comparison = { relation: BillRelation | null; unbilledQuantity: number; freeLines: string[] };
+const UNPROVEN: Comparison = { relation: null, unbilledQuantity: 0, freeLines: [] };
+
+/**
+ * Both directions, by item. The POS prints several order lines of one item as ONE bill line that carries the
+ * ID of one of them (2026-12-24: order lines of 4 and 6 stayed, one bill line of 10). So every bill line must
+ * name a line the order still has, and quantities are compared per item, option, unit price and parent item.
+ * Anything missing, doubled, orphaned or unverified is no result (null), never a proof.
+ * itemsOnly (a discounted bill): prices are not compared and a difference is only reported when the order
+ * holds more than the bill; nothing about discounts is calculated.
+ */
+export function compareItems(order: { totalAmount: number; lines: OrderLine[] | null }, bill: BillRow, itemsOnly = false): Comparison {
+  if (bill.modified !== false || !order.lines?.length || !itemsOnly && !finite(bill.itemAmount)) return UNPROVEN;
   // Lines of an earlier issue are no evidence, in either direction: an order line that only they name is unbilled.
-  if (bill.lines.some(line => typeof line.excluded !== "boolean")) return null;
+  if (bill.lines.some(line => typeof line.excluded !== "boolean")) return UNPROVEN;
   const billLines = bill.lines.filter(line => line.excluded === false);
-  if (!billLines.length || bill.itemCount !== billLines.length) return null;
+  if (!billLines.length || bill.itemCount !== billLines.length) return UNPROVEN;
   const current = new Map<string, OrderLine>();
-  let orderSum = 0;
+  let orderSum = 0, billSum = 0;
   for (const line of order.lines) {
     if (line.isCanceled) continue;
     // Line Status 6 is not verified as active or canceled, so it cannot prove an open item.
     if (line.isOrphanOption || line.lineStatus === 6 || !id(line.detailId) || current.has(id(line.detailId))
-      || ![line.quantity, line.price, line.amount].every(value => finite(value) && value >= 0)
-      || !near(line.amount, line.quantity * line.price)) return null;
+      || ![line.quantity, line.price, line.amount].every(value => finite(value) && value >= 0) || line.quantity === 0
+      || !itemsOnly && !near(line.amount, line.quantity * line.price)) return UNPROVEN;
     current.set(id(line.detailId), line);
     orderSum += line.amount;
   }
-  if (!near(orderSum, order.totalAmount)) return null;
-  const billed = new Map<string, number>();
-  let billSum = 0;
+  const item = (line: OrderLine) => JSON.stringify([id(line.itemId) || (id(line.additionId) ? "" : `name:${id(line.itemName)}`), id(line.additionId),
+    itemsOnly ? "" : line.price.toFixed(2)]);
+  const keys = new Map<string, string>(), ordered = new Map<string, number>();
+  for (const [detailId, line] of current) {
+    const parent = id(line.parentDetailId), source = parent ? current.get(parent) : undefined;
+    if (parent && (!source || id(source.parentDetailId)) || !id(line.itemId) && !id(line.additionId) && !id(line.itemName)) return UNPROVEN;
+    const key = `${item(line)}${source ? `<${item(source)}` : ""}`;
+    keys.set(detailId, key); ordered.set(key, (ordered.get(key) ?? 0) + line.quantity);
+  }
+  const printed = new Map<string, BillLine>();
   for (const line of billLines) {
     if (line.canceled === true) continue;
-    const key = id(line.orderDetailId), source = current.get(key);
-    if (line.canceled !== false || !source || !finite(line.quantity) || line.quantity <= 0 || !finite(line.price) || !finite(line.amount) || line.discount !== 0
-      || !near(line.price, source.price) || !near(line.amount, line.quantity * line.price)
-      || id(line.itemId) !== id(source.itemId) || id(line.additionId) !== id(source.additionId)) return null;
+    if (line.canceled !== false || !id(line.lineId) || printed.has(id(line.lineId))) return UNPROVEN;
+    printed.set(id(line.lineId), line);
+  }
+  const billed = new Map<string, number>();
+  let changed = false;
+  for (const line of printed.values()) {
+    if (!id(line.orderDetailId) || line.explicit !== true || ![line.quantity, line.price, line.amount].every(value => finite(value) && value >= 0) || !line.quantity
+      || !itemsOnly && (line.discount !== 0 || !near(line.amount!, line.quantity * line.price!))) return UNPROVEN;
+    billSum += line.amount!;
+    const detailId = id(line.orderDetailId), source = current.get(detailId);
+    if (!source) {
+      // The same item under another order line: the link is lost, which says nothing about a change.
+      if ([...current.values()].some(other => id(other.itemId) === id(line.itemId) && id(other.additionId) === id(line.additionId)
+        && (id(line.itemId) || id(line.additionId) || id(other.itemName) === id(line.itemName)))) return UNPROVEN;
+      changed = true; continue;
+    }
+    const sameName = !!id(line.itemName) && id(line.itemName) === id(source.itemName);
+    if (id(line.itemId) !== id(source.itemId) && !(sameName && !(id(line.itemId) && id(source.itemId)))
+      || id(line.additionId) !== id(source.additionId)) {
+      // An ID only one side has is a gap, not another item.
+      if (!(id(line.itemId) && id(source.itemId)) && !(id(line.additionId) && id(source.additionId))) return UNPROVEN;
+      changed = true; continue;
+    }
+    if (!id(line.itemId) && !id(source.itemId) && !id(line.additionId) && !sameName) { if (!id(line.itemName)) return UNPROVEN; changed = true; continue; }
+    if (!itemsOnly && !near(line.price!, source.price)) {
+      if (source.price === 0) return UNPROVEN; // the order's 0 may be a price the POS did not send
+      changed = true; continue;
+    }
+    const parent = id(line.parentLineId), parentLine = parent ? printed.get(parent) : undefined, sourceParent = id(source.parentDetailId);
+    if (!!parent !== !!sourceParent || parent && (!parentLine || id(parentLine.parentLineId))) return UNPROVEN;
+    if (parentLine) {
+      const named = keys.get(id(parentLine.orderDetailId));
+      if (!named) return UNPROVEN;
+      if (named !== keys.get(sourceParent)) { changed = true; continue; }
+    }
+    const key = keys.get(detailId)!;
     billed.set(key, (billed.get(key) ?? 0) + line.quantity);
-    billSum += line.amount;
   }
+  let priced = false, items = 0, options = 0;
+  const freeLines: string[] = [];
+  for (const [key, quantity] of ordered) {
+    const left = quantity - (billed.get(key) ?? 0);
+    if (left < 0) changed = true;
+    if (left <= 0) continue;
+    const lines = [...current].filter(([detailId]) => keys.get(detailId) === key);
+    if (lines[0][1].isOption) options += left; else items += left;
+    if (lines.some(([, line]) => line.price > 0)) priced = true; else freeLines.push(...lines.map(([detailId]) => detailId));
+  }
+  const left = items || options, unbilled = { relation: priced ? "unbilled" as const : "unbilled_free" as const, unbilledQuantity: left, freeLines };
+  if (itemsOnly) return left ? unbilled : changed ? UNPROVEN : { ...UNPROVEN, relation: "same" };
+  if (changed) return { ...UNPROVEN, relation: "changed" };
   // Unmarked leftovers of an earlier issue, or a partly stored bill, do not add up.
-  if (!billed.size || !near(billSum, bill.itemAmount)) return null;
-  let remaining = false, priced = false;
-  for (const [key, line] of current) {
-    const quantity = billed.get(key) ?? 0, parent = id(line.parentDetailId);
-    if (quantity > line.quantity || quantity > 0 && parent && !billed.has(parent)) return null;
-    if (line.quantity > quantity) { remaining = true; priced ||= line.price > 0; }
-  }
-  return !remaining ? "same" : priced ? "unbilled" : null;
+  if (!near(orderSum, order.totalAmount) || !near(billSum, bill.itemAmount!)) return UNPROVEN;
+  return left ? unbilled : { ...UNPROVEN, relation: "same" };
 }
+export const compareOrderBill = (order: { totalAmount: number; lines: OrderLine[] | null }, bill: BillRow) => compareItems(order, bill).relation;
 
 /**
- * The bill evidence of one billReviewOrder or paidBelowOrder. null only for a paid bill proven to cover the whole order:
- * the existing paid rules then apply. A paid bill that cannot be compared never ends the order.
+ * The bill evidence of one billReviewOrder, paidBelowOrder or (cover) paidCoverOrder. null only when the existing
+ * paid rules apply: a paid bill proven to cover the whole order, or, for cover alone, a bill read and found to be
+ * corrected by hand or discounted, whose prices this module does not judge and whose order holds nothing more.
+ * A bill that could not be read never ends the order.
  * bills holds verified versions only (table-bill-evidence-server); sameTable/sameDay are the board's rules.
  */
-export function orderBillEvidence(input: { order: CollectedOrder; receipts: (ReceiptLink & { tableName?: string | null; paidAt?: string | null })[];
+export function orderBillEvidence(input: { order: CollectedOrder; receipts: BillReceipt[];
   bills: ReadonlyMap<number, BillRow>; businessDate: string; now: Date;
-  sameTable: (receiptTable: string | null | undefined) => boolean; sameDay: (at: Date) => boolean }): OrderBill | null {
+  sameTable: (receiptTable: string | null | undefined) => boolean; sameDay: (at: Date) => boolean; cover?: boolean }): OrderBill | null {
   const { order } = input;
   const linked = billsOf(order, input.receipts);
   const active = linked.filter(activeBill);
@@ -161,21 +255,30 @@ export function orderBillEvidence(input: { order: CollectedOrder; receipts: (Rec
   const abnormal = !!row && [row.receivedAmount, row.itemAmount, row.finalAmount].some(value => value !== null && !(finite(value) && value >= 0));
   const facts = row ? { receiptId: row.receiptId, number: row.number, issuedAt: row.refDate, itemAmount: row.itemAmount, finalAmount: row.finalAmount } : {};
   if (paid) {
-    const relation = matches && current && !abnormal ? compareOrderBill(order, row) : null;
     // CUKCUK often leaves the received amount of a paid bill at 0; only a smaller positive one contradicts it.
     const partial = !!row && (row.receivedAmount === null || row.finalAmount === null || row.receivedAmount > 0 && row.receivedAmount < row.finalAmount);
-    if (relation === "same" && !partial) return null;
+    const readable = matches && current && !abnormal;
+    const corrected = !!input.cover && !!row && row.modified !== false;
+    const discounted = !!input.cover && !!row && (receipt.itemTotal == null || row.lines.some(line => line.excluded === false && line.discount !== 0));
+    const { relation, unbilledQuantity } = readable ? compareItems(order, row, discounted) : UNPROVEN;
+    if (readable && !partial && (relation === "same" || corrected || discounted && !relation)) return null;
     // An order last seen before the bill's time may simply be older than its final bill.
-    return relation === "unbilled" && observed > issued
-      ? { relation: "review", reason: "paid_remaining", ...facts, unbilledAmount: order.totalAmount - row!.itemAmount! }
-      : { relation: "review", reason: "paid_unverified", ...facts };
+    const later = observed > issued;
+    return later && (relation === "unbilled" || relation === "unbilled_free")
+      ? { relation: "review", reason: "paid_remaining", ...facts, unbilledQuantity,
+        ...(relation === "unbilled" && !discounted ? { unbilledAmount: order.totalAmount - row!.itemAmount! } : {}) }
+      : { relation: "review", reason: later && relation === "changed" ? "paid_changed" : "paid_unverified", ...facts };
   }
   if (receipt.paymentStatus !== 1 || !matches) return { relation: "review", reason: "bill_mismatch", ...facts };
   // A bill issued after the order was last seen cannot be compared with that order yet.
   if (!current || !(observed >= issued)) return { relation: "review", reason: "unavailable" };
   if (abnormal) return { relation: "review", reason: "bill_mismatch", ...facts };
   if (row.receivedAmount !== 0) return { relation: "review", reason: row.receivedAmount === null ? "unavailable" : "partial_payment", ...facts };
-  const relation = compareOrderBill(order, row);
-  return !relation ? { relation: "review", reason: "items_changed", ...facts }
-    : { relation, ...facts, ...(relation === "unbilled" ? { unbilledAmount: order.totalAmount - row.itemAmount! } : {}) };
+  const { relation, unbilledQuantity, freeLines } = compareItems(order, row);
+  if (relation === "changed") return { relation: "review", reason: "items_changed", ...facts };
+  if (relation === "same") return { relation, ...facts };
+  if (relation === "unbilled") return { relation, ...facts, unbilledQuantity, unbilledAmount: order.totalAmount - row.itemAmount! };
+  // A free item left over is an open order only when the POS itself sent its 0.
+  return relation && freeLines.every(line => row.freeOrderLines?.includes(line)) ? { relation: "unbilled", ...facts, unbilledQuantity }
+    : { relation: "review", reason: "unavailable", ...facts };
 }

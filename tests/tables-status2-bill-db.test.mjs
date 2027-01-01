@@ -12,9 +12,14 @@ import * as autoNormal from '../lib/sales/table-auto-normal.ts';
 
 /** The official migration files themselves: v1 (FIX-02, applied) and v2 (BABA-TABLE-ACCURACY-01). */
 const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
-const BILL_EVIDENCE_V1 = sql('20261231161805_tables_bill_evidence.sql'), BILL_EVIDENCE = sql('20270101072229_tables_bill_evidence_v2.sql');
+const BILL_EVIDENCE_V1 = sql('20261231161805_tables_bill_evidence.sql'), BILL_EVIDENCE = sql('20270101072229_tables_bill_evidence_v2.sql'),
+  BILL_EVIDENCE_V3 = sql('20270101095953_tables_bill_evidence_v3.sql');
+/** What the collector stores with a POS line: its own ID and the numbers the POS sent. */
+const POS_RAW = `create function pos_raw_fixture() returns trigger language plpgsql as $$ begin
+  if new.source='cukcuk' then new.raw_json=coalesce(new.raw_json,'{}')||jsonb_build_object('RefDetailId','ref-'||new.id,'Quantity',new.quantity,'UnitPrice',new.unit_price,'Amount',new.amount); end if;
+  return new; end $$; create trigger pos_raw_fixture before insert or update on pos_sales_receipt_lines for each row execute function pos_raw_fixture();`;
 
-async function setup({ migrated = true, totals = true } = {}) {
+async function setup({ migrated = true, totals = true, v3 = migrated } = {}) {
   const names = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
   const saved = names.map(name => process.env[name]);
   const f = await cleaningServiceFixture({ auto: true, totals, chain: CHAIN, after: NEWEST }), db = f.db, state = { fail: false, before: null, after: null, reads: 0, calls: [], answer: null };
@@ -22,16 +27,18 @@ async function setup({ migrated = true, totals = true } = {}) {
    alter table pos_sales_receipt_lines add column if not exists item_id text, add column if not exists unit_price numeric, add column if not exists amount numeric,
     add column if not exists discount_amount numeric, add column if not exists raw_json jsonb, add column if not exists is_excluded boolean not null default false;
    update pos_sales_receipts set receive_amount=0,is_modified=false,raw_json=raw_json||'{"TotalItem":1,"TotalItemAmount":100000,"DiscountAmount":0,"PromotionAmount":0,"PromotionItemsAmount":0}' where id=100;
+   ${POS_RAW}
    insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,item_id,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json)
     values(1,100,'cukcuk','Synthetic menu',null,1,100000,100000,100000,0,false,'{"OrderDetailID":"line"}');`);
   await addOrder(db, f.day, { id: 'paid-order', status: 2 });
   await db.exec("update pos_open_orders_private.orders set order_date=clock_timestamp()-interval '10 minutes'");
   await db.exec(BILL_EVIDENCE_V1);
   if (migrated) await db.exec(BILL_EVIDENCE);
+  if (v3) await db.exec(BILL_EVIDENCE_V3);
   const rpc = f.adapter.rpc, run = async name => { const change = state[name]; state[name] = null; if (change) await db.exec(change); };
   // state.before / state.after: a change committed just before / after the bill is read.
   // state.answer: what the server receives instead of a context's totals; the database itself is unchanged.
-  f.adapter.rpc = (name, args) => { state.calls.push(name); return name !== 'tables_bill_evidence_v2' ? { abortSignal: async signal => {
+  f.adapter.rpc = (name, args) => { state.calls.push(name); return name !== 'tables_bill_evidence_v3' ? { abortSignal: async signal => {
     const result = await rpc(name, args).abortSignal(signal);
     return state.answer && name.endsWith('_context_v2') && result.data?.enabled ? { data: state.answer(result.data), error: null } : result;
   } } : { abortSignal: async () => {
@@ -39,7 +46,7 @@ async function setup({ migrated = true, totals = true } = {}) {
     if (state.fail) return { data: null, error: { code: '57014' } };
     await run('before');
     try {
-      const data = (await db.query('select public.tables_bill_evidence_v2($1::bigint[]) r', [args.p_receipts])).rows[0].r;
+      const data = (await db.query('select public.tables_bill_evidence_v3($1::bigint[],$2,$3::date,$4::text[]) r', [args.p_receipts, args.p_scope, args.p_day, args.p_orders])).rows[0].r;
       await run('after');
       return { data, error: null };
     } catch (error) { return { data: null, error: { code: error.code } }; }
@@ -108,7 +115,7 @@ test('A -> B -> A: a bill that covers the order only for a moment is never store
     assert.deepEqual([f.state.before, f.state.after], [null, null]); assert.equal(await version(), a); // the hash came back
     assert.equal(during.state, 'unknown'); assert.equal(during.orders[0].bill.reason, 'paid_unverified');
     // Nothing of B was kept: A is read again, and is what it is.
-    const reads = f.state.reads; await blocked(f, 'paid_remaining'); assert.equal(f.state.reads, reads + 1);
+    const reads = f.state.reads; await blocked(f, 'paid_remaining'); assert.equal(f.state.reads, reads + 3); // the board once, then again before each refused write
     // B for real: naturally recovered, paid, observed and cleanable.
     await f.db.exec(bill(2)); assert.equal((await f.tile()).state, 'paid');
     await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
@@ -116,13 +123,15 @@ test('A -> B -> A: a bill that covers the order only for a moment is never store
   } finally { await f.close(); }
 });
 
-test('migration: read only, service role only, the same lines as the version, and safe while absent', async () => {
+test('v2 migration: read only, service role only, the same lines as the version, and not used by the v3 app', async () => {
   const f = await setup({ migrated: false });
   try {
     await quiet(() => blocked(f, 'paid_unverified')); // the new app with v1 only: unknown, and v1 is not used instead
-    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v2','tables_bill_evidence_v2') order by 1")).rows;
+    const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_evidence_v2','tables_bill_evidence_v2','bill_evidence_v3','tables_bill_evidence_v3') order by 1")).rows;
     const before = await others();
     await f.db.exec(BILL_EVIDENCE); assert.deepEqual(await others(), before);
+    await quiet(() => blocked(f, 'paid_unverified')); // the new app with v2 only
+    await f.db.exec(BILL_EVIDENCE_V3); assert.deepEqual(await others(), before);
     assert.equal((await f.tile()).state, 'paid');
     for (const row of (await f.db.query("select p.provolatile v,p.proconfig::text c,has_function_privilege('service_role',p.oid,'execute') s,has_function_privilege('authenticated',p.oid,'execute') u,has_function_privilege('anon',p.oid,'execute') n from pg_proc p where proname in ('bill_evidence_v2','tables_bill_evidence_v2')")).rows)
       assert.deepEqual([row.v, row.s, row.u, row.n, /search_path/.test(row.c)], ['s', true, false, false, true]);
@@ -284,9 +293,9 @@ for (const status of [1, 3]) test(`Status ${status} with unbilled items: no paid
   const f = await setup();
   try {
     await openStatus(f, status);
-    await t.test('fully billed: as before, and no bill is read', async () => {
+    await t.test('fully billed: as before, from one bill read, and another before a write', async () => {
       assert.equal((await f.tile()).state, 'paid'); await f.worker.observeVerifiedPayments();
-      assert.deepEqual([await f.count('payment_observations'), f.state.reads], [1, 0]);
+      assert.deepEqual([await f.count('payment_observations'), f.state.reads], [1, 2]);
       assert.equal((await f.confirm((await f.getDetail()).cleaning.token, 31)).saved, true); assert.equal((await f.tile()).state, 'idle');
     });
     await t.test('item added to a cleaned table with an expired observation: blocked, also for a direct API call', async () => {
@@ -367,7 +376,9 @@ for (const status of [1, 3]) test(`FIX-02, Status ${status}: a missing function 
         f.state.answer = null; assert.equal((await f.tile()).state, added ? 'unknown' : 'idle');
       });
     }
-    await t.test('the POS itself sent no amount, or a discount: a complete answer, the existing rule', async () => {
+    await t.test('the POS itself sent no amount, or a discount: a complete answer; items alone decide', async () => {
+      for (const facts of [{ itemTotal: null, discounts: [null, null, null] }, { itemTotal: '100000', discounts: ['5000', '0', '0'] }]) { f.state.answer = shape(facts); await blocked(f, 'paid_remaining'); } // it holds an item the bill does not
+      await f.db.exec("delete from pos_open_orders_private.order_lines where detail_id='extra'; update pos_open_orders_private.orders set total_amount=100000 where order_id='paid-order'");
       for (const facts of [{ itemTotal: null, discounts: [null, null, null] }, { itemTotal: '100000', discounts: ['5000', '0', '0'] }]) { f.state.answer = shape(facts); assert.notEqual((await f.tile()).state, 'unknown'); }
       f.state.answer = null;
     });
@@ -396,5 +407,89 @@ test('context totals: read only, v1 plus one field, service role only; absent, n
     await f.db.exec('update pos_sales_receipts set total_amount=900000,is_modified=true where id=100'); assert.equal((await f.tile()).state, 'unknown');
     await f.db.exec('update table_operations_private.auto_config set enabled=false');
     assert.deepEqual((await f.db.query("select public.tables_auto_context_v2('x',$1,$2) r", [f.day, f.activation])).rows[0].r, { enabled: false });
+  } finally { await f.close(); }
+});
+
+// --- BABA-TABLE-ACCURACY-02. Synthetic facts only.
+const settled = "update pos_open_orders_private.order_lines set detail_id='line',item_name='Synthetic menu',item_id=null where order_id='paid-order'";
+const swapped = "update pos_open_orders_private.order_lines set detail_id='other',item_name='Other menu',item_id='other-item' where order_id='paid-order'";
+for (const status of [1, 3, 2]) test(`ACCURACY-02, Status ${status}: another item for the same money is never cleaned, observed or returned`, async t => {
+  const f = await setup();
+  try {
+    await openStatus(f, status); assert.equal((await f.tile()).state, 'paid');
+    await f.worker.observeVerifiedPayments(); assert.equal(await f.count('payment_observations'), 1);
+    await t.test('swapped, with a live and with an expired observation', async () => {
+      await f.db.exec(swapped); await blocked(f, 'paid_changed'); await age(f, 15 * 60 + 1); await blocked(f, 'paid_changed');
+    });
+    await t.test('a new server, and one whose bill read fails', async () => {
+      const see = async instance => (await instance.readCleaningState()).overview.tables.find(x => x.id === tableId).orders[0].bill.reason;
+      assert.equal(await see(f.newInstance()), 'paid_changed');
+      f.state.fail = true; assert.equal(await quiet(() => see(f.newInstance())), 'paid_unverified'); f.state.fail = false;
+    });
+    await t.test('the cause gone: the next ordinary read alone recovers it', async () => {
+      await f.db.exec(settled); assert.equal((await f.tile()).state, 'idle'); // its own expired 15 minutes
+    });
+    await t.test('a free item added: held without an amount', async () => {
+      await f.db.exec("insert into pos_open_orders_private.order_lines(scope,business_date,order_id,detail_id,item_name,quantity,price,amount,is_option,is_orphan_option,is_canceled) select scope,business_date,order_id,'gift','Gift',2,0,0,false,false,false from pos_open_orders_private.orders where order_id='paid-order'");
+      await blocked(f, 'paid_remaining'); const { bill } = (await f.tile()).orders[0]; assert.deepEqual([bill.unbilledAmount, bill.unbilledQuantity], [undefined, 2]);
+      await f.db.exec("delete from pos_open_orders_private.order_lines where detail_id='gift'");
+    });
+    await t.test('collected between the decision and the write', async () => {
+      await age(f, 60); const token = (await f.getDetail()).cleaning.token; assert.ok(token);
+      // As a collection commits it: new order rows of a new run, and a new success time.
+      f.setBeforeWrite(db => db.exec(`${swapped}; update pos_open_orders_private.orders set run_id=gen_random_uuid(),observed_at=clock_timestamp() where order_id='paid-order'; update pos_open_orders_private.sync_state set last_success_at=clock_timestamp(),last_attempt_at=clock_timestamp(),last_success_run_id=gen_random_uuid()`));
+      const saved = await f.confirm(token, 51).then(() => 'saved', error => error.message); f.setBeforeWrite(null);
+      t.diagnostic(`write during that collection: ${saved}`);
+      await blocked(f, 'paid_changed'); // whatever the write did, the table is not idle and nothing more is saved
+    });
+  } finally { await f.close(); }
+});
+
+test('ACCURACY-02, Status 2 unpaid: a free item keeps the table in use only when its own collection noted the POS 0', async t => {
+  const f = await setup();
+  try {
+    const scope = (await f.service.readCleaningState()).scope, run = '00000000-0000-4000-8000-00000000f001';
+    const note = (lines, extra = {}) => JSON.stringify({ mode: 'full', orderFreeLines: { version: 1, orders: [{ orderId: 'paid-order', lines }], ...extra } });
+    await f.db.exec("update pos_sales_receipts set payment_status=1,receive_amount=0,ref_date=clock_timestamp()-interval '5 minutes' where id=100");
+    await f.db.exec("insert into pos_open_orders_private.order_lines(scope,business_date,order_id,detail_id,item_name,quantity,price,amount,is_option,is_orphan_option,is_canceled) select scope,business_date,order_id,'gift','Gift',1,0,0,false,false,false from pos_open_orders_private.orders where order_id='paid-order'");
+    await f.db.query("insert into pos_open_orders_private.runs(id,scope,branch_id,business_date,owner_token,status,lease_until,finished_at,manifest) values($1,$2,'b',$3,$1,'committed',clock_timestamp(),clock_timestamp(),$4)", [run, scope, f.day, note(['gift'])]);
+    const show = async (change, manifest) => { // every collection is a new observation
+      await f.db.query('update pos_open_orders_private.runs set manifest=$1::jsonb,status=$2 where id=$3', [manifest ?? note(['gift']), 'committed', run]); if (change) await f.db.exec(change);
+      await f.db.exec('update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()');
+      const tile = await f.tile(); return [tile.state, tile.orders[0].bill.relation, tile.orders[0].bill.reason, tile.orders[0].bill.unbilledAmount, tile.orders[0].bill.unbilledQuantity]; };
+    const unproven = ['unknown', 'review', 'unavailable', undefined, undefined], inUse = ['occupied', 'unbilled', undefined, undefined, 1], own = `update pos_open_orders_private.orders set run_id='${run}'`;
+    await t.test('no note from its run (every earlier collection): not guessed', async () => assert.deepEqual(await show(), unproven));
+    await t.test('noted: in use, one read per collection', async () => {
+      assert.deepEqual(await show(own), inUse); const reads = f.state.reads; await f.tile(); await f.getDetail(); assert.equal(f.state.reads, reads);
+      assert.deepEqual(await show(), inUse); assert.equal(f.state.reads, reads + 1); assert.equal((await f.getDetail()).cleaning.enabled, false);
+    });
+    for (const [name, manifest] of Object.entries({ 'another line': note(['line']), 'another order': JSON.stringify({ orderFreeLines: { version: 1, orders: [{ orderId: 'x', lines: ['gift'] }] } }), 'another version': note(['gift'], { version: 2 }), 'no manifest key': '{}' }))
+      await t.test(name, async () => assert.deepEqual(await show(null, manifest), unproven));
+    await t.test('run not committed', async () => { await show(); await f.db.exec(`update pos_open_orders_private.runs set status='failed'`); await f.db.exec('update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()');
+      assert.equal((await f.tile()).orders[0].bill.reason, 'unavailable'); });
+    await t.test('read failed after a good one: not reused for the next collection, recovered after it', async () => {
+      assert.deepEqual(await show(), inUse); f.state.fail = true; assert.deepEqual(await quiet(() => show()), unproven); f.state.fail = false; assert.deepEqual(await show(), inUse);
+    });
+    await t.test('billed as well: waiting for the payment', async () => {
+      await f.db.exec(`update pos_sales_receipts set raw_json=raw_json||'{"TotalItem":2}' where id=100; insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled,raw_json) values(9,100,'cukcuk','Gift',1,0,0,0,0,false,'{"OrderDetailID":"gift"}')`);
+      const tile = await f.tile(); assert.deepEqual([tile.state, tile.paymentPending, tile.orders[0].bill.relation], ['unknown', true, 'same']);
+    });
+  } finally { await f.close(); }
+});
+
+test('ACCURACY-02: a line of another source is outside the version, yet a remembered bill never lets it through to a write', async () => {
+  const f = await setup();
+  try {
+    const token = (await f.getDetail()).cleaning.token; assert.ok(token);
+    const version = await billVersion(f), reads = f.state.reads;
+    await f.db.exec("insert into pos_sales_receipt_lines(id,receipt_id,source,item_name,quantity,unit_price,amount,final_amount,discount_amount,is_canceled) values(3,100,'manual','Extra',1,1,1,1,0,false)");
+    assert.equal(await billVersion(f), version);
+    await assert.rejects(() => f.confirm(token, 71), /CLEANING_STALE/); assert.equal(f.state.reads, reads + 1);
+    await f.worker.observeVerifiedPayments(); assert.deepEqual([await f.count('payment_observations'), await f.count('cleaning_events')], [0, 0]);
+    // The next collection: the board reads it again as well, on every server.
+    await f.db.exec('update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()');
+    await blocked(f, 'paid_unverified');
+    await f.db.exec("delete from pos_sales_receipt_lines where id=3; update pos_open_orders_private.orders set observed_at=clock_timestamp(); update pos_open_orders_private.sync_state set last_success_at=clock_timestamp()");
+    assert.equal((await f.tile()).state, 'paid');
   } finally { await f.close(); }
 });

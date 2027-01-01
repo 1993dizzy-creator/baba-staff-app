@@ -304,6 +304,26 @@ export type OrderLine = {
   isCanceled: boolean;
 };
 
+/** Price, UnitPrice and Amount normalize to 0 when the POS did not send them. Only lines of THIS response whose
+ * 0 the POS really sent are in here; a stored line read back from the DB never is. */
+const sentFree = new WeakSet<OrderLine>();
+export const ORDER_FREE_LINES_KEY = "orderFreeLines";
+export const MAX_FREE_LINE_ORDERS = 20, MAX_FREE_LINES = 50;
+
+/**
+ * Optional evidence in the existing run manifest: the lines of Status 2 orders that are free in the POS itself.
+ * Nothing is added without one, and an order beyond the limits is left out (unproven), never cut short.
+ */
+export function withFreeLines(manifest: Record<string, unknown>, orders: CollectedOrder[]) {
+  if (Object.prototype.hasOwnProperty.call(manifest, ORDER_FREE_LINES_KEY)) return manifest;
+  const found = orders.flatMap((order) => {
+    const lines = order.status === 2 && !order.quarantineReason && !order.closureReceiptId && !order.mergeTargetOrderId
+      ? (order.lines ?? []).filter((line) => sentFree.has(line)).map((line) => line.detailId) : [];
+    return lines.length && lines.length <= MAX_FREE_LINES ? [{ orderId: order.orderId, lines }] : [];
+  }).slice(0, MAX_FREE_LINE_ORDERS);
+  return found.length ? { ...manifest, [ORDER_FREE_LINES_KEY]: { version: 1, orders: found } } : manifest;
+}
+
 function normalizeLine(row: unknown): OrderLine {
   if (!isObject(row)) throw new OpenOrderSyncError("order_detail_lines_missing", "line");
   const detailId = toId(pick(row, ["Id", "ID", "OrderDetailId", "OrderDetailID"]));
@@ -313,7 +333,7 @@ function normalizeLine(row: unknown): OrderLine {
   const additionId = toId(pick(row, ["AdditionId", "AdditionID", "InventoryItemAdditionID"])) || null;
   const itemName = pick(row, ["ItemName", "Name"]);
   const unitName = pick(row, ["UnitName"]);
-  return {
+  const line: OrderLine = {
     detailId,
     parentDetailId,
     additionId,
@@ -331,6 +351,10 @@ function normalizeLine(row: unknown): OrderLine {
     // Quantity reduced to zero (or negative return lines) carries no current sale.
     isCanceled: quantity <= 0,
   };
+  // Every price field the POS sent must be that 0: one it contradicts proves nothing.
+  const prices = [row.Price, row.UnitPrice].filter((value) => value !== undefined && value !== null);
+  if (quantity > 0 && prices.length && prices.every((value) => toFiniteNumber(value) === 0) && toFiniteNumber(row.Amount) === 0) sentFree.add(line);
+  return line;
 }
 
 /**
@@ -347,6 +371,7 @@ export function normalizeOrderLines(rows: unknown): OrderLine[] {
     const existing = byId.get(line.detailId);
     if (existing) {
       if (existing.fingerprint !== fingerprint) throw new OpenOrderSyncError("order_detail_duplicate_line", line.detailId);
+      if (!sentFree.has(line)) sentFree.delete(existing.line);
       continue;
     }
     byId.set(line.detailId, { line, fingerprint });
@@ -1296,7 +1321,8 @@ export async function runOpenOrderSync(
         orders, unverifiedListings, detectedAt: now(), staleAfterMs: DEFAULT_STALE_AFTER_MS,
       }, checkpoint))
       : manifestWithChanges;
-    let commitManifest: Record<string, unknown> = retryEnabled ? { ...observedManifest, mergeRetryVersion: 1 } : observedManifest;
+    const evidenceManifest = withFreeLines(observedManifest, orders);
+    let commitManifest: Record<string, unknown> = retryEnabled ? { ...evidenceManifest, mergeRetryVersion: 1 } : evidenceManifest;
     const scopedReservationEvidence = Boolean(deps.onCommitted) && previous.reservationScopeVersion === 1;
     const baselineSync = previous.sync as { lastSuccessAt?: unknown } | null | undefined;
     if (scopedReservationEvidence) {

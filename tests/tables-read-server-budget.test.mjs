@@ -120,17 +120,20 @@ test('remainder: blocked with the bill read failing, by the context, by its fall
   const direct = { pos_open_orders_read: board(150000), receipts: { data: [{ ...billAt, ...totals }], error: null } };
   // Every fixture() is a new server instance: nothing is remembered between these reads.
   for (const [name, change, answers, calls] of [
-    ['auto and manual', {}, { ...context, tables_bill_evidence_v2: { data: null, error: { code: '57014' } } }, ['tables_auto_context_v1', 'tables_bill_evidence_v2']],
-    ['auto only', auto, { ...context, tables_bill_evidence_v2: { data: [], error: null } }, ['tables_auto_context_v1', 'tables_bill_evidence_v2']],
-    ['manual only', manual, { ...context, tables_bill_evidence_v2: { data: null, error: { code: 'PGRST202' } } }, ['tables_cleaning_context_v1', 'tables_bill_evidence_v2']],
+    ['auto and manual', {}, { ...context, tables_bill_evidence_v3: { data: null, error: { code: '57014' } } }, ['tables_auto_context_v1', 'tables_bill_evidence_v3']],
+    ['auto only', auto, { ...context, tables_bill_evidence_v3: { data: [], error: null } }, ['tables_auto_context_v1', 'tables_bill_evidence_v3']],
+    ['manual only', manual, { ...context, tables_bill_evidence_v3: { data: null, error: { code: 'PGRST202' } } }, ['tables_cleaning_context_v1', 'tables_bill_evidence_v3']],
     ['both contexts failed', {}, { tables_auto_context_v1: failed, tables_cleaning_context_v1: failed, ...direct }, ['tables_auto_context_v1', 'tables_cleaning_context_v1', 'pos_open_orders_read', 'receipts']],
     ['both off', off, direct, ['pos_open_orders_read', 'receipts']],
   ]) await withFlags(async () => { const f = fixture(answers); assert.deepEqual(bar4(await f.run()), ['unknown', 'paid_unverified'], name); assert.deepEqual(f.calls, calls, name); }, change);
 });
 
-test('remainder: an equal order costs no extra read; totals that are missing for a paid bill are a failed read', async () => {
+test('remainder: an equal order last seen before the bill costs no extra read, after it one; totals that are missing for a paid bill are a failed read', async () => {
   const equal = contextAt(100000, given); equal.data.keys = { x: {} };
   await withFlags(async () => { const f = fixture({ tables_cleaning_context_v1: equal }), view = await f.run();
+    assert.deepEqual([bar4(view), f.calls], [['unknown', 'paid_unverified'], ['tables_cleaning_context_v1', 'tables_bill_evidence_v3']]); }, { BABA_TABLE_AUTO_NORMAL_ENABLED: 'false' });
+  const early = structuredClone(equal); early.data.snapshot.orders[0].providerObservedAt = `${day}T13:19:00Z`;
+  await withFlags(async () => { const f = fixture({ tables_cleaning_context_v1: early }), view = await f.run();
     assert.deepEqual([bar4(view), f.calls], [['paid', undefined], ['tables_cleaning_context_v1']]); }, { BABA_TABLE_AUTO_NORMAL_ENABLED: 'false' });
   for (const broken of [{}, { 7: null }, { 7: {} }, { 7: { itemTotal: '100000' } }, { 7: { discounts: ['0', '0', '0'] } }, { 7: { itemTotal: '100000', discounts: ['0', '0'] } }, { 7: given[7], 8: given[7] }, { 8: given[7] }, []]) await withFlags(async () => {
     // Not accepted as "no remainder": the board is rebuilt from the separate reads, which see it.
@@ -147,12 +150,12 @@ test('FIX-02: functions missing: v1 is never asked; the separate reads only disp
     assert.deepEqual(f.requested, path); return view; };
   await withFlags(async () => {
     assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals })), ['unknown', 'paid_unverified']);
-    const shown = await read(100000, { ...billAt, ...totals }); assert.deepEqual(bar4(shown), ['paid', undefined]);
+    const shown = await read(100000, { ...billAt, ...totals }); assert.deepEqual(bar4(shown), ['unknown', 'paid_unverified']); // these reads carry no bill items
     assert.equal(shown.tables.find(t => t.name === 'BAR4').paymentObservation, undefined); // no timer, no return
     for (const key of Object.keys(totals)) { const view = await read(100000, { ...billAt, ...totals, [key]: undefined });
       assert.ok(view.tables.every(t => t.state === 'unknown'), key); assert.equal(view.snapshotStatus === 'ok', false); }
     assert.deepEqual(bar4(await read(100000, { ...billAt, ...totals, item_total: 'abc' })), ['unknown', 'paid_unverified']);
-    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, item_total: null })), ['paid', undefined]); // the POS sent none: existing rule
-    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, discount: '5000' })), ['paid', undefined]);
+    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, item_total: null })), ['unknown', 'paid_unverified']); // not comparable, and its items were not read
+    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, discount: '5000' })), ['unknown', 'paid_unverified']);
   });
 });

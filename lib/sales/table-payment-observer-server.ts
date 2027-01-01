@@ -22,7 +22,7 @@ export async function observeVerifiedPayments() {
   const activation = autoNormalActivation();
   if (!activation) return;
   try {
-    const state = await readCleaningState(new Date(), 2_000);
+    const state = await readCleaningState(new Date(), 2_000, undefined, undefined, true);
     if (!state?.context.observations || state.base.snapshotStatus !== "ok") return;
     const tables = state.base.tables.filter(t => t.state === "paid" && state.context.keys[t.id]?.autoKey)
       .map(t => ({ tableId: t.id, receiptId: state.context.keys[t.id].receiptId, autoKey: state.context.keys[t.id].autoKey }));
