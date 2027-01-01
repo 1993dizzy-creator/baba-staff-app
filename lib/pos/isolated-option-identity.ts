@@ -20,6 +20,7 @@ export type CatalogProduct = {
   id: number;
   pos_item_id: string;
   item_code: string | null;
+  catalogVersion: number;
   is_active: boolean;
   kind: "item" | "set";
   options: readonly CatalogOption[];
@@ -28,14 +29,17 @@ export type CatalogProduct = {
 };
 
 type CatalogOption = { id: string; name: string; unitPrice: number; isActive: boolean };
+type OptionOrigin = "pos-original" | "app-manual";
 
 export type OptionRelation = {
   provider: string;
+  receiptSource: ReceiptEvidence["source"];
+  optionOrigin: OptionOrigin;
   parentPosItemId: string;
   rawOptionId: string;
   canonicalOptionId: string;
-  catalogSnapshot: Pick<CatalogOption, "name" | "unitPrice">;
-  evidence: { kind: "provider" | "approved_alias" | "candidate"; reference: string };
+  catalogSnapshot: Pick<CatalogOption, "name" | "unitPrice"> & { version: number };
+  evidence: { kind: "provider" | "approved_alias" | "candidate"; reference: string; verified: boolean };
   version: number;
   active: boolean;
   validFrom: string;
@@ -49,6 +53,7 @@ export type ReceiptEvidence = {
   businessDate: string;
   lines: readonly ReceiptLine[];
   catalog: readonly CatalogProduct[];
+  // Reviewed relation records from the source snapshot. Receipt JSON cannot supply these.
   relations: readonly OptionRelation[];
   relationVersion: number;
 };
@@ -81,7 +86,7 @@ function sourceValue(raw: ReceiptLine["raw_json"], fields: readonly string[]) {
 
 export function receiptLine(evidence: ReceiptEvidence, ref: string | null) {
   if (!Number.isSafeInteger(evidence.receiptId) || evidence.receiptId <= 0 || evidence.provider !== "cukcuk"
-    || (evidence.source !== "cukcuk" && evidence.source !== "manual")) return review("receipt_scope");
+    || (evidence.source !== "cukcuk" && evidence.source !== "manual") || !validDate(evidence.businessDate)) return review("receipt_scope");
   const key = id(ref);
   if (!key) return review("line_reference");
   const matches = evidence.lines.filter((line) => line.receipt_id === evidence.receiptId && id(line.ref_detail_id) === key);
@@ -142,22 +147,27 @@ function validDate(value: string) {
   return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
 }
 
-function selectRelation(evidence: ReceiptEvidence, product: CatalogProduct, rawOptionId: string) {
+function optionOrigin(line: ReceiptLine): OptionOrigin | null {
+  const origin = line.raw_json.source;
+  if (origin === "manual-receipt-edit" || origin === "manual-receipt-create" && line.source === "manual") return "app-manual";
+  if (line.source === "cukcuk" && (origin == null || origin === "cukcuk")) return "pos-original";
+  return null;
+}
+
+function selectRelation(evidence: ReceiptEvidence, product: CatalogProduct, rawOptionId: string, origin: OptionOrigin) {
   const matches = evidence.relations.filter((relation) => relation.provider === product.source
+    && relation.receiptSource === evidence.source && relation.optionOrigin === origin
     && relation.parentPosItemId === product.pos_item_id && relation.rawOptionId === rawOptionId
     && relation.active === true && relation.evidence.kind !== "candidate");
   if (!matches.every((r) => validDate(r.validFrom) && (r.validThrough === null
       || (validDate(r.validThrough) && r.validThrough >= r.validFrom)))) return review("option_relation");
   const current = matches.filter((r) => r.validFrom <= evidence.businessDate
     && (r.validThrough === null || r.validThrough >= evidence.businessDate));
-  if (current.some((r) => (r.evidence.kind !== "provider" && r.evidence.kind !== "approved_alias")
-    || !id(r.evidence.reference) || r.version !== evidence.relationVersion
+  if (current.some((r) => (r.evidence.kind !== "approved_alias" && (r.evidence.kind !== "provider" || origin !== "pos-original"))
+    || r.evidence.verified !== true || !id(r.evidence.reference) || r.version !== evidence.relationVersion
     || !Number.isSafeInteger(r.version) || r.version <= 0)) return review("option_relation");
-  const official = current.find((r) => r.evidence.kind === "provider");
-  const aliases = current.filter((r) => r.evidence.kind === "approved_alias");
-  if (current.length - aliases.length > 1 || aliases.length > 1
-    || new Set(current.map((r) => r.canonicalOptionId)).size > 1) return review("option_relation");
-  return { status: "identified" as const, relation: official ?? aliases[0] };
+  if (current.length > 1) return review("option_relation");
+  return { status: "identified" as const, relation: current[0] };
 }
 
 // Same-receipt identity only. Names, prices and sort order cannot supply an ID.
@@ -165,8 +175,10 @@ export function identifyReceiptOption(evidence: ReceiptEvidence, optionRef: stri
   const result = receiptLine(evidence, optionRef);
   if (result.status === "review") return result;
   const { line } = result;
+  const origin = optionOrigin(line);
   const link = parentReference(line);
-  if (line.is_option !== true || line.ref_detail_type !== 2 || !validDate(evidence.businessDate)) return review("line_kind");
+  if (!origin) return review("receipt_scope");
+  if (line.is_option !== true || line.ref_detail_type !== 2) return review("line_kind");
   if (!link.valid || !link.value || link.value === id(line.ref_detail_id)) return review("parent_reference");
   const parent = receiptLine(evidence, link.value);
   if (parent.status === "review") return parent;
@@ -176,7 +188,7 @@ export function identifyReceiptOption(evidence: ReceiptEvidence, optionRef: stri
   const raw = sourceValue(line.raw_json, additionFields);
   if (!raw.valid || !raw.value || product.kind === "set" || product.children?.length
     || !productClaims(line, product)) return review("option_identity");
-  const evidenceMatch = selectRelation(evidence, product, raw.value);
+  const evidenceMatch = selectRelation(evidence, product, raw.value, origin);
   if (evidenceMatch.status === "review") return evidenceMatch;
   const { relation } = evidenceMatch;
   const direct = product.options.some((option) => option.id === raw.value);
@@ -186,7 +198,9 @@ export function identifyReceiptOption(evidence: ReceiptEvidence, optionRef: stri
   const option = candidates[0];
   if (candidates.length !== 1 || option.isActive !== true || !id(option.name)
     || !Number.isFinite(option.unitPrice) || option.unitPrice < 0) return review("option_identity");
-  if (relation && (relation.catalogSnapshot.name !== option.name || relation.catalogSnapshot.unitPrice !== option.unitPrice)) {
+  if (relation && (relation.catalogSnapshot.version !== product.catalogVersion
+    || !Number.isSafeInteger(product.catalogVersion) || product.catalogVersion <= 0
+    || relation.catalogSnapshot.name !== option.name || relation.catalogSnapshot.unitPrice !== option.unitPrice)) {
     return review("option_catalog_drift");
   }
   return {
