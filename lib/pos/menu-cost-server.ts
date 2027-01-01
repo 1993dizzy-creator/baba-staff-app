@@ -18,6 +18,13 @@ import { supabaseServer } from "@/lib/supabase/server";
 // Verifying and confirming "no ingredient cost" is for these roles; the database checks the account again.
 export const COST_VERIFY_ROLES: readonly string[] = ["owner", "master"];
 export const SALES_DAYS = 30;
+export async function isOptionVerificationGuardReady() {
+  const name = "pos_option_preparation_ready_v1";
+  const { data, error } = await supabaseServer.rpc(name, {}).abortSignal(AbortSignal.timeout(8000));
+  if (isInventoryRpcMissing(error, name)) return false;
+  if (error) throw error;
+  return data === true;
+}
 const PAGE_SIZE = 1000;
 const nullableNumber = (value: unknown) => (value === null || value === undefined ? null : Number(value));
 
@@ -37,6 +44,7 @@ async function readAll<T>(page: (from: number, to: number) => Page, signal?: Abo
 type CoreContext = {
   priceDates: Array<[number, string | null]>;
   recipes: CostRecipe[];
+  optionPreparations?: MenuCostCoreData["optionPreparations"];
 };
 type Context = CoreContext & {
   sales: Array<Omit<SaleRow, "quantity" | "amount"> & { quantity: number | string; amount: number | string }>;
@@ -186,6 +194,7 @@ async function readMenuCostData<T extends CoreContext>(read: Promise<T | null>, 
       quantity: Number(keg.quantity_per_pos_unit), unit: keg.unit || "ml",
     })),
     recipes: context?.recipes ?? [],
+    ...(Array.isArray(context?.optionPreparations) ? { optionPreparations: context.optionPreparations } : {}),
   };
   return { core, context };
 }
@@ -243,6 +252,7 @@ export async function loadCostRecipeTarget(productId: number) {
     option.optionType === "addition" && option.isActive && option.hasProviderId).map((option) => option.id);
   return {
     isSet: readCostSetChildren(product, []).length > 0,
+    posItemId: product.pos_item_id,
     options: ids.filter((id, index) => ids.indexOf(id) === index && ids.lastIndexOf(id) === index),
   };
 }

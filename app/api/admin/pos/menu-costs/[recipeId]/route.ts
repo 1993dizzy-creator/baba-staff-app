@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import { evaluateLines, type CostRecipe } from "@/lib/pos/menu-cost";
-import { COST_VERIFY_ROLES, loadCostItems, loadCostRecipeTarget, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
+import { COST_VERIFY_ROLES, isOptionVerificationGuardReady, loadCostItems, loadCostRecipeTarget, loadRecipeVersions } from "@/lib/pos/menu-cost-server";
+import { getOptionPreparationPolicy } from "@/lib/pos/option-preparation";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -45,6 +46,8 @@ export async function POST(req: Request, context: Context) {
       loadCostRecipeTarget(recipe.productId),
     ]);
     if (target?.isSet) return fail("COST_RECIPE_SET", 409);
+    if (recipe.optionId && getOptionPreparationPolicy(recipe.productId, target?.posItemId ?? null)
+      && !(await isOptionVerificationGuardReady())) return fail("POS_OPTION_UNAVAILABLE", 503);
     const { total, lines } = evaluateLines(recipe.lines, new Map(items.map((item) => [item.id, item])));
     if (total === null) return fail("COST_RECIPE_INCOMPLETE", 409);
     const shown = new Map(shownPrices.map((row) => (Array.isArray(row) ? [row[0], row[1]] : [null, null])));
@@ -59,6 +62,7 @@ export async function POST(req: Request, context: Context) {
       const code = getSupabaseErrorCode(error);
       if (code === "42501") return fail("FORBIDDEN", 403);
       if (code === "P0001" && error.message === "COST_RECIPE_SET") return fail("COST_RECIPE_SET", 409);
+      if (code === "P0001" && error.message === "POS_OPTION_MEASUREMENT_REQUIRED") return fail(error.message, 409);
       if (code === "55P03") return fail("COST_RECIPE_CONFLICT", 409);
       throw error;
     }

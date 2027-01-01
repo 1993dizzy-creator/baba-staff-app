@@ -7,6 +7,7 @@ import { menuConnectionText, menuCostText, menuDeductionText, menuVariantsText }
 import { classifyMenu, menuTitle } from '../lib/pos/menu-part.ts';
 import { POS_MENU_NAMES } from './helpers/pos-menu-names.mjs';
 import { stockItems } from './helpers/inventory-stock.mjs';
+import { optionPreparationText } from '../lib/text/option-preparation.ts';
 
 const css = 'body{margin:0;font-family:Arial,sans-serif} *{box-sizing:border-box} button,input,select{font-family:inherit}\n'
   + '@scope (.page) {\n' + readFileSync('app/(protected)/admin/pos/mappings/page.module.css', 'utf8') + '\n}\n'
@@ -22,6 +23,7 @@ const mapping = (productId, type, over = {}) => ({ productId, optionId: null, ty
 const sale = (posItemId, quantity, amount, over = {}) => ({ kind: 'item', posItemId, code: null, name: null, quantity, amount, ...over });
 const DATA = {
   deductionLegacyCodes: [],
+  optionPreparations: [],
   storage: 'ready', canVerify: true, salesFrom: '2026-11-27', salesThrough: '2026-12-26',
   menus: [menu(1, 'L3', 'Bia Sapporo / 사포로', 'Bia tươi', 70000), menu(2, 'S3', "Rượu pha chế jack's whirlwind", 'Signature Cocktail', 250000), menu(3, 'T3', 'Rượu pha chế HIGHBALL', 'Highball', 0, { options: [{ id: 'jack', name: 'Jack Daniel', group: 'g', price: 170000 }, { id: 'jim', name: 'Jim Beam', group: 'g', price: 160000 }] }),
     menu(4, 'CB1', 'Combo pizza & gà', 'Combo', 690000, { children: [{ productId: 5, name: 'Pizza', quantity: 1 }, { productId: 2, name: 'Cocktail', quantity: 1 }] }), menu(5, 'A2', 'Gorgonzola / 고르곤졸라 (Size L) pizza', 'Pizza', 280000), menu(6, 'Z1', 'Cocktail miễn phí / 무료 칵테일', 'Signature Cocktail', 0)],
@@ -37,6 +39,7 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
     window.qa.lang = lang; window.user = user ?? undefined; window.db = structuredClone(data); window.sent = []; window.gets = []; window.mode = ''; window.versions = {}; window.requests = {}; window.confirmAnswer = true;
     window.deductionMode = ''; window.deductionRequests = {}; window.deductionEnabled = deductionEnabled;
     window.connectionMode = ''; window.connectionRequests = {};
+    window.preparationMode = '';
     window.confirm = () => window.confirmAnswer;
     const json = (body, status = 200) => Response.json(body, { status });
     window.fetch = async (url, init) => { url = String(url);
@@ -97,6 +100,27 @@ async function open(f, { lang = 'ko', width = 390, data = DATA, query = '', user
         }
         return json({ ok: true, items: [], summary: {}, data: [] }); }
       const body = JSON.parse(init.body); window.sent.push({ url, body }); await new Promise(done => setTimeout(done, 60));
+      if (url.endsWith('/option-preparation')) {
+        const state = window.db.optionPreparations?.find(({ context }) => context.productId === body.productId && context.optionId === body.optionId);
+        if (!state) return json({ ok: false, code: 'POS_OPTION_UNAVAILABLE' }, 503);
+        if (body.action === 'review') {
+          const recipe = window.db.recipes.find((recipe) => recipe.productId === body.productId && recipe.optionId === body.optionId);
+          state.context.recipeVersion = recipe?.version ?? null;
+          state.context.recipeId = recipe?.id ?? null;
+          state.recipeSaved = Boolean(recipe);
+          return json({ ok: true, state });
+        }
+        const scope = body.receiptSource === 'manual' ? 'manual' : body.optionOrigin === 'app-manual' ? 'edited' : 'pos';
+        if (body.action === 'prepare' && state.sources[scope].verified && body.confirmed) {
+          state.plan = { version: 1, itemIds: body.itemIds, materials: state.context.materials,
+            recipeVersion: state.context.recipeVersion };
+          state.sources[scope].current = true;
+          state.sources[scope].planVersion = 1;
+          if (window.preparationMode === 'lost') { window.preparationMode = ''; throw new Error('Simulated lost response'); }
+          return json({ ok: true, state, changed: true });
+        }
+        return json({ ok: false, code: 'POS_OPTION_REVIEW' }, 409);
+      }
       if (url.endsWith('/menu-connection')) {
         if (window.connectionMode === 'conflict') {
           window.connectionMode = '';
@@ -201,6 +225,154 @@ const info = async (page, id) => {
 const search = async (page, t) => { const d = page.getByRole('dialog'); if (!await d.locator('[data-add]').count()) await d.getByRole('button', { name: t.add, exact: true }).click(); return d.getByRole('searchbox', { name: t.addSearch }); };
 const add = async (page, t, text, id, quantity) => { const d = page.getByRole('dialog'); await (await search(page, t)).fill(text); await d.locator(`[data-item="${id}"]`).click(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]:focus`).waitFor(); await d.locator(`[data-line="${id}"] input[inputmode=decimal]`).fill(quantity); };
 const fixture = () => maintenanceFixture('app/(protected)/admin/pos/mappings/page.tsx', stubs, { css });
+
+const prepOption = (id, name, price) => ({ id, name, price, group: 'POS' });
+const prepRelation = (approved) => ({ version: approved ? 2 : null, valid: approved, source: approved ? 'cukcuk' : null,
+  origin: approved ? 'pos-original' : null, validFrom: approved ? '2026-12-01T08:00:00Z' : null,
+  rawId: approved ? 'synthetic-raw-approved' : null, evidence: approved ? 'Synthetic approved visual fixture' : null,
+  approvedBy: approved ? 1 : null, validUntil: approved ? '2099-12-01T08:00:00Z' : null });
+const prepSource = (verified = false) => ({ relationship: prepRelation(verified), canMeasure: verified,
+  verified, current: false, planVersion: null });
+const prepMaterial = (itemId, name, quantity, inputUnit, packQuantity, usable, managedQuantity) => ({
+  itemId, name, nameVi: name, inputUnit, quantity, unit: itemId === 3 ? 'Kg' : 'Chai',
+  packQuantity, packUnit: packQuantity ? 'ml' : null, usable, managedQuantity,
+});
+const prepBasis = (productId, optionId, policy, over = {}) => ({
+  context: { productId, posId: `synthetic-product-${productId}`, optionId, policy, recipeId: null, recipeVersionId: null,
+    recipeVersion: null, baseRecipeVersion: null, materials: [], ...over.context },
+  catalogIds: [optionId],
+  observedRawId: `synthetic-raw-${optionId}`, optionActive: true, policyHold: false, policyAllowed: true,
+  verified: Boolean(over.verified), measured: Boolean(over.verified), recipeSaved: false,
+  sources: { pos: prepSource(over.verified), manual: prepSource(over.verified), edited: prepSource() }, plan: null,
+});
+
+for (const width of [320, 390, 1280]) test(`B2 approved design states in KO and VI at ${width}px`, async () => {
+  const f = await fixture();
+  try {
+    const menus = DATA.menus.map(entry => entry.id === 3 ? { ...entry, code: 'T2', name: 'GIN TONIC',
+      options: [prepOption('bombay', 'Bombay Sapphire Gin', 170000), prepOption('roku', 'Roku Japan Gin', 200000),
+        prepOption('song', 'Song Cai Floral Gin (vietnamese gin)', 220000)] } : entry);
+    menus.push(menu(8, 'B1', 'Fried Chicken / 후라이드 치킨 반마리', 'Chicken', 190000,
+      { options: [prepOption('whole', 'Một con / 한마리', 160000)] }));
+    const saved = (id, optionId, itemId, itemName, pack, amount, verifiedAt = null) => ({
+      id, targetType: 'option', productId: 3, optionId, version: 1, kind: 'recipe', note: null,
+      savedAt: '2026-12-01T00:00:00Z', savedBy: 'Owner', verifiedAt, verifiedBy: verifiedAt ? 'Owner' : null,
+      verifiedUnitCost: verifiedAt ? 18000 : null, lines: [{ inventoryItemId: itemId, quantity: amount, unit: 'ml',
+        itemName, itemUnit: 'Chai', itemContentQuantity: pack, itemContentUnit: 'ml' }],
+    });
+    const data = { ...DATA, menus, canApproveOptionRelations: true,
+      inventory: [...DATA.inventory, item(8, 'Bombay Sapphire Gin 750ml', 'Bombay Sapphire Gin 750ml', 'Chai', 560000,
+        { contentQuantity: 700, contentUnit: 'ml' }), item(9, 'Song Cai Floral Gin', 'Song Cai Floral Gin', 'Chai', 450000,
+        { contentQuantity: 750, contentUnit: 'ml' })],
+      mappings: DATA.mappings.filter(entry => entry.optionId !== 'jack'),
+      recipes: [saved(10, 'bombay', 8, 'Bombay Sapphire Gin 750ml', 700, 45), saved(11, 'song', 9, 'Song Cai Floral Gin', 750, 30, '2026-12-02T00:00:00Z')],
+      optionPreparations: [
+        prepBasis(8, 'whole', 'increment_only'),
+        prepBasis(3, 'bombay', 'complete_drink', { context: { recipeVersion: 1, recipeId: 10, recipeVersionId: 10,
+          materials: [prepMaterial(8, 'Bombay Sapphire Gin 750ml', 45, 'ml', 700, false, 0.0643)] } }),
+        prepBasis(3, 'roku', 'complete_drink'),
+        prepBasis(3, 'song', 'complete_drink', { verified: true, context: { recipeVersion: 1, recipeId: 11, recipeVersionId: 11,
+          materials: [prepMaterial(9, 'Song Cai Floral Gin', 30, 'ml', 750, true, 0.04)] } }),
+      ],
+    };
+    for (const lang of ['ko', 'vi']) {
+      const page = await open(f, { lang, width, data });
+      const t = menuCostText[lang], p = optionPreparationText[lang], d = page.getByRole('dialog');
+      const card = d.locator('[data-option-preparation]');
+      const close = () => d.getByRole('button', { name: t.close, exact: true }).click();
+      const overflow = () => d.evaluate(el => el.scrollWidth > el.clientWidth);
+      const capture = name => width === 390 && ((lang === 'ko' && name === 'review') || (lang === 'vi' && name === 'ready-comparison'))
+        ? shot(page, `B2-FIX-01-${lang}-${width}-${name}`) : Promise.resolve();
+      await page.locator('[data-part=kitchen]').click();
+      await row(page, 8).click();
+      await d.locator('[data-option-rows] button').first().click();
+      await d.getByText(p.half, { exact: true }).waitFor();
+      assert.equal(await card.count(), 0);
+      await add(page, t, 'pasley', 4, '1200.125');
+      await d.locator('[data-line="4"] input[inputmode=decimal]').blur();
+      assert.equal(await d.locator('[data-line="4"] input[inputmode=decimal]').inputValue(), '1,200.125');
+      await page.evaluate(() => { window.confirmAnswer = false; });
+      await close();
+      assert.equal(await d.locator('[data-line="4"] input[inputmode=decimal]').count(), 1);
+      assert.equal(await overflow(), false);
+      await capture('kitchen-increment');
+      await page.evaluate(() => { window.confirmAnswer = true; });
+      await close();
+      await (await see(page, 3)).click();
+      await d.getByText(p.bar, { exact: true }).waitFor();
+      assert.equal(await d.locator('[data-add]').count(), 0);
+      assert.equal(await d.locator('[data-option-rows] button').count(), 3);
+      for (const price of ['170,000', '200,000', '220,000']) assert.match(await d.locator('[data-option-rows]').innerText(), new RegExp(price));
+      await capture('bar-options');
+      await d.locator('[data-option-rows] button').filter({ hasText: 'Bombay' }).click();
+      await d.getByText(p.materialWarning, { exact: true }).waitFor();
+      assert.equal(await card.getByRole('button', { name: p.save }).isDisabled(), true);
+      assert.equal(await card.evaluate(el => el === el.parentElement.lastElementChild), true);
+      assert.equal(await overflow(), false);
+      await card.scrollIntoViewIfNeeded();
+      await capture('review');
+      await close();
+      await row(page, 3).click();
+      await d.locator('[data-option-rows] button').filter({ hasText: 'Song Cai' }).click();
+      const relation = d.locator('[data-option-relationship]');
+      await relation.locator('summary').click();
+      await relation.getByLabel(p.relationEvidence).fill('Synthetic evidence from previous source');
+      await relation.getByLabel(p.validUntil).fill('2027-06-01');
+      await relation.getByRole('checkbox', { name: p.confirm }).check();
+      await relation.getByLabel(p.source).selectOption('edited');
+      assert.equal(await relation.getByLabel(p.relationEvidence).inputValue(), '');
+      assert.equal(await relation.getByLabel(p.validUntil).inputValue(), '');
+      assert.equal(await relation.getByRole('checkbox', { name: p.confirm }).isChecked(), false);
+      await relation.locator('summary').click();
+      const save = card.getByRole('button', { name: p.save });
+      assert.equal(await save.isDisabled(), true);
+      await card.getByLabel(p.scope).selectOption('edited');
+      assert.equal(await save.isDisabled(), true);
+      await card.getByLabel(p.scope).selectOption('manual');
+      await card.getByText(p.ready, { exact: true }).waitFor();
+      await card.getByText(p.comparison, { exact: true }).click();
+      await card.getByRole('checkbox', { name: p.confirm }).check();
+      assert.ok(await save.evaluate(el => el.getBoundingClientRect().height >= 44));
+      assert.equal(await overflow(), false);
+      await save.scrollIntoViewIfNeeded();
+      await capture('ready-comparison');
+      await page.evaluate(() => { window.preparationMode = 'lost'; });
+      await save.click();
+      await d.getByText(p.retry, { exact: true }).waitFor();
+      assert.equal(await card.getByText(p.prepared, { exact: true }).count(), 0);
+      await d.getByRole('button', { name: p.retrySame }).click();
+      await card.getByText(p.prepared, { exact: true }).waitFor();
+      assert.match(await card.locator('[data-preparation-source=manual]').innerText(), new RegExp(p.prepared));
+      assert.ok(!(await card.locator('[data-preparation-source=pos]').innerText()).includes(p.prepared));
+      await card.getByText(p.stopped, { exact: true }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs/core']);
+      const sent = await page.evaluate(() => window.sent);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[0], sent[1], 'lost response retries the exact request including source and request ID');
+      assert.equal(sent[0].body.receiptSource, 'manual');
+      await page.evaluate(() => {
+        const state = window.db.optionPreparations.find(({ context }) => context.optionId === 'song');
+        for (const scope of ['pos', 'manual']) {
+          state.sources[scope].relationship.valid = false;
+          state.sources[scope].verified = false;
+          state.sources[scope].current = false;
+        }
+        state.verified = false;
+      });
+      await card.getByRole('button', { name: p.refresh }).click();
+      await d.locator('.variantHeading [data-status="needs_fix"]').waitFor();
+      assert.equal(await card.getByRole('button', { name: p.save }).isDisabled(), true);
+      await d.getByText(p.historical, { exact: false }).waitFor();
+      await close();
+      await page.locator('[data-filter]').click();
+      await page.locator('[data-recipe-filter]').selectOption('needs_fix');
+      await row(page, 3).click();
+      assert.equal(await d.locator('[data-option-rows] button').filter({ hasText: 'Song Cai' }).locator('[data-status="needs_fix"]').count(), 1);
+      await close();
+      assert.deepEqual(await page.evaluate(() => window.gets), ['/api/admin/pos/menu-costs/core']);
+    }
+  } finally { await f.close(); }
+});
 
 for (const width of [320, 390, 1280]) test(`A2 option and set details in KO and VI at ${width}px`, async () => {
   const f = await fixture();

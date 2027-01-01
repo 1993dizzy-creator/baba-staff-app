@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { CostValue, StatusBadge, won } from "@/components/pos/MenuCostParts";
 import MenuDeductionSummary from "@/components/pos/MenuDeductionSummary";
+import { OptionRelation, optionSourceLabel, PreparationMaterials, PreparationSourceSelect, type PreparationSubmit } from "@/components/pos/OptionPreparation";
 import { PART_META } from "@/lib/common/parts";
 import { fetchInventoryApi } from "@/lib/inventory/client-auth";
 import { normalizeVietnameseText } from "@/lib/inventory/normalize";
@@ -15,6 +16,8 @@ import { ingredientCategories, ingredientCategoryKey, ingredientCategoryLabel, N
 import { classifyMenu, ingredientPart, menuTitle, nameIn } from "@/lib/pos/menu-part";
 import { compareDeductionLine, deductionRecipeQuantity, deductionSnapshotKey, type MenuDeduction } from "@/lib/pos/menu-deduction";
 import { menuDeductionText, menuVariantsText, type MenuCostText } from "@/lib/text/menu-cost";
+import { optionPreparationText } from "@/lib/text/option-preparation";
+import { getOptionPreparationPolicy, OPTION_SOURCES, optionSnapshotMatches, type OptionPreparationAction, type OptionPreparationState, type OptionSource } from "@/lib/pos/option-preparation";
 import styles from "./MenuCost.module.css";
 
 export type CostTarget = { productId: number; optionId: string | null; baseDetail?: boolean };
@@ -23,6 +26,8 @@ type Props = {
   target: CostTarget; data: MenuCostCoreData; costs: MenuCosts; t: MenuCostText; lang: "ko" | "vi"; dataCurrent: boolean;
   deduction: MenuDeduction;
   onOpen: (target: CostTarget) => void; onClose: () => void; onSaved: (recipe: CostRecipe) => void;
+  onPreparation: (state: OptionPreparationState | null, previous: OptionPreparationState, recipe?: CostRecipe) => void;
+  onPreparationStale: (productId: number, optionId: string | null) => void;
   onDeduction: (records: DeductionMapping[]) => void;
   onDeductionStale: (productId: number, optionId: string | null, stale: boolean) => void;
   onReload: () => Promise<boolean>; onAdvanced: () => void;
@@ -59,7 +64,7 @@ async function readDeduction(url: string, cancel = new AbortController().signal)
   return body.records;
 }
 
-export default function MenuCostEditor({ target, data, costs, t, lang, deduction, dataCurrent, onOpen, onClose, onSaved, onDeduction, onDeductionStale, onReload, onAdvanced }: Props) {
+export default function MenuCostEditor({ target, data, costs, t, lang, deduction, dataCurrent, onOpen, onClose, onSaved, onPreparation, onPreparationStale, onDeduction, onDeductionStale, onReload, onAdvanced }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const menu = costs.menuById.get(target.productId)!;
   const option = target.optionId ? menu.options.find((row) => row.id === target.optionId) ?? null : null;
@@ -70,12 +75,20 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const deductionStatus = dataCurrent ? deduction.statusFor(menu, target.optionId) : "unknown";
   const deductionText = menuDeductionText[lang];
   const variant = menuVariantsText[lang];
+  const prepText = optionPreparationText[lang];
+  const optionStates = data.optionPreparations?.filter(({ context }) => context.productId === menu.id) ?? [];
+  const preparationInfo = option ? costs.optionPreparation(menu.id, option.id) : null;
+  const preparation = preparationInfo?.state;
+  const policy = preparation?.context.policy ?? optionStates[0]?.context.policy ?? getOptionPreparationPolicy(menu.id, menu.posItemId);
+  const managedOption = Boolean(option && policy);
   const optionContainer = deduction.isOptionContainer(menu);
   const optionOverview = !isSet && !option && !target.baseDetail && menu.options.length > 0;
   const readOnlyOverview = isSet || optionOverview;
   const special = isSet || snapshot.kegLinks.length > 0 || snapshot.records.some((mapping) =>
     !mapping.archived && ["direct", "manual", "ignore", "combo"].includes(mapping.type));
-  const initialSelection = (recipe: CostRecipe | null) => new Set(snapshot.mapping?.active !== false
+  const initialSelection = (recipe: CostRecipe | null) => new Set(managedOption
+    ? preparation?.plan?.itemIds ?? recipe?.lines.map((line) => line.inventoryItemId) ?? []
+    : snapshot.mapping?.active !== false
     && snapshot.mapping?.type === "recipe" ? recipe?.lines
       .filter((line) => snapshot.active.some((row) => row.inventoryItemId === line.inventoryItemId))
       .map((line) => line.inventoryItemId) : []);
@@ -111,9 +124,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const [deductionRead, setDeductionRead] = useState<DeductionMapping[] | "missing" | "failed" | null>(null);
   const [readRevision, setReadRevision] = useState(0);
   const [confirmedChange, setConfirmedChange] = useState<string | null>(null);
+  const [relationDirty, setRelationDirty] = useState(false);
+  const [measurement, setMeasurement] = useState("");
+  const [preparationUnconfirmed, setPreparationUnconfirmed] = useState(false);
+  const [scope, setScope] = useState<OptionSource | "">("");
+  const [retryPreparation, setRetryPreparation] = useState<{ action: OptionPreparationAction; change: Record<string, unknown> } | null>(null);
+  const preparationRequest = useRef<{ content: string; id: string } | null>(null);
 
   const dirty = JSON.stringify([lines, note.trim()]) !== JSON.stringify([toDraft(base?.lines ?? []), noteOf(base)]);
-  const hasDraft = dirty || selectionEdited;
+  const hasDraft = dirty || selectionEdited || relationDirty || Boolean(measurement);
   const evaluated = useMemo(() => evaluateLines(
     // An untouched line keeps what was saved with it, so a changed item is noticed.
     toInput(lines).map((line) => {
@@ -124,7 +143,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const draftDeduction = special ? [] : toInput(lines).filter((line) => selection.has(line.inventoryItemId));
   const selected = draftDeduction.map((line) => line.inventoryItemId).toSorted((a, b) => a - b);
   const excluded = snapshot.active.filter((line) => !selected.includes(line.inventoryItemId));
-  const canUseDeduction = !special && snapshot.records.length <= 1 && snapshot.records.every((mapping) =>
+  const canUseDeduction = !managedOption && !special && snapshot.records.length <= 1 && snapshot.records.every((mapping) =>
     mapping.type === "recipe" && mapping.active === true && !mapping.archived && Boolean(mapping.id && mapping.version)
     && mapping.codeSnapshot === menu.code && mapping.inventoryItemId === null && mapping.multiplier === 1)
     && (snapshot.records.length > 0 || deductionStatus === "unlinked")
@@ -162,12 +181,29 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   // A confirmation that there is no ingredient cost. Adding ingredients replaces it with an unverified recipe.
   const confirmed = base && base.kind !== "recipe" && !lines.length ? base : null;
   const canSave = dataCurrent && data.storage === "ready" && !busy && (dirty || needsResave) && quantitiesOk && (lines.length > 0 || base?.kind === "recipe");
-  const verified = Boolean(base?.verifiedAt) && base?.kind === "recipe" && !dirty && !needsResave;
-  const priceChanged = verified && !pricesAsVerified(base!, costs.itemById);
+  const historicallyVerified = Boolean(base?.verifiedAt) && base?.kind === "recipe" && !dirty && !needsResave;
+  const verified = historicallyVerified && (!managedOption || Boolean(dataCurrent && preparationInfo?.verified));
+  const priceChanged = historicallyVerified && !pricesAsVerified(base!, costs.itemById);
   const verifiable = !dirty && !superseded && Boolean(base) && !base?.verifiedAt && evaluated.total !== null;
-  const canVerify = dataCurrent && verifiable && !busy && data.canVerify === true;
+  const canVerify = !managedOption && dataCurrent && verifiable && !busy && data.canVerify === true;
+  const currentPreparation = Boolean(dataCurrent && preparationInfo?.current && !preparationUnconfirmed);
+  const preparationPending = !currentPreparation || dirty || needsResave || superseded;
+  const scopeState = scope ? preparation?.sources[scope] : null;
+  const currentScopeRelation = Boolean(scope && currentPreparation && preparationInfo?.relationCurrent(scope));
+  const canMeasure = !busy && !preparationPending && currentScopeRelation && scopeState?.canMeasure && data.canVerify === true;
+  const preparationKey = scope && currentScopeRelation && scopeState?.verified && !preparationPending && selected.length
+    ? JSON.stringify([preparation, scope, selected]) : null;
+  const preparationLabel = (source: OptionSource) => {
+    const state = preparation?.sources[source];
+    if (preparationPending || !preparationInfo?.relationCurrent(source)) return prepText.review;
+    if (state?.current) return prepText.prepared;
+    return state?.verified && state.planVersion === null ? prepText.ready : prepText.review;
+  };
+  const changeScope = (next: OptionSource | "") => {
+    setScope(next); setMeasurement(""); setChecked(false); setConfirmedChange(null);
+  };
   // Offered only where it can be true: never for a set, nor where the stock links name an ingredient.
-  const canBeNone = data.storage === "ready" && !superseded && !confirmed && !lines.length && !costs.isSet(menu.id)
+  const canBeNone = !managedOption && data.storage === "ready" && !superseded && !confirmed && !lines.length && !costs.isSet(menu.id)
     && Boolean(option || (!target.optionId && menu.options.length)) && !costs.namesIngredients(target.productId, target.optionId);
 
   useEffect(() => { const dialog = dialogRef.current; if (dialog && !dialog.open) dialog.showModal(); }, []);
@@ -243,15 +279,23 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     const key = JSON.stringify([url, content]);
     if (requestRef.current?.content !== key) requestRef.current = { content: key, id: crypto.randomUUID() };
     const result = await send(url, { ...content, requestId: requestRef.current.id });
-    if (!result.recipe) return showError(result.code ?? "DEFAULT");
+    if (!result.recipe) {
+      if (managedOption) setPreparationUnconfirmed(true);
+      onPreparationStale(menu.id, target.optionId);
+      return showError(result.code ?? "DEFAULT");
+    }
     requestRef.current = null;
     const { recipe, currentVersion = recipe.version } = result;
     reset(recipe);
     // This save did succeed, but it is no longer what the menu uses.
     if (currentVersion > recipe.version) {
       setSuperseded(true);
+      if (managedOption) setPreparationUnconfirmed(true);
+      onPreparationStale(menu.id, target.optionId);
       return setMessage({ kind: "error", text: t.superseded(recipe.version, currentVersion), reload: true });
     }
+    setPreparationUnconfirmed(false);
+    if (managedOption) setMeasurement("");
     onSaved(recipe);
     setMessage(result.status === "unchanged" ? { kind: "ok", text: t.unchanged, reload: needsResave } : { kind: "ok", text: done ?? t.saved(recipe.version) });
   });
@@ -311,11 +355,66 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
     if (!result.recipe) return showError(result.code ?? "DEFAULT");
     onSaved(result.recipe); reset(result.recipe); setMessage({ kind: "ok", text: result.status === "already_verified" ? t.alreadyVerified : t.verified });
   });
+  const submitPreparation: PreparationSubmit = async (action, change) => {
+    if (!preparation || !dataCurrent || busyRef.current) return false;
+    let succeeded = false;
+    await run("deduction", async () => {
+      const fields = { action, productId: menu.id, optionId: preparation.context.optionId };
+      const expected = { ...preparation };
+      delete expected.stale;
+      const payload = action === "review" ? fields : { ...fields, ...change, expected, confirmed: true };
+      const content = JSON.stringify(payload);
+      if (action !== "review" && preparationRequest.current?.content !== content) {
+        preparationRequest.current = { content, id: crypto.randomUUID() };
+      }
+      try {
+        const response = await fetchInventoryApi("/api/admin/pos/option-preparation", {
+          method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({ ...payload, requestId: action === "review" ? undefined : preparationRequest.current?.id }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.state) {
+          setConfirmedChange(null); setChecked(false);
+          onPreparation(null, preparation);
+          setRetryPreparation(response.status >= 500 && response.status !== 503 && action !== "review" ? { action, change } : null);
+          setMessage({ kind: "error", text: response.status === 409 ? prepText.conflict
+            : response.status === 503 ? prepText.unavailable : response.status >= 500 ? prepText.retry : prepText.review });
+          return;
+        }
+        const replayDrift = Object.hasOwn(result, "latest");
+        const fresh = replayDrift ? result.latest : result.state;
+        const verifiedRecipe = result.recipe && fresh?.context.recipeVersion === stored?.version ? result.recipe : undefined;
+        onPreparation(fresh, preparation, verifiedRecipe);
+        if (verifiedRecipe) { reset(verifiedRecipe); setMeasurement(""); }
+        if (action === "prepare") setSelectionEdited(false);
+        if (action === "review" && result.state.context.recipeVersion === (stored?.version ?? null)) {
+          setPreparationUnconfirmed(false);
+        }
+        preparationRequest.current = null;
+        setRetryPreparation(null);
+        setConfirmedChange(null);
+        setChecked(false);
+        if (!fresh || !optionSnapshotMatches(fresh, stored, costs.recipeOf(menu.id, null))) {
+          setMessage({ kind: "error", text: prepText.stale, reload: true });
+        } else if (action !== "review") {
+          setMessage({ kind: "ok", text: [result.changed ? prepText.saved : prepText.unchanged,
+            replayDrift ? prepText.conflict : null].filter(Boolean).join(" ") });
+        }
+        succeeded = true;
+      } catch {
+        onPreparation(null, preparation);
+        if (action !== "review") setRetryPreparation({ action, change });
+        setMessage({ kind: "error", text: prepText.retry });
+      }
+    });
+    return succeeded;
+  };
   const [reloaded, setReloaded] = useState(false);
   const reload = () => { if (!hasDraft || confirm(t.discard)) void run("reload", async () => { if (await onReload()) setReloaded(true); else showError("DEFAULT"); }); };
   // The fresh data arrives through props; the draft then starts again from it.
   if (reloaded) {
     setReloaded(false); reset(stored); setSelection(initialSelection(stored)); setSelectionEdited(false);
+    setPreparationUnconfirmed(false);
     setConfirmedChange(null); setDeductionRead(null); setReadRevision(readRevision + 1);
   }
   const loadHistory = () => run("reload", async () => {
@@ -344,6 +443,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
   const add = (item: CostInventoryItem) => {
     const metric = unitChoices(item).find((unit) => unit === "g" || unit === "ml");
     edit([...lines, { inventoryItemId: item.id, quantity: "", unit: metric ?? item.unit }]); find(""); setAdding(false); addedRef.current = item.id;
+    if (managedOption) setSelection(new Set(selection).add(item.id));
   };
 
   // Copy sources: this menu's own stock link first, then recipes of the same category.
@@ -361,7 +461,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
 
   // The badge is about the recipe on this screen; the options below carry their own.
   const optionRows = optionOverview ? menuOptions(costs, menu) : [];
-  const status = !option && (cost.reason === "option_based" || cost.reason === "option_unconfirmed") ? menuStatus(costs, menu) : cost.status;
+  const status = !option && ((policy && optionOverview) || cost.reason === "option_based" || cost.reason === "option_unconfirmed")
+    ? menuStatus(costs, menu) : managedOption && dirty ? "draft" : cost.status;
   const recipeBadge = (value: typeof cost, badgeStatus: Parameters<typeof StatusBadge>[0]["status"] = value.status) => dataCurrent ? <StatusBadge status={badgeStatus} t={t} cost={value} />
     : <span className={styles.badge} data-status="unknown">{deductionText.recipeUnknown}</span>;
   const registration = (registered: number, total: number) => <small>{variant.registered} {registered}/{total}</small>;
@@ -402,10 +503,11 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           </h2>
           <p className={styles.state}>
             {isSet ? <span>{deductionText.statuses.combo} · {t.price} {won(menu.price)}</span>
-              : optionContainer ? <><span>{variant.optionRecipes}</span>{optionOverview && ["partly_verified", "verified"].includes(status) ? recipeBadge(cost, status) : null}</>
+              : optionContainer ? <><span>{variant.optionRecipes}</span>{optionOverview && ["partly_verified", "verified", "needs_fix"].includes(status) ? recipeBadge(cost, status) : null}</>
                 : <>{!option ? recipeBadge(cost, status) : null}<span>{option ? t.perOption : t.perUnit}</span></>}
           </p>
           {!readOnlyOverview && cost.reason && cost.reason !== "no_ingredients" && cost.reason !== "unmapped" ? <p className={styles.reason}>{t.reason[cost.reason]}</p> : null}
+          {policy && (option || optionOverview) ? <p className={styles.reason}>{prepText.stopped}</p> : null}
         </div>
         <button type="button" className={styles.closeButton} aria-label={t.close} title={t.close} onClick={() => leave(onClose)}>
           <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M4 4l12 12M16 4L4 16" /></svg>
@@ -418,10 +520,15 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           <section className={styles.variantHeading}>
             <button type="button" className={styles.link} onClick={openParent}>{t.backTo(title)}</button>
             <h3>{option ? name : variant.base}</h3>
-            <div>{option ? <span>{optionContainer ? "" : "+"}{won(option.price)}</span> : <span>{t.perUnit}</span>}{recipeBadge(cost)}</div>
+            <div>{option ? <span>{optionContainer ? "" : "+"}{won(option.price)}</span> : <span>{t.perUnit}</span>}{recipeBadge(cost, status)}</div>
             {option && !optionContainer ? <p className={styles.hint}>{variant.addOn}</p> : null}
           </section>
         ) : null}
+        {policy && (option || optionOverview) ? <aside className={styles.variantWarning} data-option-policy={policy}>
+          <strong>{policy === "complete_drink" ? prepText.bar : ["B1", "B2", "B3"].includes(menu.code ?? "") ? prepText.half : prepText.increment}</strong>
+          <p>{policy === "complete_drink" ? prepText.barHint : prepText.incrementHint}</p>
+          {preparation?.policyHold ? <p>{prepText.policyHold}</p> : null}
+        </aside> : null}
         {isSet ? (
           <section>
             <div className={styles.variantTitle}><h3>{t.children} · {cost.children.length}</h3>{registration(cost.children.filter((child) => child.cost?.recipe).length, cost.children.length)}</div>
@@ -501,8 +608,8 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                         <strong>{label}</strong>
                         {item ? <small>{itemInfo(item)}</small> : null}
                         {!special ? <label className={styles.deductionCheck}>
-                          <input type="checkbox" aria-label={`${deductionText.include} · ${label}`} checked={selection.has(line.inventoryItemId)}
-                            disabled={Boolean(busy) || deductionStatus === "unknown" || !item?.isActive}
+                          <input type="checkbox" aria-label={`${managedOption ? prepText.include : deductionText.include} · ${label}`} checked={selection.has(line.inventoryItemId)}
+                            disabled={Boolean(busy) || (!managedOption && deductionStatus === "unknown") || !item?.isActive}
                             onChange={(event) => {
                               const next = new Set(selection);
                               if (event.target.checked) next.add(line.inventoryItemId);
@@ -510,10 +617,10 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
                               setSelection(next);
                               setSelectionEdited(true);
                             }} />
-                          {deductionText.include}
+                          {managedOption ? prepText.include : deductionText.include}
                         </label> : null}
                       </div>
-                      <div className={styles.lineInput} data-wide-quantity={quantity.length > 9 || undefined}>
+                      <div className={styles.lineInput} data-wide-quantity={quantity.length > (managedOption ? 7 : 9) || undefined}>
                         <input inputMode="decimal" value={quantity} disabled={Boolean(busy)} placeholder={t.quantity} aria-label={`${t.quantity} ${label}`}
                           onFocus={() => setQuantityFocus(line.inventoryItemId)} onBlur={() => setQuantityFocus(null)}
                           onChange={(event) => update(line.inventoryItemId, { quantity: event.target.value })}
@@ -578,7 +685,39 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           </section>
         ) : null}
 
-        {!readOnlyOverview && (verified || canVerify || (lines.length && !superseded && (verifiable || data.canVerify))) ? (
+        {preparation && deduction.hasStaleOptions(menu) ? <aside className={styles.variantWarning}>
+          <strong>{variant.review}</strong><p>{variant.historical}</p>
+        </aside> : null}
+        {preparation ? <OptionRelation state={preparation} lang={lang} mayApprove={data.canApproveOptionRelations === true}
+          disabled={!dataCurrent || Boolean(busy || retryPreparation)} submit={submitPreparation} onDirty={setRelationDirty}
+          relationCurrent={(source) => Boolean(dataCurrent && preparationInfo?.relationCurrent(source))} /> : null}
+        {retryPreparation ? <button type="button" className={styles.secondary} disabled={Boolean(busy) || !dataCurrent}
+          onClick={() => void submitPreparation(retryPreparation.action, retryPreparation.change)}>{prepText.retrySame}</button> : null}
+        {managedOption && stored?.kind === "recipe" && stored.lines.length > 0 ? (
+          <section className={styles.noCost} data-verify>
+            <h3>{t.verifySection}</h3>
+            {preparation ? <PreparationSourceSelect scope={scope} lang={lang} disabled={Boolean(busy || retryPreparation)} onChange={changeScope} /> : null}
+            {historicallyVerified ? <p className={styles.hint}>{prepText.historical}<br />
+              {t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}
+              {priceChanged ? <><br /><strong data-price-changed>{t.priceChanged}</strong></> : null}</p> : null}
+            {currentScopeRelation && scopeState?.verified && !preparationPending ? <p className={styles.hint}>{prepText.verifiedDone}</p>
+              : canMeasure && preparation && scope ? <>
+                <PreparationMaterials items={preparation.context.materials} lang={lang} />
+                <label className={styles.field}>{prepText.verifyEvidence}
+                  <input maxLength={1000} value={measurement} onChange={(event) => { setMeasurement(event.target.value); setChecked(false); }} />
+                </label>
+                <label className={styles.check}><input type="checkbox" checked={checked}
+                  onChange={(event) => setChecked(event.target.checked)} />{prepText.measured}</label>
+                <button type="button" className={styles.secondary} disabled={!checked || measurement.trim().length < 12 || evaluated.total === null}
+                  onClick={() => void submitPreparation("verify", { ...OPTION_SOURCES[scope], evidence: measurement.trim(), policy,
+                    measuredItems: preparation.context.materials, prices: evaluated.lines
+                      .map((line) => [line.inventoryItemId, line.item?.price ?? null] as const).toSorted((a, b) => a[0] - b[0]) })}>{t.verify}</button>
+              </> : <p className={styles.hint}>{!preparation ? prepText.unavailable : !currentPreparation ? prepText.stale : prepText.review}</p>}
+            {preparation && preparationUnconfirmed ? <button type="button" className={styles.link} disabled={!dataCurrent || Boolean(busy)}
+              onClick={() => void submitPreparation("review", {})}>{prepText.refresh}</button> : null}
+          </section>
+        ) : null}
+        {!managedOption && !readOnlyOverview && (verified || canVerify || (lines.length && !superseded && (verifiable || data.canVerify))) ? (
           <section className={styles.noCost} data-verify>
             <h3>{t.verifySection}</h3>
             {verified ? <p className={styles.hint}>{t.verifiedBy(base!.verifiedBy ?? "", at(base!.verifiedAt!), won(base!.verifiedUnitCost ?? 0))}<br />{priceChanged ? <><strong data-price-changed>{t.priceChanged}</strong><br /></> : null}{t.reverify}</p>
@@ -676,7 +815,50 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
         ) : null}
 
         {isSet ? <p className={styles.hint}>{t.setNotice}</p> : null}
-        <MenuDeductionSummary showCard={dataCurrent && !readOnlyOverview && stored?.kind === "recipe" && stored.lines.length > 0} snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
+        {managedOption && dataCurrent && !preparationUnconfirmed && !superseded && busy !== "save" && stored?.kind === "recipe" && stored.lines.length > 0 ? (
+          <section className={`${styles.noCost} ${styles.preparationCard}`} data-option-preparation data-ready={Boolean(preparationKey) || undefined}>
+            <div className={styles.variantTitle}><h3>{prepText.title}</h3>
+              <strong>{scope ? preparationLabel(scope) : prepText.review}</strong></div>
+            <p className={styles.preparationStopped}>{prepText.stopped}</p>
+            {preparation?.context.materials.some((item) => !item.usable) ? <p className={styles.deductionNotice} data-deduction-review>{prepText.materialWarning}</p> : null}
+            <dl className={styles.preparationFacts}>
+              {(Object.keys(OPTION_SOURCES) as OptionSource[]).map((source) => {
+                const relationCurrent = preparationInfo?.relationCurrent(source);
+                return <Fragment key={source}>
+                  <dt>{optionSourceLabel(source, lang)}</dt>
+                  <dd data-preparation-source={source}>{relationCurrent ? prepText.approved : prepText.review} · {preparationLabel(source)}</dd>
+                </Fragment>;
+              })}
+              <dt>{prepText.materials}</dt><dd>{selected.length} / {stored.lines.length}</dd>
+            </dl>
+            {!preparation ? <p className={styles.hint}>{prepText.unavailable}</p> : <>
+              <PreparationSourceSelect scope={scope} lang={lang} disabled={Boolean(busy || retryPreparation)} onChange={changeScope} />
+              <button type="button" className={styles.link} disabled={Boolean(busy)} onClick={() => void submitPreparation("review", {})}>{prepText.refresh}</button>
+              <details className={styles.fold}><summary>{prepText.evidence}</summary>
+                <dl className={styles.preparationFacts}>
+                  <dt>{prepText.parentId}</dt><dd>{preparation.context.posId}</dd>
+                  <dt>{prepText.optionId}</dt><dd>{preparation.context.optionId}</dd>
+                  <dt>{prepText.rawId}</dt><dd>{scopeState?.relationship.rawId ?? (scope === "pos" ? preparation.observedRawId : null) ?? "–"}</dd>
+                  <dt>{prepText.version}</dt><dd>{scopeState?.relationship.version ?? "–"}</dd>
+                  <dt>{prepText.evidence}</dt><dd>{scopeState?.relationship.evidence ?? "–"}</dd>
+                </dl>
+              </details>
+              {preparationKey ? <details className={styles.fold}>
+                <summary>{prepText.comparison}</summary>
+                <h4>{prepText.before}</h4><PreparationMaterials items={preparation.plan?.materials ?? []} lang={lang} />
+                <h4>{prepText.after}</h4><PreparationMaterials items={preparation.context.materials.filter((item) => selected.includes(item.itemId))} lang={lang} />
+                <label className={styles.check}><input type="checkbox" checked={confirmedChange === preparationKey}
+                  disabled={Boolean(busy)} onChange={(event) => setConfirmedChange(event.target.checked ? preparationKey : null)} />{prepText.confirm}</label>
+              </details> : null}
+            </>}
+            <div className={styles.preparationActions}>
+              <button type="button" className={styles.secondary} disabled={!scope || !preparationKey || confirmedChange !== preparationKey || Boolean(busy)}
+                onClick={() => scope && void submitPreparation("prepare", { ...OPTION_SOURCES[scope], itemIds: selected })}>{prepText.save}</button>
+              <button type="button" className={styles.link} onClick={() => leave(onAdvanced)}>{prepText.advanced}</button>
+            </div>
+          </section>
+        ) : null}
+        {!managedOption ? <MenuDeductionSummary showCard={dataCurrent && !readOnlyOverview && stored?.kind === "recipe" && stored.lines.length > 0} snapshot={snapshot} status={staleDeduction ? "unknown" : deductionStatus}
           draft={draftDeduction}
           ingredients={special || readOnlyOverview ? -1 : lines.length} dirty={selectionEdited} recipeVersion={base?.version ?? null}
           recipeDirty={dirty || superseded || needsResave} itemById={costs.itemById}
@@ -684,7 +866,7 @@ export default function MenuCostEditor({ target, data, costs, t, lang, deduction
           text={deductionText} onAdvanced={() => leave(onAdvanced)} busy={Boolean(busy)}
           disabledReason={disabledDeduction} confirmed={deductionKey !== null && confirmedChange === deductionKey}
           saving={busy === "deduction"} onConfirm={(value) => setConfirmedChange(value ? deductionKey : null)} onSave={saveDeduction}
-          reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} />
+          reload={staleDeduction && !message?.reload ? { label: t.reload, run: reload } : undefined} /> : null}
       </div>
 
       {readOnlyOverview ? (

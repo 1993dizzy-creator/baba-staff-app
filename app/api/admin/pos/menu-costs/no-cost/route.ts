@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { isInventoryRpcMissing } from "@/lib/inventory/rpc-availability";
 import { getMappingAdminActor, getPositiveInteger, getSupabaseErrorCode } from "@/lib/pos/mapping-admin";
 import type { CostRecipe } from "@/lib/pos/menu-cost";
-import { canReplayCostSetRequest, COST_VERIFY_ROLES, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
+import { canReplayCostSetRequest, COST_VERIFY_ROLES, isOptionVerificationGuardReady, loadCostRecipeTarget } from "@/lib/pos/menu-cost-server";
+import { getOptionPreparationPolicy } from "@/lib/pos/option-preparation";
 import { supabaseServer } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -31,6 +32,8 @@ export async function POST(req: Request) {
       if (optionId !== null && !target.options.includes(optionId)) return fail("COST_RECIPE_TARGET_NOT_FOUND", 404);
       if (optionId === null && !target.options.length) return fail("COST_RECIPE_NO_OPTIONS", 409);
     }
+    if (optionId !== null && getOptionPreparationPolicy(productId, target.posItemId)
+      && !(await isOptionVerificationGuardReady())) return fail("POS_OPTION_UNAVAILABLE", 503);
     const name = "pos_confirm_no_ingredient_cost_v1";
     const { data, error } = await supabaseServer.rpc(name, {
       p_target_type: optionId === null ? "product" : "option", p_pos_product_id: productId, p_pos_option_id: optionId ?? "",
@@ -40,6 +43,7 @@ export async function POST(req: Request) {
       if (isInventoryRpcMissing(error, name)) return fail("COST_STORAGE_MISSING", 503);
       const code = getSupabaseErrorCode(error);
       if (code === "P0001" && error.message === "COST_RECIPE_SET") return fail("COST_RECIPE_SET", 409);
+      if (code === "P0001" && error.message === "POS_OPTION_MEASUREMENT_REQUIRED") return fail(error.message, 409);
       if (code === "55P03") return fail("COST_RECIPE_CONFLICT", 409);
       if (code === "42501") return fail("FORBIDDEN", 403);
       if (code.startsWith("22") || code.startsWith("23")) return fail("COST_RECIPE_INVALID", 400);

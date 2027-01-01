@@ -15,7 +15,9 @@ export async function GET(req: Request) {
     if (!auth.ok) return fail(auth.code, auth.status);
     const data = await loadMenuCostCoreData(signal);
     if (!data) return fail("COST_CORE_UNAVAILABLE", 503);
-    return NextResponse.json({ ok: true, data: { ...data, canVerify: COST_VERIFY_ROLES.includes(auth.actor.role) } }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ ok: true, data: { ...data, canVerify: COST_VERIFY_ROLES.includes(auth.actor.role),
+      ...(data.optionPreparations ? { canApproveOptionRelations: auth.actor.role === "owner" } : {}),
+    } }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("[POS_MENU_COSTS_CORE_GET_ERROR]", error);
     return fail("COST_LOAD_FAILED", 500);

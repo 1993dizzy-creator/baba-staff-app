@@ -148,6 +148,7 @@ test('verified relations are parent-scoped even with the same canonical ID acros
   const official = relation('receipt-option-1', 'product-1', { evidence: { kind: 'provider', reference: 'synthetic source', verified: true } });
   const input = evidence({ lines: [line('parent'), option('child', 'receipt-option-1')], relations: [official] });
   assert.equal(resolve(input).identity, 'provider');
+  assert.equal(resolve({ ...input, catalog: [{ ...product(1), optionIdClaims: ['receipt-option-1'] }] }).status, 'review');
   assert.equal(resolve({ ...input, relations: [official, relations[0]] }).status, 'review');
   assert.equal(resolve({ ...input, relations: [official, relation('receipt-option-1', 'product-1', { canonicalOptionId: 'other' })] }).status, 'review');
 });

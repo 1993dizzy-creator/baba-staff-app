@@ -12,6 +12,7 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
 import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
+import { optionSnapshotMatches, type OptionPreparationState } from "@/lib/pos/option-preparation";
 import { menuConnection } from "@/lib/pos/menu-connection";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
@@ -40,10 +41,13 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const [showRecipe, setShowRecipe] = useState(false);
   const [unconfirmed, setUnconfirmed] = useState<Map<number, Set<string | null>>>(() => new Map());
   const request = useRef<AbortController | null>(null);
+  const revision = useRef(0);
+  const [now, setNow] = useState(() => Date.now());
 
   const load = useCallback(async () => {
     request.current?.abort();
     const controller = new AbortController();
+    const startedAt = revision.current;
     request.current = controller;
     setRefreshing(true);
     try {
@@ -52,7 +56,8 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
       }, () => !controller.signal.aborted);
       const body = await response.json();
       if (!response.ok || !body.ok) throw new Error(body.code);
-      if (controller.signal.aborted) return false;
+      if (controller.signal.aborted || startedAt !== revision.current) return false;
+      setNow(Date.now());
       setData(body.data);
       setUnconfirmed(new Map());
       setFailed(false);
@@ -70,7 +75,15 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     return () => { window.clearTimeout(start); request.current?.abort(); };
   }, [active, load]);
 
-  const costs = useMemo(() => (data ? createMenuCosts(data) : null), [data]);
+  useEffect(() => {
+    const next = (data?.optionPreparations ?? []).flatMap((state) => Object.values(state.sources).map(({ relationship }) =>
+      relationship.valid && relationship.validUntil ? Date.parse(relationship.validUntil) : 0))
+      .filter((until) => until > now);
+    if (next.length === 0) return;
+    const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, Math.min(Math.min(...next) - Date.now(), 2_147_483_647)));
+    return () => window.clearTimeout(timer);
+  }, [data, now]);
+  const costs = useMemo(() => (data ? createMenuCosts(data, now) : null), [data, now]);
   const deduction = useMemo(() => data && createMenuDeduction(failed || refreshing ? { ...data, deductionLegacyCodes: undefined } : data), [data, failed, refreshing]);
   const markUnconfirmed = useCallback((productId: number, optionId: string | null, stale: boolean) => {
     setUnconfirmed((current) => {
@@ -116,15 +129,50 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
     ? `${t.allStatuses} (${inCategory.length})`
     : `${recipeLabel(value)} (${inCategory.filter((row) => row.status === value).length})`;
   const categoryName = (value: string) => (value === "all" ? t.all : value === UNCLASSIFIED ? t.categories[value] : `${value} ${t.categories[value]}`);
-  // An answer can arrive late: it never replaces a newer version.
-  const saveRecipe = (recipe: CostRecipe) => setData((current) => current && {
-    ...current, recipes: current.recipes.some((row) => row.id === recipe.id && row.version > recipe.version)
-      ? current.recipes : [...current.recipes.filter((row) => row.id !== recipe.id), recipe],
-  });
+  function invalidatePreparations(current: MenuCostCoreData, productId: number, optionId: string | null) {
+    return current.optionPreparations?.map((state) => state.context.productId === productId
+      && (state.context.optionId === optionId || (optionId === null && state.context.policy === "increment_only"))
+      && !state.stale ? { ...state, stale: true as const } : state);
+  }
+  const stalePreparation = (productId: number, optionId: string | null) => {
+    revision.current += 1;
+    setData((current) => current && {
+      ...current, optionPreparations: invalidatePreparations(current, productId, optionId),
+    });
+  };
+  const saveRecipe = (recipe: CostRecipe) => {
+    revision.current += 1;
+    setData((current) => {
+      if (!current) return current;
+      const previous = current.recipes.find((row) => row.id === recipe.id);
+      if (previous && (previous.version > recipe.version
+        || (previous.version === recipe.version && previous.verifiedAt && !recipe.verifiedAt))) return current;
+      const changed = previous?.version !== recipe.version || previous?.verifiedAt !== recipe.verifiedAt;
+      return { ...current, recipes: [...current.recipes.filter((row) => row.id !== recipe.id), recipe],
+        optionPreparations: changed ? invalidatePreparations(current, recipe.productId, recipe.optionId) : current.optionPreparations };
+    });
+  };
   const updateDeduction = (target: CostTarget, records: DeductionMapping[]) => setData((current) => current && {
     ...current, mappings: [...current.mappings.filter((record) =>
       record.productId !== target.productId || record.optionId !== target.optionId), ...records],
   });
+  const updatePreparation = (state: OptionPreparationState | null, previous: OptionPreparationState, recipe?: CostRecipe) => {
+    revision.current += 1;
+    setNow(Date.now());
+    setData((current) => {
+      if (!current?.optionPreparations?.includes(previous)) return current;
+      const { productId, optionId } = previous.context;
+      const stored = current.recipes.find((row) => row.productId === productId && row.optionId === optionId) ?? null;
+      const base = current.recipes.find((row) => row.productId === productId && row.optionId === null) ?? null;
+      if (!state || state.context.productId !== productId || state.context.optionId !== optionId
+        || (recipe && (recipe.id !== stored?.id || recipe.version !== stored.version))
+        || !optionSnapshotMatches(state, recipe ?? stored, base)) {
+        return { ...current, optionPreparations: invalidatePreparations(current, productId, optionId) };
+      }
+      return { ...current, recipes: recipe ? current.recipes.map((row) => row.id === recipe.id ? recipe : row) : current.recipes,
+        optionPreparations: current.optionPreparations.map((row) => row === previous ? state : row) };
+    });
+  };
   const close = useCallback(() => setTarget(null), []);
   const open = (value: CostTarget) => { setShowRecipe(false); setTarget(value); };
   const currentMenu = target && costs?.menuById.get(target.productId);
@@ -254,7 +302,8 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : active && target && currentMenu ? (
             <MenuCostEditor key={JSON.stringify([target.productId, target.optionId, Boolean(target.baseDetail)])} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
               dataCurrent={!failed && !refreshing}
-              onOpen={open} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
+              onOpen={open} onClose={close} onSaved={saveRecipe} onPreparation={updatePreparation} onPreparationStale={stalePreparation}
+              onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : null}
         </>
