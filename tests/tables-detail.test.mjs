@@ -113,7 +113,7 @@ test('detail server uses only local snapshot and narrow receipt/line projections
  globalThis.fetch=async()=>assert.fail('no CUKCUK or external calls');
  try{
   const calls=[],base=overview({catalog:babaTableCatalog(),orders:[]}),r=receipt(1);
-  let failLines=false;
+  let failLines=false,lineRows=[{id:1,receipt_id:1,item_name:'Synthetic menu',quantity:'2',final_amount:'100000',is_canceled:false,is_excluded:false}];
   const service=loadTs('lib/sales/table-detail-server.ts',{
    'server-only':{},'./table-detail':detail,'./table-overview':projection,
    './table-overview-server':{validOrders:orders=>Array.isArray(orders)},'./baba-table-catalog':{babaTableCatalog},
@@ -122,8 +122,8 @@ test('detail server uses only local snapshot and narrow receipt/line projections
    '@/lib/pos/cukcuk/open-orders-cron-policy':{evaluateOpenOrdersCronWindow},'@/lib/pos/cukcuk/open-orders-scope':{openOrdersScope:()=> 'offline'},
    './daily-sales-summary':{fetchAllExactPages:async fn=>fn(0,999)},
    '@/lib/supabase/server':{supabaseServer:{rpc(name,args){calls.push(['rpc',name,args]);return {abortSignal:async()=>({data:{sync:{businessDate,lastSuccessAt:now.toISOString(),lastAttemptAt:now.toISOString(),lastErrorCode:null},orders:[]},error:null})};},
-    from(table){const q={};for(const m of ['select','eq','gte','lte','in','order','abortSignal'])q[m]=(...args)=>{calls.push([table,m,...args]);return q;};
-     q.range=async()=>({data:table==='pos_sales_receipts'?[r]:[{id:1,receipt_id:1,item_name:'Synthetic menu',quantity:'2',final_amount:'100000',is_canceled:false}],error:failLines&&table==='pos_sales_receipt_lines'?{message:'offline'}:null});return q;}}},
+    from(table){const q={},only=[];for(const m of ['select','eq','gte','lte','in','order','abortSignal'])q[m]=(...args)=>{calls.push([table,m,...args]);if(m==='eq'&&args[0]==='is_excluded')only.push(args[1]);return q;};
+     q.range=async()=>({data:table==='pos_sales_receipts'?[r]:lineRows.filter(l=>only.every(value=>l.is_excluded===value)),error:failLines&&table==='pos_sales_receipt_lines'?{message:'offline'}:null});return q;}}},
   });
   process.env.POS_OPEN_ORDERS_READ_ENABLED='false';await assert.rejects(service.readTableDetail(base.tables[3].id,now),/DISABLED/);assert.equal(calls.length,0);
   process.env.POS_OPEN_ORDERS_READ_ENABLED='true';assert.equal(await service.readTableDetail('unknown',now),null);
@@ -132,6 +132,15 @@ test('detail server uses only local snapshot and narrow receipt/line projections
   assert.equal(d.historyFrom,businessDate);assert.deepEqual(d.previous,[]);
   assert.ok(calls.some(c=>c[0]==='pos_sales_receipt_lines'&&c[1]==='in'&&c[2]==='receipt_id'));
   for(const call of calls.filter(c=>c[1]==='select'))assert.doesNotMatch(call[2],/customer|raw_json(?!->>)/);
+  // Shape of receipt 9821 (2026-12-31): 11 stored lines, 4 replaced by a later issue. Plus one canceled line of the current bill.
+  lineRows=[[0],[170000,1],[90000],[99000],[0],[170000,1],[60000],[170000,1],[170000,1],[170000],[170000]].map(([amount,excluded],i)=>({id:i+1,receipt_id:1,
+   item_name:`line ${i+1}`,quantity:'1',final_amount:String(amount),is_canceled:false,is_excluded:!!excluded}));
+  const reads=calls.filter(c=>c[1]==='select').length,current=(await service.readTableDetail(base.tables[3].id,now)).latest;
+  assert.deepEqual([lineRows.length,current.lines.length,current.lines.reduce((sum,l)=>sum+l.amount,0),current.lines.filter(l=>l.amount===0).length],[11,7,589000,2]);
+  assert.equal(calls.filter(c=>c[1]==='select').length,reads+2); // receipts and lines, as before
+  assert.equal(current.amount,d.latest.amount); // the bill's own amount is not recomputed
+  lineRows.push({id:12,receipt_id:1,item_name:'canceled',quantity:'1',final_amount:'5000',is_canceled:true,is_excluded:false},{id:13,receipt_id:1,item_name:'unknown mark',quantity:'1',final_amount:'1',is_canceled:false,is_excluded:null});
+  assert.deepEqual((await service.readTableDetail(base.tables[3].id,now)).latest.lines.slice(7).map(l=>[l.name,l.canceled]),[['canceled',true]]);
   failLines=true;await assert.rejects(service.readTableDetail(base.tables[3].id,now),/LINES_UNAVAILABLE/);
   assert.equal(d.cleaning.enabled,false);
  }finally{globalThis.fetch=originalFetch;if(old===undefined)delete process.env.POS_OPEN_ORDERS_READ_ENABLED;else process.env.POS_OPEN_ORDERS_READ_ENABLED=old;}

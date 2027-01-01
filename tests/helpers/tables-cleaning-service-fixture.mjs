@@ -18,13 +18,17 @@ export async function cleaningServiceFixture({auto=false,staleNoRetry=true,chain
  let activation=null;
  if(auto){await db.exec(AUTO_NORMAL);for(const m of chain)await db.exec(m);if(staleNoRetry)await db.exec(STALE_NO_RETRY);for(const m of after)await db.exec(m);activation=await enableAuto(db);}
  let failWrite=false,changeBeforeWrite=null,failRead=false,failReadAfterWrite=false;
- const adapter={rpc(name,args){return {abortSignal:async()=>{
+ const adapter={rpc(requested,args){return {abortSignal:async()=>{
+  // v2 contexts exist only after 20270101075637; PostgREST names a missing function PGRST202.
+  const name=requested.replace(/_context_v2$/,'_context_v1');
   if(['tables_cleaning_context_v1','tables_auto_context_v1'].includes(name)&&failRead)return {data:null,error:{code:'offline'}};
   if(name==='tables_cleaning_confirm_v1'&&failWrite)return {data:null,error:typeof failWrite==='object'?failWrite:{code:'offline'}};
   if(name==='tables_cleaning_confirm_v1'&&changeBeforeWrite)await changeBeforeWrite(db);
   if(!['tables_cleaning_context_v1','tables_cleaning_confirm_v1','tables_auto_context_v1','tables_observe_payments_v1'].includes(name))throw Error('Unexpected RPC');
+  // Looked up, not called: a failed call would end a test's own open transaction.
+  if(requested!==name&&!(await db.query("select 1 from pg_proc where proname=$1",[requested])).rows.length)return {data:null,error:{code:'PGRST202'}};
   const fields=Object.keys(args),values=Object.values(args).map(v=>typeof v==='object'?JSON.stringify(v):v);
-  try{const data=(await db.query(`select public.${name}(${fields.map((k,i)=>`${k} => $${i+1}`).join(',')}) r`,values)).rows[0].r;
+  try{const data=(await db.query(`select public.${requested}(${fields.map((k,i)=>`${k} => $${i+1}`).join(',')}) r`,values)).rows[0].r;
    if(name==='tables_cleaning_confirm_v1'&&data?.saved&&failReadAfterWrite)failRead=true;
    return {data,error:null};}
   catch(error){return {data:null,error:{code:error.code,message:error.message}};}
@@ -36,7 +40,9 @@ export async function cleaningServiceFixture({auto=false,staleNoRetry=true,chain
   './baba-table-catalog':{babaTableCatalog},'./table-overview':policy,'./table-detail':detail,'./table-paid-usage':paidUsage,'./table-auto-normal':autoNormal,
   './daily-sales-summary':{fetchAllExactPages(){throw Error('Unexpected non-atomic read');}}};
  const overviewServer=loadTs('lib/sales/table-overview-server.ts',deps);
- const service=loadTs('lib/sales/table-cleaning-server.ts',{...deps,'./table-overview-server':{validOrders:overviewServer.validOrders}});
+ /** Another server instance: same database, nothing remembered. */
+ const newInstance=()=>loadTs('lib/sales/table-cleaning-server.ts',{...deps,'./table-overview-server':{validOrders:overviewServer.validOrders}});
+ const service=newInstance();
  async function getDetail(id=tableId){
   const state=await service.readCleaningState(),catalog=babaTableCatalog();
   if(!state)throw Error('disabled');
@@ -44,6 +50,6 @@ export async function cleaningServiceFixture({auto=false,staleNoRetry=true,chain
    orders:state.context.snapshot.orders,receipts:state.context.receipts,now:new Date(),historyFrom:state.day});
   return service.decorateCleaningDetail(result);
  }
- return {db,day,service,tableId,getDetail,adapter,activation,context:()=>context(db,day),setFailWrite:value=>{failWrite=value;},setBeforeWrite:fn=>{changeBeforeWrite=fn;},
+ return {db,day,service,newInstance,tableId,getDetail,adapter,activation,context:()=>context(db,day),setFailWrite:value=>{failWrite=value;},setBeforeWrite:fn=>{changeBeforeWrite=fn;},
   setFailRead:value=>{failRead=value;},setFailReadAfterWrite:value=>{failReadAfterWrite=value;}};
 }

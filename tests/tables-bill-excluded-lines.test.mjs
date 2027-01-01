@@ -1,11 +1,13 @@
-// BABA-TABLE-ACCURACY-01 Phase A: lines a later issue replaced stay stored as excluded; only current ones are the bill.
+// BABA-TABLE-ACCURACY-01: lines a later issue replaced stay stored as excluded; only current ones are the bill.
 // BILLS holds the real shape (quantity, price, mark, TotalItem, total) of the eight paid bills of 2026-12-25..31,
 // with synthetic identifiers. Their orders' items were NOT kept: every order below is SYNTHETIC, built from the
 // current lines. It is no evidence that those orders ever were Status 2 or shown as unknown.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildTableOverview } from '../lib/sales/table-overview.ts';
-import { compareOrderBill } from '../lib/sales/table-bill-evidence.ts';
+import { billReceiptIds, compareOrderBill, posItemTotal } from '../lib/sales/table-bill-evidence.ts';
+import { classifyOrdersForBusinessDate } from '../lib/pos/cukcuk/open-orders-core.ts';
+import { applyPaymentObservations } from '../lib/sales/table-auto-normal.ts';
 import { babaTableCatalog } from '../lib/sales/baba-table-catalog.ts';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
 
@@ -123,28 +125,87 @@ test('reader: only a complete v2 answer is kept; one bad bill does not touch ano
   data = []; assert.deepEqual(await read(), [9740, 9821]); assert.equal(calls, before + 1); // both proven: no read
 });
 
-// Phase B, HOLD: today's rule for a documented open order (Status 1/3) and its bills. SYNTHETIC; no such paid
-// remainder was found in production. A separate decision to change the rule changes the rows marked "gap".
-for (const status of [1, 3]) test(`Phase B (HOLD, synthetic): Status ${status} order beside its bills`, () => {
-  const rows = [['a', 1, 150000], ['b', 2, 50000]], later = [...rows, ['new', 1, 90000]];
-  const receipt = (extra = {}) => ({ orderId: 'order', receiptId: 1, paymentStatus: 3, isCanceled: false, businessDate: day, tableName: '6', paidAt: issued, ...extra });
-  const view = (orders, receipts) => buildTableOverview({ businessDate: day, now, enabled: true, catalog: babaTableCatalog(), cutoff: '03:00', bills: [], orders, receipts,
-    sync: { businessDate: day, lastSuccessAt: observed, lastAttemptAt: observed, lastErrorCode: null } });
+// FIX-01: a documented open order (Status 1/3) worth more than its single paid bill. SYNTHETIC; no such
+// remainder was found in production.
+const rows = [['a', 1, 150000], ['b', 2, 50000]], later = [...rows, ['new', 1, 90000]]; // 250,000 and 340,000
+const paidBill = (extra = {}) => ({ orderId: 'order', receiptId: 1, paymentStatus: 3, isCanceled: false, businessDate: day, tableName: '6', paidAt: issued, itemTotal: 250000, ...extra });
+const board = (orders, receipts, { bills = [], at: when = now, sync = {} } = {}) => buildTableOverview({ businessDate: day, now: when, enabled: true, catalog: babaTableCatalog(), cutoff: '03:00', bills, orders, receipts,
+  sync: { businessDate: day, lastSuccessAt: observed, lastAttemptAt: observed, lastErrorCode: null, ...sync } });
+const seen = (view, name = '6') => { const t = view.tables.find(x => x.name === name), bills = t.orders.flatMap(o => o.bill?.reason ?? []); return bills.length ? `${t.state} ${bills}` : t.state; };
+const evidence = (lines = rows, extra = {}) => ({ ...bill(9740), receiptId: 1, itemAmount: 250000, finalAmount: 275000, itemCount: lines.length, lines: lines.map(billLine), ...extra });
+
+for (const status of [1, 3]) test(`Status ${status} order beside its bills`, () => {
   const order = (lines, extra = {}) => orderOf(lines, { status, statusClass: status === 1 ? 'open' : 'unknown', ...extra });
-  const at6 = (orders, receipts) => view(orders, receipts).tables.find(t => t.name === '6').state;
   const guest = order([['g', 1, 70000]], { orderId: 'guest', orderDate: at('22:05:00') });
+  const next = order([['n', 1, 80000]], { orderId: 'next', status: 4, statusClass: 'paid_candidate', orderDate: at('22:01:00') }), nextBill = paidBill({ orderId: 'next', receiptId: 2, itemTotal: 80000, paidAt: at('22:10:00') });
   const member = order(rows, { orderId: 'member', tableName: '8', mergeTargetOrderId: 'order', mergeTargetTable: '6, 8' });
-  for (const [name, orders, receipts, expected] of [
-    ['bill covers the order', [order(rows)], [receipt()], 'paid'],
-    ['gap: item ordered after the payment', [order(later)], [receipt()], 'paid'],
-    ['gap: quantity raised after the payment', [order([['a', 1, 150000], ['b', 3, 50000]])], [receipt()], 'paid'],
-    ['order last seen before its bill', [order(later, { providerObservedAt: at('21:58:00') })], [receipt()], 'paid'],
-    ['issued, not paid', [order(later)], [receipt({ paymentStatus: 1 })], 'occupied'],
-    ['canceled bill', [order(later)], [receipt({ paymentStatus: 4, isCanceled: true })], 'unknown'],
-    ['two active bills', [order(later)], [receipt(), receipt({ receiptId: 2, paymentStatus: 1 })], 'unknown'],
-    ['bill names another table', [order(later)], [receipt({ tableName: '8' })], 'unknown'],
-    ['a new guest after the payment', [order(rows), guest], [receipt()], 'occupied'],
-    ['merged pair, one paid bill', [order(rows, { tableName: '6, 8' }), member], [receipt({ tableName: '6, 8' })], 'paid'],
+  const review = 'unknown paid_unverified', rest = 'unknown paid_remaining', full = { bills: [evidence()] };
+  for (const [name, orders, receipts, expected, options] of [
+    ['bill covers the order', [order(rows)], [paidBill()], 'paid'],
+    ['item added', [order(later)], [paidBill()], rest, full],
+    ['quantity raised', [order([['a', 1, 150000], ['b', 3, 50000]])], [paidBill()], rest, full],
+    ['added beside an excluded line of an earlier issue', [order(later)], [paidBill()], rest, { bills: [evidence([...rows, ['new', 1, 90000, X]], { itemCount: 2 })] }],
+    ['bill not read', [order(later)], [paidBill()], review],
+    ['bill line missing', [order(later)], [paidBill()], review, { bills: [evidence(rows, { itemCount: 3 })] }],
+    ['corrected by hand', [order(later)], [paidBill()], review, { bills: [evidence(rows, { modified: true })] }],
+    ['partly received', [order(later)], [paidBill()], rest, { bills: [evidence(rows, { receivedAmount: 1000 })] }],
+    ['discounted line', [order(later)], [paidBill()], review, { bills: [evidence(rows, { lines: rows.map(billLine).map(l => ({ ...l, discount: 1 })) })] }],
+    ['order item not stored', [order(later, { lines: null })], [paidBill()], review],
+    ['last seen before the bill', [order(later, { providerObservedAt: at('21:58:00') })], [paidBill()], review, full],
+    ['bill says the same lines but another total', [order(later)], [paidBill()], review, { bills: [evidence(later, { itemAmount: 340000 })] }],
+    // Not proven by the amount: the existing rule.
+    ['free item added', [order([...rows, ['z', 1, 0]])], [paidBill()], 'paid'],
+    ['other item, same amount', [order([['a', 1, 150000], ['c', 2, 50000]])], [paidBill()], 'paid'],
+    ['item removed', [order(rows.slice(0, 1))], [paidBill()], 'paid'],
+    ['bill total not comparable', [order(later)], [paidBill({ itemTotal: null })], 'paid'],
+    // Existing rules, unchanged.
+    ['issued, not paid', [order(later)], [paidBill({ paymentStatus: 1 })], 'occupied'],
+    ['canceled bill', [order(later)], [paidBill({ paymentStatus: 4, isCanceled: true })], 'unknown'],
+    ['two active bills', [order(later)], [paidBill(), paidBill({ receiptId: 2, paymentStatus: 1 })], 'unknown'],
     ['receipt not collected yet', [order(later)], [], 'occupied'],
-  ]) assert.equal(at6(orders, receipts), expected, name);
+    ['quarantined', [order(later, { quarantinedAt: observed })], [paidBill()], 'unknown'],
+    ['a new guest after the payment', [order(rows), guest], [paidBill()], 'occupied'],
+    ['merged pair, one paid bill', [order(rows, { tableName: '6, 8' }), member], [paidBill({ tableName: '6, 8' })], 'paid'],
+    // Never hidden by another order of the table.
+    ['remainder beside a new guest', [order(later), guest], [paidBill()], rest, full],
+    ['remainder beside a later paid order', [order(later), next], [paidBill(), nextBill], rest, full],
+  ]) {
+    const view = board(orders, receipts, options); assert.equal(seen(view), expected, name);
+    for (const t of view.tables) if (!['6', '8'].includes(t.name)) assert.equal(t.state, 'idle', name);
+  }
+  // Every table the bill names is held, also one only the bill names.
+  for (const tableName of ['6, 8', '6']) { const view = board([order(later, { tableName }), member], [paidBill({ tableName: '6, 8' })]);
+    assert.deepEqual(['6', '8'].map(name => view.tables.find(t => t.name === name).state), ['unknown', 'unknown'], tableName); }
+  const moved = board([order(later)], [paidBill({ tableName: '8' })]); assert.deepEqual([seen(moved), seen(moved, '8')], [review, 'unknown']);
+
+  const view = board([order(later)], [paidBill()], full), tile = view.tables.find(t => t.name === '6');
+  assert.deepEqual([tile.orders[0].bill.unbilledAmount, tile.orders[0].verifiedOpen, tile.paymentPending, view.summary.paidCumulative], [90000, false, undefined, 1]);
+  // The shared sales classification is the same with and without a remainder.
+  const sales = lines => { const c = classifyOrdersForBusinessDate([order(lines)], [paidBill()], day); return [c.converted, c.open.length, c.uncertain.length]; };
+  assert.deepEqual(sales(later), [1, 0, 0]); assert.deepEqual(sales(later), sales(rows));
+  // A stored observation never turns it idle: before, at and after its 15 minutes. An ordinary payment returns exactly then.
+  for (const [minutes, ordinary] of [[14.99, 'paid'], [15, 'idle'], [15.01, 'idle']]) for (const [lines, expected] of [[later, 'unknown'], [rows, ordinary]]) {
+    const v = board([order(lines)], [paidBill()], full), id = v.tables.find(t => t.name === '6').id, first = now.getTime() - minutes * 60_000;
+    applyPaymentObservations(v, { [id]: { receiptId: 1, firstVerifiedAt: new Date(first).toISOString(), expiresAt: new Date(first + 15 * 60_000).toISOString(), expired: minutes >= 15 } }, { [id]: { receiptId: 1 } });
+    assert.equal(v.tables.find(t => t.name === '6').state, expected, `${minutes}`);
+  }
+  // 03:00 cutoff: held until the end of the business day, nothing certified after it.
+  const night = '2027-01-01T02:54:00+07:00', late = time => ({ ...full, at: new Date(time), sync: { lastSuccessAt: night, lastAttemptAt: night } });
+  for (const time of ['2027-01-01T02:55:00+07:00', '2027-01-01T03:01:00+07:00'])
+    assert.equal(board([order(later, { providerObservedAt: night })], [paidBill()], late(time)).tables.find(t => t.name === '6').state, 'unknown', time);
+});
+
+test('the amount rule reads no bill unless it holds, and Status 4 and 2 keep their own rules', () => {
+  const ids = (lines, extra, receipt) => billReceiptIds([orderOf(lines, extra)], [paidBill(receipt)], day);
+  assert.deepEqual([ids(later, { status: 3 }), ids(later, { status: 1 })], [[1], [1]]);
+  for (const [lines, extra, receipt] of [[rows, { status: 3 }], [rows, { status: 1 }], [later, { status: 4 }], [later, { status: 3, quarantinedAt: observed }], [later, { status: 3, mergeTargetOrderId: 'x' }],
+    [later, { status: 3, closureReceiptId: 1 }], [later, { status: 3, businessDate: '2026-12-30' }], [later, { status: 3 }, { paymentStatus: 1 }], [later, { status: 3 }, { itemTotal: null }]])
+    assert.deepEqual(ids(lines, extra, receipt), [], JSON.stringify([extra, receipt]));
+  assert.equal(seen(board([orderOf(later, { status: 4, statusClass: 'paid_candidate' })], [paidBill()])), 'paid');
+  // Order amounts carry two decimals: that much and no more is rounding.
+  const by = total => ids(rows, { status: 3, totalAmount: total }); assert.deepEqual([by(250000), by(250000.004), by(250000.01), by(249999)], [[], [], [1], []]);
+  const facts = (itemTotal, ...discounts) => posItemTotal({ itemTotal, discounts });
+  assert.deepEqual([facts('250000', '0', '0', '0'), facts(0, 0, 0, 0)], [250000, 0]);
+  for (const bad of [facts('250000', '1000', '0', '0'), facts('250000', '0', '0', '5'), facts('250000', '0', '0', null), facts('250000', '0', '0'), facts(null, '0', '0', '0'), facts('', '0', '0', '0'), facts('-1', '0', '0', '0'), posItemTotal({})])
+    assert.equal(bad, null);
 });

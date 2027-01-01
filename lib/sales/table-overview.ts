@@ -1,15 +1,15 @@
 import {
   buildOpenOrderKpi, classifyOrdersForBusinessDate, classifyOrderStatus,
-  DEFAULT_STALE_AFTER_MS, mergeTableTokens, singlePaidOrderReceipt, type CollectedOrder, type OpenOrderSyncState, type ReceiptLink,
+  DEFAULT_STALE_AFTER_MS, mergeTableTokens, singlePaidOrderReceipt, type CollectedOrder, type OpenOrderSyncState,
 } from "../pos/cukcuk/open-orders-core.ts";
 
 import { addStoreDays, calculateStoreBusinessDate } from "../store-settings/business-time-core.ts";
 import type { BusinessTimeSnapshot } from "../store-settings/business-time-adapter-core.ts";
 import { tableCollectionTiming, type TableCollectionState, type TableCollectionHealth } from "./table-collection-policy.ts";
-import { billReviewOrder, orderBillEvidence, paidBill, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
+import { billReviewOrder, orderBillEvidence, paidBelowOrder, paidBill, type BillReceipt, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
 import { projectPaidCumulative, type PaidCumulativeEvidence } from "./table-paid-cumulative.ts";
 
-export type TableReceipt = ReceiptLink & { tableName?: string | null; paidAt?: string | null };
+export type TableReceipt = BillReceipt & { tableName?: string | null; paidAt?: string | null };
 export type TableState = "idle" | "unknown" | "occupied" | "reserved" | "paid" | "free";
 export type CatalogTable = { id: string; name: string; areaId: string; areaName: string; available: boolean | null;
   displayArea?: "bar" | "floor1" | "floor2" };
@@ -88,7 +88,7 @@ export function buildTableOverview(input: {
   orders: CollectedOrder[]; receipts: TableReceipt[]; enabled: boolean; readFailed?: boolean;
   cutoff?: string; businessTime?: BusinessTimeSnapshot;
   receiptVersions?: Record<number, string>;
-  /** Verified bills of Status 2 orders (readVerifiedBills). A missing one keeps its order unknown. */
+  /** Verified bills (readVerifiedBills) of Status 2 orders and of paidBelowOrder. A missing one keeps its order unknown. */
   bills?: BillRow[];
 }): TableOverview {
   const { businessDate, now, catalog, sync } = input;
@@ -99,7 +99,7 @@ export function buildTableOverview(input: {
     if (row.businessDate && ![businessDate, addStoreDays(businessDate, 1)].includes(row.businessDate)) continue;
     const receipt = { orderId: row.orderId.trim().toLowerCase(), receiptId: row.receiptId,
       paymentStatus: row.paymentStatus, isCanceled: row.isCanceled, businessDate: row.businessDate,
-      tableName: row.tableName?.trim() || null, paidAt: row.paidAt ?? null };
+      tableName: row.tableName?.trim() || null, paidAt: row.paidAt ?? null, itemTotal: row.itemTotal ?? null };
     const previous = canonicalReceipts.get(receipt.receiptId);
     if (!Number.isSafeInteger(receipt.receiptId) || receipt.receiptId <= 0 ||
       previous && JSON.stringify(previous) !== JSON.stringify(receipt)) receiptConflict = true;
@@ -172,19 +172,23 @@ export function buildTableOverview(input: {
   // Verified static identities do not expire like live availability. Order freshness still gates occupancy.
   const catalogOk = catalog.status === "ok" && (catalog.kind === "verified_static" || catalogAge >= 0 && catalogAge <= DEFAULT_STALE_AFTER_MS);
   const openIds = new Set(classified.open.map(order => order.orderId));
-  // Status 2: decided only by its bill, line by line. The shared sales classification is unchanged.
+  // Status 2: decided only by its bill, line by line. Status 1/3: only when worth more than its paid bill;
+  // every other paid one keeps the existing rule. The shared sales classification is unchanged.
   const billRows = new Map((input.bills ?? []).map(bill => [bill.receiptId, bill]));
   const orderBills = new Map<string, OrderBill>();
   /** Paid, but not proven to be the end of the order: its table is neither paid nor cleanable. */
   const unsettledIds = new Set<string>();
   for (const order of orders) {
-    if (!billReviewOrder(order, businessDate)) continue;
+    const below = paidBelowOrder(order, receipts, businessDate);
+    if (!below && !billReviewOrder(order, businessDate)) continue;
     // An unpaid merged or unlocated order keeps its own rules; a paid one must still prove its ending.
     const paid = paidBill(order, receipts);
     if (!paid && (membersByTarget.has(order.orderId) || !uniqueName(order.tableName))) continue;
     const bill = orderBillEvidence({ order, receipts, bills: billRows, businessDate, now,
       sameTable: name => !!name && (order.tableName?.trim() ? nameKey(name) === nameKey(order.tableName) : paid),
-      sameDay: at => calculateStoreBusinessDate(at, input.cutoff) === businessDate });
+      sameDay: at => calculateStoreBusinessDate(at, input.cutoff) === businessDate })
+      // A bill whose lines agree while its total does not is contradictory, not settled.
+      ?? (below ? { relation: "review" as const, reason: "paid_unverified" as const } : null);
     if (bill) orderBills.set(order.orderId, bill);
     if (bill && paid) unsettledIds.add(order.orderId);
   }
@@ -296,8 +300,8 @@ export function buildTableOverview(input: {
     let keys = locate(order.tableName, order.id);
     if (!keys && (keys = quarantinedComposite(order))) quarantineOnly.add(order.id);
     if (keys) order.locations = keys.map(key => catalogName.get(key) ?? key);
-    // No table to hold it: every table its order or bill names stays unknown, not the whole store.
-    else if (unsettledIds.has(order.id)) for (const name of [order.tableName, ...receipts.filter(receipt => receipt.orderId === order.id).map(receipt => receipt.tableName)])
+    // Every table its order or bill names stays unknown, also when only the bill names a merged one.
+    if (unsettledIds.has(order.id)) for (const name of [order.tableName, ...receipts.filter(receipt => receipt.orderId === order.id).map(receipt => receipt.tableName)])
       for (const part of mergeTableTokens(name) ?? []) locationConflicts.add(nameKey(part));
   }
   const locationKeys = (order: TableOrder) => order.locations?.map(nameKey) ?? [];

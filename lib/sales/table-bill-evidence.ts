@@ -46,11 +46,37 @@ export const paidBill = (order: CollectedOrder, receipts: ReceiptLink[]) => {
   return active.length === 1 && active[0].paymentStatus === ORDER_RECEIPT_PAID;
 };
 
+/** itemTotal: the POS's own item total of a bill, before VAT. null: no amount comparable with an order. */
+export type BillReceipt = ReceiptLink & { itemTotal?: number | null };
+const amount = (value: unknown) => (typeof value === "number" || typeof value === "string" && value.trim() !== "")
+  && Number.isFinite(Number(value)) ? Number(value) : null;
+/** POS facts kept as received, so a correction made in the app does not change them. A discounted or
+ * incomplete bill is not on the same basis as an order header and proves nothing by its amount. */
+export function posItemTotal(facts: { itemTotal?: unknown; discounts?: unknown }): number | null {
+  const total = amount(facts.itemTotal);
+  return total !== null && total >= 0 && Array.isArray(facts.discounts) && facts.discounts.length === 3
+    && facts.discounts.every(value => amount(value) === 0) ? total : null;
+}
+
+/**
+ * A documented open order (Status 1/3) worth more than its single paid bill, both before VAT as the POS
+ * sent them. Equal for every kept paid order without exception (2026-12-24..31, 152 of 152), so any
+ * difference beyond the two stored decimals is real. Uses only the facts the board itself is built from:
+ * a failed bill read, an empty cache or another server gives the same answer. It says that the payment
+ * does not cover the order; only the line comparison can say what is missing.
+ */
+export function paidBelowOrder(order: CollectedOrder, receipts: BillReceipt[], businessDate: string) {
+  if (order.businessDate !== businessDate || order.status !== 1 && order.status !== 3 || order.quarantinedAt
+    || order.closureReceiptId || order.closureMergedIntoOrderId || order.mergeTargetOrderId || !paidBill(order, receipts)) return false;
+  const total = billsOf(order, receipts).find(activeBill)!.itemTotal;
+  return finite(total) && order.totalAmount - total > 0.005;
+}
+
 /** Bills worth reading: normally none, so an ordinary board costs no extra read. */
-export function billReceiptIds(orders: CollectedOrder[], receipts: ReceiptLink[], businessDate: string) {
+export function billReceiptIds(orders: CollectedOrder[], receipts: BillReceipt[], businessDate: string) {
   const ids = new Set<number>();
   for (const order of orders) {
-    if (!billReviewOrder(order, businessDate) || !order.lines?.length) continue;
+    if (!billReviewOrder(order, businessDate) && !paidBelowOrder(order, receipts, businessDate) || !order.lines?.length) continue;
     const active = billsOf(order, receipts).filter(activeBill);
     if (active.length === 1 && (active[0].paymentStatus === ORDER_RECEIPT_PAID || active[0].paymentStatus === 1 && order.tableName?.trim())) ids.add(active[0].receiptId);
   }
@@ -100,7 +126,7 @@ export function compareOrderBill(order: { totalAmount: number; lines: OrderLine[
 }
 
 /**
- * The bill evidence of one billReviewOrder. null only for a paid bill proven to cover the whole order:
+ * The bill evidence of one billReviewOrder or paidBelowOrder. null only for a paid bill proven to cover the whole order:
  * the existing paid rules then apply. A paid bill that cannot be compared never ends the order.
  * bills holds verified versions only (table-bill-evidence-server); sameTable/sameDay are the board's rules.
  */

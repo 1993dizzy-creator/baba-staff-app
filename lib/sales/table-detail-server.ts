@@ -7,6 +7,7 @@ import { OPEN_ORDERS_RPC, type CollectedOrder, type OpenOrderSyncState } from "@
 import { babaTableCatalog } from "./baba-table-catalog";
 import { fetchAllExactPages } from "./daily-sales-summary";
 import { validOrders } from "./table-overview-server";
+import { posItemTotal } from "./table-bill-evidence";
 import { buildTableOverview } from "./table-overview";
 import { detailNumber, projectTableDetail, type DetailReceiptRow } from "./table-detail";
 
@@ -29,14 +30,16 @@ export async function readTableDetail(tableId: string, now = new Date()) {
   if (!validOrders(orders) || payload.sync !== null && (!payload.sync || payload.sync.businessDate !== businessDate
     || ![payload.sync.lastSuccessAt, payload.sync.lastAttemptAt].every(v => v === null || typeof v === "string" && Number.isFinite(Date.parse(v)))
     || !(payload.sync.lastErrorCode === null || typeof payload.sync.lastErrorCode === "string"))) throw readFailure("snapshot");
-  const evidence = await fetchAllExactPages<DetailReceiptRow>((from, to) => supabaseServer.from("pos_sales_receipts")
-    .select("id,ref_no,final_amount,payment_status,is_canceled,business_date,ref_date,status_changed_at,order_id:raw_json->>OrderId,table_name:raw_json->>TableName", { count: "exact" })
+  type Evidence = DetailReceiptRow & { item_total: string | null; discount: string | null; promotion: string | null; promotion_items: string | null };
+  const evidence = await fetchAllExactPages<Evidence>((from, to) => supabaseServer.from("pos_sales_receipts")
+    .select("id,ref_no,final_amount,payment_status,is_canceled,business_date,ref_date,status_changed_at,order_id:raw_json->>OrderId,table_name:raw_json->>TableName,item_total:raw_json->>TotalItemAmount,discount:raw_json->>DiscountAmount,promotion:raw_json->>PromotionAmount,promotion_items:raw_json->>PromotionItemsAmount", { count: "exact" })
     .eq("source", "cukcuk").gte("business_date", historyFrom).lte("business_date", addStoreDays(businessDate, 1))
     .order("id", { ascending: true }).abortSignal(AbortSignal.timeout(15_000)).range(from, to)).catch(() => { throw readFailure("receipts"); });
   if (evidence.error || !evidence.data) throw readFailure("receipts");
   const overview = buildTableOverview({ businessDate, now, catalog, sync: payload.sync, orders,
     receipts: evidence.data.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
-      paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled })),
+      paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled,
+      itemTotal: posItemTotal({ itemTotal: r.item_total, discounts: [r.discount, r.promotion, r.promotion_items] }) })),
     enabled: true, cutoff: time.snapshot.cutoff, businessTime: time.snapshot,
     receiptVersions: Object.fromEntries(evidence.data.map(r => [r.id, JSON.stringify([r.final_amount, r.ref_no, r.status_changed_at])])) });
   const detail = projectTableDetail({ table: overview.tables.find(t => t.id === tableId)!, catalog: catalog.tables,
@@ -46,7 +49,8 @@ export async function readTableDetail(tableId: string, now = new Date()) {
     type Line = { id: number; receipt_id: number; item_name: string | null; quantity: number | string | null; final_amount: number | string | null; is_canceled: boolean | null };
     const lines = await fetchAllExactPages<Line>((from, to) => supabaseServer.from("pos_sales_receipt_lines")
       .select("id,receipt_id,item_name,quantity,final_amount,is_canceled", { count: "exact" }).eq("source", "cukcuk")
-      .in("receipt_id", relevant.map(r => r.id)).order("id", { ascending: true }).abortSignal(AbortSignal.timeout(15_000)).range(from, to)).catch(() => { throw readFailure("lines"); });
+      // Lines a later issue replaced stay stored for audit; they are not on this bill. Canceled ones are, and keep their mark.
+      .eq("is_excluded", false).in("receipt_id", relevant.map(r => r.id)).order("id", { ascending: true }).abortSignal(AbortSignal.timeout(15_000)).range(from, to)).catch(() => { throw readFailure("lines"); });
     if (lines.error || !lines.data) throw readFailure("lines");
     const linesByReceipt = new Map<number, Line[]>();
     for (const line of lines.data) {

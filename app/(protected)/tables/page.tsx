@@ -270,7 +270,7 @@ export default function TablesPage() {
       <p className={cx(styles.estimate, styles.orderEstimate)}>{t.estimate} <strong>{money(order.amount)}</strong></p>
     </div>
   </article>;
-  // POS Status 2 only: what its bill covers next to what the order holds now. Never a payment claim.
+  // Status 2, or worth more than its paid bill: what the bill covers next to what the order holds now. Never a payment claim.
   const billView = (order: TableOrder) => {
     const bill = order.bill;
     if (!bill || snapshotStatus !== "ok") return null;
