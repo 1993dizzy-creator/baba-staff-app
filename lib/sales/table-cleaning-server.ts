@@ -4,7 +4,7 @@ import { loadBusinessTimeAdapter } from "@/lib/store-settings/business-time-adap
 import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import type { CollectedOrder, OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
-import { posItemTotal } from "./table-bill-evidence";
+import { paidItemTotal } from "./table-bill-evidence";
 import { readVerifiedBills } from "./table-bill-evidence-server";
 import { buildTableOverview } from "./table-overview";
 import { validOrders } from "./table-overview-server";
@@ -20,8 +20,8 @@ const cleaningError = (code: string, stage: string) => Object.assign(new Error(c
 type Context = { enabled: true; snapshot: { sync: OpenOrderSyncState | null; orders: CollectedOrder[] };
   receipts: (DetailReceiptRow & { version: string })[]; keys: Record<string, Key>; cleanedTableIds: string[];
   manualEnabled?: boolean; serverNow?: string; observations?: Record<string, PaymentObservation>; reviewTableIds?: string[];
-  /** POS item total and discounts of every paid receipt, same snapshot as `receipts`. Only from the v2 contexts. */
-  billTotals?: Record<string, { itemTotal?: unknown; discounts?: unknown }>;
+  /** POS item total and discounts of every paid receipt, same snapshot as `receipts`. */
+  billTotals: Record<string, unknown>;
   /** Board evidence, parsed by tableDisplayEvidence. Absent before 20261224161754. */
   display?: unknown };
 
@@ -29,22 +29,17 @@ type Context = { enabled: true; snapshot: { sync: OpenOrderSyncState | null; ord
 export const cleaningReadError = (stage: "auto_context" | "cleaning_context", code: string) =>
   Object.assign(Error("CLEANING_UNAVAILABLE"), { stage, code, timedOut: tablesReadTimedOut(code) });
 
-let totalsMissingLogged = false;
-/** The context with the paid bills' POS totals (20270101075637). A database that does not have that
- * function answers PGRST202: the earlier context then keeps the earlier rule. Any other failure is a
- * failed read, never a reason to go on without the totals. */
-async function readContextRpc(name: "tables_auto_context" | "tables_cleaning_context", args: Record<string, unknown>,
-  stage: "auto_context" | "cleaning_context", budget: TablesReadBudget) {
-  const started = Date.now();
-  const result = await supabaseServer.rpc(`${name}_v2`, args).abortSignal(budget.signal());
-  if (result.error?.code !== "PGRST202") return { ...result, totals: true };
-  // Logged once per instance; the function is still asked for on every read, so applying it needs no restart.
-  if (!totalsMissingLogged) { totalsMissingLogged = true; logTablesReadFailure(stage, result.error, started); }
-  return { ...await supabaseServer.rpc(`${name}_v1`, args).abortSignal(budget.signal()), totals: false };
+/** The context with the paid bills' POS totals (20270101075637). There is no older context to go back to:
+ * without the totals a remainder cannot be seen, so a missing function is a failed read like any other. */
+const readContextRpc = async (name: "tables_auto_context_v2" | "tables_cleaning_context_v2", args: Record<string, unknown>, budget: TablesReadBudget) =>
+  supabaseServer.rpc(name, args).abortSignal(budget.signal());
+/** The paid receipts of the context and the keys of its totals are the same set, once each. A gap, a
+ * duplicate or a stranger is a broken answer, not "no remainder". The values are checked by paidItemTotal. */
+function completeTotals({ receipts, billTotals }: Context) {
+  if (!billTotals || typeof billTotals !== "object" || Array.isArray(billTotals)) return false;
+  const paid = receipts.filter(r => r.payment_status === 3 && r.is_canceled === false).map(r => String(r.id));
+  return new Set(paid).size === paid.length && Object.keys(billTotals).length === paid.length && paid.every(id => Object.hasOwn(billTotals, id));
 }
-/** Each paid receipt of the context must have its entry; a gap is a broken answer, not "no remainder". */
-const completeTotals = (context: Context) => !!context.billTotals && typeof context.billTotals === "object" && !Array.isArray(context.billTotals)
-  && context.receipts.every(r => r.payment_status !== 3 || r.is_canceled !== false || !!context.billTotals![r.id] && typeof context.billTotals![r.id] === "object");
 
 /** Atomic DB read + existing complete v3 policy; DB separately validates the write.
  * timeoutMs is the whole budget of this read (both context RPCs together), not per call. */
@@ -57,8 +52,8 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
   const time = await (loadBusinessTime ? loadBusinessTime() : loadBusinessTimeAdapter(now)), day = time.databaseBusinessDate, scope = openOrdersScope();
   let stage: "auto_context" | "cleaning_context" = activation ? "auto_context" : "cleaning_context";
   let started = Date.now();
-  let result = await readContextRpc(activation ? "tables_auto_context" : "tables_cleaning_context",
-    { p_scope: scope, p_day: day, ...(activation ? { p_activation: activation } : {}) }, stage, budget)
+  let result = await readContextRpc(activation ? "tables_auto_context_v2" : "tables_cleaning_context_v2",
+    { p_scope: scope, p_day: day, ...(activation ? { p_activation: activation } : {}) }, budget)
     .catch(error => { throw cleaningReadError(stage, logTablesReadFailure(stage, error, started)); });
   // Failed/missing/disabled automatic capability must never disable working manual cleaning.
   // A timeout is not retried with the manual context: it reads the same snapshot and would fail late.
@@ -68,14 +63,14 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
       if (tablesReadTimedOut(code) || !budget.allows()) throw cleaningReadError("auto_context", code);
     }
     stage = "cleaning_context"; started = Date.now();
-    result = await readContextRpc("tables_cleaning_context", { p_scope: scope, p_day: day }, stage, budget)
+    result = await readContextRpc("tables_cleaning_context_v2", { p_scope: scope, p_day: day }, budget)
       .catch(error => { throw cleaningReadError(stage, logTablesReadFailure(stage, error, started)); });
   }
   if (result.error) throw cleaningReadError(stage, logTablesReadFailure(stage, result.error, started));
   if (result.data?.enabled === false) return null;
   const context = result.data as Context;
   if (!context || !context.enabled || !Array.isArray(context.receipts) || !Array.isArray(context.cleanedTableIds) || !context.keys || !context.snapshot
-    || result.totals && !completeTotals(context)) {
+    || !completeTotals(context)) {
     throw cleaningReadError(stage, logTablesReadFailure(stage, Error("CONTEXT_INVALID"), started));
   }
   const orders = Array.isArray(context.snapshot.orders) ? context.snapshot.orders.map(o => ({ ...o, raw: {}, totalAmount: detailNumber(o.totalAmount) ?? NaN })) : null;
@@ -85,9 +80,12 @@ export async function readCleaningState(now = new Date(), timeoutMs = 15_000, bu
     || !(sync.lastErrorCode === null || typeof sync.lastErrorCode === "string"))) throw Error("CLEANING_UNAVAILABLE");
   if (context.observations && (!context.serverNow || !Number.isFinite(Date.parse(context.serverNow)))) throw Error("CLEANING_UNAVAILABLE");
   const effectiveNow = context.observations ? new Date(context.serverNow!) : now;
-  const receipts = context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
-    paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled,
-    itemTotal: posItemTotal(context.billTotals?.[r.id] ?? {}) }));
+  let receipts;
+  try {
+    receipts = context.receipts.map(r => ({ receiptId: r.id, orderId: r.order_id ?? "", tableName: r.table_name,
+      paidAt: r.ref_date, businessDate: r.business_date, paymentStatus: r.payment_status, isCanceled: r.is_canceled,
+      itemTotal: paidItemTotal(r, context.billTotals[r.id]) }));
+  } catch (error) { throw cleaningReadError(stage, logTablesReadFailure(stage, error, started)); }
   // Status 2, and Status 1/3 worth more than its paid bill: bills proven to be the very version this context (and the DB's later write check) holds.
   const bills = await readVerifiedBills({ orders, receipts, businessDate: day, budget,
     versions: new Map(context.receipts.map(r => [r.id, r.version])) });

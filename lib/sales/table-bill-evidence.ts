@@ -46,30 +46,42 @@ export const paidBill = (order: CollectedOrder, receipts: ReceiptLink[]) => {
   return active.length === 1 && active[0].paymentStatus === ORDER_RECEIPT_PAID;
 };
 
-/** itemTotal: the POS's own item total of a bill, before VAT. null: no amount comparable with an order. */
-export type BillReceipt = ReceiptLink & { itemTotal?: number | null };
-const amount = (value: unknown) => (typeof value === "number" || typeof value === "string" && value.trim() !== "")
-  && Number.isFinite(Number(value)) ? Number(value) : null;
-/** POS facts kept as received, so a correction made in the app does not change them. A discounted or
- * incomplete bill is not on the same basis as an order header and proves nothing by its amount. */
-export function posItemTotal(facts: { itemTotal?: unknown; discounts?: unknown }): number | null {
-  const total = amount(facts.itemTotal);
-  return total !== null && total >= 0 && Array.isArray(facts.discounts) && facts.discounts.length === 3
-    && facts.discounts.every(value => amount(value) === 0) ? total : null;
+/** itemTotal: the POS's own item total of a paid bill, before VAT. null: the POS sent no amount comparable
+ * with an order (none, or discounted). "invalid": the POS value is there but is no amount. */
+export type BillReceipt = ReceiptLink & { itemTotal?: number | null | "invalid" };
+/** The POS facts of a bill as received, so a correction made in the app does not change them.
+ * undefined: the answer itself is incomplete (a field or discount missing, or a wrong type). That is a
+ * failed read, which the caller must treat as one; it never means "nothing to compare". */
+export function posItemTotal(facts: unknown): number | null | "invalid" | undefined {
+  if (!facts || typeof facts !== "object" || Array.isArray(facts)) return undefined;
+  const { itemTotal, discounts } = facts as { itemTotal?: unknown; discounts?: unknown };
+  if (!Array.isArray(discounts) || discounts.length !== 3) return undefined;
+  const values = [itemTotal, ...discounts];
+  if (!values.every(value => value === null || typeof value === "string" || typeof value === "number")) return undefined;
+  if (values.some(value => value !== null && !/^-?\d+(\.\d+)?$/.test(String(value))) || Number(itemTotal) < 0) return "invalid";
+  return itemTotal !== null && discounts.every(value => value !== null && Number(value) === 0) ? Number(itemTotal) : null;
+}
+/** itemTotal of a receipt row; only a paid bill needs one. Throws when its facts did not arrive complete. */
+export function paidItemTotal(row: { payment_status: number | null; is_canceled: boolean | null }, facts: unknown) {
+  if (row.payment_status !== ORDER_RECEIPT_PAID || row.is_canceled !== false) return null;
+  const total = posItemTotal(facts);
+  if (total === undefined) throw Error("BILL_TOTALS_INVALID");
+  return total;
 }
 
 /**
  * A documented open order (Status 1/3) worth more than its single paid bill, both before VAT as the POS
  * sent them. Equal for every kept paid order without exception (2026-12-24..31, 152 of 152), so any
- * difference beyond the two stored decimals is real. Uses only the facts the board itself is built from:
- * a failed bill read, an empty cache or another server gives the same answer. It says that the payment
- * does not cover the order; only the line comparison can say what is missing.
+ * difference beyond the two stored decimals is real. An unreadable POS amount proves no payment
+ * either. Uses only the facts the board itself is built from: a failed bill read, an empty cache or another
+ * server gives the same answer. It says that the payment is not proven to cover the order; only the line
+ * comparison can say what is missing.
  */
 export function paidBelowOrder(order: CollectedOrder, receipts: BillReceipt[], businessDate: string) {
   if (order.businessDate !== businessDate || order.status !== 1 && order.status !== 3 || order.quarantinedAt
     || order.closureReceiptId || order.closureMergedIntoOrderId || order.mergeTargetOrderId || !paidBill(order, receipts)) return false;
   const total = billsOf(order, receipts).find(activeBill)!.itemTotal;
-  return finite(total) && order.totalAmount - total > 0.005;
+  return total === "invalid" || finite(total) && order.totalAmount - total > 0.005;
 }
 
 /** Bills worth reading: normally none, so an ordinary board costs no extra read. */

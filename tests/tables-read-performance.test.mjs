@@ -26,7 +26,7 @@ function fixtureData(receiptCount=3,lineCount=12){
   const orders=[order('paid','BAR4',{orderDate:'2026-11-13T12:00:00Z',status:4}),order('open','BAR5'),
     order('quarantined','BAR6',{orderDate:'2026-11-13T12:00:00Z',providerObservedAt:'2026-11-13T12:40:00Z',quarantinedAt:'2026-11-13T12:45:00Z',quarantineReason:'vanished_unconfirmed'})];
   const sync={businessDate:day,lastSuccessAt:stamp,lastAttemptAt:stamp,lastErrorCode:null};
-  const receipts=Array.from({length:receiptCount},(_,i)=>({id:i+1,source:'cukcuk',ref_no:`fixture-${i+1}`,final_amount:'100000',payment_status:i===2?4:3,is_canceled:i===2,business_date:i===1?'2026-11-14':day,ref_date:'2026-11-13T13:00:00Z',status_changed_at:'2026-11-13T13:00:01Z',order_id:i===0?'paid':`history-${i}`,table_name:i<20?'BAR4':'Unmapped',version:`version-${i+1}`}));
+  const receipts=Array.from({length:receiptCount},(_,i)=>({id:i+1,source:'cukcuk',ref_no:`fixture-${i+1}`,final_amount:'100000',payment_status:i===2?4:3,is_canceled:i===2,business_date:i===1?'2026-11-14':day,ref_date:'2026-11-13T13:00:00Z',status_changed_at:'2026-11-13T13:00:01Z',order_id:i===0?'paid':`history-${i}`,item_total:null,discount:null,promotion:null,promotion_items:null,table_name:i<20?'BAR4':'Unmapped',version:`version-${i+1}`}));
   const lines=Array.from({length:lineCount},(_,i)=>({id:i+1,source:'cukcuk',receipt_id:i%Math.min(receiptCount,20)+1,item_name:`menu-${i}`,quantity:'2',final_amount:'50000',is_canceled:i%5===0,is_excluded:false}));
   const key={receiptId:1,evidenceKey:'a'.repeat(32),autoKey:'b'.repeat(32)};
   const context={enabled:true,manualEnabled:true,serverNow:stamp,snapshot:{orders,sync},receipts:receipts.map(r=>({...r,status_changed_at:null})),keys:{[tableId]:key},cleanedTableIds:[],observations:{},reviewTableIds:[]};
@@ -61,7 +61,7 @@ function runtime(before=false,options={}){
       else if(name==='pos_open_orders_read')result.data={orders:data.orders,sync:{...data.sync,businessDate:args.p_business_date}};
       else if(['tables_auto_context_v1','tables_cleaning_context_v1'].includes(name))result.data=data.context;
       else assert.fail('unexpected RPC '+name);
-      if(requested!==name&&result.data?.enabled)result={...result,data:{...result.data,billTotals:Object.fromEntries(result.data.receipts.map(r=>[r.id,{}]))}};
+      if(requested!==name&&result.data?.enabled)result={...result,data:{...result.data,billTotals:Object.fromEntries(result.data.receipts.filter(r=>r.payment_status===3&&!r.is_canceled).map(r=>[r.id,{itemTotal:null,discounts:[null,null,null]}]))}};
       const resultWithTrace=record(name,args,result,signal);
       if(options.afterRpc)options.afterRpc(name,counts[name],data);
       return resultWithTrace;

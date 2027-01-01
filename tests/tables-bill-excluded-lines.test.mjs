@@ -206,6 +206,52 @@ test('the amount rule reads no bill unless it holds, and Status 4 and 2 keep the
   const by = total => ids(rows, { status: 3, totalAmount: total }); assert.deepEqual([by(250000), by(250000.004), by(250000.01), by(249999)], [[], [], [1], []]);
   const facts = (itemTotal, ...discounts) => posItemTotal({ itemTotal, discounts });
   assert.deepEqual([facts('250000', '0', '0', '0'), facts(0, 0, 0, 0)], [250000, 0]);
-  for (const bad of [facts('250000', '1000', '0', '0'), facts('250000', '0', '0', '5'), facts('250000', '0', '0', null), facts('250000', '0', '0'), facts(null, '0', '0', '0'), facts('', '0', '0', '0'), facts('-1', '0', '0', '0'), posItemTotal({})])
-    assert.equal(bad, null);
+  // Sent by the POS, not comparable / sent, but no amount / the answer itself is incomplete.
+  for (const value of [facts('250000', '1000', '0', '0'), facts('250000', '0', '0', '5'), facts('250000', '0', '0', null), facts(null, '0', '0', '0')]) assert.equal(value, null);
+  for (const value of [facts('', '0', '0', '0'), facts('-1', '0', '0', '0'), facts('0x10', '0', '0', '0'), facts(NaN, '0', '0', '0'), facts('1', ' ', '0', '0')]) assert.equal(value, 'invalid');
+  for (const value of [facts('250000', '0', '0'), facts(undefined, '0', '0', '0'), facts('1', '0', undefined, '0'), facts(true, '0', '0', '0'), posItemTotal({}), posItemTotal({ itemTotal: '1' }), posItemTotal([]), posItemTotal(null), posItemTotal('1')])
+    assert.equal(value, undefined);
+});
+
+// FIX-02: a canceled bill names where the order was. Only the order, its valid bill and a proven merge hold a table.
+for (const status of [1, 2, 3]) test(`Status ${status}: a canceled bill of the same order never touches another table`, () => {
+  const order = (extra = {}) => orderOf(later, { status, statusClass: status === 1 ? 'open' : 'unknown', ...extra });
+  const guest = orderOf([['g', 1, 70000]], { status: 1, statusClass: 'open', orderId: 'guest', tableName: '8', orderDate: at('21:30:00') });
+  const canceled = (tableName, extra = {}) => paidBill({ receiptId: 2, paymentStatus: 4, isCanceled: true, tableName, paidAt: at('21:00:00'), ...extra });
+  const both = view => ['6', '8'].map(name => view.tables.find(t => t.name === name).state);
+  for (const options of [{ bills: [evidence()] }, {}]) for (const [name, orders, receipts, expected] of [
+    ['canceled at 8, a guest at 8', [order(), guest], [paidBill(), canceled('8')], ['unknown', 'occupied']],
+    ['canceled by status 5', [order(), guest], [paidBill(), canceled('8', { paymentStatus: 5 })], ['unknown', 'occupied']],
+    ['canceled at 8, nobody there', [order()], [paidBill(), canceled('8')], ['unknown', 'idle']],
+    ['canceled for both tables, since released', [order(), guest], [paidBill(), canceled('6, 8')], ['unknown', 'occupied']],
+    ['only the valid bill names the table', [order({ tableName: null }), guest], [paidBill(), canceled('8')], ['unknown', 'occupied']],
+    // Protection that stays: the valid bill names both, or a member order is still linked.
+    ['valid bill for both tables', [order()], [paidBill({ tableName: '6, 8' }), canceled('6')], ['unknown', 'unknown']],
+    ['linked member', [order({ tableName: '6, 8' }), orderOf(rows, { status: 3, orderId: 'member', tableName: '8', mergeTargetOrderId: 'order', mergeTargetTable: '6, 8' })], [paidBill({ tableName: '6, 8' })], ['unknown', 'unknown']],
+  ]) {
+    const view = board(orders, receipts, options); assert.deepEqual(both(view), expected, name);
+    assert.ok(view.tables.every(t => ['6', '8'].includes(t.name) || t.state === 'idle'), name);
+  }
+});
+
+// FIX-02: options are ordinary lines with a parent. Amounts decide for Status 1/3, as for any other item.
+for (const status of [1, 3]) test(`Status ${status}: options`, () => {
+  const base = [['p', 1, 100000], ['o', 1, 30000, false, 'p']], full = evidence(base, { itemAmount: 130000 });
+  const order = lines => orderOf(lines, { status, statusClass: status === 1 ? 'open' : 'unknown' });
+  const canceledOption = lines => { const o = order(lines); o.lines = o.lines.map(l => l.detailId === 'x' ? { ...l, isCanceled: true } : l); return { ...o, totalAmount: 130000 }; };
+  const show = (o, bill = full, itemTotal = 130000) => seen(board([o], [paidBill({ itemTotal })], { bills: bill ? [bill] : [] }));
+  for (const [name, o, expected, bill] of [
+    ['all on the bill', order(base), 'paid'],
+    ['priced option added', order([...base, ['x', 1, 20000, false, 'p']]), 'unknown paid_remaining'],
+    ['option quantity raised', order([base[0], ['o', 2, 30000, false, 'p']]), 'unknown paid_remaining'],
+    ['priced option added, bill not read', order([...base, ['x', 1, 20000, false, 'p']]), 'unknown paid_unverified', null],
+    ['option only on an excluded line', order([...base, ['x', 1, 20000, false, 'p']]), 'unknown paid_remaining', evidence([...base, ['x', 1, 20000, X, 'p']], { itemAmount: 130000, itemCount: 2 })],
+    ['parent and option only on excluded lines', order([...base, ['q', 1, 50000], ['x', 1, 20000, false, 'q']]), 'unknown paid_remaining', evidence([...base, ['q', 1, 50000, X], ['x', 1, 20000, X, 'q']], { itemAmount: 130000, itemCount: 2 })],
+    ['excluded lines the order no longer has', order(base), 'paid', evidence([...base, ['q', 1, 50000, X], ['x', 1, 20000, X, 'q']], { itemAmount: 130000, itemCount: 2 })],
+    ['canceled option, not in the total', canceledOption([...base, ['x', 1, 20000, false, 'p']]), 'paid'],
+    // Known limits, recorded and not extended: the amounts are equal.
+    ['other option, same amount', order([base[0], ['y', 1, 30000, false, 'p']]), 'paid'],
+    ['free option added', order([...base, ['z', 1, 0, false, 'p']]), 'paid'],
+  ]) assert.equal(show(o, bill === undefined ? full : bill), expected, name);
+  assert.equal(seen(board([order([...base, ['x', 1, 20000, false, 'p']])], [paidBill({ itemTotal: null })])), 'paid'); // discounted bill: not compared
 });

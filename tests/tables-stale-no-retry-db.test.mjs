@@ -60,8 +60,7 @@ test('every stale or conflicting request is still refused, now with PT409, and s
 const LIMIT=292;
 async function incident(staleNoRetry){
  const env=['BABA_TABLE_CLEANING_ENABLED','POS_OPEN_ORDERS_READ_ENABLED','BABA_TABLE_AUTO_NORMAL_ENABLED','BABA_TABLE_AUTO_NORMAL_ACTIVATION'],saved=env.map(n=>process.env[n]);
- const f=await cleaningServiceFixture({auto:true,staleNoRetry}),oldLog=console.error,logs=[];// Without the v2 context (this database) the reader notes that once; only the observer's own line counts here.
-  console.error=(...args)=>{if(args[0]!=='[TABLES_READ_FAILED]')logs.push(args);};
+ const f=await cleaningServiceFixture({auto:true,staleNoRetry}),oldLog=console.error,logs=[];console.error=(...args)=>logs.push(args);
  process.env.BABA_TABLE_CLEANING_ENABLED='true';process.env.POS_OPEN_ORDERS_READ_ENABLED='true';
  process.env.BABA_TABLE_AUTO_NORMAL_ENABLED='true';process.env.BABA_TABLE_AUTO_NORMAL_ACTIVATION=f.activation;
  let requests=0,transactions=0,refused=0,race=true;

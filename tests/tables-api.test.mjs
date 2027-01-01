@@ -136,7 +136,7 @@ test('receipt read selects only projected evidence, uses exact pagination, and n
  const old=process.env.POS_OPEN_ORDERS_READ_ENABLED;process.env.POS_OPEN_ORDERS_READ_ENABLED='true';
  try{
   const base=input({orders:[]});const calls=[];
-  const rows=[{id:10,payment_status:3,is_canceled:false,order_id:'receipt-only',business_date:base.businessDate,table_name:'BAR4',ref_date:now.toISOString(),raw_json:{CustomerTel:'private-customer'}}];
+  const rows=[{id:10,payment_status:3,is_canceled:false,order_id:'receipt-only',business_date:base.businessDate,table_name:'BAR4',ref_date:now.toISOString(),item_total:null,discount:null,promotion:null,promotion_items:null,raw_json:{CustomerTel:'private-customer'}}];
   const query={select(columns,options){calls.push(['select',columns,options]);return query;},eq(...args){calls.push(['eq',...args]);return query;},in(...args){calls.push(['in',...args]);return query;},order(){return query;},abortSignal(){return query;},range(from,to){calls.push(['range',from,to]);return Promise.resolve({data:rows,error:null,count:1});}};
   const service=loadTs('lib/sales/table-overview-server.ts',{
    'server-only':{},'./table-overview':policy,'./baba-table-catalog':{babaTableCatalog},

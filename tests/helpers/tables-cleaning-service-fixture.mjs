@@ -1,4 +1,5 @@
 import {createFallbackBusinessTimeSnapshot} from '../../lib/store-settings/business-time-adapter-core.ts';
+import {readFileSync} from 'node:fs';
 import {PGlite} from '@electric-sql/pglite';
 import {installCleaningFixture,context,tableId,scope,LATEST,CHAIN,NEWEST} from './tables-cleaning-fixture.mjs';
 import {loadTs} from './sales-auth-harness.mjs';
@@ -12,11 +13,17 @@ import {evaluateOpenOrdersCronWindow} from '../../lib/pos/cukcuk/open-orders-cro
 import * as autoNormal from '../../lib/sales/table-auto-normal.ts';
 import {AUTO_NORMAL,STALE_NO_RETRY,enableAuto} from './tables-auto-normal-fixture.mjs';
 
-export async function cleaningServiceFixture({auto=false,staleNoRetry=true,chain=LATEST?CHAIN:[],after=LATEST&&staleNoRetry?NEWEST:[]}={}){
+// The official v2 contexts (20270101075637). The manual-only era has no automatic context for its guard, so
+// there only the migration's own text of the two functions it can have is installed.
+export const CONTEXT_TOTALS=readFileSync(new URL('../../supabase/migrations/20270101075637_tables_context_bill_totals.sql',import.meta.url),'utf8').replaceAll('\r\n','\n');
+const MANUAL_TOTALS=CONTEXT_TOTALS.slice(CONTEXT_TOTALS.indexOf('create function table_operations_private.bill_totals_v1'),CONTEXT_TOTALS.indexOf('create function public.tables_auto_context_v2'));
+
+export async function cleaningServiceFixture({auto=false,totals=true,staleNoRetry=true,chain=LATEST?CHAIN:[],after=LATEST&&staleNoRetry?NEWEST:[]}={}){
  const db=new PGlite(),day=await installCleaningFixture(db,auto?{latest:false}:{});
  await db.exec('update table_operations_private.config set enabled=true');
  let activation=null;
  if(auto){await db.exec(AUTO_NORMAL);for(const m of chain)await db.exec(m);if(staleNoRetry)await db.exec(STALE_NO_RETRY);for(const m of after)await db.exec(m);activation=await enableAuto(db);}
+ if(totals)await db.exec(auto||LATEST?CONTEXT_TOTALS:MANUAL_TOTALS);
  let failWrite=false,changeBeforeWrite=null,failRead=false,failReadAfterWrite=false;
  const adapter={rpc(requested,args){return {abortSignal:async()=>{
   // v2 contexts exist only after 20270101075637; PostgREST names a missing function PGRST202.

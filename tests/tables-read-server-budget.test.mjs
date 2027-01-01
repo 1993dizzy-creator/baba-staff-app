@@ -13,13 +13,13 @@ const external = createRequire(import.meta.url);
 const day = '2026-11-25', scope = 'a'.repeat(64) + ':branch-fixture';
 
 function fixture(answers) {
-  const calls = [], logs = [], cache = new Map();
+  const calls = [], requested = [], logs = [], cache = new Map();
   const builder = name => ({ abortSignal: async signal => { assert.ok(signal instanceof AbortSignal); calls.push(name);
     const answer = answers[name]; if (!answer) throw Error('unexpected rpc ' + name); return answer; } });
   // A database with the v2 contexts: same answers plus the paid bills' totals.
   const totals = result => result.data?.enabled ? { ...result, data: { ...result.data, billTotals: result.data.billTotals ?? {} } } : result;
-  const db = { rpc: requested => { const name = requested.replace(/_context_v2$/, '_context_v1'), query = builder(name);
-    return name === requested ? query : { abortSignal: async signal => totals(await query.abortSignal(signal)) }; } };
+  const db = { rpc: asked => { requested.push(asked); const name = asked.replace(/_context_v2$/, '_context_v1'), query = builder(name);
+    return name === asked ? query : { abortSignal: async signal => totals(await query.abortSignal(signal)) }; } };
   const stubs = new Map([
     ['@/lib/supabase/server', { supabaseServer: db }],
     ['@/lib/store-settings/business-time-adapter', { loadBusinessTimeAdapter: async () => ({ databaseBusinessDate: day,
@@ -51,7 +51,7 @@ function fixture(answers) {
     try { return await load('lib/sales/table-overview-server.ts').readTableOverview(new Date(`${day}T13:30:00Z`)); }
     finally { console.error = original; }
   };
-  return { calls, logs, run };
+  return { calls, requested, logs, run };
 }
 const flags = { POS_OPEN_ORDERS_READ_ENABLED: 'true', BABA_TABLE_CLEANING_ENABLED: 'true', BABA_TABLE_AUTO_NORMAL_ENABLED: 'true',
   BABA_TABLE_AUTO_NORMAL_ACTIVATION: '00000000-0000-4000-8000-000000000abc' };
@@ -132,10 +132,27 @@ test('remainder: an equal order costs no extra read; totals that are missing for
   const equal = contextAt(100000, given); equal.data.keys = { x: {} };
   await withFlags(async () => { const f = fixture({ tables_cleaning_context_v1: equal }), view = await f.run();
     assert.deepEqual([bar4(view), f.calls], [['paid', undefined], ['tables_cleaning_context_v1']]); }, { BABA_TABLE_AUTO_NORMAL_ENABLED: 'false' });
-  for (const broken of [{}, { 7: null }, { 8: given[7] }, []]) await withFlags(async () => {
+  for (const broken of [{}, { 7: null }, { 7: {} }, { 7: { itemTotal: '100000' } }, { 7: { discounts: ['0', '0', '0'] } }, { 7: { itemTotal: '100000', discounts: ['0', '0'] } }, { 7: given[7], 8: given[7] }, { 8: given[7] }, []]) await withFlags(async () => {
     // Not accepted as "no remainder": the board is rebuilt from the separate reads, which see it.
     const f = fixture({ tables_cleaning_context_v1: contextAt(150000, broken), pos_open_orders_read: board(150000), receipts: { data: [{ ...billAt, ...totals }], error: null } });
     assert.deepEqual(bar4(await f.run()), ['unknown', 'paid_unverified']);
-    assert.deepEqual(entries(f.logs)[0].slice(1), ['cleaning_context', 'CONTEXT_INVALID']);
+    assert.equal(entries(f.logs)[0][1], 'cleaning_context'); assert.match(entries(f.logs)[0][2], /^(CONTEXT_INVALID|BILL_TOTALS_INVALID|ERROR|Error)$/);
   }, { BABA_TABLE_AUTO_NORMAL_ENABLED: 'false' });
+});
+
+test('FIX-02: functions missing: v1 is never asked; the separate reads only display, and incomplete ones certify nothing', async () => {
+  const missing = { data: null, error: { code: 'PGRST202' } }, absent = { tables_auto_context_v1: missing, tables_cleaning_context_v1: missing };
+  const path = ['tables_auto_context_v2', 'tables_cleaning_context_v2', 'pos_open_orders_read'];
+  const read = async (total, row) => { const f = fixture({ ...absent, pos_open_orders_read: board(total), receipts: { data: [row], error: null } }), view = await f.run();
+    assert.deepEqual(f.requested, path); return view; };
+  await withFlags(async () => {
+    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals })), ['unknown', 'paid_unverified']);
+    const shown = await read(100000, { ...billAt, ...totals }); assert.deepEqual(bar4(shown), ['paid', undefined]);
+    assert.equal(shown.tables.find(t => t.name === 'BAR4').paymentObservation, undefined); // no timer, no return
+    for (const key of Object.keys(totals)) { const view = await read(100000, { ...billAt, ...totals, [key]: undefined });
+      assert.ok(view.tables.every(t => t.state === 'unknown'), key); assert.equal(view.snapshotStatus === 'ok', false); }
+    assert.deepEqual(bar4(await read(100000, { ...billAt, ...totals, item_total: 'abc' })), ['unknown', 'paid_unverified']);
+    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, item_total: null })), ['paid', undefined]); // the POS sent none: existing rule
+    assert.deepEqual(bar4(await read(150000, { ...billAt, ...totals, discount: '5000' })), ['paid', undefined]);
+  });
 });

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { cleaningServiceFixture } from './helpers/tables-cleaning-service-fixture.mjs';
+import { cleaningServiceFixture, CONTEXT_TOTALS } from './helpers/tables-cleaning-service-fixture.mjs';
 import { addOrder, tableId, CHAIN, NEWEST } from './helpers/tables-cleaning-fixture.mjs';
 import { autoContext } from './helpers/tables-auto-normal-fixture.mjs';
 import { loadTs } from './helpers/sales-auth-harness.mjs';
@@ -13,12 +13,11 @@ import * as autoNormal from '../lib/sales/table-auto-normal.ts';
 /** The official migration files themselves: v1 (FIX-02, applied) and v2 (BABA-TABLE-ACCURACY-01). */
 const sql = name => readFileSync(new URL(`../supabase/migrations/${name}`, import.meta.url), 'utf8');
 const BILL_EVIDENCE_V1 = sql('20261231161805_tables_bill_evidence.sql'), BILL_EVIDENCE = sql('20270101072229_tables_bill_evidence_v2.sql');
-const CONTEXT_TOTALS = sql('20270101075637_tables_context_bill_totals.sql');
 
-async function setup({ migrated = true, totals = migrated } = {}) {
+async function setup({ migrated = true, totals = true } = {}) {
   const names = ['BABA_TABLE_CLEANING_ENABLED', 'POS_OPEN_ORDERS_READ_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ENABLED', 'BABA_TABLE_AUTO_NORMAL_ACTIVATION'];
   const saved = names.map(name => process.env[name]);
-  const f = await cleaningServiceFixture({ auto: true, chain: CHAIN, after: NEWEST }), db = f.db, state = { fail: false, before: null, after: null, reads: 0 };
+  const f = await cleaningServiceFixture({ auto: true, totals, chain: CHAIN, after: NEWEST }), db = f.db, state = { fail: false, before: null, after: null, reads: 0, calls: [], answer: null };
   await db.exec(`alter table pos_sales_receipts add column if not exists receive_amount numeric, add column if not exists is_modified boolean;
    alter table pos_sales_receipt_lines add column if not exists item_id text, add column if not exists unit_price numeric, add column if not exists amount numeric,
     add column if not exists discount_amount numeric, add column if not exists raw_json jsonb, add column if not exists is_excluded boolean not null default false;
@@ -29,10 +28,13 @@ async function setup({ migrated = true, totals = migrated } = {}) {
   await db.exec("update pos_open_orders_private.orders set order_date=clock_timestamp()-interval '10 minutes'");
   await db.exec(BILL_EVIDENCE_V1);
   if (migrated) await db.exec(BILL_EVIDENCE);
-  if (totals) await db.exec(CONTEXT_TOTALS);
   const rpc = f.adapter.rpc, run = async name => { const change = state[name]; state[name] = null; if (change) await db.exec(change); };
   // state.before / state.after: a change committed just before / after the bill is read.
-  f.adapter.rpc = (name, args) => name !== 'tables_bill_evidence_v2' ? rpc(name, args) : { abortSignal: async () => {
+  // state.answer: what the server receives instead of a context's totals; the database itself is unchanged.
+  f.adapter.rpc = (name, args) => { state.calls.push(name); return name !== 'tables_bill_evidence_v2' ? { abortSignal: async signal => {
+    const result = await rpc(name, args).abortSignal(signal);
+    return state.answer && name.endsWith('_context_v2') && result.data?.enabled ? { data: state.answer(result.data), error: null } : result;
+  } } : { abortSignal: async () => {
     state.reads++;
     if (state.fail) return { data: null, error: { code: '57014' } };
     await run('before');
@@ -41,7 +43,7 @@ async function setup({ migrated = true, totals = migrated } = {}) {
       await run('after');
       return { data, error: null };
     } catch (error) { return { data: null, error: { code: error.code } }; }
-  } };
+  } }; };
   names.forEach((name, i) => { process.env[name] = i === 3 ? f.activation : 'true'; });
   const worker = loadTs('lib/sales/table-payment-observer-server.ts', { 'server-only': {}, '@/lib/supabase/server': { supabaseServer: f.adapter },
     './table-auto-normal': autoNormal, './table-cleaning-server': f.service });
@@ -318,11 +320,61 @@ for (const status of [1, 3]) test(`Status ${status} with unbilled items: no paid
   } finally { await f.close(); }
 });
 
-test('context totals: read only, v1 plus one field, service role only; absent, the earlier rule stays', async () => {
+/** No usable context: no board, no cleaning, no observation, on this and on a new instance; v1 is never asked. */
+async function refused(f) {
+  const key = await f.key(), rows = async () => [await f.count('cleaning_events'), await f.count('payment_observations')], saved = await rows();
+  assert.ok(key?.evidenceKey, 'the database alone would allow it'); f.state.calls.length = 0;
+  const request = { requestId: '00000000-0000-4000-8000-000000000061', businessDate: f.day, receiptId: key.receiptId, evidenceKey: key.evidenceKey };
+  for (const instance of [f.service, f.newInstance()]) {
+    await assert.rejects(() => instance.readCleaningState(), /CLEANING_UNAVAILABLE/);
+    await assert.rejects(() => instance.confirmTableCleaning(tableId, 1, request), /CLEANING_UNAVAILABLE/);
+  }
+  await f.worker.observeVerifiedPayments();
+  assert.deepEqual([...new Set(f.state.calls)].filter(name => !name.endsWith('_context_v2')), []); assert.deepEqual(await rows(), saved);
+}
+const withTotals = change => data => ({ ...data, billTotals: change(structuredClone(data.billTotals)) });
+const shape = value => withTotals(totals => ({ ...totals, 100: value }));
+const good = { itemTotal: '100000', discounts: ['0', '0', '0'] };
+for (const status of [1, 3]) test(`FIX-02, Status ${status}: a missing function or an incomplete answer never cleans, observes or returns a table`, async t => {
+  const f = await setup();
+  try {
+    await openStatus(f, status); assert.equal((await f.tile()).state, 'paid');
+    await f.worker.observeVerifiedPayments(); await age(f, 15 * 60 + 1); assert.equal((await f.tile()).state, 'idle');
+    const broken = { 'no entry': withTotals(() => ({})), 'empty entry': shape({}), 'null entry': shape(null), 'text entry': shape('100000'), 'array entry': shape([]),
+      'no itemTotal': shape({ discounts: good.discounts }), 'no discounts': shape({ itemTotal: '100000' }), 'two discounts': shape({ ...good, discounts: ['0', '0'] }), 'four discounts': shape({ ...good, discounts: ['0', '0', '0', '0'] }),
+      'discounts as an object': shape({ ...good, discounts: { 0: '0', 1: '0', 2: '0' } }), 'boolean amount': shape({ ...good, itemTotal: true }), 'object amount': shape({ ...good, itemTotal: {} }), 'object discount': shape({ ...good, discounts: ['0', {}, '0'] }),
+      'no totals': withTotals(() => undefined), 'null totals': withTotals(() => null), 'totals as an array': withTotals(() => [good]),
+      'a bill the context does not have': withTotals(totals => ({ ...totals, 101: good })), 'the same bill twice': data => ({ ...data, receipts: [...data.receipts, data.receipts[0]] }) };
+    for (const added of [false, true]) {
+      // The order is fully billed first: a broken answer may not certify that either.
+      if (added) { await addItem(f); await blocked(f, 'paid_remaining'); }
+      for (const [name, answer] of Object.entries(broken)) await t.test(`${added ? 'remainder' : 'after a good answer'}: ${name}`, async () => { f.state.answer = answer; await quiet(() => refused(f)); f.state.answer = null; });
+      await t.test(`${added ? 'remainder' : 'after a good answer'}: functions missing`, async () => {
+        await f.db.exec('alter function public.tables_auto_context_v2(text,date,uuid) rename to hidden_auto; alter function public.tables_cleaning_context_v2(text,date) rename to hidden_cleaning');
+        await quiet(() => refused(f)); assert.deepEqual([...new Set(f.state.calls)], ['tables_auto_context_v2', 'tables_cleaning_context_v2']);
+        await f.db.exec('alter function public.hidden_cleaning(text,date) rename to tables_cleaning_context_v2');
+        // Only the automatic one missing: the manual context still has the totals and decides.
+        const manual = await quiet(() => f.tile()); assert.equal(manual.state, added ? 'unknown' : 'paid');
+        await f.db.exec('alter function public.hidden_auto(text,date,uuid) rename to tables_auto_context_v2');
+      });
+      await t.test(`${added ? 'remainder' : 'after a good answer'}: an amount that is no number holds this table only`, async () => {
+        for (const value of ['abc', '', '-1', 'NaN', '1e5']) { f.state.answer = shape({ ...good, itemTotal: value }); await blocked(f, added ? 'paid_remaining' : 'paid_unverified'); }
+        f.state.answer = shape({ ...good, discounts: ['0', 'x', '0'] }); assert.equal((await f.tile()).state, 'unknown');
+        f.state.answer = null; assert.equal((await f.tile()).state, added ? 'unknown' : 'idle');
+      });
+    }
+    await t.test('the POS itself sent no amount, or a discount: a complete answer, the existing rule', async () => {
+      for (const facts of [{ itemTotal: null, discounts: [null, null, null] }, { itemTotal: '100000', discounts: ['5000', '0', '0'] }]) { f.state.answer = shape(facts); assert.notEqual((await f.tile()).state, 'unknown'); }
+      f.state.answer = null;
+    });
+  } finally { await f.close(); }
+});
+
+test('context totals: read only, v1 plus one field, service role only; absent, nothing is certified or saved', async () => {
   const f = await setup({ totals: false });
   try {
     await openStatus(f, 3); await addItem(f);
-    await quiet(async () => assert.equal((await f.tile()).state, 'paid')); // new app, database without the v2 contexts
+    await quiet(() => refused(f)); // new app, database without the v2 contexts
     const others = async () => (await f.db.query("select p.oid::regprocedure::text f,md5(pg_get_functiondef(p.oid)) h,p.proacl::text a from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname in ('public','table_operations_private','pos_open_orders_private') and p.prokind='f' and p.proname not in ('bill_totals_v1','tables_cleaning_context_v2','tables_auto_context_v2') order by 1")).rows;
     const before = await others(); await f.db.exec(CONTEXT_TOTALS); assert.deepEqual(await others(), before);
     assert.equal((await f.tile()).state, 'unknown');

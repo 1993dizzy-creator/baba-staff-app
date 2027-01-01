@@ -6,7 +6,7 @@ import { openOrdersScope } from "@/lib/pos/cukcuk/open-orders-scope";
 import { OPEN_ORDERS_RPC, type CollectedOrder, type OrderLine, type OpenOrderSyncState } from "@/lib/pos/cukcuk/open-orders-core";
 import { babaTableCatalog } from "./baba-table-catalog";
 import { fetchAllExactPages } from "./daily-sales-summary";
-import { posItemTotal } from "./table-bill-evidence";
+import { paidItemTotal } from "./table-bill-evidence";
 import { buildTableOverview, type TableReceipt } from "./table-overview";
 import { logTablesReadFailure, tablesReadBudget, tablesReadErrorCode, tablesReadTimedOut } from "./table-read-diagnostics";
 
@@ -102,7 +102,7 @@ export async function readTableOverview(now = new Date()) {
       if (!evidence.data) throw Error("RECEIPTS_UNAVAILABLE");
       receipts = evidence.data.map(row => ({ orderId: row.order_id ?? "", receiptId: row.id, paymentStatus: row.payment_status,
         isCanceled: row.is_canceled, businessDate: row.business_date, tableName: row.table_name, paidAt: row.ref_date,
-        itemTotal: posItemTotal({ itemTotal: row.item_total, discounts: [row.discount, row.promotion, row.promotion_items] }) }));
+        itemTotal: paidItemTotal(row, { itemTotal: row.item_total, discounts: [row.discount, row.promotion, row.promotion_items] }) }));
       receiptVersions = Object.fromEntries(evidence.data.map(row => [row.id, JSON.stringify([row.final_amount, row.ref_no, row.status_changed_at])]));
     } catch (error) {
       logTablesReadFailure(stage, error, started);

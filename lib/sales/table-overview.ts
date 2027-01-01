@@ -6,7 +6,7 @@ import {
 import { addStoreDays, calculateStoreBusinessDate } from "../store-settings/business-time-core.ts";
 import type { BusinessTimeSnapshot } from "../store-settings/business-time-adapter-core.ts";
 import { tableCollectionTiming, type TableCollectionState, type TableCollectionHealth } from "./table-collection-policy.ts";
-import { billReviewOrder, orderBillEvidence, paidBelowOrder, paidBill, type BillReceipt, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
+import { activeBill, billReviewOrder, orderBillEvidence, paidBelowOrder, paidBill, type BillReceipt, type BillRow, type OrderBill } from "./table-bill-evidence.ts";
 import { projectPaidCumulative, type PaidCumulativeEvidence } from "./table-paid-cumulative.ts";
 
 export type TableReceipt = BillReceipt & { tableName?: string | null; paidAt?: string | null };
@@ -300,8 +300,9 @@ export function buildTableOverview(input: {
     let keys = locate(order.tableName, order.id);
     if (!keys && (keys = quarantinedComposite(order))) quarantineOnly.add(order.id);
     if (keys) order.locations = keys.map(key => catalogName.get(key) ?? key);
-    // Every table its order or bill names stays unknown, also when only the bill names a merged one.
-    if (unsettledIds.has(order.id)) for (const name of [order.tableName, ...receipts.filter(receipt => receipt.orderId === order.id).map(receipt => receipt.tableName)])
+    // Every table its order or its paid bill names stays unknown, also when only the bill names a merged one.
+    // A canceled bill of the same order names where it was, not where it is: other guests may sit there now.
+    if (unsettledIds.has(order.id)) for (const name of [order.tableName, receipts.find(receipt => receipt.orderId === order.id && activeBill(receipt))?.tableName])
       for (const part of mergeTableTokens(name) ?? []) locationConflicts.add(nameKey(part));
   }
   const locationKeys = (order: TableOrder) => order.locations?.map(nameKey) ?? [];
