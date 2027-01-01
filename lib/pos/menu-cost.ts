@@ -108,6 +108,8 @@ export type MenuCostCoreData = {
   recipes: CostRecipe[];
   // Whether this user may verify. Only for what the screen offers; the server and the database decide.
   canVerify?: boolean;
+  canApproveOptionRelations?: boolean;
+  optionPreparations?: import("./option-preparation").OptionPreparationState[];
   connectionWrites?: boolean;
   // Present when the response includes inactive/archived settings and unresolved legacy codes.
   deductionLegacyCodes?: string[];

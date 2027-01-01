@@ -217,6 +217,21 @@ button.variantRow:hover, button.variantRow:focus-visible { background: #f4f8fb; 
 .total.variantTotal { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 .noCost { margin-top: 14px; padding: 2px 12px 12px; border: 1px solid #d8dde5; border-radius: 6px; background: #fafbfc; }
 .noCost h3 { margin-top: 10px; }
+.preparationCard { padding-block-start: 8px; }
+.preparationCard .variantTitle { align-items: baseline; flex-wrap: wrap; }
+.preparationCard .variantTitle > strong { font-size: 13px; color: #80510e; }
+.preparationCard[data-ready] .variantTitle > strong { color: #17603f; }
+.preparationStopped { margin: 4px 0 8px; color: #8a4b0d; font-size: 13px; font-weight: 700; }
+.preparationFacts { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 4px 8px; margin: 8px 0; font-size: 13px; }
+.preparationFacts dt, .preparationFacts dd { margin: 0; overflow-wrap: anywhere; }
+.preparationFacts dt { color: #475467; }
+.preparationActions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.preparationActions button, .preparationCard button, [data-option-relationship] input, [data-option-relationship] select, [data-verify] button { min-height: 44px; }
+[data-option-relationship] input, [data-option-relationship] select { max-width: 100%; }
+[data-option-relationship] input[type="checkbox"] { min-height: 0; }
+.preparationMaterials { margin: 8px 0; padding: 0; list-style: none; }
+.preparationMaterials li { display: grid; gap: 2px; padding: 7px 0; border-bottom: 1px solid #dce1e7; font-size: 13px; overflow-wrap: anywhere; }
+.preparationMaterials span { color: #475467; }
 /* What an ordinary entry does not need stays folded. */
 .fold { border-top: 1px solid #dce1e7; font-size: 13px; }
 .dialogBody > section + .fold, .dialogBody > .fold:first-child { margin-top: 14px; }

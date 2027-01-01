@@ -122,6 +122,7 @@ async function rpc(name, args, on = service) {
   const cache = new Map();
   const listRoute = load('app/api/admin/pos/menu-costs/route.ts', stubs, cache); const noCostRoute = load('app/api/admin/pos/menu-costs/no-cost/route.ts', stubs, cache); const recipeRoute = load('app/api/admin/pos/menu-costs/[recipeId]/route.ts', stubs, cache); const loader = load('lib/pos/menu-cost-server.ts', stubs, cache);
   const coreRoute = load('app/api/admin/pos/menu-costs/core/route.ts', stubs, cache);
+  const optionPreparationRoute = load('app/api/admin/pos/option-preparation/route.ts', stubs, cache);
   const deductionRoute = load('app/api/admin/pos/menu-deduction/route.ts', stubs, cache);
   const connectionRoute = load('app/api/admin/pos/menu-connection/route.ts', stubs, cache);
   const legacyMappingRoute = load('app/api/admin/pos/mappings/[id]/route.ts', stubs, cache);
@@ -133,7 +134,7 @@ async function rpc(name, args, on = service) {
     execFileSync('git', ['show', `${revision}:${path}`], { encoding: 'utf8', windowsHide: true }));
 const snapshot = async () => Object.fromEntries(await Promise.all(PROTECTED.map(async table => [table, (await admin.query(`select md5(coalesce(string_agg(t::text, '|' order by t::text), '')) h from ${table} t`)).rows[0].h])));
 
-return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot, routeAt };
+return { cluster, admin, service, hooks, rpc, listRoute, coreRoute, recipeRoute, noCostRoute, deductionRoute, connectionRoute, legacyMappingRoute, legacyKegRoute, catalogRoute, legacyRecipeRoute, legacyRecipesRoute, loader, snapshot, routeAt, optionPreparationRoute };
 }
 export const body = async response => ({ http: response.status, ...await response.json() });
 export const post = async (route, value, params) => body(await route.POST(new Request('http://x', { method: 'POST', body: JSON.stringify(value) }), params && { params: Promise.resolve(params) }));

@@ -170,6 +170,10 @@ function selectRelation(evidence: ReceiptEvidence, product: CatalogProduct, rawO
   return { status: "identified" as const, relation: current[0] };
 }
 
+export function optionRelationshipIdsAgree(rawId: string, canonicalId: string, catalogIds: readonly string[]) {
+  return Boolean(rawId && canonicalId) && (rawId === canonicalId || !catalogIds.includes(rawId));
+}
+
 // Same-receipt identity only. Names, prices and sort order cannot supply an ID.
 export function identifyReceiptOption(evidence: ReceiptEvidence, optionRef: string | null) {
   const result = receiptLine(evidence, optionRef);
@@ -191,8 +195,9 @@ export function identifyReceiptOption(evidence: ReceiptEvidence, optionRef: stri
   const evidenceMatch = selectRelation(evidence, product, raw.value, origin);
   if (evidenceMatch.status === "review") return evidenceMatch;
   const { relation } = evidenceMatch;
-  const direct = product.options.some((option) => option.id === raw.value);
-  if ((!direct && !relation) || (direct && relation && relation.canonicalOptionId !== raw.value)) return review("option_relation");
+  const catalogIds = product.options.map((option) => option.id);
+  if (relation ? !optionRelationshipIdsAgree(raw.value, relation.canonicalOptionId, catalogIds)
+    : !catalogIds.includes(raw.value)) return review("option_relation");
   const canonical = relation?.canonicalOptionId ?? raw.value;
   const candidates = product.options.filter((option) => option.id === canonical);
   const option = candidates[0];

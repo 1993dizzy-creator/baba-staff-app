@@ -12,6 +12,7 @@ import { normalizeVietnameseText } from "@/lib/inventory/normalize";
 import { useLanguage } from "@/lib/language-context";
 import { createMenuCosts, menuStatus, type CostRecipe, type DeductionMapping, type MenuCostCoreData, type MenuStatus } from "@/lib/pos/menu-cost";
 import { createMenuDeduction, DEDUCTION_STATUSES, type DeductionStatus } from "@/lib/pos/menu-deduction";
+import type { OptionPreparationState } from "@/lib/pos/option-preparation";
 import { menuConnection } from "@/lib/pos/menu-connection";
 import { classifyMenu, defaultMenuPart, MENU_CATEGORIES, MENU_PARTS, menuTitle, UNCLASSIFIED, type MenuPart } from "@/lib/pos/menu-part";
 import { getUser } from "@/lib/supabase/auth";
@@ -124,6 +125,10 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
   const updateDeduction = (target: CostTarget, records: DeductionMapping[]) => setData((current) => current && {
     ...current, mappings: [...current.mappings.filter((record) =>
       record.productId !== target.productId || record.optionId !== target.optionId), ...records],
+  });
+  const updatePreparation = (state: OptionPreparationState) => setData((current) => current && {
+    ...current, optionPreparations: [...(current.optionPreparations ?? []).filter(({ context }) =>
+      context.productId !== state.context.productId || context.optionId !== state.context.optionId), state],
   });
   const close = useCallback(() => setTarget(null), []);
   const open = (value: CostTarget) => { setShowRecipe(false); setTarget(value); };
@@ -254,7 +259,7 @@ export default function MenuCostManager({ active, onAdvanced }: { active: boolea
           ) : active && target && currentMenu ? (
             <MenuCostEditor key={JSON.stringify([target.productId, target.optionId, Boolean(target.baseDetail)])} target={target} data={data} costs={costs} deduction={deduction} t={t} lang={lang}
               dataCurrent={!failed && !refreshing}
-              onOpen={open} onClose={close} onSaved={saveRecipe} onDeduction={(records) => updateDeduction(target, records)}
+              onOpen={open} onClose={close} onSaved={saveRecipe} onPreparation={updatePreparation} onDeduction={(records) => updateDeduction(target, records)}
               onDeductionStale={markUnconfirmed} onReload={load} onAdvanced={() => { close(); onAdvanced(target); }} />
           ) : null}
         </>
