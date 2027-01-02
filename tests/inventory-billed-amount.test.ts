@@ -124,10 +124,12 @@ test('monthly 월간현황: manual billed replaces quantity x price once per rec
  const registered=orangeLogs(true);assert.equal(buildMonthlyEffectivePurchases([registered.root],[])[0].billedAmount,303000);
 });
 
-test('screens and monthly route use the effective billed amount for receipt totals only',()=>{
+test('daily card separates calculated and billed amounts; daily and monthly totals use billed amounts',()=>{
  const page=readFileSync('app/(protected)/inventory/snapshots/page.tsx','utf8');
  assert.match(page,/total_purchase_price: manualReceiptAmount\(log\) \?\?/);
- assert.match(page,/renderLogCard\(entry\.final, footer, highlighted, entry\.cancelled \|\| entry\.invalid \? null : billed\.billed\)/);
+ assert.match(page,/renderLogCard\(entry\.final, footer, highlighted, entry\.cancelled \|\| entry\.invalid \? null : billed\.calculated\)/);
+ assert.match(page,/!entry\.cancelled && !entry\.invalid && billed\.billed != null/);
+ assert.match(page,/formatWholeMoney\(billed\.billed\)/);
  const monthly=readFileSync('app/api/inventory/monthly/route.ts','utf8');
  assert.match(monthly,/const purchaseAmount = log\.billedAmount \?\? calculateInventoryPurchaseAmount/);
  assert.match(monthly,/purchase\.billedAmount\n/);

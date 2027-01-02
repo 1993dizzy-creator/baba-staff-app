@@ -152,6 +152,23 @@ test('earlier-day billed edit stays owner review; the repair preview shows the b
  }finally{await db.close();}
 });
 
+test('edit form: unchanged unit price stays out of PATCH, manual amount projects once for the increase',async()=>{
+ const db=await billedFixture();try{
+  await db.exec('update inventory set quantity=72,purchase_price=15416 where id=1');
+  const r=await save(db,{quantity:96,billed_amount_mode:'manual',billed_amount:370000},'purchase','edit_form');
+  assert.equal(r.status,'ok');
+  const now=await item(db);
+  assert.equal(Number(now.quantity),96);assert.equal(Number(now.purchase_price),15416);
+  assert.equal(Number((await one(db,'select count(*) as n from inventory_price_logs')).n),0);
+  const log=await one(db,'select * from inventory_logs where id=$1',[r.inventoryLogId]);
+  assert.equal(Number(log.change_quantity),24);assert.equal(Number(log.new_purchase_price),15416);
+  const rows=await db.query('select * from ledger_candidates where source_key=$1',['inventory-log:'+r.inventoryLogId]);
+  assert.equal(rows.rows.length,1);
+  const [c]=rows.rows;
+  assert.equal(Number(c.source_snapshot.calculated_amount),369984);assert.equal(Number(c.proposed_amount),370000);
+ }finally{await db.close();}
+});
+
 test('quick save books the stock increase x price (not the final stock) and projects in the same transaction',async()=>{
  const db=await billedFixture();try{
   const r=await save(db,{quantity:13.57,purchase_price:85000,billed_amount_mode:'manual',billed_amount:303000});

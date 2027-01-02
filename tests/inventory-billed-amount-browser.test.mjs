@@ -104,6 +104,9 @@ test('실청구금액: registration, quick save, edit-form purchase and 입고 �
    await page.getByRole('button',{name:new RegExp(purchase)}).last().click();await page.waitForTimeout(300);
    const editBody=writes.filter(w=>w.body.source==='edit_form').at(-1)?.body;assert.ok(editBody,'edit form save sent');
    assert.deepEqual(editBody.purchaseBilledAmount,{mode:'manual',amount:303000});assert.equal(editBody.autoSelectPurchaseRoot,true);
+   assert.equal(Object.hasOwn(editBody.payload,'purchase_price'),false,'unchanged unit price stays out of PATCH');
+   assert.equal(editBody.expectedQuantity,2);assert.equal(editBody.expectedUpdatedAt,item.updated_at);
+   assert.equal(editBody.payload.quantity,5.57);assert.equal(editBody.reason,'purchase');
    // 4) 입고 수정 of today's receipt; then the card shows the billed amount and reopening keeps manual.
    await page.goto(BASE+'/inventory/snapshots');
    const card=page.getByTestId('snapshot-purchase-card-100');await card.waitFor();await card.click();

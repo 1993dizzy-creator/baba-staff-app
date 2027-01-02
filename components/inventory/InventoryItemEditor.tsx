@@ -79,14 +79,13 @@ type InventoryItemMutationResult = InventoryPurchaseErrorDetails & {
 type EditFormPendingSave = {
     id: number;
     payload: Record<string, unknown>;
+    purchasePrice: number | null; // Keep the effective price even when unchanged and omitted from PATCH.
     expectedQuantity: number;
     expectedUpdatedAt?: string | null;
 };
-// Stock increase and unit price of a pending edit-form save (the receipt if saved as 입고).
+// Stock increase of a pending edit-form save (the receipt if saved as 입고).
 const editPendingIncrease = (pending: EditFormPendingSave) =>
     Math.round((Number(pending.payload.quantity) - Number(pending.expectedQuantity)) * 1000) / 1000;
-const editPendingPrice = (pending: EditFormPendingSave) =>
-    pending.payload.purchase_price == null ? null : Number(pending.payload.purchase_price);
 type KegSalesBreakdown = {
     totalUnits: number;
     expectedTotalMl?: number;
@@ -318,7 +317,7 @@ export default function InventoryItemEditor({ itemId, initialItem, initialSuppli
             const pendingIncrease = editPendingIncrease(editFormPendingSave);
             const billedRequest = reason === "purchase" && pendingIncrease > 0 ? billedAmountRequest(editBilledDraft) : null;
             if (reason === "purchase" && pendingIncrease > 0 && (!billedRequest || !resolveBilledAmount(editBilledDraft,
-                calculatePurchaseAmount(pendingIncrease, editPendingPrice(editFormPendingSave))).valid)) {
+                calculatePurchaseAmount(pendingIncrease, editFormPendingSave.purchasePrice)).valid)) {
                 alert(lang === "vi" ? "Nhập số tiền thực tính hoặc khôi phục tự động." : "실청구금액을 입력하거나 자동계산을 복원해 주세요.");
                 return;
             }
@@ -540,6 +539,7 @@ export default function InventoryItemEditor({ itemId, initialItem, initialSuppli
             setEditFormPendingSave({
                 id: editingId,
                 payload,
+                purchasePrice: nextPurchasePrice,
                 expectedQuantity: Number(inventoryList.find(item => item.id === editingId)?.quantity),
                 expectedUpdatedAt: targetItem.updated_at ?? null,
             });
@@ -1159,7 +1159,7 @@ export default function InventoryItemEditor({ itemId, initialItem, initialSuppli
                                 </div>
                                 <BilledAmountField
                                     lang={lang}
-                                    calculated={calculatePurchaseAmount(editPendingIncrease(editFormPendingSave), editPendingPrice(editFormPendingSave))}
+                                    calculated={calculatePurchaseAmount(editPendingIncrease(editFormPendingSave), editFormPendingSave.purchasePrice)}
                                     draft={editBilledDraft}
                                     onChange={setEditBilledDraft}
                                     disabled={isEditReasonSaving}
